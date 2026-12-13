@@ -8,9 +8,10 @@ before staging the app.
 """
 import json
 import os
+import shutil
 import sys
 
-from archive import sha256
+from archive import extract_tar_safe, sha256
 
 DESKTOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NATIVE = os.path.join(DESKTOP, "dist", "installer", "native")
@@ -19,6 +20,9 @@ SOURCE = os.path.join(DESKTOP, "dist", "installer", "source")
 SEED = os.path.join(DESKTOP, "dist", "seed")
 TEAMHUB_COMMANDS = ("teamhub", "migrate", "account")
 V2_SEED_MODULES = ("web", "backend", "node-native-deps")
+FLATTENED_MANIFEST_NAME = ".linger-bundle.json"
+FLATTENED_MANIFEST_SCHEMA = 1
+FLATTENED_FORBIDDEN_MEMBERS = (".simplex-files.json", FLATTENED_MANIFEST_NAME)
 
 
 def check_seed_manifest(target, seed_dir=SEED):
@@ -151,9 +155,183 @@ def check_runtime(target, native=NATIVE, computer_tools_dir=None):
 
 
 def _write_json(path, value, indent):
-    with open(path + ".tmp", "w") as out:
+    with open(path + ".tmp", "w", encoding="utf-8") as out:
         json.dump(value, out, indent=indent)
     os.replace(path + ".tmp", path)
+
+
+def _collect_file_digests(root):
+    """Returns {posix_rel_path: {bytes, sha256}} for every regular file under root."""
+    files = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel == FLATTENED_MANIFEST_NAME:
+                continue
+            if os.path.islink(full) or not os.path.isfile(full):
+                sys.exit(f"{full} is not a regular file in flattened native bundle")
+            files[rel] = {
+                "bytes": os.path.getsize(full),
+                "sha256": sha256(full),
+            }
+    return files
+
+
+def _flatten_runtime(native_dir, target):
+    """Unpacks runtime-<target>/runtime.tar.zst into runtime-<target>/runtime/."""
+    runtime_dir = os.path.join(native_dir, f"runtime-{target}")
+    manifest_path = os.path.join(runtime_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return False
+    with open(manifest_path, encoding="utf-8") as file:
+        manifest = json.load(file)
+    if manifest.get("layout", "archive") != "archive":
+        return False
+    archive_item = manifest.get("archive")
+    if not isinstance(archive_item, dict) or not isinstance(archive_item.get("file"), str):
+        sys.exit(f"{manifest_path}: archive layout missing archive metadata")
+    archive_path = os.path.join(runtime_dir, *archive_item["file"].split("/"))
+    if not matches(archive_path, archive_item):
+        sys.exit(f"{archive_path} does not match {manifest_path}")
+    unpacked_root = os.path.join(runtime_dir, "runtime")
+    if os.path.exists(unpacked_root):
+        shutil.rmtree(unpacked_root)
+    extract_tar_safe(archive_path, runtime_dir, forbidden_names=(".simplex-files.json",))
+    files_json_path = os.path.join(unpacked_root, "files.json")
+    if not os.path.isfile(files_json_path):
+        sys.exit(f"{archive_path} did not unpack runtime/files.json")
+    with open(files_json_path, encoding="utf-8") as file:
+        files_manifest = json.load(file)
+    entries = files_manifest.get("files")
+    if not isinstance(entries, dict):
+        sys.exit(f"{files_json_path}: missing files map")
+    for rel, item in entries.items():
+        full = os.path.join(unpacked_root, *rel.split("/"))
+        if not matches(full, item):
+            sys.exit(f"{full} does not match {files_json_path}")
+    os.remove(archive_path)
+    manifest["layout"] = "directory"
+    manifest.pop("archive", None)
+    manifest["directory"] = {
+        "file": "runtime/files.json",
+        "sha256": sha256(files_json_path),
+        "bytes": os.path.getsize(files_json_path),
+    }
+    _write_json(manifest_path, manifest, 2)
+    return True
+
+
+def _flatten_distribution_sources(installer_dir, target):
+    """Unpacks bundled postgres and voice-tools archives in staged distribution.json."""
+    dist_path = os.path.join(installer_dir, "distribution.json")
+    if not os.path.isfile(dist_path):
+        return []
+    with open(dist_path, encoding="utf-8") as file:
+        distribution = json.load(file)
+    flattened = []
+    sections = (
+        ("nativeSources", "postgres", "native/postgres", ("postgresVersion", "pgvectorVersion")),
+        ("voiceTools", "voice-tools", "native/voice-tools", ("livekitVersion", "ffmpegVersion")),
+    )
+    for section_key, kind, base_dir, version_keys in sections:
+        entries = distribution.get(section_key)
+        if not isinstance(entries, list):
+            continue
+        matching = [
+            entry
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("target") == target
+            and isinstance(entry.get("file"), str)
+        ]
+        for entry in matching:
+            archive_rel = entry["file"]
+            archive_path = os.path.join(installer_dir, *archive_rel.split("/"))
+            if not matches(archive_path, entry):
+                sys.exit(f"{archive_path} does not match {dist_path}")
+            rel_dir = base_dir if len(matching) == 1 else f"{base_dir}-{entry['sha256'][:12]}"
+            dest_dir = os.path.join(installer_dir, *rel_dir.split("/"))
+            if os.path.exists(dest_dir):
+                shutil.rmtree(dest_dir)
+            extract_tar_safe(archive_path, dest_dir, forbidden_names=FLATTENED_FORBIDDEN_MEMBERS)
+            files = _collect_file_digests(dest_dir)
+            manifest_data = {
+                "schema": FLATTENED_MANIFEST_SCHEMA,
+                "kind": kind,
+                "target": target,
+                "archiveSha256": entry["sha256"],
+                "archiveBytes": entry["bytes"],
+                "versions": {key: entry[key] for key in version_keys if key in entry},
+                "files": files,
+            }
+            manifest_path = os.path.join(dest_dir, FLATTENED_MANIFEST_NAME)
+            _write_json(manifest_path, manifest_data, 1)
+            os.remove(archive_path)
+            entry.pop("file", None)
+            entry["directory"] = rel_dir
+            entry["manifestFile"] = f"{rel_dir}/{FLATTENED_MANIFEST_NAME}"
+            entry["manifestSha256"] = sha256(manifest_path)
+            entry["manifestBytes"] = os.path.getsize(manifest_path)
+            flattened.append(rel_dir)
+    if flattened:
+        _write_json(dist_path, distribution, 2)
+    return flattened
+
+
+def flatten_staged_native(installer_dir, target):
+    """Flattens nested runtime.tar.zst, postgres, and voice-tools archives in staged dist/installer/."""
+    runtime_flattened = _flatten_runtime(os.path.join(installer_dir, "native"), target)
+    directories = _flatten_distribution_sources(installer_dir, target)
+    return {
+        "runtime_flattened": runtime_flattened,
+        "directories": directories,
+    }
+
+
+def _refresh_flattened_distribution(native, target):
+    """Updates .linger-bundle.json and distribution.json digests after macOS Mach-O signing."""
+    installer_dir = os.path.dirname(native)
+    dist_path = os.path.join(installer_dir, "distribution.json")
+    if not os.path.isfile(dist_path):
+        return
+    with open(dist_path, encoding="utf-8") as file:
+        distribution = json.load(file)
+    changed = False
+    for section_key in ("nativeSources", "voiceTools"):
+        entries = distribution.get(section_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("target") != target
+                or not isinstance(entry.get("directory"), str)
+                or not isinstance(entry.get("manifestFile"), str)
+            ):
+                continue
+            root = os.path.join(installer_dir, *entry["directory"].split("/"))
+            manifest_path = os.path.join(installer_dir, *entry["manifestFile"].split("/"))
+            if not os.path.isfile(manifest_path):
+                continue
+            with open(manifest_path, encoding="utf-8") as file:
+                bundle_manifest = json.load(file)
+            files = bundle_manifest.get("files")
+            if not isinstance(files, dict):
+                continue
+            for name, item in files.items():
+                full = os.path.join(root, *name.split("/"))
+                size = os.path.getsize(full)
+                if size != item["bytes"] or _is_macho(full):
+                    item["sha256"] = sha256(full)
+                    item["bytes"] = size
+            _write_json(manifest_path, bundle_manifest, 1)
+            entry["manifestSha256"] = sha256(manifest_path)
+            entry["manifestBytes"] = os.path.getsize(manifest_path)
+            changed = True
+    if changed:
+        _write_json(dist_path, distribution, 2)
 
 
 def refresh(native, target, shared_node=None):
@@ -168,6 +346,7 @@ def refresh(native, target, shared_node=None):
             binary["sha256"] = sha256(os.path.join(teamhub, binary["file"]))
             binary["bytes"] = os.path.getsize(os.path.join(teamhub, binary["file"]))
         _write_json(path, manifest, 2)
+    _refresh_flattened_distribution(native, target)
     runtime = os.path.join(native, f"runtime-{target}")
     path = os.path.join(runtime, "manifest.json")
     if not os.path.exists(path):

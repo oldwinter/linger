@@ -452,13 +452,16 @@ describe("RoomSecondaryNavigation multi-computer grouping (Proposal A)", () => {
     expect(screen.queryByRole("link", { name: "Remote Coder" })).toBeNull();
 
     // Switching sidebar filter to Unread auto-reveals matching rows inside collapsed groups.
-    const filterGroup = screen.getByRole("group", { name: "Room filter" });
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
     fireEvent.click(
-      within(filterGroup).getByRole("button", { name: "Unread" }),
+      within(screen.getByRole("group", { name: "Filter" })).getByRole(
+        "menuitemradio",
+        { name: /^Unread/ },
+      ),
     );
     expect(screen.getByRole("link", { name: "Remote Coder" })).toBeVisible();
     // Return to All filter -> stays collapsed as persisted.
-    fireEvent.click(within(filterGroup).getByRole("button", { name: "All" }));
+    fireEvent.click(screen.getByTestId("sidebar-active-filter-reset"));
     expect(screen.queryByRole("link", { name: "Remote Coder" })).toBeNull();
 
     first.unmount();

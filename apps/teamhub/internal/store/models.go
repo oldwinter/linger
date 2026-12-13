@@ -1112,6 +1112,256 @@ type DocumentWikiUnsettledSource struct {
 	Tries             int16  `json:"tries"`
 }
 
+type EnterpriseAuditEvent struct {
+	ID             string             `json:"id"`
+	OrgID          string             `json:"org_id"`
+	TenantID       string             `json:"tenant_id"`
+	ChainSeq       int64              `json:"chain_seq"`
+	OccurredAt     pgtype.Timestamptz `json:"occurred_at"`
+	Category       string             `json:"category"`
+	Action         string             `json:"action"`
+	Outcome        string             `json:"outcome"`
+	Severity       string             `json:"severity"`
+	ActorAccountID pgtype.Text        `json:"actor_account_id"`
+	ActorActorID   pgtype.Text        `json:"actor_actor_id"`
+	ActorEmail     string             `json:"actor_email"`
+	ActorRole      string             `json:"actor_role"`
+	TargetType     string             `json:"target_type"`
+	TargetID       string             `json:"target_id"`
+	RequestID      string             `json:"request_id"`
+	ClientIp       string             `json:"client_ip"`
+	UserAgent      string             `json:"user_agent"`
+	MetadataJson   []byte             `json:"metadata_json"`
+	PrevHash       string             `json:"prev_hash"`
+	EventHash      string             `json:"event_hash"`
+}
+
+type EnterpriseInferenceNode struct {
+	ID                 string             `json:"id"`
+	OrgID              string             `json:"org_id"`
+	TenantID           string             `json:"tenant_id"`
+	Name               string             `json:"name"`
+	EndpointUrl        string             `json:"endpoint_url"`
+	ProviderKind       string             `json:"provider_kind"`
+	ApiKeyEncrypted    string             `json:"api_key_encrypted"`
+	Models             []string           `json:"models"`
+	Weight             int32              `json:"weight"`
+	MaxConcurrency     int32              `json:"max_concurrency"`
+	Status             string             `json:"status"`
+	HealthStatus       string             `json:"health_status"`
+	LastHealthCheckAt  pgtype.Timestamptz `json:"last_health_check_at"`
+	LastLatencyMs      pgtype.Int4        `json:"last_latency_ms"`
+	LastError          string             `json:"last_error"`
+	HardwareInfoJson   []byte             `json:"hardware_info_json"`
+	CreatedByAccountID pgtype.Text        `json:"created_by_account_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseInferenceQuota struct {
+	ID                    string             `json:"id"`
+	OrgID                 string             `json:"org_id"`
+	TenantID              string             `json:"tenant_id"`
+	ScopeType             string             `json:"scope_type"`
+	ScopeID               string             `json:"scope_id"`
+	DailyTokenLimit       int64              `json:"daily_token_limit"`
+	MonthlyTokenLimit     int64              `json:"monthly_token_limit"`
+	DailyRequestLimit     int32              `json:"daily_request_limit"`
+	MaxConcurrentRequests int32              `json:"max_concurrent_requests"`
+	AllowedModels         []string           `json:"allowed_models"`
+	Enabled               bool               `json:"enabled"`
+	UpdatedByAccountID    pgtype.Text        `json:"updated_by_account_id"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseInferenceToken struct {
+	ID                 string             `json:"id"`
+	OrgID              string             `json:"org_id"`
+	TenantID           string             `json:"tenant_id"`
+	AccountID          string             `json:"account_id"`
+	Label              string             `json:"label"`
+	TokenPrefix        string             `json:"token_prefix"`
+	TokenHash          []byte             `json:"token_hash"`
+	AllowedModels      []string           `json:"allowed_models"`
+	ExpiresAt          pgtype.Timestamptz `json:"expires_at"`
+	LastUsedAt         pgtype.Timestamptz `json:"last_used_at"`
+	RevokedAt          pgtype.Timestamptz `json:"revoked_at"`
+	RevokedByAccountID pgtype.Text        `json:"revoked_by_account_id"`
+	RevokedReason      pgtype.Text        `json:"revoked_reason"`
+	CreatedByAccountID string             `json:"created_by_account_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+}
+
+type EnterpriseInferenceUsageDaily struct {
+	OrgID            string             `json:"org_id"`
+	TenantID         string             `json:"tenant_id"`
+	UsageDate        pgtype.Date        `json:"usage_date"`
+	AccountID        string             `json:"account_id"`
+	NodeID           string             `json:"node_id"`
+	Model            string             `json:"model"`
+	RequestCount     int64              `json:"request_count"`
+	ErrorCount       int64              `json:"error_count"`
+	PromptTokens     int64              `json:"prompt_tokens"`
+	CompletionTokens int64              `json:"completion_tokens"`
+	TotalTokens      int64              `json:"total_tokens"`
+	TotalLatencyMs   int64              `json:"total_latency_ms"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseLicense struct {
+	ID                    string             `json:"id"`
+	OrgID                 string             `json:"org_id"`
+	LicenseID             string             `json:"license_id"`
+	EnvelopeVersion       string             `json:"envelope_version"`
+	KeyID                 string             `json:"key_id"`
+	CustomerName          string             `json:"customer_name"`
+	CustomerOrgID         string             `json:"customer_org_id"`
+	Edition               string             `json:"edition"`
+	SeatCap               int32              `json:"seat_cap"`
+	MaxInferenceNodes     int32              `json:"max_inference_nodes"`
+	IssuedAt              pgtype.Timestamptz `json:"issued_at"`
+	NotBefore             pgtype.Timestamptz `json:"not_before"`
+	ExpiresAt             pgtype.Timestamptz `json:"expires_at"`
+	GracePeriodDays       int32              `json:"grace_period_days"`
+	ModulesJson           []byte             `json:"modules_json"`
+	DeploymentFingerprint string             `json:"deployment_fingerprint"`
+	EnvelopeJson          []byte             `json:"envelope_json"`
+	PayloadSha256         string             `json:"payload_sha256"`
+	InstalledByAccountID  pgtype.Text        `json:"installed_by_account_id"`
+	InstalledAt           pgtype.Timestamptz `json:"installed_at"`
+	RevokedAt             pgtype.Timestamptz `json:"revoked_at"`
+}
+
+type EnterpriseLicenseState struct {
+	OrgID                      string             `json:"org_id"`
+	ActiveLicenseID            pgtype.Text        `json:"active_license_id"`
+	Status                     string             `json:"status"`
+	EffectiveEdition           string             `json:"effective_edition"`
+	EffectiveSeatCap           int32              `json:"effective_seat_cap"`
+	EffectiveMaxInferenceNodes int32              `json:"effective_max_inference_nodes"`
+	EffectiveModulesJson       []byte             `json:"effective_modules_json"`
+	HighWaterMarkAt            pgtype.Timestamptz `json:"high_water_mark_at"`
+	ClockRollbackDetectedAt    pgtype.Timestamptz `json:"clock_rollback_detected_at"`
+	ClockRollbackSeconds       int64              `json:"clock_rollback_seconds"`
+	LastEvaluatedAt            pgtype.Timestamptz `json:"last_evaluated_at"`
+	UpdatedAt                  pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseMemberInvitation struct {
+	ID                  string             `json:"id"`
+	OrgID               string             `json:"org_id"`
+	TenantID            string             `json:"tenant_id"`
+	Email               string             `json:"email"`
+	Role                string             `json:"role"`
+	TokenHash           []byte             `json:"token_hash"`
+	Status              string             `json:"status"`
+	InvitedByAccountID  string             `json:"invited_by_account_id"`
+	AcceptedByAccountID pgtype.Text        `json:"accepted_by_account_id"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
+	RevokedAt           pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+}
+
+type EnterpriseMembership struct {
+	ID                    string             `json:"id"`
+	OrgID                 string             `json:"org_id"`
+	TenantID              string             `json:"tenant_id"`
+	AccountID             string             `json:"account_id"`
+	ActorID               pgtype.Text        `json:"actor_id"`
+	Role                  string             `json:"role"`
+	Status                string             `json:"status"`
+	SeatOccupied          bool               `json:"seat_occupied"`
+	SsoProviderID         pgtype.Text        `json:"sso_provider_id"`
+	SsoSubject            pgtype.Text        `json:"sso_subject"`
+	Department            string             `json:"department"`
+	InvitedByAccountID    pgtype.Text        `json:"invited_by_account_id"`
+	JoinedAt              pgtype.Timestamptz `json:"joined_at"`
+	OffboardedAt          pgtype.Timestamptz `json:"offboarded_at"`
+	OffboardedByAccountID pgtype.Text        `json:"offboarded_by_account_id"`
+	OffboardReason        string             `json:"offboard_reason"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseOidcState struct {
+	StateHash             []byte             `json:"state_hash"`
+	OrgID                 string             `json:"org_id"`
+	ProviderID            string             `json:"provider_id"`
+	Nonce                 string             `json:"nonce"`
+	PkceVerifierEncrypted string             `json:"pkce_verifier_encrypted"`
+	RedirectUri           string             `json:"redirect_uri"`
+	PostLoginPath         string             `json:"post_login_path"`
+	ClientIp              string             `json:"client_ip"`
+	ExpiresAt             pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt            pgtype.Timestamptz `json:"consumed_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+}
+
+type EnterpriseOrganization struct {
+	ID                    string             `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	Slug                  string             `json:"slug"`
+	DisplayName           string             `json:"display_name"`
+	DeploymentFingerprint string             `json:"deployment_fingerprint"`
+	Status                string             `json:"status"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseSecurityPolicy struct {
+	OrgID                     string             `json:"org_id"`
+	TenantID                  string             `json:"tenant_id"`
+	PolicyVersion             int64              `json:"policy_version"`
+	AirgapZeroEgress          bool               `json:"airgap_zero_egress"`
+	BlockPublicCloudModels    bool               `json:"block_public_cloud_models"`
+	AllowedModelProviders     []string           `json:"allowed_model_providers"`
+	AllowedEgressCidrs        []string           `json:"allowed_egress_cidrs"`
+	AllowExternalMcp          bool               `json:"allow_external_mcp"`
+	AllowedMcpServers         []string           `json:"allowed_mcp_servers"`
+	AllowWebSearch            bool               `json:"allow_web_search"`
+	AllowMobileRelay          bool               `json:"allow_mobile_relay"`
+	AllowSkillExternalInstall bool               `json:"allow_skill_external_install"`
+	RequireSsoLogin           bool               `json:"require_sso_login"`
+	MaxSessionTtlHours        int32              `json:"max_session_ttl_hours"`
+	AuditRetentionDays        int32              `json:"audit_retention_days"`
+	DlpRedactSecrets          bool               `json:"dlp_redact_secrets"`
+	CustomRulesJson           []byte             `json:"custom_rules_json"`
+	LockedFields              []string           `json:"locked_fields"`
+	UpdatedByAccountID        pgtype.Text        `json:"updated_by_account_id"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
+}
+
+type EnterpriseSsoProvider struct {
+	ID                     string             `json:"id"`
+	OrgID                  string             `json:"org_id"`
+	TenantID               string             `json:"tenant_id"`
+	Slug                   string             `json:"slug"`
+	DisplayName            string             `json:"display_name"`
+	Protocol               string             `json:"protocol"`
+	Enabled                bool               `json:"enabled"`
+	IssuerUrl              string             `json:"issuer_url"`
+	AuthorizationEndpoint  string             `json:"authorization_endpoint"`
+	TokenEndpoint          string             `json:"token_endpoint"`
+	UserinfoEndpoint       string             `json:"userinfo_endpoint"`
+	JwksUri                string             `json:"jwks_uri"`
+	ClientID               string             `json:"client_id"`
+	ClientSecretEncrypted  string             `json:"client_secret_encrypted"`
+	Scopes                 []string           `json:"scopes"`
+	AllowedEmailDomains    []string           `json:"allowed_email_domains"`
+	DefaultRole            string             `json:"default_role"`
+	RoleClaimName          string             `json:"role_claim_name"`
+	RoleMappingJson        []byte             `json:"role_mapping_json"`
+	JitProvisioningEnabled bool               `json:"jit_provisioning_enabled"`
+	EnforceSsoOnly         bool               `json:"enforce_sso_only"`
+	ExtraConfigJson        []byte             `json:"extra_config_json"`
+	CreatedByAccountID     pgtype.Text        `json:"created_by_account_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ExternalChannelBinding struct {
 	ID                     string             `json:"id"`
 	TenantID               string             `json:"tenant_id"`

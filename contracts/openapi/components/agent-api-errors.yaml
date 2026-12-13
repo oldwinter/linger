@@ -46,6 +46,8 @@ components:
         - sensitive_verdict_blocked
         - jury_busy
         - multi_local_model_blocked
+        - passphrase_required
+        - invalid_passphrase
         - internal_error
     AgentApiErrorIssue:
       type: object

@@ -2,7 +2,11 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createGunzip, createZstdDecompress } from "node:zlib";
+import {
+  constants as zlibConstants,
+  createGunzip,
+  createZstdDecompress,
+} from "node:zlib";
 import { isWindowsReservedName } from "@linger/service-kit";
 import { x as extractTar, type ReadEntry } from "tar";
 import {
@@ -297,7 +301,9 @@ export async function extractArchiveFallback(
     try {
       await pipeline(
         createReadStream(file, { signal }),
-        createZstdDecompress(),
+        createZstdDecompress({
+          params: { [zlibConstants.ZSTD_d_windowLogMax]: 27 },
+        }),
         limiter,
         extractor,
         { signal },

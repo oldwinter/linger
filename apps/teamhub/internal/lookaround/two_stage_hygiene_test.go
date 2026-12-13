@@ -621,7 +621,7 @@ func TestSecretScannerRejectsLeaksAcrossAllSuggestionFields(t *testing.T) {
 	t.Parallel()
 	// Synthetic secret patterns are split via concatenation so push protection never flags fixtures.
 	ghPat := "gh" + "p_1234567890abcdef1234567890abcdef1234"
-	awsKey := "AK" + "IAIOSFODNN7EXAMPLE"
+	awsKey := "AK" + "IA" + "9X8Y7Z6W5V4U3T2S"
 	antKey := "sk-" + "ant-api03-abcdefghijklmnopqrstuvwxyz1234567890"
 	pemHeader := "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
 

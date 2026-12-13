@@ -15,8 +15,42 @@ export function validatedComputerToolBundle(
 export function stageComputerToolBundle(
   bundle: string,
   target: string,
+  options?: {
+    cacheDirectory?: string;
+    profile?: "slim" | "offline-full";
+    computerUseOutput?: string;
+    includeCua?: boolean;
+  },
 ): Promise<string[]>;
 export function recordSignedComputerTools(
   bundle: string,
   kept?: readonly string[],
 ): Promise<void>;
+export function stageComputerTools(
+  bundle: string,
+  options?: {
+    target?: string;
+    cacheDirectory?: string;
+    profile?: "slim" | "offline-full";
+    computerUseOutput?: string;
+    includeCua?: boolean;
+  },
+): Promise<{
+  profile: "slim" | "offline-full";
+  playwright_entry: string;
+  pi_entry: string;
+  cua_entry: string;
+  assets: { path: string; size_bytes: number; sha256: string; mode: number }[];
+}>;
+export function stageComputerUsePack(
+  outputDir: string,
+  options?: {
+    target?: string;
+    cacheDirectory?: string;
+    includeCua?: boolean;
+  },
+): Promise<Record<string, unknown>>;
+export function validatedComputerToolAssets(
+  bundle: string,
+  target: string,
+): Promise<string[]>;

@@ -136,6 +136,14 @@ export function silence(mode: InterfaceMode): Discovery {
   return { mode, explored: true, quiet: true, days: [], actions: {} };
 }
 
+export function writeInterfaceMode(account: string, mode: InterfaceMode): void {
+  try {
+    localStorage.setItem(modeKey(account), JSON.stringify(silence(mode)));
+  } catch {
+    // Private browsing or blocked storage still keeps the in-memory choice.
+  }
+}
+
 // Only successful user mutations call this. Operation identities stay in
 // memory and are never persisted alongside the calendar counts.
 export function completedOperations() {

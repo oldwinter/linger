@@ -65,15 +65,28 @@ func TestSchemaV11AndV10BackwardCompatibility(t *testing.T) {
 	if err != nil || exported.Blocked {
 		t.Fatalf("BuildArchive failed: err=%v blocked=%v", err, exported.Blocked)
 	}
-	if exported.Manifest.SchemaVersion != "1.1" {
-		t.Fatalf("SchemaVersion = %q, want 1.1", exported.Manifest.SchemaVersion)
+	if exported.Manifest.SchemaVersion != SchemaVersionV2 {
+		t.Fatalf("SchemaVersion = %q, want %s", exported.Manifest.SchemaVersion, SchemaVersionV2)
 	}
 	parsed, err := ParseAndValidateArchive(exported.Archive, DefaultLimits())
 	if err != nil || parsed.Blocked {
-		t.Fatalf("ParseAndValidateArchive v1.1 failed: err=%v blocked=%v", err, parsed.Blocked)
+		t.Fatalf("ParseAndValidateArchive v2.0 failed: err=%v blocked=%v", err, parsed.Blocked)
 	}
 	if parsed.Manifest.Agent.Tagline != "Sharp PR feedback in 30 seconds" || len(parsed.Manifest.Agent.DemoPrompts) != 2 {
-		t.Fatalf("unexpected v1.1 agent metadata: %+v", parsed.Manifest.Agent)
+		t.Fatalf("unexpected v2.0 agent metadata: %+v", parsed.Manifest.Agent)
+	}
+
+	// Legacy v1.1 archives remain accepted.
+	v11Archive := buildRawZIP(t, map[string]string{
+		ManifestFilename: `{"schema_version":"1.1","package_kind":"linger-agent","exported_at":"2026-12-05T00:00:00Z","agent":{"name":"V11 Bot","description":"V11 format","tagline":"Quick helper","demo_prompts":["Hi"]}}`,
+		SoulFilename:     "# V11 Bot\n\nBe helpful.\n",
+	})
+	parsedV11, err := ParseAndValidateArchive(v11Archive, DefaultLimits())
+	if err != nil || parsedV11.Blocked {
+		t.Fatalf("ParseAndValidateArchive v1.1 failed: err=%v blocked=%v", err, parsedV11.Blocked)
+	}
+	if parsedV11.Manifest.SchemaVersion != "1.1" || parsedV11.Manifest.Agent.Tagline != "Quick helper" {
+		t.Fatalf("unexpected v1.1 manifest: %+v", parsedV11.Manifest)
 	}
 
 	// Legacy v1.0 archives without tagline/demo_prompts remain accepted.

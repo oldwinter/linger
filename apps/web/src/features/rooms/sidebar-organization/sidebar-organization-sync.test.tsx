@@ -581,10 +581,12 @@ describe("sidebar-organization-sync", () => {
     ).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sort chats: Smart default" }),
+      screen.getByRole("button", {
+        name: "Filter & sort: All, Smart default",
+      }),
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Running first" }),
+      await screen.findByRole("menuitemradio", { name: "Running first" }),
     );
 
     await waitFor(

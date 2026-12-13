@@ -105,7 +105,8 @@ describe("Room list copy", () => {
       }),
     ]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Unread" }));
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^Unread/ }));
     await waitFor(() =>
       expect(screen.queryByRole("link", { name: "Quiet" })).toBeNull(),
     );

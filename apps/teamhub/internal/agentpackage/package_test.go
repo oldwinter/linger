@@ -714,8 +714,10 @@ func TestParseAndBuildArchiveWave15BHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseAndValidateArchive: %v", err)
 		}
-		if len(parsed.MCPServers) != 1 || parsed.MCPServers[0].Name != "docs-mcp" {
-			t.Fatalf("expected only public HTTPS docs-mcp exported, got %+v", parsed.MCPServers)
+		if len(parsed.MCPServers) != 2 || parsed.MCPServers[0].Name != "docs-mcp" ||
+			parsed.MCPServers[1].Name != "local-http-mcp" || parsed.MCPServers[1].Locality != "local_or_private" ||
+			(parsed.MCPServers[1].Enabled != nil && *parsed.MCPServers[1].Enabled) {
+			t.Fatalf("expected public docs-mcp + disabled local-http-mcp (and metadata-mcp stripped), got %+v", parsed.MCPServers)
 		}
 		if len(parsed.Skills) != 1 || parsed.Skills[0].Name != "release-check" {
 			t.Fatalf("expected orphan skill omitted, got %+v", parsed.Skills)

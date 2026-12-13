@@ -21,6 +21,74 @@ export function withUpdatePeer(response: Response, peer: string | undefined) {
   if (peer && isIP(peer)) peers.set(response, peer);
   return response;
 }
+export function classifyUrlBoundary(rawUrl: string): string {
+  try {
+    const host = new URL(rawUrl).hostname
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "");
+    if (!host) return "unknown";
+    if (host === "localhost" || host === "::1" || host.startsWith("127.")) {
+      return "local";
+    }
+    if (
+      /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(
+        host,
+      )
+    ) {
+      return "lan";
+    }
+    return "internet";
+  } catch {
+    return "unknown";
+  }
+}
+
+export interface OptionalPackActivityInput {
+  readonly id: string;
+  readonly target: string;
+  readonly boundary?: string;
+  readonly state: string;
+  readonly sent?: number;
+  readonly received?: number;
+  readonly estimated?: boolean;
+}
+
+/**
+ * Records an on-demand optional capability pack transfer into the Desktop
+ * Network Activity feed so users see every pack download in real time.
+ */
+export function recordOptionalPackActivity(
+  input: OptionalPackActivityInput,
+): void {
+  const now = Date.now();
+  const last = events.at(-1);
+  const received = input.received ?? 0;
+  if (
+    last?.id === input.id &&
+    input.state === "receiving" &&
+    last.state === "receiving" &&
+    now - last.at < 200
+  ) {
+    last.received += received;
+    return;
+  }
+  prune();
+  if (events.length >= 2000) events.shift();
+  events.push({
+    id: input.id,
+    at: now,
+    target: input.target || "…",
+    boundary: input.boundary ?? "internet",
+    kind: "pack",
+    source: "download",
+    state: input.state,
+    sent: input.sent ?? 0,
+    received,
+    estimated: input.estimated ?? false,
+  });
+}
 function peerBoundary(response: Response, url: URL) {
   const peer = peers.get(response)?.replace(/^::ffff:/, "");
   if (!peer) return "unknown";

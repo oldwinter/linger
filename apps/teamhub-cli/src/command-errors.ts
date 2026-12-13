@@ -110,6 +110,10 @@ const templates: Record<RemoteCode, string> = {
     "Another local jury deliberation is active under the 24 GB unified-memory guard; wait for it to finish and retry.",
   multi_local_model_blocked:
     "The 24 GB unified-memory guard allows at most 1 distinct local model per debate; reuse one local model across personas.",
+  passphrase_required:
+    "This backup package is encrypted; pass --passphrase-file with the backup passphrase to decrypt it.",
+  invalid_passphrase:
+    "The provided backup passphrase is incorrect or the encrypted archive is corrupted.",
   internal_error:
     "TeamHub could not complete the request; run this command again later.",
   tracking_item_conflict:
@@ -195,6 +199,8 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   sensitive_verdict_blocked: 2,
   jury_busy: 3,
   multi_local_model_blocked: 3,
+  passphrase_required: 2,
+  invalid_passphrase: 2,
   tracking_item_conflict: 3,
   tracking_item_not_found: 5,
   path_conflict: 3,

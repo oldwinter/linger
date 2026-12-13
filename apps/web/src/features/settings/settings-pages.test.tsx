@@ -211,6 +211,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/my-rules",
       "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
+      "/t/tenant-northstar/settings/data",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -448,6 +449,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/my-rules",
       "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
+      "/t/tenant-northstar/settings/data",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -705,7 +707,13 @@ describe("Browser preferences", () => {
       within(accountWorkspace)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["General", "My Rules", "Skills", "Shortcuts"]);
+    ).toEqual([
+      "General",
+      "My Rules",
+      "Skills",
+      "Shortcuts",
+      "Data & Migration",
+    ]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;
     expect(

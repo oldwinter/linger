@@ -7288,10 +7288,32 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
-     * @description Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false), and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets, webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true and sanitized location findings without producing an archive.
+     * Export a Sponsor-owned Agent as a Schema v2.0 secret-scanned .linger-agent.zip or encrypted backup.
+     * @description Builds a declarative Schema v2.0 .linger-agent.zip archive containing manifest.json, SOUL.md, optional custom avatar image, full curated working memory (MEMORY.md, summary, monthly journals, retired ledger), bound Skill packages (including allowed static binary assets and binding configs), routines.json (all routines forced enabled=false), look_around.json (forced enabled=false), non-secret MCP server descriptors (preserving allowed_tools plus stdio/local HTTP templates while stripping all secrets), and integrations_checklist.json. Runs a strict secret scanner across every text file before emitting any bytes; if secrets are detected and redact_secrets is false, returns 422 with blocked=true and sanitized redacted_snippet findings. Supports redact_secrets=true for in-memory redaction and optional Argon2id + AES-256-GCM passphrase encryption.
      */
     post: operations["exportTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agent-packages/export-bundle": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export multiple Sponsor-owned Agents (including Another Me) and optional workspace modules as a v2.0 migration bundle.
+     * @description Builds a Schema v2.0 linger-agent-bundle migration archive containing bundle.json, each selected Agent under agents/<slug>/, tenant-shared non-secret MCP declarations, and optional workspace/personal_profile.json (L1 Personal Profile & User Memory), workspace/my_rules.json (My Rules), and workspace/account_settings.json (non-secret account profile, voice settings, system model routes, privacy router policy/glossary, and optional client_preferences). Never exports passwords, API keys, OAuth tokens, or device private keys. Supports redact_secrets=true and optional Argon2id + AES-256-GCM passphrase encryption.
+     */
+    post: operations["exportTenantAgentBundle"];
     delete?: never;
     options?: never;
     head?: never;
@@ -7310,8 +7332,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Preview or import a declarative .linger-agent.zip package as a General Agent.
-     * @description Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns a structured import plan (comes, stripped, warnings, required_connectors). When confirmed (dry_run=false), creates the General Agent with schedules disabled by default and optional runtime overrides.
+     * Preview or import a v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or encrypted backup.
+     * @description Automatically detects plaintext single-Agent archives (v1.0/v1.1/v2.0), v2.0 multi-Agent migration bundles, and Argon2id + AES-256-GCM encrypted backups. Validates zip-slip, symlinks, zip bombs, binary asset magic bytes, schema version, secret-bearing fields, and embedded credentials. When dry_run=true, returns smart target runtime mapping, candidate computers, per-Agent conflict detection, workspace module preview, and projected Post-import Checklist. When dry_run=false, creates/merges/overwrites Agents (merging Another Me without duplication), opens Direct Rooms, restores memory/skills/MCPs/disabled Routines/disabled Look Around, restores selected workspace modules, and returns the Post-import Checklist.
      */
     post: operations["importTenantAgentPackage"];
     delete?: never;
@@ -7332,8 +7354,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
-     * @description Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory, enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
+     * Run one stateless, zero-permission sandbox trial turn against a plaintext single-Agent package.
+     * @description Validates and secret-scans a plaintext v1.0, v1.1, or v2.0 single-Agent .linger-agent.zip archive in memory (strictly rejecting encrypted backups and multi-Agent bundles), enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
      */
     post: operations["previewChatTenantAgentPackage"];
     delete?: never;
@@ -8549,10 +8571,486 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/enterprise/sso/providers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List enabled SSO providers for the enterprise login screen.
+     * @description Unauthenticated discovery endpoint used by login screens to display configured enterprise OIDC/SAML/LDAP sign-in options. Returns an empty provider list with enterprise_mode=false on personal installations.
+     */
+    get: operations["listPublicEnterpriseSSOProviders"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/enterprise/sso/{providerSlug}/start": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Initiate an enterprise OIDC PKCE sign-in flow. */
+    post: operations["startEnterpriseSSOLogin"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/enterprise/sso/{providerSlug}/callback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    /** Complete an enterprise OIDC callback and establish a TeamHub session. */
+    get: operations["completeEnterpriseSSOCallback"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read enterprise mode status, organization identity, seat usage, and effective license decision. */
+    get: operations["getEnterpriseStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/organization": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update enterprise organization display name, slug, or deployment fingerprint. */
+    patch: operations["updateEnterpriseOrganization"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/license": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the active offline Ed25519 enterprise license state and clock watermark. */
+    get: operations["getEnterpriseLicense"];
+    /**
+     * Offline-verify and install a signed lingerx.license/v1 envelope.
+     * @description Verifies the Ed25519 signature, payload schema, and optional deployment fingerprint completely offline without outbound network access. Always remains accessible in unlicensed, grace, and expired_readonly states so administrators can install renewed licenses.
+     */
+    put: operations["installEnterpriseLicense"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List organization RBAC memberships and occupied seat count. */
+    get: operations["listEnterpriseMembers"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/{memberId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update an enterprise member's RBAC role, department, or status. */
+    patch: operations["updateEnterpriseMember"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/{memberId}/offboard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Offboard a member, reclaim their seat, and revoke all active sessions and inference tokens. */
+    post: operations["offboardEnterpriseMember"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/invitations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List organization member invitations. */
+    get: operations["listEnterpriseMemberInvitations"];
+    put?: never;
+    /** Create an organization member invitation subject to licensed seat cap. */
+    post: operations["createEnterpriseMemberInvitation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/invitations/{invitationId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        invitationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a pending organization member invitation. */
+    delete: operations["revokeEnterpriseMemberInvitation"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/sso/providers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List configured enterprise SSO and LDAP identity providers. */
+    get: operations["listEnterpriseSSOProviders"];
+    put?: never;
+    /** Configure a new enterprise OIDC, SAML, or LDAP identity provider. */
+    post: operations["createEnterpriseSSOProvider"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete an enterprise SSO or LDAP provider configuration. */
+    delete: operations["deleteEnterpriseSSOProvider"];
+    options?: never;
+    head?: never;
+    /** Update an enterprise SSO or LDAP provider configuration. */
+    patch: operations["updateEnterpriseSSOProvider"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/security-policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the centrally enforced enterprise security policy and locked fields.
+     * @description Remains readable and enforced even when the deployment license enters expired_readonly so zero-egress and DLP controls never weaken.
+     */
+    get: operations["getEnterpriseSecurityPolicy"];
+    /** Update the centrally enforced enterprise security policy lock. */
+    put: operations["updateEnterpriseSecurityPolicy"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/audit-events": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Query append-only hash-chained enterprise audit events. */
+    get: operations["listEnterpriseAuditEvents"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/audit-events/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export a tamper-evident lingerx.audit.export/v1 compliance JSON report.
+     * @description Exports a contiguous hash-chained slice of enterprise_audit_events that can be verified completely offline with lingerx-license-tool verify-audit. Remains permanently accessible even in expired_readonly license state.
+     */
+    post: operations["exportEnterpriseAuditReport"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/nodes": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List on-premises shared inference pool nodes and health state. */
+    get: operations["listEnterpriseInferenceNodes"];
+    put?: never;
+    /** Register a new shared on-premises inference pool node. */
+    post: operations["createEnterpriseInferenceNode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a shared inference pool node. */
+    delete: operations["deleteEnterpriseInferenceNode"];
+    options?: never;
+    head?: never;
+    /** Update an enterprise shared inference node. */
+    patch: operations["updateEnterpriseInferenceNode"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/quotas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List org, role, and account inference pool quota rules. */
+    get: operations["listEnterpriseInferenceQuotas"];
+    /** Create or update an inference pool quota rule. */
+    put: operations["upsertEnterpriseInferenceQuota"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/quotas/{quotaId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        quotaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete an inference pool quota rule. */
+    delete: operations["deleteEnterpriseInferenceQuota"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/tokens": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List scoped shared inference pool tokens without returning secrets. */
+    get: operations["listEnterpriseInferenceTokens"];
+    put?: never;
+    /** Issue a new scoped token for the shared on-premises inference pool. */
+    post: operations["createEnterpriseInferenceToken"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/tokens/{tokenId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        tokenId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a scoped shared inference pool token. */
+    delete: operations["revokeEnterpriseInferenceToken"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/usage": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Query daily shared inference pool token and request usage aggregates. */
+    get: operations["listEnterpriseInferenceUsage"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /** @enum {string} */
+    EnterpriseErrorCode:
+      | "ENTERPRISE_MODE_DISABLED"
+      | "ENTERPRISE_MODULE_NOT_LICENSED"
+      | "ENTERPRISE_LICENSE_EXPIRED_READONLY"
+      | "ENTERPRISE_LICENSE_INVALID"
+      | "ENTERPRISE_SEAT_CAP_EXCEEDED"
+      | "ENTERPRISE_INFERENCE_NODE_CAP_EXCEEDED"
+      | "ENTERPRISE_INFERENCE_QUOTA_EXCEEDED"
+      | "ENTERPRISE_POLICY_LOCKED"
+      | "ENTERPRISE_ROLE_FORBIDDEN"
+      | "ENTERPRISE_SSO_STATE_INVALID"
+      | "ENTERPRISE_NOT_IMPLEMENTED";
     /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. These packets only steer the conversation and never authorize writes. */
     VoiceLiveClientEvent: {
       /** @enum {string} */
@@ -15691,6 +16189,8 @@ export interface components {
       rule: string;
       severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
       masked_location: string;
+      /** @description Safe surrounding line excerpt with the matched secret replaced by [REDACTED]. */
+      redacted_snippet?: string;
     };
     WikiGardenBlockedResponse: {
       /** @description Always true when secret scanning blocks public Knowledge Garden export. */
@@ -18781,18 +19281,24 @@ export interface components {
       enabled?: boolean;
     };
     AgentPackageExportRequest: {
-      /** @description Include curated working memory (MEMORY.md) in the exported archive. Defaults to true. */
+      /** @description Include curated working memory (MEMORY.md, summary, journals, and retired ledger). Defaults to true. */
       include_memory?: boolean;
-      /** @description Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true. */
+      /** @description Include Agent routines in routines.json with every routine forced enabled=false. Defaults to true. */
       include_schedules?: boolean;
-      /** @description Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true. */
+      /** @description Include Look Around proactive sweep settings forced enabled=false. Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include non-secret MCP server descriptors (public HTTP/SSE, stdio templates, local HTTP templates, and allowed_tools). Credentials are always stripped. Defaults to true. */
       include_mcp_servers?: boolean;
-      /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
+      /** @description Include explicitly bound Skill packages (including allowed static binary assets and binding configs) under skills/<name>/. Defaults to true. */
       include_skills?: boolean;
-      /** @description Optional v1.1 concise tagline displayed on blind-box preview cards. */
+      /** @description Optional concise tagline displayed on preview cards. */
       tagline?: string;
-      /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
+      /** @description Optional starter prompts (at most 3) shown during 3-turn sandbox trials. */
       demo_prompts?: string[];
+      /** @description When true, automatically replace detected secret values in the in-memory export copy with [REDACTED:<rule>] placeholders instead of blocking with 422, without mutating the live Agent. */
+      redact_secrets?: boolean;
+      /** @description Optional personal backup passphrase. When provided, encrypts the exported archive with Argon2id + AES-256-GCM. Encrypted backups cannot enter the 3-turn sandbox preview chat. */
+      passphrase?: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -18807,15 +19313,65 @@ export interface components {
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       stripped: components["schemas"]["AgentPackageStrippedItem"][];
     };
+    AgentPackageBundleExportRequest: {
+      /** @description Specific Sponsor-owned Agent Actor IDs to include in the migration bundle. Ignored when include_all_agents is true. */
+      agent_ids?: components["schemas"]["Id"][];
+      /** @description Export every active Sponsor-owned Agent (including Another Me). Defaults to true when agent_ids is empty. */
+      include_all_agents?: boolean;
+      /** @description Include full Agent working memory, summaries, and monthly journals. Defaults to true. */
+      include_memory?: boolean;
+      /** @description Include bound Skill packages and metadata. Defaults to true. */
+      include_skills?: boolean;
+      /** @description Include scheduled and event-triggered Routines (forced enabled=false). Defaults to true. */
+      include_schedules?: boolean;
+      /** @description Include Look Around configs (forced enabled=false). Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include per-Agent and tenant-shared MCP server descriptors (credentials stripped). Defaults to true. */
+      include_mcp_servers?: boolean;
+      /** @description Include L1 Personal Profile and L1 User Memory in workspace/personal_profile.json. Defaults to false. */
+      include_personal_profile?: boolean;
+      /** @description Include My Rules (proactive guidelines) in workspace/my_rules.json. Defaults to false. */
+      include_my_rules?: boolean;
+      /** @description Include non-secret Account profile, Voice/TTS settings, System Model Routes, Privacy Router policy/glossary, and optional client_preferences in workspace/account_settings.json. Defaults to false. */
+      include_account_settings?: boolean;
+      /** @description Optional client/desktop-local UI preferences JSON (theme, language, interface mode, navigation) packaged verbatim for cross-device restore (max 64 KiB). */
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      /** @description Automatically redact detected secrets in the exported copy with [REDACTED:<rule>] instead of blocking. */
+      redact_secrets?: boolean;
+      /** @description Optional passphrase to encrypt the migration bundle with Argon2id + AES-256-GCM. */
+      passphrase?: string;
+    };
+    /** @enum {string} */
+    AgentPackageVisibilityScope: "sponsor" | "workspace";
+    /**
+     * @description Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+     * @enum {string}
+     */
+    AgentPackageConflictPolicy:
+      | "rename"
+      | "skip"
+      | "overwrite"
+      | "merge_into_another_me";
+    /**
+     * @description Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+     * @enum {string}
+     */
+    AgentPackageWorkspaceMergePolicy: "keep_existing" | "merge" | "replace";
+    /** @enum {string} */
+    AgentPackageMultipartBool: "true" | "false";
     AgentPackagePublicImportMultipart: {
       /**
        * Format: binary
-       * @description Declarative .linger-agent.zip archive to preview or import.
+       * @description Declarative .linger-agent.zip archive, v2.0 migration bundle, or encrypted .linger-backup.enc archive.
        */
       package: string;
-      /** @description Optional Agent display name override. */
+      /** @description Optional decryption passphrase for an Argon2id + AES-256-GCM encrypted backup package. */
+      passphrase?: string;
+      /** @description Optional Agent display name override for single-Agent imports. */
       name?: string;
-      /** @description Optional target Computer ID override for the imported General Agent. */
+      /** @description Optional target Computer ID override for imported Agents. */
       computer_id?: string;
       /** @description Optional target workspace grant ID override. */
       workspace_grant_id?: string;
@@ -18825,35 +19381,57 @@ export interface components {
       model?: string;
       /** @description Optional reasoning effort override. */
       reasoning_effort?: string;
-      /**
-       * @description Optional Agent visibility scope override. Defaults to sponsor.
-       * @enum {string}
-       */
-      visibility_scope?: "sponsor" | "tenant";
-      /**
-       * @description Whether to seed imported working memory when present in the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_memory?: "true" | "false";
-      /**
-       * @description Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_mcp_servers?: "true" | "false";
+      /** @description Optional Agent visibility scope override. Defaults to sponsor. */
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      conflict_policy?: components["schemas"]["AgentPackageConflictPolicy"];
+      workspace_merge_policy?: components["schemas"]["AgentPackageWorkspaceMergePolicy"];
+      /** @description Whether to restore Agent working memory, summary, and monthly journals. Defaults to true. */
+      import_memory?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import/reuse packaged Skills. Defaults to true. */
+      import_skills?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import direct-room Routines (always disabled by default). Defaults to true. */
+      import_schedules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import Look Around config (always disabled by default). Defaults to true. */
+      import_look_around?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to register MCP servers from the archive. Defaults to true. */
+      import_mcp_servers?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore L1 Personal Profile and User Memory from a migration bundle. Defaults to true. */
+      import_personal_profile?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore My Rules from a migration bundle. Defaults to true. */
+      import_my_rules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore non-secret Account global settings and return client_preferences from a migration bundle. Defaults to true. */
+      import_account_settings?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Optional JSON array of per-Agent overrides (slug, include, name, conflict_policy, computer_id, workspace_grant_id, runtime_type, model, reasoning_effort, visibility_scope). */
+      agent_overrides_json?: string;
+    };
+    /** @enum {string} */
+    AgentPackageAgentType: "general" | "anotherme";
+    AgentPackageSuggestedRuntime: {
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
     };
     AgentPackageManifestSummary: {
       schema_version: string;
       package_kind: string;
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      inherit_shared_mcps?: boolean;
       tagline?: string;
       demo_prompts?: string[];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       has_memory: boolean;
+      has_memory_summary?: boolean;
+      journal_months?: string[];
       memory_files: string[];
       skills: string[];
       schedules_count: number;
+      has_look_around?: boolean;
       mcp_servers_count: number;
+      suggested_runtime?: components["schemas"]["AgentPackageSuggestedRuntime"];
     };
     /** @enum {string} */
     AgentPackagePlanItemKind:
@@ -18874,24 +19452,154 @@ export interface components {
       warnings: string[];
       required_connectors: string[];
     };
+    /** @enum {string} */
+    AgentPackageImportAction: "created" | "merged" | "overwritten" | "skipped";
     AgentPackageImportedAgent: {
       actor_id: components["schemas"]["Id"];
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      action?: components["schemas"]["AgentPackageImportAction"];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       direct_room_id?: components["schemas"]["Id"];
       memory_imported: boolean;
       skills_imported: number;
+      skills_reused?: number;
       schedules_imported: number;
+      look_around_imported?: boolean;
       mcp_servers_imported: number;
+    };
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionStatus: "resolved" | "needs_setup";
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionMatchKind:
+      | "explicit"
+      | "exact"
+      | "same_harness_fallback"
+      | "cross_harness_fallback"
+      | "default_available"
+      | "needs_setup";
+    AgentPackageRuntimeResolution: {
+      status: components["schemas"]["AgentPackageRuntimeResolutionStatus"];
+      match_kind: components["schemas"]["AgentPackageRuntimeResolutionMatchKind"];
+      suggested?: components["schemas"]["AgentPackageSuggestedRuntime"];
+      computer_id?: string;
+      computer_display_name?: string;
+      workspace_grant_id?: string;
+      workspace_grant_label?: string;
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
+      reason?: string;
+    };
+    AgentPackageImportAgentItem: {
+      slug: string;
+      agent_type: components["schemas"]["AgentPackageAgentType"];
+      conflict_detected: boolean;
+      existing_actor_id?: components["schemas"]["Id"];
+      existing_agent_name?: string;
+      effective_conflict_policy: components["schemas"]["AgentPackageConflictPolicy"];
+      runtime_resolution: components["schemas"]["AgentPackageRuntimeResolution"];
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    AgentPackageTargetWorkspaceGrant: {
+      grant_id: string;
+      label: string;
+      mode: string;
+    };
+    AgentPackageTargetRuntime: {
+      type: string;
+      status: string;
+      default_model?: string;
+      models: string[];
+    };
+    AgentPackageTargetComputer: {
+      computer_id: string;
+      display_name: string;
+      status: string;
+      workspace_grants: components["schemas"]["AgentPackageTargetWorkspaceGrant"][];
+      runtimes: components["schemas"]["AgentPackageTargetRuntime"][];
+    };
+    AgentPackageWorkspacePreview: {
+      has_personal_profile: boolean;
+      has_user_memory: boolean;
+      has_my_rules: boolean;
+      my_rules_count: number;
+      has_account_profile: boolean;
+      has_voice_settings: boolean;
+      system_model_routes_count: number;
+      has_privacy_router: boolean;
+      has_client_preferences: boolean;
+      shared_mcps_count: number;
+    };
+    AgentPackageWorkspaceImportResult: {
+      personal_profile_action?: string;
+      user_memory_action?: string;
+      my_rules_action?: string;
+      account_profile_action?: string;
+      voice_settings_action?: string;
+      system_model_routes_action?: string;
+      privacy_router_action?: string;
+      shared_mcps_imported: number;
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      warnings?: string[];
+    };
+    /** @enum {string} */
+    AgentPackageChecklistCategory:
+      | "runtime_mapping"
+      | "oauth_connector"
+      | "mcp_credentials"
+      | "mcp_stdio_review"
+      | "mcp_local_http"
+      | "routine_enable"
+      | "group_routine"
+      | "look_around_enable"
+      | "webhook_recreate"
+      | "external_channel_reconnect"
+      | "workspace_settings_review";
+    /** @enum {string} */
+    AgentPackageChecklistSeverity: "action_required" | "review" | "info";
+    AgentPackageChecklistItem: {
+      category: components["schemas"]["AgentPackageChecklistCategory"];
+      severity: components["schemas"]["AgentPackageChecklistSeverity"];
+      agent_slug?: string;
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      title: string;
+      detail: string;
+      target_name?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @description Summary of automatic in-memory secret redactions applied during export. */
+    AgentPackageRedactionItem: {
+      file: string;
+      line: number;
+      rule: string;
+      count: number;
     };
     AgentPackageImportResponse: {
       dry_run: boolean;
       blocked: boolean;
+      encrypted?: boolean;
+      package_kind?: string;
+      schema_version?: string;
       manifest: components["schemas"]["AgentPackageManifestSummary"];
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+      agents?: components["schemas"]["AgentPackageImportAgentItem"][];
+      available_computers?: components["schemas"]["AgentPackageTargetComputer"][];
+      workspace_preview?: components["schemas"]["AgentPackageWorkspacePreview"];
+      workspace_import?: components["schemas"]["AgentPackageWorkspaceImportResult"];
+      post_import_checklist?: components["schemas"]["AgentPackageChecklistItem"][];
+      redactions?: components["schemas"]["AgentPackageRedactionItem"][];
     };
     /**
      * @description Allowed transcript roles in a stateless 3-turn sandbox preview.
@@ -18903,7 +19611,7 @@ export interface components {
       content: string;
     };
     AgentPackagePreviewChatRequest: {
-      /** @description Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1). */
+      /** @description Base64-encoded plaintext single-Agent .linger-agent.zip archive bytes (v1.0, v1.1, or v2.0). Encrypted archives and bundles are strictly rejected. */
       archive_base64: string;
       /** @description Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns. */
       messages: components["schemas"]["AgentPackagePreviewMessage"][];
@@ -20649,6 +21357,572 @@ export interface components {
     };
     IMChannelPairingVerifyRequest: {
       verify_code: string;
+    };
+    /** @enum {string} */
+    EnterpriseSSOProtocol: "oidc" | "saml" | "ldap";
+    PublicEnterpriseSSOProvider: {
+      id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      enforce_sso_only: boolean;
+    };
+    PublicEnterpriseSSOProviderListResponse: {
+      enterprise_mode: boolean;
+      providers: components["schemas"]["PublicEnterpriseSSOProvider"][];
+    };
+    StartEnterpriseSSOLoginRequest: {
+      redirect_uri?: string;
+      post_login_path?: string;
+    };
+    StartEnterpriseSSOLoginResponse: {
+      authorization_url: string;
+      state: string;
+      expires_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseOrganization: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      deployment_fingerprint: string;
+      /** @enum {string} */
+      status: "active" | "suspended";
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description Organization RBAC role assigned to a Human Account.
+     * @enum {string}
+     */
+    EnterpriseRole: "owner" | "admin" | "security_admin" | "auditor" | "member";
+    /**
+     * @description Four-state graceful-degradation license status. unlicensed uses community tier defaults; active and grace allow normal operation; expired_readonly preserves historical reads, security policy locks, and compliance audit exports while blocking new admin mutations and shared inference calls.
+     * @enum {string}
+     */
+    EnterpriseLicenseState:
+      | "unlicensed"
+      | "active"
+      | "grace"
+      | "expired_readonly";
+    /**
+     * @description Licensed product tier for an on-premises enterprise deployment.
+     * @enum {string}
+     */
+    EnterpriseEdition:
+      | "community"
+      | "team"
+      | "enterprise"
+      | "airgap_enterprise";
+    EnterpriseLicenseModules: {
+      sso: boolean;
+      rbac: boolean;
+      policy_lock: boolean;
+      audit_export: boolean;
+      shared_inference_pool: boolean;
+      ldap: boolean;
+    };
+    EnterpriseLicenseDecision: {
+      state: components["schemas"]["EnterpriseLicenseState"];
+      edition: components["schemas"]["EnterpriseEdition"];
+      effective_seat_cap: number;
+      effective_max_inference_nodes: number;
+      effective_modules: components["schemas"]["EnterpriseLicenseModules"];
+      license_id?: string;
+      customer_name?: string;
+      customer_org_id?: string;
+      key_id?: string;
+      not_before?: components["schemas"]["Timestamp"];
+      expires_at?: components["schemas"]["Timestamp"];
+      grace_ends_at?: components["schemas"]["Timestamp"];
+      grace_days_remaining: number;
+      allow_historical_read: boolean;
+      allow_admin_write: boolean;
+      allow_shared_inference: boolean;
+      allow_audit_export: boolean;
+      enforce_security_policy_lock: boolean;
+      allow_license_install: boolean;
+      observed_at: components["schemas"]["Timestamp"];
+      next_high_water_mark: components["schemas"]["Timestamp"];
+      clock_rollback_detected: boolean;
+      /** Format: int64 */
+      clock_rollback_seconds: number;
+      warnings: string[];
+    };
+    EnterpriseStatusResponse: {
+      enterprise_mode: boolean;
+      strict_airgap: boolean;
+      organization?: components["schemas"]["EnterpriseOrganization"];
+      caller_role?: components["schemas"]["EnterpriseRole"];
+      occupied_seats: number;
+      license: components["schemas"]["EnterpriseLicenseDecision"];
+    };
+    UpdateEnterpriseOrganizationRequest: {
+      slug?: string;
+      display_name?: string;
+      deployment_fingerprint?: string;
+    };
+    EnterpriseLicenseResponse: {
+      occupied_seats: number;
+      decision: components["schemas"]["EnterpriseLicenseDecision"];
+    };
+    EnterpriseLicenseEnvelope: {
+      /** @enum {string} */
+      envelope_version: "lingerx.license/v1";
+      key_id: string;
+      payload_b64: string;
+      signature_b64: string;
+    };
+    InstallEnterpriseLicenseRequest: {
+      envelope: components["schemas"]["EnterpriseLicenseEnvelope"];
+    };
+    /** @enum {string} */
+    EnterpriseMembershipStatus:
+      | "active"
+      | "invited"
+      | "suspended"
+      | "offboarded";
+    EnterpriseMember: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      actor_id?: components["schemas"]["Id"];
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      status: components["schemas"]["EnterpriseMembershipStatus"];
+      seat_occupied: boolean;
+      sso_provider_id?: components["schemas"]["Id"];
+      department: string;
+      joined_at?: components["schemas"]["Timestamp"];
+      offboarded_at?: components["schemas"]["Timestamp"];
+      offboard_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseMemberListResponse: {
+      members: components["schemas"]["EnterpriseMember"][];
+      occupied_seats: number;
+      seat_cap: number;
+    };
+    UpdateEnterpriseMemberRequest: {
+      role?: components["schemas"]["EnterpriseRole"];
+      status?: components["schemas"]["EnterpriseMembershipStatus"];
+      seat_occupied?: boolean;
+      department?: string;
+    };
+    OffboardEnterpriseMemberRequest: {
+      reason?: string;
+    };
+    OffboardEnterpriseMemberResponse: {
+      member: components["schemas"]["EnterpriseMember"];
+      /** Format: int64 */
+      revoked_sessions_count: number;
+      /** Format: int64 */
+      revoked_inference_tokens_count: number;
+    };
+    /** @enum {string} */
+    EnterpriseInvitationStatus: "pending" | "accepted" | "revoked" | "expired";
+    EnterpriseMemberInvitation: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      status: components["schemas"]["EnterpriseInvitationStatus"];
+      invited_by_account_id: components["schemas"]["Id"];
+      expires_at: components["schemas"]["Timestamp"];
+      accepted_at?: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseMemberInvitationListResponse: {
+      invitations: components["schemas"]["EnterpriseMemberInvitation"][];
+    };
+    CreateEnterpriseMemberInvitationRequest: {
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      /** @default 168 */
+      ttl_hours: number;
+    };
+    CreateEnterpriseMemberInvitationResponse: {
+      invitation: components["schemas"]["EnterpriseMemberInvitation"];
+      /** @description One-time invitation secret returned only on creation. */
+      invite_token: string;
+    };
+    EnterpriseSSOProvider: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      enabled: boolean;
+      issuer_url: string;
+      authorization_endpoint: string;
+      token_endpoint: string;
+      userinfo_endpoint: string;
+      jwks_uri: string;
+      client_id: string;
+      has_client_secret: boolean;
+      scopes: string[];
+      allowed_email_domains: string[];
+      default_role: components["schemas"]["EnterpriseRole"];
+      role_claim_name: string;
+      role_mapping: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled: boolean;
+      enforce_sso_only: boolean;
+      extra_config: {
+        [key: string]: unknown;
+      };
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseSSOProviderListResponse: {
+      providers: components["schemas"]["EnterpriseSSOProvider"][];
+    };
+    CreateEnterpriseSSOProviderRequest: {
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      /** @default false */
+      enabled: boolean;
+      issuer_url?: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      userinfo_endpoint?: string;
+      jwks_uri?: string;
+      client_id?: string;
+      client_secret?: string;
+      scopes?: string[];
+      allowed_email_domains?: string[];
+      default_role?: components["schemas"]["EnterpriseRole"];
+      role_claim_name?: string;
+      role_mapping?: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled?: boolean;
+      enforce_sso_only?: boolean;
+      extra_config?: {
+        [key: string]: unknown;
+      };
+    };
+    UpdateEnterpriseSSOProviderRequest: {
+      display_name?: string;
+      enabled?: boolean;
+      issuer_url?: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      userinfo_endpoint?: string;
+      jwks_uri?: string;
+      client_id?: string;
+      client_secret?: string;
+      scopes?: string[];
+      allowed_email_domains?: string[];
+      default_role?: components["schemas"]["EnterpriseRole"];
+      role_claim_name?: string;
+      role_mapping?: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled?: boolean;
+      enforce_sso_only?: boolean;
+      extra_config?: {
+        [key: string]: unknown;
+      };
+    };
+    EnterpriseSecurityPolicy: {
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      policy_version: number;
+      airgap_zero_egress: boolean;
+      block_public_cloud_models: boolean;
+      allowed_model_providers: string[];
+      allowed_egress_cidrs: string[];
+      allow_external_mcp: boolean;
+      allowed_mcp_servers: string[];
+      allow_web_search: boolean;
+      allow_mobile_relay: boolean;
+      allow_skill_external_install: boolean;
+      require_sso_login: boolean;
+      max_session_ttl_hours: number;
+      audit_retention_days: number;
+      dlp_redact_secrets: boolean;
+      custom_rules: {
+        [key: string]: unknown;
+      };
+      locked_fields: string[];
+      updated_by_account_id?: components["schemas"]["Id"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    UpdateEnterpriseSecurityPolicyRequest: {
+      airgap_zero_egress: boolean;
+      block_public_cloud_models: boolean;
+      allowed_model_providers: string[];
+      allowed_egress_cidrs: string[];
+      allow_external_mcp: boolean;
+      allowed_mcp_servers: string[];
+      allow_web_search: boolean;
+      allow_mobile_relay: boolean;
+      allow_skill_external_install: boolean;
+      require_sso_login: boolean;
+      max_session_ttl_hours: number;
+      audit_retention_days: number;
+      dlp_redact_secrets: boolean;
+      custom_rules?: {
+        [key: string]: unknown;
+      };
+      locked_fields: string[];
+    };
+    /** @enum {string} */
+    EnterpriseAuditCategory:
+      | "auth"
+      | "rbac"
+      | "license"
+      | "policy"
+      | "inference"
+      | "audit"
+      | "session"
+      | "system";
+    /** @enum {string} */
+    EnterpriseAuditOutcome: "success" | "denied" | "failure" | "warning";
+    /** @enum {string} */
+    EnterpriseAuditSeverity: "info" | "warning" | "high" | "critical";
+    EnterpriseAuditEvent: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      chain_seq: number;
+      occurred_at: components["schemas"]["Timestamp"];
+      category: components["schemas"]["EnterpriseAuditCategory"];
+      action: string;
+      outcome: components["schemas"]["EnterpriseAuditOutcome"];
+      severity: components["schemas"]["EnterpriseAuditSeverity"];
+      actor_account_id?: string;
+      actor_actor_id?: string;
+      actor_email?: string;
+      actor_role?: string;
+      target_type?: string;
+      target_id?: string;
+      request_id?: string;
+      client_ip?: string;
+      user_agent?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+      prev_hash: string;
+      event_hash: string;
+    };
+    EnterpriseAuditEventListResponse: {
+      events: components["schemas"]["EnterpriseAuditEvent"][];
+      /** Format: int64 */
+      next_before_seq?: number;
+      has_more: boolean;
+    };
+    ExportEnterpriseAuditReportRequest: {
+      /**
+       * Format: int64
+       * @default 1
+       */
+      from_seq: number;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      to_seq: number;
+      /** @default 10000 */
+      max_events: number;
+    };
+    EnterpriseAuditExportReport: {
+      /** @enum {string} */
+      schema: "lingerx.audit.export/v1";
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      exported_at: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      from_seq: number;
+      /** Format: int64 */
+      to_seq: number;
+      event_count: number;
+      start_prev_hash: string;
+      head_event_hash: string;
+      report_sha256: string;
+      events: components["schemas"]["EnterpriseAuditEvent"][];
+    };
+    /** @enum {string} */
+    EnterpriseInferenceProviderKind:
+      | "vllm"
+      | "sglang"
+      | "ollama"
+      | "omlx"
+      | "openai_compatible"
+      | "custom";
+    /** @enum {string} */
+    EnterpriseInferenceNodeStatus:
+      | "active"
+      | "draining"
+      | "disabled"
+      | "unhealthy";
+    /** @enum {string} */
+    EnterpriseInferenceHealthStatus:
+      | "unknown"
+      | "healthy"
+      | "degraded"
+      | "unhealthy";
+    EnterpriseInferenceNode: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      name: string;
+      endpoint_url: string;
+      provider_kind: components["schemas"]["EnterpriseInferenceProviderKind"];
+      has_api_key: boolean;
+      models: string[];
+      weight: number;
+      max_concurrency: number;
+      status: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      health_status: components["schemas"]["EnterpriseInferenceHealthStatus"];
+      last_health_check_at?: components["schemas"]["Timestamp"];
+      last_latency_ms?: number;
+      last_error: string;
+      hardware_info: {
+        [key: string]: unknown;
+      };
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceNodeListResponse: {
+      nodes: components["schemas"]["EnterpriseInferenceNode"][];
+      max_inference_nodes: number;
+    };
+    CreateEnterpriseInferenceNodeRequest: {
+      name: string;
+      endpoint_url: string;
+      provider_kind: components["schemas"]["EnterpriseInferenceProviderKind"];
+      api_key?: string;
+      models?: string[];
+      /** @default 100 */
+      weight: number;
+      /** @default 16 */
+      max_concurrency: number;
+      status?: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      hardware_info?: {
+        [key: string]: unknown;
+      };
+    };
+    UpdateEnterpriseInferenceNodeRequest: {
+      name?: string;
+      endpoint_url?: string;
+      provider_kind?: components["schemas"]["EnterpriseInferenceProviderKind"];
+      api_key?: string;
+      models?: string[];
+      weight?: number;
+      max_concurrency?: number;
+      status?: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      hardware_info?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @enum {string} */
+    EnterpriseInferenceQuotaScope: "org" | "role" | "account";
+    EnterpriseInferenceQuota: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      scope_type: components["schemas"]["EnterpriseInferenceQuotaScope"];
+      scope_id: string;
+      /** Format: int64 */
+      daily_token_limit: number;
+      /** Format: int64 */
+      monthly_token_limit: number;
+      daily_request_limit: number;
+      max_concurrent_requests: number;
+      allowed_models: string[];
+      enabled: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceQuotaListResponse: {
+      quotas: components["schemas"]["EnterpriseInferenceQuota"][];
+    };
+    UpsertEnterpriseInferenceQuotaRequest: {
+      scope_type: components["schemas"]["EnterpriseInferenceQuotaScope"];
+      scope_id: string;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      daily_token_limit: number;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      monthly_token_limit: number;
+      /** @default 0 */
+      daily_request_limit: number;
+      /** @default 4 */
+      max_concurrent_requests: number;
+      allowed_models?: string[];
+      /** @default true */
+      enabled: boolean;
+    };
+    EnterpriseInferenceToken: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      label: string;
+      token_prefix: string;
+      allowed_models: string[];
+      expires_at?: components["schemas"]["Timestamp"];
+      last_used_at?: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+      revoked_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceTokenListResponse: {
+      tokens: components["schemas"]["EnterpriseInferenceToken"][];
+    };
+    CreateEnterpriseInferenceTokenRequest: {
+      account_id?: components["schemas"]["Id"];
+      label: string;
+      allowed_models?: string[];
+      expires_in_days?: number;
+    };
+    CreateEnterpriseInferenceTokenResponse: {
+      token: components["schemas"]["EnterpriseInferenceToken"];
+      /** @description Plaintext inference pool bearer token returned only once on creation. */
+      raw_token: string;
+    };
+    EnterpriseInferenceUsageDailyRecord: {
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      usage_date: string;
+      account_id: components["schemas"]["Id"];
+      node_id: string;
+      model: string;
+      /** Format: int64 */
+      request_count: number;
+      /** Format: int64 */
+      error_count: number;
+      /** Format: int64 */
+      prompt_tokens: number;
+      /** Format: int64 */
+      completion_tokens: number;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int64 */
+      total_latency_ms: number;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceUsageResponse: {
+      records: components["schemas"]["EnterpriseInferenceUsageDailyRecord"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -33721,15 +34995,18 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Verified declarative .linger-agent.zip archive. */
+      /** @description Verified declarative .linger-agent.zip or encrypted .linger-backup.enc archive. */
       200: {
         headers: {
           "Content-Disposition"?: string;
           "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
           [name: string]: unknown;
         };
         content: {
           "application/zip": string;
+          "application/octet-stream": string;
         };
       };
       400: components["responses"]["BadRequest"];
@@ -33747,10 +35024,54 @@ export interface operations {
       };
     };
   };
+  exportTenantAgentBundle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageBundleExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified v2.0 migration bundle (.linger-agent.zip or encrypted .linger-backup.enc). */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+          "application/octet-stream": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Bundle export refused because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+    };
+  };
   importTenantAgentPackage: {
     parameters: {
       query?: {
-        /** @description Validate and preview the import plan without creating an Agent. */
+        /** @description Validate and preview the import plan without creating or mutating state. */
         dry_run?: boolean;
       };
       header?: never;
@@ -33774,7 +35095,7 @@ export interface operations {
           "application/json": components["schemas"]["AgentPackageImportResponse"];
         };
       };
-      /** @description General Agent imported from the verified package. */
+      /** @description Agent(s) and optional workspace settings imported from the verified archive. */
       201: {
         headers: {
           [name: string]: unknown;
@@ -33789,13 +35110,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Import refused because the archive contains detected credentials. */
+      /** @description Import refused because credentials were detected (blocked=true) or a passphrase is missing/invalid (error code PASSPHRASE_REQUIRED or INVALID_PASSPHRASE). */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+          "application/json":
+            | components["schemas"]["AgentPackageBlockedResponse"]
+            | components["schemas"]["ErrorResponse"];
         };
       };
     };
@@ -36015,6 +37338,906 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPublicEnterpriseSSOProviders: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Enabled public SSO provider descriptors. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublicEnterpriseSSOProviderListResponse"];
+        };
+      };
+      500: components["responses"]["InternalError"];
+    };
+  };
+  startEnterpriseSSOLogin: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["StartEnterpriseSSOLoginRequest"];
+      };
+    };
+    responses: {
+      /** @description Authorization redirect URL and OIDC state token. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["StartEnterpriseSSOLoginResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  completeEnterpriseSSOCallback: {
+    parameters: {
+      query: {
+        code?: string;
+        state: string;
+        error?: string;
+        error_description?: string;
+      };
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authenticated enterprise session. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Session"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getEnterpriseStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current enterprise status and license evaluation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseOrganization: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseOrganizationRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated enterprise organization. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseOrganization"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getEnterpriseLicense: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current license state and seat usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseLicenseResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  installEnterpriseLicense: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InstallEnterpriseLicenseRequest"];
+      };
+    };
+    responses: {
+      /** @description Installed license decision. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseLicenseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseMembers: {
+    parameters: {
+      query?: {
+        status?: components["schemas"]["EnterpriseMembershipStatus"];
+        role?: components["schemas"]["EnterpriseRole"];
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Enterprise membership directory. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMemberListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseMemberRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated enterprise membership. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMember"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  offboardEnterpriseMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["OffboardEnterpriseMemberRequest"];
+      };
+    };
+    responses: {
+      /** @description Offboarding summary with revoked session and token counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OffboardEnterpriseMemberResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseMemberInvitations: {
+    parameters: {
+      query?: {
+        status?: components["schemas"]["EnterpriseInvitationStatus"];
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Invitation list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMemberInvitationListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseMemberInvitation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseMemberInvitationRequest"];
+      };
+    };
+    responses: {
+      /** @description Created invitation and one-time token. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreateEnterpriseMemberInvitationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  revokeEnterpriseMemberInvitation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        invitationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Invitation revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseSSOProviders: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Configured identity providers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProviderListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseSSOProviderRequest"];
+      };
+    };
+    responses: {
+      /** @description Created SSO provider. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProvider"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Provider deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseSSOProviderRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated SSO provider. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProvider"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getEnterpriseSecurityPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective security policy lock configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSecurityPolicy"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseSecurityPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseSecurityPolicyRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated security policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSecurityPolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseAuditEvents: {
+    parameters: {
+      query?: {
+        category?: components["schemas"]["EnterpriseAuditCategory"];
+        action?: string;
+        outcome?: components["schemas"]["EnterpriseAuditOutcome"];
+        actor_account_id?: components["schemas"]["Id"];
+        before_seq?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Page of append-only audit events. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseAuditEventListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  exportEnterpriseAuditReport: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["ExportEnterpriseAuditReportRequest"];
+      };
+    };
+    responses: {
+      /** @description Hash-chained compliance audit report. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseAuditExportReport"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceNodes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inference pool nodes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNodeListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseInferenceNodeRequest"];
+      };
+    };
+    responses: {
+      /** @description Created inference pool node. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNode"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inference node removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseInferenceNodeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated inference pool node. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNode"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceQuotas: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Configured inference quotas. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceQuotaListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  upsertEnterpriseInferenceQuota: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertEnterpriseInferenceQuotaRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved inference quota rule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceQuota"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteEnterpriseInferenceQuota: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        quotaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Quota rule deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceTokens: {
+    parameters: {
+      query?: {
+        account_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Scoped inference tokens. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceTokenListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseInferenceToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseInferenceTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Created token metadata and one-time secret value. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreateEnterpriseInferenceTokenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  revokeEnterpriseInferenceToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        tokenId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Token revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceUsage: {
+    parameters: {
+      query: {
+        from_date: string;
+        to_date: string;
+        account_id?: components["schemas"]["Id"];
+        node_id?: components["schemas"]["Id"];
+        model?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Daily inference usage records. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceUsageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
 }

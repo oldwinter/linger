@@ -56,6 +56,35 @@ import { resolveSourceArchive } from "./build-teamhub.mjs";
 const desktop = fileURLToPath(new URL("../", import.meta.url));
 
 export const RUNTIME_TARGETS = ["win32-x64", "linux-x64", "darwin-arm64"];
+export const PACKAGE_PROFILES = ["slim", "offline-full"];
+
+export function resolvePackageProfile(
+  raw = process.env.LINGER_PACKAGE_PROFILE,
+  fallback = "offline-full",
+) {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  if (!normalized) return fallback;
+  if (normalized === "slim") return "slim";
+  if (normalized === "offline-full" || normalized === "offline_full") {
+    return "offline-full";
+  }
+  throw new Error(
+    `Invalid package profile "${raw}": expected "slim" or "offline-full"`,
+  );
+}
+
+// Packages moved out of the minimal offline core into the on-demand `voice`
+// capability pack when building with `--profile slim`.
+export const VOICE_OPTIONAL_PACK_PATTERNS = [
+  /^@livekit\/rtc-ffi-bindings(?:$|\/|-)/,
+  /^@livekit\/local-inference(?:$|\/|-)/,
+  /^sharp$/,
+  /^@img\/sharp/,
+  /^@linger\/voice-runtime$/,
+];
+
+export const isVoiceOptionalPackPackage = (name) =>
+  VOICE_OPTIONAL_PACK_PATTERNS.some((pattern) => pattern.test(name));
 // The folder the archive holds, which the desktop unpacks into the source as
 // .simplexai-runtime/offline (packages/local-installation/src/native-runtime.ts).
 const ROOT = "runtime";
@@ -255,6 +284,12 @@ export async function copyExternals(
   };
 }
 
+export async function copyVoicePackExternals(deployed, output, roots) {
+  const voiceRoots = roots.filter((name) => isVoiceOptionalPackPackage(name));
+  if (voiceRoots.length === 0) return { packages: [], excluded: {} };
+  return copyExternals(deployed, output, voiceRoots, modelPackageGroup);
+}
+
 // models.json for the model packages `versions` lists, with each tarball's
 // integrity from the source's lockfile.
 export function modelPackages(lockfile, versions) {
@@ -393,6 +428,11 @@ export async function buildRuntime(
   const platform = PLATFORMS[target];
   if (!platform || !NODE_RUNTIME_RELEASES[target])
     throw new Error(`Unknown Native runtime target ${target}`);
+  const profile = resolvePackageProfile(options.profile, "offline-full");
+  const isSlim = profile === "slim";
+  const voicePackOutput = options.voicePackOutput
+    ? path.resolve(options.voicePackOutput)
+    : undefined;
   const { commit, sourceArchiveSha256 } = await resolveSourceArchive(
     archive,
     options.shippedArchive,
@@ -512,18 +552,52 @@ export async function buildRuntime(
             if (!builtins.has(name) && !OPTIONAL_IMPORTS.has(name))
               roots.add(name);
           }
+          const rootList = [...roots].sort();
           const copied = await copyExternals(
             deployed,
             services,
-            [...roots].sort(),
-            modelPackageGroup,
+            rootList,
+            (name) =>
+              modelPackageGroup(name) ||
+              (isSlim && isVoiceOptionalPackPackage(name)),
+          );
+          if (isSlim) {
+            const voiceRuntimeSource = path.join(
+              services,
+              "node_modules",
+              "@linger",
+              "voice-runtime",
+            );
+            if (voicePackOutput) {
+              await rm(voicePackOutput, { recursive: true, force: true });
+              await mkdir(voicePackOutput, { recursive: true });
+              await copyVoicePackExternals(deployed, voicePackOutput, rootList);
+              if (existsSync(voiceRuntimeSource)) {
+                await cp(
+                  voiceRuntimeSource,
+                  path.join(
+                    voicePackOutput,
+                    "node_modules",
+                    "@linger",
+                    "voice-runtime",
+                  ),
+                  { recursive: true },
+                );
+              }
+            }
+            await rm(voiceRuntimeSource, { recursive: true, force: true });
+          }
+          const modelVersions = Object.fromEntries(
+            Object.entries(copied.excluded).filter(([name]) =>
+              Boolean(modelPackageGroup(name)),
+            ),
           );
           await writeFile(
             path.join(services, "models.json"),
             JSON.stringify(
               modelPackages(
                 await readFile(path.join(source, "pnpm-lock.yaml"), "utf8"),
-                copied.excluded,
+                modelVersions,
               ),
               null,
               2,
@@ -589,6 +663,8 @@ export async function buildRuntime(
         await readFile(path.join(root, RUNTIME_FILES), "utf8"),
       ).files;
       const report = {
+        profile,
+        optionalPacks: isSlim ? ["voice"] : [],
         files: Object.keys(files).length,
         bytes: Object.values(files).reduce((sum, file) => sum + file.bytes, 0),
         bundles: bundled.files,
@@ -629,6 +705,8 @@ export async function buildRuntime(
         {
           schema: RUNTIME_SCHEMA,
           target,
+          profile,
+          optionalPacks: isSlim ? ["voice"] : [],
           sourceCommit: commit,
           sourceArchiveSha256,
           ...contents,
@@ -649,19 +727,27 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const value = (name) => args[args.indexOf(name) + 1];
   if (!args.includes("--target") || !args.includes("--source"))
     throw new Error(
-      "Usage: build-native-runtime.mjs --target win32-x64 --source ARCHIVE [--shipped-source ARCHIVE] [--output DIR]",
+      "Usage: build-native-runtime.mjs --target win32-x64 --source ARCHIVE [--shipped-source ARCHIVE] [--profile slim|offline-full] [--voice-pack-output DIR] [--output DIR]",
     );
   const hasShipped = args.includes("--shipped-source");
   const shippedArchive = hasShipped ? value("--shipped-source") : undefined;
   if (hasShipped && !shippedArchive)
     throw new Error("--shipped-source requires an archive path");
+  const profile = args.includes("--profile") ? value("--profile") : undefined;
+  const voicePackOutput = args.includes("--voice-pack-output")
+    ? path.resolve(value("--voice-pack-output"))
+    : undefined;
   console.log(
     JSON.stringify(
       await buildRuntime(
         value("--target"),
         value("--source"),
         args.includes("--output") ? path.resolve(value("--output")) : undefined,
-        shippedArchive ? { shippedArchive } : undefined,
+        {
+          ...(shippedArchive ? { shippedArchive } : {}),
+          ...(profile ? { profile } : {}),
+          ...(voicePackOutput ? { voicePackOutput } : {}),
+        },
       ),
       null,
       2,

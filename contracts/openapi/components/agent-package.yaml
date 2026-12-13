@@ -32,6 +32,30 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        redacted_snippet:
+          type: string
+          maxLength: 512
+          description: Safe surrounding line excerpt with the matched secret replaced by [REDACTED].
+    AgentPackageRedactionItem:
+      type: object
+      additionalProperties: false
+      required: [file, line, rule, count]
+      description: Summary of automatic in-memory secret redactions applied during export.
+      properties:
+        file:
+          type: string
+          minLength: 1
+          maxLength: 512
+        line:
+          type: integer
+          minimum: 1
+        rule:
+          type: string
+          minLength: 1
+          maxLength: 120
+        count:
+          type: integer
+          minimum: 1
     AgentPackageStrippedItem:
       type: object
       additionalProperties: false
@@ -67,49 +91,216 @@ components:
           type: string
           minLength: 1
           maxLength: 500
+    AgentPackageAgentType:
+      type: string
+      enum: [general, anotherme]
+      x-enum-varnames:
+        - AgentPackageAgentTypeGeneral
+        - AgentPackageAgentTypeAnotherMe
+    AgentPackageVisibilityScope:
+      type: string
+      enum: [sponsor, workspace]
+      x-enum-varnames:
+        - AgentPackageVisibilityScopeSponsor
+        - AgentPackageVisibilityScopeWorkspace
+    AgentPackageImportAction:
+      type: string
+      enum: [created, merged, overwritten, skipped]
+      x-enum-varnames:
+        - AgentPackageImportActionCreated
+        - AgentPackageImportActionMerged
+        - AgentPackageImportActionOverwritten
+        - AgentPackageImportActionSkipped
+    AgentPackageMultipartBool:
+      type: string
+      enum: ["true", "false"]
+      x-enum-varnames:
+        - AgentPackageMultipartBoolTrue
+        - AgentPackageMultipartBoolFalse
+    AgentPackageConflictPolicy:
+      type: string
+      enum: [rename, skip, overwrite, merge_into_another_me]
+      x-enum-varnames:
+        - AgentPackageConflictPolicyRename
+        - AgentPackageConflictPolicySkip
+        - AgentPackageConflictPolicyOverwrite
+        - AgentPackageConflictPolicyMergeIntoAnotherMe
+      description: >-
+        Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned
+        Agent name or Another Me identity.
+    AgentPackageWorkspaceMergePolicy:
+      type: string
+      enum: [keep_existing, merge, replace]
+      x-enum-varnames:
+        - AgentPackageWorkspaceMergePolicyKeepExisting
+        - AgentPackageWorkspaceMergePolicyMerge
+        - AgentPackageWorkspaceMergePolicyReplace
+      description: >-
+        Merge strategy for workspace-level personal profile, user memory, My Rules, and global
+        settings when the target device already has data.
+    AgentPackageRuntimeResolutionStatus:
+      type: string
+      enum: [resolved, needs_setup]
+      x-enum-varnames:
+        - AgentPackageRuntimeResolutionStatusResolved
+        - AgentPackageRuntimeResolutionStatusNeedsSetup
+    AgentPackageRuntimeResolutionMatchKind:
+      type: string
+      enum:
+        - explicit
+        - exact
+        - same_harness_fallback
+        - cross_harness_fallback
+        - default_available
+        - needs_setup
+      x-enum-varnames:
+        - AgentPackageRuntimeMatchExplicit
+        - AgentPackageRuntimeMatchExact
+        - AgentPackageRuntimeMatchSameHarnessFallback
+        - AgentPackageRuntimeMatchCrossHarnessFallback
+        - AgentPackageRuntimeMatchDefaultAvailable
+        - AgentPackageRuntimeMatchNeedsSetup
+    AgentPackageSuggestedRuntime:
+      type: object
+      additionalProperties: false
+      properties:
+        runtime_type:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 120
+        reasoning_effort:
+          type: string
+          maxLength: 32
     AgentPackageExportRequest:
       type: object
       additionalProperties: false
       properties:
         include_memory:
           type: boolean
-          description: Include curated working memory (MEMORY.md) in the exported archive. Defaults to true.
+          description: Include curated working memory (MEMORY.md, summary, journals, and retired ledger). Defaults to true.
         include_schedules:
           type: boolean
-          description: Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true.
+          description: Include Agent routines in routines.json with every routine forced enabled=false. Defaults to true.
+        include_look_around:
+          type: boolean
+          description: Include Look Around proactive sweep settings forced enabled=false. Defaults to true.
         include_mcp_servers:
           type: boolean
-          description: Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true.
+          description: Include non-secret MCP server descriptors (public HTTP/SSE, stdio templates, local HTTP templates, and allowed_tools). Credentials are always stripped. Defaults to true.
         include_skills:
           type: boolean
-          description: Include explicitly bound Skill packages under skills/<name>/. Defaults to true.
+          description: Include explicitly bound Skill packages (including allowed static binary assets and binding configs) under skills/<name>/. Defaults to true.
         tagline:
           type: string
           maxLength: 140
-          description: Optional v1.1 concise tagline displayed on blind-box preview cards.
+          description: Optional concise tagline displayed on preview cards.
         demo_prompts:
           type: array
           maxItems: 3
-          description: Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials.
+          description: Optional starter prompts (at most 3) shown during 3-turn sandbox trials.
           items:
             type: string
             minLength: 1
             maxLength: 200
+        redact_secrets:
+          type: boolean
+          description: >-
+            When true, automatically replace detected secret values in the in-memory export copy
+            with [REDACTED:<rule>] placeholders instead of blocking with 422, without mutating
+            the live Agent.
+        passphrase:
+          type: string
+          minLength: 8
+          maxLength: 256
+          description: >-
+            Optional personal backup passphrase. When provided, encrypts the exported archive with
+            Argon2id + AES-256-GCM. Encrypted backups cannot enter the 3-turn sandbox preview chat.
+    AgentPackageBundleExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        agent_ids:
+          type: array
+          maxItems: 64
+          description: Specific Sponsor-owned Agent Actor IDs to include in the migration bundle. Ignored when include_all_agents is true.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        include_all_agents:
+          type: boolean
+          description: Export every active Sponsor-owned Agent (including Another Me). Defaults to true when agent_ids is empty.
+        include_memory:
+          type: boolean
+          description: Include full Agent working memory, summaries, and monthly journals. Defaults to true.
+        include_skills:
+          type: boolean
+          description: Include bound Skill packages and metadata. Defaults to true.
+        include_schedules:
+          type: boolean
+          description: Include scheduled and event-triggered Routines (forced enabled=false). Defaults to true.
+        include_look_around:
+          type: boolean
+          description: Include Look Around configs (forced enabled=false). Defaults to true.
+        include_mcp_servers:
+          type: boolean
+          description: Include per-Agent and tenant-shared MCP server descriptors (credentials stripped). Defaults to true.
+        include_personal_profile:
+          type: boolean
+          description: Include L1 Personal Profile and L1 User Memory in workspace/personal_profile.json. Defaults to false.
+        include_my_rules:
+          type: boolean
+          description: Include My Rules (proactive guidelines) in workspace/my_rules.json. Defaults to false.
+        include_account_settings:
+          type: boolean
+          description: Include non-secret Account profile, Voice/TTS settings, System Model Routes, Privacy Router policy/glossary, and optional client_preferences in workspace/account_settings.json. Defaults to false.
+        client_preferences:
+          type: object
+          additionalProperties: true
+          description: Optional client/desktop-local UI preferences JSON (theme, language, interface mode, navigation) packaged verbatim for cross-device restore (max 64 KiB).
+        redact_secrets:
+          type: boolean
+          description: Automatically redact detected secrets in the exported copy with [REDACTED:<rule>] instead of blocking.
+        passphrase:
+          type: string
+          minLength: 8
+          maxLength: 256
+          description: Optional passphrase to encrypt the migration bundle with Argon2id + AES-256-GCM.
     AgentPackageCliExportRequest:
       type: object
       additionalProperties: false
       properties:
         actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
-          description: Optional General Agent Actor ID owned by the calling Agent's Sponsor. Defaults to the calling Agent.
+          description: Optional Agent Actor ID owned by the calling Agent's Sponsor. General Agents may only export themselves.
         include_memory:
           type: boolean
         include_schedules:
+          type: boolean
+        include_look_around:
           type: boolean
         include_mcp_servers:
           type: boolean
         include_skills:
           type: boolean
+        redact_secrets:
+          type: boolean
+        passphrase:
+          type: string
+          minLength: 8
+          maxLength: 256
+        bundle:
+          type: boolean
+          description: Export a full-machine migration bundle (requires Another Me caller authority).
+        include_personal_profile:
+          type: boolean
+          description: Include L1 Personal Profile and User Memory when bundle=true (requires Another Me caller authority).
+        include_my_rules:
+          type: boolean
+          description: Include My Rules when bundle=true (requires Another Me caller authority).
+        include_account_settings:
+          type: boolean
+          description: Include non-secret Account global settings when bundle=true (requires Another Me caller authority).
     AgentPackageBlockedResponse:
       type: object
       additionalProperties: false
@@ -165,6 +356,12 @@ components:
         description:
           type: string
           maxLength: 1000
+        agent_type:
+          $ref: "#/components/schemas/AgentPackageAgentType"
+        visibility_scope:
+          $ref: "#/components/schemas/AgentPackageVisibilityScope"
+        inherit_shared_mcps:
+          type: boolean
         tagline:
           type: string
           maxLength: 140
@@ -178,8 +375,19 @@ components:
         avatar_key:
           type: string
           maxLength: 64
+        has_avatar_image:
+          type: boolean
         has_memory:
           type: boolean
+        has_memory_summary:
+          type: boolean
+        journal_months:
+          type: array
+          maxItems: 120
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
         memory_files:
           type: array
           maxItems: 64
@@ -197,9 +405,13 @@ components:
         schedules_count:
           type: integer
           minimum: 0
+        has_look_around:
+          type: boolean
         mcp_servers_count:
           type: integer
           minimum: 0
+        suggested_runtime:
+          $ref: "#/components/schemas/AgentPackageSuggestedRuntime"
     AgentPackageImportPlan:
       type: object
       additionalProperties: false
@@ -229,6 +441,99 @@ components:
             type: string
             minLength: 1
             maxLength: 80
+    AgentPackageRuntimeResolution:
+      type: object
+      additionalProperties: false
+      required: [status, match_kind]
+      properties:
+        status:
+          $ref: "#/components/schemas/AgentPackageRuntimeResolutionStatus"
+        match_kind:
+          $ref: "#/components/schemas/AgentPackageRuntimeResolutionMatchKind"
+        suggested:
+          $ref: "#/components/schemas/AgentPackageSuggestedRuntime"
+        computer_id:
+          type: string
+          maxLength: 128
+        computer_display_name:
+          type: string
+          maxLength: 200
+        workspace_grant_id:
+          type: string
+          maxLength: 128
+        workspace_grant_label:
+          type: string
+          maxLength: 200
+        runtime_type:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 120
+        reasoning_effort:
+          type: string
+          maxLength: 32
+        reason:
+          type: string
+          maxLength: 500
+    AgentPackageTargetWorkspaceGrant:
+      type: object
+      additionalProperties: false
+      required: [grant_id, label, mode]
+      properties:
+        grant_id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 200
+        mode:
+          type: string
+          maxLength: 64
+    AgentPackageTargetRuntime:
+      type: object
+      additionalProperties: false
+      required: [type, status, models]
+      properties:
+        type:
+          type: string
+          maxLength: 64
+        status:
+          type: string
+          maxLength: 64
+        default_model:
+          type: string
+          maxLength: 120
+        models:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            maxLength: 160
+    AgentPackageTargetComputer:
+      type: object
+      additionalProperties: false
+      required: [computer_id, display_name, status, workspace_grants, runtimes]
+      properties:
+        computer_id:
+          type: string
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 200
+        status:
+          type: string
+          maxLength: 64
+        workspace_grants:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AgentPackageTargetWorkspaceGrant"
+        runtimes:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/AgentPackageTargetRuntime"
     AgentPackageImportedAgent:
       type: object
       additionalProperties: false
@@ -250,9 +555,15 @@ components:
         description:
           type: string
           maxLength: 1000
+        agent_type:
+          $ref: "#/components/schemas/AgentPackageAgentType"
+        action:
+          $ref: "#/components/schemas/AgentPackageImportAction"
         avatar_key:
           type: string
           maxLength: 64
+        has_avatar_image:
+          type: boolean
         direct_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
         memory_imported:
@@ -260,12 +571,192 @@ components:
         skills_imported:
           type: integer
           minimum: 0
+        skills_reused:
+          type: integer
+          minimum: 0
         schedules_imported:
           type: integer
           minimum: 0
+        look_around_imported:
+          type: boolean
         mcp_servers_imported:
           type: integer
           minimum: 0
+    AgentPackageImportAgentItem:
+      type: object
+      additionalProperties: false
+      required:
+        - slug
+        - agent_type
+        - conflict_detected
+        - effective_conflict_policy
+        - runtime_resolution
+        - manifest
+        - plan
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 120
+        agent_type:
+          $ref: "#/components/schemas/AgentPackageAgentType"
+        conflict_detected:
+          type: boolean
+        existing_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        existing_agent_name:
+          type: string
+          maxLength: 120
+        effective_conflict_policy:
+          $ref: "#/components/schemas/AgentPackageConflictPolicy"
+        runtime_resolution:
+          $ref: "#/components/schemas/AgentPackageRuntimeResolution"
+        manifest:
+          $ref: "#/components/schemas/AgentPackageManifestSummary"
+        plan:
+          $ref: "#/components/schemas/AgentPackageImportPlan"
+        imported_agent:
+          $ref: "#/components/schemas/AgentPackageImportedAgent"
+    AgentPackageChecklistCategory:
+      type: string
+      enum:
+        - runtime_mapping
+        - oauth_connector
+        - mcp_credentials
+        - mcp_stdio_review
+        - mcp_local_http
+        - routine_enable
+        - group_routine
+        - look_around_enable
+        - webhook_recreate
+        - external_channel_reconnect
+        - workspace_settings_review
+      x-enum-varnames:
+        - AgentPackageChecklistCategoryRuntimeMapping
+        - AgentPackageChecklistCategoryOAuthConnector
+        - AgentPackageChecklistCategoryMCPCredentials
+        - AgentPackageChecklistCategoryMCPStdioReview
+        - AgentPackageChecklistCategoryMCPLocalHTTP
+        - AgentPackageChecklistCategoryRoutineEnable
+        - AgentPackageChecklistCategoryGroupRoutine
+        - AgentPackageChecklistCategoryLookAroundEnable
+        - AgentPackageChecklistCategoryWebhookRecreate
+        - AgentPackageChecklistCategoryExternalChannelReconnect
+        - AgentPackageChecklistCategoryWorkspaceSettingsReview
+    AgentPackageChecklistSeverity:
+      type: string
+      enum: [action_required, review, info]
+      x-enum-varnames:
+        - AgentPackageChecklistSeverityActionRequired
+        - AgentPackageChecklistSeverityReview
+        - AgentPackageChecklistSeverityInfo
+    AgentPackageChecklistItem:
+      type: object
+      additionalProperties: false
+      required: [category, severity, title, detail]
+      properties:
+        category:
+          $ref: "#/components/schemas/AgentPackageChecklistCategory"
+        severity:
+          $ref: "#/components/schemas/AgentPackageChecklistSeverity"
+        agent_slug:
+          type: string
+          maxLength: 120
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_name:
+          type: string
+          maxLength: 120
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        target_name:
+          type: string
+          maxLength: 200
+        metadata:
+          type: object
+          additionalProperties: true
+    AgentPackageWorkspacePreview:
+      type: object
+      additionalProperties: false
+      required:
+        - has_personal_profile
+        - has_user_memory
+        - has_my_rules
+        - my_rules_count
+        - has_account_profile
+        - has_voice_settings
+        - system_model_routes_count
+        - has_privacy_router
+        - has_client_preferences
+        - shared_mcps_count
+      properties:
+        has_personal_profile:
+          type: boolean
+        has_user_memory:
+          type: boolean
+        has_my_rules:
+          type: boolean
+        my_rules_count:
+          type: integer
+          minimum: 0
+        has_account_profile:
+          type: boolean
+        has_voice_settings:
+          type: boolean
+        system_model_routes_count:
+          type: integer
+          minimum: 0
+        has_privacy_router:
+          type: boolean
+        has_client_preferences:
+          type: boolean
+        shared_mcps_count:
+          type: integer
+          minimum: 0
+    AgentPackageWorkspaceImportResult:
+      type: object
+      additionalProperties: false
+      required: [shared_mcps_imported]
+      properties:
+        personal_profile_action:
+          type: string
+          maxLength: 64
+        user_memory_action:
+          type: string
+          maxLength: 64
+        my_rules_action:
+          type: string
+          maxLength: 64
+        account_profile_action:
+          type: string
+          maxLength: 64
+        voice_settings_action:
+          type: string
+          maxLength: 64
+        system_model_routes_action:
+          type: string
+          maxLength: 64
+        privacy_router_action:
+          type: string
+          maxLength: 64
+        shared_mcps_imported:
+          type: integer
+          minimum: 0
+        client_preferences:
+          type: object
+          additionalProperties: true
+        warnings:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            maxLength: 500
     AgentPackageImportResponse:
       type: object
       additionalProperties: false
@@ -275,6 +766,14 @@ components:
           type: boolean
         blocked:
           type: boolean
+        encrypted:
+          type: boolean
+        package_kind:
+          type: string
+          maxLength: 64
+        schema_version:
+          type: string
+          maxLength: 32
         manifest:
           $ref: "#/components/schemas/AgentPackageManifestSummary"
         plan:
@@ -286,6 +785,30 @@ components:
             $ref: "#/components/schemas/AgentPackageSecretFinding"
         imported_agent:
           $ref: "#/components/schemas/AgentPackageImportedAgent"
+        agents:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AgentPackageImportAgentItem"
+        available_computers:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/AgentPackageTargetComputer"
+        workspace_preview:
+          $ref: "#/components/schemas/AgentPackageWorkspacePreview"
+        workspace_import:
+          $ref: "#/components/schemas/AgentPackageWorkspaceImportResult"
+        post_import_checklist:
+          type: array
+          maxItems: 400
+          items:
+            $ref: "#/components/schemas/AgentPackageChecklistItem"
+        redactions:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackageRedactionItem"
     AgentPackagePublicImportMultipart:
       type: object
       required: [package]
@@ -293,15 +816,19 @@ components:
         package:
           type: string
           format: binary
-          description: Declarative .linger-agent.zip archive to preview or import.
+          description: Declarative .linger-agent.zip archive, v2.0 migration bundle, or encrypted .linger-backup.enc archive.
+        passphrase:
+          type: string
+          maxLength: 256
+          description: Optional decryption passphrase for an Argon2id + AES-256-GCM encrypted backup package.
         name:
           type: string
           maxLength: 120
-          description: Optional Agent display name override.
+          description: Optional Agent display name override for single-Agent imports.
         computer_id:
           type: string
           maxLength: 128
-          description: Optional target Computer ID override for the imported General Agent.
+          description: Optional target Computer ID override for imported Agents.
         workspace_grant_id:
           type: string
           maxLength: 128
@@ -319,17 +846,40 @@ components:
           maxLength: 32
           description: Optional reasoning effort override.
         visibility_scope:
-          type: string
-          enum: [sponsor, tenant]
+          $ref: "#/components/schemas/AgentPackageVisibilityScope"
           description: Optional Agent visibility scope override. Defaults to sponsor.
+        conflict_policy:
+          $ref: "#/components/schemas/AgentPackageConflictPolicy"
+        workspace_merge_policy:
+          $ref: "#/components/schemas/AgentPackageWorkspaceMergePolicy"
         import_memory:
-          type: string
-          enum: ["true", "false"]
-          description: Whether to seed imported working memory when present in the archive. Defaults to true.
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to restore Agent working memory, summary, and monthly journals. Defaults to true.
+        import_skills:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to import/reuse packaged Skills. Defaults to true.
+        import_schedules:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to import direct-room Routines (always disabled by default). Defaults to true.
+        import_look_around:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to import Look Around config (always disabled by default). Defaults to true.
         import_mcp_servers:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to register MCP servers from the archive. Defaults to true.
+        import_personal_profile:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to restore L1 Personal Profile and User Memory from a migration bundle. Defaults to true.
+        import_my_rules:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to restore My Rules from a migration bundle. Defaults to true.
+        import_account_settings:
+          $ref: "#/components/schemas/AgentPackageMultipartBool"
+          description: Whether to restore non-secret Account global settings and return client_preferences from a migration bundle. Defaults to true.
+        agent_overrides_json:
           type: string
-          enum: ["true", "false"]
-          description: Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
+          maxLength: 65536
+          description: Optional JSON array of per-Agent overrides (slug, include, name, conflict_policy, computer_id, workspace_grant_id, runtime_type, model, reasoning_effort, visibility_scope).
     AgentPackageCliImportRequest:
       type: object
       additionalProperties: false
@@ -338,14 +888,23 @@ components:
         archive_base64:
           type: string
           minLength: 4
-          maxLength: 24000000
-          description: Base64-encoded .linger-agent.zip archive bytes.
+          maxLength: 68000000
+          description: Base64-encoded .linger-agent.zip, v2.0 bundle, or encrypted backup bytes.
         dry_run:
           type: boolean
-          description: When true, validate and return the structured import plan without creating an Agent.
+          description: When true, validate and return the structured import plan without creating or mutating Agents.
+        passphrase:
+          type: string
+          maxLength: 256
         name:
           type: string
           maxLength: 120
+        computer_id:
+          type: string
+          maxLength: 128
+        workspace_grant_id:
+          type: string
+          maxLength: 128
         runtime_type:
           type: string
           maxLength: 64
@@ -355,9 +914,25 @@ components:
         reasoning_effort:
           type: string
           maxLength: 32
+        conflict_policy:
+          $ref: "#/components/schemas/AgentPackageConflictPolicy"
+        workspace_merge_policy:
+          $ref: "#/components/schemas/AgentPackageWorkspaceMergePolicy"
         import_memory:
           type: boolean
+        import_skills:
+          type: boolean
+        import_schedules:
+          type: boolean
+        import_look_around:
+          type: boolean
         import_mcp_servers:
+          type: boolean
+        import_personal_profile:
+          type: boolean
+        import_my_rules:
+          type: boolean
+        import_account_settings:
           type: boolean
     AgentPackagePreviewMessageRole:
       type: string
@@ -383,7 +958,7 @@ components:
           type: string
           minLength: 4
           maxLength: 24000000
-          description: Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1).
+          description: Base64-encoded plaintext single-Agent .linger-agent.zip archive bytes (v1.0, v1.1, or v2.0). Encrypted archives and bundles are strictly rejected.
         messages:
           type: array
           minItems: 1

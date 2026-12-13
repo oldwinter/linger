@@ -162,14 +162,37 @@ jobs:
           macos-notary-key-json: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
           macos-self-signed-p12-base64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
           macos-self-signed-password: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+          package-profile: slim
+          emit-offline-full: "true"
           upload-artifacts: "false"
-      - name: Stage intermediate UDBZ DMG for macOS ULMO conversion
-        run: >-
-          mv "$RELEASE_OUT/assets/LingerX-$DESKTOP_VERSION-macos-arm64.dmg"
-          "$RELEASE_OUT/assets/macos-arm64-dmg-udbz.dmg"
+      - name: Stage intermediate UDBZ DMGs for macOS ULMO conversion
+        run: |
+          set -euo pipefail
+          mv "$RELEASE_OUT/assets/LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
+            "$RELEASE_OUT/assets/macos-arm64-dmg-udbz.dmg"
+          mv "$RELEASE_OUT/assets/LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
+            "$RELEASE_OUT/assets/macos-arm64-offline-full-dmg-udbz.dmg"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-voice-darwin-arm64.tar.zst
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-computer-use-darwin-arm64.tar.zst
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -179,14 +202,21 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/macos-arm64-offline-full-dmg-udbz.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
 
-  # Recompress the macOS DMG from UDBZ (bzip2) to ULMO (LZMA) using native
-  # macOS hdiutil while preserving the HFS+ Finder layout and stapled app.
+  # Recompress both macOS DMGs (slim and offline-full) from UDBZ (bzip2) to
+  # ULMO (LZMA) using native macOS hdiutil while preserving the HFS+ Finder
+  # layout and stapled app.
   package-macos-dmg:
     name: package-dmg (darwin-arm64, ULMO)
     needs: [prepare, build]
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -200,7 +230,17 @@ jobs:
           skip-decompress: true
       - uses: actions/download-artifact@v8
         with:
+          name: macos-arm64-offline-full-dmg-udbz.dmg
+          path: ${{ runner.temp }}/dmg-in
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
           name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.gz
+          path: ${{ runner.temp }}/dmg-out
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.zst
           path: ${{ runner.temp }}/dmg-out
           skip-decompress: true
       - name: Install macOS rcodesign when Developer ID signing is configured
@@ -219,7 +259,7 @@ jobs:
           echo "$APPLE_CODESIGN_DARWIN_X64_SHA256  $archive" | shasum -a 256 -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >>"$GITHUB_ENV"
-      - name: Convert DMG to ULMO and sign/notarize
+      - name: Convert DMGs to ULMO and sign/notarize
         env:
           MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
           MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
@@ -229,32 +269,46 @@ jobs:
           umask 077
           keys="$RUNNER_TEMP/signing"
           mkdir -p "$keys" "$RUNNER_TEMP/dmg-out"
-          args=(
-            --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-dmg-udbz.dmg"
-            --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64.dmg"
-          )
+          sign_args=()
           if [ -n "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
             printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -d >"$keys/developer-id.p12"
             printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" >"$keys/developer-id.password"
-            args+=(
+            sign_args+=(
               --rcodesign "${RCODESIGN:?RCODESIGN must be installed for Developer ID signing}"
               --developer-id "$keys/developer-id.p12"
               --developer-id-password "$keys/developer-id.password"
             )
             if [ -n "$MACOS_NOTARY_KEY_JSON" ]; then
               printf '%s' "$MACOS_NOTARY_KEY_JSON" >"$keys/notary.json"
-              args+=(--notary-key "$keys/notary.json")
+              sign_args+=(--notary-key "$keys/notary.json")
             fi
           fi
-          python3 apps/desktop/packaging/mac/package.py "${args[@]}"
+          python3 apps/desktop/packaging/mac/package.py \
+            --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-dmg-udbz.dmg" \
+            --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
+            "${sign_args[@]}"
+          python3 apps/desktop/packaging/mac/package.py \
+            --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-offline-full-dmg-udbz.dmg" \
+            --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
+            "${sign_args[@]}"
           cd "$RUNNER_TEMP/dmg-out"
-          shasum -a 256 "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" > macos-arm64.sha256
+          shasum -a 256 \
+            "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
+            "LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
+            "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" \
+            "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" > macos-arm64.sha256
       - name: Remove signing files
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/dmg-out/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/dmg-out/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64-offline-full.dmg
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -313,6 +367,8 @@ jobs:
           target: linux-x64
           docker-image: ""
           require-macos-signing: "false"
+          package-profile: slim
+          emit-offline-full: "true"
           ghcr-token: ${{ github.token }}
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
 
@@ -361,6 +417,8 @@ jobs:
         with:
           target: win32-x64
           docker-image: wintool
+          package-profile: slim
+          emit-offline-full: "true"
           ghcr-token: ${{ github.token }}
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
           windows-signing-p12-base64: ${{ secrets.WINDOWS_SIGNING_P12_BASE64 }}
@@ -392,6 +450,113 @@ jobs:
           $setup = "candidate\LingerX-$env:DESKTOP_VERSION-windows-x64-setup.exe"
           $digest = (Get-Content -LiteralPath 'candidate\windows-setup.sha256' -Raw).Split(' ')[0]
           scripts/ci/windows-desktop-smoke.ps1 -Setup $setup -ExpectedSha256 $digest
+
+  # Wave 3: build 2-10 MB online bootstrap installers for macOS, Linux, and
+  # Windows, enforce the <= 10 MB hard size gate, and sign/notarize the macOS
+  # installer DMG when Apple signing secrets are configured.
+  build-web-installer:
+    name: build-web-installer (macos, linux, windows)
+    needs: prepare
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      WEB_INSTALLER_OUT: ${{ runner.temp }}/web-installer-out
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: apps/web-installer/go.mod
+          cache: false
+      - name: Build 3-platform web installers and enforce <= 10 MB size gate
+        run: |
+          set -euo pipefail
+          bash apps/web-installer/scripts/build.sh \
+            --version "$RELEASE_VERSION" \
+            --versioned-names \
+            --out "$WEB_INSTALLER_OUT"
+      - name: Install macOS rcodesign when signing credentials are configured
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_SELF_SIGNED_P12_BASE64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_DEVELOPER_ID_P12_BASE64" ] && [ -z "$MACOS_SELF_SIGNED_P12_BASE64" ]; then
+            echo "Skipping macOS rcodesign install: no macOS signing certificate configured."
+            exit 0
+          fi
+          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-apple-darwin"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
+          echo "$APPLE_CODESIGN_DARWIN_X64_SHA256  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >>"$GITHUB_ENV"
+      - name: Sign and notarize macOS Web Installer DMG (when configured)
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+          MACOS_SELF_SIGNED_P12_BASE64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          prefix="LingerX-Installer-$RELEASE_VERSION"
+          args=(
+            --bin "$WEB_INSTALLER_OUT/$prefix-macos-arm64"
+            --out-dmg "$WEB_INSTALLER_OUT/$prefix-macos-arm64.dmg"
+            --version "$RELEASE_VERSION"
+          )
+          if [ -n "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
+            printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -d >"$keys/developer-id.p12"
+            printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" >"$keys/developer-id.password"
+            args+=(
+              --rcodesign "${RCODESIGN:?RCODESIGN must be installed for Developer ID signing}"
+              --developer-id "$keys/developer-id.p12"
+              --developer-id-password "$keys/developer-id.password"
+            )
+            if [ -n "$MACOS_NOTARY_KEY_JSON" ]; then
+              printf '%s' "$MACOS_NOTARY_KEY_JSON" >"$keys/notary.json"
+              args+=(--notary-key "$keys/notary.json")
+            fi
+          elif [ -n "$MACOS_SELF_SIGNED_P12_BASE64" ]; then
+            printf '%s' "$MACOS_SELF_SIGNED_P12_BASE64" | base64 -d >"$keys/self-signed.p12"
+            printf '%s' "$MACOS_SELF_SIGNED_PASSWORD" >"$keys/self-signed.password"
+            args+=(
+              --rcodesign "${RCODESIGN:?RCODESIGN must be installed for self-signed signing}"
+              --self-signed-cert "$keys/self-signed.p12"
+              --self-signed-password "$keys/self-signed.password"
+            )
+          fi
+          python3 apps/web-installer/scripts/sign-macos.py "${args[@]}"
+          hdiutil verify "$WEB_INSTALLER_OUT/$prefix-macos-arm64.dmg"
+          bash apps/web-installer/scripts/size-gate.sh --dir "$WEB_INSTALLER_OUT" --prefix "$prefix"
+      - name: Remove temporary signing files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WEB_INSTALLER_OUT }}/LingerX-Installer-${{ env.RELEASE_VERSION }}-macos-arm64.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WEB_INSTALLER_OUT }}/LingerX-Installer-${{ env.RELEASE_VERSION }}-linux-x64
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WEB_INSTALLER_OUT }}/LingerX-Installer-${{ env.RELEASE_VERSION }}-windows-x64.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
 
   build-android:
     name: build (android-arm64)
@@ -508,22 +673,59 @@ jobs:
             }
           }
           EOF
+          mkdir -p "$RELEASE_OUT/assets" "$RELEASE_OUT/voice-pack"
+          apk="app/build/outputs/apk/release/app-release.apk"
+
+          echo "==> Building slim Android ARM64 APK (on-demand voice pack)..."
           ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             "-PlingerVersionName=${RELEASE_VERSION}" \
+            "-Plinger.bundleVoiceNativeLibs=false" \
+            "-Plinger.voicePackRepo=${RELEASE_REPO}" \
             :app:assembleRelease
-          apk="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$apk" ]; then
-            echo "::error::Expected release APK at mobile/android/$apk"
+            echo "::error::Expected slim release APK at mobile/android/$apk"
             exit 1
           fi
-          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a
+          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-excluded
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-          echo "OK: zipalign -c -P 16 4 passed"
+          echo "OK: slim APK zipalign -c -P 16 4 passed"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
-          mkdir -p "$RELEASE_OUT/assets"
-          cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
+          slim_apk="$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
+          cp "$apk" "$slim_apk"
+
+          echo "==> Packaging signed Android Voice Pack Split APK (arm64-v8a)..."
+          voice_apk_name="LingerX-$RELEASE_VERSION-android-arm64-voice-pack.apk"
+          bash ../scripts/build-android-voice-pack.sh \
+            --variant release \
+            --abi arm64-v8a \
+            --base-apk "$slim_apk" \
+            --out-dir "$RELEASE_OUT/voice-pack" \
+            --apk-filename "$voice_apk_name" \
+            --gradle-init-script "$init_script"
+          cp "$RELEASE_OUT/voice-pack/$voice_apk_name" "$RELEASE_OUT/assets/$voice_apk_name"
+          cp "$RELEASE_OUT/voice-pack/voice-pack-manifest-arm64-v8a.json" \
+            "$RELEASE_OUT/assets/voice-pack-manifest-arm64-v8a.json"
+
+          echo "==> Building offline-full Android ARM64 APK (voice libs bundled)..."
+          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            "-PlingerVersionName=${RELEASE_VERSION}" \
+            "-Plinger.bundleVoiceNativeLibs=true" \
+            "-Plinger.voicePackRepo=${RELEASE_REPO}" \
+            :app:assembleRelease
+          if [ ! -f "$apk" ]; then
+            echo "::error::Expected offline-full release APK at mobile/android/$apk"
+            exit 1
+          fi
+          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-bundled
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          echo "OK: offline-full APK zipalign -c -P 16 4 passed"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64-offline-full.apk"
+
           ls -lh "$RELEASE_OUT/assets"
       - name: Remove temporary Android signing files
         if: always()
@@ -548,6 +750,24 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64-voice-pack.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/voice-pack-manifest-arm64-v8a.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64-offline-full.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
 
   release:
     needs:
@@ -558,6 +778,7 @@ jobs:
         build-linux,
         build-win32,
         windows-smoke,
+        build-web-installer,
         build-android,
       ]
     if: needs.prepare.outputs.publish == 'true'
@@ -576,12 +797,98 @@ jobs:
           skip-decompress: true
       - uses: actions/download-artifact@v8
         with:
+          pattern: LingerX-Installer-${{ needs.prepare.outputs.version }}-*
+          path: release
+          merge-multiple: true
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: voice-pack-manifest-arm64-v8a.json
+          path: release
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
           name: windows-setup.sha256
           path: release
           skip-decompress: true
       - name: Verify the Windows Setup that passed smoke
         working-directory: release
         run: sha256sum -c windows-setup.sha256 && rm windows-setup.sha256
+      - name: Authenticode-sign Windows Web Installer (when configured)
+        env:
+          WINDOWS_SIGNING_P12_BASE64: ${{ secrets.WINDOWS_SIGNING_P12_BASE64 }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$WINDOWS_SIGNING_P12_BASE64" ]; then
+            echo "Skipping Windows Web Installer Authenticode signing: WINDOWS_SIGNING_P12_BASE64 is not set."
+            exit 0
+          fi
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -q &&
+            sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q osslsigncode
+          umask 077
+          keys="$RUNNER_TEMP/win-signing"
+          mkdir -p "$keys"
+          trap 'rm -rf "$keys"' EXIT
+          base64 -d <<<"$WINDOWS_SIGNING_P12_BASE64" >"$keys/authenticode.p12"
+          printf '%s' "$WINDOWS_SIGNING_PASSWORD" >"$keys/authenticode.password"
+          exe="release/LingerX-Installer-$RELEASE_VERSION-windows-x64.exe"
+          osslsigncode sign -pkcs12 "$keys/authenticode.p12" \
+            -readpass "$keys/authenticode.password" \
+            -n "LingerX Installer" -h sha256 -ts http://timestamp.digicert.com \
+            -in "$exe" -out "$exe.signed"
+          mv "$exe.signed" "$exe"
+          bytes="$(wc -c <"$exe" | tr -d ' ')"
+          if [ "$bytes" -gt 10485760 ]; then
+            echo "::error::Signed Windows web installer exceeds 10 MB ceiling ($bytes bytes)"
+            exit 1
+          fi
+      - name: Verify complete release artifact matrix
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$RELEASE_VERSION"
+          expected=(
+            "LingerX-$v-macos-arm64.dmg"
+            "LingerX-$v-macos-arm64-offline-full.dmg"
+            "LingerX-$v-macos-arm64.app.tar.zst"
+            "LingerX-$v-macos-arm64.app.tar.gz"
+            "LingerX-$v-optional-voice-darwin-arm64.tar.zst"
+            "LingerX-$v-optional-computer-use-darwin-arm64.tar.zst"
+            "LingerX-$v-linux-x64.tar.zst"
+            "LingerX-$v-linux-x64.tar.gz"
+            "LingerX-$v-linux-x64-offline-full.tar.zst"
+            "LingerX-$v-optional-voice-linux-x64.tar.zst"
+            "LingerX-$v-optional-computer-use-linux-x64.tar.zst"
+            "LingerX-$v-windows-x64-setup.exe"
+            "LingerX-$v-windows-x64-portable.zip"
+            "LingerX-$v-windows-x64-offline-full-setup.exe"
+            "LingerX-$v-optional-voice-win32-x64.tar.zst"
+            "LingerX-$v-optional-computer-use-win32-x64.tar.zst"
+            "LingerX-$v-optional-windows-shell-win32-x64.tar.zst"
+            "LingerX-Installer-$v-macos-arm64.dmg"
+            "LingerX-Installer-$v-linux-x64"
+            "LingerX-Installer-$v-windows-x64.exe"
+            "LingerX-$v-android-arm64.apk"
+            "LingerX-$v-android-arm64-voice-pack.apk"
+            "voice-pack-manifest-arm64-v8a.json"
+            "LingerX-$v-android-arm64-offline-full.apk"
+          )
+          missing=()
+          for file in "${expected[@]}"; do
+            if [ ! -s "release/$file" ]; then
+              missing+=("$file")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Release staging directory is missing required deliverables: ${missing[*]}"
+            exit 1
+          fi
+          ls -lh release/
       - name: Sign the Desktop update manifest
         env:
           DESKTOP_UPDATE_KEY_PEM: ${{ secrets.DESKTOP_UPDATE_KEY_PEM }}
@@ -620,6 +927,7 @@ jobs:
           prune_run_artifacts() {
             local target_run_id="$1"
             local match_prefix="${2:-}"
+            local installer_prefix="${3:-}"
             local deleted=0
             local artifact_id
             while IFS= read -r artifact_id; do
@@ -633,7 +941,7 @@ jobs:
               (
                 timeout 30s gh api --paginate \
                   "repos/$GITHUB_REPOSITORY/actions/runs/$target_run_id/artifacts?per_page=100" \
-                  | jq -r --arg prefix "$match_prefix" '
+                  | jq -r --arg prefix "$match_prefix" --arg inst "$installer_prefix" '
                       .artifacts[]?
                       | select(
                           .expired == false
@@ -643,6 +951,9 @@ jobs:
                             or (.name | startswith($prefix + "linux-"))
                             or (.name | startswith($prefix + "windows-"))
                             or (.name | startswith($prefix + "android-"))
+                            or (.name | startswith($prefix + "optional-"))
+                            or ($inst != "" and (.name | startswith($inst)))
+                            or (.name | startswith("voice-pack-manifest-"))
                           )
                         )
                       | .id
@@ -690,7 +1001,7 @@ jobs:
             case "$pruned_runs" in
               *" $prior_run_id "*) continue ;;
             esac
-            prune_run_artifacts "$prior_run_id" "LingerX-${RELEASE_VERSION}-"
+            prune_run_artifacts "$prior_run_id" "LingerX-${RELEASE_VERSION}-" "LingerX-Installer-${RELEASE_VERSION}-"
           done < <(
             (
               timeout 30s gh api -X GET \

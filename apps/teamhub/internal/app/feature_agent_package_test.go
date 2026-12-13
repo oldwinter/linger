@@ -43,6 +43,9 @@ func TestPublicBlockedResponseNeverLeaksSecretValues(t *testing.T) {
 	if bytes.Contains(encoded, []byte(synthetic)) {
 		t.Fatalf("blocked response JSON leaked secret value")
 	}
+	if len(resp.Findings) == 0 || resp.Findings[0].RedactedSnippet == nil || !strings.Contains(*resp.Findings[0].RedactedSnippet, "[REDACTED]") {
+		t.Fatalf("expected safe redacted_snippet in finding: %+v", resp.Findings)
+	}
 }
 
 func TestParsePublicAgentPackageMultipartOptions(t *testing.T) {
@@ -71,6 +74,11 @@ func TestParsePublicAgentPackageMultipartOptions(t *testing.T) {
 	_ = writer.WriteField("model", "claude-sonnet-4-5")
 	_ = writer.WriteField("import_memory", "false")
 	_ = writer.WriteField("import_mcp_servers", "true")
+	_ = writer.WriteField("conflict_policy", "overwrite")
+	_ = writer.WriteField("workspace_merge_policy", "replace")
+	_ = writer.WriteField("visibility_scope", "workspace")
+	_ = writer.WriteField("import_personal_profile", "false")
+	_ = writer.WriteField("agent_overrides_json", `[{"slug":"audit-bot","name":"Override Bot","conflict_policy":"rename"}]`)
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -81,14 +89,17 @@ func TestParsePublicAgentPackageMultipartOptions(t *testing.T) {
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	c.Request = req
 
-	archiveBytes, opts, err := parsePublicAgentPackageMultipart(c, agentpackage.DefaultLimits(), true)
+	archiveBytes, opts, err := parsePublicAgentPackageMultipart(c, agentpackage.DefaultBundleLimits(), true)
 	if err != nil {
 		t.Fatalf("parsePublicAgentPackageMultipart failed: %v", err)
 	}
 	if !bytes.Equal(archiveBytes, res.Archive) {
 		t.Fatalf("archive bytes mismatch")
 	}
-	if !opts.DryRun || opts.NameOverride != "Imported Audit Bot" || opts.RuntimeType != "claude" || opts.Model != "claude-sonnet-4-5" || opts.ImportMemory || !opts.ImportMCPServers {
+	if !opts.DryRun || opts.NameOverride != "Imported Audit Bot" || opts.RuntimeType != "claude" || opts.Model != "claude-sonnet-4-5" ||
+		opts.ImportMemory || !opts.ImportMCPServers || opts.ConflictPolicy != "overwrite" || opts.WorkspaceMergePolicy != "replace" ||
+		opts.VisibilityScope != "workspace" || opts.ImportPersonalProfile || !opts.ImportSkills || !opts.ImportSchedules || !opts.ImportLookAround ||
+		len(opts.AgentOverrides) != 1 || opts.AgentOverrides[0].Name != "Override Bot" {
 		t.Fatalf("unexpected parsed options: %+v", opts)
 	}
 }
@@ -175,12 +186,14 @@ func TestImportAgentCliPackageAuthorizesBeforeDecodingBody(t *testing.T) {
 }
 
 type stubAgentPackageService struct {
-	exportCalls   []string
-	importCalls   int
-	exportResult  agentpackage.ExportResult
-	exportErr     error
-	importOutcome agentpackage.ImportOutcome
-	importErr     error
+	exportCalls       []string
+	bundleExportCalls []agentpackage.BundleExportOptions
+	importCalls       int
+	lastImportOpts    agentpackage.ImportOptions
+	exportResult      agentpackage.ExportResult
+	exportErr         error
+	importOutcome     agentpackage.ImportOutcome
+	importErr         error
 }
 
 func (s *stubAgentPackageService) ExportForSponsor(_ context.Context, _, _, agentActorID string, _ agentpackage.ExportOptions) (agentpackage.ExportResult, error) {
@@ -188,8 +201,14 @@ func (s *stubAgentPackageService) ExportForSponsor(_ context.Context, _, _, agen
 	return s.exportResult, s.exportErr
 }
 
-func (s *stubAgentPackageService) ImportForSponsor(_ context.Context, _, _ string, _ []byte, _ agentpackage.ImportOptions) (agentpackage.ImportOutcome, error) {
+func (s *stubAgentPackageService) ExportBundleForSponsor(_ context.Context, _, _ string, opts agentpackage.BundleExportOptions) (agentpackage.ExportResult, error) {
+	s.bundleExportCalls = append(s.bundleExportCalls, opts)
+	return s.exportResult, s.exportErr
+}
+
+func (s *stubAgentPackageService) ImportForSponsor(_ context.Context, _, _ string, _ []byte, opts agentpackage.ImportOptions) (agentpackage.ImportOutcome, error) {
 	s.importCalls++
+	s.lastImportOpts = opts
 	return s.importOutcome, s.importErr
 }
 
@@ -382,6 +401,60 @@ func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *te
 		}
 		if len(pkgSvc.exportCalls) != 0 {
 			t.Fatalf("failed attribution check must not call ExportForSponsor")
+		}
+	})
+
+	t.Run("restricts CLI bundle export to Another Me and maps passphrase errors to 422", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: auth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+		// General agent must be rejected with 403 for bundle=true.
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{"bundle":true,"include_personal_profile":true}`))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+		application.exportAgentCliPackage(c)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("general bundle export status=%d want 403 body=%s", rec.Code, rec.Body.String())
+		}
+		if len(pkgSvc.bundleExportCalls) != 0 {
+			t.Fatalf("general agent must not invoke ExportBundleForSponsor")
+		}
+
+		// Another Me succeeds with bundle=true + workspace flags.
+		anotherMeAuth := auth
+		pCopy := *auth.Principal
+		pCopy.AgentType = "anotherme"
+		anotherMeAuth.Principal = &pCopy
+		application.agentAuth = stubConnectorAuthorizer{auth: anotherMeAuth}
+		rec = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(rec)
+		req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{"bundle":true,"include_personal_profile":true,"include_my_rules":true,"include_account_settings":true,"redact_secrets":true}`))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+		application.exportAgentCliPackage(c)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("anotherme bundle export status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		if len(pkgSvc.bundleExportCalls) != 1 || !pkgSvc.bundleExportCalls[0].IncludePersonalProfile || !pkgSvc.bundleExportCalls[0].IncludeMyRules || !pkgSvc.bundleExportCalls[0].IncludeAccountSettings || !pkgSvc.bundleExportCalls[0].RedactSecrets {
+			t.Fatalf("unexpected bundle export opts: %+v", pkgSvc.bundleExportCalls)
+		}
+
+		// Passphrase required maps to 422 passphrase_required.
+		pkgSvc.importErr = agentpackage.ErrPassphraseRequired
+		importBody := `{"archive_base64":"` + base64.StdEncoding.EncodeToString(built.Archive) + `","dry_run":true}`
+		rec = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(rec)
+		req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(importBody))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+		application.importAgentCliPackage(c)
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"passphrase_required"`) {
+			t.Fatalf("passphrase required status=%d body=%s", rec.Code, rec.Body.String())
 		}
 	})
 }

@@ -181,6 +181,8 @@
         "LINGER_HEALTH_GATE_TIMEOUT_MS",
         "LINGER_NO_FOCUS",
         "LINGER_NODE",
+        "LINGER_OPTIONAL_PACKS_DIR",
+        "LINGER_PACKAGE_PROFILE",
         "LINGER_PG_DUMP_BIN",
         "LINGER_PG_RESTORE_BIN",
         "LINGER_PSQL_BIN",
@@ -322,6 +324,17 @@
         "LOCALMODELS_STATE_DIR",
         "OMLX_BASE_URL",
         "OMLX_RUNTIME_DESCRIPTOR_FILE"
+      ]
+    },
+    "enterprise": {
+      "owner": "docs",
+      "description": "Advanced on-premises enterprise license verification, clock-rollback detection, deployment binding, and audit retention overrides read by TeamHub (internal/config/enterprise.go). Defaults apply in personal and standard enterprise deployments, so they are not listed in .env.example.",
+      "names": [
+        "TEAMHUB_ENTERPRISE_AUDIT_RETENTION_DAYS",
+        "TEAMHUB_ENTERPRISE_CLOCK_ROLLBACK_THRESHOLD",
+        "TEAMHUB_ENTERPRISE_DEPLOYMENT_FINGERPRINT",
+        "TEAMHUB_ENTERPRISE_LICENSE_GRACE_DAYS",
+        "TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY"
       ]
     }
   }

@@ -499,6 +499,11 @@ export function createAppRoutes(
           path: "goals",
         },
         {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("evolution-atlas"),
+          path: "evolution",
+        },
+        {
           path: "apps/webhooks",
           loader: ({ params }) =>
             redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
@@ -1028,6 +1033,7 @@ function createSettingsRoute(): RouteObject {
     children: [
       { index: true, loader: openGeneral },
       { lazy: lazySettingsRoute("general"), path: "general" },
+      { lazy: lazySettingsRoute("data"), path: "data" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },

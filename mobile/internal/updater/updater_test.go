@@ -173,6 +173,40 @@ invalidshort  LingerX-bad.apk
 	if m := MatchAPKAsset(univ, []string{"x86"}, true); m == nil || m.Name != "LingerX-0.3.1-android-universal.apk" {
 		t.Fatalf("universal match = %+v", m)
 	}
+	// Companion voice-pack split APKs must never be selected as a base app update.
+	withVoicePack := []ReleaseAsset{
+		{Name: "lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.5.1-android-arm64-v8a.apk", DownloadURL: "https://example.com/base.apk", Size: 10700000},
+	}
+	if m := MatchAPKAsset(withVoicePack, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.5.1-android-arm64-v8a.apk" {
+		t.Fatalf("match with voice-pack split present = %+v, want base APK", m)
+	}
+	onlyVoicePack := []ReleaseAsset{
+		{Name: "lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+	}
+	if m := MatchAPKAsset(onlyVoicePack, []string{"arm64-v8a"}, true); m != nil {
+		t.Fatalf("expected nil when only a voice-pack split APK exists, got %+v", m)
+	}
+	// Release v0.6.0 ships slim, voice-pack split, and offline-full APKs together;
+	// ASCII sorting puts -offline-full before .apk, so MatchAPKAsset must prefer slim.
+	v060Assets := []ReleaseAsset{
+		{Name: "LingerX-0.6.0-android-arm64-offline-full.apk", DownloadURL: "https://example.com/full.apk", Size: 17500000},
+		{Name: "LingerX-0.6.0-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.6.0-android-arm64.apk", DownloadURL: "https://example.com/slim.apk", Size: 10800000},
+	}
+	if m := MatchAPKAsset(v060Assets, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.6.0-android-arm64.apk" {
+		t.Fatalf("v0.6.0 strictABI match = %+v, want slim LingerX-0.6.0-android-arm64.apk", m)
+	}
+	if m := MatchAPKAsset(v060Assets, nil, false); m == nil || m.Name != "LingerX-0.6.0-android-arm64.apk" {
+		t.Fatalf("v0.6.0 non-Android match = %+v, want slim LingerX-0.6.0-android-arm64.apk", m)
+	}
+	onlyOfflineFull := []ReleaseAsset{
+		{Name: "LingerX-0.6.0-android-arm64-offline-full.apk", DownloadURL: "https://example.com/full.apk", Size: 17500000},
+		{Name: "LingerX-0.6.0-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+	}
+	if m := MatchAPKAsset(onlyOfflineFull, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.6.0-android-arm64-offline-full.apk" {
+		t.Fatalf("offline-full fallback match = %+v, want LingerX-0.6.0-android-arm64-offline-full.apk", m)
+	}
 }
 
 func TestManagerCheckETag304DownloadVerifyAndInstallFlow(t *testing.T) {

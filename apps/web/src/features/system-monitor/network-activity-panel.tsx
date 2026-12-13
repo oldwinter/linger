@@ -17,6 +17,7 @@ import {
 import { Flow, flowColor, Timeline } from "./network-activity-flow";
 import { Approval, label, Transfer } from "./network-activity-shared";
 import { networkMessages as m } from "./network-activity.messages";
+import { OptionalPacksAuditSection } from "./optional-packs-audit-section";
 
 function clock(at: number) {
   return new Date(at).toLocaleTimeString(formatLocale(), { hour12: false });
@@ -260,6 +261,7 @@ export default function NetworkActivityPanel({
           )}
         </div>
       </section>
+      <OptionalPacksAuditSection local={local} />
       <section className="space-y-2 rounded-xl border border-border bg-card p-4">
         <h2 className="text-sm font-medium">{t(m.coverage)}</h2>
         {server && (

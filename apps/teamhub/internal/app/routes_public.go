@@ -10,7 +10,7 @@ import (
 func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
-	return []contractRoute{
+	routes := []contractRoute{
 		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
@@ -219,6 +219,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/agents/:agentId/skill-bindings/:skillId", nil, session, a.putAgentSkillBinding),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/skill-packages", httpapi.UploadAgentSkillPackageParams{}, session, a.uploadAgentSkillPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/export-package", nil, session, a.exportTenantAgentPackage),
+		route(http.MethodPost, "/v0/tenants/:tenantId/agent-packages/export-bundle", nil, session, a.exportTenantAgentBundle),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/import-package", httpapi.ImportTenantAgentPackageParams{}, session, a.importTenantAgentPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/package-preview-chat", nil, session, a.previewChatTenantAgentPackage),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/mcp-servers", nil, session, a.listAgentMcpServers),
@@ -523,4 +524,5 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId/spawn-work-item", nil, session, a.spawnPersonalGoalWorkItem),
 	}
+	return append(routes, a.enterpriseRoutes()...)
 }
