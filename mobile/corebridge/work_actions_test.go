@@ -624,6 +624,19 @@ func TestWorkActionsDemoMode(t *testing.T) {
 	if !listed.Demo || len(listed.Items) < 3 {
 		t.Fatalf("expected demo work items, got %+v", listed)
 	}
+	var demoIssue102 *api.WorkItem
+	for i := range listed.Items {
+		if listed.Items[i].ID == "wi_demo_2" {
+			demoIssue102 = &listed.Items[i]
+			break
+		}
+	}
+	if demoIssue102 == nil {
+		t.Fatalf("expected demo issue wi_demo_2 in listed items")
+	}
+	if !strings.Contains(demoIssue102.Description, "Automations") || strings.Contains(demoIssue102.Description, "Routines") {
+		t.Fatalf("expected demo issue wi_demo_2 description to use Automations copy, got %q", demoIssue102.Description)
+	}
 
 	detail := dispatchWorkTestAction[WorkItemDetailDTO](t, rt, "work.detail", map[string]any{
 		"work_item_id": "wi_demo_1",

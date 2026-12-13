@@ -2326,7 +2326,7 @@ func newWorkDemoData(d *demoState) *workDemoData {
 			Number:       102,
 			Kind:         "issue",
 			Title:        "Audit light and dark warm-paper contrast on Work sheets",
-			Description:  "Verify 0.5dp inset hairlines and AA ink contrast across Issues, Routines, and Pocket Notes.",
+			Description:  "Verify 0.5dp inset hairlines and AA ink contrast across Issues, Automations, and Pocket Notes.",
 			State:        "open",
 			Priority:     "medium",
 			Version:      1,

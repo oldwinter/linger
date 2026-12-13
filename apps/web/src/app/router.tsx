@@ -486,6 +486,10 @@ export function createAppRoutes(
           path: "routines",
         },
         {
+          element: <LegacyRoutinesRedirect />,
+          path: "routines/*",
+        },
+        {
           ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("briefing"),
           path: "briefing",
