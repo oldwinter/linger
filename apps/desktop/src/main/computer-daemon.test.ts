@@ -938,29 +938,6 @@ describe("ComputerDaemonModule", () => {
     await daemon.stop();
   });
 
-  it("merges LINGER_OPTIONAL_PACKS_DIR via refreshRuntimeEnvironment and restarts when idle (#1062)", async () => {
-    const { daemon, ctx, children } = setup();
-    await daemon.start(ctx);
-    const first = children[0]!;
-    first.status("connected", 1);
-
-    daemon.refreshRuntimeEnvironment({
-      LINGER_OPTIONAL_PACKS_DIR: "/tmp/linger-packs",
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    // Still running 1 active operation -> must defer restart until idle.
-    expect(children).toHaveLength(1);
-
-    first.status("connected", 0);
-    await vi.waitFor(() => {
-      expect(children).toHaveLength(2);
-    });
-    expect(children[1]?.env.LINGER_OPTIONAL_PACKS_DIR).toBe(
-      "/tmp/linger-packs",
-    );
-    await daemon.stop();
-  });
-
   it("recovers from a hung daemon whose onExit never fires after SIGKILL via the hard kill fallback timeout and keeps #restart() unblocked", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {

@@ -543,6 +543,7 @@ export function reloadDaemonBinaryForRelease(options: {
   readonly isPackaged: boolean;
   readonly resourcesPath: string;
   readonly execPath: string;
+  readonly runtimeRefs?: Readonly<Partial<StagedRuntimeEnvRefs>>;
   readonly optionalPacksDir?: string;
   readonly bundledExtensionsDir?: string;
   readonly isValidSemver: (value: string) => boolean;
@@ -562,6 +563,10 @@ export function reloadDaemonBinaryForRelease(options: {
           : "linger-computer-daemon",
       );
   if (!isShell && !existsSync(daemonPath)) return;
+  const optionalPacksDir =
+    options.optionalPacksDir ?? options.runtimeRefs?.optionalPacksDir;
+  const bundledExtensionsDir =
+    options.bundledExtensionsDir ?? options.runtimeRefs?.bundledExtensionsDir;
   reloadDaemonBinaryWithRuntime({
     daemon: options.daemon,
     daemonPath,
@@ -575,12 +580,8 @@ export function reloadDaemonBinaryForRelease(options: {
     ...(options.stagedRuntime.windowsRuntimeDir
       ? { windowsRuntimeDir: options.stagedRuntime.windowsRuntimeDir }
       : {}),
-    ...(options.optionalPacksDir
-      ? { optionalPacksDir: options.optionalPacksDir }
-      : {}),
-    ...(options.bundledExtensionsDir
-      ? { bundledExtensionsDir: options.bundledExtensionsDir }
-      : {}),
+    ...(optionalPacksDir ? { optionalPacksDir } : {}),
+    ...(bundledExtensionsDir ? { bundledExtensionsDir } : {}),
     storeHome: options.storeHome,
     userData: options.userData,
     appVersion: options.release.appVersion,
@@ -601,6 +602,7 @@ export function reloadDaemonBinaryWithRuntime(options: {
   readonly toolsDir?: string;
   readonly stagedNodePath?: string;
   readonly windowsRuntimeDir?: string;
+  readonly runtimeRefs?: Readonly<Partial<StagedRuntimeEnvRefs>>;
   readonly optionalPacksDir?: string;
   readonly bundledExtensionsDir?: string;
   readonly storeHome: string;
@@ -621,6 +623,10 @@ export function reloadDaemonBinaryWithRuntime(options: {
     options.stagedNodePath ?? options.stagedRuntime?.stagedNodePath;
   const windowsRuntimeDir =
     options.windowsRuntimeDir ?? options.stagedRuntime?.windowsRuntimeDir;
+  const optionalPacksDir =
+    options.optionalPacksDir ?? options.runtimeRefs?.optionalPacksDir;
+  const bundledExtensionsDir =
+    options.bundledExtensionsDir ?? options.runtimeRefs?.bundledExtensionsDir;
   if (!daemonPath || !teamhubCliDirectory || !toolsDir) return;
   const toolsNode = resolveToolsNodePath({
     home: options.storeHome,
@@ -658,12 +664,11 @@ export function reloadDaemonBinaryWithRuntime(options: {
       ...(windowsRuntimeDir && existsSync(windowsRuntimeDir)
         ? { LINGER_WINDOWS_RUNTIME_DIR: windowsRuntimeDir }
         : {}),
-      ...(options.optionalPacksDir
-        ? { LINGER_OPTIONAL_PACKS_DIR: options.optionalPacksDir }
+      ...(optionalPacksDir
+        ? { LINGER_OPTIONAL_PACKS_DIR: optionalPacksDir }
         : {}),
-      ...(options.bundledExtensionsDir &&
-      existsSync(options.bundledExtensionsDir)
-        ? { LINGER_INSTALL_EXTENSIONS_DIR: options.bundledExtensionsDir }
+      ...(bundledExtensionsDir && existsSync(bundledExtensionsDir)
+        ? { LINGER_INSTALL_EXTENSIONS_DIR: bundledExtensionsDir }
         : {}),
     },
     whenIdle: false,

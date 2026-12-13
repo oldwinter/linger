@@ -47,10 +47,7 @@ import {
   spawnDaemon,
 } from "./computer-daemon.js";
 import {
-  allowLoopbackUpdateFeed,
-  configuredUpdateChannel,
   configuredUpdateFeedUrl,
-  configuredUpdateMirrorUrl,
   openConfig,
   type UnreadableConfig,
 } from "./config.js";
@@ -120,7 +117,7 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
-import { createDesktopOptionalPacks } from "./optional-packs/index.js";
+import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
@@ -147,10 +144,6 @@ import type {
   BundleModuleId,
   LocalReleaseDescriptor,
 } from "@linger/local-installation/release-descriptor";
-import {
-  DEFAULT_FEED_URL,
-  resolveDesktopReleaseChannel,
-} from "./update-manifest.js";
 import {
   inspectMacAppSigning,
   UpdaterModule,
@@ -648,98 +641,19 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     !app.isPackaged && process.env.LINGER_UPDATE_PUBLIC_KEY_FILE
       ? readFileSync(process.env.LINGER_UPDATE_PUBLIC_KEY_FILE, "utf8")
       : undefined;
-  const defaultOptionalPacksRoot = path.join(home, "optional-packs");
-  const optionalPacks = createDesktopOptionalPacks(
-    app.isPackaged,
-    updateFetch,
-    {
-      homeDir: os.homedir(),
-      resourcesPath: process.resourcesPath ?? "",
-      packsRoot: defaultOptionalPacksRoot,
-      ...(bundlePublicKey ? { publicKeyPem: bundlePublicKey } : {}),
-      resolveFeed: () => {
-        const cfg = config.get();
-        return {
-          feedUrl: configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL,
-          channel: resolveDesktopReleaseChannel(configuredUpdateChannel(cfg)),
-          mirrorUrl: configuredUpdateMirrorUrl(cfg),
-          allowLoopback: allowLoopbackUpdateFeed(),
-        };
-      },
-      onPackInstalled: async (packId, installDir) => {
-        const packsRoot = optionalPacks.manager.packsRoot;
-        effectiveRuntimeRefs.optionalPacksDir = packsRoot;
-        if (optionalPacks.bundledExtensionsDir) {
-          effectiveRuntimeRefs.bundledExtensionsDir =
-            optionalPacks.bundledExtensionsDir;
-        }
-        log.info("optional_packs.installed_runtime_refresh", {
-          pack_id: packId,
-          install_dir: installDir,
-          packs_root: packsRoot,
-        });
-        if (packId === "computer-use" || packId === "windows-shell") {
-          if (
-            packId === "computer-use" &&
-            !existsSync(effectiveRuntimeRefs.computerToolsDir) &&
-            existsSync(path.join(installDir, "manifest.json"))
-          ) {
-            effectiveRuntimeRefs.computerToolsDir = installDir;
-          }
-          daemonRef.current?.refreshRuntimeEnvironment(
-            {
-              LINGER_OPTIONAL_PACKS_DIR: packsRoot,
-              ...(optionalPacks.bundledExtensionsDir &&
-              existsSync(optionalPacks.bundledExtensionsDir)
-                ? {
-                    LINGER_INSTALL_EXTENSIONS_DIR:
-                      optionalPacks.bundledExtensionsDir,
-                  }
-                : {}),
-              ...(existsSync(effectiveRuntimeRefs.computerToolsDir)
-                ? {
-                    LINGER_COMPUTER_TOOLS_DIR:
-                      effectiveRuntimeRefs.computerToolsDir,
-                  }
-                : {}),
-            },
-            { whenIdle: true },
-          );
-          return;
-        }
-        if (
-          packId === "voice" &&
-          (await localServer.hasLocalInstance().catch(() => false))
-        ) {
-          const current = await bundleStoreRef.current
-            ?.readCurrent()
-            .catch(() => undefined);
-          await localServer
-            .switchRelease(current?.appVersion ?? "baseline", {
-              services: ["node-services"],
-            })
-            .catch((error: unknown) => {
-              log.warn("optional_packs.voice_service_refresh_failed", {
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-        }
-      },
-    },
-  );
-  effectiveRuntimeRefs.optionalPacksDir = optionalPacks.manager.packsRoot;
-  if (optionalPacks.bundledExtensionsDir) {
-    effectiveRuntimeRefs.bundledExtensionsDir =
-      optionalPacks.bundledExtensionsDir;
-  }
-  const installedComputerUseDir =
-    optionalPacks.manager.packInstallDir("computer-use");
-  const resolvedComputerToolsDir =
-    existsSync(effectiveComputerToolsDir) ||
-    !existsSync(path.join(installedComputerUseDir, "manifest.json"))
-      ? effectiveComputerToolsDir
-      : installedComputerUseDir;
-  effectiveRuntimeRefs.computerToolsDir = resolvedComputerToolsDir;
+  const optionalPacks = createDesktopOptionalPacksRuntime({
+    isPackaged: app.isPackaged,
+    fetch: updateFetch,
+    home,
+    resourcesPath: process.resourcesPath ?? "",
+    ...(bundlePublicKey ? { publicKeyPem: bundlePublicKey } : {}),
+    getConfig: () => config.get(),
+    effectiveRuntimeRefs,
+    getDaemon: () => daemonRef.current,
+    localServer,
+    bundleStoreRef,
+    log,
+  });
   const daemon = new ComputerDaemonModule({
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
@@ -761,13 +675,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     defaultDisplayName,
     env: daemonEnv(
       loginShell,
-      initialDaemon.toolsNodePath,
+      effectiveRuntimeRefs,
       initialDaemon.appVersion || shellVersion,
-      resolvedComputerToolsDir,
       initialCliNodePath,
-      stagedRuntime.windowsRuntimeDir,
-      optionalPacks.manager.packsRoot,
-      optionalPacks.bundledExtensionsDir,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
@@ -895,10 +805,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         isPackaged: app.isPackaged,
         resourcesPath: process.resourcesPath,
         execPath: process.execPath,
-        optionalPacksDir: optionalPacks.manager.packsRoot,
-        ...(optionalPacks.bundledExtensionsDir
-          ? { bundledExtensionsDir: optionalPacks.bundledExtensionsDir }
-          : {}),
+        runtimeRefs: effectiveRuntimeRefs,
         isValidSemver,
       });
     }
@@ -1013,10 +920,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           isPackaged: app.isPackaged,
           resourcesPath: process.resourcesPath,
           execPath: process.execPath,
-          optionalPacksDir: optionalPacks.manager.packsRoot,
-          ...(optionalPacks.bundledExtensionsDir
-            ? { bundledExtensionsDir: optionalPacks.bundledExtensionsDir }
-            : {}),
+          runtimeRefs: effectiveRuntimeRefs,
           isValidSemver,
         });
       }
@@ -1686,13 +1590,9 @@ async function inspectEnv(
 // daemon keeps LINGER_* from runtimes.
 async function daemonEnv(
   loginShell: Promise<Record<string, string> | undefined>,
-  toolsNodePath?: string,
+  runtimeRefs: Readonly<StagedRuntimeEnvRefs>,
   appVersion?: string,
-  toolsDirOverride?: string,
   cliNodePath?: string,
-  windowsRuntimeDir?: string,
-  optionalPacksDir?: string,
-  bundledExtensionsDir?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1712,14 +1612,9 @@ async function daemonEnv(
     env.LINGER_APP_VERSION = appVersion;
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
   if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
-  if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
-  const toolsDir = toolsDirOverride ?? computerToolsDirectory();
-  if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
-  if (windowsRuntimeDir && existsSync(windowsRuntimeDir))
-    env.LINGER_WINDOWS_RUNTIME_DIR = windowsRuntimeDir;
-  if (optionalPacksDir) env.LINGER_OPTIONAL_PACKS_DIR = optionalPacksDir;
-  if (bundledExtensionsDir && existsSync(bundledExtensionsDir))
-    env.LINGER_INSTALL_EXTENSIONS_DIR = bundledExtensionsDir;
+  Object.assign(env, buildStagedRuntimeEnv(runtimeRefs));
+  if (runtimeRefs.optionalPacksDir)
+    env.LINGER_OPTIONAL_PACKS_DIR = runtimeRefs.optionalPacksDir;
   return env;
 }
 

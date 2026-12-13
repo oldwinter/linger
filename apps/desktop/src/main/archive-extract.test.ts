@@ -274,6 +274,80 @@ describe("archive-extract", () => {
     expect(existsSync(path.join(staging, "hop"))).toBe(false);
   });
 
+  it("rejects hardlink-to-symlink, case-variant symlink chains, and conflicting symlink listings in validateTarListing (#1094)", () => {
+    const dest = path.join(tempDirectory(), "stage");
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/",
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/a/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/a/up -> ../..",
+          "hrw-r--r-- 0 user staff 0 Dec 5 04:00 escape_alias link to sub/a/up",
+          "-rw-r--r-- 0 user staff 5 Dec 5 04:00 escape_alias/written.txt",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/hardlink cannot target a symlink/i);
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/",
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/a/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 sub/a/up -> ../..",
+          "hrw-r--r-- 0 user staff 0 Dec 5 04:00 escape_alias link to SUB/a/up",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/hardlink cannot target a symlink/i);
+    expect(() =>
+      validateTarListing(
+        "hrw-r--r-- 0 user staff 0 Dec 5 04:00 alias link to undeclared.txt",
+        dest,
+      ),
+    ).toThrow(/previously declared regular file/i);
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 dir1/",
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 dir1/dir2/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 dir1/dir2/up -> ../..",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 hop -> DIR1/dir2/up/..",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/escapes staging directory/i);
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 target/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 sub -> target",
+          "-rw-r--r-- 0 user staff 5 Dec 5 04:00 SUB/written.txt",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/traverses through a symlink/i);
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 a/",
+          "-rw-r--r-- 0 user staff 5 Dec 5 04:00 a/node",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 A/NODE -> ..",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/conflicting symlink/i);
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 LingerX.app/",
+          "-rw-r--r-- 0 user staff 42 Dec 5 04:00 LingerX.app/file.txt",
+          "hrw-r--r-- 0 user staff 0 Dec 5 04:00 LingerX.app/file-hard.txt link to LingerX.app/file.txt",
+        ].join("\n"),
+        dest,
+      ),
+    ).not.toThrow();
+  });
+
   it("detects flattened native postgres directories and falls back to legacy archives", async () => {
     const installerDir = tempDirectory();
     const target = `${process.platform}-${process.arch}`;

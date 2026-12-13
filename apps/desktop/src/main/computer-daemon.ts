@@ -843,39 +843,17 @@ export class ComputerDaemonModule implements Module {
       this.#expectedDaemonExecutable = options.executablePath;
       this.#cachedExpectedSha256 = undefined;
     }
-    if (options.appVersion !== undefined) {
+    if (options.appVersion !== undefined)
       this.#expectedAppVersion = options.appVersion;
-    }
-    if (options.binarySha256 !== undefined) {
+    if (options.binarySha256 !== undefined)
       this.#expectedBinarySha256Override = options.binarySha256;
-    }
     this.#pendingBinaryRotation = false;
     this.#pendingReloadShutdownReason = options.shutdownReason;
     this.#requestRestart(options.whenIdle ?? true);
   }
-
-  /**
-   * Merges updated runtime environment variables (for example after an optional
-   * capability pack such as `computer-use` or `windows-shell` is installed) and
-   * schedules a graceful restart once active operations settle.
-   */
-  refreshRuntimeEnvironment(
-    extraEnv: Readonly<Record<string, string>>,
-    options: {
-      readonly whenIdle?: boolean;
-      readonly shutdownReason?: string;
-    } = {},
-  ): void {
-    this.#extraEnv = {
-      ...(this.#extraEnv ?? {}),
-      ...extraEnv,
-    };
-    if (options.shutdownReason !== undefined) {
-      this.#pendingReloadShutdownReason = options.shutdownReason;
-    }
-    this.#requestRestart(options.whenIdle ?? true, {
-      waitForModelInvokes: true,
-    });
+  refreshRuntimeEnvironment(extraEnv: Readonly<Record<string, string>>): void {
+    this.#extraEnv = { ...(this.#extraEnv ?? {}), ...extraEnv };
+    this.#requestRestart(true, { waitForModelInvokes: true });
   }
 
   // The localmodels --base-dir the daemon runs with, read from the same

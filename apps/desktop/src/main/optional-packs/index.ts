@@ -16,12 +16,14 @@ export {
 export {
   createDesktopOptionalPackManager,
   createDesktopOptionalPacks,
+  createDesktopOptionalPacksRuntime,
   detectBundledExtensionsDir,
   detectBundledPackDirs,
   detectDesktopPackageProfile,
   type DesktopOptionalPackFeedConfig,
   type DesktopOptionalPackHostOptions,
   type DesktopOptionalPacksHost,
+  type DesktopOptionalPacksRuntimeDeps,
 } from "./host.js";
 export { registerOptionalPacksIpc } from "./ipc.js";
 export {

@@ -571,3 +571,128 @@ export function createDesktopOptionalPacks(
     ...(bundledExtensionsDir ? { bundledExtensionsDir } : {}),
   };
 }
+
+export interface DesktopOptionalPacksRuntimeDeps {
+  readonly isPackaged: boolean;
+  readonly fetch: typeof fetch;
+  readonly home: string;
+  readonly resourcesPath: string;
+  readonly publicKeyPem?: string;
+  readonly getConfig: () => Parameters<typeof configuredUpdateFeedUrl>[0] &
+    Parameters<typeof configuredUpdateChannel>[0] &
+    Parameters<typeof configuredUpdateMirrorUrl>[0];
+  readonly effectiveRuntimeRefs: {
+    computerToolsDir: string;
+    optionalPacksDir?: string;
+    bundledExtensionsDir?: string;
+  };
+  readonly getDaemon: () =>
+    | {
+        refreshRuntimeEnvironment(
+          extraEnv: Readonly<Record<string, string>>,
+        ): void;
+      }
+    | undefined;
+  readonly localServer: {
+    hasLocalInstance(): Promise<boolean>;
+    switchRelease(
+      appVersion: string,
+      options?: {
+        readonly services?: readonly ("teamhub" | "node-services" | "web")[];
+      },
+    ): Promise<void>;
+  };
+  readonly bundleStoreRef: {
+    current?: {
+      readCurrent(): Promise<{ readonly appVersion: string } | undefined>;
+    };
+  };
+  readonly log: {
+    info(event: string, fields?: Record<string, unknown>): void;
+    warn(event: string, fields?: Record<string, unknown>): void;
+  };
+}
+
+export function createDesktopOptionalPacksRuntime(
+  deps: DesktopOptionalPacksRuntimeDeps,
+): DesktopOptionalPacksHost & { readonly resolvedComputerToolsDir: string } {
+  const host = createDesktopOptionalPacks(deps.isPackaged, deps.fetch, {
+    homeDir: os.homedir(),
+    resourcesPath: deps.resourcesPath,
+    packsRoot: path.join(deps.home, "optional-packs"),
+    ...(deps.publicKeyPem ? { publicKeyPem: deps.publicKeyPem } : {}),
+    resolveFeed: () => {
+      const cfg = deps.getConfig();
+      return {
+        feedUrl: configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL,
+        channel: resolveDesktopReleaseChannel(configuredUpdateChannel(cfg)),
+        mirrorUrl: configuredUpdateMirrorUrl(cfg),
+        allowLoopback: allowLoopbackUpdateFeed(),
+      };
+    },
+    onPackInstalled: async (packId, installDir) => {
+      const packsRoot = host.manager.packsRoot;
+      deps.effectiveRuntimeRefs.optionalPacksDir = packsRoot;
+      if (host.bundledExtensionsDir) {
+        deps.effectiveRuntimeRefs.bundledExtensionsDir =
+          host.bundledExtensionsDir;
+      }
+      deps.log.info("optional_packs.installed_runtime_refresh", {
+        pack_id: packId,
+        install_dir: installDir,
+        packs_root: packsRoot,
+      });
+      if (packId === "computer-use" || packId === "windows-shell") {
+        if (
+          packId === "computer-use" &&
+          !existsSync(deps.effectiveRuntimeRefs.computerToolsDir) &&
+          existsSync(path.join(installDir, "manifest.json"))
+        ) {
+          deps.effectiveRuntimeRefs.computerToolsDir = installDir;
+        }
+        deps.getDaemon()?.refreshRuntimeEnvironment({
+          LINGER_OPTIONAL_PACKS_DIR: packsRoot,
+          ...(host.bundledExtensionsDir && existsSync(host.bundledExtensionsDir)
+            ? { LINGER_INSTALL_EXTENSIONS_DIR: host.bundledExtensionsDir }
+            : {}),
+          ...(existsSync(deps.effectiveRuntimeRefs.computerToolsDir)
+            ? {
+                LINGER_COMPUTER_TOOLS_DIR:
+                  deps.effectiveRuntimeRefs.computerToolsDir,
+              }
+            : {}),
+        });
+        return;
+      }
+      if (
+        packId === "voice" &&
+        (await deps.localServer.hasLocalInstance().catch(() => false))
+      ) {
+        const version = (
+          await deps.bundleStoreRef.current
+            ?.readCurrent()
+            .catch(() => undefined)
+        )?.appVersion;
+        await deps.localServer
+          .switchRelease(version ?? "baseline", { services: ["node-services"] })
+          .catch((error: unknown) => {
+            deps.log.warn("optional_packs.voice_service_refresh_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+      }
+    },
+  });
+  deps.effectiveRuntimeRefs.optionalPacksDir = host.manager.packsRoot;
+  if (host.bundledExtensionsDir) {
+    deps.effectiveRuntimeRefs.bundledExtensionsDir = host.bundledExtensionsDir;
+  }
+  const installedCua = host.manager.packInstallDir("computer-use");
+  const resolvedComputerToolsDir =
+    existsSync(deps.effectiveRuntimeRefs.computerToolsDir) ||
+    !existsSync(path.join(installedCua, "manifest.json"))
+      ? deps.effectiveRuntimeRefs.computerToolsDir
+      : installedCua;
+  deps.effectiveRuntimeRefs.computerToolsDir = resolvedComputerToolsDir;
+  return { ...host, resolvedComputerToolsDir };
+}
