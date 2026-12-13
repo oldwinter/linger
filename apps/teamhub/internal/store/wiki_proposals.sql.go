@@ -286,6 +286,8 @@ const listPublishedPersonalWikiContextPages = `-- name: ListPublishedPersonalWik
 SELECT
     page.page_key,
     doc.id AS document_id,
+    doc.title AS document_title,
+    coalesce(nullif(body.markdown, ''), body.search_text)::text AS content,
     body.search_text,
     doc.updated_at
 FROM public.personal_wikis wiki
@@ -306,7 +308,7 @@ JOIN public.document_texts body
     ON body.document_id = doc.id
    AND body.source_id = doc.current_version_id
    AND body.status = 'ready'
-   AND body.search_text <> ''
+   AND (body.markdown <> '' OR body.search_text <> '')
 LEFT JOIN public.wiki_page_display_states display
     ON display.tenant_id = wiki.tenant_id
    AND display.owner_actor_id = wiki.owner_actor_id
@@ -335,10 +337,12 @@ type ListPublishedPersonalWikiContextPagesParams struct {
 }
 
 type ListPublishedPersonalWikiContextPagesRow struct {
-	PageKey    string             `json:"page_key"`
-	DocumentID string             `json:"document_id"`
-	SearchText string             `json:"search_text"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	PageKey       string             `json:"page_key"`
+	DocumentID    string             `json:"document_id"`
+	DocumentTitle string             `json:"document_title"`
+	Content       string             `json:"content"`
+	SearchText    string             `json:"search_text"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) ListPublishedPersonalWikiContextPages(ctx context.Context, arg ListPublishedPersonalWikiContextPagesParams) ([]ListPublishedPersonalWikiContextPagesRow, error) {
@@ -353,6 +357,8 @@ func (q *Queries) ListPublishedPersonalWikiContextPages(ctx context.Context, arg
 		if err := rows.Scan(
 			&i.PageKey,
 			&i.DocumentID,
+			&i.DocumentTitle,
+			&i.Content,
 			&i.SearchText,
 			&i.UpdatedAt,
 		); err != nil {

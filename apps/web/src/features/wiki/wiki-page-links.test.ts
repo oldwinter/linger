@@ -7,7 +7,7 @@ it("maps Wiki page keys to the Document route that opens each page", () => {
   const project = wikiDocument("project-one", "Project one.md", "wiki_page");
   project.from[0]!.page_key = "/projects/project-one.md";
   const index = wikiDocument("project-index", "index.md", "wiki_page");
-  index.from[0]!.page_key = "projects/atlas/index.md";
+  index.from[0]!.page_key = "Projects/Atlas/index.md";
   const source = wikiDocument("source-one", "brief.md", "wiki_source");
 
   expect([

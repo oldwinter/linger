@@ -35,7 +35,15 @@ const (
 	MaxWikiProposalSourceRefs = 20
 	// MaxWikiProposalSourceRefRunes caps each citation string length.
 	MaxWikiProposalSourceRefRunes = 512
+
+	// maxWikiAnnotationSourcesReserveRunes bounds how much of a 2,000-rune
+	// curation annotation is reserved for citations when truncating long bodies.
+	maxWikiAnnotationSourcesReserveRunes = 900
 )
+
+// ErrWikiAnnotationLimitReached reports that the Human owner already holds
+// MaxWikiAnnotationsPerOwner active Wiki curation annotations.
+var ErrWikiAnnotationLimitReached = errors.New("Personal Wiki annotation limit reached")
 
 // WikiProposalKind classifies an Agent-submitted Personal Wiki write proposal.
 type WikiProposalKind string
@@ -212,35 +220,197 @@ func NormalizeWikiProposalInput(input CreateWikiProposalInput) (CreateWikiPropos
 
 // ComposeWikiProposalAnnotation maps an accepted proposal into the high-priority
 // WikiPageAnnotation kind and bounded text persisted into wiki_page_annotations.
+// It uses human-readable kind labels, preserves proposer attribution, and always
+// retains source citations within the 2,000-rune annotation contract while the
+// full untruncated proposal travels in its internal Wiki source document.
 func ComposeWikiProposalAnnotation(proposal WikiProposal) (WikiPageAnnotationKind, string) {
 	annotationKind := WikiAnnotationPinnedFact
 	if proposal.Kind == WikiProposalCorrection || proposal.Kind == WikiProposalUpdateClaim {
 		annotationKind = WikiAnnotationCorrection
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "[%s] %s\n%s", proposal.Kind, strings.TrimSpace(proposal.Title), strings.TrimSpace(proposal.Content))
+	header := formatWikiProposalAnnotationHeader(proposal)
+	body := strings.TrimSpace(proposal.Content)
+	prefix := header
+	if body != "" {
+		prefix = header + "\n" + body
+	}
+	fullSources := ""
 	if len(proposal.SourceRefs) > 0 {
-		b.WriteString("\nSources: ")
-		b.WriteString(strings.Join(proposal.SourceRefs, ", "))
+		fullSources = "\nSources: " + strings.Join(proposal.SourceRefs, ", ")
 	}
-	text := strings.TrimSpace(b.String())
-	if utf8.RuneCountInString(text) <= MaxWikiAnnotationContentRunes {
-		return annotationKind, text
+	combined := strings.TrimSpace(prefix + fullSources)
+	if utf8.RuneCountInString(combined) <= MaxWikiAnnotationContentRunes {
+		return annotationKind, combined
 	}
-	// Preserve citations suffix when truncating long proposal bodies.
-	suffix := ""
-	if len(proposal.SourceRefs) > 0 {
-		candidateSuffix := "\nSources: " + strings.Join(proposal.SourceRefs, ", ")
-		if utf8.RuneCountInString(candidateSuffix) <= 400 {
-			suffix = candidateSuffix
-		}
-	}
+
+	// Preserve as many complete source citations as fit within the reserved
+	// source budget so long citation lists are never silently dropped.
+	suffix := formatBoundedAnnotationSources(proposal.SourceRefs, maxWikiAnnotationSourcesReserveRunes)
 	budget := MaxWikiAnnotationContentRunes - utf8.RuneCountInString(suffix) - 1
 	if budget < 32 {
-		return annotationKind, truncateProposalRunes(text, MaxWikiAnnotationContentRunes)
+		// Fall back to reserving at least a compact first citation if header+sources are extreme.
+		suffix = formatBoundedAnnotationSources(proposal.SourceRefs, MaxWikiAnnotationContentRunes/3)
+		budget = MaxWikiAnnotationContentRunes - utf8.RuneCountInString(suffix) - 1
 	}
-	prefix := fmt.Sprintf("[%s] %s\n%s", proposal.Kind, strings.TrimSpace(proposal.Title), strings.TrimSpace(proposal.Content))
+	if budget < 16 {
+		return annotationKind, truncateProposalRunes(combined, MaxWikiAnnotationContentRunes)
+	}
 	return annotationKind, truncateProposalRunes(prefix, budget) + "…" + suffix
+}
+
+// ComposeWikiProposalSourceMarkdown renders an accepted proposal into a full,
+// untruncated internal Markdown Wiki source document preserving all content,
+// source citations, target page/section guidance, and Agent attribution.
+func ComposeWikiProposalSourceMarkdown(proposal WikiProposal) string {
+	var b strings.Builder
+	title := strings.TrimSpace(proposal.Title)
+	if title == "" {
+		title = "Accepted Wiki Proposal"
+	}
+	b.WriteString("# ")
+	b.WriteString(title)
+	b.WriteString("\n\n")
+	fmt.Fprintf(&b, "- Target Page: %s\n", wikiProposalTargetDisplayPath(proposal.PageKey))
+	if section := strings.TrimSpace(proposal.TargetSection); section != "" {
+		fmt.Fprintf(&b, "- Target Section: %s\n", section)
+	}
+	fmt.Fprintf(&b, "- Proposal Kind: %s\n", wikiProposalKindLabel(proposal.Kind))
+	if author := wikiProposalAuthorLabel(proposal); author != "" {
+		fmt.Fprintf(&b, "- Proposed By: %s\n", author)
+	}
+	if strings.TrimSpace(proposal.ProposerActorID) != "" {
+		fmt.Fprintf(&b, "- Proposer Actor ID: %s\n", strings.TrimSpace(proposal.ProposerActorID))
+	}
+	if strings.TrimSpace(proposal.ID) != "" {
+		fmt.Fprintf(&b, "- Proposal ID: %s\n", strings.TrimSpace(proposal.ID))
+	}
+	if note := strings.TrimSpace(proposal.DecisionNote); note != "" {
+		fmt.Fprintf(&b, "- Approval Note: %s\n", note)
+	}
+	b.WriteString("\n")
+	b.WriteString(strings.TrimSpace(proposal.Content))
+	b.WriteString("\n")
+	if len(proposal.SourceRefs) > 0 {
+		b.WriteString("\n## Sources\n\n")
+		for _, ref := range proposal.SourceRefs {
+			if cleaned := strings.TrimSpace(ref); cleaned != "" {
+				b.WriteString("- ")
+				b.WriteString(cleaned)
+				b.WriteString("\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+func wikiProposalKindLabel(kind WikiProposalKind) string {
+	switch kind {
+	case WikiProposalAddFact:
+		return "Fact"
+	case WikiProposalUpdateClaim:
+		return "Claim update"
+	case WikiProposalAddADR:
+		return "ADR"
+	case WikiProposalAddRunbook:
+		return "Runbook"
+	case WikiProposalAddIdea:
+		return "Idea"
+	case WikiProposalCorrection:
+		return "Correction"
+	default:
+		return "Proposal"
+	}
+}
+
+func wikiProposalAuthorLabel(proposal WikiProposal) string {
+	if name := strings.TrimSpace(proposal.ProposerDisplayName); name != "" {
+		return name
+	}
+	return strings.TrimSpace(proposal.ProposerActorID)
+}
+
+func formatWikiProposalAnnotationHeader(proposal WikiProposal) string {
+	label := wikiProposalKindLabel(proposal.Kind)
+	title := strings.TrimSpace(proposal.Title)
+	header := label
+	if title != "" {
+		header = label + ": " + title
+	}
+	if author := wikiProposalAuthorLabel(proposal); author != "" {
+		header += " (proposed by " + author + ")"
+	}
+	return header
+}
+
+func formatBoundedAnnotationSources(refs []string, maxRunes int) string {
+	cleaned := make([]string, 0, len(refs))
+	for _, raw := range refs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 || maxRunes < 24 {
+		return ""
+	}
+	const prefix = "\nSources: "
+	full := prefix + strings.Join(cleaned, ", ")
+	if utf8.RuneCountInString(full) <= maxRunes {
+		return full
+	}
+	var included []string
+	used := utf8.RuneCountInString(prefix)
+	for i, ref := range cleaned {
+		remainingAfter := len(cleaned) - i - 1
+		moreTag := ""
+		if remainingAfter > 0 {
+			moreTag = fmt.Sprintf(" (+%d more)", remainingAfter)
+		}
+		sep := ""
+		if len(included) > 0 {
+			sep = ", "
+		}
+		candidateRunes := used + utf8.RuneCountInString(sep) + utf8.RuneCountInString(ref) + utf8.RuneCountInString(moreTag)
+		if candidateRunes > maxRunes {
+			if len(included) == 0 {
+				// Always keep at least a truncated first source citation plus count.
+				avail := maxRunes - used - utf8.RuneCountInString(moreTag) - 1
+				if avail >= 8 {
+					included = append(included, truncateProposalRunes(ref, avail)+"…")
+				}
+			}
+			break
+		}
+		included = append(included, ref)
+		used += utf8.RuneCountInString(sep) + utf8.RuneCountInString(ref)
+	}
+	if len(included) == 0 {
+		return ""
+	}
+	omitted := len(cleaned) - len(included)
+	result := prefix + strings.Join(included, ", ")
+	if omitted > 0 {
+		result += fmt.Sprintf(" (+%d more)", omitted)
+	}
+	return result
+}
+
+func wikiProposalTargetDisplayPath(canonicalPageKey string) string {
+	trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(canonicalPageKey), "/"))
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(trimmed, ".md") {
+		return trimmed
+	}
+	return trimmed + ".md"
+}
+
+func wikiProposalRefreshPageKey(canonicalPageKey string) string {
+	candidate := wikiProposalTargetDisplayPath(canonicalPageKey)
+	if !validWikiPageKey(candidate) || isWikiIndexPageKey(candidate) {
+		return ""
+	}
+	return candidate
 }
 
 // CreateWikiProposal queues a new Agent-submitted Personal Wiki write proposal
@@ -415,7 +585,7 @@ func (s *Service) DecideWikiProposal(
 			return DecideWikiProposalResult{}, err
 		}
 		if annCount >= MaxWikiAnnotationsPerOwner {
-			return DecideWikiProposalResult{}, ErrConflict
+			return DecideWikiProposalResult{}, ErrWikiAnnotationLimitReached
 		}
 		proposalDomain := wikiProposalFromGetRow(existing)
 		annKind, annContent := ComposeWikiProposalAnnotation(proposalDomain)
@@ -456,24 +626,52 @@ func (s *Service) DecideWikiProposal(
 		return DecideWikiProposalResult{}, err
 	}
 
+	decidedProposal := wikiProposalFromStoreRow(decided, existing.ProposerDisplayName)
 	refreshQueued := false
 	if input.Decision == WikiProposalDecisionAccept {
-		_, refreshErr := s.RequestMemoryWikiRefresh(ctx, RequestMemoryWikiRefreshInput{
-			TenantID:       tenantID,
-			OwnerActorID:   ownerActorID,
-			Date:           time.Now().UTC().Format(time.DateOnly),
-			TargetPageKeys: []string{decided.PageKey},
-		})
-		if refreshErr == nil {
-			refreshQueued = true
-		} else if !errors.Is(refreshErr, ErrNotFound) {
-			slog.Default().WarnContext(ctx, "document.wiki_proposal_refresh_failed",
-				"tenant_id", tenantID, "owner_actor_id", ownerActorID, "proposal_id", decided.ID, "error", refreshErr)
+		var targetDocIDs []string
+		if s.objects != nil {
+			sourceMarkdown := ComposeWikiProposalSourceMarkdown(decidedProposal)
+			stored, sourceErr := s.upsertWikiSourceDocument(ctx, UpsertWikiSourceInput{
+				TenantID:     tenantID,
+				OwnerActorID: ownerActorID,
+				SourceKey:    "proposal:" + decided.ID,
+				Filename:     "wiki-proposal-" + decided.ID + ".md",
+				Content:      []byte(sourceMarkdown),
+			}, proposalWikiSourceStorage)
+			if sourceErr == nil && stored.DocumentID != "" {
+				targetDocIDs = []string{stored.DocumentID}
+			} else if sourceErr != nil && !errors.Is(sourceErr, ErrNotFound) {
+				slog.Default().WarnContext(ctx, "document.wiki_proposal_source_upsert_failed",
+					"tenant_id", tenantID, "owner_actor_id", ownerActorID, "proposal_id", decided.ID, "error", sourceErr)
+			}
+		}
+
+		var targetPageKeys []string
+		if refreshPageKey := wikiProposalRefreshPageKey(decided.PageKey); refreshPageKey != "" {
+			targetPageKeys = []string{refreshPageKey}
+		}
+
+		if len(targetPageKeys) > 0 || len(targetDocIDs) > 0 {
+			refreshRes, refreshErr := s.RequestMemoryWikiRefresh(ctx, RequestMemoryWikiRefreshInput{
+				TenantID:          tenantID,
+				OwnerActorID:      ownerActorID,
+				Date:              time.Now().UTC().Format(time.DateOnly),
+				TargetPageKeys:    targetPageKeys,
+				TargetDocumentIDs: targetDocIDs,
+			})
+			if refreshErr == nil {
+				refreshQueued = refreshRes.Refresh.Status == WikiRefreshAccepted ||
+					refreshRes.Refresh.Status == WikiRefreshInProgress
+			} else if !errors.Is(refreshErr, ErrNotFound) {
+				slog.Default().WarnContext(ctx, "document.wiki_proposal_refresh_failed",
+					"tenant_id", tenantID, "owner_actor_id", ownerActorID, "proposal_id", decided.ID, "error", refreshErr)
+			}
 		}
 	}
 
 	return DecideWikiProposalResult{
-		Proposal:      wikiProposalFromStoreRow(decided, existing.ProposerDisplayName),
+		Proposal:      decidedProposal,
 		Annotation:    mergedAnnotation,
 		RefreshQueued: refreshQueued,
 	}, nil

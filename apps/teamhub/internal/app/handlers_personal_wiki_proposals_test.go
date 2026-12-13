@@ -112,3 +112,33 @@ func TestDecidePersonalWikiProposalRejectsMalformedBody(t *testing.T) {
 		t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestWritePersonalWikiProposalErrorDistinguishesAnnotationLimitFromStateConflict(t *testing.T) {
+	t.Parallel()
+
+	application := &App{}
+
+	cLimit, recLimit := ownerProposalGinContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_1/personal-wiki/proposals/wprop_1/decision",
+		`{"decision":"accept"}`,
+	)
+	if !application.writePersonalWikiProposalError(cLimit, "decide Personal Wiki proposal", document.ErrWikiAnnotationLimitReached) {
+		t.Fatalf("expected error to be handled")
+	}
+	if recLimit.Code != http.StatusConflict || !strings.Contains(recLimit.Body.String(), `"ANNOTATION_LIMIT_REACHED"`) {
+		t.Fatalf("annotation limit response = %d %s, want 409 ANNOTATION_LIMIT_REACHED", recLimit.Code, recLimit.Body.String())
+	}
+
+	cConflict, recConflict := ownerProposalGinContext(
+		http.MethodPost,
+		"/v0/tenants/tenant_1/personal-wiki/proposals/wprop_1/decision",
+		`{"decision":"accept"}`,
+	)
+	if !application.writePersonalWikiProposalError(cConflict, "decide Personal Wiki proposal", document.ErrConflict) {
+		t.Fatalf("expected error to be handled")
+	}
+	if recConflict.Code != http.StatusConflict || !strings.Contains(recConflict.Body.String(), `"CONFLICT"`) {
+		t.Fatalf("conflict response = %d %s, want 409 CONFLICT", recConflict.Code, recConflict.Body.String())
+	}
+}
