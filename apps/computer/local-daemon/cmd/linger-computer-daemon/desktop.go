@@ -105,6 +105,7 @@ type desktopLine struct {
 	Reason                string                        `json:"reason"`
 	BundleID              string                        `json:"bundle_id"`
 	PID                   int                           `json:"pid"`
+	Enabled               bool                          `json:"enabled"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -118,16 +119,17 @@ type desktopChannel struct {
 	mu sync.Mutex
 	// permissions is set once the app's hello announced permission requests;
 	// an app without it never answers them.
-	permissions          bool
-	closed               bool
-	shutdownReason       string
-	pending              map[string]chan desktopLine
-	onStopComputerUseApp func(bundleID string, pid int)
-	onStopAllComputerUse func()
-	onDrainEnter         func(reason string)
-	onDrainEnterSnapshot func(reason string) (bool, int, int)
-	onDrainExit          func()
-	onInterruptForUpdate func(reason string)
+	permissions              bool
+	closed                   bool
+	shutdownReason           string
+	pending                  map[string]chan desktopLine
+	onStopComputerUseApp     func(bundleID string, pid int)
+	onStopAllComputerUse     func()
+	onDrainEnter             func(reason string)
+	onDrainEnterSnapshot     func(reason string) (bool, int, int)
+	onDrainExit              func()
+	onInterruptForUpdate     func(reason string)
+	onSetWorldRadioAirGapped func(enabled bool)
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -246,6 +248,25 @@ func (c *desktopChannel) receive(line desktopLine) {
 		c.mu.Unlock()
 		if cb != nil {
 			go cb(reason)
+		}
+	case "world_radio.set_air_gapped":
+		cb := c.onSetWorldRadioAirGapped
+		enabled := line.Enabled
+		reqID := line.ID
+		c.mu.Unlock()
+		if cb != nil {
+			cb(enabled)
+		}
+		if reqID != "" {
+			_ = c.encode(struct {
+				Type    string `json:"type"`
+				ID      string `json:"id"`
+				Enabled bool   `json:"enabled"`
+			}{
+				Type:    "world_radio.air_gap_ack",
+				ID:      reqID,
+				Enabled: enabled,
+			})
 		}
 	default:
 		c.mu.Unlock()
@@ -463,6 +484,7 @@ func wireDesktopBridgeHandlers(
 		StopAllComputerUse()
 		BeginUpdateDrain(reason string) bool
 		EndUpdateDrain() bool
+		SetWorldRadioAirGapped(enabled bool)
 	},
 	drainSnapshot func(reason string) (bool, int, int),
 	onInterrupt func(reason string),
@@ -475,6 +497,7 @@ func wireDesktopBridgeHandlers(
 			onInterrupt,
 		)
 		bridge.SetUpdateDrainSnapshotHandler(drainSnapshot)
+		bridge.SetWorldRadioAirGapHandler(d.SetWorldRadioAirGapped)
 	} else if channel != nil {
 		channel.onStopComputerUseApp = d.StopComputerUseApp
 		channel.onStopAllComputerUse = d.StopAllComputerUse
@@ -482,6 +505,7 @@ func wireDesktopBridgeHandlers(
 		channel.onDrainEnterSnapshot = drainSnapshot
 		channel.onDrainExit = func() { _ = d.EndUpdateDrain() }
 		channel.onInterruptForUpdate = onInterrupt
+		channel.onSetWorldRadioAirGapped = d.SetWorldRadioAirGapped
 	}
 }
 

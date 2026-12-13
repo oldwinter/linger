@@ -24,12 +24,13 @@ const Retention = 15 * time.Minute
 
 // Canonical traffic source names recorded in networkactivity events.
 const (
-	SourceModel   = "model"
-	SourceSearch  = "search"
-	SourceSync    = "sync"
-	SourceRelay   = "relay"
-	SourceGarden  = "garden"
-	SourceGateway = "gateway"
+	SourceModel      = "model"
+	SourceSearch     = "search"
+	SourceSync       = "sync"
+	SourceRelay      = "relay"
+	SourceGarden     = "garden"
+	SourceGateway    = "gateway"
+	SourceWorldRadio = "world_radio"
 )
 
 type Scope struct {
@@ -123,11 +124,15 @@ func (l *Ledger) RecordBlocked(scope Scope, source, kind, host string) {
 	if kind == "" {
 		kind = "unknown"
 	}
+	targetHost := target(host)
+	if source == SourceWorldRadio {
+		targetHost = sanitizeWorldRadioHost(host)
+	}
 	l.record(Event{
 		ID:       newEventID(),
 		Source:   source,
 		Kind:     kind,
-		Target:   target(host),
+		Target:   targetHost,
 		Boundary: "blocked",
 		State:    "blocked",
 		Room:     scope.Room,

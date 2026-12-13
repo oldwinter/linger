@@ -24,6 +24,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worldradio"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -120,6 +121,12 @@ type Options struct {
 	// loopback HTTP mflux image generation gateway. When nil and StateDirectory
 	// or LocalModels is set, Daemon initializes a default instance automatically.
 	LocalMedia *LocalMediaService
+	// WorldRadio overrides the loopback World Radio HTTP/SSE gateway. When nil
+	// and StateDirectory is set, Daemon initializes a default instance automatically.
+	WorldRadio *worldradio.Gateway
+	// WorldRadioAllowedOrigins registers additional CORS origins (such as the
+	// configured Hub server origin) permitted to call the loopback World Radio gateway.
+	WorldRadioAllowedOrigins []string
 	// ModelSource inspects, tests and switches the Computer's active model source.
 	ModelSource ModelSourceManager
 	// DownloadSourceFile is Linger's private installer/region.json. Empty disables
@@ -415,6 +422,7 @@ type Daemon struct {
 	localSpeech         LocalSpeechLibrary
 	localTts            LocalTtsLibrary
 	localMedia          *LocalMediaService
+	worldRadio          *worldradio.Gateway
 	externalGateway     *ExternalGatewayService
 	modelSource         ModelSourceManager
 	systemTelemetry     SystemTelemetryProvider
@@ -684,6 +692,7 @@ func New(options Options) (*Daemon, error) {
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
+	d.worldRadio = resolveDefaultWorldRadio(d, options.WorldRadio, options.WorldRadioAllowedOrigins)
 	return d, nil
 }
 
@@ -780,6 +789,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
 		}
 	}
+	if d.worldRadio != nil && d.stateDirectory != "" {
+		if radioErr := d.worldRadio.Start(); radioErr != nil {
+			slog.Warn("world_radio.gateway_start_failed", "error", radioErr)
+		}
+	}
 	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
 		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
 			d.reconcileAirlockGateway()
@@ -804,6 +818,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.localMedia.Close(closeCtx)
+			closeCancel()
+		}
+		if d.worldRadio != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.worldRadio.Close(closeCtx)
 			closeCancel()
 		}
 		_, _ = native.StopAllParkedResidents()

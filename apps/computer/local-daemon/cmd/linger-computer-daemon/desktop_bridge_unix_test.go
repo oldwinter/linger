@@ -972,3 +972,61 @@ func TestDesktopBridgeDrainEnterRepliesWithAtomicDrainAck(t *testing.T) {
 		t.Fatalf("enteredReasons=%v exitedCount=%d", enteredReasons, exitedCount)
 	}
 }
+
+func TestDesktopBridgeWorldRadioSetAirGapped(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 20 * time.Millisecond,
+		OrphanTimeout:  time.Hour,
+	})
+	toggles := make(chan bool, 4)
+	bridge.SetWorldRadioAirGapHandler(func(enabled bool) {
+		toggles <- enabled
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := &fakeStatusSource{state: "connected"}
+	if err := bridge.Start(ctx, source, func(string) { cancel() }); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	client := dialBridgeClient(t, socketPath)
+	_ = client.nextStatus(t, 2*time.Second)
+
+	client.send(t, `{"type":"world_radio.set_air_gapped","id":"wr-ag-1","enabled":true}`)
+	select {
+	case got := <-toggles:
+		if !got {
+			t.Fatal("expected enabled=true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for world_radio.set_air_gapped true")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var ack map[string]any
+	for time.Now().Before(deadline) {
+		msg := client.nextJSON(t, time.Until(deadline))
+		if msg["type"] == "world_radio.air_gap_ack" {
+			ack = msg
+			break
+		}
+	}
+	if ack == nil || ack["id"] != "wr-ag-1" || ack["enabled"] != true {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+
+	client.send(t, `{"type":"world_radio.set_air_gapped","enabled":false}`)
+	select {
+	case got := <-toggles:
+		if got {
+			t.Fatal("expected enabled=false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for world_radio.set_air_gapped false")
+	}
+}

@@ -197,6 +197,42 @@ func TestDesktopChannelDispatchesComputerUseStopCommands(t *testing.T) {
 	}
 }
 
+func TestDesktopChannelDispatchesWorldRadioAirGapCommand(t *testing.T) {
+	desktop := startFakeDesktop(t, time.Second)
+	toggles := make(chan bool, 4)
+	desktop.channel.onSetWorldRadioAirGapped = func(enabled bool) {
+		toggles <- enabled
+	}
+
+	desktop.send(t, `{"type":"world_radio.set_air_gapped","id":"ag-1","enabled":true}`)
+	select {
+	case got := <-toggles:
+		if !got {
+			t.Fatal("expected enabled=true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for world_radio.set_air_gapped true")
+	}
+	select {
+	case line := <-desktop.lines:
+		if line["type"] != "world_radio.air_gap_ack" || line["id"] != "ag-1" || line["enabled"] != true {
+			t.Fatalf("unexpected ack line: %+v", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for world_radio.air_gap_ack")
+	}
+
+	desktop.send(t, `{"type":"world_radio.set_air_gapped","enabled":false}`)
+	select {
+	case got := <-toggles:
+		if got {
+			t.Fatal("expected enabled=false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for world_radio.set_air_gapped false")
+	}
+}
+
 // fakeDesktop plays the Desktop app on the other end of the stdio pipes.
 type fakeDesktop struct {
 	channel *desktopChannel
