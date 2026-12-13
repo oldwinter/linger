@@ -117,6 +117,15 @@ export {
 } from "./meeting-coach.js";
 
 export {
+  DEFAULT_MAX_MEETING_COACH_SCOPES,
+  DEFAULT_MEETING_COACH_SCOPE_KEY,
+  MeetingCoachRegistry,
+  type MeetingCoachRegistryOptions,
+  type MeetingCoachResetRequest,
+  type MeetingCoachScopeContext,
+} from "./meeting-coach-registry.js";
+
+export {
   createCompanionHttpHandler,
   DEFAULT_BOT_FM_DJ_COOLDOWN_MS,
   MAX_TRANSCRIBE_AUDIO_BYTES,

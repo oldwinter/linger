@@ -2,6 +2,7 @@ import {
   assertLoopbackEndpoint,
   hasAsciiControlChars,
 } from "./local-companion/loopback.js";
+import type { VoiceSpeechDispatchMetadata } from "./voice-dispatch-metadata.js";
 
 export const MEETING_COACH_CHUNKS_PATH =
   "/v1/voice-companion/meeting-coach/chunks";
@@ -13,6 +14,12 @@ export const DEFAULT_MEETING_COACH_MAX_QUEUED = 16;
 const MAX_CHUNK_ID_CHARS = 80;
 const MAX_CHUNK_SPEAKER_CHARS = 80;
 const MAX_CHUNK_TEXT_CHARS = 2_000;
+const SAFE_FORWARDER_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/u;
+const FORBIDDEN_FORWARDER_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 export interface MeetingCoachTranscriptChunk {
   readonly id?: string;
@@ -32,6 +39,12 @@ export type MeetingCoachForwardDropReason =
 export interface MeetingCoachChunkForwarderOptions {
   readonly baseUrl: string;
   readonly token: string;
+  /** Optional Meeting Coach partition key (e.g. "default" or "account:<id>"). */
+  readonly scopeKey?: string;
+  /** Optional host owner account ID bound to this Meeting Coach partition. */
+  readonly ownerAccountId?: string;
+  /** Optional voice session ID guarding reset and chunk writes against concurrent sessions. */
+  readonly sessionId?: string;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly maxQueued?: number;
@@ -60,9 +73,28 @@ interface NormalizedChunkPayload {
   readonly confidence?: number;
 }
 
+type ResetMode = "claim" | "match" | "release";
+
 type ForwarderQueueItem =
-  | { readonly kind: "reset" }
+  | { readonly kind: "reset"; readonly mode: ResetMode }
   | { readonly kind: "chunk"; readonly payload: NormalizedChunkPayload };
+
+function normalizeForwarderIdentifier(
+  raw: string | undefined,
+  label: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    hasAsciiControlChars(trimmed) ||
+    !SAFE_FORWARDER_ID_PATTERN.test(trimmed) ||
+    FORBIDDEN_FORWARDER_IDS.has(trimmed.toLowerCase())
+  ) {
+    throw new Error(`Meeting coach ${label} is invalid`);
+  }
+  return trimmed;
+}
 
 function normalizeChunkPayload(
   chunk: MeetingCoachTranscriptChunk,
@@ -109,6 +141,24 @@ export function createMeetingCoachChunkForwarder(
   if (!token || hasAsciiControlChars(token)) {
     throw new Error("Meeting coach relay token is invalid");
   }
+  const scopeKey = normalizeForwarderIdentifier(options.scopeKey, "scopeKey");
+  const ownerAccountId = normalizeForwarderIdentifier(
+    options.ownerAccountId,
+    "ownerAccountId",
+  );
+  const sessionId = normalizeForwarderIdentifier(
+    options.sessionId,
+    "sessionId",
+  );
+  const isolationFields: {
+    readonly scopeKey?: string;
+    readonly ownerAccountId?: string;
+    readonly sessionId?: string;
+  } = {
+    ...(scopeKey !== undefined ? { scopeKey } : {}),
+    ...(ownerAccountId !== undefined ? { ownerAccountId } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+  };
 
   const chunksEndpoint = new URL(
     MEETING_COACH_CHUNKS_PATH,
@@ -151,7 +201,19 @@ export function createMeetingCoachChunkForwarder(
     }
   };
 
-  const postResetRequest = async (signal: AbortSignal): Promise<void> => {
+  const postResetRequest = async (
+    signal: AbortSignal,
+    mode: ResetMode,
+  ): Promise<void> => {
+    const resetBody: Record<string, unknown> = {
+      ...isolationFields,
+      ...(mode === "claim" && sessionId !== undefined
+        ? { claimSession: true }
+        : {}),
+      ...(mode === "release" && sessionId !== undefined
+        ? { releaseSession: true }
+        : {}),
+    };
     try {
       const response = await fetchImpl(resetEndpoint, {
         method: "POST",
@@ -159,7 +221,7 @@ export function createMeetingCoachChunkForwarder(
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
         },
-        body: "{}",
+        body: JSON.stringify(resetBody),
         redirect: "error",
         signal,
       });
@@ -187,7 +249,7 @@ export function createMeetingCoachChunkForwarder(
             closeController.signal,
             timeoutSignal,
           ]);
-          await postResetRequest(signal);
+          await postResetRequest(signal, next.mode);
           continue;
         }
         const chunkController = new AbortController();
@@ -204,7 +266,7 @@ export function createMeetingCoachChunkForwarder(
               authorization: `Bearer ${token}`,
               "content-type": "application/json",
             },
-            body: JSON.stringify(next.payload),
+            body: JSON.stringify({ ...next.payload, ...isolationFields }),
             redirect: "error",
             signal,
           });
@@ -247,13 +309,13 @@ export function createMeetingCoachChunkForwarder(
     }
     inFlightChunkController?.abort();
     if (!hasReset) {
-      queue.unshift({ kind: "reset" });
+      queue.unshift({ kind: "reset", mode: "match" });
     }
     void drain();
   };
 
   if (resetOnStart) {
-    queue.push({ kind: "reset" });
+    queue.push({ kind: "reset", mode: "claim" });
     void drain();
   }
 
@@ -294,8 +356,68 @@ export function createMeetingCoachChunkForwarder(
       inFlightChunkController?.abort();
       closeController.abort();
       if (resetOnClose) {
-        void postResetRequest(AbortSignal.timeout(timeoutMs));
+        void postResetRequest(AbortSignal.timeout(timeoutMs), "release");
       }
     },
   };
+}
+
+export interface AuthorizedMeetingCoachForwarderInput {
+  readonly dictation: boolean;
+  readonly speech?: VoiceSpeechDispatchMetadata;
+  readonly voiceSessionId?: string;
+  readonly baseUrl?: string;
+  readonly token?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly maxQueued?: number;
+  readonly onDrop?: (
+    reason: MeetingCoachForwardDropReason,
+    status?: number,
+  ) => void;
+  readonly onInvalidConfig?: (error: unknown) => void;
+}
+
+/**
+ * Creates a session- and scope-isolated Meeting Coach forwarder only when
+ * TeamHub dispatch metadata explicitly authorizes local Meeting Coach for a
+ * non-dictation local-ASR recording session. Fails closed otherwise so
+ * non-owner or multi-user sessions never leak transcripts or reset host state.
+ */
+export function createAuthorizedMeetingCoachForwarder(
+  input: AuthorizedMeetingCoachForwarderInput,
+): MeetingCoachChunkForwarder | undefined {
+  if (
+    input.dictation ||
+    input.speech?.provider !== "local" ||
+    input.speech.meetingCoachEnabled !== true ||
+    !input.baseUrl ||
+    !input.token
+  ) {
+    return undefined;
+  }
+  const voiceSessionId = input.voiceSessionId?.trim();
+  if (!voiceSessionId) {
+    return undefined;
+  }
+  const scopeKey = input.speech.meetingCoachScopeKey?.trim() || "default";
+  const ownerAccountId = input.speech.meetingCoachOwnerAccountId?.trim();
+  try {
+    return createMeetingCoachChunkForwarder({
+      baseUrl: input.baseUrl,
+      token: input.token,
+      scopeKey,
+      ...(ownerAccountId ? { ownerAccountId } : {}),
+      sessionId: voiceSessionId,
+      fetchImpl: input.fetchImpl,
+      timeoutMs: input.timeoutMs,
+      maxQueued: input.maxQueued,
+      resetOnStart: true,
+      resetOnClose: true,
+      onDrop: input.onDrop,
+    });
+  } catch (error) {
+    input.onInvalidConfig?.(error);
+    return undefined;
+  }
 }

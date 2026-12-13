@@ -27,10 +27,7 @@ import {
   voiceSpeechFromMetadata,
   voiceTrackFailureCode,
 } from "./livekit-worker.js";
-import {
-  createMeetingCoachChunkForwarder,
-  type MeetingCoachChunkForwarder,
-} from "./meeting-coach-forwarder.js";
+import { createAuthorizedMeetingCoachForwarder } from "./meeting-coach-forwarder.js";
 import type { ASRRecovery } from "./recovering-asr.js";
 import { SileroSpeechActivityDetector } from "./voice-activity.js";
 
@@ -106,6 +103,9 @@ export default defineAgent({
         onRecovery,
       });
     }
+    const voiceSessionId = ctx.job.room?.name
+      ? voiceSessionFromRoom(ctx.job.room.name)
+      : undefined;
     let dictationTts: DictationTtsController | undefined;
     if (
       dictation &&
@@ -129,9 +129,6 @@ export default defineAgent({
       if (ttsRelay) {
         SileroSpeechActivityDetector.prewarm();
         const encoder = new TextEncoder();
-        const voiceSessionId = ctx.job.room?.name
-          ? voiceSessionFromRoom(ctx.job.room.name)
-          : undefined;
         dictationTts = new DictationTtsController({
           synthesize: createLocalTtsSynthesizer(ttsRelay),
           synthesizeStream: createLocalTtsStreamer(ttsRelay),
@@ -159,37 +156,29 @@ export default defineAgent({
       }
     }
 
-    let meetingCoachForwarder: MeetingCoachChunkForwarder | undefined;
-    if (
-      !dictation &&
-      speech?.provider === "local" &&
-      config.nodeServicesInternalUrl &&
-      config.nodeServicesInternalToken
-    ) {
-      try {
-        meetingCoachForwarder = createMeetingCoachChunkForwarder({
-          baseUrl: config.nodeServicesInternalUrl,
-          token: config.nodeServicesInternalToken,
-          resetOnStart: true,
-          resetOnClose: true,
-          onDrop: (reason, status) => {
-            log().debug(
-              {
-                reason,
-                ...(status !== undefined ? { status } : {}),
-                roomName: ctx.job.room?.name,
-              },
-              "Voice Runtime skipped forwarding local transcript chunk to Meeting Coach",
-            );
+    const meetingCoachForwarder = createAuthorizedMeetingCoachForwarder({
+      dictation,
+      speech,
+      voiceSessionId,
+      baseUrl: config.nodeServicesInternalUrl,
+      token: config.nodeServicesInternalToken,
+      onDrop: (reason, status) => {
+        log().debug(
+          {
+            reason,
+            ...(status !== undefined ? { status } : {}),
+            roomName: ctx.job.room?.name,
           },
-        });
-      } catch {
+          "Voice Runtime skipped forwarding local transcript chunk to Meeting Coach",
+        );
+      },
+      onInvalidConfig: () => {
         log().warn(
           { roomName: ctx.job.room?.name },
-          "Voice Runtime disabled local Meeting Coach forwarding due to non-loopback internal relay URL",
+          "Voice Runtime disabled local Meeting Coach forwarding due to invalid relay or scope configuration",
         );
-      }
-    }
+      },
+    });
 
     // The SDK logs rejected shutdown callbacks but otherwise exits the job with 0.
     try {

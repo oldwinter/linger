@@ -37,12 +37,12 @@ import {
 } from "./negative-persona.js";
 import {
   MeetingCoachEngine,
-  type CoachCard,
-  type CoachCardCategory,
-  type CoachChunkResult,
   type MeetingCoachOptions,
-  type MeetingCoachStateSnapshot,
 } from "./meeting-coach.js";
+import {
+  handleMeetingCoachHttpRoute,
+  MeetingCoachRegistry,
+} from "./meeting-coach-registry.js";
 import {
   MAX_REFERENCE_AUDIO_BYTES,
   parseWavPcm,
@@ -124,6 +124,8 @@ export interface VoiceCompanionServiceOptions {
     MeetingCoachOptions,
     "asrEndpointUrl" | "llmClient" | "logger"
   >;
+  readonly maxMeetingCoachScopes?: number;
+  readonly hostOwnerAccountId?: string;
   readonly authToken?: string;
   readonly now?: () => Date;
   readonly logger?: JsonLogger;
@@ -235,23 +237,6 @@ const playbackCommandSchema = z.discriminatedUnion("action", [
     rewindMs: z.number().int().nonnegative().optional(),
   }),
 ]);
-
-const ingestChunkBodySchema = z.object({
-  id: z.string().max(80).optional(),
-  speaker: z.string().trim().min(1).max(80),
-  text: z.string().trim().min(1).max(2_000),
-  timestampMs: z.number().finite().nonnegative(),
-  isFinal: z.boolean().optional(),
-  confidence: z.number().min(0).max(1).optional(),
-});
-
-const coachModeBodySchema = z.object({
-  quietMode: z.boolean(),
-});
-
-const pinCardBodySchema = z.object({
-  pinned: z.boolean(),
-});
 
 const transcribeAudioBodySchema = z.object({
   audio_wav_base64: z
@@ -488,6 +473,7 @@ export class VoiceCompanionService {
   readonly voices: VoiceCloneRegistry;
   readonly briefings: BriefingPodcastProducer;
   readonly meetingCoach: MeetingCoachEngine;
+  readonly meetingCoaches: MeetingCoachRegistry;
   readonly #asrEndpointUrl: string;
   readonly #ttsAdapter?: LocalVoiceCloneTtsAdapter;
   readonly #fetchImpl: typeof fetch;
@@ -554,11 +540,22 @@ export class VoiceCompanionService {
       now: this.#now,
       logger: this.#logger.child({ module: "briefing-podcast" }),
     });
-    this.meetingCoach = new MeetingCoachEngine({
-      ...options.meetingCoachOptions,
-      asrEndpointUrl: options.asrEndpointUrl,
-      llmClient: options.llmClient,
-      logger: this.#logger.child({ module: "meeting-coach" }),
+    const createCoachEngine = (scopeKey?: string) =>
+      new MeetingCoachEngine({
+        ...options.meetingCoachOptions,
+        asrEndpointUrl: options.asrEndpointUrl,
+        llmClient: options.llmClient,
+        logger: this.#logger.child({
+          module: "meeting-coach",
+          ...(scopeKey ? { scope_key: scopeKey } : {}),
+        }),
+      });
+    this.meetingCoach = createCoachEngine();
+    this.meetingCoaches = new MeetingCoachRegistry({
+      defaultEngine: this.meetingCoach,
+      createEngine: createCoachEngine,
+      maxScopes: options.maxMeetingCoachScopes,
+      hostOwnerAccountId: options.hostOwnerAccountId,
     });
   }
 
@@ -1273,70 +1270,19 @@ export class VoiceCompanionService {
         });
       }
 
-      // GET /v1/voice-companion/meeting-coach/state
-      if (
-        method === "GET" &&
-        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/meeting-coach/state`
-      ) {
-        const state: MeetingCoachStateSnapshot = this.meetingCoach.getState();
-        const category = request.query?.category;
-        if (
-          category === "jargon_gloss" ||
-          category === "key_figure" ||
-          category === "commitment_or_risk"
-        ) {
-          const filtered: CoachCardCategory = category;
-          return jsonResponse(200, {
-            ...state,
-            cards: this.meetingCoach.getCards(filtered),
-          });
-        }
-        return jsonResponse(200, state);
-      }
-
-      // POST /v1/voice-companion/meeting-coach/chunks
-      if (
-        method === "POST" &&
-        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/meeting-coach/chunks`
-      ) {
-        const body = parseOrThrow(ingestChunkBodySchema, request.body);
-        const result: CoachChunkResult =
-          await this.meetingCoach.ingestChunk(body);
-        return jsonResponse(200, result);
-      }
-
-      // POST /v1/voice-companion/meeting-coach/mode
-      if (
-        method === "POST" &&
-        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`
-      ) {
-        const body = parseOrThrow(coachModeBodySchema, request.body);
-        const quietMode = this.meetingCoach.setQuietMode(body.quietMode);
-        return jsonResponse(200, { quietMode });
-      }
-
-      // POST /v1/voice-companion/meeting-coach/cards/:id/pin
-      const pinMatch = new RegExp(
-        `^${VOICE_COMPANION_BASE_PATH}/meeting-coach/cards/([^/]+)/pin$`,
-        "u",
-      ).exec(normalizedPath);
-      if (method === "POST" && pinMatch?.[1]) {
-        const cardId = safeDecodePathSegment(pinMatch[1], 128);
-        const body = parseOrThrow(pinCardBodySchema, request.body);
-        const card: CoachCard = this.meetingCoach.setCardPinned(
-          cardId,
-          body.pinned,
-        );
-        return jsonResponse(200, { card });
-      }
-
-      // POST /v1/voice-companion/meeting-coach/reset
-      if (
-        method === "POST" &&
-        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`
-      ) {
-        this.meetingCoach.reset();
-        return jsonResponse(200, this.meetingCoach.getState());
+      const meetingCoachResponse = await handleMeetingCoachHttpRoute({
+        method,
+        normalizedPath,
+        basePath: VOICE_COMPANION_BASE_PATH,
+        query: request.query,
+        body: request.body,
+        registry: this.meetingCoaches,
+        parseOrThrow,
+        safeDecodePathSegment,
+        jsonResponse,
+      });
+      if (meetingCoachResponse) {
+        return meetingCoachResponse;
       }
 
       return errorResponse(
@@ -1661,7 +1607,7 @@ export async function startCompanionHttpServer(
     baseUrl: `http://127.0.0.1:${address.port}`,
     server,
     async close() {
-      service.meetingCoach.dispose();
+      service.meetingCoaches.disposeAll();
       const closed = new Promise<void>((resolve) => {
         server.close(() => resolve());
       });

@@ -1,0 +1,156 @@
+import type { components as PublicComponents } from "@linger/wire-contracts/teamhub-public/types";
+
+export const voiceSessionCreatedAtFromMetadata = (metadata: string) => {
+  let createdAt: unknown;
+  try {
+    createdAt = (JSON.parse(metadata) as { voice_session_created_at?: unknown })
+      .voice_session_created_at;
+  } catch {
+    throw new Error("Voice Runtime dispatch metadata is invalid");
+  }
+  const value = typeof createdAt === "string" ? Date.parse(createdAt) : NaN;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error("Voice Runtime dispatch metadata is invalid");
+  }
+  return value;
+};
+
+export function voicePurposeFromMetadata(
+  metadata: string,
+): PublicComponents["schemas"]["VoiceSessionPurpose"] {
+  let purpose: unknown;
+  try {
+    purpose = (JSON.parse(metadata) as { voice_purpose?: unknown })
+      .voice_purpose;
+  } catch {
+    throw new Error("Voice Runtime dispatch metadata is invalid");
+  }
+  if (purpose === undefined || purpose === "hardware_control")
+    return "hardware_control";
+  if (purpose === "chat_dictation" || purpose === "chat_live") return purpose;
+  throw new Error("Voice Runtime dispatch purpose is invalid");
+}
+
+export interface VoiceTtsDispatchMetadata {
+  readonly engine: "local" | "system" | "cloud";
+  readonly computerId?: string;
+  readonly modelId?: string;
+  readonly voice?: string;
+  readonly speed?: number;
+  readonly useGpu?: boolean;
+  readonly keepLoadedSeconds?: number;
+  readonly tenantId?: string;
+  readonly ownerActorId?: string;
+}
+
+export interface VoiceSpeechDispatchMetadata {
+  readonly provider: "local" | "cloud";
+  readonly liveEngine?: "xai" | "cascaded";
+  readonly computerId?: string;
+  readonly modelId?: string;
+  readonly language?: string;
+  readonly useGpu?: boolean;
+  readonly keepLoadedSeconds?: number;
+  readonly tenantId?: string;
+  readonly ownerActorId?: string;
+  readonly meetingCoachEnabled?: boolean;
+  readonly meetingCoachScopeKey?: string;
+  readonly meetingCoachOwnerAccountId?: string;
+  readonly tts?: VoiceTtsDispatchMetadata;
+}
+
+export function voiceSpeechFromMetadata(
+  metadata: string,
+): VoiceSpeechDispatchMetadata | undefined {
+  let speech: unknown;
+  try {
+    speech = (JSON.parse(metadata) as { speech?: unknown }).speech;
+  } catch {
+    throw new Error("Voice Runtime dispatch metadata is invalid");
+  }
+  if (speech === undefined || speech === null) return undefined;
+  if (typeof speech !== "object" || Array.isArray(speech)) {
+    throw new Error("Voice Runtime dispatch speech metadata is invalid");
+  }
+  const record = speech as Record<string, unknown>;
+  if (record.provider !== "local" && record.provider !== "cloud") {
+    throw new Error("Voice Runtime dispatch speech provider is invalid");
+  }
+  const optionalString = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim().length > 0
+      ? value.trim()
+      : undefined;
+  const keepLoadedSeconds =
+    typeof record.keep_loaded_seconds === "number" &&
+    Number.isSafeInteger(record.keep_loaded_seconds)
+      ? record.keep_loaded_seconds
+      : undefined;
+  let tts: VoiceTtsDispatchMetadata | undefined;
+  if (
+    record.tts !== undefined &&
+    record.tts !== null &&
+    typeof record.tts === "object" &&
+    !Array.isArray(record.tts)
+  ) {
+    const ttsRecord = record.tts as Record<string, unknown>;
+    if (
+      ttsRecord.engine === "local" ||
+      ttsRecord.engine === "system" ||
+      ttsRecord.engine === "cloud"
+    ) {
+      const ttsSpeed =
+        typeof ttsRecord.speed === "number" &&
+        Number.isFinite(ttsRecord.speed) &&
+        ttsRecord.speed >= 0.5 &&
+        ttsRecord.speed <= 2.0
+          ? ttsRecord.speed
+          : undefined;
+      const ttsKeepLoaded =
+        typeof ttsRecord.keep_loaded_seconds === "number" &&
+        Number.isSafeInteger(ttsRecord.keep_loaded_seconds)
+          ? ttsRecord.keep_loaded_seconds
+          : undefined;
+      tts = {
+        engine: ttsRecord.engine,
+        computerId: optionalString(ttsRecord.computer_id),
+        modelId: optionalString(ttsRecord.model_id),
+        voice: optionalString(ttsRecord.voice),
+        speed: ttsSpeed,
+        useGpu:
+          typeof ttsRecord.use_gpu === "boolean"
+            ? ttsRecord.use_gpu
+            : undefined,
+        keepLoadedSeconds: ttsKeepLoaded,
+        tenantId: optionalString(ttsRecord.tenant_id),
+        ownerActorId: optionalString(ttsRecord.owner_actor_id),
+      };
+    }
+  }
+  const liveEngine =
+    record.live_engine === "xai" || record.live_engine === "cascaded"
+      ? record.live_engine
+      : undefined;
+  const meetingCoachEnabled =
+    typeof record.meeting_coach_enabled === "boolean"
+      ? record.meeting_coach_enabled
+      : undefined;
+  const meetingCoachScopeKey = optionalString(record.meeting_coach_scope_key);
+  const meetingCoachOwnerAccountId = optionalString(
+    record.meeting_coach_owner_account_id,
+  );
+  return {
+    provider: record.provider,
+    ...(liveEngine ? { liveEngine } : {}),
+    computerId: optionalString(record.computer_id),
+    modelId: optionalString(record.model_id),
+    language: optionalString(record.language),
+    useGpu: typeof record.use_gpu === "boolean" ? record.use_gpu : undefined,
+    keepLoadedSeconds,
+    tenantId: optionalString(record.tenant_id),
+    ownerActorId: optionalString(record.owner_actor_id),
+    ...(meetingCoachEnabled !== undefined ? { meetingCoachEnabled } : {}),
+    ...(meetingCoachScopeKey ? { meetingCoachScopeKey } : {}),
+    ...(meetingCoachOwnerAccountId ? { meetingCoachOwnerAccountId } : {}),
+    ...(tts ? { tts } : {}),
+  };
+}
