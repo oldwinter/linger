@@ -13,6 +13,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 export type SecondaryRouteKey =
   | "shared-room-history"
   | "shared-wiki-garden"
+  | "remote-relay"
   | "oauth-complete"
   | "connect-computer"
   | "catch-up"
@@ -56,6 +57,11 @@ export async function loadSecondaryRoute(
         Component: (
           await import("@/features/wiki-garden-share/shared-wiki-garden-page")
         ).SharedWikiGardenPage,
+      };
+    case "remote-relay":
+      return {
+        Component: (await import("@/features/remote-relay/remote-connect-page"))
+          .RemoteConnectPage,
       };
     case "oauth-complete":
       return {
