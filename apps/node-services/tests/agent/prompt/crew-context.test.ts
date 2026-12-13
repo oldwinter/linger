@@ -76,5 +76,41 @@ describe("renderCrewContext", () => {
     expect(rendered).toContain("<crew-context>");
     expect(rendered).toContain("scenario-scoped crew responsibilities");
     expect(rendered).not.toContain("teamhub crew status|diagnose|dry-run");
+    expect(rendered).not.toContain("focus_area");
+  });
+
+  it("includes optional life_wheel focus_area on groups and scenarios when present", () => {
+    const rendered = renderCrewContext({
+      agentType: "anotherme",
+      crewContext: {
+        crewStateVersion: 4,
+        singleHelperDirectPreserved: true,
+        groups: [
+          {
+            id: "cgrp_fw",
+            groupKey: "family_weekend",
+            name: "Family Weekend",
+            purposeSlot: "ongoing_help",
+            focusArea: "family",
+            memberActorIds: ["actor_plan"],
+          },
+        ],
+        scenarios: [
+          {
+            id: "cscn_fw",
+            scenarioKey: "weekly_family",
+            name: "Weekly Family Plan",
+            templateKind: "life_wheel",
+            focusArea: "family",
+            entryAgentActorId: "actor_plan",
+            singleHelperDirectPreserved: true,
+            roles: [],
+          },
+        ],
+      },
+    });
+    expect(rendered).toBeDefined();
+    expect(rendered).toContain('"focus_area":"family"');
+    expect(rendered).toContain('"template_kind":"life_wheel"');
   });
 });

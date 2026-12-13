@@ -208,7 +208,7 @@ ORDER BY sum(aub.run_count) DESC, aub.agent_actor_id ASC
 LIMIT 100;
 
 -- name: ListActiveCrewGroups :many
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE tenant_id = sqlc.arg(tenant_id)::text
@@ -217,7 +217,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY updated_at DESC, id ASC;
 
 -- name: GetActiveCrewGroupByKey :one
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE tenant_id = sqlc.arg(tenant_id)::text
@@ -226,7 +226,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND deleted_at IS NULL;
 
 -- name: GetCrewGroupByID :one
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE id = sqlc.arg(id)::text
@@ -235,7 +235,7 @@ WHERE id = sqlc.arg(id)::text
 
 -- name: InsertCrewGroup :one
 INSERT INTO public.crew_groups (
-    id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, revision
+    id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area, revision
 )
 VALUES (
     sqlc.arg(id)::text,
@@ -245,9 +245,10 @@ VALUES (
     sqlc.arg(name)::text,
     sqlc.arg(template_kind)::text,
     sqlc.arg(purpose_slot)::text,
+    sqlc.arg(focus_area)::text,
     1
 )
-RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
           revision, deleted_at, created_at, updated_at;
 
 -- name: UpdateCrewGroup :one
@@ -255,13 +256,14 @@ UPDATE public.crew_groups
 SET name = sqlc.arg(name)::text,
     template_kind = sqlc.arg(template_kind)::text,
     purpose_slot = sqlc.arg(purpose_slot)::text,
+    focus_area = sqlc.arg(focus_area)::text,
     revision = revision + 1,
     deleted_at = NULL,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
           revision, deleted_at, created_at, updated_at;
 
 -- name: SoftDeleteCrewGroup :exec
@@ -316,7 +318,7 @@ WHERE group_id = sqlc.arg(group_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
 
 -- name: ListActiveCrewScenarios :many
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -326,7 +328,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY updated_at DESC, id ASC;
 
 -- name: GetActiveCrewScenarioByKey :one
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -336,7 +338,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND deleted_at IS NULL;
 
 -- name: GetCrewScenarioByID :one
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -346,7 +348,7 @@ WHERE id = sqlc.arg(id)::text
 
 -- name: InsertCrewScenario :one
 INSERT INTO public.crew_scenarios (
-    id, tenant_id, owner_actor_id, scenario_key, name, template_kind,
+    id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area,
     group_id, entry_agent_actor_id, single_helper_direct_preserved, active_revision_id, revision
 )
 VALUES (
@@ -356,13 +358,14 @@ VALUES (
     sqlc.arg(scenario_key)::text,
     sqlc.arg(name)::text,
     sqlc.arg(template_kind)::text,
+    sqlc.arg(focus_area)::text,
     sqlc.narg(group_id)::text,
     sqlc.arg(entry_agent_actor_id)::text,
     true,
     sqlc.narg(active_revision_id)::text,
     1
 )
-RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
           entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
           revision, deleted_at, created_at, updated_at;
 
@@ -370,6 +373,7 @@ RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, grou
 UPDATE public.crew_scenarios
 SET name = sqlc.arg(name)::text,
     template_kind = sqlc.arg(template_kind)::text,
+    focus_area = sqlc.arg(focus_area)::text,
     group_id = sqlc.narg(group_id)::text,
     entry_agent_actor_id = sqlc.arg(entry_agent_actor_id)::text,
     active_revision_id = sqlc.narg(active_revision_id)::text,
@@ -379,7 +383,7 @@ SET name = sqlc.arg(name)::text,
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
           entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
           revision, deleted_at, created_at, updated_at;
 
@@ -458,7 +462,7 @@ WHERE scenario_id = sqlc.arg(scenario_id)::text
 -- name: InsertCrewSuggestion :one
 INSERT INTO public.crew_suggestions (
     id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-    recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+    recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
     model_used, payload_json, expires_at
 )
 VALUES (
@@ -470,6 +474,7 @@ VALUES (
     sqlc.arg(verdict)::text,
     sqlc.arg(template_lens)::text,
     sqlc.arg(recommended_template)::text,
+    sqlc.arg(focus_areas)::text[],
     sqlc.arg(matter_key)::text,
     sqlc.arg(evidence_fingerprint)::text,
     sqlc.arg(base_crew_version)::bigint,
@@ -478,13 +483,13 @@ VALUES (
     sqlc.arg(expires_at)::timestamptz
 )
 RETURNING id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-          recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+          recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
           model_used, payload_json, snoozed_until, applied_revision_id,
           proactive_message_id, created_at, updated_at, expires_at;
 
 -- name: GetCrewSuggestionByID :one
 SELECT id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-       recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+       recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
        model_used, payload_json, snoozed_until, applied_revision_id,
        proactive_message_id, created_at, updated_at, expires_at
 FROM public.crew_suggestions
@@ -494,7 +499,7 @@ WHERE id = sqlc.arg(id)::text
 
 -- name: ListCrewSuggestionsByOwner :many
 SELECT id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-       recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+       recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
        model_used, payload_json, snoozed_until, applied_revision_id,
        proactive_message_id, created_at, updated_at, expires_at
 FROM public.crew_suggestions
@@ -514,7 +519,7 @@ WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 RETURNING id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-          recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+          recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
           model_used, payload_json, snoozed_until, applied_revision_id,
           proactive_message_id, created_at, updated_at, expires_at;
 

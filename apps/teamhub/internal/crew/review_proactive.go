@@ -91,7 +91,7 @@ func (s *Service) SubmitRevisionFeedback(
 	if req.Outcome == httpapi.CrewFeedbackKeepHelpful {
 		tpl := httpapi.CrewTemplateKind(revRow.TemplateKind)
 		if validTemplateKind(tpl) && !slices.Contains(preferred, string(tpl)) {
-			preferred = appendUniqueBounded(preferred, string(tpl), 3)
+			preferred = appendUniqueBounded(preferred, string(tpl), MaxPreferredTemplates)
 		}
 	} else if req.Outcome == httpapi.CrewFeedbackRevertPreferred {
 		for _, sk := range revRow.ScenarioKeys {
@@ -270,6 +270,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		Verdict:             string(draft.Verdict),
 		TemplateLens:        string(httpapi.CrewTemplateLensAuto),
 		RecommendedTemplate: string(draft.RecommendedTemplate),
+		FocusAreas:          []string{},
 		MatterKey:           draft.MatterKey,
 		EvidenceFingerprint: evidence.EvidenceFingerprint,
 		BaseCrewVersion:     ownerState.StateVersion,

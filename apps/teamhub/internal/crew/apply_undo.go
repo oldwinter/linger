@@ -26,6 +26,7 @@ type groupSnapshot struct {
 	Name           string   `json:"name,omitempty"`
 	TemplateKind   string   `json:"template_kind,omitempty"`
 	PurposeSlot    string   `json:"purpose_slot,omitempty"`
+	FocusArea      string   `json:"focus_area,omitempty"`
 	MemberActorIDs []string `json:"member_actor_ids,omitempty"`
 }
 
@@ -46,6 +47,7 @@ type scenarioSnapshot struct {
 	ScenarioKey       string                 `json:"scenario_key"`
 	Name              string                 `json:"name,omitempty"`
 	TemplateKind      string                 `json:"template_kind,omitempty"`
+	FocusArea         string                 `json:"focus_area,omitempty"`
 	GroupID           *string                `json:"group_id,omitempty"`
 	EntryAgentActorID string                 `json:"entry_agent_actor_id,omitempty"`
 	ActiveRevisionID  *string                `json:"active_revision_id,omitempty"`
@@ -158,6 +160,15 @@ func (s *Service) ApplySuggestion(
 	}
 	if err := lockAndVerifyHelpersInTx(ctx, queries, tenantID, ownerActorID, resolved); err != nil {
 		return ApplyResult{}, err
+	}
+	if suggestion.FocusAreas != nil && len(*suggestion.FocusAreas) > 0 {
+		curGroups, curScenarios, loadErr := loadCrewState(ctx, queries, tenantID, ownerActorID)
+		if loadErr != nil {
+			return ApplyResult{}, loadErr
+		}
+		if err := ensureOperationsRespectFocusAreas(resolved, *suggestion.FocusAreas, curGroups, curScenarios); err != nil {
+			return ApplyResult{}, err
+		}
 	}
 
 	touchedGroupKeys, touchedScenarioKeys := collectTouchedKeys(resolved)
@@ -513,6 +524,7 @@ func captureRevisionSnapshotTx(
 			Name:           gRow.Name,
 			TemplateKind:   gRow.TemplateKind,
 			PurposeSlot:    gRow.PurposeSlot,
+			FocusArea:      gRow.FocusArea,
 			MemberActorIDs: memberIDs,
 		}
 	}
@@ -555,6 +567,7 @@ func captureRevisionSnapshotTx(
 			ScenarioKey:       scRow.ScenarioKey,
 			Name:              scRow.Name,
 			TemplateKind:      scRow.TemplateKind,
+			FocusArea:         scRow.FocusArea,
 			EntryAgentActorID: scRow.EntryAgentActorID,
 			Roles:             roleSnaps,
 		}
@@ -592,6 +605,7 @@ func executeResolvedOperationsTx(
 			if p.PurposeSlot != nil && validPurposeSlot(*p.PurposeSlot) {
 				slot = string(*p.PurposeSlot)
 			}
+			focusArea := focusAreaString(p.FocusArea)
 			gRow, err := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: gk,
 			})
@@ -599,7 +613,7 @@ func executeResolvedOperationsTx(
 			if errors.Is(err, pgx.ErrNoRows) {
 				inserted, insErr := queries.InsertCrewGroup(ctx, store.InsertCrewGroupParams{
 					ID: idgen.New("cgrp"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					GroupKey: gk, Name: name, TemplateKind: tpl, PurposeSlot: slot,
+					GroupKey: gk, Name: name, TemplateKind: tpl, PurposeSlot: slot, FocusArea: focusArea,
 				})
 				if insErr != nil {
 					return insErr
@@ -608,9 +622,12 @@ func executeResolvedOperationsTx(
 			} else if err != nil {
 				return err
 			} else {
+				if focusArea == "" {
+					focusArea = gRow.FocusArea
+				}
 				updated, updErr := queries.UpdateCrewGroup(ctx, store.UpdateCrewGroupParams{
 					ID: gRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-					Name: name, TemplateKind: tpl, PurposeSlot: slot,
+					Name: name, TemplateKind: tpl, PurposeSlot: slot, FocusArea: focusArea,
 				})
 				if updErr != nil {
 					return updErr
@@ -645,7 +662,7 @@ func executeResolvedOperationsTx(
 				}
 				inserted, insErr := queries.InsertCrewGroup(ctx, store.InsertCrewGroupParams{
 					ID: idgen.New("cgrp"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					GroupKey: gk, Name: name, TemplateKind: string(op.TemplateLens), PurposeSlot: slot,
+					GroupKey: gk, Name: name, TemplateKind: string(op.TemplateLens), PurposeSlot: slot, FocusArea: focusAreaString(p.FocusArea),
 				})
 				if insErr != nil {
 					return insErr
@@ -696,13 +713,14 @@ func executeResolvedOperationsTx(
 					groupID = pgtype.Text{String: gRow.ID, Valid: true}
 				}
 			}
+			focusArea := focusAreaString(p.FocusArea)
 			scRow, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, ScenarioKey: sk,
 			})
 			if errors.Is(err, pgx.ErrNoRows) {
 				if _, insErr := queries.InsertCrewScenario(ctx, store.InsertCrewScenarioParams{
 					ID: idgen.New("cscn"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					ScenarioKey: sk, Name: name, TemplateKind: tpl, GroupID: groupID,
+					ScenarioKey: sk, Name: name, TemplateKind: tpl, FocusArea: focusArea, GroupID: groupID,
 					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
 				}); insErr != nil {
 					return insErr
@@ -713,9 +731,12 @@ func executeResolvedOperationsTx(
 				if !groupID.Valid {
 					groupID = scRow.GroupID
 				}
+				if focusArea == "" {
+					focusArea = scRow.FocusArea
+				}
 				if _, updErr := queries.UpdateCrewScenario(ctx, store.UpdateCrewScenarioParams{
 					ID: scRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-					Name: name, TemplateKind: tpl, GroupID: groupID,
+					Name: name, TemplateKind: tpl, FocusArea: focusArea, GroupID: groupID,
 					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
 				}); updErr != nil {
 					return updErr
@@ -752,7 +773,7 @@ func executeResolvedOperationsTx(
 				}
 				inserted, insErr := queries.InsertCrewScenario(ctx, store.InsertCrewScenarioParams{
 					ID: idgen.New("cscn"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					ScenarioKey: sk, Name: name, TemplateKind: tpl, GroupID: groupID,
+					ScenarioKey: sk, Name: name, TemplateKind: tpl, FocusArea: focusAreaString(p.FocusArea), GroupID: groupID,
 					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
 				})
 				if insErr != nil {
@@ -770,9 +791,13 @@ func executeResolvedOperationsTx(
 				if !groupID.Valid {
 					groupID = scRow.GroupID
 				}
+				roleArea := scRow.FocusArea
+				if reqArea := focusAreaString(p.FocusArea); reqArea != "" {
+					roleArea = reqArea
+				}
 				if _, updErr := queries.UpdateCrewScenario(ctx, store.UpdateCrewScenarioParams{
 					ID: scRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-					Name: scRow.Name, TemplateKind: scRow.TemplateKind, GroupID: groupID,
+					Name: scRow.Name, TemplateKind: scRow.TemplateKind, FocusArea: roleArea, GroupID: groupID,
 					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
 				}); updErr != nil {
 					return updErr
@@ -888,6 +913,7 @@ func groupSnapshotsEqual(a, b groupSnapshot) bool {
 		a.Name == b.Name &&
 		a.TemplateKind == b.TemplateKind &&
 		a.PurposeSlot == b.PurposeSlot &&
+		a.FocusArea == b.FocusArea &&
 		slices.Equal(a.MemberActorIDs, b.MemberActorIDs)
 }
 
@@ -899,8 +925,8 @@ func scenarioSnapshotsEqual(a, b scenarioSnapshot) bool {
 		return true
 	}
 	if a.ID != b.ID || a.Name != b.Name || a.TemplateKind != b.TemplateKind ||
-		a.EntryAgentActorID != b.EntryAgentActorID || derefStr(a.GroupID) != derefStr(b.GroupID) ||
-		len(a.Roles) != len(b.Roles) {
+		a.FocusArea != b.FocusArea || a.EntryAgentActorID != b.EntryAgentActorID ||
+		derefStr(a.GroupID) != derefStr(b.GroupID) || len(a.Roles) != len(b.Roles) {
 		return false
 	}
 	for i := range a.Roles {
@@ -947,7 +973,7 @@ func restoreRevisionSnapshotTx(
 		}
 		if _, err := queries.UpdateCrewGroup(ctx, store.UpdateCrewGroupParams{
 			ID: snap.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-			Name: snap.Name, TemplateKind: snap.TemplateKind, PurposeSlot: snap.PurposeSlot,
+			Name: snap.Name, TemplateKind: snap.TemplateKind, PurposeSlot: snap.PurposeSlot, FocusArea: snap.FocusArea,
 		}); err != nil {
 			return err
 		}
@@ -999,7 +1025,7 @@ func restoreRevisionSnapshotTx(
 		}
 		if _, err := queries.UpdateCrewScenario(ctx, store.UpdateCrewScenarioParams{
 			ID: snap.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-			Name: snap.Name, TemplateKind: snap.TemplateKind, GroupID: groupID,
+			Name: snap.Name, TemplateKind: snap.TemplateKind, FocusArea: snap.FocusArea, GroupID: groupID,
 			EntryAgentActorID: snap.EntryAgentActorID, ActiveRevisionID: activeRev,
 		}); err != nil {
 			return err

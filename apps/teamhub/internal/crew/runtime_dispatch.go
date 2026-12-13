@@ -32,6 +32,7 @@ type ScenarioExecutionPlan struct {
 	ScenarioID       string
 	ScenarioKey      string
 	ScenarioName     string
+	FocusArea        string
 	ActiveRevisionID string
 	CrewStateVersion int64
 	EntryActorID     string
@@ -134,6 +135,7 @@ func ResolveScenarioPlanInTx(
 		ScenarioID:       scRow.ID,
 		ScenarioKey:      scRow.ScenarioKey,
 		ScenarioName:     scRow.Name,
+		FocusArea:        scRow.FocusArea,
 		ActiveRevisionID: activeRevID,
 		CrewStateVersion: ownerState.StateVersion,
 		EntryActorID:     scRow.EntryAgentActorID,
@@ -146,7 +148,11 @@ func ResolveScenarioPlanInTx(
 // snapshotted into a newly dispatched task brief so existing running tasks remain unaffected by later edits or undo.
 func RenderScenarioBriefPrefix(plan ScenarioExecutionPlan) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Crew Scenario %q (version %d; applies to this task only; direct single-helper Q&A stays unchanged)]\n", plan.ScenarioName, plan.CrewStateVersion)
+	areaTag := ""
+	if plan.FocusArea != "" {
+		areaTag = fmt.Sprintf(", area=%s", plan.FocusArea)
+	}
+	fmt.Fprintf(&b, "[Crew Scenario %q (version %d%s; applies to this task only; direct single-helper Q&A stays unchanged)]\n", plan.ScenarioName, plan.CrewStateVersion, areaTag)
 	fmt.Fprintf(&b, "- Entry coordinator: %s\n", plan.EntryActorID)
 	for _, r := range plan.Roles {
 		fmt.Fprintf(&b, "- %s (%s): %s", r.DisplayName, r.RoleKind, r.Responsibility)
@@ -471,7 +477,7 @@ func (s *Service) ResolveRouteForOwner(
 	if err != nil {
 		return agentapi.CrewResolveRouteResponse{}, err
 	}
-	return agentapi.CrewResolveRouteResponse{
+	resp := agentapi.CrewResolveRouteResponse{
 		RouteMode:                   agentapi.CrewResolvedRouteCrewScenario,
 		CrewStateVersion:            plan.CrewStateVersion,
 		ScenarioId:                  &plan.ScenarioID,
@@ -480,7 +486,12 @@ func (s *Service) ResolveRouteForOwner(
 		EntryAgentActorId:           &plan.EntryActorID,
 		SingleHelperDirectPreserved: true,
 		RolePlan:                    toAgentScenarioRoles(plan.Roles),
-	}, nil
+	}
+	if plan.FocusArea != "" {
+		fa := agentapi.CrewLifeWheelArea(plan.FocusArea)
+		resp.FocusArea = &fa
+	}
+	return resp, nil
 }
 
 func toAgentScenarioRoles(in []httpapi.CrewScenarioRole) []agentapi.CrewScenarioRole {
@@ -529,13 +540,18 @@ func BuildAgentCrewContext(
 		if agentType == "general" && !containsString(g.MemberActorIds, agentActorID) {
 			continue
 		}
-		outGroups = append(outGroups, internalapi.AgentCrewGroupRef{
+		ref := internalapi.AgentCrewGroupRef{
 			Id:             g.Id,
 			GroupKey:       g.GroupKey,
 			Name:           g.Name,
 			PurposeSlot:    internalapi.CrewGroupPurposeSlot(g.PurposeSlot),
 			MemberActorIds: g.MemberActorIds,
-		})
+		}
+		if g.FocusArea != nil {
+			fa := internalapi.CrewLifeWheelArea(*g.FocusArea)
+			ref.FocusArea = &fa
+		}
+		outGroups = append(outGroups, ref)
 	}
 	outScenarios := make([]internalapi.AgentCrewScenarioRef, 0, len(scenarios))
 	for _, sc := range scenarios {
@@ -554,7 +570,7 @@ func BuildAgentCrewContext(
 				Ordinal:          r.Ordinal,
 			})
 		}
-		outScenarios = append(outScenarios, internalapi.AgentCrewScenarioRef{
+		scRef := internalapi.AgentCrewScenarioRef{
 			Id:                          sc.Id,
 			ScenarioKey:                 sc.ScenarioKey,
 			Name:                        sc.Name,
@@ -562,7 +578,12 @@ func BuildAgentCrewContext(
 			EntryAgentActorId:           sc.EntryAgentActorId,
 			SingleHelperDirectPreserved: sc.SingleHelperDirectPreserved,
 			Roles:                       roles,
-		})
+		}
+		if sc.FocusArea != nil {
+			fa := internalapi.CrewLifeWheelArea(*sc.FocusArea)
+			scRef.FocusArea = &fa
+		}
+		outScenarios = append(outScenarios, scRef)
 	}
 	if len(outGroups) == 0 && len(outScenarios) == 0 {
 		return nil, nil

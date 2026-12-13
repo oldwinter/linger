@@ -142,8 +142,11 @@ func TestCrewDiagnosis_EvidenceTemplatesColdStartPrivacyAndAvailability(t *testi
 		if overview.Availability.Status != httpapi.CrewAvailabilityUnconfigured {
 			t.Fatalf("expected unconfigured availability, got %+v", overview.Availability)
 		}
-		if len(overview.Templates) != 3 {
-			t.Fatalf("expected 3 builtin templates, got %d", len(overview.Templates))
+		if len(overview.Templates) != 4 {
+			t.Fatalf("expected 4 builtin templates, got %d", len(overview.Templates))
+		}
+		if overview.Templates[3].Id != httpapi.CrewTemplateLifeWheel || overview.Templates[3].DefaultFocusAreas == nil || len(*overview.Templates[3].DefaultFocusAreas) != 8 {
+			t.Fatalf("expected 4th builtin template life_wheel with 8 default_focus_areas, got %+v", overview.Templates[3])
 		}
 
 		status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{}, "")
@@ -251,6 +254,8 @@ func TestCrewDiagnosis_EvidenceTemplatesColdStartPrivacyAndAvailability(t *testi
 					effTpl = httpapi.CrewEffectiveTemplateByPurpose
 				case httpapi.CrewTemplateLensLifeAssistant:
 					effTpl = httpapi.CrewEffectiveTemplateLifeAssistant
+				case httpapi.CrewTemplateLensLifeWheel:
+					effTpl = httpapi.CrewEffectiveTemplateLifeWheel
 				}
 				entryID := writerID
 				scKey := "release_review"
@@ -371,9 +376,9 @@ func TestCrewDiagnosis_EvidenceTemplatesColdStartPrivacyAndAvailability(t *testi
 			t.Fatalf("expected Release Review grounded in evidence, got %+v", histAResp.Suggestion)
 		}
 
-		// C. Switch across all 3 templates on the SAME real usage evidence -> same factual evidence IDs, different template lenses.
+		// C. Switch across all 4 templates on the SAME real usage evidence -> same factual evidence IDs, different template lenses.
 		baseEvID := histAResp.Suggestion.EvidenceItems[0].EvidenceId
-		for _, lens := range []string{"by_purpose", "expert_panel", "life_assistant"} {
+		for _, lens := range []string{"by_purpose", "expert_panel", "life_assistant", "life_wheel"} {
 			status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{
 				"template_lens": lens,
 			}, "")

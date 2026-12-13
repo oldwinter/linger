@@ -85,6 +85,50 @@ describe("crew CLI commands", () => {
       suggestion_id: "csug_1",
       selected_operation_ids: ["op_1", "op_2"],
     });
+
+    const wheelArgs = parseArguments(
+      [
+        "--template",
+        "life_wheel",
+        "--focus-area",
+        "health",
+        "--focus-area",
+        "family",
+        "--focus-area",
+        "health",
+      ],
+      diagnose.options,
+    );
+    const normalizedWheel = await diagnose.normalize(wheelArgs, stubInput);
+    expect(normalizedWheel.input).toEqual({
+      template_lens: "life_wheel",
+      focus_areas: ["health", "family"],
+    });
+
+    await expect(
+      diagnose.normalize(
+        parseArguments(["--focus-area", "not_a_domain"], diagnose.options),
+        stubInput,
+      ),
+    ).rejects.toThrow();
+
+    const dryWheelArgs = parseArguments(
+      [
+        "--sample-request",
+        "Plan weekend family outing",
+        "--suggestion-id",
+        "csug_wheel_1",
+        "--focus-area",
+        "family",
+      ],
+      dryRun.options,
+    );
+    const normalizedDryWheel = await dryRun.normalize(dryWheelArgs, stubInput);
+    expect(normalizedDryWheel.input).toEqual({
+      sample_request: "Plan weekend family outing",
+      suggestion_id: "csug_wheel_1",
+      focus_areas: ["family"],
+    });
   });
 
   it("accepts --crew-scenario on agent dispatch and task create", async () => {

@@ -425,3 +425,488 @@ func TestModelDiagnoser_HTTPFramingAndErrorMapping(t *testing.T) {
 		t.Fatalf("expected ErrComputerOffline, got %v", err)
 	}
 }
+
+func TestBuiltinTemplates_FourCombinableIncludingOrderedLifeWheel(t *testing.T) {
+	t.Parallel()
+	defs := BuiltinTemplates()
+	if len(defs) != 4 {
+		t.Fatalf("expected 4 builtin templates, got %d", len(defs))
+	}
+	wantAreas := []httpapi.CrewLifeWheelArea{
+		httpapi.CrewLifeWheelAreaHealth,
+		httpapi.CrewLifeWheelAreaCareer,
+		httpapi.CrewLifeWheelAreaFinances,
+		httpapi.CrewLifeWheelAreaGrowth,
+		httpapi.CrewLifeWheelAreaFamily,
+		httpapi.CrewLifeWheelAreaIntimacy,
+		httpapi.CrewLifeWheelAreaFriends,
+		httpapi.CrewLifeWheelAreaLeisure,
+	}
+	wheel := defs[3]
+	if wheel.Id != httpapi.CrewTemplateLifeWheel || !wheel.Combinable || wheel.DefaultFocusAreas == nil {
+		t.Fatalf("unexpected 4th template: %+v", wheel)
+	}
+	got, _ := json.Marshal(*wheel.DefaultFocusAreas)
+	want, _ := json.Marshal(wantAreas)
+	if string(got) != string(want) {
+		t.Fatalf("default_focus_areas order mismatch: got=%s want=%s", got, want)
+	}
+
+	// normalizeFocusAreas deduplicates and rejects unknown or oversized lists.
+	raw := []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily, httpapi.CrewLifeWheelAreaHealth, httpapi.CrewLifeWheelAreaFamily}
+	deduped, err := normalizeFocusAreas(&raw)
+	if err != nil || len(deduped) != 2 || deduped[0] != httpapi.CrewLifeWheelAreaFamily || deduped[1] != httpapi.CrewLifeWheelAreaHealth {
+		t.Fatalf("unexpected deduped focus areas: %+v err=%v", deduped, err)
+	}
+	bad := []httpapi.CrewLifeWheelArea{"unknown_domain"}
+	if _, err := normalizeFocusAreas(&bad); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for unknown focus_area, got %v", err)
+	}
+}
+
+func TestCrewDiagnosisOutputSchema_DynamicConstraintsForFocusAreasAndColdStart(t *testing.T) {
+	t.Parallel()
+
+	// 1. Focus areas without focus_prompt: omit user_stated_goal, lock focus_area enum, enforce per-kind required fields.
+	input := testDiagnosisInput()
+	input.TemplateLens = httpapi.CrewTemplateLensLifeWheel
+	input.FocusAreas = []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily}
+	careerArea := httpapi.CrewLifeWheelAreaCareer
+	input.Scenarios = []httpapi.CrewScenario{{
+		ScenarioKey:       "weekly_work",
+		Name:              "Career planning",
+		EntryAgentActorId: "actor_checker",
+		TemplateKind:      httpapi.CrewEffectiveTemplateLifeWheel,
+		FocusArea:         &careerArea,
+	}}
+	schema := crewDiagnosisOutputSchema(input)
+	rawSchema, _ := json.Marshal(schema)
+	schemaText := string(rawSchema)
+	if strings.Contains(schemaText, "user_stated_goal") {
+		t.Fatalf("schema must omit user_stated_goal when focus_prompt is empty: %s", schemaText)
+	}
+	if strings.Contains(schemaText, `"weekly_work"`) {
+		t.Fatalf("schema must not expose unselected career scenario key in remove_scenario_role: %s", schemaText)
+	}
+	props := schema["properties"].(map[string]any)
+	ops := props["operations"].(map[string]any)
+	items := ops["items"].(map[string]any)
+	variants, ok := items["anyOf"].([]map[string]any)
+	if !ok || len(variants) < 4 {
+		t.Fatalf("expected discriminated anyOf operation variants, got %+v", items)
+	}
+	for _, v := range variants {
+		p := v["properties"].(map[string]any)["payload"].(map[string]any)
+		pReq := p["required"].([]string)
+		hasFocusReq := false
+		for _, r := range pReq {
+			if r == "focus_area" {
+				hasFocusReq = true
+			}
+		}
+		if !hasFocusReq {
+			t.Fatalf("expected focus_area required on variant payload when focus_areas selected: %+v", v)
+		}
+		faEnum := p["properties"].(map[string]any)["focus_area"].(map[string]any)["enum"].([]string)
+		if len(faEnum) != 1 || faEnum[0] != "family" {
+			t.Fatalf("expected focus_area enum restricted to [family], got %+v", faEnum)
+		}
+	}
+
+	// 2. Empty cold start (no evidence, no focus_prompt, no existing crew): lock verdict to needs_input and maxItems=0.
+	coldInput := testDiagnosisInput()
+	coldInput.TemplateLens = httpapi.CrewTemplateLensLifeWheel
+	coldInput.FocusAreas = []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily}
+	coldInput.Evidence.Items = nil
+	coldInput.Evidence.ByID = map[string]httpapi.CrewEvidenceItem{}
+	coldSchema := crewDiagnosisOutputSchema(coldInput)
+	coldProps := coldSchema["properties"].(map[string]any)
+	verdictEnum := coldProps["verdict"].(map[string]any)["enum"].([]string)
+	if len(verdictEnum) != 1 || verdictEnum[0] != "needs_input" {
+		t.Fatalf("expected cold-start verdict enum [needs_input], got %+v", verdictEnum)
+	}
+	if coldProps["operations"].(map[string]any)["maxItems"].(int) != 0 {
+		t.Fatalf("expected cold-start operations maxItems=0")
+	}
+}
+
+func TestParseAndValidateDiagnosisDraft_LifeWheelFocusAreasAndSameKeyGuards(t *testing.T) {
+	t.Parallel()
+
+	// 1. Comma-only headline and user_stated_goal without focus_prompt must fail closed.
+	coldInput := testDiagnosisInput()
+	coldInput.TemplateLens = httpapi.CrewTemplateLensLifeWheel
+	coldInput.FocusAreas = []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily}
+	coldInput.Evidence.Items = nil
+	coldInput.Evidence.ByID = map[string]httpapi.CrewEvidenceItem{}
+
+	commaDraft, _ := json.Marshal(map[string]any{
+		"verdict":              "needs_input",
+		"recommended_template": "life_wheel",
+		"matter_key":           "cold_family",
+		"headline":             ",",
+		"summary":              "Not enough usage records yet to recommend changes.",
+		"clarifying_question":  "Which family routine would you like help organizing first?",
+		"facts":                []any{},
+		"bottlenecks":          []any{},
+		"operations":           []any{},
+	})
+	if _, err := ParseAndValidateDiagnosisDraft(commaDraft, coldInput, "test"); !errors.Is(err, ErrInvalidModelOutput) {
+		t.Fatalf("expected ErrInvalidModelOutput for punctuation-only headline, got %v", err)
+	}
+
+	goalWithoutPrompt, _ := json.Marshal(map[string]any{
+		"verdict":              "no_change_needed",
+		"recommended_template": "life_wheel",
+		"matter_key":           "family_focus",
+		"headline":             "Family helpers look steady",
+		"summary":              "No changes needed right now.",
+		"facts": []map[string]any{{
+			"statement":    "User picked family focus area.",
+			"basis":        "user_stated_goal",
+			"evidence_ids": []string{},
+		}},
+		"bottlenecks": []any{},
+		"operations":  []any{},
+	})
+	if _, err := ParseAndValidateDiagnosisDraft(goalWithoutPrompt, coldInput, "test"); !errors.Is(err, ErrInvalidModelOutput) {
+		t.Fatalf("expected ErrInvalidModelOutput when user_stated_goal used without focus_prompt, got %v", err)
+	}
+
+	// 2. 8x8 selected-area enforcement: 8 same-area accepted, 56 cross-area rejected.
+	areas := DefaultLifeWheelAreas()
+	matched, blocked := 0, 0
+	for _, selected := range areas {
+		in := testDiagnosisInput()
+		in.TemplateLens = httpapi.CrewTemplateLensLifeWheel
+		in.FocusAreas = []httpapi.CrewLifeWheelArea{selected}
+		for _, tagged := range areas {
+			raw, _ := json.Marshal(map[string]any{
+				"verdict":              "propose",
+				"recommended_template": "life_wheel",
+				"matter_key":           "wheel_test",
+				"headline":             "Set up focused coordinator",
+				"summary":              "Organize the selected area cleanly.",
+				"facts": []map[string]any{{
+					"statement":    "Manual handoffs observed.",
+					"basis":        "observed_fact",
+					"evidence_ids": []string{"ev_handoff_1"},
+				}},
+				"bottlenecks": []any{},
+				"operations": []map[string]any{{
+					"operation_id":   "op_1",
+					"kind":           "upsert_scenario",
+					"template_lens":  "life_wheel",
+					"target_kind":    "scenario",
+					"target_label":   "Focused Scenario",
+					"before_summary": "No division yet",
+					"after_summary":  "Writer coordinates",
+					"impact_scope":   "Only new tasks",
+					"evidence_ids":   []string{"ev_handoff_1"},
+					"selectable":     true,
+					"payload": map[string]any{
+						"scenario_key":         "focused_scenario",
+						"scenario_name":        "Focused Scenario",
+						"template_kind":        "life_wheel",
+						"focus_area":           tagged,
+						"entry_agent_actor_id": "actor_writer",
+					},
+				}},
+			})
+			_, err := ParseAndValidateDiagnosisDraft(raw, in, "test")
+			if selected == tagged {
+				if err != nil {
+					t.Errorf("expected match %s to succeed, got %v", selected, err)
+				} else {
+					matched++
+				}
+			} else if !errors.Is(err, ErrInvalidModelOutput) {
+				t.Errorf("expected mismatch selected=%s tagged=%s to fail closed, got %v", selected, tagged, err)
+			} else {
+				blocked++
+			}
+		}
+	}
+	if matched != 8 || blocked != 56 {
+		t.Fatalf("expected 8 matched and 56 blocked, got matched=%d blocked=%d", matched, blocked)
+	}
+
+	// 3. Reject same-key overwrite across unselected area AND untagged mixed operation when focus_areas selected.
+	focused := testDiagnosisInput()
+	focused.TemplateLens = httpapi.CrewTemplateLensLifeWheel
+	focused.FocusAreas = []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily}
+	career := httpapi.CrewLifeWheelAreaCareer
+	focused.Groups = []httpapi.CrewGroup{{
+		Id:             "cgrp_career",
+		GroupKey:       "career_core",
+		Name:           "Career Core",
+		TemplateKind:   httpapi.CrewEffectiveTemplateLifeWheel,
+		PurposeSlot:    httpapi.CrewGroupSlotOngoingHelp,
+		FocusArea:      &career,
+		MemberActorIds: []string{"actor_checker"},
+	}}
+	focused.Scenarios = []httpapi.CrewScenario{{
+		Id:                "cscn_career",
+		ScenarioKey:       "weekly_work",
+		Name:              "Career planning",
+		TemplateKind:      httpapi.CrewEffectiveTemplateLifeWheel,
+		FocusArea:         &career,
+		EntryAgentActorId: "actor_checker",
+	}}
+
+	for _, tc := range []struct {
+		name        string
+		scenarioKey string
+		lens        string
+		tag         string
+	}{
+		{"same-key-unselected-area", "weekly_work", "life_wheel", "family"},
+		{"mixed-missing-focus-area", "weekly_family", "mixed", ""},
+	} {
+		payload := map[string]any{
+			"scenario_key":         tc.scenarioKey,
+			"scenario_name":        "Weekly family",
+			"template_kind":        tc.lens,
+			"entry_agent_actor_id": "actor_writer",
+		}
+		if tc.tag != "" {
+			payload["focus_area"] = tc.tag
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"verdict":              "propose",
+			"recommended_template": "mixed",
+			"matter_key":           "focus_guard",
+			"headline":             "Family coordination",
+			"summary":              "Check family scope guard.",
+			"facts":                []any{},
+			"bottlenecks":          []any{},
+			"operations": []map[string]any{{
+				"operation_id":   "op_guard",
+				"kind":           "upsert_scenario",
+				"template_lens":  tc.lens,
+				"target_kind":    "scenario",
+				"target_label":   "Weekly family",
+				"before_summary": "None",
+				"after_summary":  "Writer leads",
+				"impact_scope":   "New tasks",
+				"evidence_ids":   []string{"ev_handoff_1"},
+				"selectable":     true,
+				"payload":        payload,
+			}},
+		})
+		if _, err := ParseAndValidateDiagnosisDraft(raw, focused, "test"); !errors.Is(err, ErrInvalidModelOutput) {
+			t.Fatalf("case %s: expected ErrInvalidModelOutput, got %v", tc.name, err)
+		}
+	}
+
+	// 4. ensureOperationsRespectFocusAreas and BuildRoutePreview protect unselected career scenario.
+	family := httpapi.CrewLifeWheelAreaFamily
+	scKey := "weekly_work"
+	scName := "Attempted overwrite"
+	writerID := "actor_writer"
+	overwriteOp := ResolvedOperation{
+		Operation: httpapi.CrewProposedOperation{
+			OperationId: "op_overwrite",
+			Kind:        httpapi.CrewOpUpsertScenario,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey:       &scKey,
+				ScenarioName:      &scName,
+				EntryAgentActorId: &writerID,
+				FocusArea:         &family,
+			},
+		},
+	}
+	if err := ensureOperationsRespectFocusAreas([]ResolvedOperation{overwriteOp}, focused.FocusAreas, focused.Groups, focused.Scenarios); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ensureOperationsRespectFocusAreas to block same-key career overwrite, got %v", err)
+	}
+
+	before := BuildRoutePreview(focused.Groups, focused.Scenarios, "weekly_family", focused.Evidence.ActiveHelpers)
+	if before.FocusArea != nil || before.Mode != httpapi.CrewRouteModeManualHandoff {
+		t.Fatalf("before preview for new weekly_family must not fall back to unrelated career state, got %+v", before)
+	}
+	filtGroups, filtScenarios := filterCrewStateForPreview(focused.Groups, focused.Scenarios, focused.FocusAreas, "")
+	if len(filtGroups) != 0 || len(filtScenarios) != 0 {
+		t.Fatalf("focus_areas filter must exclude unrelated career items, got groups=%d scenarios=%d", len(filtGroups), len(filtScenarios))
+	}
+}
+
+func TestGroupMemberOverlap_NormalizedBeforePreviewAndConsistentForHistoricalSuggestions(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_plan":     {ActorID: "actor_plan", DisplayName: "Weekend planner", Description: "Plans outings", Status: "active"},
+		"actor_calendar": {ActorID: "actor_calendar", DisplayName: "Family calendar", Description: "Tracks calendar", Status: "active"},
+		"actor_extra":    {ActorID: "actor_extra", DisplayName: "Extra helper", Description: "Helps with errands", Status: "active"},
+	}
+	ev := httpapi.CrewEvidenceItem{
+		EvidenceId:     "ev_handoff",
+		Kind:           httpapi.CrewEvidenceManualHandoffPattern,
+		WindowDays:     30,
+		HelperActorIds: []string{"actor_plan", "actor_calendar"},
+		Summary:        "5 of 6 tasks involved sequential transfers from Weekend planner to Family calendar.",
+	}
+	in := DiagnosisInput{
+		TenantID:     "tenant_1",
+		OwnerActorID: "owner_1",
+		TemplateLens: httpapi.CrewTemplateLensLifeWheel,
+		FocusAreas:   []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily},
+		StateVersion: 1,
+		Evidence: EvidenceBundle{
+			WindowDays:          30,
+			ActiveHelpers:       helpers,
+			Items:               []httpapi.CrewEvidenceItem{ev},
+			ByID:                map[string]httpapi.CrewEvidenceItem{ev.EvidenceId: ev},
+			EvidenceFingerprint: "fp_overlap",
+		},
+	}
+
+	// 1. Replay actual local-model shape: upsert_group lists [actor_calendar, actor_plan]
+	//    while assign_group_member separately lists actor_plan. Must accept the valid draft
+	//    and strip actor_plan from upsert_group BEFORE user-visible preview.
+	rawModelOutput, _ := json.Marshal(map[string]any{
+		"verdict":              "propose",
+		"recommended_template": "life_assistant",
+		"matter_key":           "family_handoff_friction",
+		"headline":             "Family schedule tasks still rely on repeated manual handoffs",
+		"summary":              "Create a family schedule group and optional helper assignment.",
+		"facts": []map[string]any{{
+			"basis":        "observed_fact",
+			"statement":    "5 of 6 tasks involved sequential transfers.",
+			"evidence_ids": []string{"ev_handoff"},
+		}},
+		"bottlenecks": []any{},
+		"operations": []map[string]any{
+			{
+				"operation_id":   "create_family_group",
+				"kind":           "upsert_group",
+				"template_lens":  "life_assistant",
+				"target_kind":    "group",
+				"target_label":   "Family schedule coordination group",
+				"before_summary": "No family group",
+				"after_summary":  "Create family schedule group",
+				"impact_scope":   "Family schedule coordination only",
+				"evidence_ids":   []string{"ev_handoff"},
+				"selectable":     true,
+				"payload": map[string]any{
+					"focus_area":       "family",
+					"group_key":        "family_schedule_group",
+					"group_name":       "Family schedule coordination",
+					"purpose_slot":     "ongoing_help",
+					"template_kind":    "life_assistant",
+					"member_actor_ids": []string{"actor_calendar", "actor_plan"},
+				},
+			},
+			{
+				"operation_id":    "assign_planner_to_family_group",
+				"kind":            "assign_group_member",
+				"template_lens":   "life_assistant",
+				"target_kind":     "helper",
+				"target_actor_id": "actor_plan",
+				"target_label":    "Weekend planner",
+				"before_summary":  "Not in family group",
+				"after_summary":   "Assign Weekend planner to family group",
+				"impact_scope":    "Family schedule coordination only",
+				"evidence_ids":    []string{"ev_handoff"},
+				"selectable":      true,
+				"payload": map[string]any{
+					"focus_area":    "family",
+					"group_key":     "family_schedule_group",
+					"group_name":    "Family schedule coordination",
+					"purpose_slot":  "ongoing_help",
+					"template_kind": "life_assistant",
+				},
+			},
+		},
+	})
+
+	draft, err := ParseAndValidateDiagnosisDraft(rawModelOutput, in, "local-spark")
+	if err != nil {
+		t.Fatalf("valid draft with overlapping group member must be normalized, not rejected: %v", err)
+	}
+	if draft.Operations[0].Payload.MemberActorIds == nil || len(*draft.Operations[0].Payload.MemberActorIds) != 1 || (*draft.Operations[0].Payload.MemberActorIds)[0] != "actor_calendar" {
+		t.Fatalf("preview upsert_group must strip separately assigned actor_plan, got %+v", draft.Operations[0].Payload.MemberActorIds)
+	}
+
+	sug := httpapi.CrewSuggestion{Operations: draft.Operations, FocusAreas: &in.FocusAreas}
+	// Select ONLY create_family_group -> actor_plan must NOT be added.
+	opsGroupOnly, err := ResolveSelectedOperations(sug, []string{"create_family_group"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations group-only: %v", err)
+	}
+	simGroups, _ := SimulateCrewState(nil, nil, opsGroupOnly, helpers)
+	if len(simGroups) != 1 || len(simGroups[0].MemberActorIds) != 1 || simGroups[0].MemberActorIds[0] != "actor_calendar" {
+		t.Fatalf("selecting only create_family_group must yield [actor_calendar] only, got %+v", simGroups)
+	}
+
+	// Select BOTH -> both members added cleanly.
+	opsBoth, err := ResolveSelectedOperations(sug, []string{"create_family_group", "assign_planner_to_family_group"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations both: %v", err)
+	}
+	simBoth, _ := SimulateCrewState(nil, nil, opsBoth, helpers)
+	if len(simBoth) != 1 || len(simBoth[0].MemberActorIds) != 2 {
+		t.Fatalf("selecting both ops must yield 2 members, got %+v", simBoth)
+	}
+
+	// 2. Historical pre-normalized suggestion (raw overlap still stored in DB) with two different
+	//    separate assign_group_member rows and an already-existing member on currentGroups:
+	gk := "family_schedule_group"
+	gName := "Family schedule v2"
+	fam := httpapi.CrewLifeWheelAreaFamily
+	planID := "actor_plan"
+	extraID := "actor_extra"
+	tpl := httpapi.CrewEffectiveTemplateLifeWheel
+	histSug := httpapi.CrewSuggestion{
+		FocusAreas: &in.FocusAreas,
+		Operations: []httpapi.CrewProposedOperation{
+			{
+				OperationId:  "op_grp_hist",
+				Kind:         httpapi.CrewOpUpsertGroup,
+				TemplateLens: tpl,
+				Payload: httpapi.CrewOperationPayload{
+					GroupKey:       &gk,
+					GroupName:      &gName,
+					FocusArea:      &fam,
+					MemberActorIds: &[]string{"actor_calendar", "actor_plan", "actor_extra"},
+				},
+			},
+			{
+				OperationId:   "op_assign_plan",
+				Kind:          httpapi.CrewOpAssignGroupMember,
+				TemplateLens:  tpl,
+				TargetActorId: &planID,
+				Payload:       httpapi.CrewOperationPayload{GroupKey: &gk, FocusArea: &fam},
+			},
+			{
+				OperationId:   "op_assign_extra",
+				Kind:          httpapi.CrewOpAssignGroupMember,
+				TemplateLens:  tpl,
+				TargetActorId: &extraID,
+				Payload:       httpapi.CrewOperationPayload{GroupKey: &gk, FocusArea: &fam},
+			},
+		},
+	}
+	existingGroups := []httpapi.CrewGroup{{
+		Id:             "cgrp_existing",
+		GroupKey:       gk,
+		Name:           "Family schedule",
+		TemplateKind:   tpl,
+		FocusArea:      &fam,
+		MemberActorIds: []string{"actor_calendar"},
+	}}
+	// Select group update + assign_extra ONLY (leave assign_plan unchecked).
+	// Result must preserve existing actor_calendar, add actor_extra, and exclude unchecked actor_plan!
+	histResolved, err := ResolveSelectedOperations(histSug, []string{"op_grp_hist", "op_assign_extra"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations historical: %v", err)
+	}
+	histGroups, _ := SimulateCrewState(existingGroups, nil, histResolved, helpers)
+	if len(histGroups) != 1 || len(histGroups[0].MemberActorIds) != 2 {
+		t.Fatalf("expected existing actor_calendar + selected actor_extra only, got %+v", histGroups)
+	}
+	for _, mid := range histGroups[0].MemberActorIds {
+		if mid == "actor_plan" {
+			t.Fatalf("unchecked actor_plan leaked from historical suggestion: %+v", histGroups[0].MemberActorIds)
+		}
+	}
+}

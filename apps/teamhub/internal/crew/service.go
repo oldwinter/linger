@@ -215,6 +215,10 @@ func (s *Service) DiagnoseForOwner(
 		}
 		windowDays = *req.WindowDays
 	}
+	focusAreas, err := normalizeFocusAreas(req.FocusAreas)
+	if err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
 	focusPrompt := ""
 	if req.FocusPrompt != nil {
 		focusPrompt = strings.TrimSpace(*req.FocusPrompt)
@@ -247,33 +251,25 @@ func (s *Service) DiagnoseForOwner(
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
-	draft, err := s.diagnoser.Diagnose(ctx, DiagnosisInput{
+	diagInput := DiagnosisInput{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 		TemplateLens: lens,
+		FocusAreas:   focusAreas,
 		FocusPrompt:  focusPrompt,
 		StateVersion: ownerState.StateVersion,
 		Groups:       groups,
 		Scenarios:    scenarios,
 		Preferences:  projectPreferences(ownerState),
 		Evidence:     evidence,
-	})
+	}
+	draft, err := s.diagnoser.Diagnose(ctx, diagInput)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
 	// Re-validate even for custom test Diagnosers so safety invariants cannot be bypassed.
-	if err := validateDiagnosisDraft(&draft, DiagnosisInput{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		TemplateLens: lens,
-		FocusPrompt:  focusPrompt,
-		StateVersion: ownerState.StateVersion,
-		Groups:       groups,
-		Scenarios:    scenarios,
-		Preferences:  projectPreferences(ownerState),
-		Evidence:     evidence,
-	}); err != nil {
+	if err := validateDiagnosisDraft(&draft, diagInput); err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
@@ -300,6 +296,7 @@ func (s *Service) DiagnoseForOwner(
 		Verdict:             string(draft.Verdict),
 		TemplateLens:        string(lens),
 		RecommendedTemplate: string(draft.RecommendedTemplate),
+		FocusAreas:          focusAreaStrings(focusAreas),
 		MatterKey:           draft.MatterKey,
 		EvidenceFingerprint: evidence.EvidenceFingerprint,
 		BaseCrewVersion:     ownerState.StateVersion,
@@ -346,6 +343,10 @@ func (s *Service) DryRunForOwner(
 	if sample == "" || len([]rune(sample)) > 500 {
 		return httpapi.CrewDryRunResponse{}, ErrInvalid
 	}
+	activeFocusAreas, err := normalizeFocusAreas(req.FocusAreas)
+	if err != nil {
+		return httpapi.CrewDryRunResponse{}, err
+	}
 	queries := store.New(s.pool)
 	_, helpers, err := loadOwnerHelpers(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
@@ -377,11 +378,17 @@ func (s *Service) DryRunForOwner(
 		if err != nil {
 			return httpapi.CrewDryRunResponse{}, err
 		}
+		if len(activeFocusAreas) == 0 && sug.FocusAreas != nil {
+			activeFocusAreas = append([]httpapi.CrewLifeWheelArea{}, *sug.FocusAreas...)
+		}
 		var selectedIDs []string
 		if req.SelectedOperationIds != nil {
 			selectedIDs = *req.SelectedOperationIds
 		} else {
 			for _, op := range sug.Operations {
+				if len(activeFocusAreas) > 0 && (op.Payload.FocusArea == nil || !slices.Contains(activeFocusAreas, *op.Payload.FocusArea)) {
+					continue
+				}
 				selectedIDs = append(selectedIDs, op.OperationId)
 			}
 		}
@@ -393,6 +400,11 @@ func (s *Service) DryRunForOwner(
 			resolved, err := ResolveSelectedOperations(sug, selectedIDs, overrides, helpers)
 			if err != nil {
 				return httpapi.CrewDryRunResponse{}, err
+			}
+			if len(activeFocusAreas) > 0 {
+				if err := ensureOperationsRespectFocusAreas(resolved, activeFocusAreas, currentGroups, currentScenarios); err != nil {
+					return httpapi.CrewDryRunResponse{}, err
+				}
 			}
 			if targetScenarioKey == "" {
 				for _, r := range resolved {
@@ -406,17 +418,32 @@ func (s *Service) DryRunForOwner(
 		}
 	}
 
-	beforeRoute := BuildRoutePreview(currentGroups, currentScenarios, targetScenarioKey, helpers)
-	afterRoute := BuildRoutePreview(afterGroups, afterScenarios, targetScenarioKey, helpers)
+	if targetScenarioKey != "" && len(activeFocusAreas) > 0 {
+		for _, sc := range currentScenarios {
+			if sc.ScenarioKey == targetScenarioKey && sc.FocusArea != nil && !slices.Contains(activeFocusAreas, *sc.FocusArea) {
+				return httpapi.CrewDryRunResponse{}, ErrInvalid
+			}
+		}
+	}
 
-	return httpapi.CrewDryRunResponse{
+	beforeGroups, beforeScenarios := filterCrewStateForPreview(currentGroups, currentScenarios, activeFocusAreas, targetScenarioKey)
+	afterPreviewGroups, afterPreviewScenarios := filterCrewStateForPreview(afterGroups, afterScenarios, activeFocusAreas, targetScenarioKey)
+	beforeRoute := BuildRoutePreview(beforeGroups, beforeScenarios, targetScenarioKey, helpers)
+	afterRoute := BuildRoutePreview(afterPreviewGroups, afterPreviewScenarios, targetScenarioKey, helpers)
+
+	resp := httpapi.CrewDryRunResponse{
 		Dispatched:                  false,
 		SampleRequest:               sample,
 		BeforeRoute:                 beforeRoute,
 		AfterRoute:                  afterRoute,
 		SingleHelperDirectPreserved: true,
 		UnchangedGuarantees:         DefaultUnchangedGuarantees(),
-	}, nil
+	}
+	if len(activeFocusAreas) > 0 {
+		areas := append([]httpapi.CrewLifeWheelArea{}, activeFocusAreas...)
+		resp.FocusAreas = &areas
+	}
+	return resp, nil
 }
 
 // ActOnSuggestion snoozes, permanently dismisses, or reopens a suggestion while persisting suppression state.
@@ -604,6 +631,9 @@ func (s *Service) UpdatePreferences(
 	}
 	preferred := nonNilStrings(state.PreferredTemplates)
 	if req.PreferredTemplates != nil {
+		if len(*req.PreferredTemplates) > MaxPreferredTemplates {
+			return httpapi.CrewPreferences{}, ErrInvalid
+		}
 		next := make([]string, 0, len(*req.PreferredTemplates))
 		for _, tpl := range *req.PreferredTemplates {
 			if !validTemplateKind(tpl) {

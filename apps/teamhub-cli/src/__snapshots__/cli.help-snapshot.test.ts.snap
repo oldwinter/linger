@@ -1183,11 +1183,12 @@ When a permission is missing, run teamhub computer permissions request. Never op
   },
   "crew diagnose": {
     "help": "exit 0
-teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]
+teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant|life_wheel>] [--focus-area <area> ...] [--focus <text>] [--window-days <7-90>]
 Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).
 
 Options:
-  --template <value>  Template lens: auto, by_purpose, expert_panel, or life_assistant.
+  --template <value>  Template lens: auto, by_purpose, expert_panel, life_assistant, or life_wheel.
+  --focus-area <value>  Optional life_wheel focus area (repeatable): health, career, finances, growth, family, intimacy, friends, leisure.
   --focus <value>  Optional brief user goal or scenario focus (at most 400 characters).
   --window-days <value>  Structured usage evidence window in days (7-90).
   --json  Return machine-readable JSON.
@@ -1196,18 +1197,19 @@ Options:
   --schema  Show offline input and output schemas.
 ",
     "schema": "exit 0
-{"command":["crew","diagnose"],"description":"Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).","read_only":false,"input_schema":{"type":"object","properties":{"template_lens":{"type":"string","enum":["auto","by_purpose","expert_panel","life_assistant"]},"focus_prompt":{"type":"string","minLength":1,"maxLength":400},"window_days":{"type":"integer","minimum":7,"maximum":90}},"additionalProperties":false},"output_schema":{"type":"object","required":["crew_state_version","suggestion"],"properties":{"crew_state_version":{"type":"integer"},"suggestion":{"type":"object"},"model_used":{"type":"string"}}},"cli":{"usage":["teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]"],"arguments":[],"options":{"--template":{"description":"Template lens: auto, by_purpose, expert_panel, or life_assistant."},"--focus":{"description":"Optional brief user goal or scenario focus (at most 400 characters)."},"--window-days":{"description":"Structured usage evidence window in days (7-90)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["crew","diagnose"],"description":"Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).","read_only":false,"input_schema":{"type":"object","properties":{"template_lens":{"type":"string","enum":["auto","by_purpose","expert_panel","life_assistant","life_wheel"]},"focus_areas":{"type":"array","maxItems":8,"items":{"type":"string","enum":["health","career","finances","growth","family","intimacy","friends","leisure"]}},"focus_prompt":{"type":"string","minLength":1,"maxLength":400},"window_days":{"type":"integer","minimum":7,"maximum":90}},"additionalProperties":false},"output_schema":{"type":"object","required":["crew_state_version","suggestion"],"properties":{"crew_state_version":{"type":"integer"},"suggestion":{"type":"object"},"model_used":{"type":"string"}}},"cli":{"usage":["teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant|life_wheel>] [--focus-area <area> ...] [--focus <text>] [--window-days <7-90>]"],"arguments":[],"options":{"--template":{"description":"Template lens: auto, by_purpose, expert_panel, life_assistant, or life_wheel."},"--focus-area":{"description":"Optional life_wheel focus area (repeatable): health, career, finances, growth, family, intimacy, friends, leisure.","repeatable":true},"--focus":{"description":"Optional brief user goal or scenario focus (at most 400 characters)."},"--window-days":{"description":"Structured usage evidence window in days (7-90)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "crew dry-run": {
     "help": "exit 0
-teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]
+teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--focus-area <area> ...] [--op <op-id> ...] [--override-json <json>]
 Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).
 
 Options:
   --sample-request <value>  Representative sample request to trace through the before and after crew routes (1-500 characters).
   --suggestion-id <value>  Optional crew suggestion ID returned by crew diagnose or crew status.
   --scenario-key <value>  Optional scenario key to focus the rehearsal on.
+  --focus-area <value>  Optional life_wheel focus area filter for the rehearsal (repeatable).
   --op <value>  Proposed operation ID to include in the rehearsal (repeatable).
   --override-json <value>  Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode.
   --json  Return machine-readable JSON.
@@ -1216,7 +1218,7 @@ Options:
   --schema  Show offline input and output schemas.
 ",
     "schema": "exit 0
-{"command":["crew","dry-run"],"description":"Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).","read_only":true,"input_schema":{"type":"object","required":["sample_request"],"properties":{"sample_request":{"type":"string","minLength":1,"maxLength":500},"suggestion_id":{"type":"string","minLength":1,"maxLength":64},"scenario_key":{"type":"string","minLength":1,"maxLength":80},"selected_operation_ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":64}},"operation_overrides":{"type":"array"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dispatched","sample_request","before_route","after_route","single_helper_direct_preserved","unchanged_guarantees"],"properties":{"dispatched":{"type":"boolean","const":false},"sample_request":{"type":"string"},"before_route":{"type":"object"},"after_route":{"type":"object"},"single_helper_direct_preserved":{"type":"boolean"},"unchanged_guarantees":{"type":"array"}}},"cli":{"usage":["teamhub crew dry-run --sample-request \\"<text>\\" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]"],"arguments":[],"options":{"--sample-request":{"description":"Representative sample request to trace through the before and after crew routes (1-500 characters)."},"--suggestion-id":{"description":"Optional crew suggestion ID returned by crew diagnose or crew status."},"--scenario-key":{"description":"Optional scenario key to focus the rehearsal on."},"--op":{"description":"Proposed operation ID to include in the rehearsal (repeatable).","repeatable":true},"--override-json":{"description":"Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["crew","dry-run"],"description":"Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).","read_only":true,"input_schema":{"type":"object","required":["sample_request"],"properties":{"sample_request":{"type":"string","minLength":1,"maxLength":500},"suggestion_id":{"type":"string","minLength":1,"maxLength":64},"scenario_key":{"type":"string","minLength":1,"maxLength":80},"focus_areas":{"type":"array","maxItems":8,"items":{"type":"string","enum":["health","career","finances","growth","family","intimacy","friends","leisure"]}},"selected_operation_ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":64}},"operation_overrides":{"type":"array"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dispatched","sample_request","before_route","after_route","single_helper_direct_preserved","unchanged_guarantees"],"properties":{"dispatched":{"type":"boolean","const":false},"sample_request":{"type":"string"},"before_route":{"type":"object"},"after_route":{"type":"object"},"single_helper_direct_preserved":{"type":"boolean"},"unchanged_guarantees":{"type":"array"}}},"cli":{"usage":["teamhub crew dry-run --sample-request \\"<text>\\" [--suggestion-id <id>] [--scenario-key <key>] [--focus-area <area> ...] [--op <op-id> ...] [--override-json <json>]"],"arguments":[],"options":{"--sample-request":{"description":"Representative sample request to trace through the before and after crew routes (1-500 characters)."},"--suggestion-id":{"description":"Optional crew suggestion ID returned by crew diagnose or crew status."},"--scenario-key":{"description":"Optional scenario key to focus the rehearsal on."},"--focus-area":{"description":"Optional life_wheel focus area filter for the rehearsal (repeatable).","repeatable":true},"--op":{"description":"Proposed operation ID to include in the rehearsal (repeatable).","repeatable":true},"--override-json":{"description":"Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "crew resolve": {
@@ -7079,11 +7081,12 @@ Options:
   -h  Show help.
   --schema  Show offline input and output schemas.
 
-teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]
+teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant|life_wheel>] [--focus-area <area> ...] [--focus <text>] [--window-days <7-90>]
 Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).
 
 Options:
-  --template <value>  Template lens: auto, by_purpose, expert_panel, or life_assistant.
+  --template <value>  Template lens: auto, by_purpose, expert_panel, life_assistant, or life_wheel.
+  --focus-area <value>  Optional life_wheel focus area (repeatable): health, career, finances, growth, family, intimacy, friends, leisure.
   --focus <value>  Optional brief user goal or scenario focus (at most 400 characters).
   --window-days <value>  Structured usage evidence window in days (7-90).
   --json  Return machine-readable JSON.
@@ -7091,13 +7094,14 @@ Options:
   -h  Show help.
   --schema  Show offline input and output schemas.
 
-teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]
+teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--focus-area <area> ...] [--op <op-id> ...] [--override-json <json>]
 Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).
 
 Options:
   --sample-request <value>  Representative sample request to trace through the before and after crew routes (1-500 characters).
   --suggestion-id <value>  Optional crew suggestion ID returned by crew diagnose or crew status.
   --scenario-key <value>  Optional scenario key to focus the rehearsal on.
+  --focus-area <value>  Optional life_wheel focus area filter for the rehearsal (repeatable).
   --op <value>  Proposed operation ID to include in the rehearsal (repeatable).
   --override-json <value>  Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode.
   --json  Return machine-readable JSON.

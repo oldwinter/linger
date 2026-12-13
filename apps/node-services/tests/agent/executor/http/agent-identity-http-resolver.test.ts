@@ -413,6 +413,7 @@ describe("Agent identity HTTP resolver", () => {
                 group_key: "release_crew",
                 name: "Release Crew",
                 purpose_slot: "active_work",
+                focus_area: "career",
                 member_actor_ids: ["actor_writer", "actor_checker"],
               },
             ],
@@ -421,7 +422,8 @@ describe("Agent identity HTTP resolver", () => {
                 id: "cscn_1",
                 scenario_key: "release_review",
                 name: "Release Review",
-                template_kind: "expert_panel",
+                template_kind: "mixed",
+                focus_area: "career",
                 entry_agent_actor_id: "actor_writer",
                 single_helper_direct_preserved: true,
                 roles: [
@@ -445,6 +447,8 @@ describe("Agent identity HTTP resolver", () => {
     const resolved = await resolver.resolveIdentity("agent_anotherme");
     expect(resolved.crewContext?.crewStateVersion).toBe(2);
     expect(resolved.crewContext?.groups).toHaveLength(1);
+    expect(resolved.crewContext?.groups[0]?.focusArea).toBe("career");
+    expect(resolved.crewContext?.scenarios[0]?.focusArea).toBe("career");
     expect(resolved.crewContext?.scenarios[0]?.entryAgentActorId).toBe(
       "actor_writer",
     );

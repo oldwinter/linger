@@ -645,6 +645,7 @@ type CrewGroup struct {
 	Name         string             `json:"name"`
 	TemplateKind string             `json:"template_kind"`
 	PurposeSlot  string             `json:"purpose_slot"`
+	FocusArea    string             `json:"focus_area"`
 	Revision     int64              `json:"revision"`
 	DeletedAt    pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
@@ -699,6 +700,7 @@ type CrewScenario struct {
 	ScenarioKey                 string             `json:"scenario_key"`
 	Name                        string             `json:"name"`
 	TemplateKind                string             `json:"template_kind"`
+	FocusArea                   string             `json:"focus_area"`
 	GroupID                     pgtype.Text        `json:"group_id"`
 	EntryAgentActorID           string             `json:"entry_agent_actor_id"`
 	SingleHelperDirectPreserved bool               `json:"single_helper_direct_preserved"`
@@ -730,6 +732,7 @@ type CrewSuggestion struct {
 	Verdict             string             `json:"verdict"`
 	TemplateLens        string             `json:"template_lens"`
 	RecommendedTemplate string             `json:"recommended_template"`
+	FocusAreas          []string           `json:"focus_areas"`
 	MatterKey           string             `json:"matter_key"`
 	EvidenceFingerprint string             `json:"evidence_fingerprint"`
 	BaseCrewVersion     int64              `json:"base_crew_version"`

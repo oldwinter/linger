@@ -195,6 +195,7 @@ export interface AgentCrewGroupRef {
   readonly groupKey: string;
   readonly name: string;
   readonly purposeSlot: string;
+  readonly focusArea?: string;
   readonly memberActorIds: readonly ActorId[];
 }
 
@@ -213,6 +214,7 @@ export interface AgentCrewScenarioRef {
   readonly scenarioKey: string;
   readonly name: string;
   readonly templateKind: string;
+  readonly focusArea?: string;
   readonly entryAgentActorId: ActorId;
   readonly singleHelperDirectPreserved: boolean;
   readonly roles: readonly AgentCrewScenarioRole[];

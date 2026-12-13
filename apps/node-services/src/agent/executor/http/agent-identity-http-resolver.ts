@@ -208,12 +208,14 @@ const readCrewContext = (
             typeof entry === "string" && entry.length > 0,
         )
       : [];
+    const focusArea = readNonEmptyString(item.focus_area);
     groups.push(
       Object.freeze({
         id,
         groupKey,
         name,
         purposeSlot,
+        ...(focusArea ? { focusArea } : {}),
         memberActorIds: Object.freeze(memberActorIds),
       }),
     );
@@ -264,12 +266,14 @@ const readCrewContext = (
         );
       }
     }
+    const focusArea = readNonEmptyString(item.focus_area);
     scenarios.push(
       Object.freeze({
         id,
         scenarioKey,
         name,
         templateKind,
+        ...(focusArea ? { focusArea } : {}),
         entryAgentActorId,
         singleHelperDirectPreserved:
           item.single_helper_direct_preserved !== false,

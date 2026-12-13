@@ -24,6 +24,7 @@ export const renderCrewContext = (input: {
       group_key: group.groupKey,
       name: group.name,
       purpose_slot: group.purposeSlot,
+      ...(group.focusArea ? { focus_area: group.focusArea } : {}),
       member_actor_ids: group.memberActorIds,
     })),
     scenarios: crew.scenarios.map((scenario) => ({
@@ -31,6 +32,7 @@ export const renderCrewContext = (input: {
       scenario_key: scenario.scenarioKey,
       name: scenario.name,
       template_kind: scenario.templateKind,
+      ...(scenario.focusArea ? { focus_area: scenario.focusArea } : {}),
       entry_agent_actor_id: scenario.entryAgentActorId,
       single_helper_direct_preserved: scenario.singleHelperDirectPreserved,
       roles: scenario.roles.map((role) => ({

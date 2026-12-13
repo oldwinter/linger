@@ -15,13 +15,48 @@ type CrewDiagnoseBody = CrewApiComponents["schemas"]["CrewDiagnoseRequest"];
 type CrewDryRunBody = CrewApiComponents["schemas"]["CrewDryRunRequest"];
 type CrewResolveBody = CrewApiComponents["schemas"]["CrewResolveRouteRequest"];
 type CrewTemplateLens = CrewApiComponents["schemas"]["CrewTemplateLens"];
+type CrewLifeWheelArea = CrewApiComponents["schemas"]["CrewLifeWheelArea"];
 
 const TEMPLATE_LENSES = new Set<CrewTemplateLens>([
   "auto",
   "by_purpose",
   "expert_panel",
   "life_assistant",
+  "life_wheel",
 ]);
+
+const LIFE_WHEEL_AREAS: readonly CrewLifeWheelArea[] = [
+  "health",
+  "career",
+  "finances",
+  "growth",
+  "family",
+  "intimacy",
+  "friends",
+  "leisure",
+];
+const LIFE_WHEEL_AREA_SET = new Set<string>(LIFE_WHEEL_AREAS);
+
+function parseFocusAreasFlag(
+  rawValues: readonly string[],
+): CrewLifeWheelArea[] {
+  const deduped: CrewLifeWheelArea[] = [];
+  for (const raw of rawValues) {
+    const trimmed = raw.trim();
+    if (!LIFE_WHEEL_AREA_SET.has(trimmed)) {
+      throw invalidFlag(
+        "--focus-area",
+        "invalid_value",
+        `expected one of ${LIFE_WHEEL_AREAS.join(", ")}.`,
+      );
+    }
+    const area = trimmed as CrewLifeWheelArea;
+    if (!deduped.includes(area)) {
+      deduped.push(area);
+    }
+  }
+  return deduped;
+}
 
 const line = (value: unknown): string =>
   displayText(value ?? "")
@@ -155,12 +190,17 @@ const crewDiagnose: CommandDefinition = {
   description:
     "Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).",
   usage: [
-    "teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]",
+    "teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant|life_wheel>] [--focus-area <area> ...] [--focus <text>] [--window-days <7-90>]",
   ],
   options: {
     "--template": {
       description:
-        "Template lens: auto, by_purpose, expert_panel, or life_assistant.",
+        "Template lens: auto, by_purpose, expert_panel, life_assistant, or life_wheel.",
+    },
+    "--focus-area": {
+      description:
+        "Optional life_wheel focus area (repeatable): health, career, finances, growth, family, intimacy, friends, leisure.",
+      repeatable: true,
     },
     "--focus": {
       description:
@@ -175,7 +215,18 @@ const crewDiagnose: CommandDefinition = {
     properties: {
       template_lens: {
         type: "string",
-        enum: ["auto", "by_purpose", "expert_panel", "life_assistant"],
+        enum: [
+          "auto",
+          "by_purpose",
+          "expert_panel",
+          "life_assistant",
+          "life_wheel",
+        ],
+      },
+      focus_areas: {
+        type: "array",
+        maxItems: 8,
+        items: { type: "string", enum: [...LIFE_WHEEL_AREAS] },
       },
       focus_prompt: { type: "string", minLength: 1, maxLength: 400 },
       window_days: { type: "integer", minimum: 7, maximum: 90 },
@@ -200,10 +251,14 @@ const crewDiagnose: CommandDefinition = {
         throw invalidFlag(
           "--template",
           "invalid_value",
-          'expected "auto", "by_purpose", "expert_panel", or "life_assistant".',
+          'expected "auto", "by_purpose", "expert_panel", "life_assistant", or "life_wheel".',
         );
       }
       body.template_lens = template as CrewTemplateLens;
+    }
+    const focusAreas = values(args, "--focus-area");
+    if (focusAreas.length > 0) {
+      body.focus_areas = parseFocusAreasFlag(focusAreas);
     }
     const focus = option(args, "--focus");
     if (focus !== undefined) {
@@ -240,7 +295,7 @@ const crewDryRun: CommandDefinition = {
   description:
     "Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).",
   usage: [
-    'teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]',
+    'teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--focus-area <area> ...] [--op <op-id> ...] [--override-json <json>]',
   ],
   options: {
     "--sample-request": {
@@ -253,6 +308,11 @@ const crewDryRun: CommandDefinition = {
     },
     "--scenario-key": {
       description: "Optional scenario key to focus the rehearsal on.",
+    },
+    "--focus-area": {
+      description:
+        "Optional life_wheel focus area filter for the rehearsal (repeatable).",
+      repeatable: true,
     },
     "--op": {
       description:
@@ -270,6 +330,11 @@ const crewDryRun: CommandDefinition = {
       sample_request: { type: "string", minLength: 1, maxLength: 500 },
       suggestion_id: { type: "string", minLength: 1, maxLength: 64 },
       scenario_key: { type: "string", minLength: 1, maxLength: 80 },
+      focus_areas: {
+        type: "array",
+        maxItems: 8,
+        items: { type: "string", enum: [...LIFE_WHEEL_AREAS] },
+      },
       selected_operation_ids: {
         type: "array",
         items: { type: "string", minLength: 1, maxLength: 64 },
@@ -313,6 +378,10 @@ const crewDryRun: CommandDefinition = {
     if (suggestionId !== undefined) body.suggestion_id = suggestionId;
     const scenarioKey = option(args, "--scenario-key");
     if (scenarioKey !== undefined) body.scenario_key = scenarioKey;
+    const focusAreas = values(args, "--focus-area");
+    if (focusAreas.length > 0) {
+      body.focus_areas = parseFocusAreasFlag(focusAreas);
+    }
     const ops = values(args, "--op");
     if (ops.length > 0) {
       body.selected_operation_ids = [...ops];

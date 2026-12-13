@@ -1,8 +1,8 @@
 -- +goose Up
--- Another Me built-in crew diagnosis, mixable templates, human-confirmed
--- grouping and scenario-scoped division of labor, conflict-safe undo,
+-- Another Me built-in crew diagnosis, mixable templates (including life_wheel),
+-- human-confirmed grouping and scenario-scoped division of labor, conflict-safe undo,
 -- low-interruption proactive suppression, and retrospective comparisons.
--- Migration 00979 is reserved for PR #969 (Helpers lifecycle).
+-- Follows published migrations 00979 (#969) and 00990-00991 (enterprise).
 
 CREATE TABLE public.crew_owner_states (
     tenant_id text NOT NULL,
@@ -26,8 +26,9 @@ CREATE TABLE public.crew_groups (
     owner_actor_id text NOT NULL,
     group_key text NOT NULL CHECK (char_length(btrim(group_key)) BETWEEN 1 AND 80),
     name text NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 80),
-    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'mixed')),
+    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'life_wheel', 'mixed')),
     purpose_slot text NOT NULL CHECK (purpose_slot IN ('one_time_goal', 'ongoing_help', 'on_demand_qa', 'finished_shelf', 'scenario_entry')),
+    focus_area text NOT NULL DEFAULT '' CHECK (focus_area IN ('', 'health', 'career', 'finances', 'growth', 'family', 'intimacy', 'friends', 'leisure')),
     revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1),
     deleted_at timestamp with time zone NULL,
     created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -69,7 +70,8 @@ CREATE TABLE public.crew_scenarios (
     owner_actor_id text NOT NULL,
     scenario_key text NOT NULL CHECK (char_length(btrim(scenario_key)) BETWEEN 1 AND 80),
     name text NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 80),
-    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'mixed')),
+    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'life_wheel', 'mixed')),
+    focus_area text NOT NULL DEFAULT '' CHECK (focus_area IN ('', 'health', 'career', 'finances', 'growth', 'family', 'intimacy', 'friends', 'leisure')),
     group_id text NULL,
     entry_agent_actor_id text NOT NULL,
     single_helper_direct_preserved boolean NOT NULL DEFAULT true CHECK (single_helper_direct_preserved = true),
@@ -126,8 +128,12 @@ CREATE TABLE public.crew_suggestions (
     origin text NOT NULL CHECK (origin IN ('manual', 'proactive')),
     status text NOT NULL CHECK (status IN ('proposed', 'snoozed', 'dismissed', 'applied', 'expired', 'superseded')),
     verdict text NOT NULL CHECK (verdict IN ('propose', 'no_change_needed', 'needs_input')),
-    template_lens text NOT NULL CHECK (template_lens IN ('auto', 'by_purpose', 'expert_panel', 'life_assistant')),
-    recommended_template text NOT NULL CHECK (recommended_template IN ('by_purpose', 'expert_panel', 'life_assistant', 'mixed')),
+    template_lens text NOT NULL CHECK (template_lens IN ('auto', 'by_purpose', 'expert_panel', 'life_assistant', 'life_wheel')),
+    recommended_template text NOT NULL CHECK (recommended_template IN ('by_purpose', 'expert_panel', 'life_assistant', 'life_wheel', 'mixed')),
+    focus_areas text[] NOT NULL DEFAULT ARRAY[]::text[] CHECK (
+        cardinality(focus_areas) <= 8
+        AND focus_areas <@ ARRAY['health', 'career', 'finances', 'growth', 'family', 'intimacy', 'friends', 'leisure']::text[]
+    ),
     matter_key text NOT NULL CHECK (char_length(btrim(matter_key)) BETWEEN 1 AND 128),
     evidence_fingerprint text NOT NULL CHECK (char_length(evidence_fingerprint) <= 128),
     base_crew_version bigint NOT NULL CHECK (base_crew_version >= 1),
@@ -169,7 +175,7 @@ CREATE TABLE public.crew_revisions (
     suggestion_id text NULL,
     base_crew_version bigint NOT NULL CHECK (base_crew_version >= 1),
     applied_crew_version bigint NOT NULL CHECK (applied_crew_version >= 2),
-    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'mixed')),
+    template_kind text NOT NULL CHECK (template_kind IN ('by_purpose', 'expert_panel', 'life_assistant', 'life_wheel', 'mixed')),
     applied_operation_ids text[] NOT NULL DEFAULT ARRAY[]::text[],
     scenario_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
     summary text NOT NULL CHECK (char_length(btrim(summary)) BETWEEN 1 AND 300),

@@ -166,7 +166,7 @@ func (q *Queries) EnsureCrewOwnerState(ctx context.Context, arg EnsureCrewOwnerS
 }
 
 const getActiveCrewGroupByKey = `-- name: GetActiveCrewGroupByKey :one
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE tenant_id = $1::text
@@ -192,6 +192,7 @@ func (q *Queries) GetActiveCrewGroupByKey(ctx context.Context, arg GetActiveCrew
 		&i.Name,
 		&i.TemplateKind,
 		&i.PurposeSlot,
+		&i.FocusArea,
 		&i.Revision,
 		&i.DeletedAt,
 		&i.CreatedAt,
@@ -201,7 +202,7 @@ func (q *Queries) GetActiveCrewGroupByKey(ctx context.Context, arg GetActiveCrew
 }
 
 const getActiveCrewScenarioByKey = `-- name: GetActiveCrewScenarioByKey :one
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -227,6 +228,7 @@ func (q *Queries) GetActiveCrewScenarioByKey(ctx context.Context, arg GetActiveC
 		&i.ScenarioKey,
 		&i.Name,
 		&i.TemplateKind,
+		&i.FocusArea,
 		&i.GroupID,
 		&i.EntryAgentActorID,
 		&i.SingleHelperDirectPreserved,
@@ -240,7 +242,7 @@ func (q *Queries) GetActiveCrewScenarioByKey(ctx context.Context, arg GetActiveC
 }
 
 const getCrewGroupByID = `-- name: GetCrewGroupByID :one
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE id = $1::text
@@ -265,6 +267,7 @@ func (q *Queries) GetCrewGroupByID(ctx context.Context, arg GetCrewGroupByIDPara
 		&i.Name,
 		&i.TemplateKind,
 		&i.PurposeSlot,
+		&i.FocusArea,
 		&i.Revision,
 		&i.DeletedAt,
 		&i.CreatedAt,
@@ -348,7 +351,7 @@ func (q *Queries) GetCrewRevisionByID(ctx context.Context, arg GetCrewRevisionBy
 }
 
 const getCrewScenarioByID = `-- name: GetCrewScenarioByID :one
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -373,6 +376,7 @@ func (q *Queries) GetCrewScenarioByID(ctx context.Context, arg GetCrewScenarioBy
 		&i.ScenarioKey,
 		&i.Name,
 		&i.TemplateKind,
+		&i.FocusArea,
 		&i.GroupID,
 		&i.EntryAgentActorID,
 		&i.SingleHelperDirectPreserved,
@@ -387,7 +391,7 @@ func (q *Queries) GetCrewScenarioByID(ctx context.Context, arg GetCrewScenarioBy
 
 const getCrewSuggestionByID = `-- name: GetCrewSuggestionByID :one
 SELECT id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-       recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+       recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
        model_used, payload_json, snoozed_until, applied_revision_id,
        proactive_message_id, created_at, updated_at, expires_at
 FROM public.crew_suggestions
@@ -414,6 +418,7 @@ func (q *Queries) GetCrewSuggestionByID(ctx context.Context, arg GetCrewSuggesti
 		&i.Verdict,
 		&i.TemplateLens,
 		&i.RecommendedTemplate,
+		&i.FocusAreas,
 		&i.MatterKey,
 		&i.EvidenceFingerprint,
 		&i.BaseCrewVersion,
@@ -644,7 +649,7 @@ func (q *Queries) InsertCrewFeedback(ctx context.Context, arg InsertCrewFeedback
 
 const insertCrewGroup = `-- name: InsertCrewGroup :one
 INSERT INTO public.crew_groups (
-    id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, revision
+    id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area, revision
 )
 VALUES (
     $1::text,
@@ -654,9 +659,10 @@ VALUES (
     $5::text,
     $6::text,
     $7::text,
+    $8::text,
     1
 )
-RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
           revision, deleted_at, created_at, updated_at
 `
 
@@ -668,6 +674,7 @@ type InsertCrewGroupParams struct {
 	Name         string `json:"name"`
 	TemplateKind string `json:"template_kind"`
 	PurposeSlot  string `json:"purpose_slot"`
+	FocusArea    string `json:"focus_area"`
 }
 
 func (q *Queries) InsertCrewGroup(ctx context.Context, arg InsertCrewGroupParams) (CrewGroup, error) {
@@ -679,6 +686,7 @@ func (q *Queries) InsertCrewGroup(ctx context.Context, arg InsertCrewGroupParams
 		arg.Name,
 		arg.TemplateKind,
 		arg.PurposeSlot,
+		arg.FocusArea,
 	)
 	var i CrewGroup
 	err := row.Scan(
@@ -689,6 +697,7 @@ func (q *Queries) InsertCrewGroup(ctx context.Context, arg InsertCrewGroupParams
 		&i.Name,
 		&i.TemplateKind,
 		&i.PurposeSlot,
+		&i.FocusArea,
 		&i.Revision,
 		&i.DeletedAt,
 		&i.CreatedAt,
@@ -812,7 +821,7 @@ func (q *Queries) InsertCrewRevision(ctx context.Context, arg InsertCrewRevision
 
 const insertCrewScenario = `-- name: InsertCrewScenario :one
 INSERT INTO public.crew_scenarios (
-    id, tenant_id, owner_actor_id, scenario_key, name, template_kind,
+    id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area,
     group_id, entry_agent_actor_id, single_helper_direct_preserved, active_revision_id, revision
 )
 VALUES (
@@ -824,11 +833,12 @@ VALUES (
     $6::text,
     $7::text,
     $8::text,
-    true,
     $9::text,
+    true,
+    $10::text,
     1
 )
-RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
           entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
           revision, deleted_at, created_at, updated_at
 `
@@ -840,6 +850,7 @@ type InsertCrewScenarioParams struct {
 	ScenarioKey       string      `json:"scenario_key"`
 	Name              string      `json:"name"`
 	TemplateKind      string      `json:"template_kind"`
+	FocusArea         string      `json:"focus_area"`
 	GroupID           pgtype.Text `json:"group_id"`
 	EntryAgentActorID string      `json:"entry_agent_actor_id"`
 	ActiveRevisionID  pgtype.Text `json:"active_revision_id"`
@@ -853,6 +864,7 @@ func (q *Queries) InsertCrewScenario(ctx context.Context, arg InsertCrewScenario
 		arg.ScenarioKey,
 		arg.Name,
 		arg.TemplateKind,
+		arg.FocusArea,
 		arg.GroupID,
 		arg.EntryAgentActorID,
 		arg.ActiveRevisionID,
@@ -865,6 +877,7 @@ func (q *Queries) InsertCrewScenario(ctx context.Context, arg InsertCrewScenario
 		&i.ScenarioKey,
 		&i.Name,
 		&i.TemplateKind,
+		&i.FocusArea,
 		&i.GroupID,
 		&i.EntryAgentActorID,
 		&i.SingleHelperDirectPreserved,
@@ -880,7 +893,7 @@ func (q *Queries) InsertCrewScenario(ctx context.Context, arg InsertCrewScenario
 const insertCrewSuggestion = `-- name: InsertCrewSuggestion :one
 INSERT INTO public.crew_suggestions (
     id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-    recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+    recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
     model_used, payload_json, expires_at
 )
 VALUES (
@@ -892,15 +905,16 @@ VALUES (
     $6::text,
     $7::text,
     $8::text,
-    $9::text,
+    $9::text[],
     $10::text,
-    $11::bigint,
-    $12::text,
-    $13::jsonb,
-    $14::timestamptz
+    $11::text,
+    $12::bigint,
+    $13::text,
+    $14::jsonb,
+    $15::timestamptz
 )
 RETURNING id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-          recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+          recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
           model_used, payload_json, snoozed_until, applied_revision_id,
           proactive_message_id, created_at, updated_at, expires_at
 `
@@ -914,6 +928,7 @@ type InsertCrewSuggestionParams struct {
 	Verdict             string             `json:"verdict"`
 	TemplateLens        string             `json:"template_lens"`
 	RecommendedTemplate string             `json:"recommended_template"`
+	FocusAreas          []string           `json:"focus_areas"`
 	MatterKey           string             `json:"matter_key"`
 	EvidenceFingerprint string             `json:"evidence_fingerprint"`
 	BaseCrewVersion     int64              `json:"base_crew_version"`
@@ -932,6 +947,7 @@ func (q *Queries) InsertCrewSuggestion(ctx context.Context, arg InsertCrewSugges
 		arg.Verdict,
 		arg.TemplateLens,
 		arg.RecommendedTemplate,
+		arg.FocusAreas,
 		arg.MatterKey,
 		arg.EvidenceFingerprint,
 		arg.BaseCrewVersion,
@@ -949,6 +965,7 @@ func (q *Queries) InsertCrewSuggestion(ctx context.Context, arg InsertCrewSugges
 		&i.Verdict,
 		&i.TemplateLens,
 		&i.RecommendedTemplate,
+		&i.FocusAreas,
 		&i.MatterKey,
 		&i.EvidenceFingerprint,
 		&i.BaseCrewVersion,
@@ -1050,7 +1067,7 @@ func (q *Queries) InsertCrewTaskObservation(ctx context.Context, arg InsertCrewT
 }
 
 const listActiveCrewGroups = `-- name: ListActiveCrewGroups :many
-SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+SELECT id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_groups
 WHERE tenant_id = $1::text
@@ -1081,6 +1098,7 @@ func (q *Queries) ListActiveCrewGroups(ctx context.Context, arg ListActiveCrewGr
 			&i.Name,
 			&i.TemplateKind,
 			&i.PurposeSlot,
+			&i.FocusArea,
 			&i.Revision,
 			&i.DeletedAt,
 			&i.CreatedAt,
@@ -1097,7 +1115,7 @@ func (q *Queries) ListActiveCrewGroups(ctx context.Context, arg ListActiveCrewGr
 }
 
 const listActiveCrewScenarios = `-- name: ListActiveCrewScenarios :many
-SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+SELECT id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
        entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
        revision, deleted_at, created_at, updated_at
 FROM public.crew_scenarios
@@ -1128,6 +1146,7 @@ func (q *Queries) ListActiveCrewScenarios(ctx context.Context, arg ListActiveCre
 			&i.ScenarioKey,
 			&i.Name,
 			&i.TemplateKind,
+			&i.FocusArea,
 			&i.GroupID,
 			&i.EntryAgentActorID,
 			&i.SingleHelperDirectPreserved,
@@ -1781,7 +1800,7 @@ func (q *Queries) ListCrewScenarioRolesByScenario(ctx context.Context, arg ListC
 
 const listCrewSuggestionsByOwner = `-- name: ListCrewSuggestionsByOwner :many
 SELECT id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-       recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+       recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
        model_used, payload_json, snoozed_until, applied_revision_id,
        proactive_message_id, created_at, updated_at, expires_at
 FROM public.crew_suggestions
@@ -1814,6 +1833,7 @@ func (q *Queries) ListCrewSuggestionsByOwner(ctx context.Context, arg ListCrewSu
 			&i.Verdict,
 			&i.TemplateLens,
 			&i.RecommendedTemplate,
+			&i.FocusAreas,
 			&i.MatterKey,
 			&i.EvidenceFingerprint,
 			&i.BaseCrewVersion,
@@ -2313,13 +2333,14 @@ UPDATE public.crew_groups
 SET name = $1::text,
     template_kind = $2::text,
     purpose_slot = $3::text,
+    focus_area = $4::text,
     revision = revision + 1,
     deleted_at = NULL,
     updated_at = clock_timestamp()
-WHERE id = $4::text
-  AND tenant_id = $5::text
-  AND owner_actor_id = $6::text
-RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot,
+WHERE id = $5::text
+  AND tenant_id = $6::text
+  AND owner_actor_id = $7::text
+RETURNING id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area,
           revision, deleted_at, created_at, updated_at
 `
 
@@ -2327,6 +2348,7 @@ type UpdateCrewGroupParams struct {
 	Name         string `json:"name"`
 	TemplateKind string `json:"template_kind"`
 	PurposeSlot  string `json:"purpose_slot"`
+	FocusArea    string `json:"focus_area"`
 	ID           string `json:"id"`
 	TenantID     string `json:"tenant_id"`
 	OwnerActorID string `json:"owner_actor_id"`
@@ -2337,6 +2359,7 @@ func (q *Queries) UpdateCrewGroup(ctx context.Context, arg UpdateCrewGroupParams
 		arg.Name,
 		arg.TemplateKind,
 		arg.PurposeSlot,
+		arg.FocusArea,
 		arg.ID,
 		arg.TenantID,
 		arg.OwnerActorID,
@@ -2350,6 +2373,7 @@ func (q *Queries) UpdateCrewGroup(ctx context.Context, arg UpdateCrewGroupParams
 		&i.Name,
 		&i.TemplateKind,
 		&i.PurposeSlot,
+		&i.FocusArea,
 		&i.Revision,
 		&i.DeletedAt,
 		&i.CreatedAt,
@@ -2410,16 +2434,17 @@ const updateCrewScenario = `-- name: UpdateCrewScenario :one
 UPDATE public.crew_scenarios
 SET name = $1::text,
     template_kind = $2::text,
-    group_id = $3::text,
-    entry_agent_actor_id = $4::text,
-    active_revision_id = $5::text,
+    focus_area = $3::text,
+    group_id = $4::text,
+    entry_agent_actor_id = $5::text,
+    active_revision_id = $6::text,
     revision = revision + 1,
     deleted_at = NULL,
     updated_at = clock_timestamp()
-WHERE id = $6::text
-  AND tenant_id = $7::text
-  AND owner_actor_id = $8::text
-RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, group_id,
+WHERE id = $7::text
+  AND tenant_id = $8::text
+  AND owner_actor_id = $9::text
+RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focus_area, group_id,
           entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
           revision, deleted_at, created_at, updated_at
 `
@@ -2427,6 +2452,7 @@ RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, grou
 type UpdateCrewScenarioParams struct {
 	Name              string      `json:"name"`
 	TemplateKind      string      `json:"template_kind"`
+	FocusArea         string      `json:"focus_area"`
 	GroupID           pgtype.Text `json:"group_id"`
 	EntryAgentActorID string      `json:"entry_agent_actor_id"`
 	ActiveRevisionID  pgtype.Text `json:"active_revision_id"`
@@ -2439,6 +2465,7 @@ func (q *Queries) UpdateCrewScenario(ctx context.Context, arg UpdateCrewScenario
 	row := q.db.QueryRow(ctx, updateCrewScenario,
 		arg.Name,
 		arg.TemplateKind,
+		arg.FocusArea,
 		arg.GroupID,
 		arg.EntryAgentActorID,
 		arg.ActiveRevisionID,
@@ -2454,6 +2481,7 @@ func (q *Queries) UpdateCrewScenario(ctx context.Context, arg UpdateCrewScenario
 		&i.ScenarioKey,
 		&i.Name,
 		&i.TemplateKind,
+		&i.FocusArea,
 		&i.GroupID,
 		&i.EntryAgentActorID,
 		&i.SingleHelperDirectPreserved,
@@ -2477,7 +2505,7 @@ WHERE id = $5::text
   AND tenant_id = $6::text
   AND owner_actor_id = $7::text
 RETURNING id, tenant_id, owner_actor_id, origin, status, verdict, template_lens,
-          recommended_template, matter_key, evidence_fingerprint, base_crew_version,
+          recommended_template, focus_areas, matter_key, evidence_fingerprint, base_crew_version,
           model_used, payload_json, snoozed_until, applied_revision_id,
           proactive_message_id, created_at, updated_at, expires_at
 `
@@ -2512,6 +2540,7 @@ func (q *Queries) UpdateCrewSuggestionStatus(ctx context.Context, arg UpdateCrew
 		&i.Verdict,
 		&i.TemplateLens,
 		&i.RecommendedTemplate,
+		&i.FocusAreas,
 		&i.MatterKey,
 		&i.EvidenceFingerprint,
 		&i.BaseCrewVersion,

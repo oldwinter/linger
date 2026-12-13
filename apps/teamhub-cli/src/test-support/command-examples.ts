@@ -800,6 +800,22 @@ export async function optionalAgentDomainMockResponse(
           summary_key: "crew.templates.life_assistant.summary",
           combinable: true,
         },
+        {
+          id: "life_wheel",
+          label_key: "crew.templates.life_wheel.label",
+          summary_key: "crew.templates.life_wheel.summary",
+          combinable: true,
+          default_focus_areas: [
+            "health",
+            "career",
+            "finances",
+            "growth",
+            "family",
+            "intimacy",
+            "friends",
+            "leisure",
+          ],
+        },
       ],
       helpers: [
         {

@@ -46,6 +46,7 @@ func loadActiveGroupsAndScenarios(
 			Name:           g.Name,
 			TemplateKind:   httpapi.CrewEffectiveTemplateKind(g.TemplateKind),
 			PurposeSlot:    httpapi.CrewGroupPurposeSlot(g.PurposeSlot),
+			FocusArea:      focusAreaPtrFromString(g.FocusArea),
 			MemberActorIds: mems,
 			Revision:       g.Revision,
 			UpdatedAt:      g.UpdatedAt.Time.UTC(),
@@ -91,6 +92,7 @@ func loadActiveGroupsAndScenarios(
 			ScenarioKey:                 sc.ScenarioKey,
 			Name:                        sc.Name,
 			TemplateKind:                httpapi.CrewEffectiveTemplateKind(sc.TemplateKind),
+			FocusArea:                   focusAreaPtrFromString(sc.FocusArea),
 			EntryAgentActorId:           sc.EntryAgentActorID,
 			SingleHelperDirectPreserved: sc.SingleHelperDirectPreserved,
 			Roles:                       roles,
@@ -219,6 +221,12 @@ func decodeSuggestionRow(
 		StaleReason:         staleReason,
 		CreatedAt:           row.CreatedAt.Time.UTC(),
 		ExpiresAt:           row.ExpiresAt.Time.UTC(),
+	}
+	if len(row.FocusAreas) > 0 {
+		areas := parseFocusAreasFromStrings(row.FocusAreas)
+		if len(areas) > 0 {
+			model.FocusAreas = &areas
+		}
 	}
 	if p.WarmNote != "" {
 		v := p.WarmNote
