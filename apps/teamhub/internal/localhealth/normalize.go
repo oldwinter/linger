@@ -1,3 +1,5 @@
+// Package localhealth orchestrates Local Model Health Checkup reads,
+// two-phase apply Sagas, drift detection, and rollback across TeamHub and Daemons.
 package localhealth
 
 import (
