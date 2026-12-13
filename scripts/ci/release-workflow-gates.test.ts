@@ -1,0 +1,1002 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { afterEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
+
+import { isValidVersion } from "../../apps/desktop/src/main/update-manifest.js";
+import {
+  expectedDeliverablesForVersion,
+  verifyReleaseAssembly,
+} from "./verify-release-assembly.mjs";
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const workflowsDir = path.join(repoRoot, ".github/workflows");
+const actionsDir = path.join(repoRoot, ".github/actions");
+const desktopReleaseScript = path.join(
+  repoRoot,
+  "scripts/ci/desktop-release.sh",
+);
+const catalogSource = path.join(
+  repoRoot,
+  "apps/desktop/scripts/optional-packs-catalog.mjs",
+);
+
+interface WorkflowStep {
+  id?: string;
+  name?: string;
+  uses?: string;
+  if?: string;
+  shell?: string;
+  run?: string;
+  with?: Record<string, unknown>;
+  env?: Record<string, unknown>;
+}
+
+interface WorkflowJob {
+  name?: string;
+  if?: string;
+  "runs-on"?: unknown;
+  needs?: string | string[];
+  outputs?: Record<string, string>;
+  strategy?: {
+    matrix?: Record<string, unknown>;
+  };
+  defaults?: {
+    run?: {
+      shell?: string;
+    };
+  };
+  steps?: WorkflowStep[];
+}
+
+interface ParsedWorkflow {
+  name?: string;
+  "run-name"?: string;
+  on?: Record<string, unknown>;
+  jobs?: Record<string, WorkflowJob>;
+}
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function readRepoFile(relPath: string): string {
+  return readFileSync(path.join(repoRoot, relPath), "utf8");
+}
+
+function readWorkflow(relPath: string): ParsedWorkflow {
+  return parseYaml(readRepoFile(relPath)) as ParsedWorkflow;
+}
+
+function isMacosRunner(job: WorkflowJob): boolean {
+  const runsOnText = JSON.stringify(job["runs-on"] ?? "").toLowerCase();
+  if (runsOnText.includes("macos")) return true;
+  if (runsOnText.includes("matrix.")) {
+    const matrixText = JSON.stringify(job.strategy?.matrix ?? "").toLowerCase();
+    if (matrixText.includes("macos")) return true;
+  }
+  return false;
+}
+
+function isBashStep(job: WorkflowJob, step: WorkflowStep): boolean {
+  if (typeof step.run !== "string") return false;
+  const rawShell = (step.shell ?? job.defaults?.run?.shell ?? "")
+    .trim()
+    .toLowerCase();
+  if (rawShell) {
+    return (
+      rawShell === "bash" ||
+      rawShell.startsWith("bash ") ||
+      rawShell === "sh" ||
+      rawShell.startsWith("sh ")
+    );
+  }
+  const runsOnText = JSON.stringify(job["runs-on"] ?? "").toLowerCase();
+  if (runsOnText.includes("windows")) return false;
+  return true;
+}
+
+/**
+ * Strips heredoc bodies (e.g. `<<'EOF' ... EOF`) so embedded Python, JS, SQL,
+ * or Gradle snippets are not misparsed as Bash array expansions.
+ */
+function stripBashHeredocs(script: string): string {
+  const lines = script.split(/\r?\n/);
+  const output: string[] = [];
+  let activeDelimiter: string | null = null;
+  for (const line of lines) {
+    if (activeDelimiter !== null) {
+      if (line.trim() === activeDelimiter) {
+        activeDelimiter = null;
+      }
+      output.push("");
+      continue;
+    }
+    output.push(line);
+    const heredoc = /<<-?\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z_]\w*))/.exec(line);
+    if (heredoc) {
+      activeDelimiter = heredoc[1] ?? heredoc[2] ?? heredoc[3] ?? null;
+    }
+  }
+  return output.join("\n");
+}
+
+/**
+ * Returns every unguarded empty-array expansion under `set -u` in a bash script.
+ * Under macOS stock /bin/bash 3.2 with `set -u`, expanding an empty array via
+ * `"${foo[@]}"` or `"${foo[*]}"` crashes with `unbound variable` unless guarded
+ * via `${foo[@]+"${foo[@]}"}` or an enclosing `${#foo[@]} -gt 0` check.
+ */
+function findUnguardedEmptyArrayExpansions(script: string): string[] {
+  if (!/\bset\s+-[A-Za-z]*u[A-Za-z]*\b|\bset\s+-o\s+nounset\b/.test(script)) {
+    return [];
+  }
+  const stripped = stripBashHeredocs(script);
+  const lines = stripped.split(/\r?\n/);
+  const emptyArrays = new Set<string>();
+  const violations: string[] = [];
+
+  // Track active `if [ "${#arr[@]}" -gt 0 ]` length-guard blocks by nesting depth.
+  const guardedByDepth: Array<Set<string>> = [];
+  const activeGuarded = (arr: string): boolean =>
+    guardedByDepth.some((set) => set.has(arr));
+
+  for (const [idx, rawLine] of lines.entries()) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    // Detect `if ...` blocks and whether the condition checks non-empty length of an array.
+    if (/^if\b/.test(trimmed)) {
+      const guarded = new Set<string>();
+      for (const m of trimmed.matchAll(
+        /\$\{#([A-Za-z_]\w*)\[[@*]\]\}["']?\s*(?:-gt\s*0|-ne\s*0|>\s*0|!=\s*0)/g,
+      )) {
+        if (m[1]) guarded.add(m[1]);
+      }
+      guardedByDepth.push(guarded);
+    }
+
+    // Track arrays declared empty: `foo=()` or `local foo=()`.
+    for (const m of trimmed.matchAll(
+      /(?:^|[;\s])(?:local\s+)?([A-Za-z_]\w*)=\(\s*\)/g,
+    )) {
+      if (m[1]) emptyArrays.add(m[1]);
+    }
+
+    // Check expansions of every empty-initialized array on this line.
+    for (const arr of emptyArrays) {
+      if (activeGuarded(arr)) continue;
+      // Remove legitimate Bash 3.2 guards `${arr[@]+"${arr[@]}"}` / `${arr[@]:+...}`
+      // and length queries `${#arr[@]}` before scanning for unguarded expansions.
+      const withoutGuards = trimmed
+        .replace(
+          new RegExp(
+            `\\$\\{${arr}\\[[@*]\\]:?\\+"\\$\\{${arr}\\[[@*]\\]\\}"\\}`,
+            "g",
+          ),
+          "",
+        )
+        .replace(new RegExp(`\\$\\{${arr}\\[[@*]\\]:?\\+[^}]+\\}`, "g"), "")
+        .replace(new RegExp(`\\$\\{#${arr}\\[[@*]\\]\\}`, "g"), "");
+
+      const unguardedRe = new RegExp(`\\$\\{${arr}\\[[@*]\\]\\}`);
+      if (unguardedRe.test(withoutGuards)) {
+        violations.push(
+          `line ${idx + 1}: unguarded expansion of empty-initialized array "${arr}" under set -u; use \${${arr}[@]+"\${${arr}[@]}"}`,
+        );
+      }
+    }
+
+    if (/(?:^|[;\s])fi(?:$|[;\s])/.test(trimmed) && guardedByDepth.length > 0) {
+      guardedByDepth.pop();
+    }
+  }
+  return violations;
+}
+
+function collectPythonArgparseFlags(scriptSource: string): {
+  allFlags: Set<string>;
+  requiredFlags: Set<string>;
+} {
+  const allFlags = new Set<string>();
+  const requiredFlags = new Set<string>();
+  const callRe = /parser\.add_argument\(([\s\S]*?)\)/g;
+  for (const match of scriptSource.matchAll(callRe)) {
+    const body = match[1] ?? "";
+    const flags = [
+      ...body.matchAll(/["'](--[A-Za-z0-9][A-Za-z0-9-]*)["']/g),
+    ].map((m) => m[1] ?? "");
+    const isRequired = /\brequired\s*=\s*True\b/.test(body);
+    for (const flag of flags) {
+      allFlags.add(flag);
+      if (isRequired) requiredFlags.add(flag);
+    }
+  }
+  return { allFlags, requiredFlags };
+}
+
+function collectBashCaseFlags(scriptSource: string): Set<string> {
+  const flags = new Set<string>();
+  for (const match of scriptSource.matchAll(
+    /^\s*(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\|[^)]*)?\)/gm,
+  )) {
+    if (match[1]) flags.add(match[1]);
+  }
+  return flags;
+}
+
+function collectNodeCliFlags(scriptSource: string): Set<string> {
+  const flags = new Set<string>();
+  for (const match of scriptSource.matchAll(
+    /(?:===|case)\s*["'](--[A-Za-z0-9][A-Za-z0-9-]*)["']/g,
+  )) {
+    if (match[1]) flags.add(match[1]);
+  }
+  return flags;
+}
+
+function collectPowerShellParams(scriptSource: string): {
+  allParams: Set<string>;
+  mandatoryParams: Set<string>;
+} {
+  const paramBlock = /param\s*\(([\s\S]*?)\n\)/i.exec(scriptSource)?.[1] ?? "";
+  const allParams = new Set<string>();
+  const mandatoryParams = new Set<string>();
+  for (const line of paramBlock.split(/\r?\n/)) {
+    const m = /\$([A-Za-z_]\w*)/.exec(line);
+    if (!m?.[1]) continue;
+    const lower = m[1].toLowerCase();
+    allParams.add(lower);
+    if (/\[Parameter\([^\]]*Mandatory/i.test(line)) {
+      mandatoryParams.add(lower);
+    }
+  }
+  return { allParams, mandatoryParams };
+}
+
+function collectDesktopReleaseSubcommands(scriptSource: string): Set<string> {
+  const dispatch = /case "\$command" in([\s\S]*?)esac/.exec(scriptSource)?.[1];
+  const subcommands = new Set<string>();
+  for (const match of (dispatch ?? "").matchAll(/^\s*([a-z][a-z0-9-]*)\)/gm)) {
+    if (match[1]) subcommands.add(match[1]);
+  }
+  return subcommands;
+}
+
+/**
+ * Joins bash line continuations (`\\\n`) and collects array-variable flag values
+ * defined in the same step so invocations like `python3 script.py "${args[@]}"`
+ * or `${sign_args[@]+"${sign_args[@]}"}` can be validated statically.
+ */
+function extractStepArrayFlags(script: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const arrayAssignRe = /\b([A-Za-z_]\w*)\+?=\(([\s\S]*?)\)/g;
+  for (const match of script.matchAll(arrayAssignRe)) {
+    const name = match[1];
+    const body = match[2] ?? "";
+    if (!name) continue;
+    const flags = [
+      ...body.matchAll(/(?:^|[\s"'])(--[A-Za-z0-9][A-Za-z0-9-]*)/g),
+    ]
+      .map((m) => m[1] ?? "")
+      .filter(Boolean);
+    const existing = map.get(name) ?? [];
+    map.set(name, [...existing, ...flags]);
+  }
+  // Also track simple flag variables such as `sign_flag="--require-signature"`.
+  for (const match of script.matchAll(
+    /\b([A-Za-z_]\w*)=["'](--[A-Za-z0-9][A-Za-z0-9-]*)["']/g,
+  )) {
+    const name = match[1];
+    const flag = match[2];
+    if (!name || !flag) continue;
+    const existing = map.get(name) ?? [];
+    map.set(name, [...existing, flag]);
+  }
+  return map;
+}
+
+function extractCommandInvocations(
+  script: string,
+  targetPath: string,
+): Array<{ commandLine: string; flags: string[] }> {
+  const joined = script.replace(/\\\r?\n\s*/g, " ");
+  const arrayFlags = extractStepArrayFlags(script);
+  const invocations: Array<{ commandLine: string; flags: string[] }> = [];
+  const escaped = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lineRe = new RegExp(`^.*\\b${escaped}\\b(.*)$`, "gm");
+  for (const match of joined.matchAll(lineRe)) {
+    const line = match[0] ?? "";
+    if (line.trim().startsWith("#")) continue;
+    const argsPart = match[1] ?? "";
+    const flags: string[] = [];
+    for (const fm of argsPart.matchAll(
+      /(?:^|\s)(--[A-Za-z0-9][A-Za-z0-9-]*)(?=\s|=|$)/g,
+    )) {
+      if (fm[1]) flags.push(fm[1]);
+    }
+    for (const am of argsPart.matchAll(/\$\{?([A-Za-z_]\w*)(?:\[[@*]\])?/g)) {
+      const varName = am[1];
+      if (varName && arrayFlags.has(varName)) {
+        flags.push(...(arrayFlags.get(varName) ?? []));
+      }
+    }
+    invocations.push({ commandLine: line.trim(), flags });
+  }
+  return invocations;
+}
+
+function sanitizeGitHubExpressionsForBash(script: string): string {
+  return script.replace(/\$\{\{[\s\S]*?\}\}/g, "__GHA_EXPR__");
+}
+
+function listFilesRecursive(dir: string, suffix: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "__pycache__") continue;
+      found.push(...listFilesRecursive(full, suffix));
+    } else if (entry.isFile() && entry.name.endsWith(suffix)) {
+      found.push(full);
+    }
+  }
+  return found.sort();
+}
+
+function createReleaseFixtures(releaseDir: string, version: string): void {
+  mkdirSync(releaseDir, { recursive: true });
+  for (const name of expectedDeliverablesForVersion(version)) {
+    const content =
+      name === "voice-pack-manifest-arm64-v8a.json"
+        ? `{"apk_filename":"LingerX-${version}-android-arm64-voice-pack.apk"}\n`
+        : `fixture:${name}\n`;
+    writeFileSync(path.join(releaseDir, name), content);
+  }
+}
+
+describe("Release workflow & packaging static gates", () => {
+  it("guards empty-array expansions under set -u across macOS jobs and fork workflows (Bash 3.2 compatibility)", () => {
+    // Prove the detector catches the exact v0.6.0 macOS Bash 3.2 regression.
+    const buggy = [
+      "set -euo pipefail",
+      "sign_args=()",
+      'python3 apps/desktop/packaging/mac/package.py "${sign_args[@]}"',
+    ].join("\n");
+    expect(findUnguardedEmptyArrayExpansions(buggy).length).toBeGreaterThan(0);
+
+    const fixed = [
+      "set -euo pipefail",
+      "sign_args=()",
+      'python3 apps/desktop/packaging/mac/package.py ${sign_args[@]+"${sign_args[@]}"}',
+    ].join("\n");
+    expect(findUnguardedEmptyArrayExpansions(fixed)).toEqual([]);
+
+    const lengthGuarded = [
+      "set -euo pipefail",
+      "missing=()",
+      'if [ "${#missing[@]}" -gt 0 ]; then',
+      '  echo "missing: ${missing[*]}"',
+      "fi",
+    ].join("\n");
+    expect(findUnguardedEmptyArrayExpansions(lengthGuarded)).toEqual([]);
+
+    const forkStrictWorkflows = new Set([
+      "release.yml",
+      "release-channels.yml",
+      "computer-go-race-stress.yml",
+      "web-installer.yml",
+      "mobile-ci.yml",
+      "evolution-ratchet.yml",
+    ]);
+
+    const workflowFiles = readdirSync(workflowsDir)
+      .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+      .sort();
+    expect(workflowFiles.length).toBeGreaterThan(0);
+
+    for (const fileName of workflowFiles) {
+      const workflow = readWorkflow(`.github/workflows/${fileName}`);
+      for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
+        const mustCheck =
+          isMacosRunner(job) || forkStrictWorkflows.has(fileName);
+        if (!mustCheck) continue;
+        for (const [stepIndex, step] of (job.steps ?? []).entries()) {
+          if (!isBashStep(job, step) || !step.run) continue;
+          const issues = findUnguardedEmptyArrayExpansions(step.run);
+          expect(
+            issues,
+            `.github/workflows/${fileName} jobs.${jobId}.steps[${stepIndex}] (${step.name ?? "unnamed"}) has Bash 3.2 unsafe empty-array expansions`,
+          ).toEqual([]);
+        }
+      }
+    }
+
+    // Also scan composite actions under .github/actions/*/action.yml.
+    for (const entry of readdirSync(actionsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const actionPath = path.join(actionsDir, entry.name, "action.yml");
+      if (!existsSync(actionPath)) continue;
+      const action = parseYaml(readFileSync(actionPath, "utf8")) as {
+        runs?: { steps?: WorkflowStep[] };
+      };
+      for (const [stepIndex, step] of (action.runs?.steps ?? []).entries()) {
+        if (!step.run || (step.shell && step.shell !== "bash")) continue;
+        const issues = findUnguardedEmptyArrayExpansions(step.run);
+        expect(
+          issues,
+          `.github/actions/${entry.name}/action.yml steps[${stepIndex}] (${step.name ?? "unnamed"})`,
+        ).toEqual([]);
+      }
+    }
+  });
+
+  it("validates every CLI flag passed from release.yml against each script's declared interface", () => {
+    const releaseYml = readWorkflow(".github/workflows/release.yml");
+    const desktopBuildAction = parseYaml(
+      readRepoFile(".github/actions/desktop-build/action.yml"),
+    ) as { runs?: { steps?: WorkflowStep[] } };
+
+    const allReleaseRuns = Object.entries(releaseYml.jobs ?? {}).flatMap(
+      ([jobId, job]) =>
+        (job.steps ?? [])
+          .filter((step) => typeof step.run === "string")
+          .map((step, index) => ({
+            location: `release.yml jobs.${jobId}.steps[${index}] (${step.name ?? "unnamed"})`,
+            run: step.run ?? "",
+          })),
+    );
+
+    // 1. apps/web-installer/scripts/sign-macos.py
+    const signMacosSpec = collectPythonArgparseFlags(
+      readRepoFile("apps/web-installer/scripts/sign-macos.py"),
+    );
+    expect(signMacosSpec.allFlags.has("--bin")).toBe(false);
+    expect(signMacosSpec.allFlags.has("--out-dmg")).toBe(false);
+    let signMacosCount = 0;
+    for (const step of allReleaseRuns) {
+      for (const inv of extractCommandInvocations(
+        step.run,
+        "apps/web-installer/scripts/sign-macos.py",
+      )) {
+        signMacosCount += 1;
+        for (const flag of inv.flags) {
+          expect(
+            signMacosSpec.allFlags.has(flag),
+            `${step.location}: sign-macos.py does not declare flag ${flag} (declared: ${[...signMacosSpec.allFlags].sort().join(", ")})`,
+          ).toBe(true);
+        }
+        for (const requiredFlag of signMacosSpec.requiredFlags) {
+          expect(
+            inv.flags,
+            `${step.location}: sign-macos.py missing required flag ${requiredFlag}`,
+          ).toContain(requiredFlag);
+        }
+      }
+    }
+    expect(signMacosCount).toBeGreaterThan(0);
+
+    // 2. apps/desktop/packaging/mac/package.py
+    const macPackageSpec = collectPythonArgparseFlags(
+      readRepoFile("apps/desktop/packaging/mac/package.py"),
+    );
+    let macPackageCount = 0;
+    for (const step of allReleaseRuns) {
+      for (const inv of extractCommandInvocations(
+        step.run,
+        "apps/desktop/packaging/mac/package.py",
+      )) {
+        macPackageCount += 1;
+        for (const flag of inv.flags) {
+          expect(
+            macPackageSpec.allFlags.has(flag),
+            `${step.location}: mac/package.py does not declare flag ${flag} (declared: ${[...macPackageSpec.allFlags].sort().join(", ")})`,
+          ).toBe(true);
+        }
+      }
+    }
+    expect(macPackageCount).toBeGreaterThan(0);
+
+    // 3. scripts/ci/desktop-release.sh (in release.yml and desktop-build/action.yml)
+    const desktopReleaseSubcommands = collectDesktopReleaseSubcommands(
+      readRepoFile("scripts/ci/desktop-release.sh"),
+    );
+    const desktopReleaseRuns = [
+      ...allReleaseRuns,
+      ...(desktopBuildAction.runs?.steps ?? [])
+        .filter((step) => typeof step.run === "string")
+        .map((step, index) => ({
+          location: `desktop-build/action.yml steps[${index}] (${step.name ?? "unnamed"})`,
+          run: step.run ?? "",
+        })),
+    ];
+    let desktopReleaseCount = 0;
+    for (const step of desktopReleaseRuns) {
+      for (const inv of extractCommandInvocations(
+        step.run,
+        "scripts/ci/desktop-release.sh",
+      )) {
+        desktopReleaseCount += 1;
+        const subMatch =
+          /scripts\/ci\/desktop-release\.sh\s+([a-z][a-z0-9-]*)/.exec(
+            inv.commandLine,
+          );
+        expect(
+          subMatch?.[1],
+          `${step.location}: missing desktop-release.sh subcommand in "${inv.commandLine}"`,
+        ).toBeTruthy();
+        expect(
+          desktopReleaseSubcommands.has(subMatch?.[1] ?? ""),
+          `${step.location}: unknown desktop-release.sh subcommand "${subMatch?.[1]}"`,
+        ).toBe(true);
+      }
+    }
+    expect(desktopReleaseCount).toBeGreaterThanOrEqual(4);
+
+    // 4. scripts/ci/windows-desktop-smoke.ps1
+    const winSmokeSpec = collectPowerShellParams(
+      readRepoFile("scripts/ci/windows-desktop-smoke.ps1"),
+    );
+    let winSmokeCount = 0;
+    for (const step of allReleaseRuns) {
+      for (const inv of extractCommandInvocations(
+        step.run,
+        "scripts/ci/windows-desktop-smoke.ps1",
+      )) {
+        winSmokeCount += 1;
+        const passed = [
+          ...inv.commandLine.matchAll(/windows-desktop-smoke\.ps1[\s\S]*$/g),
+        ]
+          .flatMap((m) => [...m[0].matchAll(/\s-([A-Za-z][A-Za-z0-9_]*)\b/g)])
+          .map((m) => (m[1] ?? "").toLowerCase());
+        expect(passed.length).toBeGreaterThan(0);
+        for (const param of passed) {
+          expect(
+            winSmokeSpec.allParams.has(param),
+            `${step.location}: windows-desktop-smoke.ps1 does not declare -${param}`,
+          ).toBe(true);
+        }
+        for (const mandatory of winSmokeSpec.mandatoryParams) {
+          expect(
+            passed,
+            `${step.location}: windows-desktop-smoke.ps1 missing mandatory -${mandatory}`,
+          ).toContain(mandatory);
+        }
+      }
+    }
+    expect(winSmokeCount).toBeGreaterThan(0);
+
+    // 5. Bash & Node helper scripts called by release.yml
+    const bashFlagScripts: Array<{
+      sourcePath: string;
+      invocationToken: string;
+    }> = [
+      {
+        sourcePath: "apps/web-installer/scripts/build.sh",
+        invocationToken: "apps/web-installer/scripts/build.sh",
+      },
+      {
+        sourcePath: "apps/web-installer/scripts/size-gate.sh",
+        invocationToken: "apps/web-installer/scripts/size-gate.sh",
+      },
+      {
+        sourcePath: "mobile/scripts/build-android-voice-pack.sh",
+        invocationToken: "scripts/build-android-voice-pack.sh",
+      },
+    ];
+    for (const { sourcePath, invocationToken } of bashFlagScripts) {
+      const declared = collectBashCaseFlags(readRepoFile(sourcePath));
+      let count = 0;
+      for (const step of allReleaseRuns) {
+        for (const inv of extractCommandInvocations(
+          step.run,
+          invocationToken,
+        )) {
+          count += 1;
+          for (const flag of inv.flags) {
+            expect(
+              declared.has(flag),
+              `${step.location}: ${sourcePath} does not declare flag ${flag}`,
+            ).toBe(true);
+          }
+        }
+      }
+      expect(
+        count,
+        `Expected ${sourcePath} to be called by release.yml`,
+      ).toBeGreaterThan(0);
+    }
+
+    const nodeFlagScripts = [
+      "scripts/ci/verify-release-assembly.mjs",
+      "scripts/ci/prune-actions-caches.mjs",
+    ];
+    for (const relPath of nodeFlagScripts) {
+      const declared = collectNodeCliFlags(readRepoFile(relPath));
+      let count = 0;
+      for (const step of allReleaseRuns) {
+        for (const inv of extractCommandInvocations(step.run, relPath)) {
+          count += 1;
+          for (const flag of inv.flags) {
+            expect(
+              declared.has(flag),
+              `${step.location}: ${relPath} does not declare flag ${flag}`,
+            ).toBe(true);
+          }
+        }
+      }
+      expect(
+        count,
+        `Expected ${relPath} to be called by release.yml`,
+      ).toBeGreaterThan(0);
+    }
+  });
+
+  it("enforces release.yml and release-channels.yml dry_run safety invariants", () => {
+    const releaseYml = readWorkflow(".github/workflows/release.yml");
+    const channelsYml = readWorkflow(".github/workflows/release-channels.yml");
+
+    // 1. workflow_dispatch inputs: dry_run defaults true; version is optional for dry_run.
+    const dispatch = releaseYml.on?.workflow_dispatch as
+      | {
+          inputs?: Record<
+            string,
+            { type?: string; default?: unknown; required?: boolean }
+          >;
+        }
+      | undefined;
+    expect(dispatch?.inputs?.dry_run?.type).toBe("boolean");
+    expect(dispatch?.inputs?.dry_run?.default).toBe(true);
+    expect(dispatch?.inputs?.version?.required).toBe(false);
+    expect(releaseYml["run-name"]).toContain("[dry-run]");
+
+    // 2. prepare job strictly forces dry_run=false on tag pushes and publish=false on dry_run.
+    const prepare = releaseYml.jobs?.prepare;
+    expect(prepare?.outputs?.dry_run).toBe(
+      "${{ steps.version.outputs.dry_run }}",
+    );
+    expect(prepare?.outputs?.publish).toBe(
+      "${{ steps.version.outputs.publish }}",
+    );
+    const prepareRun = (prepare?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(prepareRun).toContain('if [ "$EVENT_NAME" = "push" ]; then');
+    expect(prepareRun).toContain("DRY_RUN=false");
+    expect(prepareRun).toContain("PUBLISH=true");
+    expect(prepareRun).toContain('if [ "$INPUT_DRY_RUN" = "true" ]; then');
+    expect(prepareRun).toContain("DRY_RUN=true");
+    expect(prepareRun).toContain("PUBLISH=false");
+    expect(prepareRun).toContain('INPUT="0.0.0-dryrun.${GITHUB_SHA:0:6}"');
+
+    // Synthetic dry-run version satisfies desktop-release.sh, SemVer, HFS+ alias <= 27 chars, Windows PE, and Android versionCode.
+    const syntheticVersion = "0.0.0-dryrun.b97d1b";
+    expect(isValidVersion(syntheticVersion)).toBe(true);
+    expect(`LingerX ${syntheticVersion}`.length).toBeLessThanOrEqual(27);
+    const versionOut = execFileSync(
+      "bash",
+      [desktopReleaseScript, "version", syntheticVersion],
+      { encoding: "utf8" },
+    );
+    expect(versionOut).toBe(
+      `tag=v${syntheticVersion}\nversion=${syntheticVersion}\nprerelease=true\n`,
+    );
+
+    // 3. release job runs on dry_run=true, never mutates releases/tags, and uploads 3-day verification artifact.
+    const releaseJob = releaseYml.jobs?.release;
+    expect(releaseJob?.if).toContain("needs.prepare.outputs.publish == 'true'");
+    expect(releaseJob?.if).toContain("needs.prepare.outputs.dry_run == 'true'");
+
+    const releaseSteps = releaseJob?.steps ?? [];
+    const mutatingRe =
+      /\b(?:github-release|gh\s+release\s+(?:create|edit|upload|delete)|git\s+push)\b/;
+    const mutatingSteps = releaseSteps.filter((step) =>
+      mutatingRe.test(step.run ?? ""),
+    );
+    expect(mutatingSteps.length).toBeGreaterThan(0);
+    for (const step of mutatingSteps) {
+      expect(
+        step.if ?? "",
+        `Step "${step.name ?? "unnamed"}" mutates GitHub Releases and must require publish==true and dry_run!=true`,
+      ).toContain("needs.prepare.outputs.publish == 'true'");
+      expect(
+        step.if ?? "",
+        `Step "${step.name ?? "unnamed"}" mutates GitHub Releases and must require dry_run!=true`,
+      ).toContain("needs.prepare.outputs.dry_run != 'true'");
+      expect(step.run ?? "").toContain(
+        'if [ "$RELEASE_DRY_RUN" = "true" ]; then',
+      );
+    }
+
+    const dryRunUpload = releaseSteps.find(
+      (step) =>
+        step.uses?.startsWith("actions/upload-artifact@") &&
+        String(step.with?.name ?? "").startsWith(
+          "release-dry-run-verification-",
+        ),
+    );
+    expect(dryRunUpload).toBeDefined();
+    expect(dryRunUpload?.if).toBe("needs.prepare.outputs.dry_run == 'true'");
+    expect(dryRunUpload?.with?.["retention-days"]).toBe(3);
+
+    // 4. release-channels.yml skips [dry-run] LingerX Release workflow_run completions.
+    const promoteIf = channelsYml.jobs?.["promote-channels"]?.if ?? "";
+    expect(promoteIf).toContain("display_title");
+    expect(promoteIf).toContain("[dry-run]");
+
+    // 5. desktop-release.sh github-release itself fails closed when RELEASE_DRY_RUN=true.
+    const root = makeTempDir("linger-dryrun-guard-");
+    const releaseDir = path.join(root, "release");
+    const binDir = path.join(root, "bin");
+    const ghCalledFlag = path.join(root, "gh-called");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(
+      path.join(binDir, "gh"),
+      `#!/usr/bin/env bash\ntouch "${ghCalledFlag}"\nexit 0\n`,
+    );
+    chmodSync(path.join(binDir, "gh"), 0o755);
+    createReleaseFixtures(releaseDir, syntheticVersion);
+    writeFileSync(path.join(releaseDir, "SHA256SUMS.txt"), "deadbeef  file\n");
+
+    const blocked = spawnSync(
+      "bash",
+      [
+        desktopReleaseScript,
+        "github-release",
+        releaseDir,
+        `v${syntheticVersion}`,
+        syntheticVersion,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GH_TOKEN: "dummy-token",
+          RELEASE_DRY_RUN: "true",
+        },
+      },
+    );
+    expect(blocked.status).not.toBe(0);
+    expect(blocked.stderr).toContain("RELEASE_DRY_RUN=true");
+    expect(existsSync(ghCalledFlag)).toBe(false);
+  });
+
+  it("verifies signed and unsigned dry-run release assembly contracts via verify-release-assembly.mjs", () => {
+    const root = makeTempDir("linger-verify-assembly-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const privPem = privateKey
+      .export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+    const scriptCopy = path.join(root, "scripts/ci/desktop-release.sh");
+    mkdirSync(path.dirname(scriptCopy), { recursive: true });
+    writeFileSync(scriptCopy, readFileSync(desktopReleaseScript), {
+      mode: 0o755,
+    });
+    const updateManifestStub = path.join(
+      root,
+      "apps/desktop/src/main/update-manifest.ts",
+    );
+    mkdirSync(path.dirname(updateManifestStub), { recursive: true });
+    writeFileSync(
+      updateManifestStub,
+      `export const UPDATE_PUBLIC_KEY = \`${pubPem}\`;\n`,
+    );
+    const catalogDest = path.join(
+      root,
+      "apps/desktop/scripts/optional-packs-catalog.mjs",
+    );
+    mkdirSync(path.dirname(catalogDest), { recursive: true });
+    writeFileSync(catalogDest, readFileSync(catalogSource));
+
+    const version = "0.0.0-dryrun.b97d1b";
+    const releaseDir = path.join(root, "release");
+    createReleaseFixtures(releaseDir, version);
+
+    // Unsigned dry-run path (no DESKTOP_UPDATE_KEY): writes Schema 2 manifest.json without .sig.
+    const conflict = spawnSync(
+      "bash",
+      [scriptCopy, "manifest", releaseDir, version],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          DESKTOP_REQUIRE_UPDATE_KEY: "true",
+          DESKTOP_DRY_RUN_UNSIGNED_MANIFEST: "true",
+        },
+      },
+    );
+    expect(conflict.status).not.toBe(0);
+
+    execFileSync("bash", [scriptCopy, "manifest", releaseDir, version], {
+      env: { ...process.env, DESKTOP_DRY_RUN_UNSIGNED_MANIFEST: "true" },
+      encoding: "utf8",
+    });
+    expect(existsSync(path.join(releaseDir, "manifest.json"))).toBe(true);
+    expect(existsSync(path.join(releaseDir, "manifest.json.sig"))).toBe(false);
+    execFileSync("bash", [scriptCopy, "checksums", releaseDir, version], {
+      encoding: "utf8",
+    });
+
+    const unsignedResult = verifyReleaseAssembly({
+      dir: releaseDir,
+      version,
+      dryRun: true,
+      allowUnsignedDryRun: true,
+      publicKeyPem: pubPem,
+    });
+    expect(unsignedResult.ok).toBe(true);
+    expect(unsignedResult.deliverableCount).toBe(24);
+    expect(unsignedResult.signatureStatus).toBe("skipped-dry-run-no-key");
+    expect(unsignedResult.componentIds).toEqual([
+      "core",
+      "voice",
+      "computer-use",
+      "windows-shell",
+    ]);
+
+    // Refuses unsigned manifest when signature is required.
+    expect(() =>
+      verifyReleaseAssembly({
+        dir: releaseDir,
+        version,
+        dryRun: true,
+        allowUnsignedDryRun: false,
+        publicKeyPem: pubPem,
+      }),
+    ).toThrow(/manifest\.json\.sig/);
+
+    // Signed path (with key): verifies Ed25519 signature + full Schema 2 parity.
+    const keyFile = path.join(root, "update.pem");
+    writeFileSync(keyFile, privPem, { mode: 0o600 });
+    execFileSync("bash", [scriptCopy, "manifest", releaseDir, version], {
+      env: {
+        ...process.env,
+        DESKTOP_UPDATE_KEY: keyFile,
+        DESKTOP_REQUIRE_UPDATE_KEY: "true",
+      },
+      encoding: "utf8",
+    });
+    execFileSync("bash", [scriptCopy, "checksums", releaseDir, version], {
+      encoding: "utf8",
+    });
+    const signedResult = verifyReleaseAssembly({
+      dir: releaseDir,
+      version,
+      dryRun: true,
+      allowUnsignedDryRun: false,
+      publicKeyPem: pubPem,
+    });
+    expect(signedResult.ok).toBe(true);
+    expect(signedResult.signatureStatus).toBe("verified");
+
+    // Enforces <= 10 MB Web Installer ceiling.
+    expect(() =>
+      verifyReleaseAssembly({
+        dir: releaseDir,
+        version,
+        dryRun: true,
+        allowUnsignedDryRun: false,
+        publicKeyPem: pubPem,
+        maxWebInstallerBytes: 5,
+      }),
+    ).toThrow(/ceiling/);
+  });
+
+  it("passes bash -n on every extracted bash run block in release workflows and py_compile on all packaging Python scripts", () => {
+    let checkedBashBlocks = 0;
+    for (const relPath of [
+      ".github/workflows/release.yml",
+      ".github/workflows/release-channels.yml",
+      ".github/workflows/computer-go-race-stress.yml",
+    ]) {
+      const workflow = readWorkflow(relPath);
+      for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
+        for (const [index, step] of (job.steps ?? []).entries()) {
+          if (!isBashStep(job, step) || !step.run) continue;
+          checkedBashBlocks += 1;
+          const sanitized = sanitizeGitHubExpressionsForBash(step.run);
+          const result = spawnSync("bash", ["-n"], {
+            input: sanitized,
+            encoding: "utf8",
+          });
+          expect(
+            result.status,
+            `bash -n failed for ${relPath} jobs.${jobId}.steps[${index}] (${step.name ?? "unnamed"}):\n${result.stderr}`,
+          ).toBe(0);
+        }
+      }
+    }
+    expect(checkedBashBlocks).toBeGreaterThanOrEqual(15);
+
+    const pythonScripts = [
+      ...listFilesRecursive(
+        path.join(repoRoot, "apps/desktop/packaging"),
+        ".py",
+      ),
+      ...listFilesRecursive(
+        path.join(repoRoot, "apps/web-installer/scripts"),
+        ".py",
+      ),
+    ];
+    expect(pythonScripts.length).toBeGreaterThanOrEqual(5);
+
+    const compileOutDir = makeTempDir("linger-py-compile-");
+    const compileCheck = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        [
+          "import os, py_compile, sys",
+          "out_dir = sys.argv[1]",
+          "for idx, src in enumerate(sys.argv[2:]):",
+          "    py_compile.compile(src, cfile=os.path.join(out_dir, f'{idx}.pyc'), doraise=True)",
+        ].join("\n"),
+        compileOutDir,
+        ...pythonScripts,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(
+      compileCheck.status,
+      `python3 py_compile failed:\n${compileCheck.stderr}`,
+    ).toBe(0);
+  });
+
+  it("wires actionlint + shellcheck in repository-gate and nightly computer-go-race-stress.yml", () => {
+    const ciYml = readWorkflow(".github/workflows/ci.yml");
+    const repoGateRuns = (ciYml.jobs?.["repository-gate"]?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(repoGateRuns).toContain("scripts/ci/check-workflows.sh");
+
+    const checkWorkflowsSh = readRepoFile("scripts/ci/check-workflows.sh");
+    expect(checkWorkflowsSh).toContain("ACTIONLINT_VERSION=");
+    expect(checkWorkflowsSh).toContain("ACTIONLINT_SHA256_LINUX_AMD64=");
+    expect(checkWorkflowsSh).toContain("-shellcheck");
+
+    const stressYml = readWorkflow(
+      ".github/workflows/computer-go-race-stress.yml",
+    );
+    expect(stressYml.on?.schedule).toBeDefined();
+    expect(stressYml.on?.workflow_dispatch).toBeDefined();
+    expect(stressYml.on?.pull_request).toBeUndefined();
+    expect(stressYml.on?.push).toBeUndefined();
+    const stressRuns = (stressYml.jobs?.["race-stress"]?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(stressRuns).toContain("go test -race");
+    expect(stressRuns).toContain('-count="$STRESS_COUNT"');
+    const matrixJson = JSON.stringify(
+      stressYml.jobs?.["race-stress"]?.strategy?.matrix ?? {},
+    );
+    expect(matrixJson).toContain("./internal/daemon/...");
+    expect(matrixJson).toContain("./internal/linger/mcpproxy/...");
+  });
+});
