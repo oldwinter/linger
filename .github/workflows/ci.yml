@@ -62,6 +62,7 @@ jobs:
       relay: ${{ steps.filter.outputs.relay }}
       companion-cloud: ${{ steps.filter.outputs['companion-cloud'] }}
       computer-go: ${{ steps.filter.outputs.computer-go }}
+      tear: ${{ steps.filter.outputs.tear }}
       teamhub-migrations: ${{ steps.filter.outputs.teamhub-migrations }}
     steps:
       - uses: actions/checkout@v7
@@ -343,6 +344,19 @@ jobs:
       - uses: ./.github/actions/check
         with:
           app: voice-runtime
+          changes-result: ${{ needs.changes.result }}
+
+  tear:
+    name: check (tear)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.tear == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/check
+        with:
+          app: tear
           changes-result: ${{ needs.changes.result }}
 
   teamhub_cli:

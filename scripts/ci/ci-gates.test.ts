@@ -198,4 +198,28 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
       "--keep-latest gomod-companion-cloud-v1-Linux-X64-",
     );
   });
+
+  it("wires full recursive Tear formal verification into package.json, Makefile, check action, and CI (#1058)", () => {
+    const rootPkg = JSON.parse(readText("package.json")) as {
+      scripts?: Record<string, string>;
+    };
+    expect(rootPkg.scripts?.["test:tear"]).toBe(
+      "node evolution/guards/run-tear-suite.mjs --runs 200",
+    );
+    expect(rootMakefile).toContain("check-tear:\n\tpnpm test:tear");
+
+    expect(ci.jobs.changes?.outputs?.tear).toBe(
+      "${{ steps.filter.outputs.tear }}",
+    );
+    const tearJob = ci.jobs.tear;
+    expect(tearJob?.name).toBe("check (tear)");
+    const checkStep = (tearJob?.steps ?? []).find(
+      (step) => step.uses === "./.github/actions/check",
+    );
+    expect(checkStep?.with?.app).toBe("tear");
+
+    const planRun =
+      checkAction.runs.steps.find((step) => step.id === "plan")?.run ?? "";
+    expect(planRun).toContain("tear)");
+  });
 });

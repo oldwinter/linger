@@ -18,15 +18,19 @@ const SKIP_DIRS = new Set([
   ".e2e",
   ".linger-runtime",
   ".local",
+  ".next",
   ".pnpm-store",
   ".simplexai-runtime",
   ".teamhub",
+  ".turbo",
   ".worktrees",
   "build",
   "coverage",
   "dist",
   "node_modules",
+  "out",
   "playwright-report",
+  "target",
   "test-results",
   "vendor",
 ]);
@@ -61,7 +65,7 @@ export function discoverTearModels(repoRoot = DEFAULT_REPO_ROOT) {
     }
   };
   walk(repoRoot);
-  return results.sort();
+  return results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 /**
@@ -290,34 +294,62 @@ export function normalizeTearJsonToFormalSummary(
   };
 }
 
-function resolveTearBinary(repoRoot) {
-  const binName = process.platform === "win32" ? "tear.cmd" : "tear";
+/**
+ * Resolves how to invoke the Tear CLI cleanly across macOS, Linux, and Windows.
+ * Prefers executing `@anomaly/tear/bin/tear.mjs` directly via `process.execPath`
+ * so Windows does not hit Node's `EINVAL` restriction on spawning `.cmd` shims.
+ */
+export function resolveTearInvocation(
+  repoRoot = DEFAULT_REPO_ROOT,
+  platform = process.platform,
+  execPath = process.execPath,
+) {
+  const pkgBinScript = path.join(
+    repoRoot,
+    "node_modules",
+    "@anomaly",
+    "tear",
+    "bin",
+    "tear.mjs",
+  );
+  if (fs.existsSync(pkgBinScript)) {
+    return { command: execPath, prefixArgs: [pkgBinScript], shell: false };
+  }
+
+  const binName = platform === "win32" ? "tear.cmd" : "tear";
   const localBin = path.join(repoRoot, "node_modules", ".bin", binName);
-  if (fs.existsSync(localBin)) return localBin;
-  return binName;
+  if (fs.existsSync(localBin)) {
+    return { command: localBin, prefixArgs: [], shell: platform === "win32" };
+  }
+  return { command: binName, prefixArgs: [], shell: platform === "win32" };
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     list: false,
     json: false,
     runs: 200,
     formalOut: null,
     repoRoot: DEFAULT_REPO_ROOT,
+    targets: [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--") continue;
     if (arg === "--list") opts.list = true;
     else if (arg === "--json") opts.json = true;
-    else if (arg === "--runs" && argv[i + 1]) {
-      opts.runs = Number.parseInt(argv[i + 1], 10);
-      i += 1;
+    else if (arg === "--runs") {
+      const next = argv[i + 1];
+      opts.runs = next !== undefined && /^\d+$/.test(next) ? Number(next) : NaN;
+      if (next !== undefined) i += 1;
     } else if (arg === "--formal-out" && argv[i + 1]) {
       opts.formalOut = argv[i + 1];
       i += 1;
     } else if (arg === "--repo-root" && argv[i + 1]) {
       opts.repoRoot = path.resolve(argv[i + 1]);
       i += 1;
+    } else if (!arg.startsWith("-")) {
+      opts.targets.push(arg);
     }
   }
   return opts;
@@ -325,7 +357,8 @@ function parseArgs(argv) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const models = discoverTearModels(opts.repoRoot);
+  const models =
+    opts.targets.length > 0 ? opts.targets : discoverTearModels(opts.repoRoot);
 
   if (opts.list) {
     if (opts.json) {
@@ -351,12 +384,20 @@ function main() {
     return;
   }
 
-  const tearBin = resolveTearBinary(opts.repoRoot);
-  const runArgs = ["test", "--runs", String(opts.runs), "--json", ...models];
-  const proc = spawnSync(tearBin, runArgs, {
+  const invocation = resolveTearInvocation(opts.repoRoot);
+  const runArgs = [
+    ...invocation.prefixArgs,
+    "test",
+    "--runs",
+    String(opts.runs),
+    "--json",
+    ...models,
+  ];
+  const proc = spawnSync(invocation.command, runArgs, {
     cwd: opts.repoRoot,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
+    shell: invocation.shell,
   });
 
   if (proc.error) {
@@ -379,6 +420,9 @@ function main() {
   }
 
   const summary = normalizeTearJsonToFormalSummary(parsed, models);
+  const incompleteExecution =
+    summary.executed_models < summary.discovered_models;
+  const processFailed = proc.status !== 0 || Boolean(proc.signal);
 
   if (opts.formalOut) {
     const outPath = path.resolve(opts.formalOut);
@@ -390,7 +434,7 @@ function main() {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   } else {
     process.stdout.write(
-      `Tear suite: ${summary.passed_models}/${summary.executed_models} passed (${summary.tla_violations} violation(s), ${summary.masked_models} masked)\n`,
+      `Tear suite: ${summary.passed_models}/${summary.executed_models} passed (${summary.discovered_models} discovered, ${opts.runs} runs/model, ${summary.tla_violations} violation(s), ${summary.masked_models} masked)\n`,
     );
     for (const item of summary.results) {
       if (!item.passed) {
@@ -401,7 +445,21 @@ function main() {
     }
   }
 
-  process.exitCode = summary.tla_violations === 0 ? 0 : 1;
+  if (incompleteExecution) {
+    process.stderr.write(
+      `Tear suite incomplete: executed ${summary.executed_models} of ${summary.discovered_models} discovered model(s).\n`,
+    );
+  }
+  if (processFailed && summary.tla_violations === 0) {
+    process.stderr.write(
+      `Tear runner exited with status=${proc.status ?? "null"} signal=${proc.signal ?? "none"}.\n`,
+    );
+  }
+
+  process.exitCode =
+    summary.tla_violations === 0 && !incompleteExecution && !processFailed
+      ? 0
+      : 1;
 }
 
 if (

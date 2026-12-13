@@ -38,7 +38,7 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "test": "make check-scripts && pnpm -r --workspace-concurrency=1 --if-present test",
-    "test:tear": "tear test --runs 200",
+    "test:tear": "node evolution/guards/run-tear-suite.mjs --runs 200",
     "test:watch": "vitest",
     "test:e2e:config": "vitest run e2e/playwright-config.test.ts e2e/e2e-config.test.ts",
     "test:e2e:smoke": "e2e run tests/web-smoke.e2e.ts",
