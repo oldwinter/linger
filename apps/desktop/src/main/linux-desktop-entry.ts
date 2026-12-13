@@ -117,12 +117,13 @@ export function formatLinuxDesktopEntry(options: {
     "Name=LingerX",
     "Comment=Where people and agents work together in Rooms",
     `TryExec=${escapeDesktopString(options.execPath)}`,
-    `Exec=${formatDesktopExecArg(options.execPath)}`,
+    `Exec=${formatDesktopExecArg(options.execPath)} -- %u`,
     ...(options.iconPath
       ? [`Icon=${escapeDesktopString(options.iconPath)}`]
       : []),
     "Terminal=false",
     "Categories=Network;Chat;",
+    "MimeType=x-scheme-handler/lingerx;x-scheme-handler/linger;",
     "StartupNotify=true",
     `StartupWMClass=${LINUX_DESKTOP_APP_ID}`,
   ];

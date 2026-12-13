@@ -1612,6 +1612,87 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** List mounted Obsidian Vaults and local Markdown folders on an owned Local Computer. */
+    get: operations["listLocalComputerLocalVaults"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Execute a live FTS5 test search across locally mounted Obsidian Vaults on an owned Local Computer. */
+    post: operations["searchLocalComputerLocalVaults"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an incremental or full FTS5 reindex for one or all mounted vaults on an owned Local Computer. */
+    post: operations["reindexLocalComputerLocalVaults"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        vaultId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update the access mode (read_only or controlled append_inbox subpath) for one mounted local vault. */
+    patch: operations["updateLocalComputerLocalVaultAccess"];
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry": {
     parameters: {
       query?: never;
@@ -10723,16 +10804,36 @@ export interface components {
       updated_at: components["schemas"]["Timestamp"];
     };
     /** @enum {string} */
-    HelperKnowledgeSourceKind: "note" | "document" | "wiki_page";
+    HelperKnowledgeSourceKind:
+      | "note"
+      | "document"
+      | "wiki_page"
+      | "local_vault";
+    /** @enum {string} */
+    HelperLocalVaultAccessMode: "read_only" | "append_inbox";
+    /** @description Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub. */
+    HelperLocalVaultMeta: {
+      is_obsidian_vault?: boolean;
+      vault_name?: string;
+      access_mode?: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      note_count?: number;
+      indexed_at?: string;
+    };
     HelperKnowledgeSource: {
       id: components["schemas"]["Id"];
       agent_actor_id: components["schemas"]["Id"];
       source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
       title: string;
-      /** @description Stored body for curated note entries. Omitted for document or wiki_page references. */
+      /** @description Stored body for curated note entries. Omitted for document, wiki_page, or local_vault references. */
       content?: string;
       document_id?: components["schemas"]["Id"];
       wiki_page_key?: string;
+      /** @description Sponsor-owned Local Computer hosting this local_vault knowledge source. */
+      local_computer_id?: components["schemas"]["Id"];
+      /** @description Host-generated local vault identifier on local_computer_id. */
+      local_vault_id?: string;
+      local_vault_meta?: components["schemas"]["HelperLocalVaultMeta"];
       provenance_label?: string;
       source_handoff_id?: components["schemas"]["Id"];
       source_agent_actor_id?: components["schemas"]["Id"];
@@ -11048,6 +11149,11 @@ export interface components {
       document_id?: components["schemas"]["Id"];
       /** @description Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor. */
       wiki_page_key?: string;
+      /** @description Required when source_kind is local_vault. Must name a Local Computer owned by the Sponsor. */
+      local_computer_id?: components["schemas"]["Id"];
+      /** @description Required when source_kind is local_vault. Names the mounted Obsidian Vault or Markdown folder on local_computer_id. */
+      local_vault_id?: string;
+      local_vault_meta?: components["schemas"]["HelperLocalVaultMeta"];
       provenance_label?: string;
     };
     HelperHandoffPreviewRequest: {
@@ -13024,6 +13130,92 @@ export interface components {
       /** @description Optional Magpie catalog model ID preferred when set_pi_default is true. */
       default_model_id?: string;
       set_pi_default?: boolean;
+    };
+    /** @description Live status of one locally mounted Obsidian Vault or Markdown folder on a Local Computer (host absolute path omitted on remote APIs). */
+    LocalVaultStatusItem: {
+      vault_id: string;
+      tenant_id?: string;
+      owner_actor_id?: string;
+      label: string;
+      vault_name: string;
+      is_obsidian_vault: boolean;
+      access_mode: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      status: string;
+      note_count: number;
+      chunk_count: number;
+      link_count: number;
+      tag_count: number;
+      /** Format: int64 */
+      index_size_bytes: number;
+      indexed_at?: string;
+      last_error?: string;
+      watcher_mode: string;
+      created_at: string;
+      updated_at: string;
+    };
+    /** @description Owner-only view of locally mounted Obsidian Vaults and Markdown folders on one Local Computer. */
+    LocalVaultListView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      supported?: boolean;
+      items: components["schemas"]["LocalVaultStatusItem"][];
+    };
+    /** @description Live local FTS5 test-search query executed inside the Local Computer Daemon. */
+    LocalVaultSearchRequest: {
+      query: string;
+      vault?: string;
+      tags?: string[];
+      path_prefix?: string;
+      limit?: number;
+    };
+    LocalVaultSearchHit: {
+      vault_id: string;
+      vault_name: string;
+      is_obsidian_vault: boolean;
+      rel_path: string;
+      title: string;
+      heading_path?: string;
+      start_line: number;
+      end_line: number;
+      snippet: string;
+      tags?: string[];
+      score: number;
+    };
+    LocalVaultSearchResponse: {
+      query: string;
+      total_hits: number;
+      /** Format: int64 */
+      duration_ms: number;
+      hits: components["schemas"]["LocalVaultSearchHit"][];
+    };
+    LocalVaultReindexRequest: {
+      vault?: string;
+      full?: boolean;
+    };
+    LocalVaultReindexResultItem: {
+      vault_id: string;
+      vault_name: string;
+      files_scanned: number;
+      files_indexed: number;
+      files_skipped: number;
+      files_removed: number;
+      note_count: number;
+      chunk_count: number;
+      link_count: number;
+      /** Format: int64 */
+      duration_ms: number;
+      indexed_at: string;
+    };
+    LocalVaultReindexResponse: {
+      results: components["schemas"]["LocalVaultReindexResultItem"][];
+    };
+    /** @description Update the access contract of one mounted vault between read_only and controlled append_inbox. */
+    LocalVaultAccessUpdateRequest: {
+      access_mode: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      label?: string;
     };
     /**
      * @description Host memory architecture class. uma is verified unified memory (e.g. Apple Silicon); discrete has dedicated GPU VRAM separate from host RAM; host is standard system RAM without verified UMA or discrete VRAM telemetry.
@@ -26079,6 +26271,138 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local vault list view (with online/supported status). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultListView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  searchLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultSearchRequest"];
+      };
+    };
+    responses: {
+      /** @description Ranked bounded note excerpts with line numbers and tags. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  reindexLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultReindexRequest"];
+      };
+    };
+    responses: {
+      /** @description Per-vault reindex summary statistics. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultReindexResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateLocalComputerLocalVaultAccess: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        vaultId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultAccessUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local vault status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultStatusItem"];
         };
       };
       400: components["responses"]["BadRequest"];

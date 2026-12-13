@@ -1061,6 +1061,11 @@ const (
 	LocalMediaStatus            LocalAiControlRequestAction = "local_media_status"
 	LocalModelsHubSearch        LocalAiControlRequestAction = "local_models_hub_search"
 	LocalPerfRollup             LocalAiControlRequestAction = "local_perf_rollup"
+	LocalVaultList              LocalAiControlRequestAction = "local_vault_list"
+	LocalVaultReindex           LocalAiControlRequestAction = "local_vault_reindex"
+	LocalVaultSearch            LocalAiControlRequestAction = "local_vault_search"
+	LocalVaultStatus            LocalAiControlRequestAction = "local_vault_status"
+	LocalVaultUpdateAccess      LocalAiControlRequestAction = "local_vault_update_access"
 	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
 	PrivacyCompare              LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault                  LocalAiControlRequestAction = "purge_vault"
@@ -1116,6 +1121,16 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalModelsHubSearch:
 		return true
 	case LocalPerfRollup:
+		return true
+	case LocalVaultList:
+		return true
+	case LocalVaultReindex:
+		return true
+	case LocalVaultSearch:
+		return true
+	case LocalVaultStatus:
+		return true
+	case LocalVaultUpdateAccess:
 		return true
 	case MeshStatus:
 		return true

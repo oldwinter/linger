@@ -554,6 +554,7 @@ export function RoomChatComposerSection({
 
   const commitSend = useCallback(
     (composition: MessageComposition) => {
+      window.dispatchEvent(new Event("linger:dl-sent"));
       const snapshotOverview = airlockOverviewRef.current;
       const snapshotChannel = privacyChannelRef.current;
       const originalBody = composition.body;

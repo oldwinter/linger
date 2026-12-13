@@ -121,6 +121,7 @@ type Server struct {
 	socketPath    string
 	controller    Controller
 	browserBridge http.Handler
+	vaultHandler  http.Handler
 	server        *http.Server
 	listener      net.Listener
 }
@@ -129,6 +130,12 @@ type Server struct {
 // /browser/ on the owner-only control server.
 func (s *Server) SetBrowserBridge(handler http.Handler) {
 	s.browserBridge = handler
+}
+
+// SetVaultHandler mounts the host-only local vault management and FTS5 search
+// handler under /vaults on the owner-only control server.
+func (s *Server) SetVaultHandler(handler http.Handler) {
+	s.vaultHandler = handler
 }
 
 func New(stateDirectory string, controller Controller) (*Server, error) {
@@ -145,6 +152,10 @@ func New(stateDirectory string, controller Controller) (*Server, error) {
 func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	if s.browserBridge != nil && strings.HasPrefix(request.URL.Path, "/browser/") {
 		s.browserBridge.ServeHTTP(writer, request)
+		return
+	}
+	if s.vaultHandler != nil && (request.URL.Path == "/vaults" || strings.HasPrefix(request.URL.Path, "/vaults/")) {
+		s.vaultHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {

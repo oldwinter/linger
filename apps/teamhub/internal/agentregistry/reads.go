@@ -87,6 +87,30 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 				pageKey := source.WikiPageKey.String
 				item.WikiPageKey = &pageKey
 			}
+			if source.LocalComputerID.Valid && source.LocalComputerID.String != "" {
+				compID := source.LocalComputerID.String
+				item.LocalComputerId = &compID
+			}
+			if source.LocalVaultID.Valid && source.LocalVaultID.String != "" {
+				vaultID := source.LocalVaultID.String
+				item.LocalVaultId = &vaultID
+			}
+			if source.SourceKind == string(httpapi.HelperKnowledgeSourceKindLocalVault) && len(source.LocalVaultMeta) > 0 {
+				if meta := decodeHelperLocalVaultMeta(source.LocalVaultMeta); meta != nil {
+					internalMeta := teamhubinternal.HelperLocalVaultMeta{
+						IsObsidianVault: meta.IsObsidianVault,
+						VaultName:       meta.VaultName,
+						WritableSubpath: meta.WritableSubpath,
+						NoteCount:       meta.NoteCount,
+						IndexedAt:       meta.IndexedAt,
+					}
+					if meta.AccessMode != nil {
+						am := teamhubinternal.HelperLocalVaultAccessMode(*meta.AccessMode)
+						internalMeta.AccessMode = &am
+					}
+					item.LocalVaultMeta = &internalMeta
+				}
+			}
 			if source.ProvenanceLabel != "" {
 				label := source.ProvenanceLabel
 				item.ProvenanceLabel = &label

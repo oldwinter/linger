@@ -260,3 +260,51 @@ func TestLocalControlMiddlewareAuthAndHonestUnreachableAndFailureContract(t *tes
 		t.Fatal("expected Device blocked event")
 	}
 }
+
+func TestEnterpriseStrictAirgapBlocksDisableWithPolicyLocked(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(true, "enterprise-test", false)
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+	})
+
+	a := &App{
+		cfg: config.Config{
+			Enterprise: config.EnterpriseConfig{
+				Mode:         true,
+				StrictAirgap: true,
+			},
+		},
+	}
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("request_id", "test-request-id")
+		c.Next()
+	})
+	r.PUT("/v0/local/airgap", a.setLocalAirgapStatus)
+
+	req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8080/v0/local/airgap", bytes.NewBufferString(`{"enabled":false,"source":"topbar"}`))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disable under enterprise strict_airgap status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "POLICY_LOCKED" {
+		t.Fatalf("error code = %q, want POLICY_LOCKED", env.Error.Code)
+	}
+	if !airgap.Enabled() {
+		t.Fatal("airgap mode must remain enabled after POLICY_LOCKED rejection")
+	}
+}

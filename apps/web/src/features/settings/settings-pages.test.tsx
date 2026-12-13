@@ -223,6 +223,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -464,6 +465,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -742,7 +744,13 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Background models", "Voice", "Privacy Airlock"]);
+    ).toEqual([
+      "Models",
+      "Background models",
+      "Voice",
+      "Privacy Airlock",
+      "Knowledge Vaults",
+    ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();

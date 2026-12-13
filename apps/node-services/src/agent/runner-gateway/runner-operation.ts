@@ -476,7 +476,8 @@ export class RunnerOperationState {
     if (
       request.run_resources.mcp_servers.length === 0 ||
       request.run_resources.mcp_servers.length >
-        MAX_OPERATION_PREPARE_MCP_RELAYS
+        MAX_OPERATION_PREPARE_MCP_RELAYS ||
+      (request.run_resources.local_vault_ids?.length ?? 0) > 0
     ) {
       return undefined;
     }

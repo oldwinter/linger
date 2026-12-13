@@ -4171,7 +4171,22 @@ export interface components {
      */
     HelperPurpose: "one_time_goal" | "ongoing_help" | "on_demand_qa";
     /** @enum {string} */
-    HelperKnowledgeSourceKind: "note" | "document" | "wiki_page";
+    HelperKnowledgeSourceKind:
+      | "note"
+      | "document"
+      | "wiki_page"
+      | "local_vault";
+    /** @enum {string} */
+    HelperLocalVaultAccessMode: "read_only" | "append_inbox";
+    /** @description Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub. */
+    HelperLocalVaultMeta: {
+      is_obsidian_vault?: boolean;
+      vault_name?: string;
+      access_mode?: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      note_count?: number;
+      indexed_at?: string;
+    };
     AgentIdentityKnowledgeSource: {
       id: components["schemas"]["Id"];
       source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
@@ -4179,6 +4194,9 @@ export interface components {
       excerpt?: string;
       document_id?: components["schemas"]["Id"];
       wiki_page_key?: string;
+      local_computer_id?: components["schemas"]["Id"];
+      local_vault_id?: string;
+      local_vault_meta?: components["schemas"]["HelperLocalVaultMeta"];
       provenance_label?: string;
     };
     AgentIdentity: {

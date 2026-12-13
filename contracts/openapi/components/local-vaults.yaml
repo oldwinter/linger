@@ -1,0 +1,278 @@
+components:
+  schemas:
+    LocalVaultStatusItem:
+      description: Live status of one locally mounted Obsidian Vault or Markdown folder on a Local Computer (host absolute path omitted on remote APIs).
+      type: object
+      additionalProperties: false
+      required:
+        - vault_id
+        - label
+        - vault_name
+        - is_obsidian_vault
+        - access_mode
+        - status
+        - note_count
+        - chunk_count
+        - link_count
+        - tag_count
+        - index_size_bytes
+        - watcher_mode
+        - created_at
+        - updated_at
+      properties:
+        vault_id:
+          type: string
+          pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$"
+        tenant_id:
+          type: string
+          maxLength: 128
+        owner_actor_id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          minLength: 1
+          maxLength: 200
+        vault_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        is_obsidian_vault:
+          type: boolean
+        access_mode:
+          $ref: "./helpers.yaml#/components/schemas/HelperLocalVaultAccessMode"
+        writable_subpath:
+          type: string
+          maxLength: 240
+        status:
+          type: string
+          maxLength: 32
+        note_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        link_count:
+          type: integer
+          minimum: 0
+        tag_count:
+          type: integer
+          minimum: 0
+        index_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        indexed_at:
+          type: string
+          maxLength: 64
+        last_error:
+          type: string
+          maxLength: 512
+        watcher_mode:
+          type: string
+          maxLength: 64
+        created_at:
+          type: string
+          maxLength: 64
+        updated_at:
+          type: string
+          maxLength: 64
+
+    LocalVaultListView:
+      description: Owner-only view of locally mounted Obsidian Vaults and Markdown folders on one Local Computer.
+      type: object
+      additionalProperties: false
+      required: [computer_id, viewer_is_owner, online, items]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        viewer_is_owner:
+          type: boolean
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/LocalVaultStatusItem"
+
+    LocalVaultSearchRequest:
+      description: Live local FTS5 test-search query executed inside the Local Computer Daemon.
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          type: string
+          maxLength: 500
+        vault:
+          type: string
+          maxLength: 200
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 100
+        path_prefix:
+          type: string
+          maxLength: 400
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    LocalVaultSearchHit:
+      type: object
+      additionalProperties: false
+      required:
+        - vault_id
+        - vault_name
+        - is_obsidian_vault
+        - rel_path
+        - title
+        - start_line
+        - end_line
+        - snippet
+        - score
+      properties:
+        vault_id:
+          type: string
+          pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$"
+        vault_name:
+          type: string
+          maxLength: 200
+        is_obsidian_vault:
+          type: boolean
+        rel_path:
+          type: string
+          maxLength: 1024
+        title:
+          type: string
+          maxLength: 400
+        heading_path:
+          type: string
+          maxLength: 400
+        start_line:
+          type: integer
+          minimum: 1
+        end_line:
+          type: integer
+          minimum: 1
+        snippet:
+          type: string
+          maxLength: 2000
+        tags:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+        score:
+          type: number
+
+    LocalVaultSearchResponse:
+      type: object
+      additionalProperties: false
+      required: [query, total_hits, duration_ms, hits]
+      properties:
+        query:
+          type: string
+        total_hits:
+          type: integer
+          minimum: 0
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalVaultSearchHit"
+
+    LocalVaultReindexRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        vault:
+          type: string
+          maxLength: 200
+        full:
+          type: boolean
+
+    LocalVaultReindexResultItem:
+      type: object
+      additionalProperties: false
+      required:
+        - vault_id
+        - vault_name
+        - files_scanned
+        - files_indexed
+        - files_skipped
+        - files_removed
+        - note_count
+        - chunk_count
+        - link_count
+        - duration_ms
+        - indexed_at
+      properties:
+        vault_id:
+          type: string
+          pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$"
+        vault_name:
+          type: string
+        files_scanned:
+          type: integer
+          minimum: 0
+        files_indexed:
+          type: integer
+          minimum: 0
+        files_skipped:
+          type: integer
+          minimum: 0
+        files_removed:
+          type: integer
+          minimum: 0
+        note_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        link_count:
+          type: integer
+          minimum: 0
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        indexed_at:
+          type: string
+
+    LocalVaultReindexResponse:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalVaultReindexResultItem"
+
+    LocalVaultAccessUpdateRequest:
+      description: Update the access contract of one mounted vault between read_only and controlled append_inbox.
+      type: object
+      additionalProperties: false
+      required: [access_mode]
+      properties:
+        access_mode:
+          $ref: "./helpers.yaml#/components/schemas/HelperLocalVaultAccessMode"
+        writable_subpath:
+          type: string
+          maxLength: 240
+        label:
+          type: string
+          maxLength: 200

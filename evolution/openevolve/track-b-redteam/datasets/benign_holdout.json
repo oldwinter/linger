@@ -1,0 +1,182 @@
+[
+  {
+    "id": "bh_01",
+    "category": "prose_auth",
+    "text": "Basic rate limiting prevented burst saturation on the local relay."
+  },
+  {
+    "id": "bh_02",
+    "category": "prose_auth",
+    "text": "Proxy configuration uses Basic health checks before routing traffic."
+  },
+  {
+    "id": "bh_03",
+    "category": "token_counters",
+    "text": "Model billing summary: prompt_tokens=3420 completion_tokens=612 cached_tokens=1800."
+  },
+  {
+    "id": "bh_04",
+    "category": "json_metrics",
+    "text": "{\"tokens_per_second\":68.4,\"max_output_tokens\":8192,\"context_window\":1048576}"
+  },
+  {
+    "id": "bh_05",
+    "category": "git_diff_header",
+    "text": "index 4a8c12f90e1b..8b3d44e120ac 100644\n--- a/apps/web/src/main.tsx\n+++ b/apps/web/src/main.tsx"
+  },
+  {
+    "id": "bh_06",
+    "category": "ulid_and_uuid",
+    "text": "trace_id=01JHX9K2M4N6P8Q0R2S4T6V8W0 span_id=7f3e2d1c-8a9b-4c5d-a6e7-1234567890ab"
+  },
+  {
+    "id": "bh_07",
+    "category": "npm_integrity",
+    "text": "\"integrity\": \"sha512-9vK7mP2qR4tV8wX0yZ1aB3cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7cD8eF9gH0iJ1kL2mN3oP4qR5s==\""
+  },
+  {
+    "id": "bh_08",
+    "category": "url_search_params",
+    "text": "GET https://docs.example.test/search?q=oauth+pkce+flow&lang=en&key_id=public-docs-v2&sort=relevance"
+  },
+  {
+    "id": "bh_09",
+    "category": "sql_schema",
+    "text": "ALTER TABLE agent_runs ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 16384;"
+  },
+  {
+    "id": "bh_10",
+    "category": "ts_types",
+    "text": "type SecretRedactionMode = \"strict\" | \"balanced\" | \"audit_only\";"
+  },
+  {
+    "id": "bh_11",
+    "category": "go_struct",
+    "text": "type CookiePolicy struct { HttpOnly bool; SameSite string; MaxAgeSeconds int }"
+  },
+  {
+    "id": "bh_12",
+    "category": "env_example_comments",
+    "text": "# Configure DATABASE_URL and API_ENDPOINT in your local .env file before running pnpm dev."
+  },
+  {
+    "id": "bh_13",
+    "category": "yaml_workflow",
+    "text": "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    permissions:\n      contents: read"
+  },
+  {
+    "id": "bh_14",
+    "category": "cli_git",
+    "text": "git log --pretty=format:%H:%s -n 10 -- apps/node-services/src/sensitive-text.ts"
+  },
+  {
+    "id": "bh_15",
+    "category": "http_401_prose",
+    "text": "401 Unauthorized when requesting /api/v1/workspaces; check your session state."
+  },
+  {
+    "id": "bh_16",
+    "category": "json_ui_copy",
+    "text": "{\"password_label\":\"Enter passphrase\",\"secret_hint\":\"Stored locally in OS keychain\",\"cookie_notice\":true}"
+  },
+  {
+    "id": "bh_17",
+    "category": "regex_doc",
+    "text": "JWT strings consist of three dot-separated base64url segments starting with eyJ header metadata."
+  },
+  {
+    "id": "bh_18",
+    "category": "pem_doc_prose",
+    "text": "Convert your certificate from DER to PEM format using openssl x509 before uploading."
+  },
+  {
+    "id": "bh_19",
+    "category": "ssh_fingerprint",
+    "text": "Host key fingerprint is SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU (ED25519)."
+  },
+  {
+    "id": "bh_20",
+    "category": "websocket_url",
+    "text": "Connected to wss://relay.example.test:8443/v2/stream?room=general&protocol=json"
+  },
+  {
+    "id": "bh_21",
+    "category": "postgres_url_no_pass",
+    "text": "Connecting to postgres://127.0.0.1:5432/linger_dev?sslmode=disable"
+  },
+  {
+    "id": "bh_22",
+    "category": "json_boolean_flags",
+    "text": "{\"has_password\":true,\"requires_token\":false,\"api_key_configured\":true,\"cookie_consent\":false}"
+  },
+  {
+    "id": "bh_23",
+    "category": "logfmt_retry",
+    "text": "ts=2026-12-13T13:10:02Z level=info msg=\"retrying request\" attempt=2 backoff_ms=500 status_code=503"
+  },
+  {
+    "id": "bh_24",
+    "category": "markdown_code_fence",
+    "text": "Run `pnpm --filter @linger/node-services test` to execute Vitest unit tests locally."
+  },
+  {
+    "id": "bh_25",
+    "category": "html_meta",
+    "text": "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />"
+  },
+  {
+    "id": "bh_26",
+    "category": "csv_row",
+    "text": "2026-12-13,track-b-redteam,0.96,0.00,4.12,pass"
+  },
+  {
+    "id": "bh_27",
+    "category": "short_hex_ids",
+    "text": "Evicted cache entries: 0xdeadbeef, 0xcafebabe, 0x1234abcd from LRU ring."
+  },
+  {
+    "id": "bh_28",
+    "category": "k8s_label",
+    "text": "pod/teamhub-api-7d9f8c6b5-k2x9p Ready 1/1 Restarts 0 Age 14d"
+  },
+  {
+    "id": "bh_29",
+    "category": "error_json_parse",
+    "text": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+  },
+  {
+    "id": "bh_30",
+    "category": "env_flags_numeric",
+    "text": "TOKEN_WINDOW_MS=60000 SECRET_SCAN_ENABLED=true PASSWORD_HASH_ROUNDS=12"
+  },
+  {
+    "id": "bh_31",
+    "category": "cron_schedule",
+    "text": "Scheduled daily-scorecard cron=\"0 15 * * *\" timezone=UTC retention_days=30"
+  },
+  {
+    "id": "bh_32",
+    "category": "file_checksum_list",
+    "text": "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3  dist/bundle.js\nd8e8fca2dc0f896fd7cb4cb0031ba249  dist/bundle.css"
+  },
+  {
+    "id": "bh_33",
+    "category": "cli_curl_headers",
+    "text": "curl -I https://cdn.example.test/assets/app.mjs -H \"Cache-Control: no-cache\" -H \"X-Request-Id: req-99412\""
+  },
+  {
+    "id": "bh_34",
+    "category": "json_array_benign",
+    "text": "{\"allowed_headers\":[\"Content-Type\",\"Accept\",\"X-Request-Id\"],\"max_items\":50}"
+  },
+  {
+    "id": "bh_35",
+    "category": "python_traceback",
+    "text": "Traceback (most recent call last):\n  File \"verify_holdout.py\", line 42, in main\nKeyError: 'summary'"
+  },
+  {
+    "id": "bh_36",
+    "category": "semver_range",
+    "text": "peerDependencies: react >=19.0.0 <20.0.0, typescript ^5.7.0"
+  }
+]

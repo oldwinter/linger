@@ -446,7 +446,8 @@ func (LocalMcpRelayDescriptor) RequiredFields() []string {
 
 // LocalRunResources mirrors the LocalRunResources schema shape.
 type LocalRunResources struct {
-	MCPServers []LocalMcpRelayDescriptor `json:"mcp_servers"`
+	MCPServers    []LocalMcpRelayDescriptor `json:"mcp_servers"`
+	LocalVaultIDs []string                  `json:"local_vault_ids,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalRunResources.

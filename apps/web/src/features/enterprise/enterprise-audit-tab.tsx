@@ -291,7 +291,7 @@ export function EnterpriseAuditTab({
         className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-xs"
         data-enterprise-compliance-verdict={compliance.verdict}
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
             <h2 className="text-sm font-semibold text-foreground">
               {t(m.auditHeading)}
@@ -424,13 +424,13 @@ export function EnterpriseAuditTab({
           </Button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/40 px-3 py-2">
+        <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-muted/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0 flex-1">
             <p className="text-xs text-muted-foreground">
               {t(m.auditOfflineVerifyLabel)}
             </p>
             <code
-              className="block truncate font-mono text-xs text-foreground select-all"
+              className="block break-all font-mono text-xs text-foreground select-all sm:truncate"
               data-enterprise-offline-verify-cmd="true"
             >
               {verifyCommand}

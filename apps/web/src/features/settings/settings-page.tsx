@@ -3,6 +3,7 @@ import {
   AiBrain01Icon,
   AiChipIcon,
   BeakerIcon,
+  BookOpen01Icon,
   BubbleChatIcon,
   Building03Icon,
   Clock01Icon,
@@ -358,6 +359,11 @@ export function SettingsLayout() {
                     icon={<Icon icon={Shield01Icon} size={14} />}
                     label={t(settingsMessages.privacyRouter)}
                     to="privacy-router"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={BookOpen01Icon} size={14} />}
+                    label={t(settingsMessages.knowledgeVaults)}
+                    to="knowledge-vaults"
                   />
                 </div>
 

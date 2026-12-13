@@ -113,6 +113,11 @@ import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
 import { roomSurfaceMessages } from "./room-surface.messages";
+
+const DeepLinkShellBridge = lazy(async () => ({
+  default: (await import("@/features/local-vaults/deep-link-bridge"))
+    .DeepLinkShellBridge,
+}));
 import {
   AuthenticatedRouteLoading,
   RoomNavigationLoading,
@@ -1290,6 +1295,9 @@ function RoomShellContent({
           tenantId={tenantId}
         >
           {shell}
+          <Suspense fallback={null}>
+            <DeepLinkShellBridge tenantId={tenantId} />
+          </Suspense>
         </OnboardingLxProvider>
       </ExperimentalFeaturesProvider>
     </InterfaceContext>

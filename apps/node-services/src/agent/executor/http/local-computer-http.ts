@@ -1486,6 +1486,11 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "local_health_rollback_daemon",
   "local_health_dismiss",
   "local_health_policy_update",
+  "local_vault_list",
+  "local_vault_status",
+  "local_vault_reindex",
+  "local_vault_search",
+  "local_vault_update_access",
 ]);
 
 function isLocalAiControlAction(

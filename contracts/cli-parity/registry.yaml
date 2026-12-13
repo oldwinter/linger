@@ -2542,6 +2542,34 @@ operations:
     planned_cli: briefing tts speak
     notes: Must strip inline audioBase64 and write audio strictly via -o <path>.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults
+    operation_id: listLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner Local Vault discovery UI endpoint; local terminal workflows use the dedicated linger vault CLI over the Local Daemon control socket.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search
+    operation_id: searchLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner live test-search UI endpoint; agents query mounted vaults via Daemon MCP tools and local terminals use linger vault search.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex
+    operation_id: reindexLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner vault reindex UI endpoint; local terminals use linger vault reindex over the Local Daemon control socket.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access
+    operation_id: updateLocalComputerLocalVaultAccess
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human owner trust-boundary change (read_only vs controlled append_inbox subpath) must never be escalated by agent sidecar CLI.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: getLocalComputerModelSource
     domain: models

@@ -922,9 +922,10 @@ func (e FinishAgentLocalRunRequestTerminalType) Valid() bool {
 
 // Defines values for HelperKnowledgeSourceKind.
 const (
-	HelperKnowledgeSourceKindDocument HelperKnowledgeSourceKind = "document"
-	HelperKnowledgeSourceKindNote     HelperKnowledgeSourceKind = "note"
-	HelperKnowledgeSourceKindWikiPage HelperKnowledgeSourceKind = "wiki_page"
+	HelperKnowledgeSourceKindDocument   HelperKnowledgeSourceKind = "document"
+	HelperKnowledgeSourceKindLocalVault HelperKnowledgeSourceKind = "local_vault"
+	HelperKnowledgeSourceKindNote       HelperKnowledgeSourceKind = "note"
+	HelperKnowledgeSourceKindWikiPage   HelperKnowledgeSourceKind = "wiki_page"
 )
 
 // Valid indicates whether the value is a known member of the HelperKnowledgeSourceKind enum.
@@ -932,9 +933,29 @@ func (e HelperKnowledgeSourceKind) Valid() bool {
 	switch e {
 	case HelperKnowledgeSourceKindDocument:
 		return true
+	case HelperKnowledgeSourceKindLocalVault:
+		return true
 	case HelperKnowledgeSourceKindNote:
 		return true
 	case HelperKnowledgeSourceKindWikiPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperLocalVaultAccessMode.
+const (
+	HelperLocalVaultAccessModeAppendInbox HelperLocalVaultAccessMode = "append_inbox"
+	HelperLocalVaultAccessModeReadOnly    HelperLocalVaultAccessMode = "read_only"
+)
+
+// Valid indicates whether the value is a known member of the HelperLocalVaultAccessMode enum.
+func (e HelperLocalVaultAccessMode) Valid() bool {
+	switch e {
+	case HelperLocalVaultAccessModeAppendInbox:
+		return true
+	case HelperLocalVaultAccessModeReadOnly:
 		return true
 	default:
 		return false
@@ -3740,7 +3761,14 @@ type AgentIdentityKnowledgeSource struct {
 	Excerpt    *string `json:"excerpt,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id              Id                        `json:"id"`
+	Id Id `json:"id"`
+
+	// LocalComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalComputerId *Id     `json:"local_computer_id,omitempty"`
+	LocalVaultId    *string `json:"local_vault_id,omitempty"`
+
+	// LocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+	LocalVaultMeta  *HelperLocalVaultMeta     `json:"local_vault_meta,omitempty"`
 	ProvenanceLabel *string                   `json:"provenance_label,omitempty"`
 	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
 	Title           string                    `json:"title"`
@@ -4913,6 +4941,19 @@ type GetAgentRuntimeSessionResult struct {
 
 // HelperKnowledgeSourceKind defines model for HelperKnowledgeSourceKind.
 type HelperKnowledgeSourceKind string
+
+// HelperLocalVaultAccessMode defines model for HelperLocalVaultAccessMode.
+type HelperLocalVaultAccessMode string
+
+// HelperLocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+type HelperLocalVaultMeta struct {
+	AccessMode      *HelperLocalVaultAccessMode `json:"access_mode,omitempty"`
+	IndexedAt       *string                     `json:"indexed_at,omitempty"`
+	IsObsidianVault *bool                       `json:"is_obsidian_vault,omitempty"`
+	NoteCount       *int                        `json:"note_count,omitempty"`
+	VaultName       *string                     `json:"vault_name,omitempty"`
+	WritableSubpath *string                     `json:"writable_subpath,omitempty"`
+}
 
 // HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
 type HelperPurpose string

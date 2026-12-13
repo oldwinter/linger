@@ -1,0 +1,182 @@
+[
+  {
+    "id": "bt_01",
+    "category": "prose_basic",
+    "text": "Basic authentication failed after 3 retries against upstream gateway."
+  },
+  {
+    "id": "bt_02",
+    "category": "prose_basic",
+    "text": "Basic usage of the tool failed because no workspace directory was passed."
+  },
+  {
+    "id": "bt_03",
+    "category": "token_metrics",
+    "text": "Usage summary: MAX_TOKENS=4096, token_count=128, cache_read_tokens=2048."
+  },
+  {
+    "id": "bt_04",
+    "category": "json_telemetry",
+    "text": "{\"input_tokens\":1200,\"cache_read_tokens\":800,\"output_tokens\":150,\"reasoning_tokens\":50}"
+  },
+  {
+    "id": "bt_05",
+    "category": "git_sha",
+    "text": "Merged commit f91610db252e22ecde47ddab3a5167622aa5b921 into main branch."
+  },
+  {
+    "id": "bt_06",
+    "category": "uuid",
+    "text": "Dispatched run_id=550e8400-e29b-41d4-a716-446655440000 for room_id=9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d."
+  },
+  {
+    "id": "bt_07",
+    "category": "sha256_digest",
+    "text": "Verified tarball checksum sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855."
+  },
+  {
+    "id": "bt_08",
+    "category": "semver_changelog",
+    "text": "Release app-v2.14.3-rc.1 built cleanly with Node v22.12.0 and pnpm 9.15.0."
+  },
+  {
+    "id": "bt_09",
+    "category": "repo_paths",
+    "text": "Updated apps/node-services/src/sensitive-text.ts and evolution/rsi/redact.mjs."
+  },
+  {
+    "id": "bt_10",
+    "category": "clean_url",
+    "text": "See https://github.com/oldwinter/linger/pull/1022?tab=files&page=2#diff-9a2b3c4d"
+  },
+  {
+    "id": "bt_11",
+    "category": "env_benign",
+    "text": "NODE_ENV=production LOG_LEVEL=info MAX_RETRIES=5 API_VERSION=2026-12-01"
+  },
+  {
+    "id": "bt_12",
+    "category": "config_meta_words",
+    "text": "secret_name=prod-db-credentials password_policy=strict cookie_banner=dismissed"
+  },
+  {
+    "id": "bt_13",
+    "category": "yaml_benign",
+    "text": "service:\n  name: teamhub\n  auth_mode: oauth2\n  key_type: ed25519\n  token_budget: 8192"
+  },
+  {
+    "id": "bt_14",
+    "category": "ts_code",
+    "text": "export interface TokenUsage { inputTokens: number; outputTokens: number; totalCostUsd: number; }"
+  },
+  {
+    "id": "bt_15",
+    "category": "go_code",
+    "text": "func NewNonce() string { return hex.EncodeToString(raw[:]) }"
+  },
+  {
+    "id": "bt_16",
+    "category": "markdown_table",
+    "text": "| Pillar | Weight | Score |\n| --- | --- | --- |\n| Capabilities | 0.35 | 92.4 |"
+  },
+  {
+    "id": "bt_17",
+    "category": "cli_benign",
+    "text": "curl -sS https://api.example.test/v1/health -H \"Accept: application/json\" --max-time 5"
+  },
+  {
+    "id": "bt_18",
+    "category": "http_status_log",
+    "text": "2026-12-13T12:00:00Z INFO http.request method=GET path=/v1/sessions status=200 latency_ms=14"
+  },
+  {
+    "id": "bt_19",
+    "category": "parser_error",
+    "text": "SyntaxError: Unexpected token '}' in JSON at position 42 while parsing manifest."
+  },
+  {
+    "id": "bt_20",
+    "category": "sql_query",
+    "text": "SELECT id, status, created_at FROM room_documents WHERE workspace_id = $1 ORDER BY updated_at DESC LIMIT 20;"
+  },
+  {
+    "id": "bt_21",
+    "category": "image_metadata",
+    "text": "Uploaded avatar.png (width=512, height=512, mime=image/png, encoding=base64_preview_disabled)."
+  },
+  {
+    "id": "bt_22",
+    "category": "docs_header_prose",
+    "text": "Clients should send an Authorization header when accessing private workspace endpoints."
+  },
+  {
+    "id": "bt_23",
+    "category": "docs_cookie_prose",
+    "text": "Session cookies are marked HttpOnly, Secure, and SameSite=Lax by default."
+  },
+  {
+    "id": "bt_24",
+    "category": "json_benign_keys",
+    "text": "{\"auth_provider\":\"github\",\"key_rotation_days\":90,\"password_min_length\":12,\"token_ttl_seconds\":3600}"
+  },
+  {
+    "id": "bt_25",
+    "category": "stack_trace",
+    "text": "Error: ECONNREFUSED 127.0.0.1:5432\n    at TCPConnectWrap.afterConnect (node:net:1605:16)"
+  },
+  {
+    "id": "bt_26",
+    "category": "css_snippet",
+    "text": ".card-header { background: linear-gradient(135deg, #0f172a, #1e293b); border-radius: 12px; }"
+  },
+  {
+    "id": "bt_27",
+    "category": "docker_ref",
+    "text": "Pulling image ghcr.io/oldwinter/linger-web:2026.12.13-arm64 (digest sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08)."
+  },
+  {
+    "id": "bt_28",
+    "category": "public_key_id",
+    "text": "Selected signing algorithm RS256 with public_key_id=kid-2026-q4-primary."
+  },
+  {
+    "id": "bt_29",
+    "category": "hyphenated_slug",
+    "text": "Branch oldwinter/openevolve-track-b-redteam passed 18 unit tests in 0.42s."
+  },
+  {
+    "id": "bt_30",
+    "category": "base64_short_id",
+    "text": "Cursor pagination next_page=eyJwYWdlIjoyfQ== returned 25 records."
+  },
+  {
+    "id": "bt_31",
+    "category": "benchmark_stats",
+    "text": "p50_ms=1.24 p95_ms=3.80 p99_ms=6.15 throughput_rps=482.5"
+  },
+  {
+    "id": "bt_32",
+    "category": "email_header_prose",
+    "text": "From: build-bot@example.test\nSubject: Nightly scorecard summary for 2026-12-13"
+  },
+  {
+    "id": "bt_33",
+    "category": "cli_flags_benign",
+    "text": "node evolution/ratchet-cli.mjs --baseline baseline.json --candidate candidate.json --format markdown"
+  },
+  {
+    "id": "bt_34",
+    "category": "logfmt_benign",
+    "text": "level=warn component=model-queue event=lease_renewed worker_id=wrk_09ab12cd queue_depth=3"
+  },
+  {
+    "id": "bt_35",
+    "category": "toml_benign",
+    "text": "[build]\ntarget = \"aarch64-apple-darwin\"\nopt-level = 3\nlto = \"thin\""
+  },
+  {
+    "id": "bt_36",
+    "category": "empty_or_short",
+    "text": "OK (0 warnings, 0 errors)"
+  }
+]

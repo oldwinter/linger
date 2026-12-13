@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -135,10 +136,15 @@ func operationPreparationFingerprint(spec provider.OperationSpec) (string, error
 			return "", fmt.Errorf("canonicalize Operation MCP relays: %w", err)
 		}
 	}
+	var sortedVaultIDs []string
+	if len(spec.LocalVaultIDs) > 0 {
+		sortedVaultIDs = append([]string(nil), spec.LocalVaultIDs...)
+		slices.Sort(sortedVaultIDs)
+	}
 	encoded, err := json.Marshal(struct {
 		Provider, ExecutablePath, WorkingDirectory, Model, ResumeSessionID string
 		Environment                                                        map[string]string
-		ExtraArgs, CustomArgs                                              []string
+		ExtraArgs, CustomArgs, LocalVaultIDs                               []string
 		MCPRelays                                                          json.RawMessage
 		ThinkingLevel, ThreadName, SystemPrompt                            string
 		BaseInstructions, DeveloperInstructions                            *string
@@ -148,7 +154,7 @@ func operationPreparationFingerprint(spec provider.OperationSpec) (string, error
 	}{
 		Provider: spec.Provider, ExecutablePath: spec.ExecutablePath, WorkingDirectory: spec.WorkingDirectory,
 		Model: spec.Model, ResumeSessionID: spec.ResumeSessionID, Environment: spec.Environment,
-		ExtraArgs: spec.ExtraArgs, CustomArgs: spec.CustomArgs, MCPRelays: canonicalRelays,
+		ExtraArgs: spec.ExtraArgs, CustomArgs: spec.CustomArgs, LocalVaultIDs: sortedVaultIDs, MCPRelays: canonicalRelays,
 		ThinkingLevel: spec.ThinkingLevel, ThreadName: spec.ThreadName,
 		SystemPrompt: spec.SystemPrompt, BaseInstructions: spec.BaseInstructions, DeveloperInstructions: spec.DeveloperInstructions,
 		RegistrationID: spec.RegistrationID, CodexVersion: spec.CodexVersion,
@@ -266,7 +272,7 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 	}
 	if err == nil {
 		spec = bindOperationSpec(command, spec)
-		if spec.Provider != "codex" || spec.OperationKind != "run.start" || spec.ResumeSessionID == "" || ((len(spec.MCPRelays) == 0 || string(spec.MCPRelays) == "[]") && d.localTools == nil) {
+		if spec.Provider != "codex" || spec.OperationKind != "run.start" || spec.ResumeSessionID == "" || ((len(spec.MCPRelays) == 0 || string(spec.MCPRelays) == "[]") && d.localTools == nil && len(spec.LocalVaultIDs) == 0) {
 			err = errors.New("Operation is not eligible for exact Codex MCP preparation")
 		}
 	}

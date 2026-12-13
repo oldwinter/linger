@@ -946,6 +946,15 @@ export const runnerGatewayEnvelopeSchema = {
             $ref: "#/$defs/LocalMcpRelayDescriptor",
           },
         },
+        local_vault_ids: {
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            type: "string",
+            pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$",
+          },
+        },
       },
     },
     WorkspaceGrant: {
@@ -3538,6 +3547,11 @@ export const runnerGatewayEnvelopeSchema = {
         "local_health_rollback_daemon",
         "local_health_dismiss",
         "local_health_policy_update",
+        "local_vault_list",
+        "local_vault_status",
+        "local_vault_reindex",
+        "local_vault_search",
+        "local_vault_update_access",
       ],
     },
     CapabilityLocalAiControl: {

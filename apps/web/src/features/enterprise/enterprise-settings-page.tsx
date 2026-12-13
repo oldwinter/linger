@@ -264,6 +264,7 @@ export function EnterpriseSettingsPage() {
       ) : null}
 
       <SegmentedTabs
+        className="flex-wrap sm:flex-nowrap"
         items={tabs}
         label={t(m.tabsAria)}
         onChange={handleSelectTab}
