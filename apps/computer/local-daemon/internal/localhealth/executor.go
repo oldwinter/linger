@@ -509,6 +509,7 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 	case "", "prepare_and_apply_daemon":
 		if rec.Snapshot.Status == SnapshotStatusRolledBack {
 			return RollbackDaemonResponse{
+				AlreadyRolledBack:  true,
 				Snapshot:           normalizeSnapshot(rec.Snapshot),
 				TeamHubBeforeState: beforeEnv.TeamHub,
 				RestoredDaemonKeys: []string{},
@@ -570,11 +571,12 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		restored := []string{}
 		skipped := []string{}
 		for i := len(rec.DiffSteps) - 1; i >= 0; i-- {
-			st := rec.DiffSteps[i]
+			st := &rec.DiffSteps[i]
 			if st.Layer != LayerDaemon {
 				continue
 			}
 			if !req.Force && req.SkipDriftedKeys && slices.Contains(drifted, st.KnobKey) {
+				st.Status = "skipped_drifted"
 				skipped = append(skipped, st.KnobKey)
 				continue
 			}
@@ -588,7 +590,11 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 				}
 			}
 			e.restoreOverrideLocked(st.KnobKey, beforeVal)
+			st.Status = "rolled_back"
 			restored = append(restored, st.KnobKey)
+		}
+		if err := e.store.UpdateSnapshot(rec); err != nil {
+			return RollbackDaemonResponse{}, err
 		}
 		if len(restored) > 0 {
 			_, _ = e.store.IncrementDaemonConfigGen()
@@ -639,10 +645,19 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		restoredKeys := []string{}
 		skippedKeys := []string{}
 		for _, st := range rec.DiffSteps {
-			if !req.Force && req.SkipDriftedKeys && slices.Contains(req.TeamHubDriftedKeys, st.KnobKey) {
-				skippedKeys = append(skippedKeys, st.KnobKey)
-			} else {
-				restoredKeys = append(restoredKeys, st.KnobKey)
+			switch st.Layer {
+			case LayerDaemon:
+				if st.Status == "skipped_drifted" {
+					skippedKeys = append(skippedKeys, st.KnobKey)
+				} else {
+					restoredKeys = append(restoredKeys, st.KnobKey)
+				}
+			default:
+				if !req.Force && req.SkipDriftedKeys && slices.Contains(req.TeamHubDriftedKeys, st.KnobKey) {
+					skippedKeys = append(skippedKeys, st.KnobKey)
+				} else {
+					restoredKeys = append(restoredKeys, st.KnobKey)
+				}
 			}
 		}
 		return RollbackDaemonResponse{

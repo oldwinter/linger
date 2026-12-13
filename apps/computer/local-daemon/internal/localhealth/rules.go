@@ -828,8 +828,10 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 			}
 			k := KnobTeamHubSystemRoutePrefix + route.WorkloadKind
 			beforeVal := formatRouteSummary(route)
+			targetModel := nonEmpty(route.RuntimeModel, nonEmpty(in.ActiveModel.PiModel, in.ActiveModel.ModelID))
 			afterRoute := route
 			afterRoute.Mode = "custom"
+			afterRoute.RuntimeModel = targetModel
 			afterRoute.RuntimeReasoningEffort = bgTarget
 			afterVal := formatRouteSummary(afterRoute)
 			diffs = append(diffs, ParamDiff{
@@ -843,7 +845,7 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 					"mode":                     "custom",
 					"computer_id":              in.ComputerID,
 					"local_runtime_type":       nonEmpty(route.LocalRuntimeType, "pi"),
-					"runtime_model":            nonEmpty(route.RuntimeModel, in.ActiveModel.PiModel),
+					"runtime_model":            targetModel,
 					"runtime_reasoning_effort": bgTarget,
 				},
 			})
@@ -868,9 +870,9 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 				KnobKey: k, Layer: LayerTeamHub, TargetID: ag.AgentID,
 				BeforeValue: curEffort, AfterValue: nextEffort,
 				Payload: map[string]any{
-					"agent_id":               ag.AgentID,
-					"reasoning_effort":       nextEffort,
-					"configuration_revision": ag.ConfigurationRevision,
+					"agent_id":                 ag.AgentID,
+					"runtime_reasoning_effort": nextEffort,
+					"configuration_revision":   ag.ConfigurationRevision,
 				},
 			})
 		}
@@ -882,18 +884,24 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 			return plannedFinding{}, false
 		}
 		k := KnobTeamHubSystemRoutePrefix + "memory"
+		targetModel := nonEmpty(in.ActiveModel.PiModel, in.ActiveModel.ModelID)
+		afterVal := formatRouteSummary(TeamHubSystemRoute{
+			Mode:                   "custom",
+			RuntimeModel:           targetModel,
+			RuntimeReasoningEffort: bgTarget,
+		})
 		diffs = append(diffs, ParamDiff{
 			KnobKey: k, Layer: LayerTeamHub, TargetID: ptrString("memory"),
-			BeforeValue: "high", AfterValue: bgTarget,
+			BeforeValue: "follow_another_me", AfterValue: afterVal,
 		})
 		steps = append(steps, MutationStep{
 			KnobKey: k, Layer: LayerTeamHub, TargetID: "memory",
-			BeforeValue: "high", AfterValue: bgTarget,
+			BeforeValue: "follow_another_me", AfterValue: afterVal,
 			Payload: map[string]any{
 				"mode":                     "custom",
 				"computer_id":              in.ComputerID,
 				"local_runtime_type":       "pi",
-				"runtime_model":            nonEmpty(in.ActiveModel.PiModel, in.ActiveModel.ModelID),
+				"runtime_model":            targetModel,
 				"runtime_reasoning_effort": bgTarget,
 			},
 		})

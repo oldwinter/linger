@@ -918,13 +918,17 @@ internal fun LocalHealthManualDriftConfirmSheet(
 
 @Composable
 private fun bottleneckLabel(code: String): String = when (code.trim().lowercase(Locale.ROOT)) {
-    "kv_cache_bound" -> stringResource(R.string.local_health_bottleneck_kv_cache_bound)
-    "memory_bw_bound" -> stringResource(R.string.local_health_bottleneck_memory_bw_bound)
-    "vram_pressure" -> stringResource(R.string.local_health_bottleneck_vram_pressure)
-    "thermal_throttled" -> stringResource(R.string.local_health_bottleneck_thermal_throttled)
-    "prefill_compute_bound" -> stringResource(R.string.local_health_bottleneck_prefill_compute_bound)
-    "queue_contention" -> stringResource(R.string.local_health_bottleneck_queue_contention)
-    "healthy" -> stringResource(R.string.local_health_bottleneck_healthy)
+    "kv_cache_bound", "kv_cache_thrash" -> stringResource(R.string.local_health_bottleneck_kv_cache_bound)
+    "memory_bw_bound", "decode_too_slow" -> stringResource(R.string.local_health_bottleneck_memory_bw_bound)
+    "vram_pressure", "vram_contention", "oom_stepdown", "external_vram_contention", "idle_memory_pressure" ->
+        stringResource(R.string.local_health_bottleneck_vram_pressure)
+    "thermal_throttled", "thermal_throttle", "thermal_throttling" ->
+        stringResource(R.string.local_health_bottleneck_thermal_throttled)
+    "prefill_compute_bound", "reasoning_bloat" ->
+        stringResource(R.string.local_health_bottleneck_prefill_compute_bound)
+    "queue_contention", "cold_load_churn", "standby_starvation", "engine_stall_or_errors" ->
+        stringResource(R.string.local_health_bottleneck_queue_contention)
+    "healthy", "headroom_upgrade" -> stringResource(R.string.local_health_bottleneck_healthy)
     "idle" -> stringResource(R.string.local_health_bottleneck_idle)
     else -> stringResource(R.string.local_health_bottleneck_unknown)
 }

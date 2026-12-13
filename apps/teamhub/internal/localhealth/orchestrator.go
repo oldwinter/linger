@@ -671,7 +671,7 @@ func (o *Orchestrator) Rollback(
 		prep.Snapshot = *knownSnapshot
 	}
 	normalizeSnapshot(&prep.Snapshot, computer.ComputerID)
-	if prep.AlreadyRolledBack {
+	if prep.AlreadyRolledBack || prep.Snapshot.Status == httpapi.LocalHealthSnapshotStatusRolledBack {
 		restored := appendUniqueStrings([]string{}, prep.RestoredDaemonKeys...)
 		restored = appendUniqueStrings(restored, prep.RestoredKeys...)
 		skipped := appendUniqueStrings([]string{}, prep.SkippedDaemonKeys...)
@@ -734,12 +734,22 @@ func (o *Orchestrator) Rollback(
 	}
 	normalizeSnapshot(&snapOut, computer.ComputerID)
 
-	restoredKeys := appendUniqueStrings([]string{}, prep.RestoredDaemonKeys...)
-	restoredKeys = appendUniqueStrings(restoredKeys, finalized.RestoredKeys...)
-	restoredKeys = appendUniqueStrings(restoredKeys, restoredTeamHub...)
 	skippedKeys := appendUniqueStrings([]string{}, prep.SkippedDaemonKeys...)
 	skippedKeys = appendUniqueStrings(skippedKeys, finalized.SkippedKeys...)
 	skippedKeys = appendUniqueStrings(skippedKeys, skippedTeamHub...)
+	skippedSet := make(map[string]bool, len(skippedKeys))
+	for _, k := range skippedKeys {
+		skippedSet[k] = true
+	}
+	rawRestored := appendUniqueStrings([]string{}, prep.RestoredDaemonKeys...)
+	rawRestored = appendUniqueStrings(rawRestored, finalized.RestoredKeys...)
+	rawRestored = appendUniqueStrings(rawRestored, restoredTeamHub...)
+	restoredKeys := make([]string, 0, len(rawRestored))
+	for _, k := range rawRestored {
+		if !skippedSet[k] {
+			restoredKeys = append(restoredKeys, k)
+		}
+	}
 
 	o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
 	return httpapi.RollbackLocalHealthTuningResponse{
@@ -1012,6 +1022,8 @@ func (o *Orchestrator) executeTeamHubStep(
 		} else {
 			effortVal := strings.TrimSpace(step.AfterValue)
 			if e, _ := step.Payload["runtime_reasoning_effort"].(string); strings.TrimSpace(e) != "" {
+				effortVal = strings.TrimSpace(e)
+			} else if e, _ := step.Payload["reasoning_effort"].(string); strings.TrimSpace(e) != "" {
 				effortVal = strings.TrimSpace(e)
 			}
 			update.RuntimeReasoningEffort = effortVal

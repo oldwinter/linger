@@ -549,6 +549,7 @@ type RollbackDaemonRequest struct {
 
 // RollbackDaemonResponse matches the Wave 2 payload spec for local_health_rollback_daemon.
 type RollbackDaemonResponse struct {
+	AlreadyRolledBack  bool            `json:"already_rolled_back,omitempty"`
 	Snapshot           TuningSnapshot  `json:"snapshot"`
 	TeamHubBeforeState json.RawMessage `json:"teamhub_before_state,omitempty"`
 	RestoredDaemonKeys []string        `json:"restored_daemon_keys"`

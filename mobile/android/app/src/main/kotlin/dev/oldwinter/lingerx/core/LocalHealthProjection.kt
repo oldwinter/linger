@@ -87,7 +87,7 @@ data class LocalHealthSimpleSheetProjection(
  * Keeps card visibility, Simple vs Expert mode separation, and mutation gates testable on JVM.
  */
 object LocalHealthProjection {
-    private val externalEngineKinds = setOf("ollama", "lmstudio", "llamacpp", "byok_other")
+    private val externalEngineKinds = setOf("ollama", "lmstudio", "omlx_attached", "byok_other")
     private val localInstalledStates = setOf("loaded", "loading", "idle")
 
     /** Low-level engine jargon strictly prohibited in Simple mode user-facing copy. */

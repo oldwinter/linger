@@ -24,6 +24,7 @@ import {
   isHiddenCheckupOverview,
   MAX_SIMPLE_CARDS,
   projectSimpleCheckup,
+  resolveBottleneckLabel,
   resolveLocalAgentComputerId,
   selectAmbientTargetComputer,
   shouldBreakThroughSnooze,
@@ -428,5 +429,48 @@ describe("checkup-rules pure logic & property invariants", () => {
     expect(
       resolveLocalAgentComputerId({ placement: { type: "cloud" } }),
     ).toBeUndefined();
+  });
+
+  it("maps every canonical Daemon bottleneck_code, benefit_code, cost_code, and external.ollama knob", () => {
+    const healthyLabel = resolveBottleneckLabel("healthy", enT);
+    for (const code of [
+      "oom_stepdown",
+      "vram_contention",
+      "queue_contention",
+      "kv_cache_thrash",
+      "decode_too_slow",
+      "reasoning_bloat",
+      "cold_load_churn",
+      "idle_memory_pressure",
+      "standby_starvation",
+      "engine_stall_or_errors",
+      "thermal_throttling",
+      "headroom_upgrade",
+    ]) {
+      expect(resolveBottleneckLabel(code, enT)).not.toBe(healthyLabel);
+    }
+
+    const ollamaCmds = buildExternalEngineCommands(
+      makeFinding({
+        engine: "ollama",
+        manual_commands: [],
+        param_diffs: [
+          {
+            knob_key: "external.ollama.num_parallel",
+            layer: "external",
+            before_value: "2",
+            after_value: "1",
+          },
+          {
+            knob_key: "external.ollama.kv_cache_type",
+            layer: "external",
+            before_value: "f16",
+            after_value: "q8_0",
+          },
+        ],
+      }),
+    );
+    expect(ollamaCmds[0]?.command).toContain("OLLAMA_NUM_PARALLEL=1");
+    expect(ollamaCmds[0]?.command).toContain("OLLAMA_KV_CACHE_TYPE=q8_0");
   });
 });

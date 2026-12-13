@@ -466,3 +466,322 @@ func TestMatrixC_StandbyFailureCodeGatingTelemetryAndColdLoad(t *testing.T) {
 	}
 	_ = errors.New("compile check")
 }
+
+func TestCrossLayerRoundtrip_DaemonHealthSagaVerificationDriftSkipAndCompensate(t *testing.T) {
+	stateDir := t.TempDir()
+	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curNow := baseNow
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	conc := uint64(3)
+	lib := &fakeTunableLibrary{
+		ttl:    600 * time.Second,
+		loaded: true,
+		snap: wire.LocalModelsSnapshot{
+			Available: true,
+			Host:      &wire.LocalModelHost{Platform: "darwin", Arch: "arm64", RamTotalBytes: 24 << 30},
+			Pools:     []wire.LocalModelPool{{ID: "unified", Kind: "unified", TotalBytes: 24 << 30, UsedBytes: 12 << 30}},
+			Models: []wire.LocalModel{{
+				ID: "qwen3-8b", PiModel: "localmodels-lib/qwen3-8b", Name: "Qwen3 8B",
+				Engine: "llama.cpp", State: "loaded", ContextTokens: 32768, Concurrency: &conc,
+			}},
+		},
+	}
+	collector := telemetrypkg.NewCollector(telemetrypkg.Options{
+		PerfRollupPath: filepath.Join(stateDir, "telemetry", "perf-rollup.sqlite"),
+	})
+	defer func() { _ = collector.Close() }()
+
+	d := &Daemon{
+		computerID:          "comp_xround_1",
+		displayName:         "Studio Mac",
+		stateDirectory:      stateDir,
+		localModelsStateDir: filepath.Join(stateDir, "local-models"),
+		localModels:         lib,
+		systemTelemetry:     collector,
+		telemetryTracker:    collector.Tracker(),
+		localAiControl:      NewLocalAiController("comp_xround_1"),
+		now:                 nowFn,
+	}
+	if err := d.InitLocalHealth(collector); err != nil {
+		t.Fatalf("InitLocalHealth: %v", err)
+	}
+	defer d.CloseLocalHealth()
+
+	// Seed 24 baseline turns with both high queue wait (R03) and high reasoning bloat (R06).
+	qWait := uint64(4500)
+	baseTTFT := 5000.0
+	baseDecode := 35.0
+	for i := 0; i < 24; i++ {
+		d.LocalHealth().Recorder().RecordResponse(localhealth.ResponseSample{
+			Timestamp:        baseNow.Add(-time.Duration(i+1) * time.Hour),
+			ModelID:          "qwen3-8b",
+			Engine:           "llama.cpp",
+			WorkloadGroup:    localhealth.WorkloadInteractive,
+			PromptTokens:     500,
+			CompletionTokens: 150,
+			ReasoningTokens:  500, // 500/(500+150) = 76.9% reasoning ratio -> R06
+			TTFTMs:           &baseTTFT,
+			DecodeTokS:       &baseDecode,
+			QueueWaitMs:      &qWait,
+		})
+	}
+	d.LocalHealth().Recorder().Flush()
+
+	ctrl := d.LocalAiControl()
+	execAction := func(action string, payload any) (map[string]any, error) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", action, err)
+		}
+		return ctrl.ExecuteContext(context.Background(), action, raw)
+	}
+
+	teamhubCtx := map[string]any{
+		"system_routes": []map[string]any{
+			{
+				"workload_kind":            "memory",
+				"mode":                     "follow_another_me",
+				"computer_id":              "comp_xround_1",
+				"local_runtime_type":       "pi",
+				"runtime_model":            "",
+				"runtime_reasoning_effort": "high",
+			},
+		},
+		"agents": []map[string]any{
+			{
+				"agent_id":                 "ag_1",
+				"name":                     "Another Me",
+				"runtime_type":             "pi",
+				"runtime_model":            "localmodels-lib/qwen3-8b",
+				"runtime_reasoning_effort": "high",
+				"configuration_revision":   3,
+				"busy":                     false,
+			},
+		},
+		"fallback_cloud_route": map[string]any{"available": false},
+	}
+
+	// 1. Run checkup -> expect both R03 (daemon) and R06 (teamhub) findings.
+	runData, err := execAction("local_health_run_checkup", map[string]any{
+		"computer_id":     "comp_xround_1",
+		"force":           true,
+		"teamhub_context": teamhubCtx,
+	})
+	if err != nil {
+		t.Fatalf("run_checkup: %v", err)
+	}
+	repMap := runData["report"].(map[string]any)
+	reportID := repMap["report_id"].(string)
+	var r03ID, r06ID string
+	for _, rawFinding := range repMap["findings"].([]any) {
+		f := rawFinding.(map[string]any)
+		switch f["rule_id"].(string) {
+		case localhealth.RuleR03QueueContention:
+			r03ID = f["finding_id"].(string)
+		case localhealth.RuleR06ReasoningBloat:
+			r06ID = f["finding_id"].(string)
+			// Verify R06 route ParamDiff AfterValue matches TeamHub formatSystemRouteSummary!
+			for _, rawDiff := range f["param_diffs"].([]any) {
+				diff := rawDiff.(map[string]any)
+				if diff["knob_key"] == "teamhub.system_route:memory" &&
+					diff["after_value"] != "custom:localmodels-lib/qwen3-8b@none" {
+					t.Fatalf("R06 route after_value drift risk: got %v", diff["after_value"])
+				}
+			}
+		}
+	}
+	if r03ID == "" || r06ID == "" {
+		t.Fatalf("expected both R03 and R06 findings, got r03=%q r06=%q", r03ID, r06ID)
+	}
+
+	// 2. Prepare apply for both R03 + R06 -> check Daemon + TeamHub steps alignment.
+	prepData, err := execAction("local_health_prepare_apply", map[string]any{
+		"computer_id":     "comp_xround_1",
+		"report_id":       reportID,
+		"finding_ids":     []string{r03ID, r06ID},
+		"idempotency_key": "idem-xround-1",
+		"teamhub_before_state": map[string]any{
+			"system_routes": map[string]any{"memory": map[string]any{"workload_kind": "memory", "mode": "follow_another_me"}},
+			"agents":        map[string]any{"ag_1": map[string]any{"agent_id": "ag_1", "runtime_type": "pi", "runtime_model": "localmodels-lib/qwen3-8b", "runtime_reasoning_effort": "high"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("prepare_apply: %v", err)
+	}
+	snapID := prepData["snapshot"].(map[string]any)["snapshot_id"].(string)
+	teamhubSteps := prepData["teamhub_steps"].([]any)
+	foundAgentEffortPayload := false
+	for _, rawStep := range teamhubSteps {
+		st := rawStep.(map[string]any)
+		if st["knob_key"] == "teamhub.agent_reasoning_effort:ag_1" {
+			payload := st["payload"].(map[string]any)
+			if payload["runtime_reasoning_effort"] != "medium" {
+				t.Fatalf("expected payload.runtime_reasoning_effort=medium, got %+v", payload)
+			}
+			foundAgentEffortPayload = true
+		}
+	}
+	if !foundAgentEffortPayload {
+		t.Fatalf("expected teamhub.agent_reasoning_effort:ag_1 step, got %+v", teamhubSteps)
+	}
+
+	// 3. Apply daemon + finalize succeeded.
+	if _, err := execAction("local_health_apply_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snapID,
+	}); err != nil {
+		t.Fatalf("apply_daemon: %v", err)
+	}
+	finData, err := execAction("local_health_finalize_snapshot", map[string]any{
+		"computer_id": "comp_xround_1",
+		"snapshot_id": snapID,
+		"outcome":     "succeeded",
+		"teamhub_after_state": map[string]any{
+			"system_routes": map[string]any{"memory": map[string]any{"workload_kind": "memory", "mode": "custom", "runtime_model": "localmodels-lib/qwen3-8b", "runtime_reasoning_effort": "none"}},
+		},
+	})
+	if err != nil || finData["verification"] == nil {
+		t.Fatalf("finalize_snapshot: data=%v err=%v", finData, err)
+	}
+
+	// 4. Advance clock past 48h and record severe regression turns -> overview settles regressed.
+	advanceClock(1 * time.Hour)
+	postTTFT := 9500.0
+	postDecode := 15.0 // >50% drop from 35 tok/s!
+	for i := 0; i < 16; i++ {
+		d.LocalHealth().Recorder().RecordResponse(localhealth.ResponseSample{
+			Timestamp:        nowFn().Add(time.Duration(i) * time.Minute),
+			ModelID:          "qwen3-8b",
+			Engine:           "llama.cpp",
+			WorkloadGroup:    localhealth.WorkloadInteractive,
+			PromptTokens:     500,
+			CompletionTokens: 200,
+			TTFTMs:           &postTTFT,
+			DecodeTokS:       &postDecode,
+		})
+	}
+	d.LocalHealth().Recorder().Flush()
+	advanceClock(48 * time.Hour)
+
+	ovAfter, err := execAction("local_health_overview", map[string]any{
+		"computer_id": "comp_xround_1", "viewer_is_owner": true, "teamhub_context": teamhubCtx,
+	})
+	if err != nil {
+		t.Fatalf("overview after 48h: %v", err)
+	}
+	if ovAfter["status"] != localhealth.StatusRegressed {
+		t.Fatalf("expected status=regressed after 48h degradation, got %v", ovAfter["status"])
+	}
+
+	// 5. Simulate manual user edit on daemon.foreground_quiet_ms -> rollback without force hits MANUAL_DRIFT_DETECTED.
+	manualQuiet := uint64(15000)
+	lib.SetForegroundQuietMs(&manualQuiet)
+	_, err = execAction("local_health_rollback_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snapID, "idempotency_key": "rb-x-1",
+		"phase": "prepare_and_apply_daemon",
+	})
+	if err == nil {
+		t.Fatal("expected MANUAL_DRIFT_DETECTED conflict error on manual edit")
+	}
+	errCode, errMsg, _ := classifyLocalAiControlError(err)
+	if errCode != localhealth.ConflictManualDriftDetected {
+		t.Fatalf("expected MANUAL_DRIFT_DETECTED, got %s (%s)", errCode, errMsg)
+	}
+	var conflictJSON map[string]any
+	if uErr := json.Unmarshal([]byte(errMsg), &conflictJSON); uErr != nil {
+		t.Fatalf("expected JSON conflict payload, got %q: %v", errMsg, uErr)
+	}
+
+	// 6. Rollback with skip_drifted_keys=true -> daemon.foreground_quiet_ms MUST stay in skipped_keys ONLY (disjoint!).
+	rbPrep, err := execAction("local_health_rollback_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snapID, "idempotency_key": "rb-x-2",
+		"phase": "prepare_and_apply_daemon", "skip_drifted_keys": true,
+	})
+	if err != nil {
+		t.Fatalf("rollback skip_drifted_keys prepare: %v", err)
+	}
+	rbFin, err := execAction("local_health_rollback_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snapID, "idempotency_key": "rb-x-2",
+		"phase": "finalize", "skip_drifted_keys": true, "reason": "user_manual",
+	})
+	if err != nil {
+		t.Fatalf("rollback skip_drifted_keys finalize: %v", err)
+	}
+	if len(rbPrep["skipped_daemon_keys"].([]any)) != 1 || rbPrep["skipped_daemon_keys"].([]any)[0] != localhealth.KnobForegroundQuietMs {
+		t.Fatalf("expected foreground_quiet_ms skipped in prepare, got %v", rbPrep["skipped_daemon_keys"])
+	}
+	for _, k := range rbFin["restored_keys"].([]any) {
+		if k == localhealth.KnobForegroundQuietMs {
+			t.Fatalf("skipped drifted daemon key leaked into finalize restored_keys: %v", rbFin["restored_keys"])
+		}
+	}
+	foundSkippedInFin := false
+	for _, k := range rbFin["skipped_keys"].([]any) {
+		if k == localhealth.KnobForegroundQuietMs {
+			foundSkippedInFin = true
+		}
+	}
+	if !foundSkippedInFin {
+		t.Fatalf("expected foreground_quiet_ms in finalize skipped_keys, got %v", rbFin["skipped_keys"])
+	}
+
+	// 7. Idempotent retry of rollback returns already_rolled_back=true.
+	rbRetry, err := execAction("local_health_rollback_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snapID, "idempotency_key": "rb-x-2",
+		"phase": "prepare_and_apply_daemon",
+	})
+	if err != nil || rbRetry["already_rolled_back"] != true {
+		t.Fatalf("expected already_rolled_back=true on retry, got data=%v err=%v", rbRetry, err)
+	}
+
+	// 8. Partial-failure compensation: prepare -> apply_daemon -> finalize(failed_compensate) restores Daemon knobs!
+	lib.SetForegroundQuietMs(nil)
+	run2, err := execAction("local_health_run_checkup", map[string]any{
+		"computer_id": "comp_xround_1", "force": true, "teamhub_context": teamhubCtx,
+	})
+	if err != nil {
+		t.Fatalf("second run_checkup: %v", err)
+	}
+	rep2 := run2["report"].(map[string]any)
+	rep2Findings := rep2["findings"].([]any)
+	if len(rep2Findings) == 0 {
+		t.Fatalf("expected finding on second forced run, got %+v", rep2)
+	}
+	prep2, err := execAction("local_health_prepare_apply", map[string]any{
+		"computer_id":     "comp_xround_1",
+		"report_id":       rep2["report_id"].(string),
+		"finding_ids":     []string{rep2Findings[0].(map[string]any)["finding_id"].(string)},
+		"idempotency_key": "idem-xround-comp",
+	})
+	if err != nil {
+		t.Fatalf("prepare_apply 2: %v", err)
+	}
+	snap2ID := prep2["snapshot"].(map[string]any)["snapshot_id"].(string)
+	if _, err := execAction("local_health_apply_daemon", map[string]any{
+		"computer_id": "comp_xround_1", "snapshot_id": snap2ID,
+	}); err != nil {
+		t.Fatalf("apply_daemon 2: %v", err)
+	}
+	compRes, err := execAction("local_health_finalize_snapshot", map[string]any{
+		"computer_id":  "comp_xround_1",
+		"snapshot_id":  snap2ID,
+		"outcome":      "failed_compensate",
+		"error_detail": "simulated teamhub route failure",
+	})
+	if err != nil || compRes["snapshot"].(map[string]any)["status"] != localhealth.SnapshotStatusRolledBackOnError {
+		t.Fatalf("failed_compensate failed: data=%v err=%v", compRes, err)
+	}
+	if lib.ForegroundQuietMs() != nil {
+		t.Fatalf("expected foreground_quiet_ms compensated back to nil, got %v", *lib.ForegroundQuietMs())
+	}
+}

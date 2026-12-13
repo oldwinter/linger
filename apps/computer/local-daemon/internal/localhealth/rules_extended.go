@@ -210,7 +210,7 @@ func evalR09StandbyStarvation(in EvalInput) (plannedFinding, bool) {
 			}
 			k := KnobTeamHubSystemRoutePrefix + route.WorkloadKind
 			beforeVal := formatRouteSummary(route)
-			afterVal := fmt.Sprintf("custom:%s@low", fb.RuntimeModel)
+			afterVal := fmt.Sprintf("custom:%s@low", nonEmpty(fb.RuntimeModel, fb.RuntimeType))
 			diffs = append(diffs, ParamDiff{
 				KnobKey: k, Layer: LayerTeamHub, TargetID: ptrString(route.WorkloadKind),
 				BeforeValue: beforeVal, AfterValue: afterVal,
