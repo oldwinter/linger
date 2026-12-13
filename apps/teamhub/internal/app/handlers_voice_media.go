@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -139,7 +140,7 @@ func (a *App) createVoiceSession(c *gin.Context) {
 			a.writeVoiceMediaError(c, "resolve voice speech provider", voicemedia.ErrProviderUnavailable)
 			return
 		}
-		encoded, err := json.Marshal(speech.Dispatch)
+		encoded, err := json.Marshal(a.buildVoiceSpeechDispatchPayload(c, purpose, accountID, *speech.Dispatch))
 		if a.writeVoiceMediaError(c, "encode voice speech dispatch config", err) {
 			return
 		}
@@ -154,6 +155,47 @@ func (a *App) createVoiceSession(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, voice.VoiceSessionModel(session))
+}
+
+const meetingCoachHostDefaultScopeKey = "default"
+
+type voiceSpeechDispatchPayload struct {
+	voicemedia.SpeechDispatchConfig
+	MeetingCoachEnabled        bool   `json:"meeting_coach_enabled"`
+	MeetingCoachScopeKey       string `json:"meeting_coach_scope_key,omitempty"`
+	MeetingCoachOwnerAccountID string `json:"meeting_coach_owner_account_id,omitempty"`
+}
+
+func (a *App) buildVoiceSpeechDispatchPayload(
+	c *gin.Context,
+	purpose, accountID string,
+	dispatch voicemedia.SpeechDispatchConfig,
+) voiceSpeechDispatchPayload {
+	payload := voiceSpeechDispatchPayload{
+		SpeechDispatchConfig: dispatch,
+		MeetingCoachEnabled:  false,
+	}
+	// Only local-ASR meeting recordings started by the deployment host owner may
+	// forward transcripts to the host's local Meeting Coach. Non-owner users,
+	// dictation sessions, cloud ASR, and lookup errors fail closed.
+	if purpose != voicemedia.PurposeHardwareControl || dispatch.Provider != "local" {
+		return payload
+	}
+	isHostOwner, err := a.isLocalAiLabHostOwner(c)
+	if err != nil {
+		if a.logger != nil {
+			a.logger.Warn("voice_media.meeting_coach_owner_lookup_failed", "error", err)
+		}
+		return payload
+	}
+	trimmedAccountID := strings.TrimSpace(accountID)
+	if !isHostOwner || trimmedAccountID == "" {
+		return payload
+	}
+	payload.MeetingCoachEnabled = true
+	payload.MeetingCoachScopeKey = meetingCoachHostDefaultScopeKey
+	payload.MeetingCoachOwnerAccountID = trimmedAccountID
+	return payload
 }
 
 func (a *App) resolveRoomSpeechState(ctx context.Context, accountID, roomID string, sonioxConfigured bool) (voice.SpeechResolution, error) {

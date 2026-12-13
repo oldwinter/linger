@@ -4,6 +4,7 @@ import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 export type VoiceCompanionErrorCode =
   | "invalid_input"
+  | "forbidden"
   | "not_found"
   | "conflict"
   | "path_traversal_rejected"
@@ -29,6 +30,7 @@ export interface VoiceCompanionErrorOptions {
 
 const defaultStatusByCode: Readonly<Record<VoiceCompanionErrorCode, number>> = {
   invalid_input: 400,
+  forbidden: 403,
   not_found: 404,
   conflict: 409,
   path_traversal_rejected: 400,

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { voiceSpeechFromMetadata } from "./livekit-worker.js";
 import {
+  createAuthorizedMeetingCoachForwarder,
   createMeetingCoachChunkForwarder,
   MEETING_COACH_CHUNKS_PATH,
   MEETING_COACH_RESET_PATH,
@@ -285,6 +287,281 @@ describe("createMeetingCoachChunkForwarder", () => {
 
     await vi.waitFor(() => {
       expect(aborted).toBe(true);
+    });
+  });
+
+  it("propagates scopeKey, ownerAccountId, and sessionId isolation fields across claim/match/release resets and chunks", async () => {
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const forwarder = createMeetingCoachChunkForwarder({
+      baseUrl: "http://127.0.0.1:4319",
+      token: "internal-token",
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_1",
+      fetchImpl: async (input, init) => {
+        requests.push({
+          url:
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          body: JSON.parse(
+            typeof init?.body === "string" ? init.body : "{}",
+          ) as Record<string, unknown>,
+        });
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    forwarder.enqueue({
+      id: "evt_scoped_1",
+      speaker: "Alice",
+      text: "Budget is $120k.",
+      timestampMs: 1_000,
+    });
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+
+    forwarder.reset();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+
+    forwarder.close();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+
+    expect(requests[0]?.body).toEqual({
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_1",
+      claimSession: true,
+    });
+    expect(requests[1]?.body).toEqual({
+      id: "evt_scoped_1",
+      speaker: "Alice",
+      text: "Budget is $120k.",
+      timestampMs: 1_000,
+      isFinal: true,
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_1",
+    });
+    expect(requests[2]?.body).toEqual({
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_1",
+    });
+    expect(requests[3]?.body).toEqual({
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_1",
+      releaseSession: true,
+    });
+
+    for (const badId of ["__proto__", "constructor", "bad/id", "bad\nid"]) {
+      expect(() =>
+        createMeetingCoachChunkForwarder({
+          baseUrl: "http://127.0.0.1:4319",
+          token: "internal-token",
+          scopeKey: badId,
+        }),
+      ).toThrow(/scopeKey is invalid/iu);
+      expect(() =>
+        createMeetingCoachChunkForwarder({
+          baseUrl: "http://127.0.0.1:4319",
+          token: "internal-token",
+          sessionId: badId,
+        }),
+      ).toThrow(/sessionId is invalid/iu);
+    }
+  });
+});
+
+describe("createAuthorizedMeetingCoachForwarder", () => {
+  it("fails closed with zero HTTP calls when metadata does not explicitly authorize Meeting Coach", () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const invalidSpy = vi.fn();
+
+    // Missing meeting_coach_enabled
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: voiceSpeechFromMetadata(
+          JSON.stringify({
+            voice_session_created_at: "2026-12-14T00:00:00Z",
+            voice_purpose: "hardware_control",
+            speech: { provider: "local" },
+          }),
+        ),
+        voiceSessionId: "voice_session_1",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Explicit false (non-host multi-user session)
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: voiceSpeechFromMetadata(
+          JSON.stringify({
+            voice_session_created_at: "2026-12-14T00:00:00Z",
+            voice_purpose: "hardware_control",
+            speech: { provider: "local", meeting_coach_enabled: false },
+          }),
+        ),
+        voiceSessionId: "voice_session_2",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Non-boolean truthy value in JSON metadata must fail closed
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: voiceSpeechFromMetadata(
+          JSON.stringify({
+            voice_session_created_at: "2026-12-14T00:00:00Z",
+            voice_purpose: "hardware_control",
+            speech: { provider: "local", meeting_coach_enabled: "true" },
+          }),
+        ),
+        voiceSessionId: "voice_session_3",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Dictation mode is always blocked even if meeting_coach_enabled is true
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: true,
+        speech: {
+          provider: "local",
+          meetingCoachEnabled: true,
+          meetingCoachScopeKey: "default",
+          meetingCoachOwnerAccountId: "account_alice",
+        },
+        voiceSessionId: "voice_session_4",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Cloud ASR is always blocked even if meeting_coach_enabled is true
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: {
+          provider: "cloud",
+          meetingCoachEnabled: true,
+        },
+        voiceSessionId: "voice_session_5",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Missing voiceSessionId fails closed
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: {
+          provider: "local",
+          meetingCoachEnabled: true,
+          meetingCoachScopeKey: "default",
+          meetingCoachOwnerAccountId: "account_alice",
+        },
+        voiceSessionId: "",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+      }),
+    ).toBeUndefined();
+
+    // Invalid non-loopback URL or unsafe scope key invokes onInvalidConfig and fails closed
+    expect(
+      createAuthorizedMeetingCoachForwarder({
+        dictation: false,
+        speech: {
+          provider: "local",
+          meetingCoachEnabled: true,
+          meetingCoachScopeKey: "__proto__",
+          meetingCoachOwnerAccountId: "account_alice",
+        },
+        voiceSessionId: "voice_session_6",
+        baseUrl: "http://127.0.0.1:4319",
+        token: "internal-token",
+        fetchImpl: fetchSpy,
+        onInvalidConfig: invalidSpy,
+      }),
+    ).toBeUndefined();
+
+    expect(invalidSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("creates an isolated forwarder for explicitly authorized local recording sessions", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const speech = voiceSpeechFromMetadata(
+      JSON.stringify({
+        voice_session_created_at: "2026-12-14T00:00:00Z",
+        voice_purpose: "hardware_control",
+        speech: {
+          provider: "local",
+          meeting_coach_enabled: true,
+          meeting_coach_scope_key: "default",
+          meeting_coach_owner_account_id: "account_alice",
+        },
+      }),
+    );
+
+    const forwarder = createAuthorizedMeetingCoachForwarder({
+      dictation: false,
+      speech,
+      voiceSessionId: "voice_session_host_1",
+      baseUrl: "http://127.0.0.1:4319",
+      token: "internal-token",
+      fetchImpl: async (_input, init) => {
+        seenBodies.push(
+          JSON.parse(
+            typeof init?.body === "string" ? init.body : "{}",
+          ) as Record<string, unknown>,
+        );
+        return new Response("{}", { status: 200 });
+      },
+    });
+    expect(forwarder).toBeDefined();
+
+    await vi.waitFor(() => {
+      expect(seenBodies).toHaveLength(1);
+    });
+    expect(seenBodies[0]).toEqual({
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_host_1",
+      claimSession: true,
+    });
+
+    forwarder!.close();
+    await vi.waitFor(() => {
+      expect(seenBodies).toHaveLength(2);
+    });
+    expect(seenBodies[1]).toEqual({
+      scopeKey: "default",
+      ownerAccountId: "account_alice",
+      sessionId: "voice_session_host_1",
+      releaseSession: true,
     });
   });
 });
