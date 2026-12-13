@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"path"
@@ -295,10 +294,9 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		if totalBytes > s.cfg.MaxGardenZipBytes {
 			return nil, ErrBundleTooLarge
 		}
-		ct := strings.TrimSpace(f.ContentType)
-		if ct == "" {
-			ct = detectStaticContentType(cleanPath)
-		}
+		// Never trust caller-supplied Content-Type: always derive strictly from
+		// the sanitized file extension allowlist to prevent MIME reflection/XSS.
+		ct := detectStaticContentType(cleanPath)
 		sum := sha256.Sum256(rawBytes)
 		assets = append(assets, decodedAsset{
 			cleanPath:   cleanPath,
@@ -314,11 +312,18 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return nil, err
 	}
 
-	// Enforce account storage ceiling if bounded.
+	// Enforce account storage ceiling across all retained releases (not only active versions).
 	quota := s.cfg.QuotaFor(userPlan)
 	if quota.StorageQuotaBytes >= 0 {
 		var usedGardenBytes int64
-		if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(total_bytes), 0) FROM gardens WHERE user_id = ?`, userID).Scan(&usedGardenBytes); err != nil {
+		if err := s.db.QueryRow(ctx,
+			`SELECT COALESCE(SUM(r.total_bytes), 0)
+			 FROM garden_releases r
+			 JOIN gardens g ON g.id = r.garden_id
+			 WHERE g.user_id = ?
+			   AND NOT (r.garden_id = ? AND r.version = ?)`,
+			userID, gardenID, version,
+		).Scan(&usedGardenBytes); err != nil {
 			return nil, err
 		}
 		if usedGardenBytes+totalBytes > quota.StorageQuotaBytes {
@@ -327,11 +332,13 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	}
 
 	manifest := make(map[string]manifestEntry, len(assets))
+	writtenKeys := make([]string, 0, len(assets))
 	for _, a := range assets {
 		key := fmt.Sprintf("gardens/%s/%s/%s", gardenID, version, a.cleanPath)
 		if err := s.blobs.Put(ctx, key, a.data); err != nil {
 			return nil, fmt.Errorf("store garden asset %q: %w", a.cleanPath, err)
 		}
+		writtenKeys = append(writtenKeys, key)
 		manifest[a.cleanPath] = manifestEntry{
 			StorageKey:  key,
 			ContentType: a.contentType,
@@ -350,6 +357,22 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if quota.StorageQuotaBytes >= 0 {
+			var usedGardenBytes int64
+			if err := tx.QueryRow(ctx,
+				`SELECT COALESCE(SUM(r.total_bytes), 0)
+				 FROM garden_releases r
+				 JOIN gardens g ON g.id = r.garden_id
+				 WHERE g.user_id = ?
+				   AND NOT (r.garden_id = ? AND r.version = ?)`,
+				userID, gardenID, version,
+			).Scan(&usedGardenBytes); err != nil {
+				return err
+			}
+			if usedGardenBytes+totalBytes > quota.StorageQuotaBytes {
+				return ErrStorageQuotaExceeded
+			}
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO garden_releases (id, garden_id, version, manifest_json, total_bytes, file_count, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -371,6 +394,9 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return err
 	})
 	if err != nil {
+		for _, k := range writtenKeys {
+			_ = s.blobs.Delete(ctx, k)
+		}
 		return nil, err
 	}
 
@@ -482,8 +508,13 @@ func (s *Service) BindCustomDomain(ctx context.Context, userID, userPlan, rawSlu
 			}
 			return err
 		}
+		// Only reject if another garden holds a DNS-verified binding for this
+		// domain; unverified claims must not block the legitimate DNS owner.
 		var otherID string
-		err := tx.QueryRow(ctx, `SELECT id FROM gardens WHERE custom_domain = ? AND id != ?`, domain, gardenID).Scan(&otherID)
+		err := tx.QueryRow(ctx,
+			`SELECT id FROM gardens WHERE custom_domain = ? AND domain_verified_at IS NOT NULL AND id != ?`,
+			domain, gardenID,
+		).Scan(&otherID)
 		if err == nil {
 			return ErrDomainTaken
 		}
@@ -564,10 +595,50 @@ func (s *Service) VerifyCustomDomain(ctx context.Context, userID, rawSlug string
 	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
-	if _, err := s.db.Exec(ctx,
-		`UPDATE gardens SET domain_verified_at = ?, updated_at = ? WHERE id = ?`,
-		nowStr, nowStr, gardenID,
-	); err != nil {
+	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var otherVerifiedID string
+		qErr := tx.QueryRow(ctx,
+			`SELECT id FROM gardens WHERE custom_domain = ? AND domain_verified_at IS NOT NULL AND id != ?`,
+			domain.String, gardenID,
+		).Scan(&otherVerifiedID)
+		if qErr == nil {
+			return ErrDomainTaken
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		// Evict any competing unverified claims for this domain once ownership
+		// has been cryptographically proven via DNS TXT.
+		if _, err := tx.Exec(ctx,
+			`UPDATE gardens
+			 SET custom_domain = NULL, domain_verify_token = '', updated_at = ?
+			 WHERE custom_domain = ? AND domain_verified_at IS NULL AND id != ?`,
+			nowStr, domain.String, gardenID,
+		); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx,
+			`UPDATE gardens
+			 SET domain_verified_at = ?, updated_at = ?
+			 WHERE id = ? AND user_id = ? AND custom_domain = ? AND domain_verify_token = ?`,
+			nowStr, nowStr, gardenID, userID, domain.String, token,
+		)
+		if err != nil {
+			if storage.IsUniqueViolation(err) {
+				return ErrDomainTaken
+			}
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrDomainNotConfigured
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -853,10 +924,12 @@ func (s *Service) serveReleaseAsset(w http.ResponseWriter, r *http.Request, gard
 		return
 	}
 
+	servedPath := cleanPath
 	entry, ok := manifest[cleanPath]
 	if !ok {
 		if idxEntry, idxOK := manifest[cleanPath+"/index.html"]; idxOK {
 			entry = idxEntry
+			servedPath = cleanPath + "/index.html"
 			ok = true
 		}
 	}
@@ -870,7 +943,9 @@ func (s *Service) serveReleaseAsset(w http.ResponseWriter, r *http.Request, gard
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", entry.ContentType)
+	// Always enforce allowlisted static MIME type derived from the sanitized path
+	// (defense-in-depth against any legacy or tampered manifest Content-Type).
+	w.Header().Set("Content-Type", detectStaticContentType(servedPath))
 	w.Header().Set("ETag", `"`+entry.SHA256+`"`)
 	w.Header().Set("Cache-Control", "public, max-age=60")
 	w.WriteHeader(http.StatusOK)
@@ -1108,18 +1183,21 @@ func detectStaticContentType(cleanPath string) string {
 		return "image/png"
 	case ".jpg", ".jpeg":
 		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
 	case ".webp":
 		return "image/webp"
+	case ".ico":
+		return "image/x-icon"
 	case ".woff2":
 		return "font/woff2"
+	case ".woff":
+		return "font/woff"
 	case ".json":
 		return "application/json; charset=utf-8"
 	case ".txt", ".md":
 		return "text/plain; charset=utf-8"
 	default:
-		if mt := mime.TypeByExtension(ext); mt != "" {
-			return mt
-		}
 		return "application/octet-stream"
 	}
 }

@@ -38,8 +38,8 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("applied migrations = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("applied migrations = %d, want 2", count)
 	}
 }
 

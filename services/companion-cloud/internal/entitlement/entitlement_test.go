@@ -169,3 +169,88 @@ func TestSelfHostedAutoEntitlementAndKeyFilePersistence(t *testing.T) {
 		t.Fatalf("verify issued self_hosted token: %v", err)
 	}
 }
+
+func TestExpiredActiveSubscriptionDowngradesToFreeInsteadOfPerpetualRenewal(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	ring := NewKeyRing()
+	if _, err := ring.Rotate("k1-exp"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	authSvc := auth.NewService(db, cfg)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "expired-pro@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	entSvc := NewService(db, cfg, ring)
+	entSvc.SetClock(func() time.Time { return now })
+
+	// 1. Both current_period_end and grace_until expired 1 year ago while status remained "active"
+	// (e.g. prepaid redeem code). Must downgrade to PlanFree rather than minting a fresh Pro TTL.
+	pastEnd := now.Add(-365 * 24 * time.Hour).Format(time.RFC3339Nano)
+	pastGrace := now.Add(-351 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, reg.User.ID); err != nil {
+		t.Fatalf("update user plan: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_expired', ?, 'redeem_code', 'ext_expired', ?, 'active', ?, ?, ?, ?)`,
+		reg.User.ID, config.PlanCompanionPro, pastEnd, pastGrace, pastEnd, pastEnd,
+	); err != nil {
+		t.Fatalf("insert expired subscription: %v", err)
+	}
+
+	issued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("issue after expiry: %v", err)
+	}
+	if issued.Claims.Plan != config.PlanFree {
+		t.Fatalf("expired active subscription minted plan = %q, want %q", issued.Claims.Plan, config.PlanFree)
+	}
+	if issued.Claims.Quotas.MaxGardens != 0 || issued.Claims.HasFeature(FeaturePublicGardenHost) {
+		t.Fatalf("expired active subscription retained pro quotas/features: %+v", issued.Claims)
+	}
+
+	// 2. Period elapsed 2 days ago, but still within grace_until (+12 days):
+	// must emit StatusGrace with InGrace=true and Exp in the past (not renewed to now+TokenTTL).
+	gracePeriodEnd := now.Add(-2 * 24 * time.Hour)
+	graceEnd := now.Add(12 * 24 * time.Hour)
+	if _, err := db.Exec(ctx,
+		`UPDATE subscriptions SET current_period_end = ?, grace_until = ?, updated_at = ? WHERE id = 'sub_expired'`,
+		gracePeriodEnd.Format(time.RFC3339Nano), graceEnd.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatalf("update subscription to grace window: %v", err)
+	}
+
+	inGraceIssued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("issue in grace: %v", err)
+	}
+	if inGraceIssued.Claims.Plan != config.PlanCompanionPro {
+		t.Fatalf("in-grace plan = %q, want companion_pro", inGraceIssued.Claims.Plan)
+	}
+	if inGraceIssued.Status != StatusGrace || !inGraceIssued.InGrace {
+		t.Fatalf("in-grace expected status=grace in_grace=true, got status=%q in_grace=%v", inGraceIssued.Status, inGraceIssued.InGrace)
+	}
+	if inGraceIssued.Claims.Exp >= now.Unix() {
+		t.Fatalf("in-grace token illegally renewed exp=%d >= now=%d", inGraceIssued.Claims.Exp, now.Unix())
+	}
+	if inGraceIssued.Claims.GraceUntil != graceEnd.Unix() {
+		t.Fatalf("in-grace grace_until=%d, want %d", inGraceIssued.Claims.GraceUntil, graceEnd.Unix())
+	}
+}

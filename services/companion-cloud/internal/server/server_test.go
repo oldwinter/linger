@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/billing"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
@@ -265,6 +267,198 @@ func TestSyncHTTPQuota402AndBlobTooLarge413(t *testing.T) {
 		t.Fatalf("quota exceeded blob status = %d, want 402", resp402.StatusCode)
 	}
 	_ = resp402.Body.Close()
+}
+
+func TestSecurityRegressionsIssue1093EndToEndHTTP(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	cfg.DataDir = root
+	cfg.DatabaseURL = "sqlite://" + filepath.Join(root, "companion.db")
+	proQuota := cfg.Quotas[config.PlanCompanionPro]
+	proQuota.StorageQuotaBytes = 2048
+	cfg.Quotas[config.PlanCompanionPro] = proQuota
+
+	app, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer app.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	app.Auth.SetClock(func() time.Time { return now })
+	app.Entitlements.SetClock(func() time.Time { return now })
+
+	srv := httptest.NewServer(app.Handler())
+	defer srv.Close()
+
+	registerUser := func(email string) (userID, token string) {
+		t.Helper()
+		resp := mustReqJSON(t, http.MethodPost, srv.URL+"/v1/auth/register", "", map[string]any{
+			"email":    email,
+			"password": "strong-password-1234",
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s status = %d", email, resp.StatusCode)
+		}
+		var out struct {
+			AccessToken string `json:"access_token"`
+			User        struct {
+				ID string `json:"id"`
+			} `json:"user"`
+		}
+		mustDecode(t, resp.Body, &out)
+		return out.User.ID, out.AccessToken
+	}
+
+	userAID, tokenA := registerUser("user-a@example.com")
+	userBID, tokenB := registerUser("user-b@example.com")
+
+	// 1. Cross-tenant / unknown relay host revoke IDOR must fail with 404 (not 200).
+	const victimHostID = "0123456789abcdef0123456789abcdef"
+	revokeResp := mustReq(t, http.MethodPost, srv.URL+"/v1/relay/hosts/"+victimHostID+"/revoke", tokenB, nil)
+	if revokeResp.StatusCode != http.StatusNotFound {
+		body, _ := io.ReadAll(revokeResp.Body)
+		t.Fatalf("unknown host revoke status = %d, want 404 (body=%s)", revokeResp.StatusCode, body)
+	}
+	_ = revokeResp.Body.Close()
+	if app.Relay.IsHostRevoked(victimHostID) {
+		t.Fatal("attacker revoked victim host via IDOR")
+	}
+
+	// 2. Expired active Pro subscription (1 year past periodEnd and graceUntil) must degrade to free
+	// across BOTH /v1/entitlements/current and /v1/auth/me (and block Pro garden APIs).
+	pastEnd := now.Add(-365 * 24 * time.Hour).Format(time.RFC3339Nano)
+	pastGrace := now.Add(-351 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := app.DB.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, userBID); err != nil {
+		t.Fatalf("upgrade userB: %v", err)
+	}
+	if _, err := app.DB.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_1093_exp', ?, 'redeem_code', 'ext_1093_exp', ?, 'active', ?, ?, ?, ?)`,
+		userBID, config.PlanCompanionPro, pastEnd, pastGrace, pastEnd, pastEnd,
+	); err != nil {
+		t.Fatalf("insert expired sub: %v", err)
+	}
+
+	entResp := mustReq(t, http.MethodGet, srv.URL+"/v1/entitlements/current", tokenB, nil)
+	if entResp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/entitlements/current status = %d", entResp.StatusCode)
+	}
+	var entBody struct {
+		Claims struct {
+			Plan string `json:"plan"`
+		} `json:"claims"`
+	}
+	mustDecode(t, entResp.Body, &entBody)
+	if entBody.Claims.Plan != config.PlanFree {
+		t.Fatalf("expired sub minted plan = %q, want free", entBody.Claims.Plan)
+	}
+
+	meResp := mustReq(t, http.MethodGet, srv.URL+"/v1/auth/me", tokenB, nil)
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/auth/me status = %d", meResp.StatusCode)
+	}
+	var meBody struct {
+		Plan string `json:"plan"`
+	}
+	mustDecode(t, meResp.Body, &meBody)
+	if meBody.Plan != config.PlanFree {
+		t.Fatalf("/v1/auth/me plan = %q after expiry, want free", meBody.Plan)
+	}
+
+	// 3. Upgrade both users to active Pro to test Public Garden controls.
+	futureEnd := now.Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	futureGrace := now.Add(44 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := app.DB.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, userAID); err != nil {
+		t.Fatalf("upgrade userA: %v", err)
+	}
+	if _, err := app.DB.Exec(ctx,
+		`UPDATE subscriptions SET current_period_end = ?, grace_until = ?, updated_at = ? WHERE id = 'sub_1093_exp'`,
+		futureEnd, futureGrace, now.Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatalf("renew userB sub: %v", err)
+	}
+
+	// Create gardens for A and B.
+	for _, item := range []struct{ tok, slug string }{{tokenA, "garden-a"}, {tokenB, "garden-b"}} {
+		r := mustReqJSON(t, http.MethodPost, srv.URL+"/v1/gardens", item.tok, map[string]any{"slug": item.slug})
+		if r.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(r.Body)
+			t.Fatalf("create %s status = %d: %s", item.slug, r.StatusCode, body)
+		}
+		_ = r.Body.Close()
+	}
+
+	// 3a. Unverified custom domain claim by B must NOT block A with 409.
+	bindB := mustReqJSON(t, http.MethodPost, srv.URL+"/v1/gardens/garden-b/custom-domain", tokenB, map[string]any{
+		"domain": "shared-target.example.org",
+	})
+	if bindB.StatusCode != http.StatusOK {
+		t.Fatalf("bind B status = %d, want 200", bindB.StatusCode)
+	}
+	_ = bindB.Body.Close()
+
+	bindA := mustReqJSON(t, http.MethodPost, srv.URL+"/v1/gardens/garden-a/custom-domain", tokenA, map[string]any{
+		"domain": "shared-target.example.org",
+	})
+	if bindA.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(bindA.Body)
+		t.Fatalf("bind A blocked by B's unverified claim: status=%d body=%s", bindA.StatusCode, body)
+	}
+	_ = bindA.Body.Close()
+
+	// 3b. Spoofed Content-Type on JSON publish must NOT be reflected when served.
+	pubSpoof := mustReqJSON(t, http.MethodPut, srv.URL+"/v1/gardens/garden-a/publish", tokenA, map[string]any{
+		"version": "v1",
+		"files": []map[string]any{
+			{
+				"path":           "index.html",
+				"content_type":   "application/x-custom-spoofed; foo=bar",
+				"content_base64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), 900)),
+			},
+		},
+	})
+	if pubSpoof.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(pubSpoof.Body)
+		t.Fatalf("publish v1 status = %d: %s", pubSpoof.StatusCode, body)
+	}
+	_ = pubSpoof.Body.Close()
+
+	served := mustReq(t, http.MethodGet, srv.URL+"/g/garden-a/", "", nil)
+	if served.StatusCode != http.StatusOK {
+		t.Fatalf("GET /g/garden-a/ status = %d", served.StatusCode)
+	}
+	if ct := served.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("served Content-Type = %q, want text/html; charset=utf-8 (must not reflect spoofed MIME)", ct)
+	}
+	_ = served.Body.Close()
+
+	// 3c. Repeated releases <=50% of 2048B quota must hit 402 once retained releases exceed 2048B.
+	pub2 := mustReqJSON(t, http.MethodPut, srv.URL+"/v1/gardens/garden-a/publish", tokenA, map[string]any{
+		"version": "v2",
+		"files": []map[string]any{
+			{"path": "index.html", "content_base64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("b"), 900))},
+		},
+	})
+	if pub2.StatusCode != http.StatusOK {
+		t.Fatalf("publish v2 status = %d, want 200", pub2.StatusCode)
+	}
+	_ = pub2.Body.Close()
+
+	pub3 := mustReqJSON(t, http.MethodPut, srv.URL+"/v1/gardens/garden-a/publish", tokenA, map[string]any{
+		"version": fmt.Sprintf("v%d", 3),
+		"files": []map[string]any{
+			{"path": "index.html", "content_base64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("c"), 900))},
+		},
+	})
+	if pub3.StatusCode != http.StatusPaymentRequired {
+		body, _ := io.ReadAll(pub3.Body)
+		t.Fatalf("publish v3 expected 402 STORAGE_QUOTA_EXCEEDED, got %d: %s", pub3.StatusCode, body)
+	}
+	_ = pub3.Body.Close()
 }
 
 func mustReq(t *testing.T, method, url, bearer string, body []byte) *http.Response {

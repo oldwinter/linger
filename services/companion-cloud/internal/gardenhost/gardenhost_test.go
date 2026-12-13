@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -268,5 +270,229 @@ func TestGardenZipBundlePublishOverHTTP(t *testing.T) {
 	_ = getResp.Body.Close()
 	if getResp.StatusCode != http.StatusOK || string(body) != "<h1>Zip Garden</h1>" {
 		t.Fatalf("unexpected zip garden body: %d %q", getResp.StatusCode, body)
+	}
+}
+
+func TestGardenUnverifiedDomainSquattingBlocked(t *testing.T) {
+	ctx := context.Background()
+	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeCloud)
+
+	ownerA, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "owner-a@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register A: %v", err)
+	}
+	squatterB, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "squatter-b@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register B: %v", err)
+	}
+	for _, uid := range []string{ownerA.User.ID, squatterB.User.ID} {
+		if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, uid); err != nil {
+			t.Fatalf("upgrade %s: %v", uid, err)
+		}
+	}
+
+	if _, err := gardenSvc.CreateGarden(ctx, ownerA.User.ID, config.PlanCompanionPro, "site-a"); err != nil {
+		t.Fatalf("create site-a: %v", err)
+	}
+	if _, err := gardenSvc.CreateGarden(ctx, squatterB.User.ID, config.PlanCompanionPro, "site-b"); err != nil {
+		t.Fatalf("create site-b: %v", err)
+	}
+
+	// User B submits an unverified claim on domain owned by A.
+	bindB, err := gardenSvc.BindCustomDomain(ctx, squatterB.User.ID, config.PlanCompanionPro, "site-b", "docs.realowner.example")
+	if err != nil || bindB.DomainVerified {
+		t.Fatalf("squatter bind: %+v, %v", bindB, err)
+	}
+
+	// Legitimate DNS owner A must NOT be blocked by B's unverified claim.
+	bindA, err := gardenSvc.BindCustomDomain(ctx, ownerA.User.ID, config.PlanCompanionPro, "site-a", "docs.realowner.example")
+	if err != nil {
+		t.Fatalf("legitimate owner bind blocked by unverified claim: %v", err)
+	}
+
+	// Owner A publishes DNS TXT and verifies -> succeeds and evicts B's stale unverified claim.
+	gardenSvc.SetResolver(fakeTXTResolver{
+		records: map[string][]string{
+			bindA.TXTRecordHost: {bindA.TXTRecordValue},
+		},
+	})
+	verifiedA, err := gardenSvc.VerifyCustomDomain(ctx, ownerA.User.ID, "site-a")
+	if err != nil || !verifiedA.DomainVerified {
+		t.Fatalf("owner A verify failed: %+v, %v", verifiedA, err)
+	}
+
+	// Once A holds a verified binding, B is rejected with ErrDomainTaken.
+	if _, err := gardenSvc.BindCustomDomain(ctx, squatterB.User.ID, config.PlanCompanionPro, "site-b", "docs.realowner.example"); !errors.Is(err, ErrDomainTaken) {
+		t.Fatalf("expected ErrDomainTaken after owner A verified domain, got %v", err)
+	}
+	if _, err := gardenSvc.VerifyCustomDomain(ctx, squatterB.User.ID, "site-b"); !errors.Is(err, ErrDomainNotConfigured) {
+		t.Fatalf("expected B's stale unverified claim to be cleared (ErrDomainNotConfigured), got %v", err)
+	}
+}
+
+func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	blobs, err := storage.NewLocalBlobStore(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blobs: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	q := cfg.Quotas[config.PlanCompanionPro]
+	q.StorageQuotaBytes = 2048
+	cfg.Quotas[config.PlanCompanionPro] = q
+
+	authSvc := auth.NewService(db, cfg)
+	gardenSvc := NewService(db, blobs, cfg, nil)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "quota-garden@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	chunk := bytes.Repeat([]byte("A"), 900) // <50% of 2048B quota
+	b64 := base64.StdEncoding.EncodeToString(chunk)
+
+	for i := 1; i <= 2; i++ {
+		if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "quota-site", PublishRequest{
+			Version: fmt.Sprintf("v%d", i),
+			Files:   []PublishFile{{Path: "index.html", ContentBase64: b64}},
+		}); err != nil {
+			t.Fatalf("publish v%d failed unexpectedly: %v", i, err)
+		}
+	}
+
+	// 3rd distinct release would bring total retained garden_releases bytes to 2700B > 2048B -> must fail!
+	if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "quota-site", PublishRequest{
+		Version: "v3",
+		Files:   []PublishFile{{Path: "index.html", ContentBase64: b64}},
+	}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("expected ErrStorageQuotaExceeded on v3 (2700B > 2048B), got %v", err)
+	}
+
+	// Overwriting an existing release version (v2) replaces its size instead of double-counting it.
+	if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "quota-site", PublishRequest{
+		Version: "v2",
+		Files:   []PublishFile{{Path: "index.html", ContentBase64: b64}},
+	}); err != nil {
+		t.Fatalf("overwriting existing release v2 within quota failed: %v", err)
+	}
+}
+
+func TestGardenContentTypeSpoofingBlockedAndAllowlisted(t *testing.T) {
+	ctx := context.Background()
+	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeSelfHosted)
+
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "mime-guard@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanSelfHosted, "mime-site", PublishRequest{
+		Version: "v1",
+		Files: []PublishFile{
+			{
+				Path:          "index.html",
+				ContentType:   "application/x-custom-spoofed; foo=bar",
+				ContentBase64: base64.StdEncoding.EncodeToString([]byte("<h1>Safe</h1>")),
+			},
+			{
+				Path:          "notes.txt",
+				ContentType:   "text/html; charset=utf-8",
+				ContentBase64: base64.StdEncoding.EncodeToString([]byte("<script>alert(1)</script>")),
+			},
+			{
+				Path:          "payload.xhtml",
+				ContentType:   "application/xhtml+xml",
+				ContentBase64: base64.StdEncoding.EncodeToString([]byte("<html/>")),
+			},
+			{
+				Path:          "bundle.js",
+				ContentType:   "application/javascript",
+				ContentBase64: base64.StdEncoding.EncodeToString([]byte("alert(1)")),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	gardenSvc.RegisterRoutes(mux, authSvc)
+	srv := httptest.NewServer(gardenSvc.WrapCustomDomain(mux))
+	defer srv.Close()
+
+	cases := []struct {
+		path     string
+		wantMIME string
+	}{
+		{"/g/mime-site/", "text/html; charset=utf-8"},
+		{"/g/mime-site/notes.txt", "text/plain; charset=utf-8"},
+		{"/g/mime-site/payload.xhtml", "application/octet-stream"},
+		{"/g/mime-site/bundle.js", "application/octet-stream"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d", tc.path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != tc.wantMIME {
+			t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, got, tc.wantMIME)
+		}
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("GET %s missing X-Content-Type-Options: nosniff", tc.path)
+		}
+		if resp.Header.Get("Content-Security-Policy") != StrictGardenCSP {
+			t.Fatalf("GET %s CSP mismatch", tc.path)
+		}
+	}
+
+	// Defense-in-depth: even if a legacy persisted manifest row contains a spoofed Content-Type,
+	// serveReleaseAsset must recompute the allowlisted Content-Type from the sanitized file path.
+	var rawManifest string
+	if err := db.QueryRow(ctx, `SELECT manifest_json FROM garden_releases LIMIT 1`).Scan(&rawManifest); err != nil {
+		t.Fatalf("select manifest: %v", err)
+	}
+	var parsed map[string]manifestEntry
+	if err := json.Unmarshal([]byte(rawManifest), &parsed); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	e := parsed["notes.txt"]
+	e.ContentType = "text/html; spoofed=1"
+	parsed["notes.txt"] = e
+	tamperedBytes, _ := json.Marshal(parsed)
+	if _, err := db.Exec(ctx, `UPDATE garden_releases SET manifest_json = ?`, string(tamperedBytes)); err != nil {
+		t.Fatalf("tamper manifest: %v", err)
+	}
+
+	respTampered, err := http.Get(srv.URL + "/g/mime-site/notes.txt")
+	if err != nil {
+		t.Fatalf("GET tampered notes.txt: %v", err)
+	}
+	_ = respTampered.Body.Close()
+	if got := respTampered.Header.Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("serve-time defense-in-depth failed: got Content-Type=%q, want text/plain; charset=utf-8", got)
 	}
 }
