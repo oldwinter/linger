@@ -2,6 +2,7 @@ package license
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -240,7 +241,7 @@ func TestKeyRingOverridesAndEncoding(t *testing.T) {
 		}
 	})
 
-	t.Run("multi key_id override with hex and base64", func(t *testing.T) {
+	t.Run("multi key_id override with hex and base64 replaces built-in keys", func(t *testing.T) {
 		spec := "customer-self-signed=" + hex.EncodeToString(pub1) + ", standby=" + EncodePublicKey(pub2)
 		ring, err := NewKeyRing(spec)
 		if err != nil {
@@ -249,8 +250,49 @@ func TestKeyRingOverridesAndEncoding(t *testing.T) {
 		if _, err := VerifyEnvelope(raw, ring, ""); err != nil {
 			t.Fatalf("multi override verification failed: %v", err)
 		}
-		if _, ok := ring.Lookup(BuiltinKeyIDPrimary); !ok {
-			t.Fatal("multi key_id override should preserve built-in keys")
+		if _, ok := ring.Lookup("standby"); !ok {
+			t.Fatal("multi key_id override should include standby key")
+		}
+		if _, ok := ring.Lookup(BuiltinKeyIDPrimary); ok {
+			t.Fatal("multi key_id override must replace built-in keys rather than keeping them trusted")
+		}
+		if _, ok := ring.Lookup(BuiltinKeyIDSecondary); ok {
+			t.Fatal("multi key_id override must replace built-in secondary key")
+		}
+	})
+
+	t.Run("forged legacy seed-derived root keys are rejected by default and custom keyrings", func(t *testing.T) {
+		defaultRing, err := NewKeyRing("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		customRing, err := NewKeyRing("ops-custom-2026=" + EncodePublicKey(pub1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			kid   string
+			label string
+		}{
+			{BuiltinKeyIDPrimary, "lingerx.enterprise.license.public-root.2026.v1"},
+			{BuiltinKeyIDSecondary, "lingerx.enterprise.license.public-root.2026.v2"},
+		} {
+			seed := sha256.Sum256([]byte(tc.label))
+			forgedPriv := ed25519.NewKeyFromSeed(seed[:])
+			p := sampleValidPayload(base)
+			p.SeatCap = 99999
+			p.ExpiresAt = time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC)
+			p.Modules = AllModules()
+			_, forgedRaw, err := SignPayload(tc.kid, forgedPriv, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := VerifyEnvelope(forgedRaw, defaultRing, ""); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("defaultRing accepted forged %s license: err=%v, want ErrInvalidSignature", tc.kid, err)
+			}
+			if _, err := VerifyEnvelope(forgedRaw, customRing, ""); !errors.Is(err, ErrUnknownKeyID) {
+				t.Fatalf("customRing accepted %s despite operator override: err=%v, want ErrUnknownKeyID", tc.kid, err)
+			}
 		}
 	})
 

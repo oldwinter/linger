@@ -469,6 +469,9 @@ func (c *CompiledEnterprisePolicy) CheckAddrPort(addr netip.Addr, port string) e
 		return ErrDisallowedIP
 	}
 	ip := addr.Unmap()
+	if c.disallowLoopback && IsLoopbackIP(ip) {
+		return fmt.Errorf("%w: loopback IP %s is disallowed", ErrEnterpriseEgressBlocked, ip)
+	}
 
 	switch c.mode {
 	case EnterpriseNetworkUnrestricted:
@@ -552,7 +555,18 @@ func (c *CompiledEnterprisePolicy) filterResolvedAddrsPort(host, port string, ad
 
 	switch c.mode {
 	case EnterpriseNetworkUnrestricted:
-		return FilterAddrs(addrs, PolicyAllowPrivate)
+		filtered, err := FilterAddrs(addrs, PolicyAllowPrivate)
+		if err != nil {
+			return nil, err
+		}
+		if c.disallowLoopback {
+			for _, ip := range filtered {
+				if IsLoopbackIP(ip) {
+					return nil, fmt.Errorf("%w: host %q resolved to disallowed loopback IP %s", ErrEnterpriseEgressBlocked, normHost, ip)
+				}
+			}
+		}
+		return filtered, nil
 
 	case EnterpriseNetworkStrictAirgap:
 		isLoopbackName := c.isLoopbackHost(normHost)
@@ -582,6 +596,12 @@ func (c *CompiledEnterprisePolicy) filterResolvedAddrsPort(host, port string, ad
 			}
 			if !IsPrivateIP(ip) {
 				return nil, fmt.Errorf("%w: %w", ErrEnterpriseEgressBlocked, ErrNonPrivateIP)
+			}
+			if c.disallowLoopback && IsLoopbackIP(ip) {
+				return nil, fmt.Errorf("%w: host %q resolved to disallowed loopback IP %s", ErrEnterpriseEgressBlocked, normHost, ip)
+			}
+			if len(c.privateCIDRs) > 0 && !c.isLoopbackAddr(ip) && !c.matchesRegisteredAddr(ip, port) && !c.matchesPrivateCIDR(ip) {
+				return nil, fmt.Errorf("%w: host %q resolved to private IP %s outside allowed LAN CIDRs", ErrEnterpriseEgressBlocked, normHost, ip)
 			}
 			if isLoopbackName && !c.matchesRegisteredHost(normHost, port) && !ip.IsLoopback() {
 				return nil, fmt.Errorf("%w: loopback host %q resolved to non-loopback IP %s", ErrEnterpriseEgressBlocked, normHost, ip)
@@ -629,8 +649,14 @@ func (c *CompiledEnterprisePolicy) filterResolvedAddrsPort(host, port string, ad
 			if !IsPrivateIP(ip) {
 				return nil, fmt.Errorf("%w: %w", ErrEnterpriseEgressBlocked, ErrNonPrivateIP)
 			}
+			if c.disallowLoopback && IsLoopbackIP(ip) {
+				return nil, fmt.Errorf("%w: host %q resolved to disallowed loopback IP %s", ErrEnterpriseEgressBlocked, normHost, ip)
+			}
 			if isLoopbackName && !isDomainAllowlisted && !isRegisteredHost && !ip.IsLoopback() {
 				return nil, fmt.Errorf("%w: loopback host %q resolved to non-loopback IP %s", ErrEnterpriseEgressBlocked, normHost, ip)
+			}
+			if len(c.privateCIDRs) > 0 && !c.isLoopbackAddr(ip) && !c.matchesRegisteredAddr(ip, port) && !c.matchesPrivateCIDR(ip) {
+				return nil, fmt.Errorf("%w: host %q resolved to private IP %s outside allowed LAN CIDRs", ErrEnterpriseEgressBlocked, normHost, ip)
 			}
 			allowed = append(allowed, ip)
 		}
@@ -726,6 +752,9 @@ func (c *CompiledEnterprisePolicy) DialContext(timeout time.Duration) func(ctx c
 				}
 				if IsDisallowedMetadataOrSpecial(ip) {
 					return ErrDisallowedIP
+				}
+				if c.disallowLoopback && IsLoopbackIP(ip) {
+					return fmt.Errorf("%w: loopback IP %s is disallowed", ErrEnterpriseEgressBlocked, ip)
 				}
 				if _, ok := allowedSet[ip]; !ok {
 					return ErrEnterpriseEgressBlocked

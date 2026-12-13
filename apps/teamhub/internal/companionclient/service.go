@@ -247,6 +247,9 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 	if input.CustomEntitlementPublicKey != nil {
 		trimmed := strings.TrimSpace(*input.CustomEntitlementPublicKey)
 		if trimmed != "" {
+			if state.Mode != ModeSelfHosted {
+				return StatusView{}, fmt.Errorf("%w: custom_entitlement_public_key is only permitted in self_hosted mode", ErrInvalidConfig)
+			}
 			v := companioncrypto.NewEntitlementVerifier()
 			if err := v.AddEncodedPublicKey(trimmed); err != nil {
 				return StatusView{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -870,7 +873,10 @@ func (s *Service) buildVerifier(state ClientState) *companioncrypto.EntitlementV
 	if s.envEntitlementPubKey != "" {
 		_ = v.AddEncodedPublicKey(s.envEntitlementPubKey)
 	}
-	if state.CustomEntitlementPublicKey != "" {
+	// Custom per-user entitlement verification keys are strictly scoped to
+	// self_hosted deployments; official and local_only modes never trust
+	// user-injected signing keys.
+	if state.Mode == ModeSelfHosted && state.CustomEntitlementPublicKey != "" {
 		_ = v.AddEncodedPublicKey(state.CustomEntitlementPublicKey)
 	}
 	return v

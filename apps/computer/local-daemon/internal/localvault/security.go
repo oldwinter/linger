@@ -204,27 +204,69 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-func isPathWithinRoot(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || filepath.IsAbs(rel) {
-		return false
-	}
-	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+func isCaseInsensitiveHostOS() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 }
 
-func sameHostPath(left, right string) bool {
+func splitHostPathSegments(rest string) []string {
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == filepath.Separator || r == '/' || (runtime.GOOS == "windows" && r == '\\')
+	})
+	return parts
+}
+
+func isPathWithinRootFold(root, target string, caseInsensitive bool) bool {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if !caseInsensitive {
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err != nil {
+			return false
+		}
+		if rel == "." {
+			return true
+		}
+		if rel == ".." || filepath.IsAbs(rel) {
+			return false
+		}
+		return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	rootVol := filepath.VolumeName(cleanRoot)
+	targetVol := filepath.VolumeName(cleanTarget)
+	if !strings.EqualFold(rootVol, targetVol) {
+		return false
+	}
+	if filepath.IsAbs(cleanRoot) != filepath.IsAbs(cleanTarget) {
+		return false
+	}
+	rootSegs := splitHostPathSegments(strings.TrimPrefix(cleanRoot, rootVol))
+	targetSegs := splitHostPathSegments(strings.TrimPrefix(cleanTarget, targetVol))
+	if len(targetSegs) < len(rootSegs) {
+		return false
+	}
+	for i := range rootSegs {
+		if !strings.EqualFold(rootSegs[i], targetSegs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameHostPathFold(left, right string, caseInsensitive bool) bool {
 	cl := filepath.Clean(left)
 	cr := filepath.Clean(right)
-	if runtime.GOOS == "windows" {
+	if caseInsensitive {
 		return strings.EqualFold(cl, cr)
 	}
 	return cl == cr
+}
+
+func isPathWithinRoot(root, target string) bool {
+	return isPathWithinRootFold(root, target, isCaseInsensitiveHostOS())
+}
+
+func sameHostPath(left, right string) bool {
+	return sameHostPathFold(left, right, isCaseInsensitiveHostOS())
 }
 
 func isFilesystemRoot(cleaned string) bool {
@@ -278,6 +320,10 @@ func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, 
 }
 
 func checkPolicyPath(candidate string, opt MountValidationOptions) error {
+	return checkPolicyPathWithCaseFold(candidate, opt, isCaseInsensitiveHostOS())
+}
+
+func checkPolicyPathWithCaseFold(candidate string, opt MountValidationOptions, caseInsensitive bool) error {
 	cleaned := filepath.Clean(candidate)
 	if isFilesystemRoot(cleaned) {
 		return newVaultError(ErrCodeSensitivePath, "Refusing to mount filesystem root as a vault.", http.StatusForbidden)
@@ -292,13 +338,13 @@ func checkPolicyPath(candidate string, opt MountValidationOptions) error {
 		homes = append(homes, cleanHome)
 		if realHome, err := filepath.EvalSymlinks(cleanHome); err == nil {
 			realHome = filepath.Clean(realHome)
-			if !sameHostPath(realHome, cleanHome) {
+			if !sameHostPathFold(realHome, cleanHome, caseInsensitive) {
 				homes = append(homes, realHome)
 			}
 		}
 	}
 	for _, h := range homes {
-		if sameHostPath(cleaned, h) || isPathWithinRoot(cleaned, h) {
+		if sameHostPathFold(cleaned, h, caseInsensitive) || isPathWithinRootFold(cleaned, h, caseInsensitive) {
 			return newVaultError(ErrCodeSensitivePath, "Refusing to mount the home directory or an ancestor directory containing it as a vault.", http.StatusForbidden)
 		}
 	}
@@ -334,7 +380,7 @@ func checkPolicyPath(candidate string, opt MountValidationOptions) error {
 		)
 		for _, envKey := range []string{"APPDATA", "LOCALAPPDATA"} {
 			if val := os.Getenv(envKey); val != "" && filepath.IsAbs(val) {
-				if sameHostPath(cleaned, val) {
+				if sameHostPathFold(cleaned, val, caseInsensitive) {
 					return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive application data directory as a vault.", http.StatusForbidden)
 				}
 				blocked = append(blocked,
@@ -351,7 +397,7 @@ func checkPolicyPath(candidate string, opt MountValidationOptions) error {
 	for _, h := range homes {
 		for _, exact := range homeExactProtectedContainers {
 			target := filepath.Join(h, filepath.FromSlash(exact))
-			if sameHostPath(cleaned, target) {
+			if sameHostPathFold(cleaned, target, caseInsensitive) {
 				return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive system container directory as a vault.", http.StatusForbidden)
 			}
 		}
@@ -359,12 +405,22 @@ func checkPolicyPath(candidate string, opt MountValidationOptions) error {
 			blocked = append(blocked, filepath.Join(h, filepath.FromSlash(sub)))
 		}
 	}
+	appendBlockedWithReal := func(p string) {
+		cleanP := filepath.Clean(p)
+		blocked = append(blocked, cleanP)
+		if realP, err := filepath.EvalSymlinks(cleanP); err == nil {
+			realP = filepath.Clean(realP)
+			if !sameHostPathFold(realP, cleanP, caseInsensitive) {
+				blocked = append(blocked, realP)
+			}
+		}
+	}
 	if lingerHome := strings.TrimSpace(os.Getenv("LINGER_HOME")); lingerHome != "" && filepath.IsAbs(lingerHome) {
-		blocked = append(blocked, filepath.Clean(lingerHome))
+		appendBlockedWithReal(lingerHome)
 	}
 	for _, extra := range opt.ProtectedPaths {
 		if extra != "" && filepath.IsAbs(extra) {
-			blocked = append(blocked, filepath.Clean(extra))
+			appendBlockedWithReal(extra)
 		}
 	}
 
@@ -373,19 +429,19 @@ func checkPolicyPath(candidate string, opt MountValidationOptions) error {
 			continue
 		}
 		cb := filepath.Clean(b)
-		if isPathWithinRoot(cb, cleaned) {
+		if isPathWithinRootFold(cb, cleaned, caseInsensitive) {
 			// Allow isolated test temp directories located under a protected directory.
 			if opt.HomeDir == "" && cleanTemp != "" &&
-				!sameHostPath(cb, cleaned) &&
-				isPathWithinRoot(cb, cleanTemp) &&
-				isPathWithinRoot(cleanTemp, cleaned) {
+				!sameHostPathFold(cb, cleaned, caseInsensitive) &&
+				isPathWithinRootFold(cb, cleanTemp, caseInsensitive) &&
+				isPathWithinRootFold(cleanTemp, cleaned, caseInsensitive) {
 				continue
 			}
 			return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive system or credential directory as a vault.", http.StatusForbidden)
 		}
 		// Reject ancestor directories that enclose a protected system or credential subtree
 		// (for example /Users, /home, C:\Users, /var, /private).
-		if isPathWithinRoot(cleaned, cb) {
+		if isPathWithinRootFold(cleaned, cb, caseInsensitive) {
 			return newVaultError(ErrCodeSensitivePath, "Refusing to mount an ancestor directory containing sensitive system or credential paths as a vault.", http.StatusForbidden)
 		}
 	}

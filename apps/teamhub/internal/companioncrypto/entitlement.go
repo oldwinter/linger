@@ -2,8 +2,8 @@ package companioncrypto
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,29 +110,30 @@ func (e EntitlementEvaluation) HasFeature(feature string) bool {
 	}
 }
 
-// officialPublicKeySeeds builds deterministic, mathematically valid Ed25519
-// placeholder public keys for the built-in multi-kid official key ring.
-// Production releases substitute official signing keys while supporting zero-
-// downtime multi-kid rotation.
+// Embedded offline-generated Ed25519 official verification public keys (32 raw
+// bytes each, hex encoded). No signing seeds or private keys ever exist in the
+// repository; production releases rotate official signing keys across multiple
+// key IDs offline.
+const (
+	officialPublicKeyV1Hex = "79e1194cd724ed28a8bf12175a19555cc3c60164a81545546ea51a7e813a8b01"
+	officialPublicKeyV2Hex = "1c07b92e2192c7a3c53fbe5344a679276166a675146d61b77453866f4ea3b0b0"
+)
+
 var officialPublicKeys = buildOfficialPublicKeys()
 
+func mustDecodeOfficialPublicKey(rawHex string) ed25519.PublicKey {
+	raw, err := hex.DecodeString(rawHex)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		panic("companioncrypto: invalid embedded official Ed25519 public key")
+	}
+	return ed25519.PublicKey(raw)
+}
+
 func buildOfficialPublicKeys() map[string]ed25519.PublicKey {
-	anchors := []struct {
-		kid   string
-		label string
-	}{
-		{"lingerx-prod-2026-v1", "lingerx-companion-official-key-anchor-2026-v1"},
-		{"lingerx-prod-2026-v2", "lingerx-companion-official-key-anchor-2026-v2"},
+	return map[string]ed25519.PublicKey{
+		"lingerx-prod-2026-v1": mustDecodeOfficialPublicKey(officialPublicKeyV1Hex),
+		"lingerx-prod-2026-v2": mustDecodeOfficialPublicKey(officialPublicKeyV2Hex),
 	}
-	keys := make(map[string]ed25519.PublicKey, len(anchors))
-	for _, a := range anchors {
-		seed := sha256.Sum256([]byte(a.label))
-		priv := ed25519.NewKeyFromSeed(seed[:])
-		pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-		copy(pub, priv.Public().(ed25519.PublicKey))
-		keys[a.kid] = pub
-	}
-	return keys
 }
 
 // DefaultOfficialPublicKeys returns a defensive copy of the built-in multi-kid

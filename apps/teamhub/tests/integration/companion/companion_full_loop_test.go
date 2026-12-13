@@ -287,18 +287,14 @@ func TestE2E_1_OfflineEd25519EntitlementAllStatesAndRedeemAntiDoubleSpend(t *tes
 	curTime := time.Unix(proClaims.IssuedAt+30, 0).UTC()
 	noNet := &failOnDialTransport{}
 	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x11), companionclient.Options{
-		HTTPTransport: noNet,
+		HTTPTransport:        noNet,
+		EnvEntitlementPubKey: cloudKid + ":" + cloudPubB64,
 		Clock: func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
 			return curTime
 		},
 	})
-	if _, err := svc.UpdateConfig(ctx, "ten_e2e", "acct_e2e", companionclient.UpdateConfigInput{
-		CustomEntitlementPublicKey: strPtr(cloudKid + ":" + cloudPubB64),
-	}); err != nil {
-		t.Fatalf("UpdateConfig public key: %v", err)
-	}
 	if _, err := svc.RedeemEntitlement(ctx, "ten_e2e", "acct_e2e", "", proToken); err != nil {
 		t.Fatalf("offline RedeemEntitlement activation: %v", err)
 	}
@@ -963,11 +959,12 @@ func TestE2E_5_PublicGardenSecretScan422PublishCSPCustomDomainDNSTXTAndUnpublish
 	// Mint a companion_pro voucher via CLI so Public Garden hosting + custom domain quotas are unlocked.
 	proCodes := cloudProc.runRedeemCreate(t, companioncrypto.PlanCompanionPro, 30, 1, 1)
 
-	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x51), companionclient.Options{})
+	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x51), companionclient.Options{
+		EnvEntitlementPubKey: kid + ":" + pubB64,
+	})
 	if _, err := svc.UpdateConfig(ctx, "ten_e2e", "acct_g", companionclient.UpdateConfigInput{
-		EndpointURL:                strPtr(proxy.URL()),
-		Mode:                       strPtr(companionclient.ModeOfficial),
-		CustomEntitlementPublicKey: strPtr(kid + ":" + pubB64),
+		EndpointURL: strPtr(proxy.URL()),
+		Mode:        strPtr(companionclient.ModeOfficial),
 	}); err != nil {
 		t.Fatalf("UpdateConfig garden: %v", err)
 	}

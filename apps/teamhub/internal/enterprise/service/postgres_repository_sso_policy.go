@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -217,7 +219,15 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		return AuthSessionResult{}, err
 	}
 
-	var existingMember *Member
+	if !params.EmailVerified {
+		return AuthSessionResult{}, ErrEmailNotVerified
+	}
+
+	var (
+		existingMember         *Member
+		matchedBySubject       bool
+		existingAccountByEmail bool
+	)
 	if row, err := q.GetEnterpriseMembershipBySSOSubject(ctx, store.GetEnterpriseMembershipBySSOSubjectParams{
 		OrgID:         params.OrgID,
 		SsoProviderID: toPGText(params.ProviderID),
@@ -230,6 +240,7 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 			row.OffboardedByAccountID, row.OffboardReason, row.CreatedAt, row.UpdatedAt,
 		)
 		existingMember = &m
+		matchedBySubject = true
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return AuthSessionResult{}, mapPGError(err)
 	}
@@ -237,6 +248,7 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 	email := normalizeEmail(params.Email)
 	if existingMember == nil && email != "" {
 		if acc, err := q.GetAccountByEmail(ctx, email); err == nil {
+			existingAccountByEmail = true
 			if row, mErr := q.GetEnterpriseMembershipByOrgAndAccount(ctx, store.GetEnterpriseMembershipByOrgAndAccountParams{
 				OrgID:     params.OrgID,
 				AccountID: acc.ID,
@@ -272,6 +284,14 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		case MemberStatusSuspended:
 			return AuthSessionResult{}, ErrMemberSuspended
 		}
+		if !matchedBySubject {
+			if strings.TrimSpace(existingMember.SSOSubject) != "" || strings.TrimSpace(existingMember.SSOProviderID) != "" {
+				return AuthSessionResult{}, fmt.Errorf("%w: account is already bound to a different SSO subject", ErrSSOAccountLinkDenied)
+			}
+			if isPrivilegedEnterpriseRole(existingMember.Role) {
+				return AuthSessionResult{}, fmt.Errorf("%w: privileged role %q cannot be auto-linked by SSO email", ErrSSOAccountLinkDenied, existingMember.Role)
+			}
+		}
 		accountID = existingMember.AccountID
 		actorID = existingMember.ActorID
 		accountEmail = existingMember.Email
@@ -299,6 +319,9 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 			return AuthSessionResult{}, err
 		}
 	} else {
+		if existingAccountByEmail {
+			return AuthSessionResult{}, fmt.Errorf("%w: pre-existing local account cannot be claimed via SSO JIT", ErrSSOAccountLinkDenied)
+		}
 		if !params.JITProvisioningEnabled {
 			return AuthSessionResult{}, ErrJITDisabled
 		}

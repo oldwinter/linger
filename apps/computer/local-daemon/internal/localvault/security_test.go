@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -202,5 +203,70 @@ func TestSecuritySymlinkEscapeTraversalAndReadOnlyContract(t *testing.T) {
 			Content:      "symlink overwrite attempt",
 		}, nil)
 		assertVaultErrCode(t, symWriteErr, ErrCodeSymlinkEscape)
+	}
+}
+
+func TestSecurityCaseInsensitiveMountRootBlocking(t *testing.T) {
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "fakehome")
+	for _, sub := range []string{
+		".ssh",
+		".aws",
+		"Library/Keychains",
+		"Library/Application Support/LingerX",
+		"NotesVault",
+	} {
+		if err := os.MkdirAll(filepath.Join(fakeHome, filepath.FromSlash(sub)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := MountValidationOptions{HomeDir: fakeHome}
+
+	uppercaseBlocked := []struct {
+		name string
+		path string
+	}{
+		{"uppercase_.SSH", filepath.Join(fakeHome, ".SSH")},
+		{"uppercase_.AWS", filepath.Join(fakeHome, ".AWS")},
+		{"uppercase_KEYCHAINS", filepath.Join(fakeHome, "Library", "KEYCHAINS")},
+		{"uppercase_LINGERX", filepath.Join(fakeHome, "Library", "Application Support", "LINGERX")},
+		{"uppercase_HOME", filepath.Join(base, "FAKEHOME")},
+		{"uppercase_LIBRARY_CONTAINER", filepath.Join(fakeHome, "LIBRARY")},
+		{"uppercase_SUB_KEYCHAIN", filepath.Join(fakeHome, "LIBRARY", "KEYCHAINS", "sub")},
+	}
+
+	// Always verify case-folding policy enforcement on all platforms (including Linux CI).
+	for _, tc := range uppercaseBlocked {
+		t.Run("policy_fold/"+tc.name, func(t *testing.T) {
+			err := checkPolicyPathWithCaseFold(tc.path, opts, true)
+			assertVaultErrCode(t, err, ErrCodeSensitivePath)
+		})
+	}
+
+	// Ensure ordinary sibling vault inside fakehome is still allowed under case folding.
+	if err := checkPolicyPathWithCaseFold(filepath.Join(fakeHome, "NotesVault"), opts, true); err != nil {
+		t.Fatalf("legitimate vault rejected by case-folded policy: %v", err)
+	}
+	if isPathWithinRootFold("/Users/alice/.ssh", "/Users/alice/.ssh-notes", true) {
+		t.Fatal("prefix boundary violation: .ssh-notes must not match .ssh")
+	}
+
+	// End-to-end ValidateMountRoot verification on macOS/Windows case-insensitive filesystems.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		for _, tc := range uppercaseBlocked[:6] {
+			t.Run("validate_mount_root/"+tc.name, func(t *testing.T) {
+				if _, err := ValidateMountRoot(tc.path, opts); err == nil {
+					t.Fatalf("ValidateMountRoot(%q) unexpectedly allowed uppercase sensitive path", tc.path)
+				} else {
+					assertVaultErrCode(t, err, ErrCodeSensitivePath)
+				}
+			})
+		}
+		// Legitimate vault with mixed case still mounts cleanly.
+		if resolved, err := ValidateMountRoot(filepath.Join(fakeHome, "NotesVault"), opts); err != nil {
+			t.Fatalf("ValidateMountRoot(NotesVault): %v", err)
+		} else if !strings.HasSuffix(strings.ToLower(resolved), "notesvault") {
+			t.Fatalf("unexpected resolved vault path: %q", resolved)
+		}
 	}
 }

@@ -59,6 +59,11 @@ var (
 	ErrOIDCCookieMismatch = errors.New("OIDC browser binding cookie mismatch")
 	// ErrEmailDomainNotAllowed reports an SSO identity whose email domain is not permitted.
 	ErrEmailDomainNotAllowed = errors.New("email domain is not allowed by SSO provider")
+	// ErrEmailNotVerified reports an OIDC ID token whose email_verified claim is not true.
+	ErrEmailNotVerified = errors.New("OIDC identity email is not verified")
+	// ErrSSOAccountLinkDenied reports an attempt to silently rebind an existing
+	// SSO subject or auto-link a privileged/pre-existing local account by email.
+	ErrSSOAccountLinkDenied = errors.New("existing account cannot be linked automatically by SSO email")
 	// ErrJITDisabled reports an unknown SSO user blocked because JIT provisioning is off.
 	ErrJITDisabled = errors.New("just-in-time provisioning is disabled for this SSO provider")
 	// ErrModelNotAllowed reports an inference request for a model disallowed by token or quota policy.

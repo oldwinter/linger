@@ -467,3 +467,68 @@ func TestProperty_EnterpriseEgressNeverPermitsPublicOrIMDSInStrictAirgap(t *test
 		}
 	})
 }
+
+func TestEnterprisePolicyDNSResolutionEnforcesDisallowLoopbackAndAllowedPrivateCIDRs(t *testing.T) {
+	t.Parallel()
+
+	// 1. strict_airgap with DisallowLoopback=true must reject DNS resolution to 127.0.0.1 / ::1 both in filter and live dial.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("SHOULD_NOT_CONNECT"))
+	}))
+	defer srv.Close()
+	srvAP := netip.MustParseAddrPort(srv.Listener.Addr().String())
+
+	strictNoLoop, err := CompileEnterpriseEgressPolicy(EnterpriseEgressPolicy{
+		Mode:                       EnterpriseNetworkStrictAirgap,
+		RegisteredPrivateEndpoints: []string{"pool.corp.local"},
+		DisallowLoopback:           true,
+		LookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{srvAP.Addr()}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile strictNoLoop: %v", err)
+	}
+	if _, err := strictNoLoop.FilterResolvedAddrs("pool.corp.local", []netip.Addr{netip.MustParseAddr("127.0.0.1")}); !errors.Is(err, ErrEnterpriseEgressBlocked) {
+		t.Fatalf("strict_airgap DisallowLoopback=true allowed 127.0.0.1: err=%v", err)
+	}
+	if _, err := strictNoLoop.FilterResolvedAddrs("pool.corp.local", []netip.Addr{netip.MustParseAddr("::1")}); !errors.Is(err, ErrEnterpriseEgressBlocked) {
+		t.Fatalf("strict_airgap DisallowLoopback=true allowed ::1: err=%v", err)
+	}
+	client := strictNoLoop.NewHTTPClient(EnterpriseClientOptions{Timeout: 5 * time.Second})
+	if resp, err := client.Get("http://pool.corp.local:" + srv.Listener.Addr().String()[len(srvAP.Addr().String())+1:] + "/v1/models"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("strict_airgap live dial succeeded to 127.0.0.1 despite DisallowLoopback=true")
+	} else if !errors.Is(err, ErrEnterpriseEgressBlocked) {
+		t.Fatalf("strict_airgap live dial err=%v, want ErrEnterpriseEgressBlocked", err)
+	}
+
+	// 2. lan_allowlist with AllowedPrivateCIDRs=[10.20.0.0/16] and DisallowLoopback=true must reject
+	// out-of-CIDR private IPs (192.168.99.5) and loopback (127.0.0.1), while permitting 10.20.1.5.
+	lanPolicy, err := CompileEnterpriseEgressPolicy(EnterpriseEgressPolicy{
+		Mode:                EnterpriseNetworkLANAllowlist,
+		AllowedDomains:      []string{"pool.corp.local"},
+		AllowedPrivateCIDRs: []string{"10.20.0.0/16"},
+		DisallowLoopback:    true,
+	})
+	if err != nil {
+		t.Fatalf("compile lanPolicy: %v", err)
+	}
+	if got, err := lanPolicy.FilterResolvedAddrs("pool.corp.local", []netip.Addr{
+		netip.MustParseAddr("192.168.99.5"),
+		netip.MustParseAddr("127.0.0.1"),
+	}); !errors.Is(err, ErrEnterpriseEgressBlocked) {
+		t.Fatalf("lan_allowlist allowed out-of-CIDR/loopback addrs %v (err=%v), want ErrEnterpriseEgressBlocked", got, err)
+	}
+	if got, err := lanPolicy.FilterResolvedAddrs("pool.corp.local", []netip.Addr{
+		netip.MustParseAddr("192.168.99.5"),
+		netip.MustParseAddr("10.20.1.5"),
+	}); !errors.Is(err, ErrEnterpriseEgressBlocked) {
+		t.Fatalf("lan_allowlist mixed out-of-CIDR/in-CIDR allowed %v (err=%v), want fail-closed ErrEnterpriseEgressBlocked", got, err)
+	}
+	if got, err := lanPolicy.FilterResolvedAddrs("pool.corp.local", []netip.Addr{
+		netip.MustParseAddr("10.20.1.5"),
+	}); err != nil || len(got) != 1 || got[0] != netip.MustParseAddr("10.20.1.5") {
+		t.Fatalf("lan_allowlist valid in-CIDR IP = (%v, %v), want [10.20.1.5]", got, err)
+	}
+}

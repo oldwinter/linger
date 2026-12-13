@@ -341,3 +341,38 @@ func TestOfflineEd25519EntitlementFiveStatesAndKeyRotation(t *testing.T) {
 		t.Fatalf("unknown kid err = %v, want ErrUnknownEntitlementKey", err)
 	}
 }
+
+func TestOfficialEntitlementKeysRejectLegacySeedDerivedForgery(t *testing.T) {
+	t.Parallel()
+	verifier := NewEntitlementVerifier()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		kid   string
+		label string
+	}{
+		{"lingerx-prod-2026-v1", "lingerx-companion-official-key-anchor-2026-v1"},
+		{"lingerx-prod-2026-v2", "lingerx-companion-official-key-anchor-2026-v2"},
+	} {
+		seed := sha256.Sum256([]byte(tc.label))
+		forgedPriv := ed25519.NewKeyFromSeed(seed[:])
+		tok, err := SignEntitlement(EntitlementClaims{
+			Version:    1,
+			KeyID:      tc.kid,
+			Issuer:     "lingerx-companion-cloud",
+			Subject:    "attacker",
+			Plan:       PlanCompanionPro,
+			Features:   []string{FeatureE2EESync, FeatureZeroConfigRelay, FeaturePublicGardenHost, FeatureCustomDomain},
+			IssuedAt:   now.Add(-time.Hour).Unix(),
+			ExpiresAt:  time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC).Unix(),
+			GraceUntil: time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC).Unix(),
+			TokenID:    "forged-" + tc.kid,
+		}, forgedPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifier.Evaluate(tok, false, now); !errors.Is(err, ErrInvalidEntitlementSignature) {
+			t.Fatalf("official verifier accepted forged %s token: err=%v, want ErrInvalidEntitlementSignature", tc.kid, err)
+		}
+	}
+}

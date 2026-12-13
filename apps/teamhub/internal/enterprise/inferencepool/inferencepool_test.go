@@ -976,3 +976,45 @@ func TestIdleWeightedTieBreakingPrefersHigherWeight(t *testing.T) {
 		t.Fatalf("expected idle weighted pick to prefer z-primary (weight 200), got %+v", picked)
 	}
 }
+
+func TestSSRFBlocksZonedIPv6InInferencePool(t *testing.T) {
+	t.Parallel()
+
+	zonedCases := []struct {
+		addr    string
+		wantErr error
+	}{
+		{"fd00:ec2::254%en0", ErrIMDSBlocked},
+		{"fe80::1%en0", ErrIMDSBlocked},
+		{"::%lo0", ErrSSRFBlocked},
+		{"ff02::1%en0", ErrSSRFBlocked},
+		{"::1%lo0", ErrSSRFBlocked},
+	}
+	for _, tc := range zonedCases {
+		ip := netip.MustParseAddr(tc.addr)
+		if err := ValidateNodeIP(ip); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("ValidateNodeIP(%q) = %v, want %v", tc.addr, err, tc.wantErr)
+		}
+	}
+
+	if _, err := ValidateNodeURL("http://[fd00:ec2::254%25en0]/latest/meta-data/"); !errors.Is(err, ErrIMDSBlocked) {
+		t.Fatalf("ValidateNodeURL zoned IMDS = %v, want ErrIMDSBlocked", err)
+	}
+	if _, err := ValidateNodeURL("http://[::1%25lo0]:11434/v1/models"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("ValidateNodeURL zoned loopback = %v, want ErrSSRFBlocked", err)
+	}
+
+	// Live HTTP client must refuse zoned IPv6 dial.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("POOL_ZONED_DIAL_OK"))
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().String()[strings.LastIndex(srv.Listener.Addr().String(), ":")+1:]
+	client := newSafeNodeHTTPClient(5*time.Second, nil, nil)
+	if resp, err := client.Get("http://[::1%25lo0]:" + port + "/v1/models"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("newSafeNodeHTTPClient unexpectedly dialed zoned IPv6 with status=%d", resp.StatusCode)
+	} else if !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("newSafeNodeHTTPClient zoned IPv6 err=%v, want ErrSSRFBlocked", err)
+	}
+}

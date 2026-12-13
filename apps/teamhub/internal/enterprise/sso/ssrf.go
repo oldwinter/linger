@@ -117,6 +117,12 @@ func ValidateEndpointURL(rawURL string, policy SSRFPolicy) (*url.URL, error) {
 	if host == "" {
 		return nil, fmt.Errorf("%w: URL missing host", ErrInvalidConfig)
 	}
+	if strings.Contains(host, "%") {
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			return nil, ValidateIP(addr, policy)
+		}
+		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
+	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	if imdsHostnames[lowerHost] {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
@@ -135,6 +141,20 @@ func ValidateEndpointURL(rawURL string, policy SSRFPolicy) (*url.URL, error) {
 func ValidateIP(addr netip.Addr, policy SSRFPolicy) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid IP address", ErrSSRFBlocked)
+	}
+	if addr.Zone() != "" {
+		stripped := addr.WithZone("").Unmap()
+		for _, imds := range imdsExactAddrs {
+			if stripped == imds {
+				return fmt.Errorf("%w: %w: zoned address %s", ErrSSRFBlocked, ErrIMDSBlocked, addr)
+			}
+		}
+		for _, prefix := range linkLocalPrefixes {
+			if prefix.Contains(stripped) {
+				return fmt.Errorf("%w: %w: zoned link-local address %s", ErrSSRFBlocked, ErrIMDSBlocked, addr)
+			}
+		}
+		return fmt.Errorf("%w: zoned IP address %s is blocked", ErrSSRFBlocked, addr)
 	}
 	addr = addr.Unmap()
 	for _, imds := range imdsExactAddrs {
@@ -177,6 +197,12 @@ func (d *ssrfDialer) dialOIDC(ctx context.Context, network, addr string) (net.Co
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid OIDC dial target %q: %w", ErrSSRFBlocked, addr, err)
+	}
+	if strings.Contains(host, "%") {
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			return nil, ValidateIP(ip, d.policy)
+		}
+		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if imdsHostnames[lowerHost] {

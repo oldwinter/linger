@@ -397,13 +397,9 @@ func (s *Service) StartOIDCLogin(ctx context.Context, in StartOIDCLoginInput) (S
 		return StartOIDCLoginResult{}, fmt.Errorf("%w: %s", ErrModuleNotLicensed, license.ModuleSSO)
 	}
 
-	redirectURI := strings.TrimSpace(in.RedirectURI)
-	if redirectURI == "" {
-		base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicWebURL), "/")
-		if base == "" {
-			base = "http://127.0.0.1:8080"
-		}
-		redirectURI = base + "/v0/enterprise/sso/" + url.PathEscape(provider.Slug) + "/callback"
+	redirectURI, err := s.resolveOIDCRedirectURI(provider, in.RedirectURI)
+	if err != nil {
+		return StartOIDCLoginResult{}, err
 	}
 	postLoginPath := sanitizePostLoginPath(in.PostLoginPath)
 
@@ -564,6 +560,23 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 	if email == "" {
 		return AuthSessionResult{}, fmt.Errorf("%w: ID token missing email claim", ErrUnauthorized)
 	}
+	if !claims.EmailVerified {
+		s.RecordEventBestEffort(ctx, AppendAuditInput{
+			OrgID:      org.ID,
+			TenantID:   org.TenantID,
+			Category:   "auth",
+			Action:     "auth.sso_email_unverified",
+			Outcome:    "denied",
+			Severity:   "high",
+			Actor:      AuditActor{Email: email, ClientIP: in.ClientIP, UserAgent: in.UserAgent},
+			TargetType: "enterprise_sso_provider",
+			TargetID:   provider.ID,
+			Metadata: map[string]any{
+				"reason_code": "email_not_verified",
+			},
+		})
+		return AuthSessionResult{}, ErrEmailNotVerified
+	}
 	if !isEmailDomainAllowed(email, provider.AllowedEmailDomains) {
 		s.RecordEventBestEffort(ctx, AppendAuditInput{
 			OrgID:      org.ID,
@@ -614,6 +627,7 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 		ProviderID:             provider.ID,
 		Subject:                claims.Subject,
 		Email:                  email,
+		EmailVerified:          claims.EmailVerified,
 		DisplayName:            displayName,
 		MappedRole:             mappedRole,
 		JITProvisioningEnabled: provider.JITProvisioningEnabled,
@@ -636,6 +650,22 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 		},
 	})
 	if err != nil {
+		if errors.Is(err, ErrSSOAccountLinkDenied) {
+			s.RecordEventBestEffort(ctx, AppendAuditInput{
+				OrgID:      org.ID,
+				TenantID:   org.TenantID,
+				Category:   "auth",
+				Action:     "auth.sso_account_link_denied",
+				Outcome:    "denied",
+				Severity:   "high",
+				Actor:      AuditActor{Email: email, ClientIP: in.ClientIP, UserAgent: in.UserAgent},
+				TargetType: "enterprise_sso_provider",
+				TargetID:   provider.ID,
+				Metadata: map[string]any{
+					"reason_code": "account_link_denied",
+				},
+			})
+		}
 		return AuthSessionResult{}, err
 	}
 	res.RawToken = rawSessionToken
@@ -781,4 +811,82 @@ func sanitizePostLoginPath(raw string) string {
 		return "/"
 	}
 	return trimmed
+}
+
+func (s *Service) resolveOIDCRedirectURI(provider SSOProvider, rawRedirectURI string) (string, error) {
+	baseRaw := strings.TrimRight(strings.TrimSpace(s.cfg.PublicWebURL), "/")
+	if baseRaw == "" {
+		baseRaw = "http://127.0.0.1:8080"
+	}
+	baseURL, err := url.Parse(baseRaw)
+	if err != nil || baseURL.Host == "" || (!strings.EqualFold(baseURL.Scheme, "http") && !strings.EqualFold(baseURL.Scheme, "https")) {
+		return "", fmt.Errorf("%w: invalid PublicWebURL configuration", ErrInvalidInput)
+	}
+	basePathPrefix := strings.TrimRight(baseURL.Path, "/")
+	canonicalOrigin := strings.ToLower(baseURL.Scheme) + "://" + baseURL.Host
+	defaultCallbackPath := basePathPrefix + "/v0/enterprise/sso/" + url.PathEscape(provider.Slug) + "/callback"
+
+	trimmed := strings.TrimSpace(rawRedirectURI)
+	if trimmed == "" {
+		return canonicalOrigin + defaultCallbackPath, nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n\\") {
+		return "", fmt.Errorf("%w: redirect_uri contains disallowed characters", ErrInvalidInput)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("%w: redirect_uri must be an absolute callback URL without credentials, query, or fragment", ErrInvalidInput)
+	}
+	if !sameURLOrigin(baseURL, parsed) {
+		return "", fmt.Errorf("%w: redirect_uri origin must match configured PublicWebURL", ErrInvalidInput)
+	}
+	allowedPaths := []string{
+		basePathPrefix + "/v0/enterprise/sso/" + url.PathEscape(provider.Slug) + "/callback",
+		basePathPrefix + "/v0/enterprise/sso/" + url.PathEscape(provider.ID) + "/callback",
+		basePathPrefix + "/v0/auth/sso/" + url.PathEscape(provider.Slug) + "/callback",
+		basePathPrefix + "/v0/auth/sso/" + url.PathEscape(provider.ID) + "/callback",
+	}
+	escapedPath := parsed.EscapedPath()
+	for _, allowed := range allowedPaths {
+		if escapedPath == allowed && parsed.Path == allowed {
+			return canonicalOrigin + allowed, nil
+		}
+	}
+	return "", fmt.Errorf("%w: redirect_uri path %q is not an allowed SSO callback path", ErrInvalidInput, parsed.Path)
+}
+
+func sameURLOrigin(expected, got *url.URL) bool {
+	if expected == nil || got == nil {
+		return false
+	}
+	if !strings.EqualFold(expected.Scheme, got.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(expected.Hostname(), got.Hostname()) {
+		return false
+	}
+	return effectiveURLPort(expected) == effectiveURLPort(got)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isPrivilegedEnterpriseRole(role string) bool {
+	switch role {
+	case RoleOwner, RoleAdmin, RoleSecurityAdmin:
+		return true
+	default:
+		return false
+	}
 }
