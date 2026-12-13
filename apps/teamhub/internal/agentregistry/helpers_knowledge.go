@@ -10,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -36,7 +35,7 @@ func (s *Service) ListHelperKnowledgeSources(
 	}
 	defer tx.Rollback(ctx)
 
-	_, _, err = checkVisibleHelper(ctx, queries, accountID, tenantID, actorID)
+	_, _, err = checkSponsorHelperRead(ctx, queries, accountID, tenantID, actorID)
 	if err != nil {
 		return httpapi.HelperKnowledgeSourceListResponse{}, err
 	}
@@ -90,27 +89,9 @@ func (s *Service) CreateHelperKnowledgeSource(
 		return idempotentReplay(record), nil
 	}
 
-	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: tenantID, AccountID: textValue(accountID),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return idempotency.Result{}, ErrHelperNotFound
-	}
+	caller, _, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, false)
 	if err != nil {
 		return idempotency.Result{}, err
-	}
-	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return idempotency.Result{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return idempotency.Result{}, err
-	}
-	if reg.CreatedByActorID != caller.ID {
-		return idempotency.Result{}, collaboration.ErrAgentSponsorRequired
-	}
-	if reg.Status != "active" {
-		return idempotency.Result{}, ErrAgentUpdateUnavailable
 	}
 
 	provenance := strings.TrimSpace(optionalString(request.ProvenanceLabel))
@@ -228,27 +209,8 @@ func (s *Service) DeleteHelperKnowledgeSource(
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
 
-	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: tenantID, AccountID: textValue(accountID),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrHelperNotFound
-	}
-	if err != nil {
+	if _, _, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, false); err != nil {
 		return err
-	}
-	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return ErrHelperNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if reg.CreatedByActorID != caller.ID {
-		return collaboration.ErrAgentSponsorRequired
-	}
-	if reg.Status != "active" {
-		return ErrAgentUpdateUnavailable
 	}
 	deleted, err := queries.DeleteAgentKnowledgeSource(ctx, store.DeleteAgentKnowledgeSourceParams{
 		ID: sourceID, TenantID: tenantID, AgentActorID: actorID,

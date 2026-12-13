@@ -108,6 +108,9 @@ func (s *Service) PutAccessGrantForHuman(ctx context.Context, accountID, workIte
 	if actors[targetActorID].Kind != "agent" {
 		return Result[AccessGrant]{}, ErrInvalid
 	}
+	if err := requireActiveAgent(ctx, command.queries, command.item.TenantID, targetActorID); err != nil {
+		return Result[AccessGrant]{}, err
+	}
 	record, err := command.queries.GetWorkItemAccessGrant(ctx, store.GetWorkItemAccessGrantParams{WorkItemID: workItemID, ActorID: targetActorID})
 	created := false
 	if errors.Is(err, pgx.ErrNoRows) {

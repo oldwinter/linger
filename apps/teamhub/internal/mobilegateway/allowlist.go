@@ -46,6 +46,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/rooms/:/events"},
 	{"GET", "/v0/rooms/:/members"},
 	{"PUT", "/v0/rooms/:/members/:"},
+	{"DELETE", "/v0/rooms/:/members/:"},
 	{"PUT", "/v0/rooms/:/participation"},
 	{"GET", "/v0/rooms/:/messages"},
 	{"GET", "/v0/rooms/:/messages/:"},

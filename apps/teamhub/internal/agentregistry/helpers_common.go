@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -197,14 +198,49 @@ func (s *Service) createGoal(
 	return s.workItems.CreateForHuman(ctx, accountID, tenantID, idemKey, input)
 }
 
-func checkVisibleHelper(
+func requireSponsorHelperInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID string,
+	tenantID string,
+	actorID string,
+	allowArchived bool,
+) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
+	callerParams := store.GetHumanActorParams{
+		TenantID:  tenantID,
+		AccountID: textValue(accountID),
+	}
+	caller, err := queries.GetHumanActor(ctx, callerParams)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
+	}
+	if err != nil {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
+	}
+	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
+	}
+	if err != nil {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
+	}
+	if reg.CreatedByActorID != caller.ID {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, collaboration.ErrAgentSponsorRequired
+	}
+	if !allowArchived && reg.Status != "active" {
+		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrAgentUpdateUnavailable
+	}
+	return caller, reg, nil
+}
+
+func checkSponsorHelperRead(
 	ctx context.Context,
 	queries *store.Queries,
 	accountID string,
 	tenantID string,
 	actorID string,
 ) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
-	return resolveVisibleHelperForRead(ctx, queries, accountID, tenantID, actorID)
+	return requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, true)
 }
 
 func helperPurposeText(value pgtype.Text) (string, bool) {

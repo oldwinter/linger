@@ -7,7 +7,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -49,7 +48,7 @@ func (s *Service) GetHelperOverview(
 	}
 	defer tx.Rollback(ctx)
 
-	caller, reg, err := resolveVisibleHelperForRead(ctx, queries, accountID, tenantID, actorID)
+	caller, reg, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, true)
 	if err != nil {
 		return HelperOverviewResult{}, err
 	}
@@ -220,8 +219,9 @@ func (s *Service) CompleteHelperGoal(
 		}
 	}
 
-	// Verify Sponsor authority and confirm the Work Item belongs to this Helper.
-	caller, reg, err := s.requireSponsorHelper(ctx, accountID, tenantID, actorID, true)
+	// Verify Sponsor authority on an active Helper and confirm the Work Item
+	// belongs to this Helper. Archived Helpers cannot complete goals.
+	caller, reg, err := requireSponsorHelperInTx(ctx, s.queries, accountID, tenantID, actorID, false)
 	if err != nil {
 		return CompleteHelperGoalResult{}, err
 	}
@@ -316,87 +316,6 @@ func (s *Service) CompleteHelperGoal(
 		WorkItem:                item,
 		SuggestedHandoffTargets: targets,
 	}, nil
-}
-
-func resolveVisibleHelperForRead(
-	ctx context.Context,
-	queries *store.Queries,
-	accountID, tenantID, actorID string,
-) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
-	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: tenantID, AccountID: textValue(accountID),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
-	}
-	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
-	}
-	if reg.Status == "archived" {
-		if reg.CreatedByActorID != caller.ID {
-			return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-		}
-		return caller, reg, nil
-	}
-	if reg.CreatedByActorID == caller.ID || reg.VisibilityScope == "workspace" {
-		return caller, reg, nil
-	}
-	// Check whether caller shares an active Room with the Agent.
-	shared, err := queries.ListAgentSharedRoomsForArchive(ctx, store.ListAgentSharedRoomsForArchiveParams{
-		TenantID: tenantID, AgentActorID: actorID,
-	})
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
-	}
-	for _, room := range shared {
-		isMember, memberErr := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
-			RoomID: room.RoomID, TenantID: tenantID, ActorID: caller.ID,
-		})
-		if memberErr != nil {
-			return store.Actor{}, store.GetAgentRegistrationByActorRow{}, memberErr
-		}
-		if isMember {
-			return caller, reg, nil
-		}
-	}
-	return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-}
-
-func (s *Service) requireSponsorHelper(
-	ctx context.Context,
-	accountID, tenantID, actorID string,
-	allowArchived bool,
-) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
-	caller, err := s.queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: tenantID, AccountID: textValue(accountID),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
-	}
-	reg, err := loadAgentRegistrationRow(ctx, s.queries, tenantID, actorID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
-	}
-	if reg.CreatedByActorID != caller.ID {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, collaboration.ErrAgentSponsorRequired
-	}
-	if !allowArchived && reg.Status != "active" {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrAgentUpdateUnavailable
-	}
-	return caller, reg, nil
 }
 
 func helperReferenceFromCandidate(row store.ListHelperCandidateTargetsByPurposeRow) httpapi.HelperReference {

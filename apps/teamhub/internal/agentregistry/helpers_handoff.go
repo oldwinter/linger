@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -436,7 +435,7 @@ func (s *Service) ListHelperHandoffs(
 	}
 	defer tx.Rollback(ctx)
 
-	_, _, err = checkVisibleHelper(ctx, queries, accountID, tenantID, actorID)
+	_, _, err = checkSponsorHelperRead(ctx, queries, accountID, tenantID, actorID)
 	if err != nil {
 		return httpapi.HelperHandoffListResponse{}, err
 	}
@@ -719,27 +718,9 @@ func loadSponsorHelperInTx(
 	accountID, tenantID, actorID string,
 	allowArchived bool,
 ) (store.Actor, store.GetAgentRegistrationByActorRow, store.Actor, error) {
-	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: tenantID, AccountID: textValue(accountID),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, ErrHelperNotFound
-	}
+	caller, reg, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, allowArchived)
 	if err != nil {
 		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, err
-	}
-	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, ErrHelperNotFound
-	}
-	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, err
-	}
-	if reg.CreatedByActorID != caller.ID {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, collaboration.ErrAgentSponsorRequired
-	}
-	if !allowArchived && reg.Status != "active" {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, ErrAgentUpdateUnavailable
 	}
 	actor, err := loadTenantActorByID(ctx, queries, tenantID, actorID)
 	if err != nil {
