@@ -64,6 +64,24 @@ type LocalModels struct {
 type Desktop struct {
 	TeamHubCLIDirectory string
 	CuaSocket           string
+	// CuaDaemonHosted asks the macOS Daemon to own and supervise the signed
+	// embedded `cua-driver` child itself (instead of Electron holding its
+	// liveness stdin pipe), keeping Computer Use alive across Desktop updates.
+	CuaDaemonHosted bool
+}
+
+// EmbeddedCua reports whether embedded Computer Use hosting is active, either
+// via an Electron-provided socket or directly hosted by the detached Daemon.
+func (d *Desktop) EmbeddedCua() bool {
+	return d != nil && (d.CuaSocket != "" || d.CuaDaemonHosted)
+}
+
+// CuaSocketPath returns the Desktop-owned CUA socket path, or empty when unset.
+func (d *Desktop) CuaSocketPath() string {
+	if d == nil {
+		return ""
+	}
+	return d.CuaSocket
 }
 
 // Owner is one tenant owner scope named by the Gateway credential.
@@ -109,6 +127,7 @@ type encodedLocalModels struct {
 type encodedDesktop struct {
 	TeamHubCLIDirectory string `json:"teamhub_cli_directory,omitempty"`
 	CuaSocket           string `json:"cua_socket,omitempty"`
+	CuaDaemonHosted     bool   `json:"cua_daemon_hosted,omitempty"`
 }
 
 type encodedCodex struct {
@@ -157,6 +176,13 @@ func Load(path string, environment map[string]string) (Config, error) {
 			return Config{}, errors.New("Computer Desktop TeamHub CLI path is invalid")
 		}
 		socket := value.Desktop.CuaSocket
+		daemonHosted := value.Desktop.CuaDaemonHosted
+		if socket != "" && daemonHosted {
+			return Config{}, errors.New("desktop.cua_socket and desktop.cua_daemon_hosted cannot both be set")
+		}
+		if daemonHosted && runtime.GOOS != "darwin" {
+			return Config{}, errors.New("desktop.cua_daemon_hosted requires macOS")
+		}
 		if socket != "" {
 			if runtime.GOOS != "darwin" {
 				return Config{}, errors.New("desktop.cua_socket requires macOS")
@@ -166,7 +192,11 @@ func Load(path string, environment map[string]string) (Config, error) {
 				return Config{}, errors.New("desktop.cua_socket must be a clean absolute Unix socket path of at most 103 bytes")
 			}
 		}
-		desktop = &Desktop{TeamHubCLIDirectory: value.Desktop.TeamHubCLIDirectory, CuaSocket: socket}
+		desktop = &Desktop{
+			TeamHubCLIDirectory: value.Desktop.TeamHubCLIDirectory,
+			CuaSocket:           socket,
+			CuaDaemonHosted:     daemonHosted,
+		}
 	}
 	var localModels *LocalModels
 	if value.LocalModels != nil {

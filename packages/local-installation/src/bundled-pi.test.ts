@@ -160,6 +160,57 @@ describe("resolveBundledPi", () => {
     }
   });
 
+  it("resolves staged store/runtime/computer-tools with isolated toolsNodePath and updates stable symlink", async () => {
+    const home = await makeTempDir("linger-bundled-pi-staged-");
+    const stagedToolsRoot = path.join(
+      home,
+      "store",
+      "runtime",
+      "computer-tools",
+      "0123456789abcdef",
+    );
+    const isolatedNode = path.join(
+      home,
+      "desktop",
+      "node",
+      "v22.22.2",
+      "bin",
+      process.platform === "win32" ? "node.exe" : "node",
+    );
+    const { executable } = await stageBundledPiFixture(
+      stagedToolsRoot,
+      isolatedNode,
+      process.platform,
+      "1.5.4",
+    );
+
+    const resolvedExplicit = await resolveBundledPi({
+      computerToolsDir: stagedToolsRoot,
+      toolsNodePath: isolatedNode,
+    });
+    expect(resolvedExplicit).toEqual({
+      binDir: path.dirname(executable),
+      executable,
+      version: "1.5.4",
+    });
+
+    // Also resolves via LINGER_COMPUTER_TOOLS_DIR / LINGER_TOOLS_NODE_PATH env
+    // and via staged-home desktop/node fallback when toolsNodePath is omitted.
+    const resolvedFromEnv = await resolveBundledPi({
+      env: {
+        LINGER_COMPUTER_TOOLS_DIR: stagedToolsRoot,
+      },
+    });
+    expect(resolvedFromEnv?.executable).toBe(executable);
+
+    // ensureStableBundledPi points <home>/runtime/bundled-pi/bin/pi at staged path, not .app.
+    const stable = await ensureStableBundledPi(home, resolvedExplicit!);
+    expect(stable).toBeDefined();
+    if (process.platform !== "win32" && stable) {
+      expect(await readlink(stable.executable)).toBe(executable);
+    }
+  });
+
   it("resolves the dev Desktop layout", async () => {
     const root = await makeTempDir("linger-bundled-pi-dev-");
     const scriptPath = path.join(root, "dist", "installer", "installer.js");

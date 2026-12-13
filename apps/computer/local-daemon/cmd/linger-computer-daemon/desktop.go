@@ -31,32 +31,39 @@ const desktopPermissionTimeout = 10 * time.Second
 // answers permission requests.
 const desktopPermissionsFeature = "permissions.v1"
 
+// desktopBridgeProtocolVersion is the control-socket wire protocol version
+// advertised by this Daemon so newly launched Desktop shells can gate safe
+// live-reattach compatibility fail-closed across updates.
+const desktopBridgeProtocolVersion = 1
+
 // desktopIdentity identifies the running Daemon binary and computer instance so
 // a newly launched Desktop shell can verify compatibility and schedule an idle
 // binary rotation after an app update.
 type desktopIdentity struct {
-	PID            int
-	ExecutablePath string
-	BinarySHA256   string
-	AppVersion     string
-	DaemonVersion  string
-	ComputerID     string
+	PID                   int
+	ExecutablePath        string
+	BinarySHA256          string
+	AppVersion            string
+	DaemonVersion         string
+	ComputerID            string
+	BridgeProtocolVersion int
 }
 
 // desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout or the
 // Desktop control socket.
 type desktopStatus struct {
-	Type               string                      `json:"type"`
-	GatewayState       string                      `json:"gateway_state"`
-	ActiveOperations   int                         `json:"active_operations"`
-	ActiveModelInvokes int                         `json:"active_model_invokes"`
-	ComputerUseApps    []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
-	PID                int                         `json:"pid,omitempty"`
-	ExecutablePath     string                      `json:"executable_path,omitempty"`
-	BinarySHA256       string                      `json:"binary_sha256,omitempty"`
-	AppVersion         string                      `json:"app_version,omitempty"`
-	DaemonVersion      string                      `json:"daemon_version,omitempty"`
-	ComputerID         string                      `json:"computer_id,omitempty"`
+	Type                  string                      `json:"type"`
+	GatewayState          string                      `json:"gateway_state"`
+	ActiveOperations      int                         `json:"active_operations"`
+	ActiveModelInvokes    int                         `json:"active_model_invokes"`
+	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
+	PID                   int                         `json:"pid,omitempty"`
+	ExecutablePath        string                      `json:"executable_path,omitempty"`
+	BinarySHA256          string                      `json:"binary_sha256,omitempty"`
+	AppVersion            string                      `json:"app_version,omitempty"`
+	DaemonVersion         string                      `json:"daemon_version,omitempty"`
+	ComputerID            string                      `json:"computer_id,omitempty"`
+	BridgeProtocolVersion int                         `json:"bridge_protocol_version,omitempty"`
 }
 
 type desktopStatusSource interface {
@@ -64,6 +71,16 @@ type desktopStatusSource interface {
 	ActiveOperationCount() int
 	ActiveModelInvokeCount() int
 	ActiveComputerUseApps() []localtools.ComputerUseApp
+}
+
+// desktopDrainAck acknowledges a `drain_enter` command with the atomic live
+// workload snapshot observed immediately after engaging the drain fence.
+type desktopDrainAck struct {
+	Type               string `json:"type"`
+	ID                 string `json:"id"`
+	Draining           bool   `json:"draining"`
+	ActiveOperations   int    `json:"active_operations"`
+	ActiveModelInvokes int    `json:"active_model_invokes"`
 }
 
 // desktopPermissionRequest asks the Desktop app about its own permissions.
@@ -77,16 +94,17 @@ type desktopPermissionRequest struct {
 // desktopLine is any line the Desktop app writes to the Daemon's stdin or
 // Desktop control socket.
 type desktopLine struct {
-	Type        string                        `json:"type"`
-	AuthToken   string                        `json:"auth_token,omitempty"`
-	Features    []string                      `json:"features"`
-	ID          string                        `json:"id"`
-	OK          bool                          `json:"ok"`
-	Permissions []localtools.LingerPermission `json:"permissions"`
-	Error       string                        `json:"error"`
-	Reason      string                        `json:"reason"`
-	BundleID    string                        `json:"bundle_id"`
-	PID         int                           `json:"pid"`
+	Type                  string                        `json:"type"`
+	AuthToken             string                        `json:"auth_token,omitempty"`
+	BridgeProtocolVersion int                           `json:"bridge_protocol_version,omitempty"`
+	Features              []string                      `json:"features"`
+	ID                    string                        `json:"id"`
+	OK                    bool                          `json:"ok"`
+	Permissions           []localtools.LingerPermission `json:"permissions"`
+	Error                 string                        `json:"error"`
+	Reason                string                        `json:"reason"`
+	BundleID              string                        `json:"bundle_id"`
+	PID                   int                           `json:"pid"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -107,6 +125,7 @@ type desktopChannel struct {
 	onStopComputerUseApp func(bundleID string, pid int)
 	onStopAllComputerUse func()
 	onDrainEnter         func(reason string)
+	onDrainEnterSnapshot func(reason string) (bool, int, int)
 	onDrainExit          func()
 	onInterruptForUpdate func(reason string)
 }
@@ -193,11 +212,27 @@ func (c *desktopChannel) receive(line desktopLine) {
 			go cb()
 		}
 	case "drain_enter":
+		snapCb := c.onDrainEnterSnapshot
 		cb := c.onDrainEnter
 		reason := line.Reason
+		reqID := line.ID
 		c.mu.Unlock()
-		if cb != nil {
+		var draining bool
+		var activeOps, activeModelInvokes int
+		if snapCb != nil {
+			draining, activeOps, activeModelInvokes = snapCb(reason)
+		} else if cb != nil {
 			cb(reason)
+			draining = true
+		}
+		if reqID != "" {
+			_ = c.encode(desktopDrainAck{
+				Type:               "drain_ack",
+				ID:                 reqID,
+				Draining:           draining,
+				ActiveOperations:   activeOps,
+				ActiveModelInvokes: activeModelInvokes,
+			})
 		}
 	case "drain_exit":
 		cb := c.onDrainExit
@@ -264,12 +299,13 @@ func computeDesktopIdentity(executablePath, appVersion, daemonVersion, computerI
 		resolved = evaluated
 	}
 	return desktopIdentity{
-		PID:            os.Getpid(),
-		ExecutablePath: resolved,
-		BinarySHA256:   hashFileSHA256(resolved),
-		AppVersion:     appVersion,
-		DaemonVersion:  daemonVersion,
-		ComputerID:     computerID,
+		PID:                   os.Getpid(),
+		ExecutablePath:        resolved,
+		BinarySHA256:          hashFileSHA256(resolved),
+		AppVersion:            appVersion,
+		DaemonVersion:         daemonVersion,
+		ComputerID:            computerID,
+		BridgeProtocolVersion: desktopBridgeProtocolVersion,
 	}
 }
 
@@ -291,17 +327,18 @@ func hashFileSHA256(path string) string {
 
 func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) desktopStatus {
 	return desktopStatus{
-		Type:               "status",
-		GatewayState:       source.GatewayState(),
-		ActiveOperations:   source.ActiveOperationCount(),
-		ActiveModelInvokes: source.ActiveModelInvokeCount(),
-		ComputerUseApps:    source.ActiveComputerUseApps(),
-		PID:                identity.PID,
-		ExecutablePath:     identity.ExecutablePath,
-		BinarySHA256:       identity.BinarySHA256,
-		AppVersion:         identity.AppVersion,
-		DaemonVersion:      identity.DaemonVersion,
-		ComputerID:         identity.ComputerID,
+		Type:                  "status",
+		GatewayState:          source.GatewayState(),
+		ActiveOperations:      source.ActiveOperationCount(),
+		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
+		ComputerUseApps:       source.ActiveComputerUseApps(),
+		PID:                   identity.PID,
+		ExecutablePath:        identity.ExecutablePath,
+		BinarySHA256:          identity.BinarySHA256,
+		AppVersion:            identity.AppVersion,
+		DaemonVersion:         identity.DaemonVersion,
+		ComputerID:            identity.ComputerID,
+		BridgeProtocolVersion: identity.BridgeProtocolVersion,
 	}
 }
 
@@ -359,7 +396,8 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		a.BinarySHA256 != b.BinarySHA256 ||
 		a.AppVersion != b.AppVersion ||
 		a.DaemonVersion != b.DaemonVersion ||
-		a.ComputerID != b.ComputerID {
+		a.ComputerID != b.ComputerID ||
+		a.BridgeProtocolVersion != b.BridgeProtocolVersion {
 		return false
 	}
 	if len(a.ComputerUseApps) != len(b.ComputerUseApps) {
@@ -372,6 +410,51 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		}
 	}
 	return true
+}
+
+func wireDesktopBridgeHandlers(
+	bridge *desktopBridge,
+	channel *desktopChannel,
+	d interface {
+		StopComputerUseApp(bundleID string, pid int)
+		StopAllComputerUse()
+		BeginUpdateDrain(reason string) bool
+		EndUpdateDrain() bool
+	},
+	drainSnapshot func(reason string) (bool, int, int),
+	onInterrupt func(reason string),
+) {
+	if bridge != nil {
+		bridge.SetComputerUseHandlers(d.StopComputerUseApp, d.StopAllComputerUse)
+		bridge.SetUpdateDrainHandlers(
+			func(reason string) { _ = d.BeginUpdateDrain(reason) },
+			func() { _ = d.EndUpdateDrain() },
+			onInterrupt,
+		)
+		bridge.SetUpdateDrainSnapshotHandler(drainSnapshot)
+	} else if channel != nil {
+		channel.onStopComputerUseApp = d.StopComputerUseApp
+		channel.onStopAllComputerUse = d.StopAllComputerUse
+		channel.onDrainEnter = func(reason string) { _ = d.BeginUpdateDrain(reason) }
+		channel.onDrainEnterSnapshot = drainSnapshot
+		channel.onDrainExit = func() { _ = d.EndUpdateDrain() }
+		channel.onInterruptForUpdate = onInterrupt
+	}
+}
+
+func applyToolInstallationProviderEnv(base map[string]string, installation *localtools.Installation, goos string) (map[string]string, string, string) {
+	if installation == nil {
+		return base, "", ""
+	}
+	if installation.PowerShellPath != "" {
+		base = withBundledPowerShellPath(base, installation.PowerShellPath, goos)
+	}
+	toolsNodePath := ""
+	if installation.NodePath != "" && filepath.IsAbs(installation.NodePath) {
+		toolsNodePath = installation.NodePath
+		base["LINGER_TOOLS_NODE_PATH"] = toolsNodePath
+	}
+	return base, installation.GitBashPath, toolsNodePath
 }
 
 func networkSnapshot(line desktopLine) any {

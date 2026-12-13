@@ -102,6 +102,12 @@ const updateManifest = z.object({
   // Keyed by `${platform}-${arch}` (e.g. darwin-arm64) or
   // `${platform}-${arch}-archive` (e.g. win32-x64-archive).
   packages: z.record(SAFE_RECORD_KEY, updatePackage),
+  // Optional compatibility metadata for zero-interrupt shell restart gating.
+  // When `requiresCleanRestart` is true or protocol/backend floor is unmet,
+  // Updater fails closed and waits for active tasks instead of detaching.
+  requiresCleanRestart: z.boolean().optional(),
+  minCompatibleBridgeProtocol: z.number().int().nonnegative().optional(),
+  minCompatibleBackendVersion: z.string().regex(VERSION).optional(),
 });
 export type UpdateManifest = z.infer<typeof updateManifest>;
 
@@ -246,6 +252,9 @@ const appManifestV3 = z.object({
     .object({
       version: z.string().regex(VERSION),
       packages: z.record(SAFE_RECORD_KEY, shellPackageV3),
+      requiresCleanRestart: z.boolean().optional(),
+      minCompatibleBridgeProtocol: z.number().int().nonnegative().optional(),
+      minCompatibleBackendVersion: z.string().regex(VERSION).optional(),
     })
     .optional(),
   bundles: z.object({

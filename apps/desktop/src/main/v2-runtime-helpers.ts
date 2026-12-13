@@ -24,6 +24,7 @@ export interface LocalInstancePorts {
 export interface ResolveToolsNodePathOptions {
   readonly home: string;
   readonly releaseInfraNode?: string;
+  readonly stagedNodePath?: string;
   readonly resourcesPath?: string;
   readonly isPackaged?: boolean;
   readonly platform?: NodeJS.Platform;
@@ -71,15 +72,9 @@ export function resolveToolsNodePath(
     }
   }
 
-  if (options.resourcesPath) {
-    candidates.push(
-      path.join(options.resourcesPath, "runtime", "bin", nodeExe),
-    );
-    if (platform === "win32") {
-      candidates.push(path.join(options.resourcesPath, "runtime", nodeExe));
-    }
-  }
-
+  // Prefer the isolated `<home>/desktop/node/v<ver>/` copy before the
+  // in-bundle `resources/runtime/bin/node` so detached background daemons,
+  // bundled Pi, and teamhub-cli never hold handles inside `.app` or `<installDir>`.
   const desktopNodeRoot = path.join(options.home, "desktop", "node");
   const installedVersions = [...listDir(desktopNodeRoot)].sort((a, b) =>
     b.localeCompare(a, undefined, { numeric: true }),
@@ -91,10 +86,56 @@ export function resolveToolsNodePath(
     }
   }
 
+  // Next prefer a content-addressed staged Node binary under
+  // `<home>/store/runtime/node/<hash>/` so Thin Clients and fresh installs
+  // never hold handles inside `.app` or `<installDir>`.
+  if (options.stagedNodePath?.trim()) {
+    candidates.push(path.resolve(options.stagedNodePath.trim()));
+  }
+  const stagedNodeRoot = path.join(options.home, "store", "runtime", "node");
+  for (const entry of listDir(stagedNodeRoot)) {
+    if (entry.endsWith(".verified.json")) continue;
+    candidates.push(path.join(stagedNodeRoot, entry, nodeExe));
+    candidates.push(path.join(stagedNodeRoot, entry, "bin", nodeExe));
+  }
+
+  if (options.resourcesPath) {
+    candidates.push(
+      path.join(options.resourcesPath, "runtime", "bin", nodeExe),
+    );
+    if (platform === "win32") {
+      candidates.push(path.join(options.resourcesPath, "runtime", nodeExe));
+    }
+  }
+
   for (const candidate of candidates) {
     if (exists(candidate)) return candidate;
   }
   return undefined;
+}
+
+/**
+ * Resolves the isolated Node.js executable for `LINGER_CLI_NODE_PATH` (used by
+ * `linger-teamhub-launcher`). Prefers staged `<home>/infra/node` and
+ * `<home>/desktop/node` copies so background Agent tool invocations never depend
+ * on `LingerX` / `LingerX.exe` (`process.execPath`) during shell replacement.
+ * Falls back to `fallbackExecPath` only when no isolated Node exists on disk.
+ */
+export function resolveIsolatedCliNodePath(
+  options: ResolveToolsNodePathOptions & {
+    readonly fallbackExecPath?: string;
+  },
+): string | undefined {
+  const isolated = resolveToolsNodePath({
+    ...options,
+    resourcesPath: undefined,
+  });
+  if (isolated) return isolated;
+  if (options.resourcesPath) {
+    const bundled = resolveToolsNodePath(options);
+    if (bundled) return bundled;
+  }
+  return options.fallbackExecPath;
 }
 
 export interface ResolveColdStartDaemonLaunchOptions {
@@ -108,6 +149,7 @@ export interface ResolveColdStartDaemonLaunchOptions {
    * falls back to the newer Shell-bundled daemon.
    */
   readonly shellVersion?: string;
+  readonly stagedNodePath?: string;
   readonly resourcesPath?: string;
   readonly isPackaged?: boolean;
   readonly platform?: NodeJS.Platform;
@@ -147,18 +189,33 @@ export async function resolveColdStartDaemonLaunch(
     };
   }
 
-  const shellFallback: ColdStartDaemonLaunch = {
-    daemonPath: options.shellDaemonPath,
-    teamhubCliDirectory: options.shellTeamhubCliDirectory,
-    source: "shell",
-  };
-
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
   const daemonName =
     platform === "win32"
       ? "linger-computer-daemon.exe"
       : "linger-computer-daemon";
+
+  // Always resolve `toolsNodePath` even on `shellFallback` so a staged daemon
+  // under `<home>/store/runtime/daemon/<sha16>/` never crashes in
+  // `localtools.Installed()` trying to probe a nonexistent relative `runtime/bin/node`.
+  const shellToolsNodePath = resolveToolsNodePath({
+    home: options.home,
+    stagedNodePath: options.stagedNodePath,
+    resourcesPath: options.resourcesPath,
+    isPackaged: options.isPackaged,
+    platform,
+    env,
+    exists,
+    readdir: options.readdir,
+  });
+
+  const shellFallback: ColdStartDaemonLaunch = {
+    daemonPath: options.shellDaemonPath,
+    teamhubCliDirectory: options.shellTeamhubCliDirectory,
+    ...(shellToolsNodePath ? { toolsNodePath: shellToolsNodePath } : {}),
+    source: "shell",
+  };
 
   try {
     const pointer = await readJsonIfExists(
@@ -193,6 +250,7 @@ export async function resolveColdStartDaemonLaunch(
     const toolsNodePath = resolveToolsNodePath({
       home: options.home,
       releaseInfraNode: release.infra.node,
+      stagedNodePath: options.stagedNodePath,
       resourcesPath: options.resourcesPath,
       isPackaged: options.isPackaged,
       platform,

@@ -714,6 +714,29 @@ describe("BundledPiPrewarmer", () => {
       },
     });
   });
+
+  it("injects staged toolsNodePath as LINGER_TOOLS_NODE_PATH when provided (P2-4)", () => {
+    const child = new FakeChild();
+    const spawn = vi.fn<BundledPiSpawn>(() => child);
+    const { log } = createLog();
+    const stagedToolsDir =
+      "/home/user/.linger/store/runtime/computer-tools/abc";
+    const stagedNodePath = "/home/user/.linger/desktop/node/v22.22.2/bin/node";
+    const prewarmer = new BundledPiPrewarmer({
+      computerToolsDir: () => stagedToolsDir,
+      toolsNodePath: () => stagedNodePath,
+      platform: "darwin",
+      env: { PATH: "/usr/bin" },
+      log,
+      isRegularFile: () => true,
+      spawn,
+    });
+    prewarmer.prewarm("setup:byok");
+    expect(spawn).toHaveBeenCalledOnce();
+    const [command, , options] = spawn.mock.calls[0]!;
+    expect(command).toBe(`${stagedToolsDir}/bin/pi`);
+    expect(options.env?.LINGER_TOOLS_NODE_PATH).toBe(stagedNodePath);
+  });
 });
 
 describe("computePiCompactionThresholds (24 GB local soft compaction parity)", () => {

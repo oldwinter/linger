@@ -15,7 +15,7 @@
     <string name="helpers_more_actions_a11y">更多助手操作</string>
     <string name="helpers_offline_banner">离线模式 · 显示已同步助手，修改会在重连后处理。</string>
     <string name="helpers_empty_title">还没有助手</string>
-    <string name="helpers_empty_body">用一句话告诉 Linger 你想办什么，再选择它帮你的方式。</string>
+    <string name="helpers_empty_body">用一句话告诉 LingerX 你想办什么，再选择它帮你的方式。</string>
     <string name="helpers_empty_search_title">没有匹配的助手</string>
     <string name="helpers_empty_search_body">换个关键词试试，或查看下方的已归档记录。</string>
     <string name="helpers_error_load">暂时无法刷新助手</string>
@@ -112,7 +112,7 @@
     <string name="helpers_detail_collab_section">参与的协作对话</string>
     <string name="helpers_detail_remove_collab">移出协作</string>
     <string name="helpers_detail_recent_chat">最近对话</string>
-    <string name="helpers_detail_composer_placeholder">给 %1$s 发消息...</string>
+    <string name="helpers_detail_composer_placeholder">给 %1$s 发消息…</string>
     <string name="helpers_detail_composer_archived">已归档助手仅供只读查看</string>
     <string name="helpers_detail_send_a11y">发送消息</string>
     <string name="helpers_detail_queued_offline_toast">已暂存到本地离线队列，重连后同步</string>
