@@ -557,4 +557,47 @@ class WorkModelsTest {
         assertFalse(controller.state.value.routines.single().enabled)
         assertTrue(toasts.any { it.first == "Routine paused" && !it.second })
     }
+
+    @Test
+    fun `work controller uses automation fallback copy when routine mutations fail without message`() = runBlocking {
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto =
+                ActionResponseDto(ok = false, code = "FAILED", message = "")
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, err -> toasts.add(msg to err) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        val item = RoutineRecordDto(id = "rt_1", roomId = "room_1", name = "Digest", instruction = "Check", enabled = true, revision = 1L)
+
+        controller.saveRoutine(
+            draft = RoutineFormDraft(roomId = "room_1", name = "Digest", instruction = "Check"),
+            successToast = "Automation saved",
+        )
+        assertEquals("Could not save automation", controller.state.value.routineSaveError)
+
+        controller.toggleRoutineEnabled(item, enabled = false, successToast = "Automation paused")
+        assertEquals("Could not update automation", controller.state.value.routinesError)
+
+        controller.runRoutineNow(item, triggeredToast = "Triggered")
+        assertEquals("Could not trigger automation", controller.state.value.routinesError)
+
+        controller.deleteRoutine(item, deletedToast = "Automation deleted")
+        assertEquals("Could not delete automation", controller.state.value.routinesError)
+
+        assertEquals(
+            listOf(
+                "Could not save automation" to true,
+                "Could not update automation" to true,
+                "Could not trigger automation" to true,
+                "Could not delete automation" to true,
+            ),
+            toasts,
+        )
+    }
 }

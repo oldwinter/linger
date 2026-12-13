@@ -547,7 +547,7 @@ describe("TaskSidebar", () => {
     expect(fallback).toHaveTextContent("codex · computer_unavailable");
     expect(fallback).toHaveTextContent("Local Computer daemon offline");
     expect(fallback).toHaveTextContent("run-early-fail");
-    expect(fallback).toHaveTextContent("Scheduled Routine");
+    expect(fallback).toHaveTextContent("Scheduled Automation");
     expect(screen.queryByText("No activity yet")).toBeNull();
   });
 
@@ -1122,7 +1122,7 @@ describe("TaskSidebar", () => {
       within(launcher)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Tasks", "Files", "Routines", "Collaboration", "Terminals"]);
+    ).toEqual(["Tasks", "Files", "Automations", "Collaboration", "Terminals"]);
     expect(screen.queryByRole("button", { name: "Thread" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Room info" })).toBeNull();
     expect(screen.queryByText("Suggestion")).toBeNull();
@@ -1141,7 +1141,7 @@ describe("TaskSidebar", () => {
     expect(onCreate).toHaveBeenCalledWith("agentTasks");
     fireEvent.click(documents);
     expect(onCreate).toHaveBeenCalledWith("file");
-    fireEvent.click(screen.getByRole("button", { name: "Routines" }));
+    fireEvent.click(screen.getByRole("button", { name: "Automations" }));
     expect(onCreate).toHaveBeenCalledWith("routines");
     fireEvent.click(screen.getByRole("button", { name: "Collaboration" }));
     expect(onCreate).toHaveBeenCalledWith("collaboration");

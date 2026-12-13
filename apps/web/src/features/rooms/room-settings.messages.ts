@@ -25,10 +25,10 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   roomActions: "Room actions",
   archiveRoomTitle: "Archive Room",
   archiveRoomHint:
-    "Moves this Room into Archived, pauses Routines, and clears unread noise. History stays searchable and can be restored anytime.",
+    "Moves this Room into Archived, pauses Automations, and clears unread noise. History stays searchable and can be restored anytime.",
   archivedRoomTitle: "Room archived",
   archivedRoomHint:
-    "This Room is read-only and its Routines are paused. Restore it to resume messaging and Routines.",
+    "This Room is read-only and its Automations are paused. Restore it to resume messaging and Automations.",
   dangerZone: "Danger zone",
   deleteRoomPermanentHint:
     "Permanently removes access, history, and search results for everyone.",

@@ -54,7 +54,7 @@
     <string name="voice_pack_badge_installed">已安装</string>
     <string name="voice_pack_badge_not_installed">未安装</string>
     <string name="voice_pack_card_title">下载实时语音包</string>
-    <string name="voice_pack_card_body">实时语音通话依赖按需下载的签名 Android 分包（LiveKit WebRTC 引擎）。文字聊天、口袋笔记、定时任务等其余功能无需安装即可正常使用。</string>
+    <string name="voice_pack_card_body">实时语音通话依赖按需下载的签名 Android 分包（LiveKit WebRTC 引擎）。文字聊天、口袋笔记、自动化等其余功能无需安装即可正常使用。</string>
     <string name="voice_pack_meta_source">下载来源</string>
     <string name="voice_pack_meta_size">包体大小</string>
     <string name="voice_pack_meta_verify">完整性校验</string>

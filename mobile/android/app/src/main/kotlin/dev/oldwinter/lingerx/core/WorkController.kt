@@ -931,7 +931,7 @@ class WorkController(
                     onSuccess()
                 }
             } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not save routine"
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not save automation"
                 _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
@@ -985,7 +985,7 @@ class WorkController(
                     withContext(mainDispatcher) { onToast(successToast, false) }
                 }
             } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update routine"
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update automation"
                 _state.update { prev ->
                     prev.copy(
                         routines = upsertRoutine(prev.routines, rt),
@@ -1026,7 +1026,7 @@ class WorkController(
                 }
                 withContext(mainDispatcher) { onToast(triggeredToast, false) }
             } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not trigger routine"
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not trigger automation"
                 _state.update { it.copy(routineRunBusyId = null, routinesError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
@@ -1063,7 +1063,7 @@ class WorkController(
                 }
                 withContext(mainDispatcher) { onToast(deletedToast, false) }
             } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete routine"
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete automation"
                 _state.update { it.copy(routineBusyId = null, routinesError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }

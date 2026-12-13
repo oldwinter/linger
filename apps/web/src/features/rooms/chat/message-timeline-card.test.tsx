@@ -589,10 +589,7 @@ describe("Room Message timeline cards", () => {
     renderTimeline([scheduled, ordinary, human]);
 
     const label = screen.getByTestId("message-routine-label");
-    expect(label).toHaveAttribute(
-      "aria-label",
-      "Scheduled task: Daily anime pick",
-    );
+    expect(label).toHaveAttribute("aria-label", "Automation: Daily anime pick");
     expect(label).toHaveClass("text-app-muted");
     expect(label.querySelector("svg")).not.toBeNull();
     expect(screen.getByText("Daily anime pick")).toBeVisible();

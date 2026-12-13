@@ -399,7 +399,7 @@ describe("PanelTabStrip", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Files" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Routines" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Automations" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Collaboration" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Terminals" })).toBeVisible();
   });

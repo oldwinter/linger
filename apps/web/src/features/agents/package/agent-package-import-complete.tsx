@@ -55,7 +55,7 @@ function checklistActionLink(
       return { to: `${base}/apps`, labelKey: "connectors" };
     case "routine_enable":
     case "group_routine":
-      return { to: `${base}/routines`, labelKey: "routines" };
+      return { to: `${base}/automations`, labelKey: "routines" };
     case "external_channel_reconnect":
       return { to: `${base}/settings/channels`, labelKey: "channels" };
     case "workspace_settings_review":

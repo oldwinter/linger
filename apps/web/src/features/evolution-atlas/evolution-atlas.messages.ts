@@ -367,13 +367,13 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_orca_work_items_after:
     "Structured deliverables, 72-hour waiting watchdogs, and isolated per-task worktrees close the execution loop.",
 
-  node_skills_hub_routines_title: "Skills Hub, Global Routines & Room Deck",
+  node_skills_hub_routines_title: "Skills Hub, Global Automations & Room Deck",
   node_skills_hub_routines_summary:
-    "Launched Skills management hub + /skill composer pills, global Routines panel, Live Center at slot 2, and 3-style Room Deck.",
+    "Launched Skills management hub + /skill composer pills, global Automations panel, Live Center at slot 2, and 3-style Room Deck.",
   node_skills_hub_routines_before:
-    "Skills and scheduled Routines were buried inside individual Rooms, and discovery surfaces felt flat.",
+    "Skills and scheduled Automations were buried inside individual Rooms, and discovery surfaces felt flat.",
   node_skills_hub_routines_after:
-    "Manage every Skill and Routine tenant-wide, invoke /skill inline, and browse Rooms with a tactile 3-style Deck.",
+    "Manage every Skill and Automation tenant-wide, invoke /skill inline, and browse Rooms with a tactile 3-style Deck.",
 
   node_resumable_project_terminals_title: "Resumable Terminals & watch-pr",
   node_resumable_project_terminals_summary:
@@ -404,7 +404,7 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_horizon_my_helpers_summary:
     "Completes the cross-device My Helpers journey (One-off goal, Ongoing help, Ask anytime, Archived) atop landed core #969 & Android #968.",
   node_horizon_my_helpers_before:
-    "Creating and organizing personal assistants exposed engineering terms like Rooms, Agents, and Routines.",
+    "Creating and organizing personal assistants exposed engineering terms like Rooms, Agents, and Automations.",
   node_horizon_my_helpers_after:
     "A calm, human-centered Helpers workspace lets anyone delegate goals without configuring low-level primitives.",
 

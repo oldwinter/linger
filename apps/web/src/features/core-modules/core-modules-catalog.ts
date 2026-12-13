@@ -29,8 +29,8 @@ export const CORE_MODULES: readonly CoreModuleDefinition[] = [
     platforms: ["desktop", "web"],
     navItemIds: ["routines"],
     jumpPlaceIds: ["routines"],
-    routeSuffix: "/routines",
-    routePrefixes: ["/routines"],
+    routeSuffix: "/automations",
+    routePrefixes: ["/automations", "/routines"],
   },
   {
     id: "room-deck",

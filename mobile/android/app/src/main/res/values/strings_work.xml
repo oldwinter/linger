@@ -2,7 +2,7 @@
 <resources>
     <!-- Work Tab Shared -->
     <string name="work_seg_issues">Issues</string>
-    <string name="work_seg_routines">Routines</string>
+    <string name="work_seg_routines">Automations</string>
     <string name="work_seg_pocket">Pocket</string>
     <string name="work_sync_a11y">Refresh work</string>
     <string name="work_offline_badge">Offline</string>
@@ -155,21 +155,21 @@
     <!-- Routines Segment -->
     <string name="work_routines_all_rooms">All rooms</string>
     <string name="work_routines_new_short">New</string>
-    <string name="work_routines_create_btn">New Routine</string>
-    <string name="work_routines_edit_btn">Edit Routine</string>
-    <string name="work_routines_empty_title">No routines yet</string>
+    <string name="work_routines_create_btn">New Automation</string>
+    <string name="work_routines_edit_btn">Edit Automation</string>
+    <string name="work_routines_empty_title">No automations yet</string>
     <string name="work_routines_empty_body">Schedule recurring prompts for your rooms and agents.</string>
     <string name="work_routines_enabled">Enabled</string>
     <string name="work_routines_paused">Paused</string>
     <string name="work_routines_next_run">Next: %1$s</string>
     <string name="work_routines_run_now">Run Now</string>
     <string name="work_routines_running">Running...</string>
-    <string name="work_routines_toast_saved">Routine saved</string>
-    <string name="work_routines_toast_enabled">Routine enabled</string>
-    <string name="work_routines_toast_paused">Routine paused</string>
+    <string name="work_routines_toast_saved">Automation saved</string>
+    <string name="work_routines_toast_enabled">Automation enabled</string>
+    <string name="work_routines_toast_paused">Automation paused</string>
     <string name="work_routines_toast_triggered">Triggered %1$s</string>
-    <string name="work_routines_toast_deleted">Routine deleted</string>
-    <string name="work_routines_run_confirm_title">Run routine now?</string>
+    <string name="work_routines_toast_deleted">Automation deleted</string>
+    <string name="work_routines_run_confirm_title">Run automation now?</string>
     <string name="work_routines_run_confirm_body">Trigger \"%1$s\" immediately in its target room.</string>
     <string name="work_routines_interval_hours_chip">%1$dh</string>
     <string name="work_routines_interval_minutes_chip">%1$dm</string>
@@ -199,17 +199,17 @@
     <string name="work_routines_once_date_label">Date (YYYY-MM-DD)</string>
     <string name="work_routines_once_date_placeholder">2026-12-10</string>
     <string name="work_routines_timezone_label">Timezone</string>
-    <string name="work_routines_save_btn">Save routine</string>
+    <string name="work_routines_save_btn">Save automation</string>
 
-    <string name="work_routines_err_room">Select a room for this routine.</string>
-    <string name="work_routines_err_name">Enter a routine name.</string>
-    <string name="work_routines_err_prompt">Enter instructions for this routine.</string>
+    <string name="work_routines_err_room">Select a room for this automation.</string>
+    <string name="work_routines_err_name">Enter an automation name.</string>
+    <string name="work_routines_err_prompt">Enter instructions for this automation.</string>
     <string name="work_routines_err_cron">Enter a valid 5-field cron expression.</string>
     <string name="work_routines_err_date">Enter a valid YYYY-MM-DD date.</string>
 
-    <string name="work_routines_delete_title">Delete routine?</string>
+    <string name="work_routines_delete_title">Delete automation?</string>
     <string name="work_routines_delete_body">Delete %1$s? Scheduled runs will stop immediately.</string>
-    <string name="work_routines_delete_confirm">Delete routine</string>
+    <string name="work_routines_delete_confirm">Delete automation</string>
 
     <string name="work_routines_summary_app_listener">App listener</string>
     <string name="work_routines_summary_custom">Custom schedule</string>

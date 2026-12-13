@@ -21,7 +21,7 @@ export const roomSurfaceMessages = defineMessages("chat", {
   archiveRoomUndo: "Undo",
   archiveRoomFailed: "Could not update the Room archive state.",
   archivedBannerOwner:
-    "This Room is archived. Messages and files stay readable, and Routines are paused.",
+    "This Room is archived. Messages and files stay readable, and Automations are paused.",
   archivedBannerMember:
     "This Room is archived and read-only. Ask a Room owner to restore it before sending new messages.",
   deleteRoom: "Delete Room",
@@ -76,7 +76,7 @@ export const roomSurfaceMessages = defineMessages("chat", {
   whoCanManage: "Who can manage",
   steerThisRun: "Steer this run",
   handOff: "Hand off",
-  routinesAction: "Routines",
+  routinesAction: "Automations",
   comeBack: "Come back",
   stepOut: "Step out",
   pinnedMessages: "Pinned messages",

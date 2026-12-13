@@ -177,7 +177,7 @@
 
     <!-- Work & Library -->
     <string name="work_tab_tasks">事项</string>
-    <string name="work_tab_routines">定时</string>
+    <string name="work_tab_routines">自动化</string>
     <string name="work_tab_notes">随手记</string>
     <string name="work_add_note_hint">记一条随手记…</string>
     <string name="work_add_note_action">添加</string>
@@ -321,7 +321,7 @@
     <string name="local_health_rule_r08_expert">高内存压力下常驻驻留过久</string>
     <string name="local_health_rule_r08_simple_title">闲置时更早释放内存，减轻电脑负担</string>
     <string name="local_health_rule_r08_simple_cost">代价：长时间不用后的第一条消息会多等几秒预热。</string>
-    <string name="local_health_rule_r09_expert">待机策略导致后台例行任务受阻</string>
+    <string name="local_health_rule_r09_expert">待机策略导致后台自动化受阻</string>
     <string name="local_health_rule_r09_simple_title">避免后台任务在电脑空闲时被跳过</string>
     <string name="local_health_rule_r09_simple_cost">代价：定时后台任务触发时会短暂唤醒本地模型。</string>
     <string name="local_health_rule_r10_expert">oMLX 引擎卡死或错误率升高</string>
@@ -376,7 +376,7 @@
     <string name="local_health_benefit_reduce_reasoning_latency">减少冗余思考开销并缩短单轮回复等待</string>
     <string name="local_health_benefit_reduce_cold_reload_wait">减少频繁冷加载，保持连续对话的首字响应稳定</string>
     <string name="local_health_benefit_release_idle_memory">内存紧张时更快释放闲置模型占用的内存</string>
-    <string name="local_health_benefit_restore_background_tasks">避免后台任务在待机期间被拒，保障例行任务稳定完成</string>
+    <string name="local_health_benefit_restore_background_tasks">避免后台任务在待机期间被拒，保障自动化稳定完成</string>
     <string name="local_health_benefit_stabilize_inference_engine">降低 oMLX 引擎卡顿与运行时推理失败率</string>
     <string name="local_health_benefit_prevent_thermal_throttling">减少持续过热降频，维持长时间运行的吞吐稳定</string>
     <string name="local_health_benefit_higher_model_quality">利用富余内存与算力空间获得更高质量回复</string>
@@ -390,7 +390,7 @@
     <string name="local_health_cost_shorter_chain_of_thought">降低默认思考深度，需要深度分析时仍可随时开启</string>
     <string name="local_health_cost_longer_idle_memory_hold">对话间隙会稍长保留模型权重在内存中</string>
     <string name="local_health_cost_occasional_cold_reload">长时间闲置后的首条消息需短暂冷加载</string>
-    <string name="local_health_cost_wake_or_reroute_background">后台例行任务触发时会短暂唤醒本地模型或按策略分流</string>
+    <string name="local_health_cost_wake_or_reroute_background">后台自动化触发时会短暂唤醒本地模型或按策略分流</string>
     <string name="local_health_cost_single_slot_or_restart">会限制并发数或在后台短暂重载本地引擎</string>
     <string name="local_health_cost_longer_cooldown_between_jobs">连续重负载任务间增加短暂冷却以控温</string>
     <string name="local_health_cost_larger_model_footprint">在安全余量内占用更多可用内存</string>

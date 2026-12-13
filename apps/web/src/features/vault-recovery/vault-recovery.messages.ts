@@ -153,7 +153,7 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   triggerPreMemoryEdit: "Before Memory Edit",
   triggerPreProfileEdit: "Before Profile Edit",
   triggerPreRulesEdit: "Before Rules Edit",
-  triggerPreRoutinesEdit: "Before Routine Edit",
+  triggerPreRoutinesEdit: "Before Automation Edit",
   triggerPreMcpEdit: "Before MCP Edit",
   triggerPreLookAroundEdit: "Before Look Around Edit",
   triggerPreSkillChange: "Before Skill Change",

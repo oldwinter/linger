@@ -88,15 +88,49 @@ function readAndroidStringsDir(relativeDir: string): {
   return { files, entries, byKey };
 }
 
+type GlossaryRule = readonly [
+  rule: string,
+  pattern: RegExp,
+  options?: { readonly ignoreTechnicalTokens?: boolean },
+];
+
+const TECHNICAL_PATH_PATTERN =
+  /(?:https?:\/\/(?:[A-Za-z0-9._~:/?#@$&*+=%-]|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})+|(?<![A-Za-z0-9])\/(?:[a-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})(?:\/(?:[A-Za-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}))+|(?<=^|[\s"'`([\u3001\u3002\uff08\uff0c\uff1a\uff1b])\/[a-z0-9_.:~-]+(?![A-Za-z0-9_.:~/-]))/gu;
+const TEMPLATE_PLACEHOLDER_PATTERN =
+  /\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}/gu;
+const LEGACY_ROUTINE_WORD_PATTERN = /\bRoutines?\b/iu;
+const LEGACY_ZH_LI_CHENG_PATTERN =
+  /(?:(?<![\u793a\u7528\u8303\u5b9e\u6848])\u4f8b\u7a0b|\u4f8b\u7a0b(?![\u5e8f\u5f0f]))/u;
+
+const ANDROID_EN_ROUTINE_ADJECTIVE_KEYS = new Set([
+  // Ordinary English adjective ("routine answers"), not the Automation feature.
+  "strings.xml:local_health_rule_r06_simple_cost",
+]);
+
+function stripTechnicalTokens(text: string): string {
+  return text
+    .replace(TECHNICAL_PATH_PATTERN, " ")
+    .replace(TEMPLATE_PLACEHOLDER_PATTERN, " ");
+}
+
 // Universal cross-platform brand & Simplified Chinese rules shared across
 // Web (zh-CN), Desktop (zh-CN), and Mobile (zh-Hans).
-const UNIVERSAL_BRAND_DISALLOWED: readonly [string, RegExp][] = [
+const UNIVERSAL_BRAND_DISALLOWED: readonly GlossaryRule[] = [
   ["bare legacy Linger brand", /\bLinger\b/u],
   ["Anotherme typo", /\bAnotherme\b/iu],
   ["legacy linger://pair URI", /linger:\/\/pair/iu],
 ];
 
-const UNIVERSAL_ZH_DISALLOWED: readonly [string, RegExp][] = [
+const ENGLISH_AUTOMATION_DISALLOWED: readonly GlossaryRule[] = [
+  ...UNIVERSAL_BRAND_DISALLOWED,
+  [
+    "legacy Routine label in English copy",
+    LEGACY_ROUTINE_WORD_PATTERN,
+    { ignoreTechnicalTokens: true },
+  ],
+];
+
+const UNIVERSAL_ZH_DISALLOWED: readonly GlossaryRule[] = [
   ...UNIVERSAL_BRAND_DISALLOWED,
   ["untranslated Quick Note", /\bQuick\s+Note\b/iu],
   ["untranslated Pocket Notes", /\bPocket\s+Notes?\b/iu],
@@ -115,10 +149,20 @@ const UNIVERSAL_ZH_DISALLOWED: readonly [string, RegExp][] = [
   ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
   ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
   ["non-standard Another Me translation", /\u53e6\u4e00\u4e2a\u6211/u],
+  [
+    "legacy Routine label in Simplified Chinese copy",
+    LEGACY_ROUTINE_WORD_PATTERN,
+    { ignoreTechnicalTokens: true },
+  ],
+  ["non-standard Routine translation (li-cheng)", LEGACY_ZH_LI_CHENG_PATTERN],
+  [
+    "non-standard Routine translation (ding-shi-ren-wu)",
+    /\u5b9a\u65f6\u4efb\u52a1/u,
+  ],
   ["ASCII ellipsis in Simplified Chinese copy", /(?<![/:\-[=])\.{3}/u],
 ];
 
-const WEB_DESKTOP_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
+const WEB_DESKTOP_ZH_DOMAIN_DISALLOWED: readonly GlossaryRule[] = [
   [
     "non-standard Agent translation in Web/Desktop zh-CN",
     /\u667a\u80fd\u4f53/u,
@@ -126,24 +170,31 @@ const WEB_DESKTOP_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
   ["non-standard Room translation in Web/Desktop zh-CN", /\u623f\u95f4/u],
 ];
 
-const MOBILE_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
+const MOBILE_ZH_DOMAIN_DISALLOWED: readonly GlossaryRule[] = [
   ["mixed English Agent in Mobile zh-Hans", /\bAgents?\b/u],
   ["mixed English Room in Mobile zh-Hans", /\bRooms?\b/u],
 ];
 
 function collectViolations(
   entries: readonly [string, string][],
-  rules: readonly [string, RegExp][],
+  rules: readonly GlossaryRule[],
   pocketNamespaceMatcher?: (key: string) => boolean,
+  allowRuleForKey?: (id: string, rule: string) => boolean,
 ): string[] {
   const offenders: string[] = [];
   for (const [id, text] of entries) {
     const isUpstreamAttributionKey = id.startsWith("upstreamAttribution.");
-    for (const [rule, pattern] of rules) {
+    for (const [rule, pattern, options] of rules) {
       if (isUpstreamAttributionKey && rule === "bare legacy Linger brand") {
         continue;
       }
-      if (pattern.test(text)) {
+      if (allowRuleForKey?.(id, rule)) {
+        continue;
+      }
+      const subject = options?.ignoreTechnicalTokens
+        ? stripTechnicalTokens(text)
+        : text;
+      if (pattern.test(subject)) {
         offenders.push(`${id} (${rule}): ${text}`);
       }
     }
@@ -174,6 +225,9 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     const requiredDocTokens = [
       "LingerX",
       "Another Me",
+      "Automation",
+      "\u81ea\u52a8\u5316",
+      "\u4f8b\u7a0b",
       "\u968f\u624b\u8bb0",
       "\u79fb\u52a8\u7aef\u4f34\u4fa3",
       "\u5f00\u542f\u914d\u5bf9",
@@ -200,6 +254,21 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(offenders).toEqual([]);
     expect(webZh.workItems?.executingAgent).toBe(
       "\u6267\u884c Agent\uff1a{name}",
+    );
+    expect(webZh.navigation?.routines).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routinesHub?.title).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routinesHub?.newRoutine).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(webZh.agentTaskSidebar?.newRoutine).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(webZh.interfaceMode?.routines).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routines?.newRoutine).toBe("\u65b0\u5efa\u81ea\u52a8\u5316");
+    expect(webZh.chat?.routinesAction).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.chat?.archivedBannerOwner).toContain("\u81ea\u52a8\u5316");
+    expect(webZh.cliActionCards?.roomArchiveImpact).toContain(
+      "\u81ea\u52a8\u5316",
     );
   });
 
@@ -228,7 +297,7 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(zhEntries.length).toBeGreaterThan(0);
     expect(enEntries.length).toBe(zhEntries.length);
 
-    expect(collectViolations(enEntries, UNIVERSAL_BRAND_DISALLOWED)).toEqual(
+    expect(collectViolations(enEntries, ENGLISH_AUTOMATION_DISALLOWED)).toEqual(
       [],
     );
     expect(
@@ -257,6 +326,16 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(mobileZh["switcher.revoke_btn"]).toBe("\u64a4\u9500");
     expect(mobileZh["status.revoked"]).toBe("\u5df2\u64a4\u9500");
+    expect(mobileEn["work.tab.routines"]).toBe("Automations");
+    expect(mobileEn["work.routines.create_btn"]).toBe("Create Automation");
+    expect(mobileEn["work.routines.edit_btn"]).toBe("Edit Automation");
+    expect(mobileZh["work.tab.routines"]).toBe("\u81ea\u52a8\u5316");
+    expect(mobileZh["work.routines.create_btn"]).toBe(
+      "\u521b\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(mobileZh["work.routines.edit_btn"]).toBe(
+      "\u7f16\u8f91\u81ea\u52a8\u5316",
+    );
   });
 
   it("enforces universal and Mobile domain rules across Android Compose values/ and values-zh-rCN/ strings*.xml", () => {
@@ -270,8 +349,20 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(androidZh.files).toEqual(androidEn.files);
     expect(androidZh.entries.length).toBe(androidEn.entries.length);
 
+    const androidEnIds = new Set(androidEn.entries.map(([id]) => id));
+    for (const key of ANDROID_EN_ROUTINE_ADJECTIVE_KEYS) {
+      expect(androidEnIds.has(key)).toBe(true);
+    }
+
     expect(
-      collectViolations(androidEn.entries, UNIVERSAL_BRAND_DISALLOWED),
+      collectViolations(
+        androidEn.entries,
+        ENGLISH_AUTOMATION_DISALLOWED,
+        undefined,
+        (id, rule) =>
+          rule === "legacy Routine label in English copy" &&
+          ANDROID_EN_ROUTINE_ADJECTIVE_KEYS.has(id),
+      ),
     ).toEqual([]);
     expect(
       collectViolations(
@@ -300,6 +391,21 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(androidZh.byKey.decisions_cli_act_widgets_desktop_pin_deny).toBe(
       "\u6682\u4e0d\u7f6e\u9876",
     );
+    expect(androidEn.byKey.work_tab_routines).toBe("Automations");
+    expect(androidEn.byKey.work_seg_routines).toBe("Automations");
+    expect(androidEn.byKey.work_routines_create_btn).toBe("New Automation");
+    expect(androidEn.byKey.work_routines_edit_btn).toBe("Edit Automation");
+    expect(androidZh.byKey.work_tab_routines).toBe("\u81ea\u52a8\u5316");
+    expect(androidZh.byKey.work_seg_routines).toBe("\u81ea\u52a8\u5316");
+    expect(androidZh.byKey.work_routines_create_btn).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(androidZh.byKey.work_routines_edit_btn).toBe(
+      "\u7f16\u8f91\u81ea\u52a8\u5316",
+    );
+    expect(androidZh.byKey.mode_work).toBe(
+      "\u4efb\u52a1\u4e0e\u81ea\u52a8\u5316",
+    );
   });
 
   it("parses Android string tags with arbitrary attributes while ignoring XML comments", () => {
@@ -319,6 +425,74 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(offenders).toEqual([
       "sample.xml:attr_before (ASCII ellipsis in Simplified Chinese copy): \u52a0\u8f7d\u4e2d...",
+    ]);
+  });
+
+  it("blocks Routine regressions across Mobile English and zh copy while allowing example-program words and API paths", () => {
+    expect(
+      collectViolations(
+        [
+          ["work.routines.edit_btn", "Edit Routine"],
+          ["strings_work.xml:work_routines_edit_btn", "Edit Routine"],
+          [
+            "sample.technicalPath",
+            "Calls /v0/routines/{routineId} for {{routines}}",
+          ],
+        ],
+        ENGLISH_AUTOMATION_DISALLOWED,
+      ),
+    ).toEqual([
+      "work.routines.edit_btn (legacy Routine label in English copy): Edit Routine",
+      "strings_work.xml:work_routines_edit_btn (legacy Routine label in English copy): Edit Routine",
+    ]);
+
+    expect(
+      collectViolations(
+        [
+          // Real regressions that must be caught.
+          ["zh.create", "\u65b0\u5efa\u4f8b\u7a0b"],
+          ["zh.edit", "\u7f16\u8f91\u4f8b\u7a0b"],
+          ["zh.showList", "\u663e\u793a\u4f8b\u7a0b\u5217\u8868"],
+          ["zh.scheduled", "\u5b9a\u65f6\u4efb\u52a1"],
+          ["zh.englishLeak", "\u6253\u5f00 Routines \u9875\u9762"],
+          ["zh.slashLeak", "\u4efb\u52a1/Routines"],
+          [
+            "zh.mixedPathAndLeak",
+            "\u8c03\u7528 /v0/routines/{routineId} \u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5 Routine",
+          ],
+          [
+            "zh.urlPunctuationLeak",
+            "https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
+          ],
+          // Legitimate technical words, paths, and placeholders that must be allowed.
+          ["ok.exampleProgram", "\u8fd0\u884c\u793a\u4f8b\u7a0b\u5e8f"],
+          [
+            "ok.useCaseProgram",
+            "\u7528\u4f8b\u7a0b\u5e8f\u6d4b\u8bd5\u901a\u8fc7",
+          ],
+          ["ok.apiPath", "/v0/routines/{routineId}"],
+          ["ok.apiUrl", "https://example.com/v0/routines/{routineId}"],
+          [
+            "ok.apiPathProse",
+            "\u8c03\u7528 /v0/routines/{routineId} \u63a5\u53e3",
+          ],
+          ["ok.roomApiPath", "/v0/rooms/{roomId}/routines"],
+          [
+            "ok.placeholders",
+            "\u67e5\u770b {{routineId}} \u4e0e {routines} \u81ea\u52a8\u5316",
+          ],
+        ],
+        UNIVERSAL_ZH_DISALLOWED,
+      ),
+    ).toEqual([
+      "zh.create (non-standard Routine translation (li-cheng)): \u65b0\u5efa\u4f8b\u7a0b",
+      "zh.edit (non-standard Routine translation (li-cheng)): \u7f16\u8f91\u4f8b\u7a0b",
+      "zh.showList (non-standard Routine translation (li-cheng)): \u663e\u793a\u4f8b\u7a0b\u5217\u8868",
+      "zh.scheduled (non-standard Routine translation (ding-shi-ren-wu)): \u5b9a\u65f6\u4efb\u52a1",
+      "zh.englishLeak (legacy Routine label in Simplified Chinese copy): \u6253\u5f00 Routines \u9875\u9762",
+      "zh.slashLeak (legacy Routine label in Simplified Chinese copy): \u4efb\u52a1/Routines",
+      "zh.mixedPathAndLeak (legacy Routine label in Simplified Chinese copy): \u8c03\u7528 /v0/routines/{routineId} \u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5 Routine",
+      "zh.urlPunctuationLeak (legacy Routine label in Simplified Chinese copy): https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
     ]);
   });
 });

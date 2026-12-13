@@ -323,9 +323,9 @@ function renderRoutinesPage({
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={[`/t/${TENANT_ID}/routines`]}>
+        <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
           <Routes>
-            <Route element={<RoutinesPage />} path="/t/:tenantId/routines" />
+            <Route element={<RoutinesPage />} path="/t/:tenantId/automations" />
             <Route
               element={<div data-testid="room-chat-destination">Room Chat</div>}
               path="/t/:tenantId/rooms/:roomId/chat"
@@ -376,10 +376,10 @@ describe("RoutinesPage", () => {
       within(archivedRow).queryByRole("button", { name: "Run now" }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Edit routine" }),
+      within(archivedRow).queryByRole("button", { name: "Edit automation" }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Delete routine" }),
+      within(archivedRow).queryByRole("button", { name: "Delete automation" }),
     ).toBeNull();
 
     // Switch to chronological Next run view and verify Bot/Room link navigates to room chat.
@@ -450,11 +450,13 @@ describe("RoutinesPage", () => {
 
     // Two-step Delete requires explicit confirmation before firing DELETE.
     fireEvent.click(
-      within(dailyRow).getByRole("button", { name: "Delete routine" }),
+      within(dailyRow).getByRole("button", { name: "Delete automation" }),
     );
     expect(deleteCalls).toHaveLength(0);
     fireEvent.click(
-      within(dailyRow).getByRole("button", { name: "Confirm delete routine" }),
+      within(dailyRow).getByRole("button", {
+        name: "Confirm delete automation",
+      }),
     );
     await waitFor(() => expect(deleteCalls).toHaveLength(1));
     expect(deleteCalls[0]).toEqual({
@@ -473,10 +475,10 @@ describe("RoutinesPage", () => {
     );
 
     fireEvent.click(
-      within(dailyRow).getByRole("button", { name: "Edit routine" }),
+      within(dailyRow).getByRole("button", { name: "Edit automation" }),
     );
     const editDialog = await screen.findByRole("dialog", {
-      name: "Edit routine",
+      name: "Edit automation",
     });
     expect(within(editDialog).getByText("Target: Another Me")).toBeVisible();
     fireEvent.change(within(editDialog).getByLabelText("Name (optional)"), {
@@ -510,7 +512,7 @@ describe("RoutinesPage", () => {
     );
 
     const createDialog = await screen.findByRole("dialog", {
-      name: "New routine",
+      name: "New automation",
     });
     expect(within(createDialog).getByText("Target: Another Me")).toBeVisible();
     fireEvent.change(within(createDialog).getByLabelText("Instruction"), {

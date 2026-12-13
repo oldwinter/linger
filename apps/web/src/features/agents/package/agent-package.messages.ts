@@ -15,7 +15,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   exportAgentAction: "Export Agent…",
   singleExportTitle: "Export {name}",
   singleExportSubtitle:
-    "Package this Agent's instructions, memory, skills, routines, and MCP declarations with automatic secret scanning.",
+    "Package this Agent's instructions, memory, skills, automations, and MCP declarations with automatic secret scanning.",
   batchMigrationLink: "Batch export or full-machine migration",
   orImportFromFile: "Or import an existing Agent from file…",
 
@@ -32,8 +32,8 @@ export const agentPackageMessages = defineMessages("agentPackage", {
     other: "{count} Skills",
   },
   routinesCountBadge: {
-    one: "{count} Routine",
-    other: "{count} Routines",
+    one: "{count} Automation",
+    other: "{count} Automations",
   },
   loadingAgents: "Loading Agents…",
   loadAgentsError: "Could not load Agents for export.",
@@ -45,7 +45,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
     "Core instructions and custom avatar are always included.",
   includeMemory: "Working memory, summary, and monthly journals",
   includeSkills: "Bound Skill packages and static assets",
-  includeSchedules: "Scheduled and event Routines (imported disabled)",
+  includeSchedules: "Scheduled and event Automations (imported disabled)",
   includeLookAround: "Look Around proactive sweep settings (imported disabled)",
   includeMcp: "MCP server declarations (credentials always stripped)",
 
@@ -192,7 +192,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   importModulesHeading: "Data to restore",
   importMemoryOption: "Working memory, summary, and journals",
   importSkillsOption: "Skill packages",
-  importSchedulesOption: "Routines (always start disabled)",
+  importSchedulesOption: "Automations (always start disabled)",
   importLookAroundOption: "Look Around settings (always start disabled)",
   importMcpOption: "MCP server declarations (secrets stripped)",
 
@@ -232,7 +232,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   actionOverwritten: "Updated",
   actionSkipped: "Skipped",
   importedAgentStats:
-    "{skills} skills ({reused} reused) · {schedules} routines · {mcps} MCP",
+    "{skills} skills ({reused} reused) · {schedules} automations · {mcps} MCP",
   checklistHeading: "Post-import checklist",
   checklistDescription:
     "Complete these follow-up steps so connectors, credentials, and automations run as expected on this computer.",
@@ -240,7 +240,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   checklistGroupReview: "Review & enable",
   checklistGroupInfo: "Notes",
   checklistOpenConnectors: "Open Connectors",
-  checklistOpenRoutines: "Open Routines",
+  checklistOpenRoutines: "Open Automations",
   checklistOpenChannels: "Open Channels",
   checklistOpenAgent: "Open Agent",
   checklistOpenSettings: "Open Settings",

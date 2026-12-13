@@ -777,7 +777,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     tier: "expert",
     recentDelta: true,
     activityModule: "rooms",
-    action: { kind: "route", pathSuffix: "/routines" },
+    action: { kind: "route", pathSuffix: "/automations" },
   },
   {
     id: "resumable-project-terminals",
