@@ -1116,6 +1116,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             }),
         })
       : undefined;
+  const fetchWithSession = (url: string, signal?: AbortSignal) =>
+    (windows.webContents()?.session ?? session.defaultSession).fetch(url, {
+      credentials: "include",
+      signal,
+    });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1214,11 +1219,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchFile: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
@@ -1233,11 +1234,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         cacheRoot: path.join(userData, "artifact-folders"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchArchive: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchArchive: fetchWithSession,
         openPath: (directoryPath) => shell.openPath(directoryPath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),

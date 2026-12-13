@@ -3,6 +3,7 @@ import { defineMessages } from "@linger/service-kit/messages";
 // Native macOS application menu labels (app-menu.ts).
 export const appMenuMessages = defineMessages("appMenu", {
   about: "About LingerX",
+  evolutionAtlas: "Evolution Atlas",
   newHelper: "New Helper…",
   settings: "Settings…",
   services: "Services",

@@ -50,6 +50,7 @@ export interface DesktopWhatsNewCardProps {
   readonly onCollapse: () => void;
   readonly onAcknowledge: () => void;
   readonly onTryHighlight: (targetPath: string) => void;
+  readonly onOpenEvolutionAtlas?: () => void;
 }
 
 function renderGuardReportText(
@@ -148,6 +149,7 @@ export function DesktopWhatsNewCard({
   onCollapse,
   onAcknowledge,
   onTryHighlight,
+  onOpenEvolutionAtlas,
 }: DesktopWhatsNewCardProps) {
   const t = useT();
   const titleId = useId();
@@ -398,6 +400,16 @@ export function DesktopWhatsNewCard({
       ) : null}
 
       <div className="linger-gift-footer">
+        {onOpenEvolutionAtlas ? (
+          <button
+            className="linger-gift-gotit-btn"
+            data-testid="desktop-whats-new-evolution-atlas"
+            onClick={onOpenEvolutionAtlas}
+            type="button"
+          >
+            {t(m.giftEvolutionAtlas)}
+          </button>
+        ) : null}
         <button
           className="linger-gift-gotit-btn"
           data-testid="desktop-whats-new-got-it"
