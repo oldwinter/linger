@@ -16,6 +16,10 @@ const (
 	AuditExportSchemaV1 = "lingerx.audit.export/v1"
 	// GenesisEventHash is the prev_hash anchor of chain_seq = 1.
 	GenesisEventHash = "0000000000000000000000000000000000000000000000000000000000000000"
+	// AuditVerifyStatusValid is emitted when offline SHA-256 chain verification succeeds.
+	AuditVerifyStatusValid = "CHAIN VALID"
+	// AuditVerifyStatusInvalid is emitted when offline SHA-256 chain verification fails.
+	AuditVerifyStatusInvalid = "CHAIN INVALID"
 )
 
 // Sentinel errors returned by offline compliance audit verification.
@@ -75,6 +79,7 @@ type AuditVerifyOptions struct {
 // AuditVerifyResult summarizes an offline hash-chain verification run.
 type AuditVerifyResult struct {
 	Valid         bool   `json:"valid"`
+	Status        string `json:"status,omitempty"`
 	Schema        string `json:"schema"`
 	OrgID         string `json:"org_id"`
 	TenantID      string `json:"tenant_id"`
@@ -82,7 +87,7 @@ type AuditVerifyResult struct {
 	FromSeq       int64  `json:"from_seq"`
 	ToSeq         int64  `json:"to_seq"`
 	HeadEventHash string `json:"head_event_hash"`
-	ReportSHA256  string `json:"report_sha256"`
+	ReportSHA256  string `json:"report_sha256,omitempty"`
 	FailedSeq     int64  `json:"failed_seq,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 }
@@ -197,7 +202,11 @@ func ComputeAuditReportSHA256(report AuditExportReport) (string, error) {
 func VerifyAuditExportJSON(raw []byte, opts AuditVerifyOptions) (AuditVerifyResult, error) {
 	var report AuditExportReport
 	if err := decodeStrictJSON(raw, &report); err != nil {
-		return AuditVerifyResult{}, fmt.Errorf("%w: %w", ErrAuditReportMalformed, err)
+		return AuditVerifyResult{
+			Valid:  false,
+			Status: AuditVerifyStatusInvalid,
+			Reason: err.Error(),
+		}, fmt.Errorf("%w: %w", ErrAuditReportMalformed, err)
 	}
 	return VerifyAuditExportReport(report, opts)
 }
@@ -216,6 +225,7 @@ func VerifyAuditExportReport(report AuditExportReport, opts AuditVerifyOptions) 
 	}
 	fail := func(seq int64, reason string) (AuditVerifyResult, error) {
 		result.Valid = false
+		result.Status = AuditVerifyStatusInvalid
 		result.FailedSeq = seq
 		result.Reason = reason
 		return result, fmt.Errorf("%w: %s", ErrAuditChainBroken, reason)
@@ -296,6 +306,7 @@ func VerifyAuditExportReport(report AuditExportReport, opts AuditVerifyOptions) 
 	}
 	result.ReportSHA256 = reportDigest
 	result.Valid = true
+	result.Status = AuditVerifyStatusValid
 	return result, nil
 }
 

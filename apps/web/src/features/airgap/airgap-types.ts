@@ -11,6 +11,7 @@ export interface AirgapSyncHandlers {
   readonly available: boolean;
   readonly enabled: boolean;
   readonly busy: boolean;
+  readonly orgPolicyLocked?: boolean;
   readonly updatedAt?: string;
   readonly source?: string;
   readonly blockedCount: number;
@@ -20,6 +21,7 @@ export interface AirgapSyncHandlers {
 }
 
 export interface AirgapRuntimeState extends AirgapSyncHandlers {
+  readonly orgPolicyLocked: boolean;
   readonly hasUnreachableProcess: boolean;
   readonly toggle: (source?: string) => Promise<void>;
 }

@@ -92,6 +92,7 @@ body {
 }
 .header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 20px;
@@ -191,10 +192,15 @@ h2 {
 }
 .proof-row { margin: 4px 0; }
 .proof-key { color: var(--muted); display: inline-block; min-width: 140px; }
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin-top: 8px;
+}
 table {
   width: 100%;
   border-collapse: collapse;
-  margin-top: 8px;
   font-size: 11.5px;
 }
 th, td {
@@ -245,10 +251,17 @@ th {
   font-size: 12px;
   word-break: break-all;
 }
+@media (max-width: 720px) {
+  body { padding: 12px; }
+  .certificate { padding: 16px; }
+  .seal { min-width: 0; width: 100%; }
+  .meta-grid, .kpi-grid, .signoff { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media print {
   @page { size: A4 landscape; margin: 12mm; }
   body { padding: 0; font-size: 11px; }
   .certificate { border-width: 1.5px; padding: 16px 20px; max-width: none; }
+  .table-wrap { overflow: visible; }
   .seal, .meta-grid, .kpi-card, .proof-box, .signoff, .footer {
     break-inside: avoid;
     page-break-inside: avoid;
@@ -338,6 +351,7 @@ th {
 
   {{if .CategoryRows}}
   <h2>Sensitive Entity Redaction Breakdown (Counts Only)</h2>
+  <div class="table-wrap">
   <table>
     <thead>
       <tr><th>Category</th><th>Redacted Count</th></tr>
@@ -348,9 +362,11 @@ th {
       {{end}}
     </tbody>
   </table>
+  </div>
   {{end}}
 
   <h2>Audited Event Ledger</h2>
+  <div class="table-wrap">
   <table>
     <thead>
       <tr>
@@ -391,6 +407,7 @@ th {
       {{end}}
     </tbody>
   </table>
+  </div>
 
   <section class="signoff" aria-label="Compliance Sign-Off">
     <div>

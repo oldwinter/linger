@@ -328,7 +328,8 @@ func (p *Pool) pickBestFreeNodeLocked(model string, excluded map[string]bool, no
 		if best == nil || score < bestScore ||
 			(score == bestScore && n.activeSlots < best.activeSlots) ||
 			(score == bestScore && n.activeSlots == best.activeSlots && n.ewmaLatency < best.ewmaLatency) ||
-			(score == bestScore && n.activeSlots == best.activeSlots && n.ewmaLatency == best.ewmaLatency && n.cfg.ID < best.cfg.ID) {
+			(score == bestScore && n.activeSlots == best.activeSlots && n.ewmaLatency == best.ewmaLatency && n.cfg.Weight > best.cfg.Weight) ||
+			(score == bestScore && n.activeSlots == best.activeSlots && n.ewmaLatency == best.ewmaLatency && n.cfg.Weight == best.cfg.Weight && n.cfg.ID < best.cfg.ID) {
 			best = n
 			bestScore = score
 		}

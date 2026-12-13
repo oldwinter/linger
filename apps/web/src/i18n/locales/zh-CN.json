@@ -1527,6 +1527,8 @@
     "networkStripOnSummary": "已硬锁至 127.0.0.1 / ::1 · 已拦截 {count} 次外联尝试（发送 0 B）",
     "networkStripTitle": "纯本地飞行模式（Air-Gapped）",
     "openNetworkActivity": "查看网络活动流向",
+    "orgPolicyLockedBadge": "组织策略已锁定",
+    "orgPolicyLockedNotice": "组织安全策略已锁定严格物理隔离，成员不可关闭纯本地飞行模式。",
     "processDaemon": "本地守护进程",
     "processDesktop": "桌面壳层",
     "processNodeServices": "Node 服务",
