@@ -141,6 +141,26 @@
     <string name="connect_allow_http">Allow plain HTTP (trusted LAN or Tailscale)</string>
     <string name="connect_pairing_busy">Connecting…</string>
     <string name="connect_paste_link">Paste link</string>
+    <string name="connect_pair_link_invalid">Invalid or unsupported pairing link.</string>
+
+    <!-- External pairing deep-link confirmation -->
+    <string name="pair_confirm_title">Confirm pairing request</string>
+    <string name="pair_confirm_subtitle">Opened from an external link. Verify the host details before pairing.</string>
+    <string name="pair_confirm_mode_label">Mode: %1$s</string>
+    <string name="pair_confirm_mode_lan">LAN Direct</string>
+    <string name="pair_confirm_mode_tailscale">Tailscale</string>
+    <string name="pair_confirm_mode_relay">E2EE Relay</string>
+    <string name="pair_confirm_mode_direct">Direct</string>
+    <string name="pair_confirm_address_label">Target host address</string>
+    <string name="pair_confirm_fallback_label">Secondary route</string>
+    <string name="pair_confirm_fp_label">TLS fingerprint (fp)</string>
+    <string name="pair_confirm_relay_key_label">Relay host key (hk)</string>
+    <string name="pair_confirm_security_label">Transport security</string>
+    <string name="pair_confirm_unencrypted_value">Unencrypted HTTP (no TLS fingerprint)</string>
+    <string name="pair_confirm_plain_http_warning">This link does not use TLS encryption. Plain HTTP deep-link pairing is blocked by default.</string>
+    <string name="pair_confirm_switch_warning_active">Confirming will pair with this host and switch your active host away from %1$s.</string>
+    <string name="pair_confirm_switch_warning_generic">Confirming will pair this device and switch your current active host.</string>
+    <string name="pair_confirm_action">Confirm &amp; pair</string>
 
     <!-- Live Voice screen -->
     <string name="voice_status_listening">Listening…</string>
