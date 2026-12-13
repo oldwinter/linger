@@ -175,14 +175,14 @@ function extractBlockedResponse(
   const details = error.details as unknown as
     | Partial<AgentPackageBlockedResponse>
     | undefined;
-  if (details && details.blocked === true && Array.isArray(details.findings)) {
+  if (details && details.blocked === true) {
     return {
       blocked: true,
       code:
         typeof details.code === "string" ? details.code : "SECRET_SCAN_BLOCKED",
       message:
         typeof details.message === "string" ? details.message : error.message,
-      findings: details.findings,
+      findings: Array.isArray(details.findings) ? details.findings : [],
       stripped: Array.isArray(details.stripped) ? details.stripped : [],
     };
   }
