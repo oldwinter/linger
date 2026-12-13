@@ -88,6 +88,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/wakes", nil, agentService, a.queueProactiveWake),
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/window", nil, agentService, a.getProactiveWindow),
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/window/finish", nil, agentService, a.finishProactiveWindow),
+		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/crew-check", nil, agentService, a.checkProactiveCrew),
 		route(http.MethodGet, "/v0/rooms/:roomId/agents/:agentId/task-progress", nil, agentService, a.getTaskProgress),
 		route(http.MethodPost, "/v0/task-execution-claims", nil, agentService, a.claimTaskExecution),
 		route(http.MethodGet, "/v0/task-executions/:taskId", teamhubinternal.GetTaskExecutionParams{}, agentService, a.getTaskExecution),

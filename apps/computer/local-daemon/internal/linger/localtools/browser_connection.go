@@ -411,6 +411,13 @@ func (m *Manager) BrowserConnection(ctx context.Context, tenantID, ownerActorID,
 // verifyUserChrome lists tabs through a short-lived Playwright child. That
 // child owns only its relay; the user's Chrome stays open afterwards.
 func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConnection) error {
+	if !m.HasManagedBrowserTools() {
+		return &BrowserCommandError{
+			Code:      "BROWSER_UNAVAILABLE",
+			Message:   managedBrowserPackUnavailableMessage,
+			Retryable: false,
+		}
+	}
 	directory, err := os.MkdirTemp(filepath.Join(m.options.StateDirectory, "computer-tools"), "browser-verify-")
 	if err != nil {
 		return err

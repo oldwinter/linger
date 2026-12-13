@@ -10,8 +10,6 @@ export const upstreamAttributionMessages = defineMessages(
   {
     poweredByLinger: "Powered by Linger",
     licenseLinkShort: "License",
-    railTooltip:
-      "Powered by Linger \u00b7 \u00a9 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD. \u2014 View license & attribution",
     aboutSectionHeading: "Open Source & Attribution",
     aboutSectionDescription:
       "LingerX is built on open-source Linger under the Modified Apache License 2.0. Per Section 1(b), the original Linger logo and copyright notices are retained unmodified.",

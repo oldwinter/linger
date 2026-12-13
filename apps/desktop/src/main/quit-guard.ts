@@ -3,6 +3,7 @@ export interface QuitEvent {
 }
 
 export type QuitShutdownStage =
+  | "report_shutdown_cause"
   | "detach_daemon"
   | "stop_tasks"
   | "prepare_shutdown"
@@ -134,6 +135,16 @@ export interface QuitGuardOptions {
   // terminating the Daemon yet, so `stopLocalModels` can reuse the live Daemon.
   readonly stopTasksBeforeQuit?: (budgetMs?: number) => Promise<void>;
   readonly prepareQuit: () => "quit" | "update" | void;
+  // Best-effort reports structured shutdown cause (`manual_quit` vs update) to
+  // TeamHub before host teardown. Skipped on L1 live-Daemon detach updates.
+  readonly reportShutdownCause?: (
+    context: {
+      readonly stopReason: "quit" | "update";
+      readonly automatic: boolean;
+      readonly shouldStopTasks: boolean;
+    },
+    budgetMs?: number,
+  ) => void | Promise<void>;
   // Stops future V2 transitions and waits boundedly for an active apply,
   // recovery, or rollback to settle before host teardown.
   readonly prepareShutdown?: (budgetMs: number) => Promise<void>;
@@ -229,6 +240,7 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
     const timeoutMs = options.shutdownTimeoutMs ?? defaultTotalMs;
     const boundedTotal = timeoutMs > 0 && Number.isFinite(timeoutMs);
 
+    const hasReportShutdownCause = Boolean(options.reportShutdownCause);
     const hasDetachDaemon = Boolean(
       stopReason === "update" &&
       !shouldStopTasks &&
@@ -242,6 +254,7 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
       stopReason === "quit" && options.stopLocalModels,
     );
     const hasPreHost =
+      hasReportShutdownCause ||
       hasDetachDaemon ||
       hasStopTasks ||
       hasPrepareShutdown ||
@@ -383,6 +396,20 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
           : effectiveBudgets.preHostMs;
         const preHostStageTimeout = boundedTotal ? preHostBudget : undefined;
         const preHostTasks: Promise<void>[] = [];
+        if (hasReportShutdownCause && options.reportShutdownCause) {
+          const reportCause = options.reportShutdownCause;
+          preHostTasks.push(
+            runStageWithBudget(
+              "report_shutdown_cause",
+              () =>
+                reportCause(
+                  { stopReason, automatic, shouldStopTasks },
+                  preHostBudget,
+                ),
+              preHostStageTimeout,
+            ),
+          );
+        }
         if (hasDetachDaemon && options.detachDaemonForUpdate) {
           const detachDaemon = options.detachDaemonForUpdate;
           preHostTasks.push(

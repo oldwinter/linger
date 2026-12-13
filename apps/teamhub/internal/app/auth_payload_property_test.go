@@ -90,6 +90,7 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 		http.MethodPost + " /api/agent/v1/web/search",
 		http.MethodPost + " /api/agent/v1/web/open",
 	}
+	routes = append(routes, crewReadOnlyAllowlistRoutes...)
 	set := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		set[r] = struct{}{}
@@ -99,7 +100,6 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 
 // Regression commits: f23c1e169
 func TestPropertyAgentAPIAuthBeforeDecodeAndExecutionClaims(t *testing.T) {
-
 	forbiddenSet := make(map[string]struct{}, len(agentExecutionClaimKeys))
 	for _, k := range agentExecutionClaimKeys {
 		forbiddenSet[k] = struct{}{}

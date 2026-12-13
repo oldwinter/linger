@@ -663,7 +663,7 @@ export function StudioTimelapsePanel({
                 size: "default",
                 tone: "secondary",
               })}
-              to={`/t/${encodeURIComponent(tenantId)}/rooms`}
+              to={`/t/${encodeURIComponent(tenantId)}/automations`}
             >
               {t(m.timelapseConfigureRoutine)}
             </Link>

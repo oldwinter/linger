@@ -1,0 +1,1238 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; font-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title data-t="overlayPageTitle"></title>
+    <style>
+      @font-face {
+        font-family: "Geist Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 100 900;
+        src: url("/geist.woff2") format("woff2");
+      }
+
+      :root {
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+        /* Porcelain Light tokens aligned with quick-note.html */
+        --pc-highlight-stroke: #e5484d;
+        --pc-highlight-fill: rgba(229, 72, 77, 0.1);
+        --pc-highlight-halo-inner: rgba(255, 255, 255, 0.92);
+        --pc-highlight-halo-outer: rgba(26, 26, 22, 0.28);
+        --pc-highlight-glow: rgba(229, 72, 77, 0.18);
+
+        --pc-pill-bg: rgba(253, 253, 250, 0.94);
+        --pc-pill-border: rgba(26, 26, 22, 0.14);
+        --pc-pill-sheen: rgba(255, 255, 255, 0.85);
+        --pc-pill-shadow:
+          0 0 0 1px rgba(26, 26, 22, 0.08), 0 10px 28px rgba(26, 26, 22, 0.18),
+          0 2px 6px rgba(26, 26, 22, 0.09);
+
+        --pc-ink: #1a1a16;
+        --pc-secondary: #4a4941;
+        --pc-muted: #76756b;
+        --pc-badge-bg: rgba(26, 26, 22, 0.065);
+        --pc-divider: rgba(26, 26, 22, 0.1);
+
+        --pc-secure-bg: rgba(229, 72, 77, 0.12);
+        --pc-secure-ink: #b8262b;
+        --pc-warn-dot: #c77b00;
+
+        --pc-btn-bg: #1a1a16;
+        --pc-btn-hover: #2d2d28;
+        --pc-btn-ink: #ffffff;
+
+        --font-sans:
+          "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI",
+          system-ui, sans-serif;
+        --font-mono:
+          "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+          Consolas, monospace;
+
+        color-scheme: light dark;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --pc-highlight-stroke: #ff6363;
+          --pc-highlight-fill: rgba(255, 99, 99, 0.1);
+          --pc-highlight-halo-inner: rgba(255, 255, 255, 0.72);
+          --pc-highlight-halo-outer: rgba(0, 0, 0, 0.44);
+          --pc-highlight-glow: rgba(255, 99, 99, 0.24);
+
+          --pc-pill-bg: rgba(18, 19, 22, 0.92);
+          --pc-pill-border: rgba(245, 245, 247, 0.14);
+          --pc-pill-sheen: rgba(255, 255, 255, 0.08);
+          --pc-pill-shadow:
+            0 0 0 1px rgba(255, 255, 255, 0.08),
+            0 14px 36px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.34);
+
+          --pc-ink: #f5f5f7;
+          --pc-secondary: #c7cad1;
+          --pc-muted: #9a9ea8;
+          --pc-badge-bg: rgba(245, 245, 247, 0.09);
+          --pc-divider: rgba(245, 245, 247, 0.12);
+
+          --pc-secure-bg: rgba(255, 99, 99, 0.18);
+          --pc-secure-ink: #ff9c9c;
+          --pc-warn-dot: #f5bd66;
+
+          --pc-btn-bg: #ff6363;
+          --pc-btn-hover: #ff7c7c;
+          --pc-btn-ink: #07080a;
+        }
+      }
+
+      :root[data-theme="dark"] {
+        --pc-highlight-stroke: #ff6363;
+        --pc-highlight-fill: rgba(255, 99, 99, 0.1);
+        --pc-highlight-halo-inner: rgba(255, 255, 255, 0.72);
+        --pc-highlight-halo-outer: rgba(0, 0, 0, 0.44);
+        --pc-highlight-glow: rgba(255, 99, 99, 0.24);
+
+        --pc-pill-bg: rgba(18, 19, 22, 0.92);
+        --pc-pill-border: rgba(245, 245, 247, 0.14);
+        --pc-pill-sheen: rgba(255, 255, 255, 0.08);
+        --pc-pill-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 36px rgba(0, 0, 0, 0.54),
+          0 4px 12px rgba(0, 0, 0, 0.34);
+
+        --pc-ink: #f5f5f7;
+        --pc-secondary: #c7cad1;
+        --pc-muted: #9a9ea8;
+        --pc-badge-bg: rgba(245, 245, 247, 0.09);
+        --pc-divider: rgba(245, 245, 247, 0.12);
+
+        --pc-secure-bg: rgba(255, 99, 99, 0.18);
+        --pc-secure-ink: #ff9c9c;
+        --pc-warn-dot: #f5bd66;
+
+        --pc-btn-bg: #ff6363;
+        --pc-btn-hover: #ff7c7c;
+        --pc-btn-ink: #07080a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        user-select: none;
+        -webkit-user-select: none;
+        font-family: var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+
+      .overlay-stage {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        cursor: crosshair;
+      }
+
+      .overlay-stage[data-custom-cursor="true"] {
+        cursor: none;
+      }
+
+      .overlay-stage[data-stage="locked"] {
+        cursor: default;
+        pointer-events: none;
+      }
+
+      /* ── Live Snap & Locked Highlight Box ── */
+      .highlight-box {
+        position: fixed;
+        left: 0;
+        top: 0;
+        border-radius: 7px;
+        border: 2px solid var(--pc-highlight-stroke);
+        background: var(--pc-highlight-fill);
+        box-shadow:
+          0 0 0 1px var(--pc-highlight-halo-inner),
+          0 0 0 2px var(--pc-highlight-halo-outer),
+          0 8px 24px var(--pc-highlight-glow);
+        pointer-events: none;
+        will-change: transform, width, height;
+        transition:
+          transform 120ms var(--ease),
+          width 120ms var(--ease),
+          height 120ms var(--ease),
+          opacity 100ms ease;
+      }
+
+      .highlight-box[data-instant="true"] {
+        transition: none;
+      }
+
+      .highlight-box[data-locked="true"] {
+        background: rgba(255, 99, 99, 0.06);
+        animation: locked-breathe 2.4s ease-in-out infinite;
+      }
+
+      @keyframes locked-breathe {
+        0%,
+        100% {
+          opacity: 0.72;
+          box-shadow:
+            0 0 0 1px var(--pc-highlight-halo-inner),
+            0 0 0 2px var(--pc-highlight-halo-outer),
+            0 4px 16px var(--pc-highlight-glow);
+        }
+        50% {
+          opacity: 1;
+          box-shadow:
+            0 0 0 1px var(--pc-highlight-halo-inner),
+            0 0 0 2px var(--pc-highlight-halo-outer),
+            0 10px 30px var(--pc-highlight-glow);
+        }
+      }
+
+      /* ── Marquee Region Selection Box ── */
+      .marquee-box {
+        position: fixed;
+        left: 0;
+        top: 0;
+        border-radius: 6px;
+        border: 1.5px dashed var(--pc-highlight-stroke);
+        background: var(--pc-highlight-fill);
+        box-shadow:
+          0 0 0 1px var(--pc-highlight-halo-inner),
+          0 0 0 2px var(--pc-highlight-halo-outer);
+        pointer-events: none;
+      }
+
+      .marquee-size-badge {
+        position: absolute;
+        right: -2px;
+        bottom: -26px;
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 6px;
+        background: rgba(16, 17, 20, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+        color: #f5f5f7;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .marquee-size-badge[data-inside="true"] {
+        right: 6px;
+        bottom: 6px;
+      }
+
+      /* ── Floating Context Pill (above or inside highlight box) ── */
+      .context-pill {
+        position: fixed;
+        left: 0;
+        top: 0;
+        z-index: 20;
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        max-width: min(500px, calc(100vw - 16px));
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 9px;
+        background: var(--pc-pill-bg);
+        border: 1px solid var(--pc-pill-border);
+        box-shadow:
+          inset 0 1px 0 var(--pc-pill-sheen),
+          var(--pc-pill-shadow);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        pointer-events: none;
+        will-change: transform;
+        transition: transform 110ms var(--ease);
+      }
+
+      .context-pill-icon {
+        width: 14px;
+        height: 14px;
+        border-radius: 3px;
+        object-fit: contain;
+        flex: none;
+      }
+
+      .context-pill-app {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--pc-ink);
+        white-space: nowrap;
+        flex: none;
+      }
+
+      .context-pill-sep {
+        color: var(--pc-muted);
+        font-size: 11px;
+        flex: none;
+      }
+
+      .context-pill-target {
+        font-size: 12px;
+        font-weight: 450;
+        color: var(--pc-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .context-pill-depth {
+        display: inline-flex;
+        align-items: center;
+        height: 17px;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: var(--pc-badge-bg);
+        color: var(--pc-secondary);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        flex: none;
+      }
+
+      .context-pill-secure {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 5px;
+        background: var(--pc-secure-bg);
+        color: var(--pc-secure-ink);
+        font-size: 11px;
+        font-weight: 550;
+        white-space: nowrap;
+        flex: none;
+      }
+
+      .context-pill-hint {
+        padding-left: 6px;
+        margin-left: 2px;
+        border-left: 1px solid var(--pc-divider);
+        font-size: 11px;
+        font-weight: 450;
+        color: var(--pc-muted);
+        white-space: nowrap;
+        flex: none;
+      }
+
+      /* ── Custom Precision Crosshair + Floating Obsidian LingerX Pill ── */
+      .cursor-reticle {
+        position: fixed;
+        left: 0;
+        top: 0;
+        z-index: 30;
+        width: 18px;
+        height: 18px;
+        margin-left: -9px;
+        margin-top: -9px;
+        pointer-events: none;
+        will-change: transform;
+      }
+
+      .cursor-pill {
+        position: fixed;
+        left: 0;
+        top: 0;
+        z-index: 30;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 24px;
+        padding: 0 9px 0 8px;
+        border-radius: 999px;
+        background: rgba(15, 16, 19, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow:
+          inset 0 1px 0 rgba(255, 255, 255, 0.1),
+          0 8px 22px rgba(0, 0, 0, 0.42),
+          0 0 0 1px rgba(0, 0, 0, 0.25);
+        color: #f5f5f7;
+        font-size: 11.5px;
+        font-weight: 550;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+        pointer-events: none;
+        will-change: transform;
+      }
+
+      .cursor-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: #ff6363;
+        box-shadow: 0 0 0 2px rgba(255, 99, 99, 0.28);
+        animation: cursor-pulse 1.6s ease-in-out infinite;
+        flex: none;
+      }
+
+      @keyframes cursor-pulse {
+        0%,
+        100% {
+          transform: scale(0.92);
+          opacity: 0.78;
+        }
+        50% {
+          transform: scale(1.1);
+          opacity: 1;
+        }
+      }
+
+      /* ── Top-Center Accessibility Fallback Banner ── */
+      .a11y-banner {
+        position: fixed;
+        top: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 40;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        max-width: calc(100vw - 32px);
+        padding: 6px 8px 6px 12px;
+        border-radius: 999px;
+        background: var(--pc-pill-bg);
+        border: 1px solid var(--pc-pill-border);
+        box-shadow:
+          inset 0 1px 0 var(--pc-pill-sheen),
+          var(--pc-pill-shadow);
+        backdrop-filter: blur(20px);
+        -webkit-backdrop-filter: blur(20px);
+        color: var(--pc-ink);
+        font-size: 12.5px;
+        line-height: 1.3;
+        cursor: default;
+      }
+
+      .a11y-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--pc-warn-dot);
+        flex: none;
+      }
+
+      .a11y-text {
+        color: var(--pc-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .a11y-btn {
+        display: inline-flex;
+        align-items: center;
+        height: 24px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 999px;
+        background: var(--pc-btn-bg);
+        color: var(--pc-btn-ink);
+        font-family: var(--font-sans);
+        font-size: 11.5px;
+        font-weight: 550;
+        white-space: nowrap;
+        cursor: pointer;
+        flex: none;
+        transition: background-color 110ms var(--ease);
+      }
+
+      .a11y-btn:hover {
+        background: var(--pc-btn-hover);
+      }
+
+      .a11y-btn:focus-visible {
+        outline: 2px solid var(--pc-highlight-stroke);
+        outline-offset: 2px;
+      }
+
+      /* ── Subtle Bottom-Center Hint Bar ── */
+      .bottom-hint {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 25;
+        display: inline-flex;
+        align-items: center;
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 999px;
+        background: var(--pc-pill-bg);
+        border: 1px solid var(--pc-pill-border);
+        box-shadow:
+          inset 0 1px 0 var(--pc-pill-sheen),
+          var(--pc-pill-shadow);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        color: var(--pc-secondary);
+        font-size: 12px;
+        font-weight: 450;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .highlight-box,
+        .context-pill {
+          transition: none !important;
+        }
+        .highlight-box[data-locked="true"],
+        .cursor-dot {
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      class="overlay-stage"
+      id="overlay-stage"
+      data-stage="picking"
+      data-custom-cursor="false"
+    >
+      <div
+        class="a11y-banner"
+        id="a11y-banner"
+        role="status"
+        aria-live="polite"
+        hidden
+      >
+        <span class="a11y-dot" aria-hidden="true"></span>
+        <span class="a11y-text" data-t="overlayA11yFallback"></span>
+        <button
+          class="a11y-btn"
+          id="a11y-open-btn"
+          type="button"
+          data-t="overlayOpenSettings"
+        ></button>
+      </div>
+
+      <div class="highlight-box" id="highlight-box" hidden></div>
+
+      <div class="context-pill" id="context-pill" hidden>
+        <img class="context-pill-icon" id="context-pill-icon" alt="" hidden />
+        <span class="context-pill-app" id="context-pill-app"></span>
+        <span
+          class="context-pill-sep"
+          id="context-pill-sep"
+          aria-hidden="true"
+          hidden
+          >·</span
+        >
+        <span
+          class="context-pill-target"
+          id="context-pill-target"
+          hidden
+        ></span>
+        <span class="context-pill-depth" id="context-pill-depth" hidden></span>
+        <span class="context-pill-secure" id="context-pill-secure" hidden>
+          <svg
+            width="11"
+            height="11"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 3L5 6V11C5 16 8 19.8 12 21C16 19.8 19 16 19 11V6L12 3Z"
+            />
+          </svg>
+          <span data-t="overlaySecureField"></span>
+        </span>
+        <span class="context-pill-hint" data-t="overlayHoverHint"></span>
+      </div>
+
+      <div class="marquee-box" id="marquee-box" hidden>
+        <span class="marquee-size-badge" id="marquee-size-badge"></span>
+      </div>
+
+      <div
+        class="bottom-hint"
+        id="bottom-hint"
+        data-t="overlayBottomHint"
+      ></div>
+
+      <div class="cursor-reticle" id="cursor-reticle" hidden aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+          <path
+            d="M9 1.5V6M9 12V16.5M1.5 9H6M12 9H16.5"
+            stroke="#000000"
+            stroke-opacity="0.55"
+            stroke-width="3"
+            stroke-linecap="round"
+          />
+          <path
+            d="M9 1.5V6M9 12V16.5M1.5 9H6M12 9H16.5"
+            stroke="#FFFFFF"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+          <circle cx="9" cy="9" r="1.75" fill="#ff6363" />
+        </svg>
+      </div>
+
+      <div class="cursor-pill" id="cursor-pill" hidden aria-hidden="true">
+        <span class="cursor-dot"></span>
+        <span data-t="overlayCursorBrand"></span>
+      </div>
+    </div>
+
+    <script>
+      const DRAG_THRESHOLD_PX = 8;
+      const WHEEL_STEP_PX = 40;
+      const EDGE_MARGIN_PX = 8;
+
+      const stageEl = document.getElementById("overlay-stage");
+      const a11yBanner = document.getElementById("a11y-banner");
+      const a11yOpenBtn = document.getElementById("a11y-open-btn");
+      const highlightBox = document.getElementById("highlight-box");
+      const contextPill = document.getElementById("context-pill");
+      const contextPillIcon = document.getElementById("context-pill-icon");
+      const contextPillApp = document.getElementById("context-pill-app");
+      const contextPillSep = document.getElementById("context-pill-sep");
+      const contextPillTarget = document.getElementById("context-pill-target");
+      const contextPillDepth = document.getElementById("context-pill-depth");
+      const contextPillSecure = document.getElementById("context-pill-secure");
+      const marqueeBox = document.getElementById("marquee-box");
+      const marqueeSizeBadge = document.getElementById("marquee-size-badge");
+      const bottomHint = document.getElementById("bottom-hint");
+      const cursorReticle = document.getElementById("cursor-reticle");
+      const cursorPill = document.getElementById("cursor-pill");
+
+      let overlayState = {
+        stage: "picking",
+        theme: "system",
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        displayBounds: {
+          x: 0,
+          y: 0,
+          width: window.innerWidth,
+          height: window.innerHeight,
+        },
+        lockedBounds: null,
+      };
+
+      let hoveredPayload = null;
+      let hasShownHighlight = false;
+      let pointerActive = false;
+      let pointerOverBanner = false;
+      let pointerClientX = 0;
+      let pointerClientY = 0;
+      let pointerDown = false;
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let isDragging = false;
+      let hoverInFlight = false;
+      let hoverRaf = 0;
+      let queuedHoverPoint = null;
+      let wheelDeltaAccum = 0;
+      let scopeInFlight = false;
+
+      const api = () => window.lingerPointChatOverlay;
+
+      const safeDataImageUrl = (url) =>
+        typeof url === "string" &&
+        /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);/i.test(url)
+          ? url
+          : "";
+
+      const getDisplayOrigin = () => {
+        const b = overlayState.displayBounds;
+        return {
+          x: typeof b?.x === "number" && Number.isFinite(b.x) ? b.x : 0,
+          y: typeof b?.y === "number" && Number.isFinite(b.y) ? b.y : 0,
+        };
+      };
+
+      const toGlobalPoint = (clientX, clientY) => {
+        const origin = getDisplayOrigin();
+        return {
+          x: Math.round(origin.x + clientX),
+          y: Math.round(origin.y + clientY),
+        };
+      };
+
+      const toLocalBounds = (bounds) => {
+        if (
+          !bounds ||
+          typeof bounds.width !== "number" ||
+          typeof bounds.height !== "number"
+        ) {
+          return null;
+        }
+        const origin = getDisplayOrigin();
+        return {
+          x: bounds.x - origin.x,
+          y: bounds.y - origin.y,
+          width: Math.max(2, bounds.width),
+          height: Math.max(2, bounds.height),
+        };
+      };
+
+      const applyTheme = (theme) => {
+        if (theme === "dark" || theme === "light") {
+          document.documentElement.dataset.theme = theme;
+        } else {
+          delete document.documentElement.dataset.theme;
+        }
+      };
+
+      const extractDepthLabel = (payload) => {
+        if (!payload) return "";
+        if (
+          typeof payload.scopeDepth === "number" &&
+          typeof payload.maxScopeDepth === "number" &&
+          payload.maxScopeDepth > 0
+        ) {
+          return t("overlayDepthBadge", {
+            current: Math.min(
+              payload.maxScopeDepth + 1,
+              Math.max(1, payload.scopeDepth + 1),
+            ),
+            total: payload.maxScopeDepth + 1,
+          });
+        }
+        if (
+          typeof payload.scopeIndex === "number" &&
+          typeof payload.scopeCount === "number" &&
+          payload.scopeCount > 1
+        ) {
+          return t("overlayDepthBadge", {
+            current: payload.scopeIndex + 1,
+            total: payload.scopeCount,
+          });
+        }
+        if (
+          typeof payload.depthIndex === "number" &&
+          typeof payload.depthCount === "number" &&
+          payload.depthCount > 1
+        ) {
+          return t("overlayDepthBadge", {
+            current: payload.depthIndex + 1,
+            total: payload.depthCount,
+          });
+        }
+        if (
+          typeof payload.depth === "number" &&
+          typeof payload.maxDepth === "number" &&
+          payload.maxDepth > 1
+        ) {
+          const current = Math.min(
+            payload.maxDepth,
+            Math.max(1, payload.depth + (payload.depth === 0 ? 1 : 0)),
+          );
+          return t("overlayDepthBadge", {
+            current,
+            total: payload.maxDepth,
+          });
+        }
+        return "";
+      };
+
+      const positionCursorVisuals = (clientX, clientY) => {
+        const showCursor =
+          overlayState.stage === "picking" &&
+          pointerActive &&
+          !pointerOverBanner;
+        stageEl.dataset.customCursor = showCursor ? "true" : "false";
+        cursorReticle.hidden = !showCursor;
+        cursorPill.hidden = !showCursor;
+        if (!showCursor) return;
+
+        cursorReticle.style.transform = `translate3d(${Math.round(clientX)}px, ${Math.round(clientY)}px, 0)`;
+
+        const pillW = cursorPill.offsetWidth || 86;
+        const pillH = cursorPill.offsetHeight || 24;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+
+        let pillX = clientX + 16;
+        let pillY = clientY + 18;
+        if (pillX + pillW + EDGE_MARGIN_PX > vw) {
+          pillX = Math.max(EDGE_MARGIN_PX, clientX - pillW - 14);
+        }
+        if (pillY + pillH + EDGE_MARGIN_PX > vh) {
+          pillY = Math.max(EDGE_MARGIN_PX, clientY - pillH - 14);
+        }
+        cursorPill.style.transform = `translate3d(${Math.round(pillX)}px, ${Math.round(pillY)}px, 0)`;
+      };
+
+      const renderHighlight = (bounds, locked) => {
+        const local = toLocalBounds(bounds);
+        if (!local) {
+          highlightBox.hidden = true;
+          hasShownHighlight = false;
+          return;
+        }
+        highlightBox.dataset.locked = locked ? "true" : "false";
+        if (!hasShownHighlight) {
+          highlightBox.dataset.instant = "true";
+        }
+        highlightBox.hidden = false;
+        highlightBox.style.transform = `translate3d(${Math.round(local.x)}px, ${Math.round(local.y)}px, 0)`;
+        highlightBox.style.width = `${Math.round(local.width)}px`;
+        highlightBox.style.height = `${Math.round(local.height)}px`;
+        if (!hasShownHighlight) {
+          hasShownHighlight = true;
+          requestAnimationFrame(() => {
+            highlightBox.dataset.instant = "false";
+          });
+        }
+      };
+
+      const renderContextPill = (payload) => {
+        if (
+          overlayState.stage !== "picking" ||
+          isDragging ||
+          !payload ||
+          !payload.bounds
+        ) {
+          contextPill.hidden = true;
+          return;
+        }
+        const local = toLocalBounds(payload.bounds);
+        if (!local) {
+          contextPill.hidden = true;
+          return;
+        }
+
+        const iconUrl = safeDataImageUrl(payload.appIconDataUrl);
+        if (iconUrl) {
+          contextPillIcon.src = iconUrl;
+          contextPillIcon.hidden = false;
+        } else {
+          contextPillIcon.removeAttribute("src");
+          contextPillIcon.hidden = true;
+        }
+
+        const appLabel =
+          (typeof payload.appName === "string" && payload.appName.trim()) ||
+          t("overlayModeElement");
+        const targetLabel =
+          (typeof payload.label === "string" && payload.label.trim()) ||
+          (typeof payload.windowTitle === "string" &&
+            payload.windowTitle.trim()) ||
+          (typeof payload.role === "string" && payload.role.trim()) ||
+          "";
+
+        contextPillApp.textContent = appLabel;
+        if (targetLabel && targetLabel !== appLabel) {
+          contextPillSep.hidden = false;
+          contextPillTarget.hidden = false;
+          contextPillTarget.textContent = targetLabel;
+        } else {
+          contextPillSep.hidden = true;
+          contextPillTarget.hidden = true;
+          contextPillTarget.textContent = "";
+        }
+
+        const depthText = extractDepthLabel(payload);
+        if (depthText) {
+          contextPillDepth.textContent = depthText;
+          contextPillDepth.hidden = false;
+        } else {
+          contextPillDepth.hidden = true;
+        }
+
+        contextPillSecure.hidden = !payload.isSecure;
+        contextPill.hidden = false;
+
+        const pillW = contextPill.offsetWidth || 240;
+        const pillH = contextPill.offsetHeight || 28;
+        const vw = window.innerWidth || 1280;
+        const flippedInside = local.y < 40;
+        const pillY = flippedInside ? local.y + 8 : local.y - pillH - 8;
+        const desiredX = flippedInside ? local.x + 8 : local.x;
+        const clampedX = Math.max(
+          EDGE_MARGIN_PX,
+          Math.min(vw - pillW - EDGE_MARGIN_PX, desiredX),
+        );
+        contextPill.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(Math.max(EDGE_MARGIN_PX, pillY))}px, 0)`;
+      };
+
+      const renderMarquee = (x1, y1, x2, y2) => {
+        const left = Math.min(x1, x2);
+        const top = Math.min(y1, y2);
+        const width = Math.max(1, Math.round(Math.abs(x2 - x1)));
+        const height = Math.max(1, Math.round(Math.abs(y2 - y1)));
+        marqueeBox.hidden = false;
+        marqueeBox.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+        marqueeBox.style.width = `${width}px`;
+        marqueeBox.style.height = `${height}px`;
+        marqueeSizeBadge.textContent = t("overlayRegionSize", {
+          width,
+          height,
+        });
+        const vh = window.innerHeight || 800;
+        marqueeSizeBadge.dataset.inside =
+          top + height + 30 > vh ? "true" : "false";
+      };
+
+      const renderStage = () => {
+        const stage = overlayState.stage || "picking";
+        stageEl.dataset.stage = stage;
+        applyTheme(overlayState.theme);
+
+        if (stage === "locked") {
+          a11yBanner.hidden = true;
+          bottomHint.hidden = true;
+          contextPill.hidden = true;
+          marqueeBox.hidden = true;
+          cursorReticle.hidden = true;
+          cursorPill.hidden = true;
+          stageEl.dataset.customCursor = "false";
+          const locked =
+            overlayState.lockedBounds || overlayState.capture?.bounds;
+          renderHighlight(locked, true);
+          return;
+        }
+
+        if (stage === "idle") {
+          a11yBanner.hidden = true;
+          bottomHint.hidden = true;
+          highlightBox.hidden = true;
+          contextPill.hidden = true;
+          marqueeBox.hidden = true;
+          cursorReticle.hidden = true;
+          cursorPill.hidden = true;
+          stageEl.dataset.customCursor = "false";
+          return;
+        }
+
+        // Picking stage
+        const needsA11y = overlayState.accessibilityGranted === false;
+        a11yBanner.hidden = !needsA11y;
+        bottomHint.hidden = needsA11y;
+        if (!isDragging) {
+          marqueeBox.hidden = true;
+          if (hoveredPayload?.bounds) {
+            renderHighlight(hoveredPayload.bounds, false);
+            renderContextPill(hoveredPayload);
+          } else {
+            highlightBox.hidden = true;
+            contextPill.hidden = true;
+          }
+        }
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      };
+
+      let activeHoverToken = null;
+      const runHoverQuery = async () => {
+        if (hoverInFlight || !queuedHoverPoint) return;
+        if (overlayState.stage !== "picking" || isDragging) {
+          queuedHoverPoint = null;
+          return;
+        }
+        const hoverFn = api()?.hoverAt;
+        if (typeof hoverFn !== "function") {
+          queuedHoverPoint = null;
+          return;
+        }
+        const point = queuedHoverPoint;
+        queuedHoverPoint = null;
+        hoverInFlight = true;
+        try {
+          const result = await hoverFn(toGlobalPoint(point.x, point.y));
+          if (overlayState.stage === "picking" && !isDragging) {
+            activeHoverToken = result?.token || null;
+            hoveredPayload = result || null;
+            renderStage();
+          }
+        } catch {
+          // Ignore transient hover probe failures while pointer moves.
+        } finally {
+          hoverInFlight = false;
+          if (
+            queuedHoverPoint &&
+            overlayState.stage === "picking" &&
+            !isDragging
+          ) {
+            void runHoverQuery();
+          }
+        }
+      };
+
+      const scheduleHover = (clientX, clientY) => {
+        queuedHoverPoint = { x: clientX, y: clientY };
+        if (hoverRaf) return;
+        const flush = () => {
+          hoverRaf = 0;
+          void runHoverQuery();
+        };
+        if (typeof requestAnimationFrame === "function") {
+          hoverRaf = requestAnimationFrame(flush);
+        } else {
+          flush();
+        }
+      };
+
+      const handleAdjustScope = async (delta) => {
+        const token = hoveredPayload?.token || activeHoverToken;
+        if (
+          overlayState.stage !== "picking" ||
+          isDragging ||
+          scopeInFlight ||
+          !token
+        ) {
+          return;
+        }
+        const adjustFn = api()?.adjustScope;
+        if (typeof adjustFn !== "function") return;
+        scopeInFlight = true;
+        try {
+          const next = await adjustFn({ token, delta });
+          if (next && overlayState.stage === "picking" && !isDragging) {
+            activeHoverToken = next.token || token;
+            hoveredPayload =
+              next.bounds && boundsIntersectsDisplay(next.bounds) ? next : null;
+            renderStage();
+          }
+        } catch {
+          // Ignore scope adjustment errors.
+        } finally {
+          scopeInFlight = false;
+        }
+      };
+
+      a11yBanner.addEventListener("pointerenter", () => {
+        pointerOverBanner = true;
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      });
+
+      a11yBanner.addEventListener("pointerleave", () => {
+        pointerOverBanner = false;
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      });
+
+      a11yOpenBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        api()?.openPermission?.("accessibility");
+      });
+
+      stageEl.addEventListener("pointerdown", (event) => {
+        if (overlayState.stage !== "picking" || event.button !== 0) return;
+        if (a11yBanner.contains(event.target)) return;
+        pointerDown = true;
+        isDragging = false;
+        dragStartX = event.clientX;
+        dragStartY = event.clientY;
+        pointerClientX = event.clientX;
+        pointerClientY = event.clientY;
+        pointerActive = true;
+        stageEl.setPointerCapture?.(event.pointerId);
+      });
+
+      stageEl.addEventListener("pointermove", (event) => {
+        if (overlayState.stage !== "picking") return;
+        pointerActive = true;
+        pointerClientX = event.clientX;
+        pointerClientY = event.clientY;
+        positionCursorVisuals(pointerClientX, pointerClientY);
+
+        if (pointerDown) {
+          const dist = Math.hypot(
+            event.clientX - dragStartX,
+            event.clientY - dragStartY,
+          );
+          if (!isDragging && dist > DRAG_THRESHOLD_PX) {
+            isDragging = true;
+            highlightBox.hidden = true;
+            contextPill.hidden = true;
+          }
+          if (isDragging) {
+            renderMarquee(dragStartX, dragStartY, event.clientX, event.clientY);
+            return;
+          }
+        }
+
+        if (!pointerOverBanner) {
+          scheduleHover(event.clientX, event.clientY);
+        }
+      });
+
+      stageEl.addEventListener("pointerup", (event) => {
+        if (!pointerDown || overlayState.stage !== "picking") return;
+        pointerDown = false;
+        stageEl.releasePointerCapture?.(event.pointerId);
+
+        if (isDragging) {
+          isDragging = false;
+          const left = Math.min(dragStartX, event.clientX);
+          const top = Math.min(dragStartY, event.clientY);
+          const width = Math.round(Math.abs(event.clientX - dragStartX));
+          const height = Math.round(Math.abs(event.clientY - dragStartY));
+          marqueeBox.hidden = true;
+          if (width >= 8 && height >= 8) {
+            const origin = getDisplayOrigin();
+            api()?.commitRegion?.({
+              bounds: {
+                x: Math.round(origin.x + left),
+                y: Math.round(origin.y + top),
+                width,
+                height,
+              },
+            });
+          } else {
+            renderStage();
+          }
+          return;
+        }
+
+        const targetBounds = hoveredPayload?.bounds;
+        if (
+          !targetBounds ||
+          hoveredPayload?.found === false ||
+          targetBounds.width < 4 ||
+          targetBounds.height < 4
+        ) {
+          renderStage();
+          return;
+        }
+        const globalPt = toGlobalPoint(event.clientX, event.clientY);
+        const commitPayload = {
+          ...(hoveredPayload?.token ? { token: hoveredPayload.token } : {}),
+          x: globalPt.x,
+          y: globalPt.y,
+          bounds: targetBounds,
+          mode: hoveredPayload?.mode || "element",
+        };
+        api()?.commitElement?.(commitPayload);
+      });
+
+      stageEl.addEventListener("pointerleave", () => {
+        pointerActive = false;
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      });
+
+      window.addEventListener(
+        "wheel",
+        (event) => {
+          if (overlayState.stage !== "picking" || isDragging) return;
+          if (!(hoveredPayload?.token || activeHoverToken)) return;
+          wheelDeltaAccum += event.deltaY;
+          if (Math.abs(wheelDeltaAccum) >= WHEEL_STEP_PX) {
+            const delta = wheelDeltaAccum < 0 ? 1 : -1;
+            wheelDeltaAccum = 0;
+            void handleAdjustScope(delta);
+          }
+        },
+        { passive: true },
+      );
+
+      document.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          api()?.cancel?.();
+          return;
+        }
+        if (overlayState.stage !== "picking" || isDragging) return;
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          void handleAdjustScope(1);
+          return;
+        }
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          void handleAdjustScope(-1);
+        }
+      });
+
+      const boundsIntersectsDisplay = (bounds) => {
+        const db = overlayState.displayBounds;
+        if (!bounds || !db || !db.width || !db.height) return true;
+        const cx = bounds.x + bounds.width / 2;
+        const cy = bounds.y + bounds.height / 2;
+        return (
+          cx >= db.x &&
+          cx <= db.x + db.width &&
+          cy >= db.y &&
+          cy <= db.y + db.height
+        );
+      };
+
+      const applyState = (next) => {
+        if (!next || typeof next !== "object") return;
+        const prevStage = overlayState.stage;
+        overlayState = { ...overlayState, ...next };
+        if (overlayState.stage !== prevStage) {
+          hasShownHighlight = false;
+          isDragging = false;
+          pointerDown = false;
+          if (overlayState.stage !== "picking") {
+            hoveredPayload = null;
+            activeHoverToken = null;
+          }
+        } else if (overlayState.stage === "picking" && "hover" in next) {
+          activeHoverToken = next.hover?.token || null;
+          hoveredPayload =
+            next.hover?.bounds && boundsIntersectsDisplay(next.hover.bounds)
+              ? next.hover
+              : null;
+        }
+        renderStage();
+      };
+
+      const applyLanguagePayload = (payload) => {
+        if (!payload || typeof payload !== "object" || !payload.messages)
+          return;
+        MESSAGES.language = payload.language || MESSAGES.language;
+        MESSAGES.messages = payload.messages;
+        document.documentElement.lang = MESSAGES.language;
+        for (const el of document.querySelectorAll("[data-t]")) {
+          el.textContent = t(el.dataset.t);
+        }
+        for (const attribute of ["title", "aria-label", "placeholder", "alt"]) {
+          for (const el of document.querySelectorAll(`[data-t-${attribute}]`)) {
+            el.setAttribute(
+              attribute,
+              t(el.getAttribute(`data-t-${attribute}`)),
+            );
+          }
+        }
+        renderStage();
+      };
+
+      api()?.onState?.(applyState);
+      api()?.onLanguageChanged?.(applyLanguagePayload);
+      void api()
+        ?.getState?.()
+        .then(applyState)
+        .catch(() => undefined);
+    </script>
+  </body>
+</html>

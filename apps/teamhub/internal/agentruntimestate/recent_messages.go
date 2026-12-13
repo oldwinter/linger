@@ -35,13 +35,16 @@ func recentMessagesForFreshSession(
 	owner contextRecord,
 	initial []StoredRuntimeInput,
 	attemptCount int32,
+	forceForRecovery bool,
 ) (*RecentMessages, error) {
-	_, err := queries.GetAgentRuntimeSession(ctx, owner.ContextKey)
-	if err == nil {
-		return nil, nil
-	}
-	if !isNoRows(err) {
-		return nil, err
+	if !forceForRecovery {
+		_, err := queries.GetAgentRuntimeSession(ctx, owner.ContextKey)
+		if err == nil {
+			return nil, nil
+		}
+		if !isNoRows(err) {
+			return nil, err
+		}
 	}
 	inboxID := primaryRecentMessagesInbox(owner, initial)
 	if inboxID == "" {
@@ -95,7 +98,7 @@ func recentMessagesForFreshSession(
 		return nil, err
 	}
 	var afterAgentRows []store.ReadAgentHistoryMessagesRow
-	if attemptCount > 1 && anchor != nil {
+	if (attemptCount > 1 || forceForRecovery) && anchor != nil {
 		latestRows, err := queries.ReadAgentHistoryMessages(ctx, store.ReadAgentHistoryMessagesParams{
 			TenantID:   owner.TenantID,
 			ActorID:    owner.AgentActorID,

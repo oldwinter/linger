@@ -18,7 +18,7 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   retry: "Retry",
   emptyTitle: "No Agent runs in this window",
   emptyBody:
-    "Send a message in a Room or run a Routine to see token totals, cache hit rates, and run health here.",
+    "Send a message in a Room or run an Automation to see token totals, cache hit rates, and run health here.",
   kpiRegionAria: "Usage KPI summary",
   kpiTotalTokens: "Total Tokens",
   kpiLocalVsCloud: "{local} local · {cloud} cloud",

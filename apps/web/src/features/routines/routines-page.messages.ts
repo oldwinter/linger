@@ -1,21 +1,21 @@
 import { defineMessages } from "@/i18n/messages";
 
 /**
- * Global Routines management page copy.
- * Product names ("Routine", "Agent", "Room", "PR", "Cron") stay in English
- * across locales per zh-CN.glossary.md.
+ * Global Automations management page copy.
+ * Product names ("Agent", "Room", "PR", "Cron") stay in English
+ * across locales per zh-CN.glossary.md; "Automation" is localized.
  */
 export const routinesHubMessages = defineMessages("routinesHub", {
-  title: "Routines",
+  title: "Automations",
   subtitle:
     "Scheduled tasks, event watches, and app listeners across all Agents and Rooms.",
-  newRoutine: "New routine",
-  refreshRoutines: "Refresh routines",
-  newRoutineInTarget: "New routine in {target}",
-  loadingRoutines: "Loading routines",
-  loadFailed: "Could not load routines.",
-  searchPlaceholder: "Search routines, instructions, Agents, or Rooms…",
-  searchAriaLabel: "Search routines",
+  newRoutine: "New automation",
+  refreshRoutines: "Refresh automations",
+  newRoutineInTarget: "New automation in {target}",
+  loadingRoutines: "Loading automations",
+  loadFailed: "Could not load automations.",
+  searchPlaceholder: "Search automations, instructions, Agents, or Rooms…",
+  searchAriaLabel: "Search automations",
   clearSearch: "Clear search",
   filterStatusLabel: "Filter by status",
   filterAll: "All",
@@ -32,12 +32,12 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   statActive: { one: "{count} active", other: "{count} active" },
   statPaused: { one: "{count} paused", other: "{count} paused" },
   statWatching: { one: "{count} watching", other: "{count} watching" },
-  statTotal: { one: "{count} routine", other: "{count} routines" },
-  emptyTitle: "No routines yet",
+  statTotal: { one: "{count} automation", other: "{count} automations" },
+  emptyTitle: "No automations yet",
   emptyBody:
     "Schedule recurring check-ins, one-time reminders, or event watches for any Agent or Room.",
-  emptyNoRoomsHint: "Create or restore a Room before adding a Routine.",
-  emptyFilteredTitle: "No matching routines",
+  emptyNoRoomsHint: "Create or restore a Room before adding an Automation.",
+  emptyFilteredTitle: "No matching automations",
   emptyFilteredBody:
     "Try adjusting your search query or clearing the active filters.",
   resetFilters: "Clear filters",
@@ -46,7 +46,7 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   groupArchivedBadge: "Archived",
   groupArchivedReadOnly: "Archived · Read-only",
   groupOpenRoom: "Open chat",
-  groupAddRoutine: "Add routine",
+  groupAddRoutine: "Add automation",
   badgeOnce: "Once",
   badgeListener: "Listener",
   badgePrWatch: "PR watch",
@@ -68,16 +68,16 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   runNowAction: "Run now",
   runNowSucceeded: "Triggered “{name}”.",
   runNowFailed: "Could not run “{name}”.",
-  editAction: "Edit routine",
+  editAction: "Edit automation",
   inspectAction: "Show details",
   collapseAction: "Hide details",
   openSourceRoom: "Open {name}",
-  archivedSwitchHint: "Restore this Room to manage or run its Routines.",
-  doneSwitchHint: "This one-time Routine has finished.",
+  archivedSwitchHint: "Restore this Room to manage or run its Automations.",
+  doneSwitchHint: "This one-time Automation has finished.",
   listenerRunHint: "App listeners trigger automatically when events arrive.",
   chooseTargetTitle: "Choose Agent or Room",
   chooseTargetDescription:
-    "Select where this Routine will run and post its output.",
+    "Select where this Automation will run and post its output.",
   chooseTargetSearchPlaceholder: "Filter Agents or Rooms…",
   chooseTargetSearchLabel: "Filter target Agents or Rooms",
   chooseTargetDirectSection: "Agents",
@@ -89,10 +89,10 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   changeTarget: "Change",
   unknownRoom: "Room",
   deletedRoutineToast: "Deleted “{name}”.",
-  groupCount: { one: "{count} routine", other: "{count} routines" },
+  groupCount: { one: "{count} automation", other: "{count} automations" },
   resultsShown: {
-    one: "Showing {shown} of {total} routine",
-    other: "Showing {shown} of {total} routines",
+    one: "Showing {shown} of {total} automation",
+    other: "Showing {shown} of {total} automations",
   },
   listenerDescription: "Automatic app listener managed via connected apps.",
 });

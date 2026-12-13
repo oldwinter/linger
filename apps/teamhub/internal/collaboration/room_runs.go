@@ -35,6 +35,9 @@ func (s *Service) RoomRunStatuses(ctx context.Context, accountID, roomID string)
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))
 	}
+	if err := s.enrichRoomRunRecoveryMetadata(ctx, items); err != nil {
+		return nil, err
+	}
 	return items, nil
 }
 
@@ -62,7 +65,56 @@ func (s *Service) RuntimePresentationRuns(ctx context.Context, accountID, roomID
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))
 	}
+	if err := s.enrichRoomRunRecoveryMetadata(ctx, items); err != nil {
+		return nil, internal("enrich Runtime presentation recovery metadata", err)
+	}
 	return items, nil
+}
+
+func (s *Service) enrichRoomRunRecoveryMetadata(ctx context.Context, items []httpapi.RoomRunStatus) error {
+	if len(items) == 0 {
+		return nil
+	}
+	runIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.RunId != "" {
+			runIDs = append(runIDs, item.RunId)
+		}
+	}
+	if len(runIDs) == 0 {
+		return nil
+	}
+	projections, err := s.queries.ListRestartRecoveryProjectionsByRunIDs(ctx, runIDs)
+	if err != nil {
+		return err
+	}
+	byRunID := make(map[string]store.ListRestartRecoveryProjectionsByRunIDsRow, len(projections))
+	for _, proj := range projections {
+		byRunID[proj.RunID] = proj
+	}
+	for i := range items {
+		proj, ok := byRunID[items[i].RunId]
+		if !ok {
+			continue
+		}
+		if proj.RecoveryOrigin != "" {
+			origin := httpapi.RoomRunRecoveryOrigin(proj.RecoveryOrigin)
+			items[i].RecoveryOrigin = &origin
+		}
+		if proj.ResumedFromRunID != "" {
+			fromID := proj.ResumedFromRunID
+			items[i].ResumedFromRunId = &fromID
+		}
+		if proj.ResumeAvailable {
+			available := true
+			items[i].ResumeAvailable = &available
+		}
+		if proj.RecoverySuppressionReason != "" {
+			reason := proj.RecoverySuppressionReason
+			items[i].RecoverySuppressionReason = &reason
+		}
+	}
+	return nil
 }
 
 // RoomContextTelemetry returns per-Agent context occupancy, cumulative session

@@ -540,7 +540,7 @@ func (c *airlockCore) buildBlockedResponse(inspected *inspectedRequest) (int, []
 }
 
 func (c *airlockCore) rehydrateJSONBody(sessionID string, proto WireProtocol, body []byte) ([]byte, int) {
-	if !c.vault.HasSession(sessionID) || len(body) == 0 {
+	if c.vault == nil || !c.vault.HasSession(sessionID) || len(body) == 0 {
 		return body, 0
 	}
 	var doc map[string]any
@@ -554,7 +554,15 @@ func (c *airlockCore) rehydrateJSONBody(sessionID string, proto WireProtocol, bo
 		if text == "" {
 			continue
 		}
-		restored, count := c.vault.RehydrateText(sessionID, text)
+		var (
+			restored string
+			count    int
+		)
+		if slot.jsonStringEscape {
+			restored, count = c.vault.RehydrateJSONStringText(sessionID, text)
+		} else {
+			restored, count = c.vault.RehydrateText(sessionID, text)
+		}
 		if count > 0 {
 			slot.set(restored)
 			total += count
@@ -711,13 +719,24 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, nil
 	}
 
-	if strings.Contains(ct, "application/json") {
-		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, t.core.maxPayloadBytes))
-		_ = resp.Body.Close()
+	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, t.core.maxPayloadBytes+1))
 		if readErr != nil {
+			_ = resp.Body.Close()
 			t.core.emitAudit(inspected, 0, 0)
 			return nil, readErr
 		}
+		if int64(len(rawResp)) > t.core.maxPayloadBytes {
+			// Oversized JSON response exceeds buffering budget: stream raw bytes
+			// through without truncation or unbounded RAM allocation.
+			resp.Body = &multiReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(rawResp), resp.Body),
+				closer: resp.Body,
+			}
+			t.core.emitAudit(inspected, 0, max(resp.ContentLength, int64(len(rawResp))))
+			return resp, nil
+		}
+		_ = resp.Body.Close()
 		rehydrated, count := t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
 		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
 		resp.ContentLength = int64(len(rehydrated))
@@ -847,6 +866,18 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw.finish()
 }
 
+type multiReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (m *multiReadCloser) Close() error {
+	if m.closer != nil {
+		return m.closer.Close()
+	}
+	return nil
+}
+
 type airlockResponseWriter struct {
 	dst           http.ResponseWriter
 	core          *airlockCore
@@ -856,6 +887,7 @@ type airlockResponseWriter struct {
 	status        int
 	wroteHeader   bool
 	isSSE         bool
+	streamingRaw  bool
 	sse           *SSERehydrator
 	jsonBuf       bytes.Buffer
 	bytesReceived int64
@@ -864,6 +896,41 @@ type airlockResponseWriter struct {
 
 func (w *airlockResponseWriter) Header() http.Header {
 	return w.header
+}
+
+func (w *airlockResponseWriter) maxBufferBytes() int64 {
+	if w.core != nil && w.core.maxPayloadBytes > 0 {
+		return w.core.maxPayloadBytes
+	}
+	return defaultMaxPayloadBytes
+}
+
+func (w *airlockResponseWriter) setAirlockHeaders(dst http.Header) {
+	if w.inspected == nil {
+		return
+	}
+	dst.Set(HeaderAirlockAction, string(w.inspected.action))
+	dst.Set(HeaderSessionID, w.inspected.sessionID)
+	dst.Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
+}
+
+func (w *airlockResponseWriter) spillRawToDest() error {
+	w.streamingRaw = true
+	copyHeaders(w.dst.Header(), w.header)
+	w.setAirlockHeaders(w.dst.Header())
+	w.dst.WriteHeader(w.status)
+	if f, ok := w.dst.(http.Flusher); ok {
+		w.flusher = f
+	}
+	if w.jsonBuf.Len() > 0 {
+		buffered := w.jsonBuf.Bytes()
+		if _, err := w.dst.Write(buffered); err != nil {
+			w.jsonBuf.Reset()
+			return err
+		}
+		w.jsonBuf.Reset()
+	}
+	return nil
 }
 
 func (w *airlockResponseWriter) WriteHeader(code int) {
@@ -878,9 +945,17 @@ func (w *airlockResponseWriter) WriteHeader(code int) {
 		w.sse = NewSSERehydrator(w.core.vault, w.inspected.sessionID, w.proto)
 		copyHeaders(w.dst.Header(), w.header)
 		w.dst.Header().Del("Content-Length")
-		w.dst.Header().Set(HeaderAirlockAction, string(w.inspected.action))
-		w.dst.Header().Set(HeaderSessionID, w.inspected.sessionID)
-		w.dst.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
+		w.setAirlockHeaders(w.dst.Header())
+		w.dst.WriteHeader(code)
+		if f, ok := w.dst.(http.Flusher); ok {
+			w.flusher = f
+		}
+		return
+	}
+	if !strings.Contains(ct, "application/json") && !isJSONContentType(ct) {
+		w.streamingRaw = true
+		copyHeaders(w.dst.Header(), w.header)
+		w.setAirlockHeaders(w.dst.Header())
 		w.dst.WriteHeader(code)
 		if f, ok := w.dst.(http.Flusher); ok {
 			w.flusher = f
@@ -905,11 +980,20 @@ func (w *airlockResponseWriter) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
+	if w.streamingRaw {
+		return w.dst.Write(p)
+	}
+	if int64(w.jsonBuf.Len())+int64(len(p)) > w.maxBufferBytes() {
+		if err := w.spillRawToDest(); err != nil {
+			return 0, err
+		}
+		return w.dst.Write(p)
+	}
 	return w.jsonBuf.Write(p)
 }
 
 func (w *airlockResponseWriter) Flush() {
-	if w.isSSE && w.flusher != nil {
+	if (w.isSSE || w.streamingRaw) && w.flusher != nil {
 		w.flusher.Flush()
 	}
 }
@@ -925,16 +1009,21 @@ func (w *airlockResponseWriter) finish() {
 		w.core.emitAudit(w.inspected, w.sse.RehydratedCount(), w.bytesReceived)
 		return
 	}
+	if w.streamingRaw {
+		if w.flusher != nil {
+			w.flusher.Flush()
+		}
+		w.core.emitAudit(w.inspected, 0, w.bytesReceived)
+		return
+	}
 	raw := w.jsonBuf.Bytes()
 	rehydratedCount := 0
 	ct := strings.ToLower(w.header.Get("Content-Type"))
-	if strings.Contains(ct, "application/json") {
+	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
 		raw, rehydratedCount = w.core.rehydrateJSONBody(w.inspected.sessionID, w.proto, raw)
 	}
 	copyHeaders(w.dst.Header(), w.header)
-	w.dst.Header().Set(HeaderAirlockAction, string(w.inspected.action))
-	w.dst.Header().Set(HeaderSessionID, w.inspected.sessionID)
-	w.dst.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
+	w.setAirlockHeaders(w.dst.Header())
 	w.dst.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.dst.WriteHeader(w.status)
 	_, _ = w.dst.Write(raw)
@@ -948,12 +1037,15 @@ func copyHeaders(dst, src http.Header) {
 }
 
 type textSlot struct {
-	get func() string
-	set func(string)
+	get              func() string
+	set              func(string)
+	jsonStringEscape bool
 }
 
-// collectPromptSlots extracts mutable references to every user/system/tool text
-// string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON.
+// collectPromptSlots extracts mutable references to every user/system/assistant/tool
+// text string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON,
+// staying strictly symmetric with response re-hydration fields (including thinking,
+// reasoning_content, summary, legacy function_call.arguments, and array-form output).
 func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 	var slots []textSlot
 	addMapKey := func(m map[string]any, key string) {
@@ -964,28 +1056,116 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			})
 		}
 	}
+	addJSONEncodedStringKey := func(m map[string]any, key string) {
+		raw, ok := m[key].(string)
+		if !ok || raw == "" {
+			return
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			addMapKey(m, key)
+			return
+		}
+		var subSlots []textSlot
+		collectAllStrings(parsed, &subSlots)
+		if len(subSlots) == 0 {
+			addMapKey(m, key)
+			return
+		}
+		for _, sub := range subSlots {
+			s := sub
+			slots = append(slots, textSlot{
+				get: s.get,
+				set: func(v string) {
+					s.set(v)
+					var buf bytes.Buffer
+					enc := json.NewEncoder(&buf)
+					enc.SetEscapeHTML(false)
+					if err := enc.Encode(parsed); err == nil {
+						m[key] = string(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
+					}
+				},
+			})
+		}
+	}
 
 	var walkContent func(parent map[string]any, key string)
+	var walkContentObject func(m map[string]any)
+	var walkContentSlice func(items []any)
+
+	walkContentObject = func(m map[string]any) {
+		if txtObj, ok := m["text"].(map[string]any); ok {
+			addMapKey(txtObj, "value")
+		} else {
+			addMapKey(m, "text")
+		}
+		addMapKey(m, "input_text")
+		addMapKey(m, "output_text")
+		addMapKey(m, "summary_text")
+		addMapKey(m, "partial_json")
+		addMapKey(m, "transcript")
+		addJSONEncodedStringKey(m, "arguments")
+
+		for _, nestedKey := range []string{"content", "output", "thinking", "reasoning", "reasoning_content", "summary", "refusal"} {
+			if _, exists := m[nestedKey]; exists {
+				walkContent(m, nestedKey)
+			}
+		}
+		if fc, ok := m["function_call"].(map[string]any); ok {
+			addJSONEncodedStringKey(fc, "arguments")
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			addJSONEncodedStringKey(fn, "arguments")
+		}
+		if tcs, ok := m["tool_calls"].([]any); ok {
+			for _, tcAny := range tcs {
+				tc, ok := tcAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				if fn, ok := tc["function"].(map[string]any); ok {
+					addJSONEncodedStringKey(fn, "arguments")
+				}
+				addJSONEncodedStringKey(tc, "arguments")
+			}
+		}
+		if audio, ok := m["audio"].(map[string]any); ok {
+			addMapKey(audio, "transcript")
+		}
+		if inputVal, hasInput := m["input"]; hasInput {
+			if inputObj, ok := inputVal.(map[string]any); ok {
+				collectAllStrings(inputObj, &slots)
+			} else {
+				walkContent(m, "input")
+			}
+		}
+	}
+
+	walkContentSlice = func(items []any) {
+		for i, elem := range items {
+			idx := i
+			switch typed := elem.(type) {
+			case string:
+				slots = append(slots, textSlot{
+					get: func() string { return items[idx].(string) },
+					set: func(v string) { items[idx] = v },
+				})
+			case map[string]any:
+				walkContentObject(typed)
+			case []any:
+				walkContentSlice(typed)
+			}
+		}
+	}
+
 	walkContent = func(parent map[string]any, key string) {
 		switch val := parent[key].(type) {
 		case string:
 			addMapKey(parent, key)
+		case map[string]any:
+			walkContentObject(val)
 		case []any:
-			for _, elem := range val {
-				m, ok := elem.(map[string]any)
-				if !ok {
-					continue
-				}
-				addMapKey(m, "text")
-				addMapKey(m, "input_text")
-				addMapKey(m, "output_text")
-				if _, hasContent := m["content"]; hasContent {
-					walkContent(m, "content")
-				}
-				if inputObj, ok := m["input"].(map[string]any); ok {
-					collectAllStrings(inputObj, &slots)
-				}
-			}
+			walkContentSlice(val)
 		}
 	}
 
@@ -993,47 +1173,21 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 	case ProtocolOpenAIChat:
 		if msgs, ok := doc["messages"].([]any); ok {
 			for _, msgAny := range msgs {
-				msg, ok := msgAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				walkContent(msg, "content")
-				if tcs, ok := msg["tool_calls"].([]any); ok {
-					for _, tcAny := range tcs {
-						if tc, ok := tcAny.(map[string]any); ok {
-							if fn, ok := tc["function"].(map[string]any); ok {
-								addMapKey(fn, "arguments")
-							}
-						}
-					}
+				if msg, ok := msgAny.(map[string]any); ok {
+					walkContentObject(msg)
 				}
 			}
 		}
 	case ProtocolOpenAIResponses:
-		addMapKey(doc, "instructions")
-		switch inp := doc["input"].(type) {
-		case string:
-			addMapKey(doc, "input")
-		case []any:
-			for _, itemAny := range inp {
-				item, ok := itemAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				walkContent(item, "content")
-				addMapKey(item, "output")
-				addMapKey(item, "arguments")
-			}
-		}
+		walkContent(doc, "instructions")
+		walkContent(doc, "input")
 	case ProtocolAnthropicMessages:
 		walkContent(doc, "system")
 		if msgs, ok := doc["messages"].([]any); ok {
 			for _, msgAny := range msgs {
-				msg, ok := msgAny.(map[string]any)
-				if !ok {
-					continue
+				if msg, ok := msgAny.(map[string]any); ok {
+					walkContentObject(msg)
 				}
-				walkContent(msg, "content")
 			}
 		}
 	}
@@ -1044,11 +1198,12 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 // responses from OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints.
 func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 	var slots []textSlot
-	addMapKey := func(m map[string]any, key string) {
+	addMapKey := func(m map[string]any, key string, jsonEscape bool) {
 		if _, ok := m[key].(string); ok {
 			slots = append(slots, textSlot{
-				get: func() string { return m[key].(string) },
-				set: func(v string) { m[key] = v },
+				get:              func() string { return m[key].(string) },
+				set:              func(v string) { m[key] = v },
+				jsonStringEscape: jsonEscape,
 			})
 		}
 	}
@@ -1062,14 +1217,18 @@ func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 					continue
 				}
 				if msg, ok := ch["message"].(map[string]any); ok {
-					addMapKey(msg, "content")
-					addMapKey(msg, "reasoning_content")
-					addMapKey(msg, "refusal")
+					addMapKey(msg, "content", false)
+					addMapKey(msg, "reasoning_content", false)
+					addMapKey(msg, "reasoning", false)
+					addMapKey(msg, "refusal", false)
+					if fc, ok := msg["function_call"].(map[string]any); ok {
+						addMapKey(fc, "arguments", true)
+					}
 					if tcs, ok := msg["tool_calls"].([]any); ok {
 						for _, tcAny := range tcs {
 							if tc, ok := tcAny.(map[string]any); ok {
 								if fn, ok := tc["function"].(map[string]any); ok {
-									addMapKey(fn, "arguments")
+									addMapKey(fn, "arguments", true)
 								}
 							}
 						}
@@ -1078,19 +1237,28 @@ func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			}
 		}
 	case ProtocolOpenAIResponses:
-		addMapKey(doc, "output_text")
+		addMapKey(doc, "output_text", false)
 		if outputs, ok := doc["output"].([]any); ok {
 			for _, itemAny := range outputs {
 				item, ok := itemAny.(map[string]any)
 				if !ok {
 					continue
 				}
-				addMapKey(item, "arguments")
+				addMapKey(item, "arguments", true)
+				addMapKey(item, "text", false)
+				addMapKey(item, "refusal", false)
 				if content, ok := item["content"].([]any); ok {
 					for _, partAny := range content {
 						if part, ok := partAny.(map[string]any); ok {
-							addMapKey(part, "text")
-							addMapKey(part, "refusal")
+							addMapKey(part, "text", false)
+							addMapKey(part, "refusal", false)
+						}
+					}
+				}
+				if summary, ok := item["summary"].([]any); ok {
+					for _, partAny := range summary {
+						if part, ok := partAny.(map[string]any); ok {
+							addMapKey(part, "text", false)
 						}
 					}
 				}
@@ -1103,8 +1271,8 @@ func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 				if !ok {
 					continue
 				}
-				addMapKey(block, "text")
-				addMapKey(block, "thinking")
+				addMapKey(block, "text", false)
+				addMapKey(block, "thinking", false)
 				if inputObj, ok := block["input"].(map[string]any); ok {
 					collectAllStrings(inputObj, &slots)
 				}

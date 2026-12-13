@@ -424,4 +424,32 @@ describe("proactive feature", () => {
     expect(none).not.toContain("<mandate-rules>");
     expect(none).toContain(`- ${PROACTIVE_RULES[0]}`);
   });
+
+  it("invokes optional checkCrew once after reviewing windows without blocking on failure", async () => {
+    const { client } = fakeClient([window(0)]);
+    const checkCrew = vi.fn().mockResolvedValue({
+      action: "proposed",
+      suggestion_id: "csug_proactive_1",
+    });
+    const outcomes = await reviewRoom(
+      { client: { ...client, checkCrew } },
+      "room_one",
+      "agent_one",
+    );
+    expect(outcomes).toHaveLength(1);
+    expect(checkCrew).toHaveBeenCalledTimes(1);
+    expect(checkCrew).toHaveBeenCalledWith("room_one", "agent_one", undefined);
+
+    const { client: client2 } = fakeClient([window(0)]);
+    const failingCheck = vi
+      .fn()
+      .mockRejectedValue(new Error("crew endpoint busy"));
+    const outcomes2 = await reviewRoom(
+      { client: { ...client2, checkCrew: failingCheck } },
+      "room_one",
+      "agent_one",
+    );
+    expect(outcomes2).toHaveLength(1);
+    expect(failingCheck).toHaveBeenCalledTimes(1);
+  });
 });

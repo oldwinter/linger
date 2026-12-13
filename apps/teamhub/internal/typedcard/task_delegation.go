@@ -27,18 +27,24 @@ type DelegatedTaskInput struct {
 	Coordinator             store.Actor
 	CoordinatorManagementID string
 	// Sponsor owns the Work Room; it must be a Human with an Account.
-	Sponsor        store.Actor
-	Name           string
-	Requirement    string
-	SelectedSkills []taskexecution.TaskSkillSpec
-	ThinkingEffort string
-	SourceKey      string
-	Hidden         bool
+	Sponsor     store.Actor
+	Name        string
+	Requirement string
+	// ExecutionRequirement optionally supplies the runtime-only Task brief
+	// (such as Sponsor-private Personal Wiki excerpts) delivered exclusively to
+	// the Sponsor-owned Work Room and executing Agent without writing private
+	// excerpts into tenant-shared work_items.description.
+	ExecutionRequirement string
+	SelectedSkills       []taskexecution.TaskSkillSpec
+	ThinkingEffort       string
+	SourceKey            string
+	Hidden               bool
 	// Quiet marks a Task started during a proactive wake or a Routine that
 	// serves a Tracking Item.
 	Quiet bool
 }
 
+// DelegatedTaskResult reports the created Task and its Work Room.
 type DelegatedTaskResult struct {
 	TaskID     string
 	WorkRoomID string
@@ -84,7 +90,11 @@ func CreateDelegatedTaskInTx(
 	if err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)
 	}
-	content, err := messagecreation.Normalize([]messagecreation.Segment{{Type: "text", Content: input.Requirement}})
+	executionRequirement := strings.TrimSpace(input.ExecutionRequirement)
+	if executionRequirement == "" {
+		executionRequirement = input.Requirement
+	}
+	content, err := messagecreation.Normalize([]messagecreation.Segment{{Type: "text", Content: executionRequirement}})
 	if err != nil {
 		return DelegatedTaskResult{}, ErrInvalid
 	}

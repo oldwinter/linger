@@ -410,9 +410,9 @@ function PanelTabStripItem({
         : "size-8 shrink-0 bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground";
   const buttonPresentationClass =
     presentation === "active"
-      ? "flex min-w-0 flex-1 items-center gap-1 rounded-l-full pl-2 pr-0.5 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+      ? "flex min-w-0 flex-1 items-center gap-1.5 rounded-l-full pl-2 pr-0.5 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
       : presentation === "compact"
-        ? "flex min-w-0 flex-1 items-center gap-1 rounded-full px-2 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+        ? "flex min-w-0 flex-1 items-center gap-1.5 rounded-full px-2 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
         : "flex size-full items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus";
   const badgeRingClassName =
     presentation === "active" ? "ring-popover" : "ring-sidebar";
@@ -554,6 +554,7 @@ function PanelTabStripItem({
       >
         <PanelTabGlyph
           badgeRingClassName={badgeRingClassName}
+          hasLabel={presentation !== "icon"}
           name={visibleLabel}
           size={16}
           tab={tab}

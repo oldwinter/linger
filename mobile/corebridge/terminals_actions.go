@@ -168,6 +168,7 @@ var (
 type terminalsRuntimeState struct {
 	mu             sync.Mutex
 	selectedCompID string
+	attachGen      uint64
 	attach         *herdr.AttachClient
 	attachAddr     string
 	attachCompID   string
@@ -546,7 +547,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 	}
 
 	ts := r.terminalsState()
-	ts.stopAttach()
+	gen := ts.beginAttachGeneration()
 
 	if r.hasDemo() {
 		demo := ts.ensureDemo()
@@ -556,11 +557,19 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 		}
 		runCtx, cancel := context.WithCancel(r.baseCtx)
 		ts.mu.Lock()
+		if ts.attachGen != gen || (r.baseCtx != nil && r.baseCtx.Err() != nil) {
+			ts.mu.Unlock()
+			cancel()
+			return nil, "ATTACH_SUPERSEDED", errors.New("terminal attach superseded")
+		}
+		prevAtt, prevDemo := ts.attach, ts.demoAttachStop
+		ts.attach = nil
 		ts.demoAttachStop = cancel
 		ts.demoAttachAddr = addr
 		ts.demoAttachComp = snap.ComputerID
 		ts.attachObserve = p.Observe
 		ts.mu.Unlock()
+		closeDisplacedAttach(prevAtt, prevDemo)
 
 		// Emit initial attached mode + snapshot asynchronously so callers that
 		// process events receive live state immediately.
@@ -732,6 +741,14 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 	})
 
 	ts.mu.Lock()
+	if ts.attachGen != gen || (r.baseCtx != nil && r.baseCtx.Err() != nil) {
+		ts.mu.Unlock()
+		return nil, "ATTACH_SUPERSEDED", errors.New("terminal attach superseded")
+	}
+	prevAtt, prevDemo := ts.attach, ts.demoAttachStop
+	ts.demoAttachStop = nil
+	ts.demoAttachAddr = ""
+	ts.demoAttachComp = ""
 	ts.attach = att
 	ts.attachAddr = addr
 	ts.attachCompID = compID
@@ -739,6 +756,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 	ts.attachMode = herdr.AttachModeDisconnected
 	ts.attachBuffer = ""
 	ts.mu.Unlock()
+	closeDisplacedAttach(prevAtt, prevDemo)
 
 	if err := att.Connect(ctx); err != nil {
 		ts.mu.Lock()
@@ -749,19 +767,22 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 			ts.attachMode = herdr.AttachModeDisconnected
 		}
 		ts.mu.Unlock()
+		_ = att.Close()
 		return nil, herdrErrorCode(err), err
 	}
 
 	mode := att.Mode()
+	ts.mu.Lock()
+	if ts.attachGen != gen || ts.attach != att {
+		ts.mu.Unlock()
+		_ = att.Close()
+		return nil, "ATTACH_SUPERSEDED", errors.New("terminal attach superseded")
+	}
 	if mode == herdr.AttachModeDisconnected {
-		// Connect succeeded via polling fallback goroutine; mode switches to polling asynchronously.
 		mode = herdr.AttachModePolling
 	}
-	ts.mu.Lock()
-	if ts.attach == att {
-		ts.attachMode = mode
-		ts.attachObserve = att.Observe()
-	}
+	ts.attachMode = mode
+	ts.attachObserve = att.Observe()
 	ts.mu.Unlock()
 
 	return TerminalAttachStateDTO{
@@ -784,19 +805,7 @@ func (r *Runtime) handleTerminalsAttachStop(payload json.RawMessage) (any, strin
 	}
 	ts := r.terminalsState()
 	addr := strings.TrimSpace(p.Address)
-	if addr != "" {
-		ts.mu.Lock()
-		activeAddr := firstNonEmpty(ts.attachAddr, ts.demoAttachAddr)
-		ts.mu.Unlock()
-		if activeAddr != "" && activeAddr != addr {
-			return TerminalAttachStateDTO{
-				Address: addr,
-				Active:  false,
-				Mode:    string(herdr.AttachModeDisconnected),
-			}, "", nil
-		}
-	}
-	ts.stopAttach()
+	ts.stopAttachFor(addr)
 	return TerminalAttachStateDTO{
 		Address: addr,
 		Active:  false,
@@ -1099,12 +1108,7 @@ func (r *Runtime) handleTerminalsKill(ctx context.Context, payload json.RawMessa
 	if err != nil {
 		return nil, herdrErrorCode(err), err
 	}
-	ts.mu.Lock()
-	shouldStop := ts.attachAddr == addr
-	ts.mu.Unlock()
-	if shouldStop {
-		ts.stopAttach()
-	}
+	ts.stopAttachFor(addr)
 	if r.coalescer != nil {
 		r.coalescer.MarkDirty("live")
 	}
@@ -1154,12 +1158,7 @@ func (r *Runtime) handleTerminalsRemove(ctx context.Context, payload json.RawMes
 	if err != nil {
 		return nil, herdrErrorCode(err), err
 	}
-	ts.mu.Lock()
-	shouldStop := ts.attachAddr == addr
-	ts.mu.Unlock()
-	if shouldStop {
-		ts.stopAttach()
-	}
+	ts.stopAttachFor(addr)
 	if r.coalescer != nil {
 		r.coalescer.MarkDirty("live")
 	}

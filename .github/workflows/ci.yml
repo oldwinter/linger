@@ -98,6 +98,8 @@ jobs:
           # Runs on every push to main, so it alone saves the node_modules
           # entry the other jobs restore.
           save-node-modules: ${{ github.event_name == 'push' }}
+      - name: Lint GitHub Actions workflows (actionlint + shellcheck)
+        run: bash scripts/ci/check-workflows.sh
       - run: make check-repository-gate BASE="$BASE"
 
   web-static:

@@ -6,13 +6,13 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 ### 双模式定位与默认规则
 
-| 维度               | 极简模式（Simple Mode）                                                                                                                                                                                                                                                               | 专家模式（Expert Mode）                                                                        |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **适用人群与场景** | 新手入门、以 Another Me 对话为主的轻量日常使用                                                                                                                                                                                                                                        | 多助手并行调度、代码开发、终端操控、知识库与自动化深度用户                                     |
-| **默认生效规则**   | 全新账号默认启用                                                                                                                                                                                                                                                                      | 升级前已有深度使用记录的老账号自动沿用专家模式                                                 |
-| **界面呈现**       | 聚焦对话主区域、最近会话列表、搜索与精简核心设置（顶部保留 **Back to Simple Chat**，默认展示 Models & Privacy、Shortcuts & Desktop、Phone Pairing、Interface Mode & Profile 与 Onboarding Guide，可一键展开全部专家设置）；高级工具折叠在输入框加号菜单中，以**临时抽屉**方式按需打开 | 完整展示左侧可定制主导航栏、自定义消息分区、右侧持久化多标签面板、Live Center 与全局工作台页面 |
-| **Labs 实验特性**  | 聊天区与侧边栏入口默认保持静默隐藏（直接访问实验页面 URL 时仅临时打开）                                                                                                                                                                                                               | 开启对应 Labs 开关后显示在导航栏、搜索与聊天区中                                               |
-| **生效范围**       | **按当前账号 + 当前设备独立保存**（写入本机 `localStorage`，不会强制覆盖你在其他设备上的偏好）                                                                                                                                                                                        | 同左；Android 端同样支持独立界面模式偏好                                                       |
+| 维度               | 极简模式（Simple Mode）                                                                                                                                                                                                                                                                                                                                          | 专家模式（Expert Mode）                                                                        |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **适用人群与场景** | 新手入门、以 Another Me 对话为主的轻量日常使用                                                                                                                                                                                                                                                                                                                   | 多助手并行调度、代码开发、终端操控、知识库与自动化深度用户                                     |
+| **默认生效规则**   | 全新账号默认启用                                                                                                                                                                                                                                                                                                                                                 | 升级前已有深度使用记录的老账号自动沿用专家模式                                                 |
+| **界面呈现**       | 聚焦对话主区域、最近会话下拉（内置 **New helper** 与 **Archived helpers** 入口）、搜索与精简核心设置（顶部保留 **Back to Simple Chat**、**Quick Pair QR** 与 **Onboarding Guide**，默认展示 Models & Privacy、Shortcuts & Desktop、Phone Pairing、Interface Mode & Profile，可一键展开全部专家设置）；高级工具折叠在输入框加号菜单中，以**临时抽屉**方式按需打开 | 完整展示左侧可定制主导航栏、自定义消息分区、右侧持久化多标签面板、Live Center 与全局工作台页面 |
+| **Labs 实验特性**  | 聊天区与侧边栏入口默认保持静默隐藏（直接访问实验页面 URL 时仅临时打开）                                                                                                                                                                                                                                                                                          | 开启对应 Labs 开关后显示在导航栏、搜索与聊天区中                                               |
+| **生效范围**       | **按当前账号 + 当前设备独立保存**（写入本机 `localStorage`，不会强制覆盖你在其他设备上的偏好）                                                                                                                                                                                                                                                                   | 同左；Android 端同样支持独立界面模式偏好                                                       |
 
 ### 智能渐进推荐与无损预览
 
@@ -36,18 +36,21 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 左侧最外侧的图标主导航栏（Primary Navigation Rail）支持拖拽排序、移动至底部工具区（Utility）或收纳进 **More** 折叠菜单（核心项 **Messages** 始终锁定可见）。当前版本内置的全部主导航项如下：
 
-| 导航项                           | 路由 / 行为                                    | 默认位置             | 说明                                                         |
-| -------------------------------- | ---------------------------------------------- | -------------------- | ------------------------------------------------------------ |
-| **Messages**                     | `/t/:tenantId/rooms`                           | 主导航（锁定）       | 所有与 Another Me、专职助手及群聊的对话列表                  |
-| **Action Center（Live Center）** | 非破坏性二级侧栏面板（`⌘.` / `Ctrl+.`）        | 主导航第 2 位        | 跨助手实时活动、待办决策、运行中任务与定时监听总览           |
-| **Library**                      | `/t/:tenantId/library`                         | 主导航               | 我的文档、共享文档、会议记录、每日/每周回顾与记忆            |
-| **Pulse（Personal Pulse）**      | `/t/:tenantId/moments`（含 `ideas` / `goals`） | 主导航               | 个人动态脉搏、灵感记录与目标追踪                             |
-| **Wiki**                         | `/t/:tenantId/library/wiki`                    | 主导航               | 个人知识图谱、Living Wiki 页面与演进差异对比                 |
-| **Dashboard（Work Items）**      | `/t/:tenantId/dashboard`                       | 主导航               | 工作项看板与并排对比视图（`/dashboard/side-by-side`）        |
-| **Routines**                     | `/t/:tenantId/routines`                        | 主导航               | 全局定时任务、事件监听与 PR 监控管理中心                     |
-| **Connectors（Apps）**           | `/t/:tenantId/apps`                            | 主导航               | 外部应用连接器、Provider Keys 与 Webhooks（`?tab=webhooks`） |
-| **Briefing**                     | `/t/:tenantId/briefing`                        | 隐藏（需 Labs 开启） | **Labs**：Bot FM、通勤播客简报与会议教练                     |
-| **Live Studio**                  | `/t/:tenantId/studio`                          | 隐藏（需 Labs 开启） | **Labs**：2.5D 微型办公室雷达与延时回顾                      |
+| 导航项                           | 路由 / 行为                                        | 默认位置             | 说明                                                                              |
+| -------------------------------- | -------------------------------------------------- | -------------------- | --------------------------------------------------------------------------------- |
+| **Messages**                     | `/t/:tenantId/rooms`                               | 主导航（锁定）       | 所有与 Another Me、专职助手及群聊的对话列表                                       |
+| **Action Center（Live Center）** | 非破坏性二级侧栏面板（`⌘.` / `Ctrl+.`）            | 主导航第 2 位        | 跨助手实时活动、待办决策、运行中任务与定时监听总览                                |
+| **Library**                      | `/t/:tenantId/library`                             | 主导航               | 我的文档、共享文档、会议记录、每日/每周回顾与记忆                                 |
+| **Pulse（Personal Pulse）**      | `/t/:tenantId/moments`（含 `ideas` / `goals`）     | 主导航               | 个人动态脉搏、灵感记录与目标追踪                                                  |
+| **Wiki**                         | `/t/:tenantId/library/wiki`                        | 主导航               | 个人知识图谱、Living Wiki 页面与演进差异对比                                      |
+| **Dashboard（Work Items）**      | `/t/:tenantId/dashboard`                           | 主导航               | 工作项看板与并排对比视图（`/dashboard/side-by-side`）                             |
+| **Routines**                     | `/t/:tenantId/routines`                            | 主导航               | 全局定时任务、事件监听与 PR 监控管理中心                                          |
+| **Connectors（Apps）**           | `/t/:tenantId/apps`                                | 主导航               | 外部应用连接器、Provider Keys 与 Webhooks（`?tab=webhooks`）                      |
+| **Briefing**                     | `/t/:tenantId/briefing`（及 `/t/:tenantId/radio`） | 隐藏（需 Labs 开启） | **Labs**：Soundscape & World Radio（3D 地球电台）、Bot FM、通勤播客简报与会议教练 |
+| **Live Studio**                  | `/t/:tenantId/studio`                              | 隐藏（需 Labs 开启） | **Labs**：2.5D 微型办公室雷达与延时回顾                                           |
+
+> [!NOTE]
+> 前往 **Settings › Core Modules**（`/t/:tenantId/settings/modules`）可在**不删除任何数据**的前提下按需关闭成熟的内置核心模块（如 `Routines`、`Wiki`、`Pulse`、`Dashboard`、`Connectors`、`Room Deck` 等），关闭后对应的主导航入口与后台服务会立即隐藏并释放资源（详见 [05 · 核心模块生命周期开关CoreModules](./05-terminal-and-power-features.md#核心模块生命周期开关coremodules)）。
 
 此外，还可以直接访问几个特色发现页（通过 Jump 或侧栏入口进入）：
 
@@ -69,8 +72,11 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
   - **Default**：按最近消息或活动时间排序。
   - **Running first**：将正在运行或等待审批的房间置顶到独立 **Running** 分区。
   - **Manual**：支持拖拽自定义顺序，并保留置顶区顺序。
+- **3 种助手分组视图（Helper view）**：
+  - **Default order**：按默认消息与活动顺序展示。
+  - **By purpose**：按 My Helpers 用途分组展示（**办一件事 / 长期帮忙 / 随时问**），并单独收纳只读的已归档助手。
+  - **By computer**：按运行宿主机（Local Computer）分组，清晰区分本机 / 远程 / 队友设备的算力归属与在线状态（分组偏好保存在当前浏览器本地）。
 - **自定义分区（Custom Sections）**：可新建、重命名、折叠/展开或删除自定义分组，把不同项目的房间和助手拖拽归类（删除分组不会删除任何房间或消息）。
-- **按电脑分组与宿主标签**：拥有多台 Local Computer 时，侧边栏会自动展示每个助手运行的电脑标签（本机 / 远程 / 队友设备及在线状态与运行时），清晰区分算力归属。
 
 ### Live Center（Action Center）实时活动侧栏
 
@@ -79,7 +85,7 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 - **All / Needs you / Live / Schedule**：按全量、待你决策、正在运行、定时与等待中切换。
 - **多维筛选**：支持关键词搜索（助手、工作项编号 `#item`、运行记录）、按助手筛选、按类型筛选（Work items / Decisions / Live runs / Terminals）以及仅看已稍后提醒（Snoozed）条目。
 - **即时操作**：可直接审批或拒绝待决卡片、直接向阻塞的终端发送回复、停止运行中的任务、将待办 **Snooze**（1 小时 / 稍后今天 / 明天）或一键标为已读。
-- **网络与隐私摘要条**：底部实时显示近期出站流量摘要（或“无近期离机请求”），点击 **Inspect** 直达网络流量审计面板。
+- **网络与本地模型体检摘要**：底部实时显示近期出站流量摘要（或“无近期离机请求”），点击 **Inspect** 直达网络流量审计面板；当本机存在本地模型体检建议、性能瓶颈或调优回退时，Live Center 也会展示 **Local Model Checkup** 卡片，支持一键打开体检与调优面板。
 
 ### 右侧多标签工作面板与任务侧栏
 
@@ -98,8 +104,8 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 ### 全局搜索（`⌘K`）与快速跳转（`⌘J`）
 
-- **全局搜索（`⌘K` / `Ctrl+K`）**：跨消息、文档、房间和工具进行检索；在搜索弹窗内可用 `↑` / `↓` 移动、`Tab` 缩小到当前高亮的结果类型、`Backspace`（查询为空时）返回全部范围、`Delete` 删除高亮的最近搜索记录。
-- **快速跳转（`⌘J` / `Ctrl+J`）**：快速定位并跳转到任意房间、会议、Library 页面、Wiki 或设置分区（在文本输入框或输入法组词期间不会误触发）。
+- **全局搜索（`⌘K` / `Ctrl+K`）**：跨消息、文档、房间、助手与快捷命令进行检索（内置 `New helper`、`Toggle Air-Gapped Mode`、以及启用 World Radio Labs 后的 `Roam next station` / `Toggle World Radio` 等快捷指令）；在搜索弹窗内可用 `↑` / `↓` 移动、`Tab` 缩小到当前高亮的结果类型、`Backspace`（查询为空时）返回全部范围、`Delete` 删除高亮的最近搜索记录。
+- **快速跳转（`⌘J` / `Ctrl+J`）**：快速定位并跳转到任意房间、会议、Library 页面、Wiki、**Local Mirror & Recovery**（`/settings/recovery`）、**World Radio**（`/radio`，需 Labs 开启）或设置分区（在文本输入框或输入法组词期间不会误触发）。
 
 ### 完整快捷键速查表
 
@@ -107,17 +113,19 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 #### 全局快捷键
 
-| 操作                                     | macOS       | Windows / Linux     | 备注                                           |
-| ---------------------------------------- | ----------- | ------------------- | ---------------------------------------------- |
-| 打开全局搜索                             | `⌘K`        | `Ctrl+K`            | 任意页面                                       |
-| 快速跳转到房间、会议或资料库             | `⌘J`        | `Ctrl+J`            | 非输入框焦点时                                 |
-| 打开/关闭 Action Center（Live Center）   | `⌘.`        | `Ctrl+.`            | 任意页面                                       |
-| 打开设置（Settings）                     | `⌘,`        | `Ctrl+,`            | 任意页面                                       |
-| 折叠/展开左侧边栏                        | `⌘\`        | `Ctrl+\`            | 任意页面                                       |
-| 页面后退 / 前进                          | `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` | 任意页面                                       |
-| 切换上一个 / 下一个房间                  | `⌥↑` / `⌥↓` | `Alt+↑` / `Alt+↓`   | 任意页面                                       |
-| 跨应用呼出 **Quick Ask Another Me** 面板 | `⌘⌥Space`   | `Ctrl+Alt+Space`    | **仅桌面端**，可在 Settings › Shortcuts 自定义 |
-| 跨应用呼出 **Quick Note** 速记面板       | `⌘⌥⇧N`      | `Ctrl+Alt+Shift+N`  | **仅桌面端**，可在 Settings › Shortcuts 自定义 |
+| 操作                                     | macOS       | Windows / Linux     | 备注                                                                                    |
+| ---------------------------------------- | ----------- | ------------------- | --------------------------------------------------------------------------------------- |
+| 打开全局搜索                             | `⌘K`        | `Ctrl+K`            | 任意页面                                                                                |
+| 快速跳转到房间、会议或资料库             | `⌘J`        | `Ctrl+J`            | 非输入框焦点时                                                                          |
+| 打开/关闭 Action Center（Live Center）   | `⌘.`        | `Ctrl+.`            | 任意页面                                                                                |
+| 打开设置（Settings）                     | `⌘,`        | `Ctrl+,`            | 任意页面                                                                                |
+| 折叠/展开左侧边栏                        | `⌘\`        | `Ctrl+\`            | 任意页面                                                                                |
+| 页面后退 / 前进                          | `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` | 任意页面                                                                                |
+| 切换上一个 / 下一个房间                  | `⌥↑` / `⌥↓` | `Alt+↑` / `Alt+↓`   | 任意页面                                                                                |
+| 跨应用呼出 **Quick Ask Another Me** 面板 | `⌘⌥Space`   | `Ctrl+Alt+Space`    | **仅桌面端**，可在 Settings › Shortcuts 自定义；关闭 `quick-capture` 核心模块时自动注销 |
+| 跨应用呼出 **Quick Note** 速记面板       | `⌘⌥⇧N`      | `Ctrl+Alt+Shift+N`  | **仅桌面端**，可在 Settings › Shortcuts 自定义；关闭 `quick-capture` 核心模块时自动注销 |
+| 漫游下一座 **World Radio** 电台          | `⌘⌥⇧R`      | `Ctrl+Alt+Shift+R`  | **仅桌面端 · Labs**，仅在启用 `voice-companion-bot-fm` 时注册，支持自定义               |
+| 播放 / 暂停 **World Radio**              | `⌘⌥⇧P`      | `Ctrl+Alt+Shift+P`  | **仅桌面端 · Labs**，仅在启用 `voice-companion-bot-fm` 时注册，支持自定义               |
 
 #### 房间内（In a Room）
 
@@ -156,10 +164,10 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 桌面托盘图标会实时展示当前在线状态、**Needs You（待你处理）** 数量、**Running（运行中任务）** 数量以及 Computer Use 操控提示，并提供高频操作菜单：
 
-- **快捷入口**：`Open LingerX`、`Quick Ask Another Me`、`Quick Dispatch`、`New Note`、`Live Center…`。
+- **快捷入口**：`Open LingerX`、`Quick Ask Another Me`、`Quick Dispatch`、`New Note`、`Live Center…`（macOS 应用菜单另含 `New Helper…`）。
 - **实时状态子菜单**：`Needs You (N)`（含风险等级与快捷跳转）、`Running Tasks (N)`、`Terminal Workspace (N)`（展示本地及阻塞/运行中的终端）。
-- **隐私与网络状态**：`Privacy & Network` 实时显示当前是 `Local Only`、存在待审批联网请求，还是近期有离机流量。
-- **界面与桌面控制**：切换 `Simple Mode / Expert Mode`、开关 `Dynamic Island HUD`、重置 HUD 位置、开关 `Keep Awake While Idle`（防休眠）、管理 `Pinned Cards Wall`、打开 `Mobile Companion…` 与 `Evolution Atlas`。
+- **隐私与网络状态**：`Privacy & Network` 实时显示当前是 `Local Only`、**Air-Gapped Mode**（含 `Hard-locked · N outbound attempts blocked` 实时拦截计数，支持切换；外部链接请求关闭时会弹出二次确认对话框）、存在待审批联网请求，还是近期有离机流量。
+- **界面、配对与扩展控制**：切换 `Simple Mode / Expert Mode`、开关 `Dynamic Island HUD`、重置 HUD 位置、开关 `Keep Awake While Idle`（防休眠）、管理 `Pinned Cards Wall`、打开单二维码快速配对 **Pair Phone…** 与完整 `Mobile Companion…`、打开 `Evolution Atlas`；启用 World Radio Labs 后同步显示 **World Radio** 子菜单（`Now Playing` / `Play` / `Pause` / `Roam Next Station` / `Open Break Stage`）。
 - **更新与排障**：`Check for Updates…`（支持任务空闲时自动切换引擎或强制停止后立即更新）、`Show Logs`、`Copy Recent Logs`（自动脱敏后复制）、`Save Diagnostics…`、`Send Diagnostics…`、`Quit LingerX`。
 - **应用未读角标**：macOS 等平台支持未读 `@` 提及角标同步显示。
 

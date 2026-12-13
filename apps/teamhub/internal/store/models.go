@@ -395,6 +395,25 @@ type AgentRegistration struct {
 	HelperRule                    string             `json:"helper_rule"`
 }
 
+type AgentRunRestartRecovery struct {
+	SourceRunID       string             `json:"source_run_id"`
+	RootRunID         string             `json:"root_run_id"`
+	ContextKey        string             `json:"context_key"`
+	TenantID          string             `json:"tenant_id"`
+	StatusRoomID      pgtype.Text        `json:"status_room_id"`
+	InterruptedCause  string             `json:"interrupted_cause"`
+	LastActivityAt    pgtype.Timestamptz `json:"last_activity_at"`
+	AttemptNumber     int32              `json:"attempt_number"`
+	RecoveryState     string             `json:"recovery_state"`
+	SuppressionReason pgtype.Text        `json:"suppression_reason"`
+	NextEligibleAt    pgtype.Timestamptz `json:"next_eligible_at"`
+	ResumedRunID      pgtype.Text        `json:"resumed_run_id"`
+	RecoveryOrigin    pgtype.Text        `json:"recovery_origin"`
+	ManualRequestID   pgtype.Text        `json:"manual_request_id"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentRunToken struct {
 	Jti                string             `json:"jti"`
 	TenantID           string             `json:"tenant_id"`
@@ -703,6 +722,159 @@ type ComposioSetting struct {
 	Singleton        bool               `json:"singleton"`
 	ApiKeyCiphertext []byte             `json:"api_key_ciphertext"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CrewFeedback struct {
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	RevisionID   string             `json:"revision_id"`
+	Outcome      string             `json:"outcome"`
+	Note         string             `json:"note"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+type CrewGroup struct {
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	GroupKey     string             `json:"group_key"`
+	Name         string             `json:"name"`
+	TemplateKind string             `json:"template_kind"`
+	PurposeSlot  string             `json:"purpose_slot"`
+	FocusArea    string             `json:"focus_area"`
+	Revision     int64              `json:"revision"`
+	DeletedAt    pgtype.Timestamptz `json:"deleted_at"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CrewGroupMember struct {
+	GroupID      string             `json:"group_id"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	AgentActorID string             `json:"agent_actor_id"`
+	AddedAt      pgtype.Timestamptz `json:"added_at"`
+}
+
+type CrewOwnerState struct {
+	TenantID                         string             `json:"tenant_id"`
+	OwnerActorID                     string             `json:"owner_actor_id"`
+	StateVersion                     int64              `json:"state_version"`
+	ProactiveEnabled                 bool               `json:"proactive_enabled"`
+	SnoozedUntil                     pgtype.Timestamptz `json:"snoozed_until"`
+	PreferredTemplates               []string           `json:"preferred_templates"`
+	DeclinedMatterKeys               []string           `json:"declined_matter_keys"`
+	LastEvaluatedEvidenceFingerprint string             `json:"last_evaluated_evidence_fingerprint"`
+	LastProactiveCheckedAt           pgtype.Timestamptz `json:"last_proactive_checked_at"`
+	UpdatedAt                        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CrewRevision struct {
+	ID                  string             `json:"id"`
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
+	SuggestionID        pgtype.Text        `json:"suggestion_id"`
+	BaseCrewVersion     int64              `json:"base_crew_version"`
+	AppliedCrewVersion  int64              `json:"applied_crew_version"`
+	TemplateKind        string             `json:"template_kind"`
+	AppliedOperationIds []string           `json:"applied_operation_ids"`
+	ScenarioKeys        []string           `json:"scenario_keys"`
+	Summary             string             `json:"summary"`
+	WarmNote            string             `json:"warm_note"`
+	BeforeSnapshotJson  []byte             `json:"before_snapshot_json"`
+	AfterSnapshotJson   []byte             `json:"after_snapshot_json"`
+	BaselineMetricsJson []byte             `json:"baseline_metrics_json"`
+	AppliedAt           pgtype.Timestamptz `json:"applied_at"`
+	UndoneAt            pgtype.Timestamptz `json:"undone_at"`
+	UndoneCrewVersion   pgtype.Int8        `json:"undone_crew_version"`
+}
+
+type CrewScenario struct {
+	ID                          string             `json:"id"`
+	TenantID                    string             `json:"tenant_id"`
+	OwnerActorID                string             `json:"owner_actor_id"`
+	ScenarioKey                 string             `json:"scenario_key"`
+	Name                        string             `json:"name"`
+	TemplateKind                string             `json:"template_kind"`
+	FocusArea                   string             `json:"focus_area"`
+	GroupID                     pgtype.Text        `json:"group_id"`
+	EntryAgentActorID           string             `json:"entry_agent_actor_id"`
+	SingleHelperDirectPreserved bool               `json:"single_helper_direct_preserved"`
+	ActiveRevisionID            pgtype.Text        `json:"active_revision_id"`
+	Revision                    int64              `json:"revision"`
+	DeletedAt                   pgtype.Timestamptz `json:"deleted_at"`
+	CreatedAt                   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                   pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CrewScenarioRole struct {
+	ScenarioID       string      `json:"scenario_id"`
+	TenantID         string      `json:"tenant_id"`
+	OwnerActorID     string      `json:"owner_actor_id"`
+	AgentActorID     string      `json:"agent_actor_id"`
+	RoleKind         string      `json:"role_kind"`
+	Responsibility   string      `json:"responsibility"`
+	HandoffToActorID pgtype.Text `json:"handoff_to_actor_id"`
+	HandoffMode      string      `json:"handoff_mode"`
+	Ordinal          int32       `json:"ordinal"`
+}
+
+type CrewSuggestion struct {
+	ID                  string             `json:"id"`
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
+	Origin              string             `json:"origin"`
+	Status              string             `json:"status"`
+	Verdict             string             `json:"verdict"`
+	TemplateLens        string             `json:"template_lens"`
+	RecommendedTemplate string             `json:"recommended_template"`
+	FocusAreas          []string           `json:"focus_areas"`
+	MatterKey           string             `json:"matter_key"`
+	EvidenceFingerprint string             `json:"evidence_fingerprint"`
+	BaseCrewVersion     int64              `json:"base_crew_version"`
+	ModelUsed           string             `json:"model_used"`
+	PayloadJson         []byte             `json:"payload_json"`
+	SnoozedUntil        pgtype.Timestamptz `json:"snoozed_until"`
+	AppliedRevisionID   pgtype.Text        `json:"applied_revision_id"`
+	ProactiveMessageID  pgtype.Text        `json:"proactive_message_id"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+}
+
+type CrewSuppression struct {
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
+	MatterKey           string             `json:"matter_key"`
+	Scope               string             `json:"scope"`
+	EvidenceFingerprint string             `json:"evidence_fingerprint"`
+	Reason              string             `json:"reason"`
+	UntilAt             pgtype.Timestamptz `json:"until_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CrewTaskObservation struct {
+	ID                  string             `json:"id"`
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
+	ScenarioID          pgtype.Text        `json:"scenario_id"`
+	ScenarioKey         string             `json:"scenario_key"`
+	CrewRevisionID      pgtype.Text        `json:"crew_revision_id"`
+	CrewStateVersion    int64              `json:"crew_state_version"`
+	WorkItemID          pgtype.Text        `json:"work_item_id"`
+	RoomID              pgtype.Text        `json:"room_id"`
+	MessageID           pgtype.Text        `json:"message_id"`
+	DispatchedActorID   string             `json:"dispatched_actor_id"`
+	HandoffMode         string             `json:"handoff_mode"`
+	RolePlanJson        []byte             `json:"role_plan_json"`
+	Status              string             `json:"status"`
+	ManualHandoffNeeded bool               `json:"manual_handoff_needed"`
+	Reassigned          bool               `json:"reassigned"`
+	RepeatReminderCount int32              `json:"repeat_reminder_count"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
 type Decision struct {
@@ -2371,6 +2543,26 @@ type ProactiveShadowDivergence struct {
 	ShadowAction     string             `json:"shadow_action"`
 	TakenAction      string             `json:"taken_action"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+type RestartResumeSetting struct {
+	TenantID               string             `json:"tenant_id"`
+	Enabled                bool               `json:"enabled"`
+	StalenessWindowMinutes int32              `json:"staleness_window_minutes"`
+	MaxAutoAttempts        int32              `json:"max_auto_attempts"`
+	MaxConcurrentResumes   int32              `json:"max_concurrent_resumes"`
+	ResumeAfterManualQuit  bool               `json:"resume_after_manual_quit"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type RestartResumeShutdownHint struct {
+	ID         string             `json:"id"`
+	TenantID   string             `json:"tenant_id"`
+	ComputerID string             `json:"computer_id"`
+	Cause      string             `json:"cause"`
+	ReportedAt pgtype.Timestamptz `json:"reported_at"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt pgtype.Timestamptz `json:"consumed_at"`
 }
 
 type RiverJob struct {

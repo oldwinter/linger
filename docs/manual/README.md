@@ -6,15 +6,15 @@
 
 ## 手册目录
 
-| 章节 | 文件                                                                  | 核心内容                                                                                                                                                              |
-| ---- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 01   | [安装与首次上手](./01-quickstart.md)                                  | macOS / Windows / Linux / Android 安装方式、在线引导安装器与离线完整包、按需能力包、首次配置与极简模式首聊                                                            |
-| 02   | [界面导览、极简模式与专家模式](./02-interface-and-modes.md)           | 极简/专家双模式与渐进预览、可定制左侧栏与消息筛选排序、右侧多标签侧栏、Live Center、快捷键速查、托盘、灵动岛 HUD 与快捷面板                                           |
-| 03   | [AnotherMe、多助手管理与日常协作](./03-anotherme-and-assistants.md)   | AnotherMe 主动规则（My Rules / 影子规则 / Mandate）、21 套助手模板与按电脑分组、例程 Routines、群聊与任务委派、Wiki 与记忆                                            |
-| 04   | [本地模型、隐私保护与网络流量透明](./04-local-models-and-privacy.md)  | 本地模型（PolyStrata / oMLX / llama.cpp）、Model Library 与下载源、BYOK 与 Magpie 网关、后台模型路由、上下文监控、System Monitor、Privacy Airlock 与 Network Activity |
-| 05   | [集成终端、跨设备协同与进阶能力](./05-terminal-and-power-features.md) | Herdr Core 集成终端与 Worktree Diff、多设备 LAN/Tailscale Hub 与 Compute Mesh、Android 伴侣与外部通道、数据导入导出、Evolution Atlas 与 Labs 实验开关                 |
-| 06   | [CLI 工具、日志诊断与常见问题排查](./06-cli-and-troubleshooting.md)   | `linger-computer` / `lingerx-installer` / `teamhub` / 运维 CLI 命令参考、日志路径与脱敏诊断包导出、常见故障排查手册                                                   |
-| 维护 | [文档持续自动维护规范](./MAINTENANCE.md)                              | 事实核验铁律、上游低冲突规则、基于 `.sync-state.json` 的增量更新流程与自检命令                                                                                        |
+| 章节 | 文件                                                                  | 核心内容                                                                                                                                                                       |
+| ---- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 01   | [安装与首次上手](./01-quickstart.md)                                  | macOS / Windows / Linux / Android 安装方式、在线引导安装器与离线完整包、按需能力包、单二维码配对与 Android 15 秒首聊引导                                                       |
+| 02   | [界面导览、极简模式与专家模式](./02-interface-and-modes.md)           | 极简/专家双模式与渐进预览、可定制左侧栏与按用途/按电脑分组、右侧多标签侧栏、Live Center、快捷键速查、托盘、灵动岛 HUD 与快捷面板                                               |
+| 03   | [AnotherMe、多助手管理与日常协作](./03-anotherme-and-assistants.md)   | AnotherMe 主动规则（My Rules / 影子规则 / Mandate）、全端 My Helpers 与 21 套模板、本地 Obsidian Vault 零拷贝挂载、例程 Routines、群聊委派与 Living Wiki                       |
+| 04   | [本地模型、隐私保护与网络流量透明](./04-local-models-and-privacy.md)  | 本地模型（PolyStrata / oMLX / llama.cpp）、主动体检报告与 48h 可回滚调优、BYOK / Magpie、后台模型路由、System Monitor、Privacy Airlock、纯本地飞行模式与 Network Activity      |
+| 05   | [集成终端、跨设备协同与进阶能力](./05-terminal-and-power-features.md) | Herdr Core 终端与 Worktree、多设备 Hub 与单码手机配对、LingerX Companion 零知识同步与 `/remote`、本地镜像与时光机、`linger://` 深链、Core Modules、World Radio（Labs）与企业台 |
+| 06   | [CLI 工具、日志诊断与常见问题排查](./06-cli-and-troubleshooting.md)   | `linger-computer` / `lingerx-installer` / `teamhub` / `linger` / 企业运维 CLI 命令参考、日志路径与脱敏诊断包导出、常见故障排查手册                                             |
+| 维护 | [文档持续自动维护规范](./MAINTENANCE.md)                              | 事实核验铁律、上游低冲突规则、基于 `.sync-state.json` 的增量更新流程与自检命令                                                                                                 |
 
 ## 新手 5 分钟上手路径
 
@@ -36,23 +36,30 @@
 
 ## 常见场景速查表
 
-| 我想做什么                                    | 对应功能入口                                                        | 参考章节                                                                                                |
-| --------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 精简安装或离线完整安装 LingerX                | GitHub Releases（`LingerX-Installer` / `slim` / `offline-full`）    | [01 · 下载与安装方式](./01-quickstart.md#下载与安装方式)                                                |
-| 与上游 Linger 并行共存、互不干扰              | 独立目录 `~/.lingerx`、`<appData>/LingerX`、`LingerX.app`           | [01 · 并行隔离与安装路径](./01-quickstart.md#并行隔离与安装路径)                                        |
-| 在极简模式与专家模式间切换                    | **Settings › General** 或托盘菜单 **Simple Mode / Expert Mode**     | [02 · 极简模式与专家模式](./02-interface-and-modes.md#极简模式与专家模式)                               |
-| 随时跨应用向 Another Me 提问或速记            | 全局快捷键 `⌘⌥Space` / `⌘⌥⇧N`（Windows/Linux 用 `Ctrl+Alt`）        | [02 · 统一快捷面板与全局热键](./02-interface-and-modes.md#统一快捷面板与全局热键)                       |
-| 在桌面顶部实时监控任务与一键审批              | 托盘开启 **Dynamic Island HUD**                                     | [02 · 桌面灵动岛HUD](./02-interface-and-modes.md#桌面灵动岛hud)                                         |
-| 教 Another Me 哪些事立即提醒、哪些静默        | **Settings › My Rules** 与影子规则审核                              | [03 · 主动规则与夜间自学习](./03-anotherme-and-assistants.md#主动规则与夜间自学习)                      |
-| 批量管理跨房间的定时任务与 PR 监听            | 左侧主导航 **Routines**（`/t/:tenantId/routines`）                  | [03 · 例程Routines与自动化](./03-anotherme-and-assistants.md#例程routines与自动化)                      |
-| 切换 Hugging Face / ModelScope 下载本地模型   | **Settings › Models** 下载源选择器                                  | [04 · 本地模型与模型库](./04-local-models-and-privacy.md#本地模型与模型库)                              |
-| 防止 API Key 或私密信息发往云端模型           | **Settings › Privacy Airlock** 与聊天框 **Privacy Shield**          | [04 · PrivacyAirlock隐私气闸](./04-local-models-and-privacy.md#privacyairlock隐私气闸)                  |
-| 查看哪些请求离开本机并拦截内置联网搜索        | **Settings › System**（`?tab=network`）与托盘 **Privacy & Network** | [04 · 网络流量实时可视化与审计](./04-local-models-and-privacy.md#网络流量实时可视化与审计)              |
-| 在聊天旁打开交互式终端与 Git Diff 审查        | 右侧栏 **Terminals**（Herdr Core）                                  | [05 · HerdrCore集成终端与工作树审查](./05-terminal-and-power-features.md#herdrcore集成终端与工作树审查) |
-| 多台电脑互连、手机扫码配对或接通微信/iMessage | **Settings › Computers / Phones / Channels**                        | [05 · 跨设备协同与外部通道](./05-terminal-and-power-features.md#跨设备协同与外部通道)                   |
-| 迁移整个工作区或打包分享单个 Agent            | **Settings › Data & Migration**（支持 3 轮沙盒试用）                | [05 · 智能体导出导入与整机迁移](./05-terminal-and-power-features.md#智能体导出导入与整机迁移)           |
-| 试用实验性功能（Live Studio、Local Jury 等）  | **Settings › Experimental features（Labs）**                        | [05 · 实验性功能开关Labs](./05-terminal-and-power-features.md#实验性功能开关labs)                       |
-| 使用命令行排障或一键导出脱敏诊断包            | `linger-computer doctor` / 托盘 **Save Diagnostics…**               | [06 · CLI工具与日志诊断](./06-cli-and-troubleshooting.md)                                               |
+| 我想做什么                                     | 对应功能入口                                                        | 参考章节                                                                                                              |
+| ---------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| 精简安装或离线完整安装 LingerX                 | GitHub Releases（`LingerX-Installer` / `slim` / `offline-full`）    | [01 · 下载与安装方式](./01-quickstart.md#下载与安装方式)                                                              |
+| 与上游 Linger 并行共存、互不干扰               | 独立目录 `~/.lingerx`、`<appData>/LingerX`、`LingerX.app`           | [01 · 并行隔离与安装路径](./01-quickstart.md#并行隔离与安装路径)                                                      |
+| 在极简模式与专家模式间切换                     | **Settings › General** 或托盘菜单 **Simple Mode / Expert Mode**     | [02 · 极简模式与专家模式](./02-interface-and-modes.md#极简模式与专家模式)                                             |
+| 随时跨应用向 Another Me 提问或速记             | 全局快捷键 `⌘⌥Space` / `⌘⌥⇧N`（Windows/Linux 用 `Ctrl+Alt`）        | [02 · 统一快捷面板与全局热键](./02-interface-and-modes.md#统一快捷面板与全局热键)                                     |
+| 在桌面顶部实时监控任务与一键审批               | 托盘开启 **Dynamic Island HUD**                                     | [02 · 桌面灵动岛HUD](./02-interface-and-modes.md#桌面灵动岛hud)                                                       |
+| 教 Another Me 哪些事立即提醒、哪些静默         | **Settings › My Rules** 与影子规则审核                              | [03 · 主动规则与夜间自学习](./03-anotherme-and-assistants.md#主动规则与夜间自学习)                                    |
+| 零拷贝挂载 Obsidian Vault 或本地 Markdown 目录 | **Settings › Knowledge Vaults** 或 `linger vault mount`             | [03 · 本地知识库与ObsidianVault零拷贝挂载](./03-anotherme-and-assistants.md#本地知识库与obsidianvault零拷贝挂载)      |
+| 批量管理跨房间的定时任务与 PR 监听             | 左侧主导航 **Routines**（`/t/:tenantId/routines`）                  | [03 · 例程Routines与自动化](./03-anotherme-and-assistants.md#例程routines与自动化)                                    |
+| 切换 Hugging Face / ModelScope 下载本地模型    | **Settings › Models** 下载源选择器                                  | [04 · 本地模型与模型库](./04-local-models-and-privacy.md#本地模型与模型库)                                            |
+| 一键体检本地模型瓶颈并可 48h 核验回滚          | **Settings › Models** 顶部体检条 / Live Center / Android Live Ops   | [04 · 本地模型主动体检与一键回滚调优](./04-local-models-and-privacy.md#本地模型主动体检与一键回滚调优)                |
+| 防止 API Key 或私密信息发往云端模型            | **Settings › Privacy Airlock** 与聊天框 **Privacy Shield**          | [04 · PrivacyAirlock隐私气闸](./04-local-models-and-privacy.md#privacyairlock隐私气闸)                                |
+| 一键开启纯本地飞行模式（0 B 离机）             | 状态栏 **Air-Gapped** 胶囊 / `⌘K` / 托盘 / `linger airgap on`       | [04 · 纯本地飞行模式AirGappedMode](./04-local-models-and-privacy.md#纯本地飞行模式airgappedmode)                      |
+| 查看哪些请求离开本机并拦截内置联网搜索         | **Settings › System**（`?tab=network`）与托盘 **Privacy & Network** | [04 · 网络流量实时可视化与审计](./04-local-models-and-privacy.md#网络流量实时可视化与审计)                            |
+| 在聊天旁打开交互式终端与 Git Diff 审查         | 右侧栏 **Terminals**（Herdr Core）                                  | [05 · HerdrCore集成终端与工作树审查](./05-terminal-and-power-features.md#herdrcore集成终端与工作树审查)               |
+| 多台电脑互连、单码扫码配对手机或接通外部通道   | 托盘 **Pair Phone…** / **Settings › Computers / Phones / Channels** | [05 · 跨设备协同与外部通道](./05-terminal-and-power-features.md#跨设备协同与外部通道)                                 |
+| 零知识 E2EE 同步、浏览器 `/remote` 与公开花园  | **Settings › Companion**（`/settings/companion`）与 `/remote`       | [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入) |
+| 用 Obsidian 打开本地可读镜像或时光机一键回滚   | **Settings › Local Mirror & Recovery**（`/settings/recovery`）      | [05 · 本地可读镜像与时光机回滚](./05-terminal-and-power-features.md#本地可读镜像与时光机回滚)                         |
+| 迁移整个工作区或打包分享单个 Agent             | **Settings › Data & Migration**（支持 3 轮沙盒试用）                | [05 · 智能体导出导入与整机迁移](./05-terminal-and-power-features.md#智能体导出导入与整机迁移)                         |
+| 关闭不需要的成熟功能释放后台窗口与热键         | **Settings › Core Modules**（`/settings/modules`）                  | [05 · 核心模块生命周期开关CoreModules](./05-terminal-and-power-features.md#核心模块生命周期开关coremodules)           |
+| 试用实验性功能（World Radio、Live Studio 等）  | **Settings › Experimental features（Labs）**                        | [05 · 实验性功能开关Labs](./05-terminal-and-power-features.md#实验性功能开关labs)                                     |
+| 配置企业 OIDC SSO、策略锁、审计账本与推理池    | **Settings › Organization › Enterprise**（仅企业模式管理员/审计员） | [05 · 企业内网安全AI工作台](./05-terminal-and-power-features.md#企业内网安全ai工作台)                                 |
+| 在终端检索 Obsidian Vault 或一键导出诊断包     | `linger` / `linger-computer doctor` / 托盘 **Save Diagnostics…**    | [06 · CLI工具与日志诊断](./06-cli-and-troubleshooting.md)                                                             |
 
 ## 文档持续自动维护
 

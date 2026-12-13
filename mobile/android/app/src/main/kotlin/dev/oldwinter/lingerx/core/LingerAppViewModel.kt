@@ -149,14 +149,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     val modes = InterfaceModeStore(application)
     val experimentalFeatures = ExperimentalFeaturesStore(application)
-    private val draftStorage by lazy { KeystoreSecretStore(application) }
-    private val drafts = ScopedDrafts(
-        scope = viewModelScope,
-        read = { draftStorage.get(it)?.decodeToString() },
-        write = { key, text ->
-            if (text.isEmpty()) draftStorage.delete(key) else draftStorage.set(key, text.encodeToByteArray())
-        },
-    )
+    private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
@@ -220,7 +213,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         showMessage = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
         onHostSwitched = { clearPerHostCaches() },
-        onSignedOut = { clearPerHostCaches(); resetToConnect() },
+        onSignedOut = { clearPerHostCaches(clearPersistedDrafts = true); resetToConnect() },
+        onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
     )
 
     /** Wave 2 chat actions: uploads, reactions, pins, forward, threads, attachment share. */
@@ -1329,7 +1323,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun draftId(roomId: String): String? {
         val state = uiState.value
         if (!state.nativeCoreActive || state.core.demoMode || isLocalDemoRoom(roomId)) return null
-        return modes.current?.let { draftKey(it.target, roomId) }
+        return modes.current?.let { draftKey(it.target, roomId, state.core.activeHost?.id.orEmpty()) }
     }
 
     fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
@@ -1959,7 +1953,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun clearPerHostCaches() {
+    private fun clearPerHostCaches(clearPersistedDrafts: Boolean = false) {
+        if (clearPersistedDrafts) drafts.clearAll() else drafts.clearMemory()
         toolReturn = null
         chatScope?.cancel()
         chatController = null
@@ -1996,7 +1991,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun disconnectHost() {
-        clearPerHostCaches()
+        clearPerHostCaches(clearPersistedDrafts = true)
         if (!_uiState.value.nativeCoreActive) {
             resetToConnect()
             return
@@ -2231,7 +2226,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         voicePack.resolveAutoResumeRoom(roomId, _uiState.value.let { it.nativeCoreActive && it.core.isConnected })?.let(::openVoice)
     }
     override fun onCleared() {
-        toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
+        drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
     }
 
     companion object {

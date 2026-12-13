@@ -3,6 +3,7 @@ package corebridge
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 )
@@ -30,7 +31,11 @@ func (st *terminalsRuntimeState) applyTerminalOutput(out herdr.AttachOutput, cle
 	}
 	st.attachBuffer += clean
 	if len(st.attachBuffer) > maxTerminalAttachBufferBytes {
-		st.attachBuffer = st.attachBuffer[len(st.attachBuffer)-maxTerminalAttachBufferBytes:]
+		trim := len(st.attachBuffer) - maxTerminalAttachBufferBytes
+		for trim < len(st.attachBuffer) && !utf8.RuneStart(st.attachBuffer[trim]) {
+			trim++
+		}
+		st.attachBuffer = st.attachBuffer[trim:]
 	}
 	if replace {
 		return st.attachBuffer, true

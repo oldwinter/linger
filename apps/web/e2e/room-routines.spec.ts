@@ -30,8 +30,11 @@ async function openRoutines(page: Page, roomUrl: string) {
   });
   if (await showSidebar.isVisible()) await showSidebar.click();
   const profile = page.getByTestId("panel-tab-agent-info");
-  await profile.getByRole("tab", { name: "Routines", exact: true }).click();
-  const panel = profile.getByRole("region", { name: "Routines", exact: true });
+  await profile.getByRole("tab", { name: "Automations", exact: true }).click();
+  const panel = profile.getByRole("region", {
+    name: "Automations",
+    exact: true,
+  });
   await expect(panel).toBeVisible();
   return panel;
 }
@@ -43,7 +46,7 @@ async function chooseWhen(page: Page, dialog: Locator, label: string) {
 
 async function openSavedRoutine(page: Page, panel: Locator) {
   await panel.getByRole("button", { name: /Weekly multi-day proof/ }).click();
-  return page.getByRole("dialog", { name: "Edit routine" });
+  return page.getByRole("dialog", { name: "Edit automation" });
 }
 
 test("weekly routine creates one persisted selection, reopens, edits and fires once", async ({
@@ -71,8 +74,8 @@ test("weekly routine creates one persisted selection, reopens, edits and fires o
       );
       expect(joined.ok()).toBe(true);
       const panel = await openRoutines(page, roomUrl);
-      await panel.getByRole("button", { name: "New routine" }).click();
-      const dialog = page.getByRole("dialog", { name: "New routine" });
+      await panel.getByRole("button", { name: "New automation" }).click();
+      const dialog = page.getByRole("dialog", { name: "New automation" });
       await dialog
         .getByLabel("Instruction", { exact: true })
         .fill("Weekly multi-day proof");

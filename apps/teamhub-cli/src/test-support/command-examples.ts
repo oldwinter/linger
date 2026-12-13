@@ -564,6 +564,22 @@ export const commandExamples: Record<string, string[]> = {
     "--reason",
     "Verified manually",
   ],
+  get_crew_overview: [],
+  diagnose_crew: [
+    "--template",
+    "expert_panel",
+    "--focus",
+    "Streamline weekly product release review",
+  ],
+  dry_run_crew: [
+    "--sample-request",
+    "Prepare weekly release notes and check risks",
+    "--suggestion-id",
+    "csug_example_1",
+    "--op",
+    "op_scenario_1",
+  ],
+  resolve_crew_route: ["--scenario-key", "release_review"],
 };
 
 export const fileExamples = [
@@ -756,6 +772,191 @@ export async function optionalAgentDomainMockResponse(
         version: 3,
       }),
       replayed: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/crew/overview") {
+    return Response.json({
+      crew_state_version: 1,
+      availability: { status: "ready", model_label: "local-qwen" },
+      preferences: {
+        proactive_enabled: true,
+        preferred_templates: ["expert_panel"],
+        declined_matter_keys: [],
+        updated_at: "2026-12-13T08:00:00Z",
+      },
+      templates: [
+        {
+          id: "by_purpose",
+          label_key: "crew.templates.by_purpose.label",
+          summary_key: "crew.templates.by_purpose.summary",
+          combinable: true,
+        },
+        {
+          id: "expert_panel",
+          label_key: "crew.templates.expert_panel.label",
+          summary_key: "crew.templates.expert_panel.summary",
+          combinable: true,
+        },
+        {
+          id: "life_assistant",
+          label_key: "crew.templates.life_assistant.label",
+          summary_key: "crew.templates.life_assistant.summary",
+          combinable: true,
+        },
+        {
+          id: "life_wheel",
+          label_key: "crew.templates.life_wheel.label",
+          summary_key: "crew.templates.life_wheel.summary",
+          combinable: true,
+          default_focus_areas: [
+            "health",
+            "career",
+            "finances",
+            "growth",
+            "family",
+            "intimacy",
+            "friends",
+            "leisure",
+          ],
+        },
+      ],
+      helpers: [
+        {
+          actor_id: "actor_helper_1",
+          display_name: "Writer",
+          description: "Drafts weekly updates and notes.",
+          status: "active",
+          eligible_for_crew: true,
+          group_ids: [],
+          scenario_ids: [],
+        },
+      ],
+      groups: [],
+      scenarios: [],
+      recent_suggestions: [],
+      recent_revisions: [],
+    });
+  }
+  if (endpoint === "/api/agent/v1/crew/diagnose") {
+    return Response.json({
+      crew_state_version: 1,
+      model_used: "local-qwen",
+      suggestion: {
+        id: "csug_example_1",
+        origin: "manual",
+        status: "proposed",
+        verdict: "propose",
+        template_lens: "expert_panel",
+        recommended_template: "expert_panel",
+        matter_key: "release_review_handoff",
+        base_crew_version: 1,
+        headline: "Split drafting and review for weekly releases",
+        summary:
+          "Assign Writer as entry and Checker as reviewer for new release reviews.",
+        facts: [
+          {
+            statement: "Four recent tasks were manually handed off.",
+            basis: "observed_fact",
+            evidence_ids: ["ev_1"],
+          },
+        ],
+        bottlenecks: [
+          {
+            kind: "manual_handoff",
+            summary: "Drafts bounce back for manual edits.",
+            helper_actor_ids: ["actor_helper_1"],
+            evidence_ids: ["ev_1"],
+          },
+        ],
+        operations: [
+          {
+            operation_id: "op_scenario_1",
+            kind: "upsert_scenario",
+            template_lens: "expert_panel",
+            target_kind: "scenario",
+            target_label: "Release Review",
+            before_summary: "No dedicated scenario division.",
+            after_summary: "Writer drafts and returns draft for review.",
+            impact_scope: "Applies to new Release Review tasks only.",
+            evidence_ids: ["ev_1"],
+            selectable: true,
+            payload: {
+              scenario_key: "release_review",
+              scenario_name: "Release Review",
+              template_kind: "expert_panel",
+              entry_agent_actor_id: "actor_helper_1",
+              handoff_mode: "ask_user_first",
+            },
+          },
+        ],
+        evidence_items: [
+          {
+            evidence_id: "ev_1",
+            kind: "manual_handoff_pattern",
+            window_days: 30,
+            helper_actor_ids: ["actor_helper_1"],
+            numerator: 4,
+            denominator: 5,
+            summary: "4 of 5 release tasks required manual handoff in 30 days.",
+          },
+        ],
+        unchanged_guarantees: [
+          { code: "history_preserved" },
+          { code: "memory_isolated" },
+          { code: "single_helper_direct_preserved" },
+        ],
+        out_of_scope_followups: [],
+        stale: false,
+        created_at: "2026-12-13T08:00:00Z",
+        expires_at: "2026-12-16T08:00:00Z",
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/crew/dry-run") {
+    return Response.json({
+      dispatched: false,
+      sample_request: "Prepare weekly release notes and check risks",
+      before_route: {
+        mode: "single_helper",
+        summary: "Starts with one helper without a dedicated review role.",
+        steps: [
+          {
+            actor_id: "actor_helper_1",
+            display_name: "Writer",
+            label: "Writer handles the whole request directly.",
+          },
+        ],
+      },
+      after_route: {
+        mode: "crew_scenario",
+        scenario_key: "release_review",
+        scenario_name: "Release Review",
+        summary: "Writer drafts first and confirms with you before handoff.",
+        steps: [
+          {
+            actor_id: "actor_helper_1",
+            display_name: "Writer",
+            role_kind: "coordinator",
+            handoff_mode: "ask_user_first",
+            label:
+              "Writer drafts the release notes and asks you before handoff.",
+          },
+        ],
+      },
+      single_helper_direct_preserved: true,
+      unchanged_guarantees: [
+        { code: "history_preserved" },
+        { code: "memory_isolated" },
+        { code: "single_helper_direct_preserved" },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/crew/resolve") {
+    return Response.json({
+      route_mode: "single_helper_direct",
+      crew_state_version: 1,
+      single_helper_direct_preserved: true,
+      role_plan: [],
     });
   }
   return undefined;

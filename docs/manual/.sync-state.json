@@ -2,8 +2,8 @@
   "schema_version": 1,
   "repo": "oldwinter/linger",
   "base_branch": "main",
-  "last_synced_commit": "7a2e6d1f86b3c59d1241d5d8d71213e2f79242cf",
-  "last_synced_at": "2026-12-13T20:36:00+08:00",
+  "last_synced_commit": "b97d1b176aa74f50ca9de6410219fc3e3fd41e20",
+  "last_synced_at": "2026-12-14T02:26:37+08:00",
   "chapters": [
     {
       "file": "docs/manual/README.md",
@@ -45,7 +45,10 @@
         ".github/workflows/release.yml",
         ".github/workflows/desktop-release.yml",
         ".github/workflows/web-installer.yml",
-        "mobile/README.md"
+        "mobile/README.md",
+        "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/MobileOnboardingState.kt",
+        "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnboardingMobileCards.kt",
+        "mobile/android/app/src/main/res/values-zh-rCN/strings_onboarding.xml"
       ]
     },
     {
@@ -76,7 +79,10 @@
         "apps/desktop/src/shell/hud-island.messages.ts",
         "apps/desktop/src/main/quick-note.ts",
         "apps/desktop/src/shell/quick-note.messages.ts",
-        "apps/desktop/src/shared/api.ts"
+        "apps/desktop/src/shared/api.ts",
+        "apps/desktop/src/main/app-menu.ts",
+        "apps/desktop/src/main/app-menu.messages.ts",
+        "apps/web/src/features/search/use-global-search-actions.ts"
       ]
     },
     {
@@ -86,7 +92,8 @@
         "my-rules-dreaming-shadow-review-and-mandates",
         "agent-templates-and-creation",
         "computer-grouping-and-room-archiving",
-        "my-helpers-android-and-backend",
+        "my-helpers-cross-platform",
+        "local-knowledge-vaults-and-obsidian-mount",
         "routines-and-pr-watch",
         "group-rooms-team-md-delegation-wiki-and-memory"
       ],
@@ -95,6 +102,10 @@
         "apps/web/src/features/rooms/agent-template-gallery.messages.ts",
         "apps/web/src/features/rooms/create-agent.messages.ts",
         "apps/web/src/features/rooms/agent-computer.messages.ts",
+        "apps/web/src/features/helpers/",
+        "apps/web/src/features/local-vaults/",
+        "apps/desktop/src/main/local-vaults.ts",
+        "apps/computer/local-daemon/internal/localvault/",
         "apps/web/src/features/routines/",
         "apps/web/src/features/wiki/",
         "apps/web/src/features/memory/",
@@ -110,7 +121,9 @@
         "subscription-byok-and-magpie-gateway",
         "background-system-models-and-token-saving-preset",
         "composer-context-gauge-and-system-monitor",
+        "local-model-health-checkup-and-rollback",
         "privacy-airlock-and-session-shield",
+        "air-gapped-mode",
         "network-activity-transparency-and-approvals",
         "local-storage-and-privacy-boundaries"
       ],
@@ -120,11 +133,17 @@
         "apps/web/src/features/rooms/chat/composer-context-gauge.tsx",
         "apps/web/src/features/system-monitor/",
         "apps/web/src/features/privacy-router/",
+        "apps/web/src/features/airgap/",
+        "apps/desktop/src/main/airgap-controller.ts",
+        "apps/desktop/src/main/airgap-guard.ts",
         "apps/desktop/src/main/network-activity.ts",
         "apps/desktop/src/main/diagnostics-redaction.ts",
         "apps/computer/local-daemon/internal/localmodels/",
+        "apps/computer/local-daemon/internal/localhealth/",
         "apps/computer/local-daemon/internal/privacy/",
-        "apps/computer/local-daemon/internal/telemetry/"
+        "apps/computer/local-daemon/internal/telemetry/",
+        "apps/teamhub/internal/localhealth/",
+        "packages/secguard-go/airgap/"
       ]
     },
     {
@@ -135,9 +154,14 @@
         "compute-mesh-and-game-mode-auto-yield",
         "mobile-companion-pairing-and-relay",
         "wechat-imessage-chrome-extension-and-bean",
+        "lingerx-companion-e2ee-sync-relay-garden",
+        "local-vault-mirror-and-time-machine",
         "agent-export-import-and-sandbox-trial",
+        "linger-deep-links",
         "evolution-atlas",
+        "core-modules-lifecycle-switches",
         "labs-experimental-features",
+        "soundscape-and-world-radio",
         "enterprise-onprem-overview"
       ],
       "watch_paths": [
@@ -147,12 +171,29 @@
         "apps/computer/local-daemon/internal/computemesh/",
         "apps/web/src/features/local-computer/",
         "apps/desktop/src/main/companion/",
+        "apps/desktop/src/main/companion-vault-keys.ts",
         "apps/desktop/src/main/mobile-companion.ts",
         "apps/desktop/src/main/imessage.ts",
+        "apps/desktop/src/main/deep-link.ts",
+        "apps/desktop/src/main/vault-mirror-storage.ts",
+        "apps/desktop/src/main/core-modules-controller.ts",
+        "apps/desktop/src/main/world-radio/",
         "apps/web/src/features/settings/channels.messages.ts",
+        "apps/web/src/features/companion/",
+        "apps/web/src/features/remote-relay/",
+        "apps/web/src/features/vault-recovery/",
         "apps/web/src/features/agents/package/",
         "apps/web/src/features/evolution-atlas/",
+        "apps/web/src/features/core-modules/",
         "apps/web/src/features/labs/",
+        "apps/web/src/features/world-radio/",
+        "apps/web/src/features/enterprise/",
+        "apps/teamhub/internal/companionclient/",
+        "apps/teamhub/internal/companioncrypto/",
+        "apps/teamhub/internal/vaultmirror/",
+        "apps/teamhub/internal/enterprise/",
+        "apps/computer/local-daemon/internal/worldradio/",
+        "services/companion-cloud/",
         "apps/chrome-extension/",
         "mobile/corebridge/",
         "mobile/android/"
@@ -166,11 +207,14 @@
         "install-scripts-cli",
         "teamhub-cli",
         "account-and-license-cli",
+        "linger-local-cli",
         "logs-rotation-and-redacted-diagnostics",
         "troubleshooting-and-health-checks"
       ],
       "watch_paths": [
         "apps/computer/local-daemon/internal/computercli/",
+        "apps/computer/local-daemon/cmd/linger/",
+        "apps/computer/local-daemon/internal/lingercli/",
         "apps/teamhub-cli/src/",
         "apps/teamhub/cmd/account/",
         "apps/teamhub/cmd/license-tool/",

@@ -44,39 +44,43 @@ func TestResolveTargetAgentID(t *testing.T) {
 
 func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
 	noWorktree := taskexecution.TaskWorktreeSpec{}
-	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""), noWorktree, "")
+	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""), noWorktree, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"), noWorktree, "")
+	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"), noWorktree, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "")
+	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a", noWorktree, "")
+	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a", noWorktree, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b", noWorktree, "")
+	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b", noWorktree, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWorktree, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true}, "")
+	withWorktree, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWorktreeBase, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true, BaseBranch: "main"}, "")
+	withWorktreeBase, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true, BaseBranch: "main"}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWikiAuto, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "auto")
+	withWikiAuto, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "auto", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWikiProject, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "lingerx")
+	withWikiProject, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "lingerx", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withCrewScenario, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "", "cscn_release")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +105,9 @@ func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
 	if bytes.Equal(withWikiAuto, withWikiProject) {
 		t.Fatal("distinct wiki-context selectors must hash differently")
 	}
+	if bytes.Equal(selfEmpty, withCrewScenario) {
+		t.Fatal("crew-scenario and plain task requests must hash differently")
+	}
 }
 
 func TestDispatchRejectsSelfLiteralInAllModes(t *testing.T) {
@@ -116,5 +123,48 @@ func TestDispatchRejectsSelfLiteralInAllModes(t *testing.T) {
 		if !errors.Is(err, ErrInvalid) {
 			t.Fatalf("Dispatch(mode=%q, agent_id=self) err=%v, want ErrInvalid", mode, err)
 		}
+	}
+}
+
+func TestComposeCrewBriefPreservesFullMultibyteTextAndFailsClosedOnOverflow(t *testing.T) {
+	prefix := "[Crew Scenario \"Release\" (version 2)]\n- Entry coordinator: actor_a\n"
+	// Use Go Unicode escapes for 3-byte CJK, 3-byte symbol, and 4-byte emoji runes so the repo stays ASCII-only while testing real multibyte UTF-8.
+	tail := "\u6536\u5c3e\u6807\u8bb0-\u2713-\U0001f680-END"
+	body := strings.Repeat("\u6c49", 20000-len([]rune(tail))) + tail
+
+	combined, err := composeCrewBrief(prefix, body, maxCombinedCrewBriefRunes)
+	if err != nil {
+		t.Fatalf("composeCrewBrief(20k utf8): %v", err)
+	}
+	if !strings.HasPrefix(combined, strings.TrimSpace(prefix)) || !strings.HasSuffix(combined, body) {
+		t.Fatalf("composeCrewBrief altered prefix or user body suffix")
+	}
+
+	// Exact boundary passes; 1 rune over fails closed with ErrInvalid (never silently truncates).
+	exactMax := len([]rune(combined))
+	if _, err := composeCrewBrief(prefix, body, exactMax); err != nil {
+		t.Fatalf("exact boundary should succeed, got %v", err)
+	}
+	if got, err := composeCrewBrief(prefix, body, exactMax-1); !errors.Is(err, ErrInvalid) || got != "" {
+		t.Fatalf("1 rune over boundary must fail closed with ErrInvalid, got (%q, %v)", got, err)
+	}
+}
+
+func TestHashCreateRequestDistinguishesCrewAutoEntryFromExplicitTargets(t *testing.T) {
+	noWorktree := taskexecution.TaskWorktreeSpec{}
+	autoHash, err := hashCreateRequest("Audit", "Check repo", "actor_coord", crewScenarioAutoTargetSentinel, noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_a", noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_b", noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(autoHash, explicitA) || bytes.Equal(autoHash, explicitB) || bytes.Equal(explicitA, explicitB) {
+		t.Fatal("auto-entry crew task hash must be distinct from explicit agent targets")
 	}
 }

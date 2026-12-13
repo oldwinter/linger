@@ -63,13 +63,36 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - **自定义分区与置顶**：可将高频使用的助手置顶，或拖拽归入自定义项目分区，在消息列表顶部通过 `Running` 筛选快速定位正在干活的助手。
 - **房间归档与只读回看**：阶段性项目完成后可将对应房间归档，移出日常活跃列表；归档后的历史消息与文件依然保留且可搜索，关联的例程会自动进入只读停用状态，随时可一键恢复房间继续对话。
 
-### My Helpers（「我的助手」按用途整理）与跨端进度说明
+### My Helpers（「我的助手」按用途整理，全端支持）
 
-当前 `main` 分支已经合入了 **My Helpers** 后端能力（TeamHub / Node Services / OpenAPI 契约）以及 **Android 伴侣端完整 UI**：
+**My Helpers** 现已完整落地于 **Web、Desktop 与 Android** 全端（后端 TeamHub / Node Services 与三端体验一致），让你无需理解底层工程术语，直接按生活与工作用途整理所有助手：
 
-- **按三种新手友好用途分组**：**办一件事（`goal`）**（围绕明确目标推进并可清晰收尾交接）、**长期帮忙（`ongoing`）**（持续跟进、确认后才开启提醒）、**随时问（`reference`）**（绑定参考资料、按需查阅并附出处、不自动打扰）。
-- **一句话新建与经验交接（Handoff & Intake）**：在 Android 端支持用一句话描述目标自动推荐用途，并在目标完成归档时挑选有价值的经验条目交接给其他助手；已归档助手在独立归档区只读保留，随时可搜索或恢复。
-- **当前平台边界**：上述独立的「我的助手（My Helpers）」按用途视图目前已完整上线于 **Android 端**（及后端 API）；**Web / Desktop 端**当前通过上文所述的侧栏助手列表、21 套模板、按电脑分组、自定义分区、归档与 Agent 导出/导入管理多助手（Web 端独立的 My Helpers 专属视图仍在后续演进中）。
+- **3 + 1 用途分类**：
+  - **办一件事（`Get something done` / `goal`）**：围绕明确目标推进，支持在顶部工作条并行追踪多个目标与完成标准；点击 **Complete goal** 结项时可复盘总结，并选择性将有价值的经验交接给其他活跃助手（**默认全部不勾选**，仅复制你主动勾选的条目；若存在名称和描述完全相同的候选助手，系统会要求先点击查看并区分/改名，防止误交接；目标仍有进行中工作或待决事项时会阻止提前结项）。完成目标后助手仍保留在活跃列表中，也可随时发起 **New goal from experience**（仅携带确认后的经验条目，不带旧聊天记录、权限与提醒计划）。
+  - **长期帮忙（`Ongoing help` / `ongoing`）**：持续跟进的长期助手；提醒默认关闭，须由你显式确认周期后才开启，并可随时在顶部工作条一键暂停。
+  - **随时问（`Ask anytime` / `reference`）**：默认保持安静、不发主动提醒；在任意聊天中悬浮点击 **Save snippet** 即可把有用片段存入该助手的参考资料（或预览确认后直接新建一个助手），回答时会自动附上 **Sources used** 出处条，并支持直接挂载本机 **Obsidian Vault / Markdown 目录** 作为零拷贝参考源。
+  - **已归档（`Archived`）**：收尾后的助手进入独立只读归档区，完整保留历史会话、目标与参考资料且可搜索。
+- **一句话新建、相似去重与用途无损转换**：
+  - 在 Web / Desktop 端可通过侧栏 `+` 按钮、极简模式 Recent Chats 下拉、全局搜索 `⌘K`（`New helper`）或 macOS 应用菜单 **New Helper…** 打开创建弹窗（底部仍保留 **Browse templates or import package** 入口通往 21 套场景模板与导入包）。
+  - 用一句话描述需求后，系统会自动推荐最合适的用途并给出 1 个对应追问（完成标准 / 提醒节奏 / 优先查阅资料），同时自动提示工作区中已有的相似助手以便直接复用。
+  - 侧栏顶部的筛选排序菜单支持随时切换 **Default order / By purpose / By computer** 分组视图；随时可点击 **Adjust helper** 修改助手用途（历史笔记与会话完整保留；从 `Ongoing help` 切离时默认勾选暂停活跃提醒，避免意外触发）。
+- **三种生命周期动作清晰分离**：
+  - **Remove from collaboration**：仅将该助手移出当前群聊协同，不影响助手本体、历史或独立运行；
+  - **Archive helper**：当助手仍有运行中的任务时会阻止归档以防静默中断；归档后停止派发新任务并暂停全部活跃提醒，日后点击 **Restore** 恢复时**不会回补漏跑的定时任务**，且提醒保持关闭直到你再次确认；
+  - **Delete helper permanently**：永久删除该助手。
+
+## 本地知识库与ObsidianVault零拷贝挂载
+
+前往 **Settings › Knowledge Vaults**（`/t/:tenantId/settings/knowledge-vaults`），或在任意助手详情页的 **Local Knowledge Vaults** 区块中，可将本机现有的 **Obsidian Vault** 或普通 **Markdown 文件夹** 零拷贝挂载为资源型知识源：
+
+- **零拷贝原地索引**：LingerX 直接读取本地目录并在自身私有缓存中建立本地 SQLite FTS5 全文索引（支持中英文检索、Obsidian `[[wikilink]]` 双向链接与 `#tag` 标签统计），**绝不向你的 Vault 目录写入任何隐藏索引文件，也不会把原始笔记复制到远端服务端**。
+- **权限策略可控（默认严格只读）**：
+  - **Read-only（默认推荐）**：助手仅可检索与引用，无法改动 Vault 中的任何文件；
+  - **Controlled inbox write（受控收件箱写入）**：按需为单个 Vault 开放追加写入权限，且严格限定在指定的相对子目录内（如 `Inbox/LingerX`）。
+- **挂载到助手与引用溯源**：
+  - 点击 **Mount Obsidian Vault / Folder**（桌面端直接调起系统目录选择器，或通过本机 CLI 执行 `linger vault mount ~/Obsidian/Vault`）完成挂载与索引，并支持随时 **Reindex** 或 **Unmount vault**。
+  - 在助手详情页点击 **Attach to Helper** 即可为指定助手绑定已挂载的 Vault；对话中命中的本地笔记会以 **Cited from Local Vault** 卡片展示出处，支持一键 **Open in Obsidian**、**Reveal in Finder / Folder** 或复制路径。
+  - 设置页下方同时提供一键 **Install `linger` CLI to PATH**（在终端离线检索 Vault 或向助手提问，命令参考见 [06 · 个人日常工作流CLI：linger](./06-cli-and-troubleshooting.md#6-个人日常工作流clilinger)）以及复制 `linger://` 深度链接（协议与安全边界见 [05 · linger深度链接协议](./05-terminal-and-power-features.md#linger深度链接协议)）。
 
 ## 例程Routines与自动化
 
@@ -108,6 +131,6 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 ### 协作文档、个人 Wiki 与记忆
 
 - **协作文档（Room Documents）**：房间内内置基于 BlockNote + Yjs 的实时富文本文档，支持你与多个助手协同编辑、查看版本历史与行内评论；全部文档统一归集在 **Library**（`/t/:tenantId/library`）。
-- **Living Wiki（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱，并支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手），还可导出或同步知识花园（Knowledge Garden / 外部分享链接 `/s/garden/:token`）。
+- **Living Wiki（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱，并支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
 - **语音会议与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
 - **记忆可控（Memory）**：你可以在 **Library** 查看每日/每周记忆总结，并通过工作区管理或 CLI（`teamhub memory forget`）移除不再希望保留的记忆条目。

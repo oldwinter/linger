@@ -1,0 +1,71 @@
+name: Computer Daemon Go Race Stress
+
+# Nightly and on-demand concurrency stress gate (-race -count=10) for the
+# Local Computer Daemon and MCP proxy packages. Fork-isolated and scheduled
+# off normal PR CI so PR latency stays unaffected while latent Go races are
+# caught before release day.
+on:
+  schedule:
+    # Daily at 18:30 UTC (02:30 CST), outside the 20:15 UTC channel-promotion slot.
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: Number of -race iterations per test (1-50)
+        type: string
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: computer-go-race-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  race-stress:
+    name: go test -race -count (${{ matrix.package_label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package_label: daemon
+            packages: ./internal/daemon/...
+          - package_label: mcpproxy
+            packages: ./internal/linger/mcpproxy/...
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: false
+          install: false
+          go: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-computer-go-${{ runner.os }}-
+      - name: Run Go race detector stress suite
+        working-directory: apps/computer/local-daemon
+        env:
+          STRESS_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.count || '10' }}
+          TARGET_PACKAGES: ${{ matrix.packages }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$STRESS_COUNT" =~ ^[1-9][0-9]*$ ]] || [ "$STRESS_COUNT" -gt 50 ]; then
+            echo "::error::Invalid count '$STRESS_COUNT': expected an integer between 1 and 50."
+            exit 1
+          fi
+          echo "Running CGO_ENABLED=1 go test -race -trimpath -count=${STRESS_COUNT} -timeout 25m ${TARGET_PACKAGES}"
+          CGO_ENABLED=1 go test -race -trimpath -count="$STRESS_COUNT" -timeout 25m "$TARGET_PACKAGES"

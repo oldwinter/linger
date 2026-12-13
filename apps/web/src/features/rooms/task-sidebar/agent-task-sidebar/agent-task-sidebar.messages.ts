@@ -152,7 +152,7 @@ export const agentTaskSidebarMessages = defineMessages("agentTaskSidebar", {
 
   // Automations section
   automationsHeading: "Automations",
-  newRoutine: "New Routine",
+  newRoutine: "New Automation",
   tidyMemoryTitle: "Tidy memory",
   tidyMemoryUpdated: "Updated {when}",
   tidyMemoryNightly: "Auto-consolidates working memory",
@@ -163,7 +163,7 @@ export const agentTaskSidebarMessages = defineMessages("agentTaskSidebar", {
   routinePause: "Pause",
   routineResume: "Resume",
   routineRunNow: "Run now",
-  routineRunQueued: "Routine queued.",
+  routineRunQueued: "Automation queued.",
   automationsEmptyPrompt:
     "Ask {name} in chat to run something on a schedule or when something happens.",
 

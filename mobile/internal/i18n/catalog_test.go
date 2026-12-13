@@ -507,6 +507,26 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 	}
 }
 
+func stripTechnicalGlossaryTokens(v string) string {
+	urlRe := regexp.MustCompile(`https?://(?:[A-Za-z0-9._~:/?#@$&*+=%-]|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})+`)
+	multiPathRe := regexp.MustCompile(`(^|[^A-Za-z0-9])/(?:[a-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})(?:/(?:[A-Za-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}))+`)
+	singlePathRe := regexp.MustCompile(`(^|[\s"'` + "`" + `(\[\x{3001}\x{3002}\x{ff08}\x{ff0c}\x{ff1a}\x{ff1b}])/[a-z0-9_.:~-]+`)
+	placeholderRe := regexp.MustCompile(`\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}`)
+	out := urlRe.ReplaceAllString(v, " ")
+	out = multiPathRe.ReplaceAllString(out, "$1 ")
+	out = singlePathRe.ReplaceAllString(out, "$1 ")
+	out = placeholderRe.ReplaceAllString(out, " ")
+	return out
+}
+
+func containsLegacyZhLiCheng(v string) bool {
+	// Exclude only complete legitimate Chinese technical compounds where the two
+	// characters span compound boundaries (e.g. example program, use-case program).
+	allowedCompoundsRe := regexp.MustCompile("[\u793a\u7528\u8303\u5b9e\u6848]\u4f8b\u7a0b[\u5e8f\u5f0f]")
+	cleaned := allowedCompoundsRe.ReplaceAllString(v, " ")
+	return strings.Contains(cleaned, "\u4f8b\u7a0b")
+}
+
 func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 	// Enforces the shared zh-CN/zh-Hans glossary rules (apps/web/src/i18n/locales/zh-CN.glossary.md)
 	// plus Mobile's intentional zh-Hans localization policy for Agent and Room.
@@ -527,24 +547,72 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		{"non-standard Open Pairing label", regexp.MustCompile("\u6253\u5f00\u914d\u5bf9")},
 		{"raw TLS pinning badge", regexp.MustCompile("TLS\\s*\u5df2\u56fa\u5b9a")},
 		{"non-standard Computer Use label", regexp.MustCompile("\u684c\u9762\u64cd\u4f5c")},
+		{"legacy Routine label in zh-Hans", regexp.MustCompile(`(?i)\bRoutines?\b`)},
+		{"non-standard Routine translation (ding-shi-ren-wu)", regexp.MustCompile("\u5b9a\u65f6\u4efb\u52a1")},
 		// Mobile zh-Hans consistently localizes Agent and Room to avoid mixed English/Chinese drift.
 		{"mixed English Agent in zh-Hans", regexp.MustCompile(`\bAgents?\b`)},
 		{"mixed English Room in zh-Hans", regexp.MustCompile(`\bRooms?\b`)},
 	}
 
+	routineWordRe := regexp.MustCompile(`(?i)\bRoutines?\b`)
 	bareNoteRe := regexp.MustCompile("\u7b14\u8bb0")
+	enMap := loadRawCatalog(t, LocaleEN)
+	for k, v := range enMap {
+		if k == "@@locale" {
+			continue
+		}
+		if routineWordRe.MatchString(stripTechnicalGlossaryTokens(v)) {
+			t.Errorf("en.json key %q contains legacy Routine label: %q", k, v)
+		}
+	}
+	if got := enMap["work.routines.edit_btn"]; got != "Edit Automation" {
+		t.Errorf("en.json key work.routines.edit_btn = %q, want %q", got, "Edit Automation")
+	}
+
 	zhMap := loadRawCatalog(t, LocaleZhHans)
 	for k, v := range zhMap {
 		if k == "@@locale" {
 			continue
 		}
+		stripped := stripTechnicalGlossaryTokens(v)
 		for _, pat := range disallowed {
-			if pat.re.MatchString(v) {
+			if pat.re.MatchString(stripped) {
 				t.Errorf("zh-Hans.json key %q violates glossary rule %q: %q", k, pat.rule, v)
 			}
 		}
+		if containsLegacyZhLiCheng(v) {
+			t.Errorf("zh-Hans.json key %q violates glossary rule non-standard Routine translation (li-cheng): %q", k, v)
+		}
 		if strings.HasPrefix(k, "work.pocket.") && bareNoteRe.MatchString(v) {
 			t.Errorf("zh-Hans.json key %q uses bare note instead of canonical Pocket Notes term: %q", k, v)
+		}
+	}
+
+	// Verify guard precision: catch real regressions while allowing technical paths
+	// and legitimate Chinese compounds such as example-program.
+	for _, allowed := range []string{
+		"\u8fd0\u884c\u793a\u4f8b\u7a0b\u5e8f",
+		"\u7528\u4f8b\u7a0b\u5e8f\u6d4b\u8bd5\u901a\u8fc7",
+		"/v0/routines/{routineId}",
+		"https://example.com/v0/routines/{routineId}",
+		"\u8c03\u7528 /v0/routines/{routineId} \u63a5\u53e3",
+		"\u67e5\u770b {{routineId}} \u4e0e {routines} \u81ea\u52a8\u5316",
+	} {
+		if routineWordRe.MatchString(stripTechnicalGlossaryTokens(allowed)) || containsLegacyZhLiCheng(allowed) {
+			t.Errorf("glossary guard falsely flagged legitimate text: %q", allowed)
+		}
+	}
+	for _, bad := range []string{
+		"Edit Routine",
+		"\u65b0\u5efa\u4f8b\u7a0b",
+		"\u7f16\u8f91\u4f8b\u7a0b",
+		"\u663e\u793a\u4f8b\u7a0b\u5217\u8868",
+		"\u6253\u5f00 Routines \u9875\u9762",
+		"\u4efb\u52a1/Routines",
+		"https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
+	} {
+		if !routineWordRe.MatchString(stripTechnicalGlossaryTokens(bad)) && !containsLegacyZhLiCheng(bad) {
+			t.Errorf("glossary guard failed to catch legacy Routine regression: %q", bad)
 		}
 	}
 
@@ -564,6 +632,9 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		{"work.issues.executing_agent", "\u6267\u884c\u667a\u80fd\u4f53"},
 		{"switcher.revoke_btn", "\u64a4\u9500"},
 		{"status.revoked", "\u5df2\u64a4\u9500"},
+		{"work.tab.routines", "\u81ea\u52a8\u5316"},
+		{"work.routines.create_btn", "\u521b\u5efa\u81ea\u52a8\u5316"},
+		{"work.routines.edit_btn", "\u7f16\u8f91\u81ea\u52a8\u5316"},
 	}
 	for _, a := range anchors {
 		got := zhMap[a.key]

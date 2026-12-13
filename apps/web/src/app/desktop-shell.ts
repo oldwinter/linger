@@ -345,6 +345,58 @@ export function desktopShortcuts(): DesktopShortcutsApi | undefined {
     : undefined;
 }
 
+export interface DesktopPointChatSettings {
+  readonly enabled: boolean;
+  readonly shortcut: string;
+  readonly includeScreenshot: boolean;
+  readonly includeSurroundingContext: boolean;
+  readonly defaultAgentActorId: string;
+}
+
+export interface DesktopPointChatSettingsState {
+  readonly settings: DesktopPointChatSettings;
+  readonly shortcutRegistered: boolean;
+  readonly shortcutError?: string;
+  readonly coreModuleSuspended: boolean;
+}
+
+export interface DesktopPointChatSettingsPatch {
+  readonly enabled?: boolean;
+  readonly shortcut?: string;
+  readonly includeScreenshot?: boolean;
+  readonly includeSurroundingContext?: boolean;
+  readonly defaultAgentActorId?: string;
+}
+
+export interface DesktopPointChatApi {
+  getSettings(): Promise<DesktopPointChatSettingsState>;
+  updateSettings(
+    patch: DesktopPointChatSettingsPatch,
+  ): Promise<DesktopPointChatSettingsState>;
+  startSession?(): Promise<void | {
+    readonly ok: boolean;
+    readonly error?: string;
+  }>;
+  onSettingsChanged?(
+    callback: (state: DesktopPointChatSettingsState) => void,
+  ): () => void;
+}
+
+export interface DesktopShellApi {
+  readonly pointChat?: DesktopPointChatApi;
+}
+
+/** Configurable global Point & Chat bridge when running in LingerX Desktop. */
+export function desktopPointChat(): DesktopPointChatApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (window as { lingerDesktop?: DesktopShellApi })
+    .lingerDesktop?.pointChat;
+  return typeof candidate?.getSettings === "function" &&
+    typeof candidate?.updateSettings === "function"
+    ? candidate
+    : undefined;
+}
+
 export type DesktopPinnedCardSizePreset = "compact" | "medium" | "wide";
 
 export const MAX_DESKTOP_PINNED_CARD_WINDOWS = 3;

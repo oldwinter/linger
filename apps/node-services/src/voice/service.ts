@@ -2,7 +2,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import {
   hasBearerToken,
@@ -42,6 +41,12 @@ import {
   handleCompanionLocalTtsRequest,
 } from "./companion-tts-relay.js";
 import { readVoiceConfig, type VoiceConfig } from "./config.js";
+import {
+  nonRetryableVoiceWorkerErrorCode,
+  resolveVoiceRuntime,
+  VOICE_RUNTIME_PACKAGE,
+  type ResolvedVoiceRuntime,
+} from "./runtime-probe.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 
 export type VoiceWorker = "asr" | "recorder" | "live" | "bridge" | "companion";
@@ -73,6 +78,7 @@ export interface VoiceWorkerActivation {
 }
 
 export { resolveCompanionLocalAsrEnv } from "./companion-asr-relay.js";
+export type { ResolvedVoiceRuntime } from "./runtime-probe.js";
 
 /**
  * Resolves loopback-only local LLM environment variables for the offline Voice
@@ -332,12 +338,24 @@ export async function startVoiceService(options: {
   transcribeLocalAsr?: () => CompanionLocalAsrTranscriber | undefined;
   /** Override eager companion worker supervision (defaults to true in production and false when a provider-only spawnWorker spy is passed). */
   superviseCompanion?: boolean;
+  /** Override `@linger/voice-runtime` pre-flight and overlay resolution (for tests). */
+  resolveVoiceRuntime?: () => ResolvedVoiceRuntime | undefined;
 }) {
   const env = options.environment ?? process.env;
   const config = readVoiceConfig(env);
   const fetchImpl = options.fetch ?? fetch;
   const probeWorker = options.probeWorker ?? probeVoiceWorker;
   const allocatePort = options.allocatePort ?? freeWorkerPort;
+  const resolveRuntime =
+    options.resolveVoiceRuntime ?? (() => resolveVoiceRuntime(env));
+  const probeRuntime = (): ResolvedVoiceRuntime | undefined => {
+    try {
+      return resolveRuntime();
+    } catch (error) {
+      if (nonRetryableVoiceWorkerErrorCode(error)) return undefined;
+      throw error;
+    }
+  };
   // The VAD model's native package, when the runtime ships it separately: the
   // workers wait for its first download and find it on NODE_PATH.
   const models = modelPackageNames("voice");
@@ -352,14 +370,9 @@ export async function startVoiceService(options: {
     (installing ??= installModels().finally(() => {
       installing = undefined;
     }));
-  const modelPath = models.length
-    ? {
-        NODE_PATH: [modelPackagesRoot(env), env.NODE_PATH]
-          .filter(Boolean)
-          .join(path.delimiter),
-      }
-    : {};
   let stopping = false;
+  let dormant = false;
+  let dormantLogged = false;
   let reconciledLocalAsrUrl: string | undefined;
   const stopped = new AbortController();
   const bridgeSockets = new Set<{ terminate(): void }>();
@@ -378,6 +391,8 @@ export async function startVoiceService(options: {
       exited?: Promise<void>;
       retry?: NodeJS.Timeout;
       failures: number;
+      /** Structured non-retryable error code when a worker halted permanently. */
+      haltedCode?: string;
     }
   >(VOICE_WORKERS.map((worker) => [worker, { generation: 0, failures: 0 }]));
   const launch =
@@ -432,13 +447,30 @@ export async function startVoiceService(options: {
   const start = (worker: VoiceWorker) => {
     const entry = entries.get(worker)!;
     const activation = entry.activation;
-    if (stopping || !activation) return;
+    if (stopping || dormant || !activation) return;
     const generation = entry.generation;
-    const current = () => !stopping && generation === entry.generation;
+    const current = () =>
+      !stopping && !dormant && generation === entry.generation;
     const startedAt = Date.now();
     const secrets = Object.values(activation.env);
     function restart(error: unknown) {
       if (!current()) return;
+      const fatalCode = nonRetryableVoiceWorkerErrorCode(error);
+      if (fatalCode) {
+        clearTimeout(entry.retry);
+        entry.retry = undefined;
+        entry.haltedCode = fatalCode;
+        options.logger.log("warn", "voice.worker_halted", {
+          worker,
+          reason: "non_retryable_module_error",
+          code: fatalCode,
+          error: sanitizeErrorForLog(error, secrets),
+        });
+        if (!probeRuntime()) {
+          enterDormant();
+        }
+        return;
+      }
       options.logger.log("warn", "voice.worker_restarting", {
         worker,
         error: sanitizeErrorForLog(error, secrets),
@@ -477,9 +509,20 @@ export async function startVoiceService(options: {
     function spawnWorker(port: number, activation: VoiceWorkerActivation) {
       let child: ChildProcess;
       try {
-        const workerEntry = fileURLToPath(
-          import.meta.resolve("@linger/voice-runtime/worker"),
-        );
+        const resolved = resolveRuntime();
+        if (!resolved) {
+          enterDormant();
+          return;
+        }
+        const { workerEntry, extraNodePath, voiceRuntimeDir } = resolved;
+        const nodePathEntries = [
+          ...(models.length ? [modelPackagesRoot(env)] : []),
+          ...(extraNodePath ? [extraNodePath] : []),
+          ...(env.NODE_PATH ? [env.NODE_PATH] : []),
+        ];
+        const workerNodePath = nodePathEntries.length
+          ? { NODE_PATH: nodePathEntries.join(path.delimiter) }
+          : {};
         // Keys travel only in the child's environment. Provider variables are
         // set explicitly, so a key inherited by node-services never wins.
         const localRelayEnv =
@@ -507,7 +550,10 @@ export async function startVoiceService(options: {
           env: sanitizeLiveKitProxyEnv(
             {
               ...env,
-              ...modelPath,
+              ...workerNodePath,
+              ...(voiceRuntimeDir
+                ? { LINGER_VOICE_RUNTIME_DIR: voiceRuntimeDir }
+                : {}),
               SONIOX_API_KEY: "",
               XAI_API_KEY: "",
               ...localRelayEnv,
@@ -560,6 +606,7 @@ export async function startVoiceService(options: {
       entry.activation = activation;
       entry.digest = digest;
       entry.failures = 0;
+      entry.haltedCode = undefined;
       options.logger.log("info", "voice.worker_reconciled", {
         worker,
         action: !activation ? "stop" : entry.child ? "replace" : "start",
@@ -630,6 +677,7 @@ export async function startVoiceService(options: {
   /** One reconcile runs at a time; triggers during it coalesce into one more. */
   const reconcile = (): Promise<boolean> => {
     if (stopping) return Promise.resolve(false);
+    if (!ensureRuntimeAvailable()) return Promise.resolve(false);
     if (running) {
       again = true;
       return running;
@@ -639,27 +687,10 @@ export async function startVoiceService(options: {
     });
     return running;
   };
-  // Download the models before any key exists, so the first worker start after
-  // a key is saved fits TeamHub's media start timeout. A worker start retries.
-  if (!areModelsInstalled())
-    install().catch((error: unknown) => {
-      options.logger.log("warn", "voice.model_install_failed", {
-        error: sanitizeErrorForLog(error),
-      });
-    });
-  // TeamHub may still be starting; a failed first reconcile retries with
-  // exponential backoff until the first success or the 60s poll takes over.
-  void reconcile();
-  const poll = setInterval(() => void reconcile(), VOICE_RECONCILE_POLL_MS);
   // The Bridge runs for as long as the role does, keyed by a token only this
   // process and the Bridge know; TeamHub's reconcile never touches it.
   const bridgeToken = randomBytes(32).toString("base64url");
   const bridge = entries.get("bridge")!;
-  bridge.activation = {
-    env: { VOICE_BRIDGE_TOKEN: bridgeToken },
-    digest: "bridge",
-  };
-  start("bridge");
   // The offline Voice Companion runs strictly on loopback with no cloud keys;
   // skip eager child spawn only when a unit test supplies a provider-only
   // spawnWorker spy without opting into companion supervision.
@@ -683,30 +714,111 @@ export async function startVoiceService(options: {
   const companionLocalLlmEnv = resolveCompanionLocalLlmEnv(env);
   const shouldSuperviseCompanion =
     options.superviseCompanion ?? !options.spawnWorker;
-  if (shouldSuperviseCompanion) {
-    companion.activation = {
-      env: {
-        VOICE_COMPANION_TOKEN: companionToken,
-        VOICE_COMPANION_STORAGE_DIR: path.join(
-          mirrorHome(env),
-          "voice-companion",
-        ),
-        ...companionRelayTtsEnv,
-        ...companionRelayAsrEnv,
-        ...companionLocalLlmEnv,
-      },
-      digest: "companion",
-    };
-    start("companion");
+  const activatePersistentWorkers = () => {
+    if (stopping || dormant) return;
+    // Download the models before any key exists, so the first worker start after
+    // a key is saved fits TeamHub's media start timeout. A worker start retries.
+    if (!areModelsInstalled())
+      install().catch((error: unknown) => {
+        options.logger.log("warn", "voice.model_install_failed", {
+          error: sanitizeErrorForLog(error),
+        });
+      });
+    if (!bridge.activation) {
+      bridge.activation = {
+        env: { VOICE_BRIDGE_TOKEN: bridgeToken },
+        digest: "bridge",
+      };
+    }
+    if (!bridge.child && !bridge.retry && !bridge.haltedCode) {
+      start("bridge");
+    }
+    if (shouldSuperviseCompanion) {
+      if (!companion.activation) {
+        companion.activation = {
+          env: {
+            VOICE_COMPANION_TOKEN: companionToken,
+            VOICE_COMPANION_STORAGE_DIR: path.join(
+              mirrorHome(env),
+              "voice-companion",
+            ),
+            ...companionRelayTtsEnv,
+            ...companionRelayAsrEnv,
+            ...companionLocalLlmEnv,
+          },
+          digest: "companion",
+        };
+      }
+      if (!companion.child && !companion.retry && !companion.haltedCode) {
+        start("companion");
+      }
+    }
+  };
+  const enterDormant = () => {
+    dormant = true;
+    clearStartupRetry();
+    for (const [worker, entry] of entries) {
+      clearTimeout(entry.retry);
+      entry.retry = undefined;
+      entry.haltedCode = undefined;
+      if (!entry.child) {
+        entry.generation += 1;
+        if (worker !== "bridge" && worker !== "companion") {
+          entry.activation = undefined;
+          entry.digest = undefined;
+        }
+      }
+    }
+    if (!dormantLogged) {
+      dormantLogged = true;
+      options.logger.log("info", "voice.optional_pack_absent", {
+        package: VOICE_RUNTIME_PACKAGE,
+        state: "dormant",
+        reason: "optional_pack_not_installed",
+      });
+    }
+  };
+  const ensureRuntimeAvailable = (): boolean => {
+    if (stopping) return false;
+    if (!dormant) return true;
+    const resolved = probeRuntime();
+    if (!resolved) return false;
+    dormant = false;
+    dormantLogged = false;
+    for (const entry of entries.values()) {
+      entry.haltedCode = undefined;
+    }
+    options.logger.log("info", "voice.optional_pack_activated", {
+      package: VOICE_RUNTIME_PACKAGE,
+      source: resolved.source,
+    });
+    activatePersistentWorkers();
+    return true;
+  };
+  // Pre-flight check: on Slim installs without the optional voice capability
+  // pack, enter a clean dormant state with a single info log instead of
+  // spawning workers into a crash-restart loop.
+  if (probeRuntime()) {
+    activatePersistentWorkers();
+    // TeamHub may still be starting; a failed first reconcile retries with
+    // exponential backoff until the first success or the 60s poll takes over.
+    void reconcile();
+  } else {
+    enterDormant();
   }
-  const companionTarget = () =>
-    companion.child && companion.childGeneration === companion.generation
+  const poll = setInterval(() => void reconcile(), VOICE_RECONCILE_POLL_MS);
+  const companionTarget = () => {
+    if (dormant && ensureRuntimeAvailable()) void reconcile();
+    return companion.child && companion.childGeneration === companion.generation
       ? { port: companion.port!, token: companionToken }
       : undefined;
-  const bridgeTarget = () =>
-    bridge.child && bridge.childGeneration === bridge.generation
+  };
+  const bridgeTarget = () => {
+    if (dormant && ensureRuntimeAvailable()) void reconcile();
+    return bridge.child && bridge.childGeneration === bridge.generation
       ? { port: bridge.port!, token: bridgeToken }
       : undefined;
+  };
   const unmountBridge = options.http.mountUpgrade(
     VOICE_BRIDGE_PATH,
     proxyVoiceBridge({
@@ -720,19 +832,32 @@ export async function startVoiceService(options: {
   // voice session dispatch needs.
   const wantedWorkers = () =>
     PROVIDER_WORKERS.filter((worker) => entries.get(worker)!.activation);
+  const anyWantedHalted = () =>
+    wantedWorkers().some((worker) => Boolean(entries.get(worker)!.haltedCode));
+  const isWorkerReady = async (
+    worker: VoiceWorker,
+    allowHalted = false,
+  ): Promise<boolean> => {
+    const entry = entries.get(worker)!;
+    if (allowHalted && entry.haltedCode) return true;
+    // A replaced worker may still answer until it exits, so only the
+    // child of the current generation counts.
+    return (
+      Boolean(entry.child) &&
+      entry.childGeneration === entry.generation &&
+      (await probeWorker(entry.port!))
+    );
+  };
   const workersReady = async () =>
     (
       await Promise.all(
-        wantedWorkers().map(async (worker) => {
-          const entry = entries.get(worker)!;
-          // A replaced worker may still answer until it exits, so only the
-          // child of the current generation counts.
-          return (
-            Boolean(entry.child) &&
-            entry.childGeneration === entry.generation &&
-            (await probeWorker(entry.port!))
-          );
-        }),
+        wantedWorkers().map((worker) => isWorkerReady(worker, false)),
+      )
+    ).every(Boolean);
+  const workersReadyOrHalted = async () =>
+    (
+      await Promise.all(
+        wantedWorkers().map((worker) => isWorkerReady(worker, true)),
       )
     ).every(Boolean);
   /** Reconciles, then waits until every wanted worker can take a job, so the
@@ -742,6 +867,7 @@ export async function startVoiceService(options: {
     const deadline = Date.now() + VOICE_READY_WAIT_MS;
     while (!stopping) {
       if (await workersReady()) return !stopping;
+      if (dormant || anyWantedHalted()) return false;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
       await new Promise<void>((resolve) => {
@@ -810,7 +936,15 @@ export async function startVoiceService(options: {
         });
       }
       if (pathname === "/voice/health")
-        return Response.json({ workers: wantedWorkers() });
+        return Response.json(
+          dormant
+            ? {
+                workers: [],
+                state: "dormant",
+                reason: "optional_pack_not_installed",
+              }
+            : { workers: wantedWorkers() },
+        );
       if (pathname !== RECONCILE_PATH)
         return new Response(null, { status: 404 });
       if (
@@ -835,6 +969,9 @@ export async function startVoiceService(options: {
       return reconcileAndWait().then((ready) => Response.json({ ready }));
     },
     readiness: async () => {
+      // On Slim installs without the optional voice pack, stay dormant without
+      // degrading /readyz for the rest of node-services.
+      if (dormant) return { ready: true };
       // Optional voice inference model packages download asynchronously on
       // first use in offline desktop bundles. Keep /readyz ready while that
       // background download is pending or retrying so cold-restart waitHealthy
@@ -842,7 +979,7 @@ export async function startVoiceService(options: {
       // reconcileAndWait() still checks workersReady() directly for voice
       // session dispatch.
       if (!areModelsInstalled()) return { ready: true };
-      return (await workersReady())
+      return (await workersReadyOrHalted())
         ? { ready: true }
         : { ready: false, reason: "voice_worker_reconnecting" };
     },

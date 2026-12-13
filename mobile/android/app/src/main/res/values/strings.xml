@@ -177,7 +177,7 @@
 
     <!-- Work & Library -->
     <string name="work_tab_tasks">Tasks</string>
-    <string name="work_tab_routines">Routines</string>
+    <string name="work_tab_routines">Automations</string>
     <string name="work_tab_notes">Notes</string>
     <string name="work_add_note_hint">Capture a quick note…</string>
     <string name="work_add_note_action">Add</string>
@@ -321,7 +321,7 @@
     <string name="local_health_rule_r08_expert">Idle retention too long under memory pressure</string>
     <string name="local_health_rule_r08_simple_title">Release memory sooner when you finish chatting</string>
     <string name="local_health_rule_r08_simple_cost">Tradeoff: the first reply after a long break takes a few extra seconds.</string>
-    <string name="local_health_rule_r09_expert">Background routines starved during standby</string>
+    <string name="local_health_rule_r09_expert">Background automations starved during standby</string>
     <string name="local_health_rule_r09_simple_title">Avoid background tasks getting skipped while idle</string>
     <string name="local_health_rule_r09_simple_cost">Tradeoff: briefly wakes the local model for scheduled background work.</string>
     <string name="local_health_rule_r10_expert">oMLX engine stalls or elevated error rate</string>

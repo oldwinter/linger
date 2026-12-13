@@ -234,9 +234,10 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		}
 	}
 	logTiming("failed")
+	publicDetail := err.Error()
 	err = errors.Join(err, proxies.Close())
 	d.finishOperation(ctx, command, spec, provider.Result{
-		Status: "failed", Error: err.Error(), FailureCode: failureCode, ModelLoadFailed: modelLoadFailed,
+		Status: "failed", Error: err.Error(), PublicDetail: publicDetail, FailureCode: failureCode, ModelLoadFailed: modelLoadFailed,
 		CleanupUnconfirmed: errors.Is(err, provider.ErrPreparationCleanupUnconfirmed) || errors.Is(err, mcpproxy.ErrCleanupUnconfirmed),
 	})
 }

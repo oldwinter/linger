@@ -80,6 +80,7 @@ export const quickNoteMessages = defineMessages("quickNote", {
   effortHeading: "Thinking effort",
   actionAskNow: "Ask Another Me",
   actionDispatchNow: "Dispatch as background task",
+  actionPointChat: "Point & Chat",
   actionSaveNoteNow: "Save to today's Pocket Note",
   actionSwitchAsk: "Switch to Ask",
   actionSwitchDispatch: "Switch to Dispatch",
@@ -87,6 +88,7 @@ export const quickNoteMessages = defineMessages("quickNote", {
   dispatchSubtitle: "Runs in a Side Chat with primary config",
   noteSubtitle: "Appends to today's Pocket Note",
   askSubtitle: "Local files & MCP tools",
+  pointChatSubtitle: "Point at anything on screen to ask LingerX",
   recentRunning: "Running",
   backToList: "Back",
 });

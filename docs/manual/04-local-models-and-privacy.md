@@ -86,6 +86,33 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 - **并发槽位与请求瀑布流（Request Ledger）**：点击任意本地推理请求，可展开查看 `Gateway → Prefill（Prefix Cache Hit vs Fresh Prefill）→ Decode` 各阶段耗时与上下文占比。
 - **芯片与温控监控（Silicon & Thermal Monitor）**：GPU/CPU 负载与核心集群、功耗（Package / GPU Power）、温度与热节流状态、风扇转速、ANE 利用率、磁盘模型缓存以及 64 条本地 AI 生命周期与异常事件时间线（如 SoftYield、OOM Step-down、Thermal Throttle、oMLX Stall、Device Fallback 等）。
 - **4 轴本地基准测试与硬件榜（4-Axis Local Benchmark）**：对已加载的本地模型一键运行 **Speed（纯速度）、Power Efficiency（能效）、Thermal Endurance（热持久力）与 Agent Tool Probe（JSON/工具调用/长上下文保真度）** 四轴本地压测；支持查看同档硬件的匿名推荐配置，并在显式勾选同意（Opt-in）后提交匿名跑分。
+- **体检跳转入口**：顶部同时提供 **Checkup & tune** 徽章，一键打开当前 Local Computer 的本地模型主动体检与调优面板。
+
+## 本地模型主动体检与一键回滚调优
+
+**Local Model Checkup** 是 LingerX 的**正式常驻能力（非 Labs 实验开关）**，支持 **Web、Desktop 与 Android**（Android 端位于 **Live Ops** 算力区）。它持续基于本机真实推理遥测评估运行健康度，在发现瓶颈时主动给出可验证、可一键回滚的调优方案：
+
+### 推送与查看入口（L0 + L1 多触点）
+
+- **常驻体检条（L0）**：位于 **Settings › Models** 页面顶部，实时展示健康状态（`Collecting` 基线采集中 / `Healthy` / `Suggested` / `Action needed` / `Regressed`），支持随时点击 **Run checkup** 手动触发体检，或查看历史调优记录（**Tuning history**）。
+- **低打扰主动触点（L1）**：仅在发现有效调优建议、严重瓶颈或近期调优出现性能回退时按需浮现：
+  - **极简模式聊天框上方轻提示条**：仅在页面可见、空闲 2.5 秒且无弹窗/审批/草稿干扰时温和浮现，点击 **Review fix** 就地打开体检弹窗，不离开当前对话；
+  - **Live Center** 的 **Local Model Checkup** 卡片、**Settings › Models** 侧栏红/黄状态点、聊天输入框模型切换器的状态点、**System Monitor** 的 `Checkup & tune` 徽章，以及 **Android Live Ops** 中的体检卡片。
+- **反疲劳控制**：每类建议支持 **Remind in 7 days（7 天后再提醒）** 或 **Ignore this type（忽略此类）**；系统内置状态机，回滚后进入 30 天冷却期，仅在相关配置变更或严重程度恶化超过 2 倍时才穿透静默提醒。非本机所有者或电脑离线时自动降级为只读报告模式。
+
+### 12 条确定性诊断规则与双模式视图
+
+系统通过 **12 条确定性规则**覆盖常见本地推理瓶颈：OOM 降级与上下文驱逐、外部应用 GPU/VRAM 显存竞争、并发队列排队等待、KV Cache 抖动与低前缀命中率、解码速率（`tok/s`）低于硬件档位预期、思考 Token 过度膨胀、空闲卸载过快导致的频繁冷启动、空闲模型常驻占内存过久、待机策略导致后台助手任务饥饿、oMLX 卡顿或错误率飙升、持续热节流，以及本机具备充裕算力时的模型档位升级建议。
+
+- **极简模式视图（Simple Mode）**：全程使用零技术术语的白话摘要（例如“内存偏紧导致回复卡顿”“思考耗时偏长”），明确告知预期改善与已知代价，点击 **Optimize now** 一键优化（可随时点 **View technical details** 查看参数明细）。
+- **专家模式视图（Expert Mode）**：展示健康评分（0–100）、7 天遥测趋势图、按层归类的参数 Diff（`Daemon` / `TeamHub` / `External`）、热生效（`Hot apply · No restart`）或后台短暂重载预估耗时（`Brief reload ~Ns`）。
+- **外部引擎只读指导**：对于并非由 LingerX 托管的 **Ollama / LM Studio** 等外部引擎，体检报告会标注 `External engine · Read-only`，提供可一键复制的调优命令或设置建议，绝不越权修改你的外部服务配置。
+
+### 两阶段事务（Two-Phase Saga）与 48 小时验证回滚
+
+1. **先快照、后变更**：每次点击 **Apply selected (auto-snapshot)** 都会由 Local Daemon 执行两阶段事务（Saga）——Phase 1 进行幂等检查、并发锁校验与配置漂移检测，并自动保存 `pending_apply` 回滚快照；Phase 2 写入参数并按需后台平滑重载（正在忙的助手会在本轮对话结束后自动切换，不会中途打断）；若任意步骤出错则自动补偿还原。
+2. **48 小时自动效果验证**：应用调优后，系统跳过前 5 分钟预热期，在随后 **48 小时**验证窗口内（样本不足时最多自动延展至 7 天，至少采集 15 轮有效对话）对比调优前后的 Decode 速度、TTFT P50/P95、队列等待、KV Cache 命中率与错误率，给出 `Verified improvement`、`Performance unchanged`、`Performance regressed` 或 `Inconclusive` 结论。
+3. **一键回滚与冲突保护**：任何时候均可在 **Snapshots & 48h verification** 中点击 **Roll back to before** 恢复到调优前参数（若检测到明显性能回退，界面会高亮回滚入口并支持自动回滚保护）；如果调优后你又手动改过部分参数，回滚弹窗会提供 **Roll back untouched keys only（保留手工改动）** 与 **Force roll back all keys（全部强制还原）** 两个明确选项。
 
 ## PrivacyAirlock隐私气闸
 
@@ -117,6 +144,28 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 - **自定义保护术语表（Custom protected glossary）**：添加内部项目代号、客户名称或公司名（支持按分类添加与撤销删除），在发往云端前自动替换。
 - **内存级试运行测试器（Live redaction tester）**：提供 3 组示例文本或粘贴自定义提示词，在内存中实时预览“云端模型最终会收到什么文本”，测试内容绝不落盘、不写入会话库。
 - **Local Model Savings 看板**：按月展示本机总 Token 的本地卸载比例、按工作负载拆分的本地/云端调用数，以及按所选参考云端模型单价估算的节省金额。
+- **企业组织策略底线锁（仅企业模式）**：当连接到启用了企业治理的 TeamHub 且管理员锁定了策略底线时，**Settings › Privacy Airlock** 顶部会展示只读锁横幅（标明策略版本号、最低强制防护等级、组织不可删除术语表、已生效的组织级线性时间 Go **RE2 正则脱敏规则**数量、禁止强制发送云端以及零出站 Airgap 锁）；成员可以在底线之上调高防护等级，但无法调低于组织底线或删除组织保护词条。
+
+## 纯本地飞行模式AirGappedMode
+
+当你处理涉密资料或希望在无需断网线/关 Wi-Fi 的情况下将 LingerX 彻底锁定在本机回环时，可随时开启 **纯本地飞行模式（Air-Gapped Mode）**——**无需重启应用，实时跨进程生效**：
+
+### 开启入口
+
+- 界面状态栏中的 **Air-Gapped / Local Lock** 胶囊开关；
+- 全局搜索 `⌘K` / `Ctrl+K` 输入并执行 **Toggle Air-Gapped Mode**；
+- **Settings › System › Network activity** 顶部的 **Pure Local Air-Gapped Mode** 开关条，或 **Settings › Companion** 顶部保护栏；
+- 桌面托盘 **Privacy & Network** 菜单；
+- 本机命令行 `linger airgap on` / `off` / `status`（详见 [06 · 个人日常工作流CLI：linger](./06-cli-and-troubleshooting.md#6-个人日常工作流clilinger)）。
+
+### 四进程协同硬阻断与诚实边界
+
+- **4 进程实时联锁（`0 B` 出站）**：开启后，状态会立即同步至 **Desktop Shell、Local Daemon、TeamHub、Node Services** 四个本地进程，在应用层拨号前硬阻断所有非回环（`127.0.0.1` / `::1`）出站请求，并实时计数展示 `N outbound attempts blocked (0 B sent)`：
+  - 硬阻断范围覆盖：Electron 网络会话、自动更新检查、云端模型与 Magpie 外发代理、远程 BYOK、内置联网搜索、远程 MCP 中继、URL 预览、云端语音 ASR/Live、IM 外部通道，以及全部 Companion Sync / Relay / Hosted Garden 网络传输。
+  - **自动暂挂连接模块**：`Mobile Companion & Mesh` 与 `External Connectors & IM` 会自动进入 `Paused by Air-Gapped` 状态，但已有设备配对与通道配置完整保留，关闭飞行模式后自动恢复。
+  - **云端模型被拦截时的平滑引导**：尝试使用云端模型时，聊天区会弹出阻断提示卡，支持一键 **Switch to Local Model** 切回本机模型或查看网络审计日志。
+- **诚实边界（非操作系统内核防火墙）**：Air-Gapped Mode 严格守住 LingerX 自身进程树的应用层出站边界，并为受托管的编码工具注入 `LINGER_AIRGAP_MODE=1` 且剥离代理环境变量；但**你在集成终端中手动运行的外部命令（例如 `curl` 或 `git push`）位于 LingerX 进程边界之外**，如需整机级断网仍需配合操作系统防火墙。
+- **防静默解锁护栏**：外部 `linger://airgap?action=off` 深度链接绝不会静默解除飞行模式，必须经桌面端弹窗人工确认；若所在企业组织通过策略锁启用了 `strict_airgap`，成员端将被锁定无法自行关闭飞行模式。
 
 ## 网络流量实时可视化与审计
 
@@ -143,10 +192,12 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 
 ## 本地数据落盘与隐私边界
 
-| 数据类型                   | 存储位置与保护机制                                                                                                                                                                                                  |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 桌面端配置、日志与运行缓存 | `<appData>/LingerX`（macOS `~/Library/Application Support/LingerX`、Windows `%APPDATA%\LingerX`、Linux `~/.config/LingerX`），日志以 `0600` 权限落盘且绝不记录凭证与消息体                                          |
-| 本地安装元数据与安装审计   | `~/.lingerx/`（如 `~/.lingerx/installer/install-audit.json`）                                                                                                                                                       |
-| Privacy Airlock 实体映射表 | **仅存易失性 RAM**，进程退出或点击清除即永久消失，绝不落盘                                                                                                                                                          |
-| 诊断导出包（Diagnostics）  | 自动剔除所有 `.env`、私钥（`.key`/`.pem`）、数据库（`.sqlite`/`.db`）、`credential.json`、`byok.json`、`auth.json`、`cookies` 等敏感文件，并对日志中的 Token、API Key、Cookie、URL 凭证及本机家目录路径执行多层脱敏 |
-| 本地知识、Wiki 与记忆      | 默认存储在本机实例数据库中，云端仅在你主动使用云端模型或外部连接器时接收经你授权（及经 Airlock 脱敏）的必要上下文                                                                                                   |
+| 数据类型                       | 存储位置与保护机制                                                                                                                                                                                                                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 桌面端配置、日志与运行缓存     | `<appData>/LingerX`（macOS `~/Library/Application Support/LingerX`、Windows `%APPDATA%\LingerX`、Linux `~/.config/LingerX`），日志以 `0600` 权限落盘且绝不记录凭证与消息体                                                                                                                        |
+| 本地安装元数据与安装审计       | `~/.lingerx/`（如 `~/.lingerx/installer/install-audit.json`）                                                                                                                                                                                                                                     |
+| 本地可读镜像与时光机快照       | 可读镜像位于 `<LINGER_HOME>/instances/desktop/data/vault-mirror`（纯 Markdown / YAML，零凭证落盘，敏感令牌自动脱敏且锁定只读）；时光机增量恢复快照存放在实例受保护目录 `local-recovery/` 中                                                                                                       |
+| Companion 密钥缓存与离线恢复包 | LingerX Desktop 通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI / Linux `libsecret`/`kwallet`，若退化为 `basic_text` 则拒绝落盘）将主密钥加密存于 `0700` 目录的 `0600` 文件（`companion-vault.key`、`companion-entitlement.jwt`）；导出恢复包 `companion-recovery.txt` 为 `0600` 权限 |
+| Privacy Airlock 实体映射表     | **仅存易失性 RAM**，进程退出或点击清除即永久消失，绝不落盘                                                                                                                                                                                                                                        |
+| 诊断导出包（Diagnostics）      | 自动剔除所有 `.env`、私钥（`.key`/`.pem`）、数据库（`.sqlite`/`.db`）、`credential.json`、`byok.json`、`auth.json`、`cookies`、`companion-vault.key`、`companion-entitlement.jwt`、`companion-recovery.txt` 等敏感文件，并对日志中的 Token、API Key、Cookie、URL 凭证及本机家目录路径执行多层脱敏 |
+| 本地知识、Wiki 与记忆          | 默认存储在本机实例数据库中，云端仅在你主动使用云端模型或外部连接器时接收经你授权（及经 Airlock 脱敏）的必要上下文                                                                                                                                                                                 |

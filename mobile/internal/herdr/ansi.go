@@ -1,9 +1,5 @@
 package herdr
 
-import (
-	"strings"
-)
-
 // SanitizeTerminalText strips ANSI/VT escape sequences (CSI, OSC, DCS, and
 // two-byte ESC codes) and normalizes carriage returns while preserving UTF-8
 // runes, tabs, and newlines for readable monospace rendering on mobile.
@@ -11,8 +7,8 @@ func SanitizeTerminalText(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	var out strings.Builder
-	out.Grow(len(raw))
+	out := make([]byte, 0, len(raw))
+	lineStart := 0
 
 	n := len(raw)
 	for i := 0; i < n; {
@@ -23,23 +19,25 @@ func SanitizeTerminalText(raw string) string {
 		}
 		if b == '\r' {
 			if i+1 < n && raw[i+1] == '\n' {
-				out.WriteByte('\n')
+				out = append(out, '\n')
+				lineStart = len(out)
 				i += 2
 				continue
 			}
-			// Standalone CR overwrites the current line (e.g. spinner/progress updates).
-			cur := out.String()
-			if idx := strings.LastIndexByte(cur, '\n'); idx >= 0 {
-				out.Reset()
-				out.WriteString(cur[:idx+1])
-			} else {
-				out.Reset()
-			}
+			// Standalone CR overwrites the current line in O(1) without reallocating
+			// prior scrollback (e.g. spinner/progress bar updates).
+			out = out[:lineStart]
+			i++
+			continue
+		}
+		if b == '\n' {
+			out = append(out, '\n')
+			lineStart = len(out)
 			i++
 			continue
 		}
 		// Drop non-printable C0 control bytes except newline and tab.
-		if b < 0x20 && b != '\n' && b != '\t' {
+		if b < 0x20 && b != '\t' {
 			i++
 			continue
 		}
@@ -47,10 +45,10 @@ func SanitizeTerminalText(raw string) string {
 			i++
 			continue
 		}
-		out.WriteByte(b)
+		out = append(out, b)
 		i++
 	}
-	return out.String()
+	return string(out)
 }
 
 func skipEscapeSequence(s string, start int) int {

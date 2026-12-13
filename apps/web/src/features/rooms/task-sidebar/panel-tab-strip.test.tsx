@@ -368,14 +368,52 @@ describe("PanelTabStrip", () => {
     const agentActivityTab = screen.getByRole("tab", {
       name: "Activity · Codex",
     });
-    expect(
-      agentActivityTab.querySelector(
-        '[data-panel-tab-icon="agentActivity-avatar"]',
-      ),
-    ).toBeTruthy();
+    const activityGlyph = agentActivityTab.querySelector(
+      '[data-panel-tab-icon="agentActivity-avatar"]',
+    );
+    expect(activityGlyph).toBeTruthy();
+    expect(activityGlyph).toHaveClass("mr-1");
+    expect(agentActivityTab).toHaveClass("gap-1.5");
     expect(
       within(agentActivityTab).getByTestId("panel-tab-activity-badge"),
     ).toBeInTheDocument();
+
+    // When agentActivity is an inactive icon-only tab, keep the avatar centered without label margin.
+    const { unmount: unmountInactive } = render(
+      <PanelTabStrip
+        activeTabId="file:library"
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[
+          {
+            id: "agentActivity:actor-inactive",
+            kind: "agentActivity",
+            actorId: "actor-inactive",
+            title: "InactiveAgent",
+            lastActivatedAt: 1,
+          },
+          {
+            id: "file:library",
+            kind: "file",
+            title: "Files",
+            lastActivatedAt: 2,
+          },
+        ]}
+      />,
+    );
+    const inactiveActivityTab = screen.getByRole("tab", {
+      name: "Activity · InactiveAgent",
+    });
+    const inactiveActivityGlyph = inactiveActivityTab.querySelector(
+      '[data-panel-tab-icon="agentActivity-avatar"]',
+    );
+    expect(inactiveActivityGlyph).toBeTruthy();
+    expect(inactiveActivityGlyph).not.toHaveClass("mr-1");
+    unmountInactive();
 
     expect(
       screen
@@ -399,7 +437,7 @@ describe("PanelTabStrip", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Files" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Routines" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Automations" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Collaboration" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Terminals" })).toBeVisible();
   });

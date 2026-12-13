@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -13,9 +13,11 @@ import {
   VOICE_READY_WAIT_MS,
   VOICE_RECONCILE_POLL_MS,
   VOICE_STARTUP_RECONCILE_BASE_MS,
+  type ResolvedVoiceRuntime,
   type VoiceWorker,
   type VoiceWorkerSpawn,
 } from "../src/voice/service.js";
+import { resolveVoiceRuntime } from "../src/voice/runtime-probe.js";
 import {
   startHttpHost,
   type HttpHost,
@@ -43,6 +45,13 @@ async function harness(
     healthy?: boolean;
     modelsInstalled?: () => boolean;
     installModels?: () => Promise<void>;
+    superviseCompanion?: boolean;
+    resolveVoiceRuntime?: () => ResolvedVoiceRuntime | undefined;
+    spawnWorker?: (
+      worker: VoiceWorker,
+      spec: VoiceWorkerSpawn,
+      defaultSpawn: () => Worker,
+    ) => ChildProcess;
   } = {},
 ) {
   vi.useFakeTimers();
@@ -101,17 +110,29 @@ async function harness(
     ...(options.modelsInstalled
       ? { modelsInstalled: options.modelsInstalled }
       : {}),
+    ...(options.superviseCompanion !== undefined
+      ? { superviseCompanion: options.superviseCompanion }
+      : {}),
+    ...(options.resolveVoiceRuntime
+      ? { resolveVoiceRuntime: options.resolveVoiceRuntime }
+      : {}),
     probeWorker: async (port) => {
       probed.push(port);
       return health.healthy;
     },
     allocatePort: async () => nextPort++,
     spawnWorker: (worker, spec) => {
-      const child = new Worker();
-      // The Bridge runs whatever the keys say; tests of it read `bridges`.
-      if (worker === "bridge") bridges.push({ spec, child });
-      else spawned.push({ worker, spec, child });
-      return child as unknown as ChildProcess;
+      const defaultSpawn = () => {
+        const child = new Worker();
+        // The Bridge runs whatever the keys say; tests of it read `bridges`.
+        if (worker === "bridge") bridges.push({ spec, child });
+        else spawned.push({ worker, spec, child });
+        return child;
+      };
+      if (options.spawnWorker) {
+        return options.spawnWorker(worker, spec, defaultSpawn);
+      }
+      return defaultSpawn() as unknown as ChildProcess;
     },
   });
   await vi.advanceTimersByTimeAsync(0);
@@ -1200,5 +1221,217 @@ describe("voice worker reconcile", () => {
       mockAsr.closeAllConnections?.();
       await new Promise<void>((resolve) => mockAsr.close(() => resolve()));
     }
+  });
+
+  it("enters clean dormant state with a single info log and zero spawns or restarts when @linger/voice-runtime is absent (#1049)", async () => {
+    const installModels = vi.fn(async () => undefined);
+    const { spawned, bridges, teamHub, route, log, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX, xai_api_key: XAI },
+      superviseCompanion: true,
+      modelsInstalled: () => false,
+      installModels,
+      resolveVoiceRuntime: () => undefined,
+    });
+
+    expect(spawned).toHaveLength(0);
+    expect(bridges).toHaveLength(0);
+    expect(installModels).not.toHaveBeenCalled();
+    expect(teamHub.calls).toBe(0);
+
+    // Exactly one concise info log and zero restart warnings.
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith("info", "voice.optional_pack_absent", {
+      package: "@linger/voice-runtime",
+      state: "dormant",
+      reason: "optional_pack_not_installed",
+    });
+
+    // /readyz stays ready and /voice/health reports dormant status.
+    expect(await route.readiness!()).toEqual({ ready: true });
+    const health = await route.fetch(new Request("http://x/voice/health"));
+    expect(await health.json()).toEqual({
+      workers: [],
+      state: "dormant",
+      reason: "optional_pack_not_installed",
+    });
+
+    // Explicit reconcile fails fast without waiting 20s or emitting extra logs.
+    const reconcileRes = await route.fetch(reconcileRequest());
+    expect(await reconcileRes.json()).toEqual({ ready: false });
+
+    // Advancing across 10 poll cycles produces zero spawns, zero fetches, and zero log spam.
+    await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS * 10);
+    expect(spawned).toHaveLength(0);
+    expect(bridges).toHaveLength(0);
+    expect(installModels).not.toHaveBeenCalled();
+    expect(teamHub.calls).toBe(0);
+    expect(log).toHaveBeenCalledTimes(1);
+
+    await shutdown();
+  });
+
+  it("hot-activates voice workers from the Wave 2B optional voice pack once installed (#1049)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-voice-hotpack-"));
+    const packsDir = path.join(dir, "optional-packs");
+    const envWithPack: NodeJS.ProcessEnv = {
+      ...environment,
+      LINGER_OPTIONAL_PACKS_DIR: packsDir,
+    };
+    const moduleNotFound = Object.assign(
+      new Error("Cannot find package '@linger/voice-runtime'"),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
+
+    try {
+      const { spawned, bridges, of, route, log, shutdown } = await harness({
+        keys: { soniox_api_key: SONIOX, xai_api_key: XAI },
+        env: { LINGER_OPTIONAL_PACKS_DIR: packsDir },
+        superviseCompanion: true,
+        modelsInstalled: () => true,
+        resolveVoiceRuntime: () =>
+          resolveVoiceRuntime(envWithPack, {
+            resolveSpecifier: () => {
+              throw moduleNotFound;
+            },
+            homeDir: dir,
+          }),
+      });
+
+      // Initially dormant before the optional voice pack is unpacked.
+      expect(spawned).toHaveLength(0);
+      expect(bridges).toHaveLength(0);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(
+        "info",
+        "voice.optional_pack_absent",
+        expect.objectContaining({ state: "dormant" }),
+      );
+
+      // Install the optional voice pack into <packsDir>/voice/node_modules/@linger/voice-runtime.
+      const packNodeModules = path.join(packsDir, "voice", "node_modules");
+      const pkgDir = path.join(packNodeModules, "@linger", "voice-runtime");
+      const workerEntry = path.join(pkgDir, "dist", "main.js");
+      mkdirSync(path.dirname(workerEntry), { recursive: true });
+      writeFileSync(workerEntry, "// installed optional voice pack\n");
+
+      // Reconcile detects the newly installed pack and starts all voice workers cleanly.
+      const resPromise = Promise.resolve(route.fetch(reconcileRequest()));
+      await vi.advanceTimersByTimeAsync(250);
+      const res = await resPromise;
+      expect(await res.json()).toEqual({ ready: true });
+
+      expect(log).toHaveBeenCalledWith(
+        "info",
+        "voice.optional_pack_activated",
+        {
+          package: "@linger/voice-runtime",
+          source: "optional_pack",
+        },
+      );
+      expect(bridges).toHaveLength(1);
+      expect(of("companion")).toHaveLength(1);
+      expect(of("asr")).toHaveLength(1);
+      expect(of("recorder")).toHaveLength(1);
+      expect(of("live")).toHaveLength(1);
+
+      for (const spec of [
+        bridges[0]!.spec,
+        of("companion")[0]!.spec,
+        of("live")[0]!.spec,
+      ]) {
+        expect(spec.args).toContain(workerEntry);
+        expect(spec.env.NODE_PATH).toContain(packNodeModules);
+        expect(spec.env.LINGER_VOICE_RUNTIME_DIR).toBe(pkgDir);
+      }
+
+      const health = await route.fetch(new Request("http://x/voice/health"));
+      expect(await health.json()).toEqual({
+        workers: ["asr", "recorder", "live"],
+      });
+
+      await shutdown();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("halts restart loops immediately on ERR_MODULE_NOT_FOUND without breaking transient restarts (#1049)", async () => {
+    const attempts: Record<string, number> = {};
+    const { spawned, bridges, of, route, log, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX, xai_api_key: XAI },
+      spawnWorker: (worker, _spec, defaultSpawn) => {
+        attempts[worker] = (attempts[worker] ?? 0) + 1;
+        if (worker === "bridge") {
+          throw Object.assign(
+            new Error("Cannot find package '@linger/voice-runtime'"),
+            { code: "ERR_MODULE_NOT_FOUND" },
+          );
+        }
+        return defaultSpawn() as unknown as ChildProcess;
+      },
+    });
+
+    // Bridge threw ERR_MODULE_NOT_FOUND synchronously: halted after 1 attempt with zero restart warnings.
+    expect(attempts.bridge).toBe(1);
+    expect(bridges).toHaveLength(0);
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "voice.worker_halted",
+      expect.objectContaining({
+        worker: "bridge",
+        reason: "non_retryable_module_error",
+        code: "ERR_MODULE_NOT_FOUND",
+      }),
+    );
+
+    // Live emits an async child error with ERR_MODULE_NOT_FOUND: halted permanently.
+    expect(of("live")).toHaveLength(1);
+    of("live")[0]!.child.emit(
+      "error",
+      Object.assign(
+        new Error("Cannot find package '@livekit/rtc-ffi-bindings'"),
+        { code: "ERR_MODULE_NOT_FOUND" },
+      ),
+    );
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "voice.worker_halted",
+      expect.objectContaining({
+        worker: "live",
+        reason: "non_retryable_module_error",
+        code: "ERR_MODULE_NOT_FOUND",
+      }),
+    );
+
+    // ASR suffers a transient exit(1): must still restart normally with backoff.
+    expect(of("asr")).toHaveLength(1);
+    of("asr")[0]!.child.emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(of("asr")).toHaveLength(2);
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "voice.worker_restarting",
+      expect.objectContaining({ worker: "asr" }),
+    );
+
+    // Advancing 10 minutes must never retry halted bridge or live workers.
+    await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS * 10);
+    expect(attempts.bridge).toBe(1);
+    expect(of("live")).toHaveLength(1);
+    expect(
+      log.mock.calls.filter(
+        ([, event, payload]) =>
+          event === "voice.worker_restarting" &&
+          (payload?.worker === "bridge" || payload?.worker === "live"),
+      ),
+    ).toHaveLength(0);
+
+    // /readyz stays ready despite halted worker, while reconcileAndWait returns false fast.
+    expect(await route.readiness!()).toEqual({ ready: true });
+    const reconcileRes = await route.fetch(reconcileRequest());
+    expect(await reconcileRes.json()).toEqual({ ready: false });
+    expect(spawned.length).toBeGreaterThan(0);
+
+    await shutdown();
   });
 });

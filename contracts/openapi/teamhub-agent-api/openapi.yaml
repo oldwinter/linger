@@ -1860,6 +1860,14 @@ paths:
     $ref: "../paths/agent-work-items.yaml#/updates"
   /api/agent/v1/work-items/transitions:
     $ref: "../paths/agent-work-items.yaml#/transitions"
+  /api/agent/v1/crew/overview:
+    $ref: "../paths/agent-crew.yaml#/overview"
+  /api/agent/v1/crew/diagnose:
+    $ref: "../paths/agent-crew.yaml#/diagnose"
+  /api/agent/v1/crew/dry-run:
+    $ref: "../paths/agent-crew.yaml#/dryRun"
+  /api/agent/v1/crew/resolve:
+    $ref: "../paths/agent-crew.yaml#/resolve"
 components:
   schemas:
     AgentMessageCommitMetadata:

@@ -14,10 +14,11 @@ import (
 // across arbitrary chunk boundaries without losing bytes or corrupting partial
 // tokens split across consecutive writes.
 type StreamRehydrator struct {
-	vault           *Vault
-	sessionID       string
-	pending         string
-	rehydratedCount int
+	vault            *Vault
+	sessionID        string
+	pending          string
+	rehydratedCount  int
+	jsonStringEscape bool
 }
 
 // NewStreamRehydrator creates a stateful chunk-boundary-safe text re-hydrator.
@@ -26,6 +27,31 @@ func NewStreamRehydrator(vault *Vault, sessionID string) *StreamRehydrator {
 		vault:     vault,
 		sessionID: sessionID,
 	}
+}
+
+func newJSONStringStreamRehydrator(vault *Vault, sessionID string) *StreamRehydrator {
+	return &StreamRehydrator{
+		vault:            vault,
+		sessionID:        sessionID,
+		jsonStringEscape: true,
+	}
+}
+
+// escapeJSONStringFragment encodes raw as a JSON string literal without its
+// surrounding double quotes so restored Vault plaintext can be spliced safely
+// into JSON-encoded tool-call arguments or partial_json delta streams.
+func escapeJSONStringFragment(raw string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(raw); err != nil {
+		return raw
+	}
+	b := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+		return string(b[1 : len(b)-1])
+	}
+	return string(b)
 }
 
 // RehydratedCount returns the total number of placeholder occurrences restored so far.
@@ -90,7 +116,11 @@ func (r *StreamRehydrator) Process(chunk string) string {
 		case scanMatch:
 			placeholder := buf[idx:matchEnd]
 			if raw, ok := r.vault.Lookup(r.sessionID, placeholder); ok {
-				out.WriteString(raw)
+				if r.jsonStringEscape {
+					out.WriteString(escapeJSONStringFragment(raw))
+				} else {
+					out.WriteString(raw)
+				}
 				r.rehydratedCount++
 			} else {
 				out.WriteString(placeholder)
@@ -269,6 +299,11 @@ func (r *RehydratingReader) Close() error {
 	return nil
 }
 
+const (
+	defaultMaxSSELineBytes         = 256 * 1024
+	defaultMaxSSEPendingEventBytes = 64 * 1024
+)
+
 // SSERehydrator transforms Server-Sent Event lines for OpenAI Chat Completions,
 // OpenAI Responses, and Anthropic Messages streams so placeholders split across
 // consecutive SSE JSON delta frames (e.g. "{{COMP" then "ANY_1}}") are cleanly
@@ -279,6 +314,8 @@ type SSERehydrator struct {
 	protocol          WireProtocol
 	streams           map[string]*StreamRehydrator
 	lineBuf           string
+	maxLineBytes      int
+	oversizedLine     bool
 	pendingEventLines string
 	// Track Anthropic content block delta types so flush emits a matching delta type.
 	anthropicDeltaKind map[string]string
@@ -291,6 +328,7 @@ func NewSSERehydrator(vault *Vault, sessionID string, protocol WireProtocol) *SS
 		sessionID:          sessionID,
 		protocol:           protocol,
 		streams:            make(map[string]*StreamRehydrator),
+		maxLineBytes:       defaultMaxSSELineBytes,
 		anthropicDeltaKind: make(map[string]string),
 	}
 }
@@ -305,22 +343,77 @@ func (s *SSERehydrator) RehydratedCount() int {
 	return total
 }
 
+func (s *SSERehydrator) lineLimit() int {
+	if s.maxLineBytes > 0 {
+		return s.maxLineBytes
+	}
+	return defaultMaxSSELineBytes
+}
+
 // ProcessChunk ingests an arbitrary raw TCP/HTTP body chunk of an SSE stream
 // and returns the transformed SSE bytes ready to send downstream.
 func (s *SSERehydrator) ProcessChunk(chunk string) string {
 	if chunk == "" {
 		return ""
 	}
-	s.lineBuf += chunk
+	limit := s.lineLimit()
 	var out strings.Builder
-	for {
-		nl := strings.IndexByte(s.lineBuf, '\n')
+	remaining := chunk
+	for len(remaining) > 0 {
+		if s.oversizedLine {
+			nl := strings.IndexByte(remaining, '\n')
+			if nl < 0 {
+				out.WriteString(s.streamFor("raw").Process(remaining))
+				return out.String()
+			}
+			r := s.streamFor("raw")
+			out.WriteString(r.Process(remaining[:nl+1]))
+			out.WriteString(r.Flush())
+			s.oversizedLine = false
+			remaining = remaining[nl+1:]
+			continue
+		}
+
+		nl := strings.IndexByte(remaining, '\n')
 		if nl < 0 {
+			if len(s.lineBuf)+len(remaining) > limit {
+				if s.pendingEventLines != "" {
+					out.WriteString(s.pendingEventLines)
+					s.pendingEventLines = ""
+				}
+				r := s.streamFor("raw")
+				if s.lineBuf != "" {
+					out.WriteString(r.Process(s.lineBuf))
+					s.lineBuf = ""
+				}
+				out.WriteString(r.Process(remaining))
+				s.oversizedLine = true
+				return out.String()
+			}
+			s.lineBuf += remaining
 			break
 		}
-		rawLine := s.lineBuf[:nl+1]
-		s.lineBuf = s.lineBuf[nl+1:]
+
+		if len(s.lineBuf)+nl+1 > limit {
+			if s.pendingEventLines != "" {
+				out.WriteString(s.pendingEventLines)
+				s.pendingEventLines = ""
+			}
+			r := s.streamFor("raw")
+			if s.lineBuf != "" {
+				out.WriteString(r.Process(s.lineBuf))
+				s.lineBuf = ""
+			}
+			out.WriteString(r.Process(remaining[:nl+1]))
+			out.WriteString(r.Flush())
+			remaining = remaining[nl+1:]
+			continue
+		}
+
+		rawLine := s.lineBuf + remaining[:nl+1]
+		s.lineBuf = ""
 		out.WriteString(s.processLine(rawLine))
+		remaining = remaining[nl+1:]
 	}
 	return out.String()
 }
@@ -329,6 +422,12 @@ func (s *SSERehydrator) ProcessChunk(chunk string) string {
 // placeholder tokens at stream EOF.
 func (s *SSERehydrator) Flush() string {
 	var out strings.Builder
+	if s.oversizedLine {
+		if r, ok := s.streams["raw"]; ok && r.HasPending() {
+			out.WriteString(r.Flush())
+		}
+		s.oversizedLine = false
+	}
 	if s.lineBuf != "" {
 		line := s.lineBuf
 		s.lineBuf = ""
@@ -351,6 +450,25 @@ func (s *SSERehydrator) streamFor(key string) *StreamRehydrator {
 	return r
 }
 
+func (s *SSERehydrator) jsonStreamFor(key string) *StreamRehydrator {
+	r, ok := s.streams[key]
+	if !ok {
+		r = newJSONStringStreamRehydrator(s.vault, s.sessionID)
+		s.streams[key] = r
+	}
+	return r
+}
+
+func (s *SSERehydrator) rehydrateText(text string, jsonEscape bool) (string, int) {
+	if s.vault == nil || text == "" {
+		return text, 0
+	}
+	if jsonEscape {
+		return s.vault.RehydrateJSONStringText(s.sessionID, text)
+	}
+	return s.vault.RehydrateText(s.sessionID, text)
+}
+
 func (s *SSERehydrator) processLine(rawLine string) string {
 	ending := "\n"
 	line := rawLine
@@ -366,6 +484,11 @@ func (s *SSERehydrator) processLine(rawLine string) string {
 	if strings.HasPrefix(line, "event:") {
 		// Hold event: lines until the paired data: line arrives so synthetic
 		// preFrames (e.g. content_block_delta) are emitted before this event.
+		if len(s.pendingEventLines)+len(rawLine) > defaultMaxSSEPendingEventBytes {
+			held := s.pendingEventLines
+			s.pendingEventLines = rawLine
+			return held
+		}
 		s.pendingEventLines += rawLine
 		return ""
 	}
@@ -457,7 +580,7 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 
 		delta, ok := ch["delta"].(map[string]any)
 		if ok {
-			for _, field := range []string{"content", "reasoning_content", "refusal"} {
+			for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
 				if text, ok := delta[field].(string); ok {
 					r := s.streamFor("chat:" + idxKey + ":" + field)
 					processed := r.Process(text)
@@ -469,6 +592,16 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 					if r, exists := s.streams["chat:"+idxKey+":"+field]; exists && r.HasPending() {
 						delta[field] = r.Flush()
 					}
+				}
+			}
+			if fc, ok := delta["function_call"].(map[string]any); ok {
+				if args, ok := fc["arguments"].(string); ok {
+					r := s.jsonStreamFor("chat:" + idxKey + ":fc")
+					processed := r.Process(args)
+					if finished {
+						processed += r.Flush()
+					}
+					fc["arguments"] = processed
 				}
 			}
 			if toolCalls, ok := delta["tool_calls"].([]any); ok {
@@ -483,7 +616,7 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 					}
 					if fn, ok := tc["function"].(map[string]any); ok {
 						if args, ok := fn["arguments"].(string); ok {
-							r := s.streamFor("chat:" + idxKey + ":tc:" + strconv.Itoa(tcIdx))
+							r := s.jsonStreamFor("chat:" + idxKey + ":tc:" + strconv.Itoa(tcIdx))
 							processed := r.Process(args)
 							if finished {
 								processed += r.Flush()
@@ -499,7 +632,7 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 		} else if finished {
 			// If finish frame carries empty/missing delta, flush pending content and tool calls into delta.
 			flushedDelta := map[string]any{}
-			for _, field := range []string{"content", "reasoning_content", "refusal"} {
+			for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
 				if r, exists := s.streams["chat:"+idxKey+":"+field]; exists && r.HasPending() {
 					flushedDelta[field] = r.Flush()
 				}
@@ -518,6 +651,17 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 }
 
 func (s *SSERehydrator) flushPendingOpenAIToolCalls(idxKey string, delta map[string]any) {
+	if fcStream, exists := s.streams["chat:"+idxKey+":fc"]; exists && fcStream.HasPending() {
+		if tail := fcStream.Flush(); tail != "" {
+			fc, ok := delta["function_call"].(map[string]any)
+			if !ok {
+				fc = map[string]any{}
+				delta["function_call"] = fc
+			}
+			prev, _ := fc["arguments"].(string)
+			fc["arguments"] = prev + tail
+		}
+	}
 	prefix := "chat:" + idxKey + ":tc:"
 	var tcKeys []string
 	for k, r := range s.streams {
@@ -580,22 +724,41 @@ func (s *SSERehydrator) transformOpenAIResponsesFrame(obj map[string]any) string
 	itemKey := responsesStreamKey(obj)
 
 	switch eventType {
-	case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta":
+	case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta":
 		if delta, ok := obj["delta"].(string); ok {
 			r := s.streamFor("resp:" + eventType + ":" + itemKey)
+			obj["delta"] = r.Process(delta)
+		}
+	case "response.function_call_arguments.delta":
+		if delta, ok := obj["delta"].(string); ok {
+			r := s.jsonStreamFor("resp:" + eventType + ":" + itemKey)
 			obj["delta"] = r.Process(delta)
 		}
 	case "response.output_text.done":
 		pre := s.flushResponsesKey("resp:response.output_text.delta:"+itemKey, "response.output_text.delta", obj)
 		if text, ok := obj["text"].(string); ok {
-			restored, _ := s.vault.RehydrateText(s.sessionID, text)
+			restored, _ := s.rehydrateText(text, false)
+			obj["text"] = restored
+		}
+		return pre
+	case "response.refusal.done":
+		pre := s.flushResponsesKey("resp:response.refusal.delta:"+itemKey, "response.refusal.delta", obj)
+		if refusal, ok := obj["refusal"].(string); ok {
+			restored, _ := s.rehydrateText(refusal, false)
+			obj["refusal"] = restored
+		}
+		return pre
+	case "response.reasoning_summary_text.done":
+		pre := s.flushResponsesKey("resp:response.reasoning_summary_text.delta:"+itemKey, "response.reasoning_summary_text.delta", obj)
+		if text, ok := obj["text"].(string); ok {
+			restored, _ := s.rehydrateText(text, false)
 			obj["text"] = restored
 		}
 		return pre
 	case "response.function_call_arguments.done":
 		pre := s.flushResponsesKey("resp:response.function_call_arguments.delta:"+itemKey, "response.function_call_arguments.delta", obj)
 		if args, ok := obj["arguments"].(string); ok {
-			restored, _ := s.vault.RehydrateText(s.sessionID, args)
+			restored, _ := s.rehydrateText(args, true)
 			obj["arguments"] = restored
 		}
 		return pre
@@ -668,7 +831,7 @@ func (s *SSERehydrator) transformAnthropicFrame(obj map[string]any) string {
 			}
 		case "input_json_delta":
 			if partial, ok := delta["partial_json"].(string); ok {
-				delta["partial_json"] = s.streamFor("anth:" + idxKey + ":input_json_delta").Process(partial)
+				delta["partial_json"] = s.jsonStreamFor("anth:" + idxKey + ":input_json_delta").Process(partial)
 			}
 		case "thinking_delta":
 			if thinking, ok := delta["thinking"].(string); ok {
@@ -755,6 +918,12 @@ func (s *SSERehydrator) flushRemainingFrames() string {
 						},
 					},
 				}
+			} else if len(parts) >= 3 && parts[2] == "fc" {
+				delta = map[string]any{
+					"function_call": map[string]any{
+						"arguments": tail,
+					},
+				}
 			} else {
 				field := "content"
 				if len(parts) >= 3 && parts[2] != "" {
@@ -828,11 +997,15 @@ func (s *SSERehydrator) flushRemainingFrames() string {
 }
 
 func (s *SSERehydrator) rehydrateValueStateless(v any) {
+	if s.vault == nil || !s.vault.HasSession(s.sessionID) {
+		return
+	}
 	switch typed := v.(type) {
 	case map[string]any:
 		for k, val := range typed {
 			if str, ok := val.(string); ok {
-				restored, count := s.vault.RehydrateText(s.sessionID, str)
+				jsonEscape := k == "arguments" || k == "partial_json"
+				restored, count := s.rehydrateText(str, jsonEscape)
 				if count > 0 {
 					typed[k] = restored
 					s.streamFor("stateless").rehydratedCount += count
@@ -844,7 +1017,7 @@ func (s *SSERehydrator) rehydrateValueStateless(v any) {
 	case []any:
 		for i, item := range typed {
 			if str, ok := item.(string); ok {
-				restored, count := s.vault.RehydrateText(s.sessionID, str)
+				restored, count := s.rehydrateText(str, false)
 				if count > 0 {
 					typed[i] = restored
 					s.streamFor("stateless").rehydratedCount += count

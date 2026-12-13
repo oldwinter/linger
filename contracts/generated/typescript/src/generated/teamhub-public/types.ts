@@ -8517,6 +8517,228 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/crew/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the caller's private crew groups, scenarios, preferences, active suggestion, and recent undoable revisions. */
+    get: operations["getCrewOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/diagnose": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an evidence-backed Another Me crew diagnosis without mutating active crew groups or scenarios. */
+    post: operations["diagnoseCrew"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/dry-run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Rehearse one sample request against current vs previewed crew operations without dispatching any task.
+     * @description Validates suggestion freshness, parent-operation dependencies, focus_areas boundaries, direct_report recipients, and active helper status identically to apply. Returns 409 with CREW_SUGGESTION_STALE, CREW_SUGGESTION_EXPIRED, CREW_HELPER_ARCHIVED, or CREW_HELPER_UNAVAILABLE when the suggestion cannot be rehearsed against live state.
+     */
+    post: operations["dryRunCrewPlan"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply a human-confirmed subset of crew operations under optimistic concurrency and idempotency. */
+    post: operations["applyCrewSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Snooze, permanently dismiss, or reopen a crew suggestion while updating low-interruption preferences. */
+    post: operations["actOnCrewSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/revisions/{revisionId}/undo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Restore the pre-apply crew groups and scenarios for a revision without overwriting later edits.
+     * @description Replays with the original Idempotency-Key return 200 with Idempotent-Replay: true. Returns 409 with CREW_VERSION_CONFLICT, CREW_UNDO_CONFLICT (including when an active scenario still references a group to be deleted or undo would restore an archived helper), CREW_REVISION_ALREADY_UNDONE (when retried with a new Idempotency-Key), or IDEMPOTENCY_KEY_REUSED.
+     */
+    post: operations["undoCrewRevision"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/revisions/{revisionId}/review": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read real before/after comparable task metrics and recorded feedback for an applied crew revision. */
+    get: operations["getCrewRevisionReview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/revisions/{revisionId}/feedback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record explicit user feedback on an applied crew revision to guide future diagnoses. */
+    post: operations["submitCrewRevisionFeedback"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update proactive crew suggestion opt-in, snooze window, and template preferences. */
+    patch: operations["updateCrewPreferences"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/scenarios/{scenarioId}/dispatch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        scenarioId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Launch a new task following a confirmed active crew scenario's entry Helper and role plan. */
+    post: operations["dispatchCrewScenarioTask"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/crew/observations/{observationId}/outcome": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        observationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record structured outcome counters for a crew task observation used in retrospective comparisons. */
+    post: operations["recordCrewTaskObservationOutcome"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/vault-mirror/status": {
     parameters: {
       query?: never;
@@ -9610,6 +9832,61 @@ export interface paths {
     get: operations["listEnterpriseInferenceUsage"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/rooms/{roomId}/runs/{runId}/resume": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Manually resume an interrupted Room Run without duplicating chat messages
+     * @description Creates a single recovery Local Run bound to the original inputs of an interrupted Run, resets the automatic crash-loop breaker for this manual action, and is idempotent per request_id.
+     */
+    post: operations["resumeRoomRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/tenants/{tenantId}/restart-resume-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get per-Tenant L2 restart-resume recovery settings */
+    get: operations["getRestartResumeSettings"];
+    /** Update per-Tenant L2 restart-resume recovery settings */
+    put: operations["updateRestartResumeSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/tenants/{tenantId}/restart-resume-shutdown-hint": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a structured Desktop shutdown cause hint before host teardown */
+    post: operations["reportRestartResumeShutdownHint"];
     delete?: never;
     options?: never;
     head?: never;
@@ -16507,6 +16784,11 @@ export interface components {
       model?: string;
       provider?: string;
     };
+    /**
+     * @description Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
+     * @enum {string}
+     */
+    RoomRunRecoveryOrigin: "auto_restart" | "manual_resume";
     RoomRunStatus: {
       run_id: components["schemas"]["Id"];
       /** @description The Room or Thread that shows this Run's status. */
@@ -16543,6 +16825,14 @@ export interface components {
       failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description Compact token and compaction usage recorded on this Run when available. */
       usage?: components["schemas"]["RoomRunUsageSummary"];
+      /** @description Present on a Run spawned by L2 restart-resume recovery. */
+      recovery_origin?: components["schemas"]["RoomRunRecoveryOrigin"];
+      /** @description Source interrupted Run ID when this Run was spawned by L2 recovery. */
+      resumed_from_run_id?: components["schemas"]["Id"];
+      /** @description True on a failed interrupted Run when manual one-click Resume is available. */
+      resume_available?: boolean;
+      /** @description Structured suppression reason when automatic recovery did not run for this interrupted Run. */
+      recovery_suppression_reason?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -22106,6 +22396,495 @@ export interface components {
       goal: components["schemas"]["PersonalGoal"];
       work_item: components["schemas"]["WorkItem"];
     };
+    /** @enum {string} */
+    CrewAvailabilityStatus: "ready" | "offline" | "unconfigured";
+    CrewAvailability: {
+      status: components["schemas"]["CrewAvailabilityStatus"];
+      reason_code?: string;
+      model_label?: string;
+    };
+    /**
+     * @description Built-in combinable organization lens. Clients localize labels in plain user-facing language without exposing internal methodology names.
+     * @enum {string}
+     */
+    CrewTemplateKind:
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel";
+    CrewPreferences: {
+      proactive_enabled: boolean;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      preferred_templates: components["schemas"]["CrewTemplateKind"][];
+      declined_matter_keys: string[];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+     * @enum {string}
+     */
+    CrewLifeWheelArea:
+      | "health"
+      | "career"
+      | "finances"
+      | "growth"
+      | "family"
+      | "intimacy"
+      | "friends"
+      | "leisure";
+    CrewTemplateDefinition: {
+      id: components["schemas"]["CrewTemplateKind"];
+      label_key: string;
+      summary_key: string;
+      combinable: boolean;
+      /** @description Ordered default focus areas when the template supports domain selection (populated on life_wheel in canonical order). */
+      default_focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+    };
+    CrewHelperSummary: {
+      actor_id: components["schemas"]["Id"];
+      display_name: string;
+      description: string;
+      /** @enum {string} */
+      status: "active" | "archived";
+      eligible_for_crew: boolean;
+      avatar_key?: string;
+      group_ids: components["schemas"]["Id"][];
+      scenario_ids: components["schemas"]["Id"][];
+    };
+    /**
+     * @description Template classification for a scenario, group, or suggestion, including mixed combinations.
+     * @enum {string}
+     */
+    CrewEffectiveTemplateKind:
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel"
+      | "mixed";
+    /**
+     * @description Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+     * @enum {string}
+     */
+    CrewGroupPurposeSlot:
+      | "one_time_goal"
+      | "ongoing_help"
+      | "on_demand_qa"
+      | "finished_shelf"
+      | "scenario_entry";
+    CrewGroup: {
+      id: components["schemas"]["Id"];
+      group_key: string;
+      name: string;
+      template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      purpose_slot: components["schemas"]["CrewGroupPurposeSlot"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      member_actor_ids: components["schemas"]["Id"][];
+      /** Format: int64 */
+      revision: number;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    CrewRoleKind: "coordinator" | "specialist" | "reviewer" | "reference";
+    /** @enum {string} */
+    CrewHandoffMode: "ask_user_first" | "direct_report" | "on_demand";
+    CrewScenarioRole: {
+      actor_id: components["schemas"]["Id"];
+      display_name: string;
+      role_kind: components["schemas"]["CrewRoleKind"];
+      responsibility: string;
+      handoff_to_actor_id?: components["schemas"]["Id"];
+      handoff_mode: components["schemas"]["CrewHandoffMode"];
+      ordinal: number;
+    };
+    CrewScenario: {
+      id: components["schemas"]["Id"];
+      scenario_key: string;
+      name: string;
+      template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      group_id?: components["schemas"]["Id"];
+      entry_agent_actor_id: components["schemas"]["Id"];
+      single_helper_direct_preserved: boolean;
+      roles: components["schemas"]["CrewScenarioRole"][];
+      /** Format: int64 */
+      revision: number;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    CrewSuggestionOrigin: "manual" | "proactive";
+    /** @enum {string} */
+    CrewSuggestionStatus:
+      | "proposed"
+      | "snoozed"
+      | "dismissed"
+      | "applied"
+      | "expired"
+      | "superseded";
+    /** @enum {string} */
+    CrewDiagnosisVerdict: "propose" | "no_change_needed" | "needs_input";
+    /** @enum {string} */
+    CrewTemplateLens:
+      | "auto"
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel";
+    /** @enum {string} */
+    CrewFactBasis: "observed_fact" | "inferred_pattern" | "user_stated_goal";
+    CrewFact: {
+      statement: string;
+      basis: components["schemas"]["CrewFactBasis"];
+      evidence_ids: string[];
+    };
+    CrewBottleneck: {
+      kind: string;
+      summary: string;
+      helper_actor_ids: components["schemas"]["Id"][];
+      evidence_ids: string[];
+    };
+    /** @enum {string} */
+    CrewOperationKind:
+      | "upsert_group"
+      | "assign_group_member"
+      | "remove_group_member"
+      | "upsert_scenario"
+      | "set_scenario_role"
+      | "remove_scenario_role";
+    /** @enum {string} */
+    CrewOperationTargetKind: "group" | "helper" | "scenario";
+    CrewOperationPayload: {
+      group_key?: string;
+      group_name?: string;
+      purpose_slot?: components["schemas"]["CrewGroupPurposeSlot"];
+      template_kind?: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      member_actor_ids?: components["schemas"]["Id"][];
+      scenario_key?: string;
+      scenario_name?: string;
+      entry_agent_actor_id?: components["schemas"]["Id"];
+      role_kind?: components["schemas"]["CrewRoleKind"];
+      responsibility?: string;
+      handoff_to_actor_id?: components["schemas"]["Id"];
+      handoff_mode?: components["schemas"]["CrewHandoffMode"];
+    };
+    /** @description Server-computed disclosure for direct_report handoff roles identifying the exact sender helper, final recipient helper, and bounded deliverable scope before human confirmation. */
+    CrewDirectReportDisclosure: {
+      sender_actor_id: components["schemas"]["Id"];
+      sender_display_name: string;
+      recipient_actor_id: components["schemas"]["Id"];
+      recipient_display_name: string;
+      content_scope: string;
+    };
+    CrewProposedOperation: {
+      operation_id: string;
+      kind: components["schemas"]["CrewOperationKind"];
+      template_lens: components["schemas"]["CrewEffectiveTemplateKind"];
+      target_kind: components["schemas"]["CrewOperationTargetKind"];
+      target_actor_id?: components["schemas"]["Id"];
+      target_label: string;
+      before_summary: string;
+      after_summary: string;
+      impact_scope: string;
+      payload: components["schemas"]["CrewOperationPayload"];
+      evidence_ids: string[];
+      selectable: boolean;
+      direct_report_disclosure?: components["schemas"]["CrewDirectReportDisclosure"];
+    };
+    /** @enum {string} */
+    CrewEvidenceKind:
+      | "work_item_outcome"
+      | "work_item_reassignment"
+      | "manual_handoff_pattern"
+      | "room_handoff"
+      | "routine_overlap"
+      | "agent_usage_summary"
+      | "task_observation"
+      | "user_feedback";
+    CrewEvidenceItem: {
+      evidence_id: string;
+      kind: components["schemas"]["CrewEvidenceKind"];
+      window_days: number;
+      occurred_at?: components["schemas"]["Timestamp"];
+      helper_actor_ids: components["schemas"]["Id"][];
+      numerator?: number;
+      denominator?: number;
+      summary: string;
+    };
+    CrewDryRunExampleStep: {
+      operation_id?: string;
+      step_label: string;
+      actor_id?: components["schemas"]["Id"];
+      role_kind?: components["schemas"]["CrewRoleKind"];
+      handoff_mode?: components["schemas"]["CrewHandoffMode"];
+    };
+    CrewDryRunExample: {
+      sample_request: string;
+      before_summary: string;
+      after_steps: components["schemas"]["CrewDryRunExampleStep"][];
+    };
+    /** @enum {string} */
+    CrewUnchangedGuaranteeCode:
+      | "history_preserved"
+      | "memory_isolated"
+      | "permissions_unchanged"
+      | "routines_unchanged"
+      | "active_tasks_unchanged"
+      | "single_helper_direct_preserved"
+      | "no_group_chat_created";
+    CrewUnchangedGuarantee: {
+      code: components["schemas"]["CrewUnchangedGuaranteeCode"];
+    };
+    /** @enum {string} */
+    CrewFollowupKind:
+      | "archive_helper"
+      | "create_helper"
+      | "handoff_experience"
+      | "routine_adjustment";
+    CrewOutOfScopeFollowup: {
+      kind: components["schemas"]["CrewFollowupKind"];
+      target_actor_id?: components["schemas"]["Id"];
+      summary: string;
+      requires_separate_confirmation: boolean;
+    };
+    CrewSuggestion: {
+      id: components["schemas"]["Id"];
+      origin: components["schemas"]["CrewSuggestionOrigin"];
+      status: components["schemas"]["CrewSuggestionStatus"];
+      verdict: components["schemas"]["CrewDiagnosisVerdict"];
+      template_lens: components["schemas"]["CrewTemplateLens"];
+      recommended_template: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      matter_key: string;
+      /** Format: int64 */
+      base_crew_version: number;
+      headline: string;
+      summary: string;
+      warm_note?: string;
+      uncertainty_note?: string;
+      clarifying_question?: string;
+      suggested_focus_prompts?: string[];
+      facts: components["schemas"]["CrewFact"][];
+      bottlenecks: components["schemas"]["CrewBottleneck"][];
+      operations: components["schemas"]["CrewProposedOperation"][];
+      evidence_items: components["schemas"]["CrewEvidenceItem"][];
+      dry_run_example?: components["schemas"]["CrewDryRunExample"];
+      unchanged_guarantees: components["schemas"]["CrewUnchangedGuarantee"][];
+      out_of_scope_followups: components["schemas"]["CrewOutOfScopeFollowup"][];
+      model_used?: string;
+      stale: boolean;
+      stale_reason?: string;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      applied_revision_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      expires_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    CrewReviewReadiness: "insufficient_data" | "ready";
+    CrewWindowMetrics: {
+      comparable_task_count: number;
+      manual_handoff_count: number;
+      reassignment_count: number;
+      repeat_reminder_count: number;
+      window_days: number;
+      since?: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    CrewFeedbackOutcome: "keep_helpful" | "tweak_needed" | "revert_preferred";
+    CrewFeedbackRecord: {
+      id: components["schemas"]["Id"];
+      revision_id: components["schemas"]["Id"];
+      outcome: components["schemas"]["CrewFeedbackOutcome"];
+      note?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    CrewRevisionReview: {
+      revision_id: components["schemas"]["Id"];
+      readiness: components["schemas"]["CrewReviewReadiness"];
+      minimum_comparable_tasks: number;
+      before: components["schemas"]["CrewWindowMetrics"];
+      after: components["schemas"]["CrewWindowMetrics"];
+      feedback: components["schemas"]["CrewFeedbackRecord"][];
+    };
+    CrewRevisionSummary: {
+      id: components["schemas"]["Id"];
+      suggestion_id?: components["schemas"]["Id"];
+      /** Format: int64 */
+      base_crew_version: number;
+      /** Format: int64 */
+      applied_crew_version: number;
+      template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      applied_operation_ids: string[];
+      summary: string;
+      warm_note?: string;
+      undoable: boolean;
+      undo_blocked_reason?: string;
+      applied_at: components["schemas"]["Timestamp"];
+      undone_at?: components["schemas"]["Timestamp"];
+      review: components["schemas"]["CrewRevisionReview"];
+    };
+    CrewOverview: {
+      /** Format: int64 */
+      crew_state_version: number;
+      availability: components["schemas"]["CrewAvailability"];
+      preferences: components["schemas"]["CrewPreferences"];
+      templates: components["schemas"]["CrewTemplateDefinition"][];
+      helpers: components["schemas"]["CrewHelperSummary"][];
+      groups: components["schemas"]["CrewGroup"][];
+      scenarios: components["schemas"]["CrewScenario"][];
+      active_suggestion?: components["schemas"]["CrewSuggestion"];
+      recent_suggestions: components["schemas"]["CrewSuggestion"][];
+      recent_revisions: components["schemas"]["CrewRevisionSummary"][];
+      another_me_room_id?: components["schemas"]["Id"];
+    };
+    CrewDiagnoseRequest: {
+      template_lens?: components["schemas"]["CrewTemplateLens"];
+      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side. */
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      focus_prompt?: string;
+      window_days?: number;
+      reopen_suggestion_id?: components["schemas"]["Id"];
+    };
+    CrewDiagnoseResponse: {
+      suggestion: components["schemas"]["CrewSuggestion"];
+      /** Format: int64 */
+      crew_state_version: number;
+      model_used?: string;
+    };
+    CrewOperationOverride: {
+      operation_id: string;
+      target_actor_id?: components["schemas"]["Id"];
+      entry_agent_actor_id?: components["schemas"]["Id"];
+      handoff_to_actor_id?: components["schemas"]["Id"];
+      group_name?: string;
+      handoff_mode?: components["schemas"]["CrewHandoffMode"];
+    };
+    CrewDryRunRequest: {
+      sample_request: string;
+      suggestion_id?: components["schemas"]["Id"];
+      selected_operation_ids?: string[];
+      operation_overrides?: components["schemas"]["CrewOperationOverride"][];
+      scenario_key?: string;
+      /** @description Optional structured focus area filter for rehearsal. When omitted on a suggestion dry-run, inherits the suggestion's focus_areas. */
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+    };
+    CrewRouteStep: {
+      actor_id?: components["schemas"]["Id"];
+      display_name?: string;
+      role_kind?: components["schemas"]["CrewRoleKind"];
+      handoff_mode?: components["schemas"]["CrewHandoffMode"];
+      label: string;
+      direct_report_disclosure?: components["schemas"]["CrewDirectReportDisclosure"];
+    };
+    CrewRoutePreview: {
+      /** @enum {string} */
+      mode: "single_helper" | "manual_handoff" | "crew_scenario";
+      scenario_key?: string;
+      scenario_name?: string;
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      summary: string;
+      steps: components["schemas"]["CrewRouteStep"][];
+    };
+    CrewDryRunResponse: {
+      /** @constant */
+      dispatched: false;
+      sample_request: string;
+      before_route: components["schemas"]["CrewRoutePreview"];
+      after_route: components["schemas"]["CrewRoutePreview"];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      single_helper_direct_preserved: boolean;
+      unchanged_guarantees: components["schemas"]["CrewUnchangedGuarantee"][];
+    };
+    CrewApplyRequest: {
+      /** Format: int64 */
+      expected_crew_version: number;
+      selected_operation_ids: string[];
+      operation_overrides?: components["schemas"]["CrewOperationOverride"][];
+    };
+    CrewApplyResponse: {
+      revision: components["schemas"]["CrewRevisionSummary"];
+      /** Format: int64 */
+      crew_state_version: number;
+      applied_operation_ids: string[];
+      groups: components["schemas"]["CrewGroup"][];
+      scenarios: components["schemas"]["CrewScenario"][];
+      unchanged_guarantees: components["schemas"]["CrewUnchangedGuarantee"][];
+    };
+    CrewSuggestionActionRequest: {
+      /** @enum {string} */
+      action: "snooze" | "dismiss" | "reopen";
+      snooze_hours?: number;
+      /** @enum {string} */
+      suppress_scope?: "matter" | "all_proactive";
+      reason?: string;
+    };
+    CrewSuggestionActionResponse: {
+      suggestion: components["schemas"]["CrewSuggestion"];
+      preferences: components["schemas"]["CrewPreferences"];
+    };
+    CrewUndoRequest: {
+      /** Format: int64 */
+      expected_crew_version: number;
+    };
+    CrewUndoResponse: {
+      revision: components["schemas"]["CrewRevisionSummary"];
+      /** Format: int64 */
+      crew_state_version: number;
+      groups: components["schemas"]["CrewGroup"][];
+      scenarios: components["schemas"]["CrewScenario"][];
+    };
+    CrewFeedbackRequest: {
+      outcome: components["schemas"]["CrewFeedbackOutcome"];
+      note?: string;
+    };
+    CrewFeedbackResponse: {
+      feedback: components["schemas"]["CrewFeedbackRecord"];
+      preferences: components["schemas"]["CrewPreferences"];
+      review: components["schemas"]["CrewRevisionReview"];
+    };
+    CrewPreferencesUpdateRequest: {
+      proactive_enabled?: boolean;
+      clear_snooze?: boolean;
+      snooze_until?: components["schemas"]["Timestamp"];
+      preferred_templates?: components["schemas"]["CrewTemplateKind"][];
+      clear_declined_matter_keys?: string[];
+    };
+    CrewScenarioDispatchRequest: {
+      title: string;
+      requirement: string;
+      /**
+       * @default work_item
+       * @enum {string}
+       */
+      mode: "work_item" | "direct";
+    };
+    CrewScenarioDispatchResponse: {
+      observation_id: components["schemas"]["Id"];
+      work_item_id?: components["schemas"]["Id"];
+      room_id?: components["schemas"]["Id"];
+      message_id?: components["schemas"]["Id"];
+      scenario_id: components["schemas"]["Id"];
+      scenario_key: string;
+      dispatched_actor_id: components["schemas"]["Id"];
+      handoff_mode: components["schemas"]["CrewHandoffMode"];
+      /** Format: int64 */
+      crew_state_version: number;
+      role_plan: components["schemas"]["CrewScenarioRole"][];
+    };
+    CrewTaskObservationOutcomeRequest: {
+      /** @enum {string} */
+      status: "completed" | "failed" | "canceled";
+      manual_handoff_needed?: boolean;
+      reassigned?: boolean;
+      repeat_reminder_count?: number;
+    };
+    CrewTaskObservationOutcomeResponse: {
+      observation_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "running" | "completed" | "failed" | "canceled";
+      manual_handoff_needed: boolean;
+      reassigned: boolean;
+      repeat_reminder_count: number;
+    };
     VaultMirrorPolicy: {
       auto_sync: boolean;
       debounce_ms: number;
@@ -23241,6 +24020,59 @@ export interface components {
     };
     EnterpriseInferenceUsageResponse: {
       records: components["schemas"]["EnterpriseInferenceUsageDailyRecord"][];
+    };
+    RoomRunResumeRequest: {
+      /** @description Idempotency key for one manual resume action. */
+      request_id: string;
+    };
+    /** @enum {string} */
+    RoomRunResumeResultStatus:
+      | "resumed"
+      | "already_resumed"
+      | "already_active"
+      | "not_resumable";
+    RoomRunResumeResult: {
+      source_run_id: components["schemas"]["Id"];
+      status: components["schemas"]["RoomRunResumeResultStatus"];
+      resumed_run_id?: components["schemas"]["Id"];
+      agent_actor_id?: components["schemas"]["Id"];
+      recovery_origin?: components["schemas"]["RoomRunRecoveryOrigin"];
+    };
+    RestartResumeSettings: {
+      enabled: boolean;
+      /** Format: int32 */
+      staleness_window_minutes: number;
+      /** Format: int32 */
+      max_auto_attempts: number;
+      /** Format: int32 */
+      max_concurrent_resumes: number;
+      resume_after_manual_quit: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    RestartResumeSettingsUpdateRequest: {
+      enabled?: boolean;
+      /** Format: int32 */
+      staleness_window_minutes?: number;
+      /** Format: int32 */
+      max_auto_attempts?: number;
+      /** Format: int32 */
+      max_concurrent_resumes?: number;
+      resume_after_manual_quit?: boolean;
+    };
+    /** @enum {string} */
+    RestartResumeShutdownHintCause:
+      | "manual_quit"
+      | "clean_restart_update"
+      | "force_switch_update";
+    RestartResumeShutdownHintRequest: {
+      cause: components["schemas"]["RestartResumeShutdownHintCause"];
+      computer_id?: string;
+    };
+    RestartResumeShutdownHintResult: {
+      hint_id: components["schemas"]["Id"];
+      cause: components["schemas"]["RestartResumeShutdownHintCause"];
+      reported_at: components["schemas"]["Timestamp"];
+      expires_at: components["schemas"]["Timestamp"];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -38625,6 +39457,352 @@ export interface operations {
       413: components["responses"]["PayloadTooLarge"];
     };
   };
+  getCrewOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authoritative private crew state shared by Another Me private chat and My Helpers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewOverview"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  diagnoseCrew: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["CrewDiagnoseRequest"];
+      };
+    };
+    responses: {
+      /** @description Structured, evidence-verified diagnosis proposal, no-change verdict, or single clarifying question. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewDiagnoseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  dryRunCrewPlan: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewDryRunRequest"];
+      };
+    };
+    responses: {
+      /** @description Read-only before/after routing rehearsal with dispatched guaranteed false. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewDryRunResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  applyCrewSuggestion: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewApplyRequest"];
+      };
+    };
+    responses: {
+      /** @description Selected crew changes committed with an undoable revision snapshot. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewApplyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  actOnCrewSuggestion: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewSuggestionActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated suggestion state and preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewSuggestionActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  undoCrewRevision: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewUndoRequest"];
+      };
+    };
+    responses: {
+      /** @description Revision undone and prior routing restored for new tasks. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewUndoResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getCrewRevisionReview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authoritative retrospective comparison for the revision. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewRevisionReview"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  submitCrewRevisionFeedback: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        revisionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewFeedbackRequest"];
+      };
+    };
+    responses: {
+      /** @description Feedback recorded and preferences updated. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewFeedbackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateCrewPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewPreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated crew preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewPreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  dispatchCrewScenarioTask: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        scenarioId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewScenarioDispatchRequest"];
+      };
+    };
+    responses: {
+      /** @description New task created and routed according to the live confirmed crew scenario. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewScenarioDispatchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  recordCrewTaskObservationOutcome: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        observationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CrewTaskObservationOutcomeRequest"];
+      };
+    };
+    responses: {
+      /** @description Observation outcome recorded. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewTaskObservationOutcomeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   getVaultMirrorStatus: {
     parameters: {
       query?: never;
@@ -40594,6 +41772,119 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  resumeRoomRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        runId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomRunResumeRequest"];
+      };
+    };
+    responses: {
+      /** @description Result of the manual resume request. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomRunResumeResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getRestartResumeSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current restart-resume settings for the Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeSettings"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateRestartResumeSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RestartResumeSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated restart-resume settings for the Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  reportRestartResumeShutdownHint: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RestartResumeShutdownHintRequest"];
+      };
+    };
+    responses: {
+      /** @description Recorded shutdown cause hint receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeShutdownHintResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
   };

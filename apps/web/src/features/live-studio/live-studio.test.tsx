@@ -690,7 +690,7 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       within(emptyState).getByRole("button", { name: "Preview sample layout" }),
     ).toHaveClass("rounded-lg");
     expect(
-      within(emptyState).getByRole("link", { name: "Configure a Routine" }),
+      within(emptyState).getByRole("link", { name: "Configure an Automation" }),
     ).toHaveClass("rounded-lg");
     const timelapsePanel = screen.getByTestId("studio-timelapse-panel");
     expect(timelapsePanel.querySelector(".text-app-info")).toBeNull();

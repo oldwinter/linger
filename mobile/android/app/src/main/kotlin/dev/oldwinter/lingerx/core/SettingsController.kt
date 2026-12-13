@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.core
 
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,9 +47,11 @@ class SettingsController(
     private val strings: (Int) -> String,
     private val onHostSwitched: () -> Unit,
     private val onSignedOut: () -> Unit,
+    private val onHostUnpaired: (hostId: String) -> Unit = {},
     private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
         CoreBridge.dispatch(type, payload)
     },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -85,7 +88,10 @@ class SettingsController(
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = { showMessage(strings(R.string.settings_toast_unpaired), false) },
+            onOk = {
+                onHostUnpaired(host.id)
+                showMessage(strings(R.string.settings_toast_unpaired), false)
+            },
             afterRefresh = { ok ->
                 if (ok && wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
             },
@@ -247,7 +253,7 @@ class SettingsController(
         }
         if (_ui.value.busy != null) return
         _ui.update { it.copy(busy = busy) }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             try {
                 val resp = dispatch(type, payload)
                 if (resp.ok) {

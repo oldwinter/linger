@@ -7,6 +7,7 @@ import { cn } from "@/lib/cn";
 import {
   EVOLUTION_EPOCHS,
   GENESIS_TELEMETRY,
+  resolveCurrentVersionTag,
   type EvolutionEpochId,
 } from "./evolution-manifest";
 import {
@@ -21,40 +22,72 @@ interface MilestoneTick {
   readonly isNow?: boolean;
 }
 
-const SPINE_TICKS: readonly MilestoneTick[] = [
-  { x: 154, label: "PR #4", epochId: "genesis" },
-  { x: 248, label: "v0.1.0", epochId: "genesis" },
-  { x: 344, label: "v0.2.0", epochId: "genesis" },
-  { x: 454, label: "v0.3.3", epochId: "silicon" },
-  { x: 568, label: "v0.4.0", epochId: "airlock" },
-  { x: 690, label: "v0.5.0", epochId: "craft", isNow: true },
+const HISTORICAL_TICKS: readonly Omit<MilestoneTick, "x">[] = [
+  { label: "PR #4", epochId: "genesis" },
+  { label: "v0.1.0", epochId: "genesis" },
+  { label: "v0.2.0", epochId: "genesis" },
+  { label: "v0.3.3", epochId: "silicon" },
+  { label: "v0.4.0", epochId: "airlock" },
+  { label: "v0.5.0", epochId: "craft" },
 ];
 
+export function buildSpineTicks(
+  currentVersionTag: string = GENESIS_TELEMETRY.latestReleaseTag,
+): readonly MilestoneTick[] {
+  const normalizedNow = resolveCurrentVersionTag(currentVersionTag);
+  const items: Omit<MilestoneTick, "x">[] = [];
+  let matchedExisting = false;
+
+  for (const tick of HISTORICAL_TICKS) {
+    if (tick.label.toLowerCase() === normalizedNow.toLowerCase()) {
+      items.push({ ...tick, label: normalizedNow, isNow: true });
+      matchedExisting = true;
+    } else {
+      items.push(tick);
+    }
+  }
+  if (!matchedExisting) {
+    items.push({ label: normalizedNow, epochId: "craft", isNow: true });
+  }
+
+  const startX = 148;
+  const endX = 682;
+  const step = items.length > 1 ? (endX - startX) / (items.length - 1) : 0;
+  return items.map((item, index) => ({
+    ...item,
+    x: Math.round(startX + step * index),
+  }));
+}
+
 const UPSTREAM_SYNC_TICK_X = [
-  178, 224, 272, 316, 368, 412, 464, 510, 558, 602, 646, 686,
+  178, 224, 272, 316, 368, 412, 464, 510, 558, 602, 646, 682,
 ];
 
 export interface EvolutionGenesisStripProps {
   readonly awakenedCount: number;
   readonly totalLandedCount: number;
   readonly activeEpochId?: EvolutionEpochId;
+  readonly currentVersionTag?: string;
   readonly showHorizon: boolean;
   readonly onJumpEpoch: (epochId: EvolutionEpochId) => void;
 }
 
 /**
  * Architectural fork-origin telemetry header: visually traces the split from
- * `simplexai-labs/linger @ edc9f5de` across 115 upstream syncs into LingerX's
+ * `simplexai-labs/linger @ edc9f5de` across upstream syncs into LingerX's
  * 5 evolutionary epochs and personal awakened-capability progress.
  */
 export function EvolutionGenesisStrip({
   awakenedCount,
   totalLandedCount,
   activeEpochId,
+  currentVersionTag = GENESIS_TELEMETRY.latestReleaseTag,
   showHorizon,
   onJumpEpoch,
 }: EvolutionGenesisStripProps) {
   const t = useT();
+  const spineTicks = buildSpineTicks(currentVersionTag);
+  const nowTickX = spineTicks.find((tick) => tick.isNow)?.x ?? 682;
   const progressPercent =
     totalLandedCount > 0
       ? Math.round((awakenedCount / totalLandedCount) * 100)
@@ -158,7 +191,7 @@ export function EvolutionGenesisStrip({
 
             {/* 45-degree fork inflection from upstream into LingerX spine */}
             <path
-              d="M 28 20 L 82 20 C 102 20, 108 56, 130 56 L 690 56"
+              d={`M 28 20 L 82 20 C 102 20, 108 56, 130 56 L ${nowTickX} 56`}
               fill="none"
               stroke="var(--app-ink)"
               strokeLinecap="round"
@@ -173,7 +206,7 @@ export function EvolutionGenesisStrip({
                   strokeDasharray="4 4"
                   strokeOpacity="0.7"
                   strokeWidth="1.5"
-                  x1="696"
+                  x1={nowTickX + 6}
                   x2="824"
                   y1="56"
                   y2="56"
@@ -201,7 +234,7 @@ export function EvolutionGenesisStrip({
             ) : null}
 
             {/* LingerX milestone ticks along primary spine */}
-            {SPINE_TICKS.map((tick) => (
+            {spineTicks.map((tick) => (
               <g key={tick.label}>
                 {tick.isNow ? (
                   <>
@@ -219,6 +252,7 @@ export function EvolutionGenesisStrip({
                       r="4.5"
                     />
                     <text
+                      data-testid="evolution-now-marker"
                       fill="var(--app-ink)"
                       fontFamily="var(--app-font-mono)"
                       fontSize="10.5"

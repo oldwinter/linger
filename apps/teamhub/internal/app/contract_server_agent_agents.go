@@ -77,12 +77,17 @@ func (a *App) dispatchAgent(c *gin.Context) {
 	if request.Name != nil {
 		name = *request.Name
 	}
+	crewScenarioID := ""
+	if request.CrewScenarioId != nil {
+		crewScenarioID = *request.CrewScenarioId
+	}
 	result, err := a.taskDelegation.Dispatch(c.Request.Context(), token, taskdelegation.DispatchInput{
-		InvocationID: request.InvocationId,
-		AgentID:      request.AgentId,
-		Content:      request.Content,
-		Mode:         mode,
-		Name:         name,
+		InvocationID:   request.InvocationId,
+		AgentID:        request.AgentId,
+		Content:        request.Content,
+		Mode:           mode,
+		Name:           name,
+		CrewScenarioID: crewScenarioID,
 	})
 	if a.writeAgentTaskError(c, err) {
 		return

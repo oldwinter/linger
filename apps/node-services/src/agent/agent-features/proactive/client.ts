@@ -5,6 +5,8 @@ export type ProactiveTrackRequest =
   components["schemas"]["ProactiveTrackRequest"];
 export type ProactiveTrackResponse =
   components["schemas"]["ProactiveTrackResponse"];
+export type ProactiveCrewCheckResponse =
+  components["schemas"]["ProactiveCrewCheckResponse"];
 
 /** The Room is not the Agent's AnotherMe direct Room; it never will be. */
 export class NotAnotherMeRoomError extends Error {}
@@ -34,6 +36,16 @@ export interface ProactiveClient {
     request: ProactiveTrackRequest,
     signal?: AbortSignal,
   ): Promise<ProactiveTrackResponse | undefined>;
+  /**
+   * Triggers a bounded, deduplicated crew-diagnosis check based solely on
+   * structured private usage records. Returns undefined when an older TeamHub
+   * does not expose the endpoint (404).
+   */
+  checkCrew?(
+    roomId: string,
+    agentId: string,
+    signal?: AbortSignal,
+  ): Promise<ProactiveCrewCheckResponse | undefined>;
 }
 
 export const createTeamHubProactiveClient = (options: {
@@ -99,6 +111,15 @@ export const createTeamHubProactiveClient = (options: {
       if (!response.ok)
         throw new Error(`TeamHub proactive track failed: ${response.status}`);
       return (await response.json()) as ProactiveTrackResponse;
+    },
+    async checkCrew(roomId, agentId, signal) {
+      const response = await post(roomId, agentId, "/crew-check", {}, signal);
+      if (response.status === 404) return undefined;
+      if (!response.ok)
+        throw new Error(
+          `TeamHub proactive crew check failed: ${response.status}`,
+        );
+      return (await response.json()) as ProactiveCrewCheckResponse;
     },
   };
 };

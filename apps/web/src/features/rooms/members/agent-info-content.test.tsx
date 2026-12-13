@@ -97,7 +97,7 @@ describe("Agent Info", () => {
     expect(allTabs.map((tab) => tab.textContent)).toEqual([
       "Details",
       "Tasks",
-      "Routines",
+      "Automations",
       "Look Around",
       "Connectors",
       "Skills",
@@ -175,10 +175,10 @@ describe("Agent Info", () => {
 
   it("explains routines are per Room when opened outside a Room", async () => {
     await setup();
-    fireEvent.click(await screen.findByRole("tab", { name: "Routines" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Automations" }));
     expect(
       await screen.findByText(
-        "Open this Agent from a Room to see its routines there.",
+        "Open this Agent from a Room to see its automations there.",
       ),
     ).toBeVisible();
   });
@@ -226,7 +226,7 @@ describe("Agent Info", () => {
     }));
     runtime.server.on("GET", "/v0/rooms/{roomId}/routines", list);
     await setup({ runtime, roomId: "room-1" });
-    fireEvent.click(await screen.findByRole("tab", { name: "Routines" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Automations" }));
     expect(await screen.findByText("Created by agent")).toBeVisible();
     expect(screen.getByText("Executed by agent")).toBeVisible();
     expect(screen.queryByText("Someone else")).toBeNull();
@@ -235,9 +235,9 @@ describe("Agent Info", () => {
       expect.objectContaining({ params: { roomId: "room-1" } }),
     );
     expect(
-      screen.getAllByRole("switch", { name: "Pause routine" }),
+      screen.getAllByRole("switch", { name: "Pause automation" }),
     ).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "New routine" }));
+    fireEvent.click(screen.getByRole("button", { name: "New automation" }));
     expect(screen.queryByRole("combobox", { name: "Mention" })).toBeNull();
   });
 
@@ -361,7 +361,7 @@ describe("Agent Info", () => {
       page: { has_more: false },
     }));
     await setup({ runtime, roomId: "room-dm-codex" });
-    fireEvent.click(await screen.findByRole("tab", { name: "Routines" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Automations" }));
     expect(await screen.findByText("Stretch break")).toBeVisible();
     expect(screen.getByText(/Message only$/)).toBeVisible();
   });

@@ -118,12 +118,14 @@ import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacks } from "./optional-packs/index.js";
+import { wirePointChat } from "./point-chat/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import { forQuit, reportForceSwitch } from "./restart-cause-reporter.js";
 import { SetupWindowModule } from "./setup-window.js";
 import * as lx from "./onboarding-lx/wire.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
@@ -827,9 +829,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       daemon.enterUpdateDrainConfirmed(reason),
     exitUpdateDrain: () => daemon.exitUpdateDrain(),
     stopActiveOperations: async () => {
-      // Interrupt active Daemon work with structured `update_install` while
-      // keeping the Daemon process alive and fenced so delegated Tasks enter
-      // TeamHub interrupt recovery and rollback can cleanly release the fence.
+      // Interrupt active Daemon work with `update_install` while keeping it fenced.
+      await reportForceSwitch(config, webSessionCookie, log);
       await daemon.interruptActiveForUpdate(
         DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
       );
@@ -1181,6 +1182,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
+    wirePointChat({
+      here,
+      sessionCookie: webSessionCookie,
+      permissions: desktopPermissions,
+    }),
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
@@ -1333,10 +1339,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       windows.prepareQuit();
       return stopReason;
     },
+    reportShutdownCause: forQuit(config, webSessionCookie, lifecycle, log),
     stopTasksBeforeQuit: async (budgetMs) => {
-      // Arm the structured stop-tasks shutdown reason and cancel Computer Use
-      // overlays on the live Daemon WITHOUT terminating it yet so
-      // `stopLocalModels` still reuses the live Daemon before `host.stop()`.
+      // Arm stop-tasks shutdown reason and cancel overlays before host.stop().
       daemon.prepareStopTasksOnQuit();
       const current = config.get();
       await stopActiveRoomRunsBeforeQuit({
@@ -1360,10 +1365,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       lifecycle.shouldDetachDaemonOnUpdate()
         ? daemon.detachForUpdate()
         : daemon.prepareHostRestartTermination(),
-    // Stop local models through the live Go Computer Daemon in parallel with
-    // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
-    // terminates the Daemon, falling back to stateless CLI or `--stop` if
-    // unreachable or the pre-host budget expires.
+    // Stop local models via live Daemon before ModuleHost.stop() terminates it.
     stopLocalModels: async (budgetMs) => {
       const requestedAt = lifecycle.quitStartedAt();
       await localServer.stopLocalModelsOnQuit(daemon.stateDirectory(), {

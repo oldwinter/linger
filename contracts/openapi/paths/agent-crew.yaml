@@ -1,0 +1,111 @@
+overview:
+  get:
+    operationId: getAgentCliCrewOverview
+    summary: Read the represented Human's current crew groups, scenarios, preferences, and pending suggestions.
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Authoritative private crew overview for Another Me.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewOverview"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+
+diagnose:
+  post:
+    operationId: diagnoseAgentCliCrew
+    summary: Run an evidence-backed crew diagnosis and save a proposed suggestion awaiting explicit Human confirmation.
+    security:
+      - agentBearer: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseRequest"
+    responses:
+      "200":
+        description: Proposal recorded for Human preview and confirmation (never applied automatically).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+
+dryRun:
+  post:
+    operationId: dryRunAgentCliCrew
+    summary: Simulate how a sample request would route before vs after a proposed crew plan without dispatching any task.
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewDryRunRequest"
+    responses:
+      "200":
+        description: Read-only before/after routing rehearsal.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDryRunResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+
+resolve:
+  post:
+    operationId: resolveAgentCliCrewRoute
+    summary: Resolve the live active crew scenario role plan for a new task, or confirm single-helper direct Q&A.
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewResolveRouteRequest"
+    responses:
+      "200":
+        description: Live crew routing resolution for a new task.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewResolveRouteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"

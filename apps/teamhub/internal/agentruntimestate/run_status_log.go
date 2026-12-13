@@ -129,6 +129,16 @@ func (l *runStatusLog) publish(ctx context.Context, queries *store.Queries) erro
 		}
 		l.run.Replied = run.Replied
 	}
+	var recoveryOrigin, resumedFromRunID, recoverySuppressionReason string
+	var resumeAvailable bool
+	if proj, projErr := queries.GetRestartRecoveryProjectionForRun(ctx, run.RunID); projErr == nil {
+		recoveryOrigin = proj.RecoveryOrigin
+		resumedFromRunID = proj.ResumedFromRunID
+		resumeAvailable = proj.ResumeAvailable
+		recoverySuppressionReason = proj.RecoverySuppressionReason
+	} else if !isNoRows(projErr) {
+		return projErr
+	}
 	_, err = roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID: run.TenantID, RoomID: run.StatusRoomID, EventType: "agent_run.status_changed",
 		ActorID: run.AgentActorID, ResourceID: run.RunID,
@@ -141,6 +151,8 @@ func (l *runStatusLog) publish(ctx context.Context, queries *store.Queries) erro
 			EventOrdinal: run.EventOrdinal, StopReason: run.StopReason,
 			AttemptCount: OptionalAttemptCount(run.AttemptCount), FinishedAt: run.FinishedAt, Terminal: run.Terminal,
 			VisibilityKind: run.VisibilityKind, QueueAhead: OptionalQueueAhead(run.QueueAhead), VisibilityTitle: run.VisibilityTitle,
+			RecoveryOrigin: recoveryOrigin, ResumedFromRunID: resumedFromRunID,
+			ResumeAvailable: resumeAvailable, RecoverySuppressionReason: recoverySuppressionReason,
 			CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt,
 		})},
 	})
@@ -170,24 +182,28 @@ func OptionalAttemptCount(value int32) *int32 {
 
 // RoomRunStatusFields are the stored facts of one Run status.
 type RoomRunStatusFields struct {
-	RunID            string
-	RoomID           string
-	RunStatus        string
-	Replied          bool
-	AgentActorID     string
-	AgentKind        string
-	AgentDisplayName string
-	EventOrdinal     int64
-	StopReason       string
-	AttemptCount     *int32
-	FinishedAt       pgtype.Timestamptz
-	Terminal         json.RawMessage
-	Usage            json.RawMessage
-	VisibilityKind   string
-	QueueAhead       *int32
-	VisibilityTitle  string
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
+	RunID                     string
+	RoomID                    string
+	RunStatus                 string
+	Replied                   bool
+	AgentActorID              string
+	AgentKind                 string
+	AgentDisplayName          string
+	EventOrdinal              int64
+	StopReason                string
+	AttemptCount              *int32
+	FinishedAt                pgtype.Timestamptz
+	Terminal                  json.RawMessage
+	Usage                     json.RawMessage
+	VisibilityKind            string
+	QueueAhead                *int32
+	VisibilityTitle           string
+	RecoveryOrigin            string
+	ResumedFromRunID          string
+	ResumeAvailable           bool
+	RecoverySuppressionReason string
+	CreatedAt                 pgtype.Timestamptz
+	UpdatedAt                 pgtype.Timestamptz
 }
 
 // RoomRunStatus is the public status of a Run shown in a Room.
@@ -238,7 +254,43 @@ func RoomRunStatus(fields RoomRunStatusFields) httpapi.RoomRunStatus {
 	if len(fields.Usage) > 0 {
 		status.Usage = SummarizeRunUsageJSON(fields.Usage)
 	}
+	if fields.RecoveryOrigin != "" {
+		origin := httpapi.RoomRunRecoveryOrigin(fields.RecoveryOrigin)
+		status.RecoveryOrigin = &origin
+	}
+	if fields.ResumedFromRunID != "" {
+		fromID := fields.ResumedFromRunID
+		status.ResumedFromRunId = &fromID
+	}
+	if fields.ResumeAvailable {
+		available := true
+		status.ResumeAvailable = &available
+	}
+	if fields.RecoverySuppressionReason != "" {
+		reason := fields.RecoverySuppressionReason
+		status.RecoverySuppressionReason = &reason
+	}
 	return status
+}
+
+// ProjectQueuedRecoveryRun appends the initial queued status event and
+// announces agent_run.status_changed for a newly enqueued L2 recovery Run when
+// it shows status in a Room.
+func ProjectQueuedRecoveryRun(ctx context.Context, queries *store.Queries, runID string) error {
+	log, err := openRunStatusLog(ctx, queries, runID)
+	if err != nil || log == nil || log.stopped() {
+		return err
+	}
+	if log.last == 0 {
+		queuedEvent := store.InsertAgentRuntimePresentationEventParams{
+			CommandID: "queued-status:" + runID, EventType: "status.changed",
+			Payload: json.RawMessage(`{"type":"status.changed","status":"queued"}`),
+		}
+		if _, err := log.append(ctx, queries, queuedEvent); err != nil {
+			return err
+		}
+	}
+	return log.publish(ctx, queries)
 }
 
 // PublicRunStatus maps a Run status to the state clients show.

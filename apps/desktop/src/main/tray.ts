@@ -21,6 +21,7 @@ import {
   IPC,
   type DesktopInterfaceMode,
 } from "../shared/api.js";
+import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
   ComputerDaemonModule,
@@ -47,6 +48,7 @@ import type {
   PocketHandoffModule,
 } from "./pocket-handoff.js";
 import type { PowerGuardModule } from "./power-guard.js";
+import type { PointChatController } from "./point-chat/controller.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { SetupWindowModule } from "./setup-window.js";
@@ -126,6 +128,7 @@ const SF_SYMBOL_BY_ICON: Readonly<
   running: "waveform.path.ecg",
   "live-center": "bolt.horizontal.circle",
   "quick-ask": "sparkles",
+  "point-chat": "viewfinder",
   "quick-note": "square.and.pencil",
   "quick-dispatch": "paperplane",
   privacy: "lock.shield",
@@ -213,6 +216,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     "HudIsland",
     "LocalServer",
     "WorldRadio",
+    "PointChat",
   ];
   readonly #options: TrayOptions;
   #ctx: ModuleContext | undefined;
@@ -277,6 +281,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("pocket-handoff.updated", () => this.#refresh()),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
+      ctx.bus.on("point-chat.state-changed", () => this.#refresh()),
       ctx.bus.on("pinned-cards.changed", () => this.#refresh()),
       ctx.bus.on("world-radio.state-changed", () => this.#refresh()),
       ctx.bus.on("server.changed", () => {
@@ -543,6 +548,8 @@ export class TrayModule implements Module, DesktopTrayHost {
     const shortcutsModule =
       this.#optional<GlobalShortcutModule>("GlobalShortcut");
     const shortcuts = shortcutsModule?.state();
+    const pointChat = this.#optional<PointChatController>("PointChat");
+    const pointChatShortcut = shortcutsModule?.pointChatShortcutState?.();
     const worldRadio = this.#optional<WorldRadioModule>("WorldRadio")?.state();
     const worldRadioShortcuts = worldRadio?.labEnabled
       ? shortcutsModule?.worldRadioShortcutsState?.()
@@ -588,6 +595,19 @@ export class TrayModule implements Module, DesktopTrayHost {
             ? shortcuts.accelerator
             : null
           : DEFAULT_QUICK_NOTE_ACCELERATOR,
+        ...(pointChat
+          ? {
+              pointChatEnabled: config.pointChat?.enabled !== false,
+              pointChatAccelerator: pointChatShortcut
+                ? pointChatShortcut.enabled
+                  ? pointChatShortcut.accelerator
+                  : null
+                : config.pointChat?.enabled === false
+                  ? null
+                  : (config.pointChat?.shortcut ??
+                    DEFAULT_POINT_CHAT_ACCELERATOR),
+            }
+          : {}),
         pinnedCardCount: pinnedCards?.list?.()?.items?.length ?? 0,
         interfaceMode: this.#interfaceMode,
         ...(worldRadio ? { worldRadio } : {}),
@@ -851,6 +871,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "quick-panel":
         ctx.get<QuickNoteModule>("QuickNote").show("ask");
+        break;
+      case "point-chat":
+        void this.#optional<PointChatController>("PointChat")?.startSession();
         break;
       case "quick-dispatch":
         ctx.get<QuickNoteModule>("QuickNote").show("dispatch");

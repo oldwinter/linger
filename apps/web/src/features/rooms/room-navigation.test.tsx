@@ -23,7 +23,7 @@ const DEFAULT_PRIMARY_NAV_LABELS = [
   "Pulse",
   "Wiki",
   "Tasks",
-  "Routines",
+  "Automations",
   "Connectors",
 ];
 
@@ -663,7 +663,8 @@ describe("Room navigation", () => {
     ["/moments", "Pulse"],
     ["/ideas", "Pulse"],
     ["/goals", "Pulse"],
-    ["/routines", "Routines"],
+    ["/automations", "Automations"],
+    ["/routines", "Automations"],
     ["/apps", "Connectors"],
     ["/work-items/wi-1", "Tasks"],
     ["/studio", "Live Studio"],
@@ -1262,7 +1263,7 @@ describe("Room navigation", () => {
       "Pulse",
       "Wiki",
       "Tasks",
-      "Routines",
+      "Automations",
       "Connectors",
       "Live Studio",
     ]);
@@ -1477,6 +1478,7 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/moments" />
             <Route element={navigation} path="/t/:tenantId/ideas" />
             <Route element={navigation} path="/t/:tenantId/goals" />
+            <Route element={navigation} path="/t/:tenantId/automations" />
             <Route element={navigation} path="/t/:tenantId/routines" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />

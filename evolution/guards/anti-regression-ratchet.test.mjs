@@ -10,8 +10,10 @@ import {
   checkAgentApiSecretIsolation,
   checkAvatarValidationParity,
   checkDaemonBinPsSites,
+  checkDaemonDarwinMallocGuard,
   checkDaemonPollingSpawns,
   checkDaemonSpawnAllowlistCeiling,
+  checkRuntimeStatusEventDbParity,
   loadRatchetBaseline,
   runAllAntiRegressionRatchets,
   stripGoCommentsPreserveLines,
@@ -75,13 +77,35 @@ describe("evolution/guards live repository anti-regression ratchets", () => {
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
+  test("TeamHub runtime presentation event types stay aligned with PostgreSQL CHECK constraints (#943)", () => {
+    const res = checkRuntimeStatusEventDbParity(REPO_ROOT, baseline);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.ok(
+      res.measured.appEventTypes.includes("usage.updated"),
+      "expected usage.updated to be discovered from normalizeOfferedPresentationEvent",
+    );
+    assert.ok(
+      res.measured.constraints.agent_runtime_status_events_metadata_check,
+      "expected metadata_check constraint metadata",
+    );
+    assert.ok(
+      res.measured.constraints.agent_runtime_status_events_type_check,
+      "expected type_check constraint metadata",
+    );
+  });
+
+  test("darwin resident daemon preserves MallocStackLogging startup guard (#922 / #976)", () => {
+    const res = checkDaemonDarwinMallocGuard(REPO_ROOT);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+  });
+
   test("CLI runs end-to-end with --json and exits 0 on current tree", () => {
     const stdout = execFileSync(process.execPath, [CLI_PATH, "--json"], {
       encoding: "utf8",
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 5);
+    assert.equal(parsed.checks.length, 7);
     assert.deepEqual(parsed.violations, []);
   });
 });
@@ -318,9 +342,135 @@ func NormalizeUploadedAgentAvatarImage(value string) (string, string, error) {
     );
   });
 
+  test("catches Go/SQL CHECK drift on both metadata_check and type_check (#943) and permits remediation migrations", () => {
+    const statusGo = `package agentruntimestate
+func normalizeOfferedPresentationEvent(raw []byte) error {
+  switch kind {
+  case "status.changed":
+    return nil
+  case "usage.updated":
+    return nil
+  case "metric.emitted":
+    return nil
+  }
+  return nil
+}
+`;
+    const baseMigration = `-- +goose Up
+CREATE TABLE public.agent_runtime_status_events (
+  CONSTRAINT agent_runtime_status_events_metadata_check CHECK ((event_type = ANY (ARRAY['status.changed'::text]))),
+  CONSTRAINT agent_runtime_status_events_type_check CHECK ((event_type = ANY (ARRAY['status.changed'::text])))
+);
+`;
+    const baseline = {
+      runtime_status_event_db_check_legacy_gaps: {
+        agent_runtime_status_events_metadata_check: ["usage.updated"],
+        agent_runtime_status_events_type_check: ["usage.updated"],
+      },
+    };
+
+    // New event_type missing from both CHECK constraints -> MUST FAIL on both
+    withTempRepo(
+      {
+        "apps/teamhub/internal/agentruntimestate/status.go": statusGo,
+        "apps/teamhub/migrations/00852_baseline.sql": baseMigration,
+      },
+      (dir) => {
+        const res = checkRuntimeStatusEventDbParity(dir, baseline);
+        assert.equal(res.ok, false);
+        assert.equal(res.violations.length, 2);
+        assert.match(
+          res.violations[0],
+          /agent_runtime_status_events_metadata_check.*metric\.emitted/,
+        );
+        assert.match(
+          res.violations[1],
+          /agent_runtime_status_events_type_check.*metric\.emitted/,
+        );
+      },
+    );
+
+    // Partial migration updating only metadata_check (forgetting type_check) -> MUST STILL FAIL
+    const partialMigration = `-- +goose Up
+ALTER TABLE public.agent_runtime_status_events
+  DROP CONSTRAINT agent_runtime_status_events_metadata_check,
+  ADD CONSTRAINT agent_runtime_status_events_metadata_check CHECK ((event_type = ANY (ARRAY['status.changed'::text, 'usage.updated'::text, 'metric.emitted'::text])));
+-- +goose Down
+SELECT 1;
+`;
+    withTempRepo(
+      {
+        "apps/teamhub/internal/agentruntimestate/status.go": statusGo,
+        "apps/teamhub/migrations/00852_baseline.sql": baseMigration,
+        "apps/teamhub/migrations/00978_partial.sql": partialMigration,
+      },
+      (dir) => {
+        const res = checkRuntimeStatusEventDbParity(dir, baseline);
+        assert.equal(res.ok, false);
+        assert.equal(res.violations.length, 1);
+        assert.match(
+          res.violations[0],
+          /agent_runtime_status_events_type_check.*metric\.emitted/,
+        );
+      },
+    );
+
+    // Complete migration updating both constraints (with -- +goose Down reverting them) -> MUST PASS + emit ratchet-down candidates
+    const fullMigration = `-- +goose Up
+ALTER TABLE public.agent_runtime_status_events
+  DROP CONSTRAINT agent_runtime_status_events_metadata_check,
+  ADD CONSTRAINT agent_runtime_status_events_metadata_check CHECK ((event_type = ANY (ARRAY['status.changed'::text, 'usage.updated'::text, 'metric.emitted'::text]))),
+  DROP CONSTRAINT agent_runtime_status_events_type_check,
+  ADD CONSTRAINT agent_runtime_status_events_type_check CHECK ((event_type = ANY (ARRAY['status.changed'::text, 'usage.updated'::text, 'metric.emitted'::text])));
+-- +goose Down
+ALTER TABLE public.agent_runtime_status_events
+  DROP CONSTRAINT agent_runtime_status_events_metadata_check,
+  ADD CONSTRAINT agent_runtime_status_events_metadata_check CHECK ((event_type = ANY (ARRAY['status.changed'::text]))),
+  DROP CONSTRAINT agent_runtime_status_events_type_check,
+  ADD CONSTRAINT agent_runtime_status_events_type_check CHECK ((event_type = ANY (ARRAY['status.changed'::text])));
+`;
+    withTempRepo(
+      {
+        "apps/teamhub/internal/agentruntimestate/status.go": statusGo,
+        "apps/teamhub/migrations/00852_baseline.sql": baseMigration,
+        "apps/teamhub/migrations/00978_full.sql": fullMigration,
+      },
+      (dir) => {
+        const res = checkRuntimeStatusEventDbParity(dir, baseline);
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.equal(res.ratchetDownCandidates.length, 2);
+      },
+    );
+  });
+
+  test("catches removal of darwin MallocStackLogging startup guard (#922)", () => {
+    withTempRepo(
+      {
+        "apps/computer/local-daemon/cmd/linger-computer-daemon/close_inherited_fds.go": `package main
+func closeInheritedFDs() {
+  localprocess.CloseInheritedHandles()
+}
+`,
+        "apps/computer/local-daemon/cmd/linger-computer-daemon/malloc_guard_darwin.go": `package main
+// emptied guard
+`,
+      },
+      (dir) => {
+        const res = checkDaemonDarwinMallocGuard(dir);
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("ensureDarwinMallocStackLoggingGuard"),
+          ),
+        );
+        assert.ok(res.violations.some((v) => v.includes("MallocStackLogging")));
+      },
+    );
+  });
+
   test("runAllAntiRegressionRatchets aggregates checks cleanly on live repo", () => {
     const summary = runAllAntiRegressionRatchets(REPO_ROOT);
     assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 5);
+    assert.equal(summary.checks.length, 7);
   });
 });

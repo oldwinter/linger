@@ -1,0 +1,117 @@
+components:
+  schemas:
+    RoomRunRecoveryOrigin:
+      type: string
+      enum: [auto_restart, manual_resume]
+      description: >-
+        Structured origin of a recovery Local Run created after a restart,
+        update, or disconnect interruption.
+    RoomRunResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Idempotency key for one manual resume action.
+    RoomRunResumeResultStatus:
+      type: string
+      enum: [resumed, already_resumed, already_active, not_resumable]
+    RoomRunResumeResult:
+      type: object
+      additionalProperties: false
+      required: [source_run_id, status]
+      properties:
+        source_run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/RoomRunResumeResultStatus"
+        resumed_run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        recovery_origin:
+          $ref: "#/components/schemas/RoomRunRecoveryOrigin"
+    RestartResumeSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled
+        - staleness_window_minutes
+        - max_auto_attempts
+        - max_concurrent_resumes
+        - resume_after_manual_quit
+        - updated_at
+      properties:
+        enabled:
+          type: boolean
+        staleness_window_minutes:
+          type: integer
+          format: int32
+          minimum: 5
+          maximum: 120
+        max_auto_attempts:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 5
+        max_concurrent_resumes:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 4
+        resume_after_manual_quit:
+          type: boolean
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    RestartResumeSettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        staleness_window_minutes:
+          type: integer
+          format: int32
+          minimum: 5
+          maximum: 120
+        max_auto_attempts:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 5
+        max_concurrent_resumes:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 4
+        resume_after_manual_quit:
+          type: boolean
+    RestartResumeShutdownHintCause:
+      type: string
+      enum: [manual_quit, clean_restart_update, force_switch_update]
+    RestartResumeShutdownHintRequest:
+      type: object
+      additionalProperties: false
+      required: [cause]
+      properties:
+        cause:
+          $ref: "#/components/schemas/RestartResumeShutdownHintCause"
+        computer_id:
+          type: string
+          maxLength: 64
+    RestartResumeShutdownHintResult:
+      type: object
+      additionalProperties: false
+      required: [hint_id, cause, reported_at, expires_at]
+      properties:
+        hint_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        cause:
+          $ref: "#/components/schemas/RestartResumeShutdownHintCause"
+        reported_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"

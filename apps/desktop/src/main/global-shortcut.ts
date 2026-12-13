@@ -11,6 +11,7 @@ import {
   type DesktopQuickNoteShortcutPatch,
   type DesktopQuickNoteShortcutState,
 } from "../shared/api.js";
+import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 export { isValidReasoningEffortPreference };
 import { headlessDisplay } from "./headless.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -35,6 +36,9 @@ export const WORLD_RADIO_NEXT_ACCELERATOR =
  * (registered only while Labs World Radio is enabled). */
 export const WORLD_RADIO_TOGGLE_ACCELERATOR =
   DEFAULT_WORLD_RADIO_TOGGLE_ACCELERATOR;
+
+/** Default global accelerator for starting/toggling Point & Chat. */
+export const POINT_CHAT_ACCELERATOR = DEFAULT_POINT_CHAT_ACCELERATOR;
 
 const MODIFIER_TOKENS = new Set([
   "command",
@@ -92,13 +96,18 @@ interface ShortcutSlot {
   conflict: boolean;
 }
 
+interface PointChatShortcutTarget extends Module {
+  toggle(): void;
+  setShortcutRegistrationStatus(registered: boolean, error?: string): void;
+}
+
 // Registers the Desktop's configurable global shortcuts: Quick Panel (unified
 // Ask / Dispatch / Note), direct Quick Note capture, and conditional World Radio
 // controls (registered strictly while Labs World Radio is enabled).
 export class GlobalShortcutModule implements Module {
   readonly name = "GlobalShortcut";
   readonly dependsOn = ["QuickNote"];
-  readonly startAfter = ["WorldRadio"];
+  readonly startAfter = ["WorldRadio", "PointChat"];
   #ctx: ModuleContext | undefined;
   readonly #quickNote: ShortcutSlot = {
     enabled: true,
@@ -125,6 +134,13 @@ export class GlobalShortcutModule implements Module {
     enabled: true,
     accelerator: WORLD_RADIO_TOGGLE_ACCELERATOR,
     defaultAccelerator: WORLD_RADIO_TOGGLE_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  readonly #pointChat: ShortcutSlot = {
+    enabled: true,
+    accelerator: POINT_CHAT_ACCELERATOR,
+    defaultAccelerator: POINT_CHAT_ACCELERATOR,
     registeredAccelerator: undefined,
     conflict: false,
   };
@@ -180,6 +196,8 @@ export class GlobalShortcutModule implements Module {
         ? effortCandidate.trim()
         : DEFAULT_QUICK_ASK_REASONING_EFFORT;
 
+    this.#syncPointChatSlotFromConfig();
+
     this.#worldRadioLabEnabled = this.#readWorldRadioLabEnabled();
     this.#unsubscribe.push(
       ctx.bus.on("world-radio.state-changed", (nextState) => {
@@ -207,6 +225,15 @@ export class GlobalShortcutModule implements Module {
       next: this.#slotState(this.#worldRadioNext),
       toggle: this.#slotState(this.#worldRadioToggle),
     };
+  }
+
+  pointChatShortcutState(): DesktopGlobalShortcutBindingState {
+    return this.#slotState(this.#pointChat);
+  }
+
+  syncPointChatShortcut(): void {
+    this.#syncPointChatSlotFromConfig();
+    this.#applyRegistrations();
   }
 
   setModuleSuspended(suspended: boolean): void {
@@ -358,7 +385,27 @@ export class GlobalShortcutModule implements Module {
     slot.registeredAccelerator = undefined;
   }
 
+  #optionalPointChat(): PointChatShortcutTarget | undefined {
+    if (!this.#ctx) return undefined;
+    try {
+      return this.#ctx.get<PointChatShortcutTarget>("PointChat");
+    } catch {
+      return undefined;
+    }
+  }
+
+  #syncPointChatSlotFromConfig(): void {
+    const saved = this.#ctx?.config.get().pointChat;
+    this.#pointChat.enabled = saved?.enabled ?? true;
+    const candidate = saved?.shortcut;
+    this.#pointChat.accelerator =
+      candidate && isValidGlobalAccelerator(candidate)
+        ? candidate
+        : POINT_CHAT_ACCELERATOR;
+  }
+
   #unregisterAll(): void {
+    this.#unregisterSlot(this.#pointChat);
     this.#unregisterSlot(this.#worldRadioToggle);
     this.#unregisterSlot(this.#worldRadioNext);
     this.#unregisterSlot(this.#quickPanel);
@@ -367,12 +414,20 @@ export class GlobalShortcutModule implements Module {
 
   #applyRegistrations(): void {
     this.#unregisterAll();
-    if (this.#moduleSuspended) return;
+    const pointChat = this.#optionalPointChat();
+    if (this.#moduleSuspended) {
+      pointChat?.setShortcutRegistrationStatus(false);
+      return;
+    }
     this.#quickNote.conflict = false;
     this.#quickPanel.conflict = false;
     this.#worldRadioNext.conflict = false;
     this.#worldRadioToggle.conflict = false;
-    if (headlessDisplay() || !this.#ctx) return;
+    this.#pointChat.conflict = false;
+    if (headlessDisplay() || !this.#ctx) {
+      pointChat?.setShortcutRegistrationStatus(false);
+      return;
+    }
 
     const claimed = new Set<string>();
     const claimSlot = (slot: ShortcutSlot, handler: () => void): void => {
@@ -408,6 +463,16 @@ export class GlobalShortcutModule implements Module {
         quickNote?.show("ask");
       }
     });
+
+    if (pointChat) {
+      claimSlot(this.#pointChat, () => pointChat.toggle());
+      pointChat.setShortcutRegistrationStatus(
+        this.#pointChat.registeredAccelerator !== undefined,
+        this.#pointChat.conflict
+          ? "Shortcut is unavailable or conflicts with another binding."
+          : undefined,
+      );
+    }
 
     // Zero global key grabs when Labs World Radio is OFF.
     if (!this.#worldRadioLabEnabled) return;

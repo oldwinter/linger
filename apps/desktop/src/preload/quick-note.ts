@@ -74,6 +74,7 @@ const api: LingerQuickNoteApi = {
     ) as Promise<QuickPanelDispatchResult>,
   openRoom: (roomId: string) =>
     ipcRenderer.send(QUICK_NOTE_IPC.openRoom, roomId),
+  startPointChat: () => ipcRenderer.send(QUICK_NOTE_IPC.startPointChat),
   resize: (height: number) => ipcRenderer.send(QUICK_NOTE_IPC.resize, height),
   onModeChanged: (callback) => {
     const listener = (_event: unknown, mode: QuickPanelMode): void =>

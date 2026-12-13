@@ -255,6 +255,17 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/snooze", nil, session, a.snoozeAgentLookAroundSuggestion),
 		route(http.MethodGet, "/v0/tenants/:tenantId/another-me", nil, session, a.getAnotherMe),
 		route(http.MethodPost, "/v0/tenants/:tenantId/another-me/channels/:channel", nil, session, a.openAnotherMeChannel),
+		route(http.MethodGet, "/v0/tenants/:tenantId/crew/overview", nil, session, a.getCrewOverview),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/diagnose", nil, session, a.diagnoseCrew),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/dry-run", nil, session, a.dryRunCrewPlan),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/suggestions/:suggestionId/apply", httpapi.ApplyCrewSuggestionParams{}, session, idempotencyKeyRequired, a.applyCrewSuggestion),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/suggestions/:suggestionId/action", nil, session, a.actOnCrewSuggestion),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/revisions/:revisionId/undo", httpapi.UndoCrewRevisionParams{}, session, idempotencyKeyRequired, a.undoCrewRevision),
+		route(http.MethodGet, "/v0/tenants/:tenantId/crew/revisions/:revisionId/review", nil, session, a.getCrewRevisionReview),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/revisions/:revisionId/feedback", nil, session, a.submitCrewRevisionFeedback),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/crew/preferences", nil, session, a.updateCrewPreferences),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/scenarios/:scenarioId/dispatch", httpapi.DispatchCrewScenarioTaskParams{}, session, idempotencyKeyRequired, a.dispatchCrewScenarioTask),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/observations/:observationId/outcome", nil, session, a.recordCrewTaskObservationOutcome),
 		route(http.MethodGet, "/v0/tenants/:tenantId/system-model-routes", nil, session, a.listSystemModelRoutes),
 		route(http.MethodPost, "/v0/tenants/:tenantId/system-model-routes/preset", nil, session, a.applySystemModelRoutePreset),
 		route(http.MethodPut, "/v0/tenants/:tenantId/system-model-routes/:workloadKind", nil, session, a.putSystemModelRoute),
@@ -560,6 +571,11 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/companion/relay", httpapi.GetCompanionRelayStatusParams{}, session, a.getCompanionRelayStatus),
 		route(http.MethodGet, "/v0/tenants/:tenantId/companion/entitlement", httpapi.GetCompanionEntitlementParams{}, session, a.getCompanionEntitlement),
 		route(http.MethodPost, "/v0/tenants/:tenantId/companion/entitlement/redeem", nil, session, a.redeemCompanionEntitlementCode),
+		// L2 Restart-Resume Recovery.
+		route(http.MethodPost, "/v1/rooms/:roomId/runs/:runId/resume", nil, session, a.resumeRoomRun),
+		route(http.MethodGet, "/v1/tenants/:tenantId/restart-resume-settings", nil, session, a.getRestartResumeSettings),
+		route(http.MethodPut, "/v1/tenants/:tenantId/restart-resume-settings", nil, session, a.updateRestartResumeSettings),
+		route(http.MethodPost, "/v1/tenants/:tenantId/restart-resume-shutdown-hint", nil, session, a.reportRestartResumeShutdownHint),
 	}
 	return append(routes, a.enterpriseRoutes()...)
 }

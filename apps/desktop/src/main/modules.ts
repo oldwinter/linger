@@ -104,6 +104,7 @@ export interface BusEvents {
     },
   ];
   "quick-panel.shown": [mode: "ask" | "dispatch" | "note"];
+  "point-chat.state-changed": [];
   "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];

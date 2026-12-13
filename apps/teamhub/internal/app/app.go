@@ -39,6 +39,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
@@ -67,6 +68,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomdocument"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -179,9 +181,11 @@ type App struct {
 	antigravityAccountsCaller      antigravityaccounts.Caller
 	taskExecutions                 *taskexecution.Service
 	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
+	restartResume                  *restartresume.Service
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
+	crew                           *crew.Service
 	webhooks                       *webhook.Service
 	externalChannels               *externalchannel.Service
 	externalAttribution            agentconnectedapps.ExternalAttributionResolver
@@ -300,7 +304,11 @@ type Deps struct {
 	ProactiveEventTriage proactive.EventTriage
 	// ProactiveClock overrides time.Now inside proactive.Service for
 	// deterministic quiet-hours and calendar-day tests; nil uses time.Now.
-	ProactiveClock  func() time.Time
+	ProactiveClock func() time.Time
+	// CrewDiagnoser overrides the live model diagnoser for crew diagnosis; nil uses core.models.
+	CrewDiagnoser crew.Diagnoser
+	// CrewClock overrides time.Now inside crew.Service for deterministic expiry/snooze tests; nil uses time.Now.
+	CrewClock       func() time.Time
 	PermissionJudge permissionreview.Judge
 	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
 	// before waking an Agent.
@@ -694,6 +702,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerProactive(cfg, deps, core.models); err != nil {
 		return err
 	}
+	a.registerCrew(deps, core.models)
 	if err := a.registerWebhooks(cfg); err != nil {
 		return err
 	}
@@ -855,10 +864,19 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
 	a.registerPersonalPulse()
+	a.restartResume = restartresume.New(a.pool, restartresume.Options{
+		ParentCtx: a.workerContext,
+		Logger:    a.logger,
+	})
+	if a.taskExecutions != nil {
+		a.taskExecutions.SetInterruptRecoveryGate(a.restartResume)
+	}
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
+	runtimeState.OnRunsInterrupted(a.restartResume.HandleInterruptedRuns)
 	runtimeState.OnAgentLocalWorkSettled(a.agents.ApplyPendingRuntimeSwitchIfIdle)
+	runtimeState.OnAgentLocalWorkSettled(a.restartResume.OnAgentWorkSettled)
 	runtimeState.OnAgentWorkReconcile(a.agents.ReconcilePendingRuntimeSwitches)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
@@ -943,6 +961,9 @@ func (a *App) closeBuilt() {
 	}
 	if a.interruptReconnectTrigger != nil {
 		a.interruptReconnectTrigger.Close()
+	}
+	if a.restartResume != nil {
+		a.restartResume.Close()
 	}
 	if a.enterpriseActivityUnreg != nil {
 		a.enterpriseActivityUnreg()
@@ -1311,6 +1332,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.interruptReconnectTrigger != nil {
 				a.interruptReconnectTrigger.Close()
+			}
+			if a.restartResume != nil {
+				a.restartResume.Close()
 			}
 			if a.vaultMirror != nil {
 				a.vaultMirror.Close()

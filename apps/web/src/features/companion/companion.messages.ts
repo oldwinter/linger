@@ -14,8 +14,8 @@ export const companionMessages = defineMessages("companion", {
     "Hard-block every outbound Companion network call at the transport layer (0 B sent). Local core, LAN, and local exports stay available.",
   airGapLockedByEnv: "Enforced by environment policy on this host.",
   airGapToggleLabel: "Toggle Air-Gapped 0 B protection",
-  airGapBadgeActive: "0 B hard-blocked",
-  airGapBadgeOff: "Allowed when enabled",
+  airGapBadgeActive: "Active · 0 B outbound",
+  airGapBadgeOff: "Off (outbound allowed)",
   simpleModeNote:
     "Showing core Companion status. Switch to Expert mode for self-hosted endpoints, conflict diffing, Time Machine rollbacks, DNS verification, and offline vouchers.",
 

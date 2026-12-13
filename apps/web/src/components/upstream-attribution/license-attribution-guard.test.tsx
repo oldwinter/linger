@@ -5,11 +5,12 @@ import { fileURLToPath } from "node:url";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthShell } from "@/features/auth/auth-shell";
 import { TeamHubLoginPage } from "@/features/auth/teamhub-login-page";
+import { RoomNavigation } from "@/features/rooms/room-navigation";
 import { AboutSettingsPage } from "@/features/settings/about-settings-page";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -24,7 +25,6 @@ import {
   UPSTREAM_LINGER_NOTICE_URL,
   UPSTREAM_LINGER_REPO_URL,
 } from "./constants";
-import { UpstreamAttributionRailItem } from "./index";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -54,6 +54,7 @@ function sha256File(relativePath: string): string {
 
 afterEach(() => {
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  localStorage.clear();
   resetLanguageForTest();
   vi.restoreAllMocks();
 });
@@ -105,17 +106,88 @@ describe("Modified Apache 2.0 Section 1(b) license & logo attribution guard", ()
     }
   });
 
-  it("mounts upstream attribution in room navigation and full-page route error shells", () => {
-    const roomNavigation = readRepoFile(
-      "apps/web/src/features/rooms/room-navigation.tsx",
-    );
-    expect(roomNavigation).toContain("UpstreamAttributionRailItem");
-    expect(roomNavigation).toContain("${tenantPrefix}/settings/about");
-
+  it("mounts upstream attribution in full-page route error shells", () => {
     const errorView = readRepoFile(
       "apps/web/src/app/full-page-route-error-view.tsx",
     );
     expect(errorView).toContain("UpstreamAttributionFooter");
+  });
+
+  it("does not mount an upstream Linger icon in the primary left navigation rail", () => {
+    const roomNavigation = readRepoFile(
+      "apps/web/src/features/rooms/room-navigation.tsx",
+    );
+    expect(roomNavigation).not.toContain("UpstreamAttributionRailItem");
+    expect(roomNavigation).not.toContain("UpstreamLingerMark");
+    expect(roomNavigation).not.toContain("@/components/upstream-attribution");
+    expect(roomNavigation).not.toContain("upstream-linger-logo");
+
+    const attributionIndex = readRepoFile(
+      "apps/web/src/components/upstream-attribution/index.tsx",
+    );
+    expect(attributionIndex).not.toContain("UpstreamAttributionRailItem");
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${runtime.seed.tenant.id}/rooms/room-1/chat`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <RoomNavigation
+                    accountMenu={({ expanded }) => (
+                      <button
+                        aria-label="Account menu test slot"
+                        data-expanded={String(expanded)}
+                        type="button"
+                      />
+                    )}
+                    mobileOpen
+                    onCloseMobile={vi.fn()}
+                    onCreateRoom={vi.fn()}
+                    rooms={[]}
+                    tenant={runtime.seed.tenant}
+                    username="jenny"
+                  />
+                }
+                path="/t/:tenantId/rooms/:roomId/:view"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const assertCleanFooter = (expanded: boolean) => {
+      expect(container.querySelector(".app-navigation")).toHaveAttribute(
+        "data-expanded",
+        String(expanded),
+      );
+      const footer = container.querySelector(".primary-navigation-footer");
+      expect(footer).not.toBeNull();
+      expect(
+        container.querySelector('[data-upstream-attribution="rail"]'),
+      ).toBeNull();
+      expect(
+        container.querySelector('img[data-upstream-linger-logo="true"]'),
+      ).toBeNull();
+      expect(footer?.children).toHaveLength(1);
+      const accountSlot = screen.getByRole("button", {
+        name: "Account menu test slot",
+      });
+      expect(footer).toContainElement(accountSlot);
+      expect(accountSlot).toHaveAttribute("data-expanded", String(expanded));
+    };
+
+    assertCleanFooter(false);
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    assertCleanFooter(true);
   });
 
   it("renders the unmodified upstream Linger logo and copyright footer inside AuthShell", () => {
@@ -244,49 +316,5 @@ describe("Modified Apache 2.0 Section 1(b) license & logo attribution guard", ()
     );
     expect(card).toHaveTextContent(zhCN.upstreamAttribution.poweredByLinger);
     expect(card).toHaveTextContent(UPSTREAM_LINGER_COPYRIGHT);
-  });
-
-  it("renders the sidebar attribution rail button in both collapsed and expanded states and navigates to About", () => {
-    function LocationProbe() {
-      const location = useLocation();
-      return <output data-testid="rail-location">{location.pathname}</output>;
-    }
-
-    const { container, rerender } = render(
-      <MemoryRouter initialEntries={["/t/ten_1/rooms/r1/chat"]}>
-        <UpstreamAttributionRailItem
-          expanded={false}
-          to="/t/ten_1/settings/about"
-        />
-        <LocationProbe />
-      </MemoryRouter>,
-    );
-
-    const collapsedBtn = screen.getByRole("button", {
-      name: /Powered by Linger.*SIMPLEX AI TECHNOLOGIES PTE\. LTD\./u,
-    });
-    expect(
-      container.querySelector('img[data-upstream-linger-logo="true"]'),
-    ).toHaveAttribute("src", UPSTREAM_LINGER_LOGO_SRC);
-    expect(collapsedBtn).not.toHaveTextContent("Powered by Linger");
-
-    rerender(
-      <MemoryRouter initialEntries={["/t/ten_1/rooms/r1/chat"]}>
-        <UpstreamAttributionRailItem expanded to="/t/ten_1/settings/about" />
-        <LocationProbe />
-      </MemoryRouter>,
-    );
-    const expandedBtn = screen.getByRole("button", {
-      name: /Powered by Linger.*SIMPLEX AI TECHNOLOGIES PTE\. LTD\./u,
-    });
-    expect(expandedBtn).toHaveTextContent("Powered by Linger");
-    expect(
-      container.querySelector('img[data-upstream-linger-logo="true"]'),
-    ).toHaveAttribute("src", UPSTREAM_LINGER_LOGO_SRC);
-
-    fireEvent.click(expandedBtn);
-    expect(screen.getByTestId("rail-location")).toHaveTextContent(
-      "/t/ten_1/settings/about",
-    );
   });
 });

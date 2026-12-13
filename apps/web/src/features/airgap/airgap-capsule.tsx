@@ -1,6 +1,6 @@
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -8,8 +8,7 @@ import { cn } from "@/lib/cn";
 
 import { useAirgap } from "./airgap-context";
 import { airgapCapsuleMessages as m } from "./airgap-capsule.messages";
-
-const LazyAirgapPopover = lazy(() => import("./airgap-popover"));
+import AirgapPopover from "./airgap-popover";
 
 export function AirgapCapsule({
   className,
@@ -27,24 +26,41 @@ export function AirgapCapsule({
   const airgap = useAirgap();
   const [open, setOpen] = useState(defaultOpen);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const popoverId = useId();
+
+  const closePopover = useCallback(() => {
+    setOpen(false);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+    const isInside = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      return Boolean(
+        rootRef.current?.contains(target) ||
+        popoverRef.current?.contains(target),
+      );
+    };
+    const onOutsidePointer = (event: Event) => {
+      if (!isInside(event.target)) {
         setOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
-    window.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onOutsidePointer, true);
+    document.addEventListener("mousedown", onOutsidePointer, true);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onOutsidePointer, true);
+      document.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
@@ -60,14 +76,16 @@ export function AirgapCapsule({
   return (
     <div
       className={cn("relative inline-flex shrink-0 items-center", className)}
+      data-desktop-no-drag=""
       ref={rootRef}
     >
       <button
         aria-controls={popoverId}
         aria-expanded={open}
+        aria-haspopup="dialog"
         aria-label={t(m.capsuleAriaLabel)}
         className={cn(
-          "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+          "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
           airgap.enabled
             ? airgap.hasUnreachableProcess
               ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)] hover:opacity-95"
@@ -76,8 +94,10 @@ export function AirgapCapsule({
         )}
         data-airgap-active={airgap.enabled ? "true" : "false"}
         data-airgap-org-locked={airgap.orgPolicyLocked ? "true" : "false"}
+        data-desktop-no-drag=""
         data-testid="airgap-capsule-trigger"
         onClick={() => setOpen((prev) => !prev)}
+        ref={triggerRef}
         type="button"
       >
         <Icon icon={airgap.enabled ? LockIcon : Shield01Icon} size={13} />
@@ -87,13 +107,13 @@ export function AirgapCapsule({
       </button>
 
       {open ? (
-        <Suspense fallback={null}>
-          <LazyAirgapPopover
-            onClose={() => setOpen(false)}
-            popoverId={popoverId}
-            tenantId={tenantId}
-          />
-        </Suspense>
+        <AirgapPopover
+          anchorRef={triggerRef}
+          onClose={closePopover}
+          popoverId={popoverId}
+          popoverRef={popoverRef}
+          tenantId={tenantId}
+        />
       ) : null}
     </div>
   );

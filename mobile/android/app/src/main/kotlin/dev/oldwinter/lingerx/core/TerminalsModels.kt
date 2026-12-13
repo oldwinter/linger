@@ -383,7 +383,11 @@ object TerminalsLogic {
     ): String {
         val combined = if (replace) chunk else current + chunk
         return if (maxChars > 0 && combined.length > maxChars) {
-            combined.substring(combined.length - maxChars)
+            var start = combined.length - maxChars
+            if (start < combined.length && Character.isLowSurrogate(combined[start])) {
+                start++
+            }
+            combined.substring(start)
         } else {
             combined
         }

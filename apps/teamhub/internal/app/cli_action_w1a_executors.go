@@ -25,8 +25,9 @@ type privacyPolicyDowngradeParams struct {
 }
 
 type privacyGlossaryMutateParams struct {
-	Mode string `json:"mode"` // "remove" or "clear"
-	Term string `json:"term,omitempty"`
+	Mode  string                    `json:"mode"` // "remove", "clear", or "update"
+	Term  string                    `json:"term,omitempty"`
+	Entry *localailab.GlossaryEntry `json:"entry,omitempty"`
 }
 
 type privacyVaultClearParams struct {
@@ -208,6 +209,21 @@ func (a *App) privacyGlossaryMutateExecutor() CliActionHandler {
 					return cliActionFailed("glossary term no longer exists")
 				}
 				cfg.Glossary = filtered
+			case "update":
+				if params.Entry == nil || strings.TrimSpace(params.Entry.Term) == "" {
+					return cliActionFailed("invalid glossary update parameters")
+				}
+				updated := false
+				for i := range cfg.Glossary {
+					if cfg.Glossary[i].Term == params.Entry.Term {
+						cfg.Glossary[i] = *params.Entry
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					return cliActionFailed("glossary term no longer exists")
+				}
 			default:
 				return cliActionFailed("unsupported glossary mutation mode")
 			}

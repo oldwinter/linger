@@ -579,7 +579,7 @@ describe("RemindersPanel archived state", () => {
 
     const notice = await screen.findByTestId("routines-room-archived-notice");
     expect(notice.getAttribute("role")).toBe("status");
-    const createBtn = screen.getByRole("button", { name: /New Routine/i });
+    const createBtn = screen.getByRole("button", { name: /New Automation/i });
     expect((createBtn as HTMLButtonElement).disabled).toBe(true);
   });
 });

@@ -155,6 +155,48 @@ func (e AgentLocalRunStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentLocalRunRecoveryContextInterruptedCause.
+const (
+	AgentLocalRunRecoveryContextInterruptedCauseHostRestart        AgentLocalRunRecoveryContextInterruptedCause = "host_restart"
+	AgentLocalRunRecoveryContextInterruptedCauseManualResume       AgentLocalRunRecoveryContextInterruptedCause = "manual_resume"
+	AgentLocalRunRecoveryContextInterruptedCauseProcessInterrupted AgentLocalRunRecoveryContextInterruptedCause = "process_interrupted"
+	AgentLocalRunRecoveryContextInterruptedCauseUpdateInstall      AgentLocalRunRecoveryContextInterruptedCause = "update_install"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalRunRecoveryContextInterruptedCause enum.
+func (e AgentLocalRunRecoveryContextInterruptedCause) Valid() bool {
+	switch e {
+	case AgentLocalRunRecoveryContextInterruptedCauseHostRestart:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseManualResume:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseProcessInterrupted:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseUpdateInstall:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLocalRunRecoveryContextOrigin.
+const (
+	AgentLocalRunRecoveryContextOriginAutoRestart  AgentLocalRunRecoveryContextOrigin = "auto_restart"
+	AgentLocalRunRecoveryContextOriginManualResume AgentLocalRunRecoveryContextOrigin = "manual_resume"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalRunRecoveryContextOrigin enum.
+func (e AgentLocalRunRecoveryContextOrigin) Valid() bool {
+	switch e {
+	case AgentLocalRunRecoveryContextOriginAutoRestart:
+		return true
+	case AgentLocalRunRecoveryContextOriginManualResume:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMcpTransport.
 const (
 	AgentMcpTransportSse            AgentMcpTransport = "sse"
@@ -875,6 +917,141 @@ func (e ConnectAgentRuntimeLocalComputerRequestStatus) Valid() bool {
 	case ConnectAgentRuntimeLocalComputerRequestStatusOffline:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestStatusOnline:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewEffectiveTemplateKind.
+const (
+	CrewEffectiveTemplateByPurpose     CrewEffectiveTemplateKind = "by_purpose"
+	CrewEffectiveTemplateExpertPanel   CrewEffectiveTemplateKind = "expert_panel"
+	CrewEffectiveTemplateLifeAssistant CrewEffectiveTemplateKind = "life_assistant"
+	CrewEffectiveTemplateLifeWheel     CrewEffectiveTemplateKind = "life_wheel"
+	CrewEffectiveTemplateMixed         CrewEffectiveTemplateKind = "mixed"
+)
+
+// Valid indicates whether the value is a known member of the CrewEffectiveTemplateKind enum.
+func (e CrewEffectiveTemplateKind) Valid() bool {
+	switch e {
+	case CrewEffectiveTemplateByPurpose:
+		return true
+	case CrewEffectiveTemplateExpertPanel:
+		return true
+	case CrewEffectiveTemplateLifeAssistant:
+		return true
+	case CrewEffectiveTemplateLifeWheel:
+		return true
+	case CrewEffectiveTemplateMixed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewGroupPurposeSlot.
+const (
+	CrewGroupSlotFinishedShelf CrewGroupPurposeSlot = "finished_shelf"
+	CrewGroupSlotOnDemandQA    CrewGroupPurposeSlot = "on_demand_qa"
+	CrewGroupSlotOneTimeGoal   CrewGroupPurposeSlot = "one_time_goal"
+	CrewGroupSlotOngoingHelp   CrewGroupPurposeSlot = "ongoing_help"
+	CrewGroupSlotScenarioEntry CrewGroupPurposeSlot = "scenario_entry"
+)
+
+// Valid indicates whether the value is a known member of the CrewGroupPurposeSlot enum.
+func (e CrewGroupPurposeSlot) Valid() bool {
+	switch e {
+	case CrewGroupSlotFinishedShelf:
+		return true
+	case CrewGroupSlotOnDemandQA:
+		return true
+	case CrewGroupSlotOneTimeGoal:
+		return true
+	case CrewGroupSlotOngoingHelp:
+		return true
+	case CrewGroupSlotScenarioEntry:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewHandoffMode.
+const (
+	CrewHandoffAskUserFirst CrewHandoffMode = "ask_user_first"
+	CrewHandoffDirectReport CrewHandoffMode = "direct_report"
+	CrewHandoffOnDemand     CrewHandoffMode = "on_demand"
+)
+
+// Valid indicates whether the value is a known member of the CrewHandoffMode enum.
+func (e CrewHandoffMode) Valid() bool {
+	switch e {
+	case CrewHandoffAskUserFirst:
+		return true
+	case CrewHandoffDirectReport:
+		return true
+	case CrewHandoffOnDemand:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewLifeWheelArea.
+const (
+	CrewLifeWheelAreaCareer   CrewLifeWheelArea = "career"
+	CrewLifeWheelAreaFamily   CrewLifeWheelArea = "family"
+	CrewLifeWheelAreaFinances CrewLifeWheelArea = "finances"
+	CrewLifeWheelAreaFriends  CrewLifeWheelArea = "friends"
+	CrewLifeWheelAreaGrowth   CrewLifeWheelArea = "growth"
+	CrewLifeWheelAreaHealth   CrewLifeWheelArea = "health"
+	CrewLifeWheelAreaIntimacy CrewLifeWheelArea = "intimacy"
+	CrewLifeWheelAreaLeisure  CrewLifeWheelArea = "leisure"
+)
+
+// Valid indicates whether the value is a known member of the CrewLifeWheelArea enum.
+func (e CrewLifeWheelArea) Valid() bool {
+	switch e {
+	case CrewLifeWheelAreaCareer:
+		return true
+	case CrewLifeWheelAreaFamily:
+		return true
+	case CrewLifeWheelAreaFinances:
+		return true
+	case CrewLifeWheelAreaFriends:
+		return true
+	case CrewLifeWheelAreaGrowth:
+		return true
+	case CrewLifeWheelAreaHealth:
+		return true
+	case CrewLifeWheelAreaIntimacy:
+		return true
+	case CrewLifeWheelAreaLeisure:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewRoleKind.
+const (
+	CrewRoleCoordinator CrewRoleKind = "coordinator"
+	CrewRoleReference   CrewRoleKind = "reference"
+	CrewRoleReviewer    CrewRoleKind = "reviewer"
+	CrewRoleSpecialist  CrewRoleKind = "specialist"
+)
+
+// Valid indicates whether the value is a known member of the CrewRoleKind enum.
+func (e CrewRoleKind) Valid() bool {
+	switch e {
+	case CrewRoleCoordinator:
+		return true
+	case CrewRoleReference:
+		return true
+	case CrewRoleReviewer:
+		return true
+	case CrewRoleSpecialist:
 		return true
 	default:
 		return false
@@ -2483,6 +2660,42 @@ func (e PersonalWikiDocumentRevisionWikiState) Valid() bool {
 	}
 }
 
+// Defines values for ProactiveCrewCheckResponseAction.
+const (
+	ProactiveCrewCheckDisabled             ProactiveCrewCheckResponseAction = "disabled"
+	ProactiveCrewCheckInsufficientEvidence ProactiveCrewCheckResponseAction = "insufficient_evidence"
+	ProactiveCrewCheckNoChangeNeeded       ProactiveCrewCheckResponseAction = "no_change_needed"
+	ProactiveCrewCheckProposed             ProactiveCrewCheckResponseAction = "proposed"
+	ProactiveCrewCheckSnoozed              ProactiveCrewCheckResponseAction = "snoozed"
+	ProactiveCrewCheckSuppressed           ProactiveCrewCheckResponseAction = "suppressed"
+	ProactiveCrewCheckUnavailable          ProactiveCrewCheckResponseAction = "unavailable"
+	ProactiveCrewCheckUnchanged            ProactiveCrewCheckResponseAction = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the ProactiveCrewCheckResponseAction enum.
+func (e ProactiveCrewCheckResponseAction) Valid() bool {
+	switch e {
+	case ProactiveCrewCheckDisabled:
+		return true
+	case ProactiveCrewCheckInsufficientEvidence:
+		return true
+	case ProactiveCrewCheckNoChangeNeeded:
+		return true
+	case ProactiveCrewCheckProposed:
+		return true
+	case ProactiveCrewCheckSnoozed:
+		return true
+	case ProactiveCrewCheckSuppressed:
+		return true
+	case ProactiveCrewCheckUnavailable:
+		return true
+	case ProactiveCrewCheckUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveMandateStrength.
 const (
 	Create            ProactiveMandateStrength = "create"
@@ -3636,6 +3849,48 @@ type AgentActorRef struct {
 	Kind ActorKind `json:"kind"`
 }
 
+// AgentCrewContext defines model for AgentCrewContext.
+type AgentCrewContext struct {
+	CrewStateVersion            int64                  `json:"crew_state_version"`
+	Groups                      []AgentCrewGroupRef    `json:"groups"`
+	Scenarios                   []AgentCrewScenarioRef `json:"scenarios"`
+	SingleHelperDirectPreserved bool                   `json:"single_helper_direct_preserved"`
+}
+
+// AgentCrewGroupRef defines model for AgentCrewGroupRef.
+type AgentCrewGroupRef struct {
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
+	GroupKey  string             `json:"group_key"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id     `json:"id"`
+	MemberActorIds []Id   `json:"member_actor_ids"`
+	Name           string `json:"name"`
+
+	// PurposeSlot Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+	PurposeSlot CrewGroupPurposeSlot `json:"purpose_slot"`
+}
+
+// AgentCrewScenarioRef defines model for AgentCrewScenarioRef.
+type AgentCrewScenarioRef struct {
+	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	EntryAgentActorId Id `json:"entry_agent_actor_id"`
+
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                          Id                 `json:"id"`
+	Name                        string             `json:"name"`
+	Roles                       []CrewScenarioRole `json:"roles"`
+	ScenarioKey                 string             `json:"scenario_key"`
+	SingleHelperDirectPreserved bool               `json:"single_helper_direct_preserved"`
+
+	// TemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateKind CrewEffectiveTemplateKind `json:"template_kind"`
+}
+
 // AgentEffectiveResources defines model for AgentEffectiveResources.
 type AgentEffectiveResources struct {
 	// ConnectableAppKeys Sorted keys of every catalog app a Human can connect for Agents, such as linear, with or without a Composio key, so the Agent asks for authorization with teamhub apps connect instead of reaching the app another way. A fixed catalog, so the digest leaves it out; Agent Service renders it again on every Run.
@@ -3740,7 +3995,8 @@ type AgentIdentity struct {
 	AgentId Id `json:"agent_id"`
 
 	// AgentType Persisted Agent runtime type.
-	AgentType AgentType `json:"agent_type"`
+	AgentType   AgentType         `json:"agent_type"`
+	CrewContext *AgentCrewContext `json:"crew_context,omitempty"`
 
 	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
 	HelperPurpose    *HelperPurpose                  `json:"helper_purpose,omitempty"`
@@ -3806,6 +4062,22 @@ type AgentLocalRunRecentMessages struct {
 	Messages   []AgentLocalRunRecentMessage `json:"messages"`
 	NextCursor *string                      `json:"next_cursor,omitempty"`
 }
+
+// AgentLocalRunRecoveryContext Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery.
+type AgentLocalRunRecoveryContext struct {
+	AttemptNumber    int                                          `json:"attempt_number"`
+	InterruptedCause AgentLocalRunRecoveryContextInterruptedCause `json:"interrupted_cause"`
+	MaxAttempts      int                                          `json:"max_attempts"`
+	Origin           AgentLocalRunRecoveryContextOrigin           `json:"origin"`
+	RootRunId        string                                       `json:"root_run_id"`
+	SourceRunId      string                                       `json:"source_run_id"`
+}
+
+// AgentLocalRunRecoveryContextInterruptedCause defines model for AgentLocalRunRecoveryContext.InterruptedCause.
+type AgentLocalRunRecoveryContextInterruptedCause string
+
+// AgentLocalRunRecoveryContextOrigin defines model for AgentLocalRunRecoveryContext.Origin.
+type AgentLocalRunRecoveryContextOrigin string
 
 // AgentLocalRunReplyStatus defines model for AgentLocalRunReplyStatus.
 type AgentLocalRunReplyStatus struct {
@@ -4718,7 +4990,10 @@ type ClaimedAgentLocalRun struct {
 
 	// RecentMessages Bounded slice of recent product messages preceding a Run's first input, returned only when the Context currently has no persisted Runtime Session and continues earlier work.
 	RecentMessages *AgentLocalRunRecentMessages `json:"recent_messages,omitempty"`
-	RunId          string                       `json:"run_id"`
+
+	// RecoveryContext Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery.
+	RecoveryContext *AgentLocalRunRecoveryContext `json:"recovery_context,omitempty"`
+	RunId           string                        `json:"run_id"`
 }
 
 // ClearAgentRuntimeSessionRequest defines model for ClearAgentRuntimeSessionRequest.
@@ -4829,6 +5104,35 @@ type CreateRuntimePermissionReviewRequest struct {
 
 	// Transcript Daemon-trimmed recent assistant messages and tool calls/results from the Runtime session file. Untrusted evidence; Runtime user turns are excluded.
 	Transcript *[]RuntimePermissionTranscriptEntry `json:"transcript,omitempty"`
+}
+
+// CrewEffectiveTemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+type CrewEffectiveTemplateKind string
+
+// CrewGroupPurposeSlot Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+type CrewGroupPurposeSlot string
+
+// CrewHandoffMode defines model for CrewHandoffMode.
+type CrewHandoffMode string
+
+// CrewLifeWheelArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+type CrewLifeWheelArea string
+
+// CrewRoleKind defines model for CrewRoleKind.
+type CrewRoleKind string
+
+// CrewScenarioRole defines model for CrewScenarioRole.
+type CrewScenarioRole struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     Id              `json:"actor_id"`
+	DisplayName string          `json:"display_name"`
+	HandoffMode CrewHandoffMode `json:"handoff_mode"`
+
+	// HandoffToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	HandoffToActorId *Id          `json:"handoff_to_actor_id,omitempty"`
+	Ordinal          int          `json:"ordinal"`
+	Responsibility   string       `json:"responsibility"`
+	RoleKind         CrewRoleKind `json:"role_kind"`
 }
 
 // Cursor Opaque pagination cursor. Clients must not parse or modify it.
@@ -6235,6 +6539,18 @@ type PersonalWikiDocumentRevision struct {
 
 // PersonalWikiDocumentRevisionWikiState The Wiki's refresh state, the same projection as the Personal Wiki state; failed publication must not be reported as completed.
 type PersonalWikiDocumentRevisionWikiState string
+
+// ProactiveCrewCheckResponse defines model for ProactiveCrewCheckResponse.
+type ProactiveCrewCheckResponse struct {
+	Action     ProactiveCrewCheckResponseAction `json:"action"`
+	ReasonCode *string                          `json:"reason_code,omitempty"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId *Id `json:"suggestion_id,omitempty"`
+}
+
+// ProactiveCrewCheckResponseAction defines model for ProactiveCrewCheckResponse.Action.
+type ProactiveCrewCheckResponseAction string
 
 // ProactiveGuideline What one judgment reads of the Human's own rules.
 type ProactiveGuideline struct {

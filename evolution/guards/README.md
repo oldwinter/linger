@@ -11,13 +11,16 @@ Every guard encodes a real production or chaos-testing regression class into a d
 
 ## Active Guards
 
-| Guard ID                     | Incident Class  | Mode              | What It Enforces                                                                                                                                                                                                                                                    |
-| ---------------------------- | --------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `daemon-polling-spawns`      | `#922`          | Monotonic ceiling | Caps `exec.Command*` and `runCommandBounded()` call sites inside resident polling packages (`internal/telemetry`, `internal/computemesh`, `internal/daemon`, `internal/lookaroundprobe`).                                                                           |
-| `daemon-bin-ps`              | `#782`          | Monotonic ceiling | Blocks new bare `"/bin/ps"` invocations in `apps/computer/local-daemon/internal/` to prevent setuid sandbox `EPERM` crashes on macOS.                                                                                                                               |
-| `daemon-spawn-allowlist`     | `#951`          | Monotonic ceiling | Caps `frozenSpawnAllowlist` entries in `internal/process/spawn_layout_test.go` so new subprocesses use `internal/process` helpers (`HideWindow` / Job Object).                                                                                                      |
-| `agent-api-secret-isolation` | `#931` / `#971` | Zero-debt         | Scans every handler registered in `routes_agent_api.go` and Agent response builders to ensure sensitive fields (`Secret`, `IngestPath`, `AccessToken`, `RefreshToken`, `PrivateKey`, `ApiKey`, `Password`) are never returned in plaintext.                         |
-| `avatar-validation-parity`   | `#928` / `#971` | Zero-debt         | Enforces that both Human (`UpdateTenantAgentAvatarTx`) and shared (`ValidAgentAvatarImage`) avatar upload paths route through `NormalizeUploadedAgentAvatarImage` with strict PNG/JPEG/WebP container validation and full pixel decoding (no raw WebP passthrough). |
+| Guard ID                         | Incident Class  | Mode              | What It Enforces                                                                                                                                                                                                                                                                         |
+| -------------------------------- | --------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon-polling-spawns`          | `#922`          | Monotonic ceiling | Caps `exec.Command*` and `runCommandBounded()` call sites inside resident polling packages (`internal/telemetry`, `internal/computemesh`, `internal/daemon`, `internal/lookaroundprobe`).                                                                                                |
+| `daemon-bin-ps`                  | `#782`          | Monotonic ceiling | Blocks new bare `"/bin/ps"` invocations in `apps/computer/local-daemon/internal/` to prevent setuid sandbox `EPERM` crashes on macOS.                                                                                                                                                    |
+| `daemon-spawn-allowlist`         | `#951`          | Monotonic ceiling | Caps `frozenSpawnAllowlist` entries in `internal/process/spawn_layout_test.go` so new subprocesses use `internal/process` helpers (`HideWindow` / Job Object).                                                                                                                           |
+| `agent-api-secret-isolation`     | `#931` / `#971` | Zero-debt         | Scans every handler registered in `routes_agent_api.go` and Agent response builders to ensure sensitive fields (`Secret`, `IngestPath`, `AccessToken`, `RefreshToken`, `PrivateKey`, `ApiKey`, `Password`) are never returned in plaintext.                                              |
+| `avatar-validation-parity`       | `#928` / `#971` | Zero-debt         | Enforces that both Human (`UpdateTenantAgentAvatarTx`) and shared (`ValidAgentAvatarImage`) avatar upload paths route through `NormalizeUploadedAgentAvatarImage` with strict PNG/JPEG/WebP container validation and full pixel decoding (no raw WebP passthrough).                      |
+| `runtime-status-event-db-parity` | `#943`          | Monotonic subset  | Ensures every `event_type` accepted by `normalizeOfferedPresentationEvent()` in `apps/teamhub/internal/agentruntimestate/status.go` is allowed in the latest Up-migration definitions of both `agent_runtime_status_events_metadata_check` and `agent_runtime_status_events_type_check`. |
+| `daemon-darwin-malloc-guard`     | `#922` / `#976` | Zero-debt         | Ensures darwin resident `linger-computer-daemon` startup keeps the `MallocStackLogging=0` / `MallocDebugReport=none` re-exec and cleanup guard wired in `closeInheritedFDs()`.                                                                                                           |
+| `tear-model-inventory`           | `#1058`         | Monotonic floor   | Recursively discovers all `*.tear.ts` / `*.tear.tsx` / `*.system.ts` models (fixing `tear test` depth >= 5 blind spots), enforces `count >= 19`, and provides a scorecard-compatible `--formal-out` runner.                                                                              |
 
 ## Local Execution
 
@@ -28,6 +31,10 @@ node evolution/guards/anti-regression-ratchet.mjs
 # Run JSON output for automation / ratchet-down checks
 node evolution/guards/anti-regression-ratchet.mjs --json
 
-# Run full test suite (live repo checks + synthetic regression-catch fixtures)
-node --test evolution/guards/anti-regression-ratchet.test.mjs
+# List all recursively discovered Tear models or emit collect-scorecard --formal JSON
+node evolution/guards/run-tear-suite.mjs --list --json
+node evolution/guards/run-tear-suite.mjs --runs 200 --formal-out /tmp/formal-summary.json
+
+# Run full test suites (live repo checks + synthetic regression-catch fixtures)
+node --test evolution/guards/anti-regression-ratchet.test.mjs evolution/guards/run-tear-suite.test.mjs
 ```

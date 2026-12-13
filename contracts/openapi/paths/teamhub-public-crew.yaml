@@ -1,0 +1,421 @@
+crewOverview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Crew]
+    operationId: getCrewOverview
+    summary: Read the caller's private crew groups, scenarios, preferences, active suggestion, and recent undoable revisions.
+    responses:
+      "200":
+        description: Authoritative private crew state shared by Another Me private chat and My Helpers.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewOverview"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+crewDiagnose:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: diagnoseCrew
+    summary: Run an evidence-backed Another Me crew diagnosis without mutating active crew groups or scenarios.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseRequest"
+    responses:
+      "200":
+        description: Structured, evidence-verified diagnosis proposal, no-change verdict, or single clarifying question.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+crewDryRun:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: dryRunCrewPlan
+    summary: Rehearse one sample request against current vs previewed crew operations without dispatching any task.
+    description: >-
+      Validates suggestion freshness, parent-operation dependencies, focus_areas boundaries,
+      direct_report recipients, and active helper status identically to apply. Returns 409 with
+      CREW_SUGGESTION_STALE, CREW_SUGGESTION_EXPIRED, CREW_HELPER_ARCHIVED, or CREW_HELPER_UNAVAILABLE
+      when the suggestion cannot be rehearsed against live state.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewDryRunRequest"
+    responses:
+      "200":
+        description: Read-only before/after routing rehearsal with dispatched guaranteed false.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDryRunResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+crewSuggestionApply:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: suggestionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: applyCrewSuggestion
+    summary: Apply a human-confirmed subset of crew operations under optimistic concurrency and idempotency.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewApplyRequest"
+    responses:
+      "200":
+        description: Selected crew changes committed with an undoable revision snapshot.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewApplyResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+crewSuggestionAction:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: suggestionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: actOnCrewSuggestion
+    summary: Snooze, permanently dismiss, or reopen a crew suggestion while updating low-interruption preferences.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewSuggestionActionRequest"
+    responses:
+      "200":
+        description: Updated suggestion state and preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewSuggestionActionResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+crewRevisionUndo:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: revisionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: undoCrewRevision
+    summary: Restore the pre-apply crew groups and scenarios for a revision without overwriting later edits.
+    description: >-
+      Replays with the original Idempotency-Key return 200 with Idempotent-Replay: true.
+      Returns 409 with CREW_VERSION_CONFLICT, CREW_UNDO_CONFLICT (including when an active
+      scenario still references a group to be deleted or undo would restore an archived helper),
+      CREW_REVISION_ALREADY_UNDONE (when retried with a new Idempotency-Key), or
+      IDEMPOTENCY_KEY_REUSED.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewUndoRequest"
+    responses:
+      "200":
+        description: Revision undone and prior routing restored for new tasks.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewUndoResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+crewRevisionReview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: revisionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Crew]
+    operationId: getCrewRevisionReview
+    summary: Read real before/after comparable task metrics and recorded feedback for an applied crew revision.
+    responses:
+      "200":
+        description: Authoritative retrospective comparison for the revision.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewRevisionReview"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+crewRevisionFeedback:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: revisionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: submitCrewRevisionFeedback
+    summary: Record explicit user feedback on an applied crew revision to guide future diagnoses.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewFeedbackRequest"
+    responses:
+      "200":
+        description: Feedback recorded and preferences updated.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewFeedbackResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+crewPreferences:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Crew]
+    operationId: updateCrewPreferences
+    summary: Update proactive crew suggestion opt-in, snooze window, and template preferences.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewPreferencesUpdateRequest"
+    responses:
+      "200":
+        description: Updated crew preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewPreferences"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+crewScenarioDispatch:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: scenarioId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: dispatchCrewScenarioTask
+    summary: Launch a new task following a confirmed active crew scenario's entry Helper and role plan.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewScenarioDispatchRequest"
+    responses:
+      "200":
+        description: New task created and routed according to the live confirmed crew scenario.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewScenarioDispatchResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+crewObservationOutcome:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: observationId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: recordCrewTaskObservationOutcome
+    summary: Record structured outcome counters for a crew task observation used in retrospective comparisons.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewTaskObservationOutcomeRequest"
+    responses:
+      "200":
+        description: Observation outcome recorded.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewTaskObservationOutcomeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
