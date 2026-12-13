@@ -1,0 +1,603 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { LiveCenterAutomationsSection } from "./live-center-automations";
+import { LiveCenterPanel } from "./live-center-panel";
+
+function teamHubErrorResponse(
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return new Response(JSON.stringify({ error: { code, message } }), {
+    headers: { "Content-Type": "application/json" },
+    status,
+  });
+}
+
+function makeRoom(
+  tenantId: string,
+  ownerActor: TeamHubRoomListItem["created_by"],
+  id: string,
+  agentName: string,
+  agentId: string,
+): TeamHubRoomListItem {
+  return {
+    created_at: "2026-12-01T00:00:00Z",
+    created_by: ownerActor,
+    direct_peer: {
+      display_name: agentName,
+      id: agentId,
+      kind: "agent",
+      tenant_id: tenantId,
+    },
+    id,
+    kind: "direct",
+    latest_room_seq: 5,
+    name: agentName,
+    read_through_room_seq: 5,
+    tenant_id: tenantId,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    updated_at: "2026-12-12T10:00:00Z",
+  };
+}
+
+function makeRoutine(
+  tenantId: string,
+  ownerActorId: string,
+  overrides: Partial<TeamHubRoutine> & { id: string; room_id: string },
+): TeamHubRoutine {
+  return {
+    cadence: { hour: 9, kind: "daily", minute: 0, timezone: "UTC" },
+    created_at: "2026-12-01T00:00:00Z",
+    created_by_actor_id: ownerActorId,
+    enabled: true,
+    instruction: "Summarize daily PR status",
+    name: "Morning PR digest",
+    next_run_at: "2026-12-13T09:00:00Z",
+    revision: 3,
+    tenant_id: tenantId,
+    updated_at: "2026-12-12T00:00:00Z",
+    ...overrides,
+  } as TeamHubRoutine;
+}
+
+describe("LiveCenterAutomationsSection", () => {
+  beforeEach(() => {
+    clearToasts();
+  });
+
+  afterEach(async () => {
+    clearToasts();
+    await setLanguage("en");
+  });
+
+  it("survives Go JSON null routine fields (name, instruction, cadence, items) with localized Automation fallback", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const roomA = makeRoom(tenantId, owner, "room-a", "Codex", "actor-codex");
+    const roomB = makeRoom(tenantId, owner, "room-b", "Atlas", "actor-atlas");
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", ({ params }) => {
+      if (params.roomId === "room-b") {
+        return {
+          items: null,
+          page: { has_more: false },
+        };
+      }
+      return {
+        items: [
+          null,
+          {
+            ...makeRoutine(tenantId, owner.id, {
+              id: "rt-null-cadence",
+              name: "Ignored null cadence",
+              room_id: "room-a",
+            }),
+            cadence: null,
+          },
+          {
+            ...makeRoutine(tenantId, owner.id, {
+              id: "rt-empty-cadence-kind",
+              name: "Ignored empty cadence kind",
+              room_id: "room-a",
+            }),
+            cadence: { kind: "" },
+          },
+          {
+            ...makeRoutine(tenantId, owner.id, {
+              id: "rt-null-name",
+              instruction: "Check staging health\nSecond line",
+              room_id: "room-a",
+            }),
+            name: null,
+          },
+          {
+            ...makeRoutine(tenantId, owner.id, {
+              id: "rt-empty-all",
+              room_id: "room-a",
+            }),
+            instruction: null,
+            name: null,
+          },
+        ],
+        page: { has_more: false },
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={[roomA, roomB]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Check staging health")).toBeVisible();
+    expect(screen.getByText("Untitled automation")).toBeVisible();
+    expect(screen.queryByText("Ignored null cadence")).toBeNull();
+    expect(screen.queryByText("Ignored empty cadence kind")).toBeNull();
+
+    await setLanguage("zh-CN");
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={[roomA, roomB]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByText(zhCN.actionCenter.untitledAutomation),
+    ).toBeVisible();
+  });
+
+  it("isolates per-routine locks so toggling Routine B while Routine A is in flight never unlocks Routine A or emits duplicate PATCH/POST", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(
+      tenantId,
+      owner,
+      "room-codex",
+      "Codex",
+      "actor-codex",
+    );
+
+    const routinesById = new Map<string, TeamHubRoutine>([
+      [
+        "rt-a",
+        makeRoutine(tenantId, owner.id, {
+          id: "rt-a",
+          name: "Morning digest",
+          revision: 3,
+          room_id: "room-codex",
+        }),
+      ],
+      [
+        "rt-b",
+        makeRoutine(tenantId, owner.id, {
+          id: "rt-b",
+          name: "Evening digest",
+          revision: 5,
+          room_id: "room-codex",
+        }),
+      ],
+    ]);
+
+    const patchCalls: Array<{ expectedRevision: unknown; routineId: string }> =
+      [];
+    const runCalls: string[] = [];
+    const patchResolvers = new Map<string, () => void>();
+    const runResolvers = new Map<string, () => void>();
+
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [...routinesById.values()],
+        page: { has_more: false },
+      }))
+      .on("PATCH", "/v0/routines/{routineId}", ({ body, params }) => {
+        const routineId = params.routineId!;
+        const payload = body as {
+          enabled?: boolean;
+          expected_revision?: number;
+        };
+        patchCalls.push({
+          expectedRevision: payload.expected_revision,
+          routineId,
+        });
+        return new Promise<TeamHubRoutine>((resolve) => {
+          patchResolvers.set(routineId, () => {
+            const current = routinesById.get(routineId)!;
+            const updated: TeamHubRoutine = {
+              ...current,
+              enabled: payload.enabled ?? current.enabled,
+              revision: current.revision + 1,
+            };
+            routinesById.set(routineId, updated);
+            resolve(updated);
+          });
+        });
+      })
+      .on("POST", "/v0/routines/{routineId}/run", ({ params }) => {
+        const routineId = params.routineId!;
+        runCalls.push(routineId);
+        return new Promise<TeamHubRoutine>((resolve) => {
+          runResolvers.set(routineId, () => {
+            resolve(routinesById.get(routineId)!);
+          });
+        });
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={[room]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const rowA = await screen.findByTestId("live-center-routine-rt-a");
+    const rowB = screen.getByTestId("live-center-routine-rt-b");
+    const pauseA = within(rowA).getByRole("button", { name: "Pause" });
+    const pauseB = within(rowB).getByRole("button", { name: "Pause" });
+    const runA = within(rowA).getByRole("button", { name: "Run now" });
+
+    // Start toggling Routine A -> Routine A locks, Routine B remains interactive.
+    fireEvent.click(pauseA);
+    await waitFor(() => expect(pauseA).toBeDisabled());
+    expect(runA).toBeDisabled();
+    expect(pauseB).not.toBeDisabled();
+
+    // Toggle Routine B while Routine A is in flight -> Routine A MUST stay disabled.
+    fireEvent.click(pauseB);
+    await waitFor(() => expect(pauseB).toBeDisabled());
+    expect(pauseA).toBeDisabled();
+    expect(runA).toBeDisabled();
+
+    // Re-clicking Routine A while in flight cannot emit a duplicate PATCH with stale revision.
+    fireEvent.click(pauseA);
+    fireEvent.click(runA);
+    expect(patchCalls.filter((call) => call.routineId === "rt-a")).toHaveLength(
+      1,
+    );
+    expect(runCalls).toHaveLength(0);
+
+    // Settling Routine B first unlocks Routine B while keeping Routine A locked.
+    patchResolvers.get("rt-b")?.();
+    await waitFor(() =>
+      expect(
+        within(rowB).getByRole("button", { name: "Resume" }),
+      ).not.toBeDisabled(),
+    );
+    expect(pauseA).toBeDisabled();
+
+    // Settling Routine A finally unlocks Routine A with exactly one PATCH sent.
+    patchResolvers.get("rt-a")?.();
+    await waitFor(() =>
+      expect(
+        within(rowA).getByRole("button", { name: "Resume" }),
+      ).not.toBeDisabled(),
+    );
+    expect(patchCalls.filter((call) => call.routineId === "rt-a")).toHaveLength(
+      1,
+    );
+
+    // Re-enable Routine B and test Run now synchronous double-click guard.
+    const resumeB = within(rowB).getByRole("button", { name: "Resume" });
+    fireEvent.click(resumeB);
+    await waitFor(() => expect(patchResolvers.has("rt-b")).toBe(true));
+    patchResolvers.get("rt-b")?.();
+    const runB = await within(rowB).findByRole("button", { name: "Run now" });
+    fireEvent.click(runB);
+    fireEvent.click(runB);
+    await waitFor(() => expect(runB).toBeDisabled());
+    expect(runCalls.filter((id) => id === "rt-b")).toHaveLength(1);
+    runResolvers.get("rt-b")?.();
+    await waitFor(() => expect(runB).not.toBeDisabled());
+  });
+
+  it("surfaces danger toasts and invalidates routine cache on HTTP 500 and HTTP 409 failures", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(
+      tenantId,
+      owner,
+      "room-codex",
+      "Codex",
+      "actor-codex",
+    );
+
+    let fetchCount = 0;
+    let patchAttempt = 0;
+
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/routines", () => {
+        fetchCount += 1;
+        return {
+          items: [
+            makeRoutine(tenantId, owner.id, {
+              id: "rt-err",
+              name: "Health check",
+              revision: fetchCount,
+              room_id: "room-codex",
+            }),
+          ],
+          page: { has_more: false },
+        };
+      })
+      .on("PATCH", "/v0/routines/{routineId}", () => {
+        patchAttempt += 1;
+        return patchAttempt === 1
+          ? teamHubErrorResponse(500, "INTERNAL_ERROR", "Database unavailable")
+          : teamHubErrorResponse(
+              409,
+              "CONFLICT",
+              "Revision mismatch, refresh and retry",
+            );
+      })
+      .on("POST", "/v0/routines/{routineId}/run", () =>
+        teamHubErrorResponse(500, "INTERNAL_ERROR", "Runner unavailable"),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={[room]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const row = await screen.findByTestId("live-center-routine-rt-err");
+    const pauseBtn = within(row).getByRole("button", { name: "Pause" });
+    const runBtn = within(row).getByRole("button", { name: "Run now" });
+    const initialFetches = fetchCount;
+
+    // HTTP 500 on PATCH surfaces a danger toast and triggers cache refresh.
+    fireEvent.click(pauseBtn);
+    await waitFor(() =>
+      expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+        true,
+      ),
+    );
+    await waitFor(() => expect(fetchCount).toBeGreaterThan(initialFetches));
+    expect(pauseBtn).not.toBeDisabled();
+
+    // HTTP 409 on PATCH surfaces the conflict danger toast and refreshes revision.
+    clearToasts();
+    const fetchesBeforeConflict = fetchCount;
+    fireEvent.click(pauseBtn);
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.tone === "danger" &&
+            toast.message.includes("Revision mismatch, refresh and retry"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(fetchCount).toBeGreaterThan(fetchesBeforeConflict),
+    );
+    expect(pauseBtn).not.toBeDisabled();
+
+    // HTTP 500 on POST /run surfaces a danger toast and unlocks the button.
+    clearToasts();
+    fireEvent.click(runBtn);
+    await waitFor(() =>
+      expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+        true,
+      ),
+    );
+    expect(runBtn).not.toBeDisabled();
+  });
+
+  it("keeps header subtitle, Live tab badge, and filter popover In progress count 1:1 with overlapping running tasks", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const room = makeRoom(
+      tenantId,
+      owner,
+      "room-codex",
+      "Codex",
+      "actor-codex",
+    );
+
+    const workItems: TeamHubWorkItem[] = [
+      {
+        assignees: [
+          {
+            actor: codexActor,
+            assigned_at: "2026-12-12T09:00:00Z",
+            assigned_by: owner,
+          },
+        ],
+        created_at: "2026-12-12T09:00:00Z",
+        created_by: owner,
+        description: "",
+        explicit_access_grants: [],
+        external_links: [],
+        id: "wi-overlap-1",
+        kind: "task",
+        number: 51,
+        origin_room_id: "room-codex",
+        origin_room_name: "Codex",
+        priority: "high",
+        referenced_actors: [],
+        state: "in_progress",
+        tenant_id: tenantId,
+        title: "Overlapping task item",
+        updated_at: "2026-12-12T11:30:00Z",
+        updated_by: codexActor,
+        version: 1,
+      },
+      {
+        assignees: [
+          {
+            actor: codexActor,
+            assigned_at: "2026-12-12T09:00:00Z",
+            assigned_by: owner,
+          },
+        ],
+        created_at: "2026-12-12T09:00:00Z",
+        created_by: owner,
+        description: "",
+        explicit_access_grants: [],
+        external_links: [],
+        id: "wi-plain-2",
+        kind: "task",
+        number: 52,
+        origin_room_id: "room-codex",
+        origin_room_name: "Codex",
+        priority: "medium",
+        referenced_actors: [],
+        state: "in_progress",
+        tenant_id: tenantId,
+        title: "Second in-progress item",
+        updated_at: "2026-12-12T11:20:00Z",
+        updated_by: codexActor,
+        version: 1,
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: workItems,
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={owner.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[room]}
+              runningRoomIds={["room-codex"]}
+              runningTasks={[
+                {
+                  assignee_agent_id: "actor-codex",
+                  assignee_name: "Codex",
+                  origin_room_id: "room-codex",
+                  started_at: "2026-12-12T11:50:00Z",
+                  status: "running",
+                  task_id: "task-overlap-1",
+                  title: "Overlapping task item",
+                  work_item_id: "wi-overlap-1",
+                },
+              ]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Wait for work items to load and verify header subtitle shows 2 (not 3).
+    expect(
+      await screen.findByText("2 active across your Agents"),
+    ).toBeVisible();
+
+    // Live tab badge shows 2.
+    const liveTab = screen.getByTestId("live-center-tab-live");
+    expect(liveTab).toHaveTextContent("Live2");
+
+    // Filter popover "In progress" row also shows 2 (1:1 match).
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    const popover = screen.getByTestId("live-center-filter-popover");
+    const inProgressBtn = within(popover).getByRole("button", {
+      name: /In progress/,
+    });
+    expect(inProgressBtn).toHaveTextContent("In progress2");
+  });
+});

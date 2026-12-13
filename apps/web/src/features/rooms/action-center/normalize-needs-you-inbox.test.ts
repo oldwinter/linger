@@ -43,7 +43,19 @@ describe("normalizeNeedsYouInbox", () => {
   it("drops null or malformed entries inside array fields while keeping valid objects", () => {
     const normalized = normalizeNeedsYouInbox({
       counts: { needs_you: 2, snoozed: 1, waiting: 1 },
-      decisions: [null, { decision_id: "dec-1", snoozed: false }],
+      decisions: [
+        null,
+        { card: null, decision_id: "dec-null-card", snoozed: false },
+        {
+          card: {
+            requester: null,
+            status: "pending",
+            title: "Approve release",
+          },
+          decision_id: "dec-1",
+          snoozed: false,
+        },
+      ],
       due_tracking_items: [
         null,
         { content: "Missing id" },
@@ -64,14 +76,84 @@ describe("normalizeNeedsYouInbox", () => {
       waiting_work_items: [
         null,
         { snoozed: false },
-        { snoozed: false, work_item: { id: "wi-1" } },
+        {
+          pending_decision_ids: null,
+          snoozed: false,
+          work_item: { assignees: null, id: "wi-1" },
+        },
       ],
     });
     expect(normalized.counts).toEqual({ needs_you: 2, snoozed: 1, waiting: 1 });
     expect(normalized.decisions).toHaveLength(1);
+    expect(normalized.decisions[0]!.decision_id).toBe("dec-1");
+    expect(normalized.decisions[0]!.card.requester).toEqual({
+      display_name: "",
+      id: "",
+      kind: "human",
+    });
     expect(normalized.due_tracking_items).toHaveLength(1);
     expect(normalized.herdr_terminals).toHaveLength(1);
     expect(normalized.waiting_work_items).toHaveLength(1);
+    expect(normalized.waiting_work_items[0]!.pending_decision_ids).toEqual([]);
+    expect(normalized.waiting_work_items[0]!.work_item.assignees).toEqual([]);
     expect(normalized.generated_at).toBe("2026-12-06T12:00:00Z");
+    expect(normalizeNeedsYouInbox(normalized)).toEqual(normalized);
+  });
+
+  it("normalizes Go JSON null slices and nested null fields in decisions, waiting items, and due tracking items", () => {
+    const normalized = normalizeNeedsYouInbox({
+      counts: { needs_you: 1, snoozed: 0, waiting: 1 },
+      decisions: [
+        {
+          card: {
+            requester: { display_name: null, id: null, kind: "agent" },
+            status: null,
+            title: null,
+          },
+          decision_id: "dec-null-fields",
+          room_id: null,
+          room_name: null,
+          snoozed: null,
+        },
+      ],
+      due_tracking_items: [
+        {
+          content: null,
+          id: "ti-1",
+          snoozed: null,
+          source_ref: null,
+        },
+      ],
+      generated_at: "2026-12-12T12:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [
+        {
+          needs_approval: null,
+          pending_decision_ids: [null, "", "dec-valid", 42],
+          snoozed: null,
+          work_item: { assignees: null, id: "wi-go-null" },
+        },
+      ],
+    });
+
+    expect(normalized.decisions[0]!.card).toMatchObject({
+      requester: { display_name: "", id: "", kind: "agent" },
+      status: "",
+      title: "",
+    });
+    expect(normalized.decisions[0]!.room_id).toBe("");
+    expect(normalized.decisions[0]!.room_name).toBe("");
+    expect(normalized.decisions[0]!.snoozed).toBe(false);
+    expect(normalized.waiting_work_items[0]!.pending_decision_ids).toEqual([
+      "dec-valid",
+    ]);
+    expect(normalized.waiting_work_items[0]!.needs_approval).toBe(false);
+    expect(normalized.due_tracking_items![0]).toMatchObject({
+      content: "",
+      id: "ti-1",
+      snoozed: false,
+      source_ref: "",
+    });
+    expect(normalizeNeedsYouInbox(normalized)).toEqual(normalized);
   });
 });

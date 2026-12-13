@@ -470,7 +470,11 @@
       "other": "{count} 条提及"
     },
     "unsnooze": "取消暂缓",
+    "untitledAutomation": "未命名自动化",
+    "untitledSuggestion": "未命名建议",
+    "upNextActionFailed": "无法更新该建议。",
     "upNextEmpty": "当前暂无主动建议。",
+    "upNextLookFailed": "无法启动巡检。",
     "viewAll": "全部",
     "viewLive": "进行中",
     "viewNeedsYou": "待你处理",

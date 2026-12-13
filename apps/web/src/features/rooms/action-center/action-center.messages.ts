@@ -167,6 +167,10 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   automationsSectionTitle: "Automations & Waits",
   automationsEmpty:
     "Scheduled Automations and active waits across your Agents will appear here.",
+  untitledAutomation: "Untitled automation",
+  untitledSuggestion: "Untitled suggestion",
+  upNextActionFailed: "Could not update suggestion.",
+  upNextLookFailed: "Could not start sweep.",
   upNextEmpty: "No proactive suggestions right now.",
   dueTrackingTitle: "Due follow-ups",
   trackingKindTodo: "To-do",
