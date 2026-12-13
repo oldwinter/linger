@@ -29,40 +29,42 @@ function safeString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function normalizeDecisionItem(
-  item: unknown,
-): TeamHubNeedsYouDecisionItem | null {
-  if (
-    !isRecord(item) ||
-    typeof item.decision_id !== "string" ||
-    !isRecord(item.card)
-  ) {
-    return null;
-  }
-  const rawCard = item.card;
+function normalizeDecisionCard(rawCard: Record<string, unknown>) {
   const rawRequester = isRecord(rawCard.requester)
     ? rawCard.requester
     : undefined;
-  const requester = {
-    ...(rawRequester ?? {}),
-    display_name: safeString(rawRequester?.display_name),
-    id: safeString(rawRequester?.id),
-    kind:
-      rawRequester?.kind === "agent" ? ("agent" as const) : ("human" as const),
-  };
-  const card = {
+  return {
     ...rawCard,
-    requester,
+    requester: {
+      ...(rawRequester ?? {}),
+      display_name: safeString(rawRequester?.display_name),
+      id: safeString(rawRequester?.id),
+      kind:
+        rawRequester?.kind === "agent"
+          ? ("agent" as const)
+          : ("human" as const),
+    },
     status: safeString(rawCard.status),
     title: safeString(rawCard.title),
   };
-  return {
-    ...(item as unknown as TeamHubNeedsYouDecisionItem),
-    card: card as unknown as TeamHubNeedsYouDecisionItem["card"],
+}
+
+function normalizeDecisionItem(
+  item: unknown,
+): TeamHubNeedsYouDecisionItem | null {
+  if (!isRecord(item)) return null;
+  const normalized: Record<string, unknown> = {
+    ...item,
     room_id: safeString(item.room_id),
     room_name: safeString(item.room_name),
     snoozed: Boolean(item.snoozed),
   };
+  if (isRecord(item.card)) {
+    normalized.card = normalizeDecisionCard(item.card);
+  } else if ("card" in normalized) {
+    delete normalized.card;
+  }
+  return normalized as unknown as TeamHubNeedsYouDecisionItem;
 }
 
 function normalizeWaitingWorkItem(

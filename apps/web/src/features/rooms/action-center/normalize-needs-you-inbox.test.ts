@@ -84,9 +84,11 @@ describe("normalizeNeedsYouInbox", () => {
       ],
     });
     expect(normalized.counts).toEqual({ needs_you: 2, snoozed: 1, waiting: 1 });
-    expect(normalized.decisions).toHaveLength(1);
-    expect(normalized.decisions[0]!.decision_id).toBe("dec-1");
-    expect(normalized.decisions[0]!.card.requester).toEqual({
+    expect(normalized.decisions).toHaveLength(2);
+    expect(normalized.decisions[0]!.decision_id).toBe("dec-null-card");
+    expect(normalized.decisions[0]!.card).toBeUndefined();
+    expect(normalized.decisions[1]!.decision_id).toBe("dec-1");
+    expect(normalized.decisions[1]!.card.requester).toEqual({
       display_name: "",
       id: "",
       kind: "human",
