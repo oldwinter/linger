@@ -108,6 +108,14 @@ data class SettingsPushUiState(
     val data: SettingsPushStateDto = SettingsPushStateDto(),
 )
 
+data class SettingsCompanionUiState(
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val probingLan: Boolean = false,
+    val error: String? = null,
+    val data: SettingsCompanionStatusDto = SettingsCompanionStatusDto(),
+)
+
 data class SettingsDepthUiState(
     val rules: SettingsRulesState = SettingsRulesState(),
     val profile: SettingsProfileState = SettingsProfileState(),
@@ -115,6 +123,7 @@ data class SettingsDepthUiState(
     val edge: SettingsEdgeState = SettingsEdgeState(),
     val privacy: SettingsPrivacyState = SettingsPrivacyState(),
     val push: SettingsPushUiState = SettingsPushUiState(),
+    val companion: SettingsCompanionUiState = SettingsCompanionUiState(),
 )
 
 /**
@@ -139,6 +148,7 @@ class SettingsDepthController(
     private val edgeGen = AtomicLong(0L)
     private val privacyGen = AtomicLong(0L)
     private val pushGen = AtomicLong(0L)
+    private val companionGen = AtomicLong(0L)
 
     // --- 1. Proactive Rules ---
 
@@ -1248,6 +1258,95 @@ class SettingsDepthController(
                     loading = false,
                     loaded = true,
                     busy = false,
+                    error = null,
+                    data = decoded,
+                ),
+            )
+        }
+    }
+
+    // --- 7. Companion Sync, Entitlement & Route Diagnostics (Read-Only) ---
+
+    fun loadCompanionStatus() {
+        if (!gateway.isActive) {
+            _state.update {
+                it.copy(
+                    companion = it.companion.copy(
+                        loading = false,
+                        loaded = true,
+                        error = null,
+                        data = previewSettingsCompanionStatusDto(),
+                    ),
+                )
+            }
+            return
+        }
+        val gen = companionGen.incrementAndGet()
+        _state.update { it.copy(companion = it.companion.copy(loading = true, error = null)) }
+        scope.launch(ioDispatcher) {
+            val resp = gateway.dispatch("settings.companion.status", null)
+            withContext(mainDispatcher) {
+                if (companionGen.get() != gen) return@withContext
+                applyCompanionStatusResponse(resp, fallbackError = "Failed to load Companion status")
+            }
+        }
+    }
+
+    fun tryLanUpgrade(
+        upgradedToastFormatter: (Int) -> String = { ms -> "Upgraded to LAN Direct ($ms ms)" },
+        notAvailableToast: String = "",
+    ) {
+        if (!gateway.isActive || _state.value.companion.probingLan) return
+        val gen = companionGen.incrementAndGet()
+        _state.update { it.copy(companion = it.companion.copy(probingLan = true, error = null)) }
+        scope.launch(ioDispatcher) {
+            val upgradeResp = gateway.dispatch("host.tryLanUpgrade", null)
+            val statusResp = gateway.dispatch("settings.companion.status", null)
+            withContext(mainDispatcher) {
+                if (companionGen.get() != gen) return@withContext
+                if (statusResp.ok) {
+                    applyCompanionStatusResponse(statusResp, fallbackError = "")
+                }
+                val result = decodeTryLanUpgradeResult(upgradeResp.data)
+                _state.update { it.copy(companion = it.companion.copy(probingLan = false)) }
+                if (!upgradeResp.ok) {
+                    val err = upgradeResp.message?.takeIf { it.isNotBlank() } ?: "LAN probe failed"
+                    _state.update { it.copy(companion = it.companion.copy(error = err)) }
+                } else if (result?.upgraded == true) {
+                    val ms = result.routeDiagnostics.rttMs.toInt().coerceAtLeast(0)
+                    onShowToast(upgradedToastFormatter(ms), false)
+                } else if (notAvailableToast.isNotBlank()) {
+                    onShowToast(notAvailableToast, false)
+                }
+                onRefreshSettingsScope()
+            }
+        }
+    }
+
+    private fun applyCompanionStatusResponse(resp: ActionResponseDto, fallbackError: String) {
+        if (!resp.ok) {
+            val err = resp.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            _state.update {
+                it.copy(
+                    companion = it.companion.copy(
+                        loading = false,
+                        loaded = true,
+                        probingLan = false,
+                        error = err,
+                    ),
+                )
+            }
+            return
+        }
+        val decoded = resp.data?.let {
+            runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsCompanionStatusDto>(it) }.getOrNull()
+        } ?: SettingsCompanionStatusDto()
+        _state.update {
+            it.copy(
+                companion = it.companion.copy(
+                    loading = false,
+                    loaded = true,
+                    probingLan = false,
                     error = null,
                     data = decoded,
                 ),

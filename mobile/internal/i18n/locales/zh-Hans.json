@@ -2775,5 +2775,17 @@
   "privacy.task_kind.tool_review": "工具权限审核",
   "privacy.task_kind.interactive_chat": "实时对话",
   "privacy.task_kind.deep_coding": "深度编码",
-  "privacy.task_kind.task_delegation": "长任务委派"
+  "privacy.task_kind.task_delegation": "长任务委派",
+  "state.diag.route_transparency": "路由透明诊断：层级={tier} 中继主机={relay_host} 静态公钥固定={static_pin} SPKI固定={spki_pin} 端到端加密={e2ee}",
+  "route.tier.lan_direct": "LAN 直连",
+  "route.tier.tailscale": "Tailscale",
+  "route.tier.e2ee_relay": "E2EE 中继",
+  "route.e2ee_locked": "端到端加密",
+  "route.try_lan_upgrade": "检测局域网直连",
+  "route.lan_upgraded": "已自动升级为 LAN 直连（{rtt} ms）",
+  "companion.status.title": "Companion 同步与权益",
+  "companion.status.plan": "当前方案",
+  "companion.status.last_synced": "最近同步时间",
+  "companion.status.cloud_snapshots": "云端快照数",
+  "companion.status.route_diagnostics": "中继路由诊断"
 }

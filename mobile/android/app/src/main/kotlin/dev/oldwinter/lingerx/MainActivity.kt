@@ -84,6 +84,7 @@ import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
 import dev.oldwinter.lingerx.core.openHelpers
+import dev.oldwinter.lingerx.core.tryLanUpgrade
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
@@ -1329,6 +1330,19 @@ private fun RenderConnectDestination(
         pinProbeBusy = state.pinProbeBusy,
         cameraPermissionGranted = cameraGranted,
         isActiveDestination = state.route is AppRoute.Connect,
+        activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
+        phase = state.core.phase,
+        online = state.core.online,
+        routeDiagnostics = state.core.routeDiagnostics ?: state.settingsScope.routeDiagnostics,
+        activeRouteTier = state.core.activeRouteTier,
+        activeVia = state.core.activeVia,
+        activeEndpoint = state.core.activeEndpoint,
+        rttMs = state.core.rttMs,
+        relayEncrypted = state.core.relayEncrypted,
+        relayHost = state.core.relayHost,
+        staticPublicKeyPinned = state.core.staticPublicKeyPinned,
+        spkiPinned = state.core.spkiPinned,
+        onTryLanUpgrade = { viewModel.tryLanUpgrade() },
         onNavigateBack = { viewModel.navigateBack() },
         onClearError = { viewModel.clearBannerError() },
         onCancelRelayPairing = { viewModel.cancelRelayPairing() },

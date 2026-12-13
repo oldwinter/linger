@@ -10,11 +10,13 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/updater"
 )
@@ -128,38 +130,42 @@ type HostCallResponse struct {
 
 // CoreScopeDTO is the lightweight global status projection ("core" scope).
 type CoreScopeDTO struct {
-	DemoMode            bool                    `json:"demo_mode"`
-	ActiveTab           int                     `json:"active_tab"`
-	ActiveHost          *config.HostProfile     `json:"active_host,omitempty"`
-	Prefs               config.AppPreferences   `json:"prefs"`
-	ActiveLocale        string                  `json:"active_locale"`
-	SystemDark          bool                    `json:"system_dark"`
-	Phase               state.ConnectionPhase   `json:"phase"`
-	SSEState            realtime.StreamState    `json:"sse_state"`
-	Online              bool                    `json:"online"`
-	Suspended           bool                    `json:"suspended"`
-	BiometricLocked     bool                    `json:"biometric_locked"`
-	RTTMs               int                     `json:"rtt_ms"`
-	ActiveVia           string                  `json:"active_via,omitempty"`
-	ActiveRouteTier     string                  `json:"active_route_tier,omitempty"`
-	ActiveEndpoint      string                  `json:"active_endpoint,omitempty"`
-	RelayEncrypted      bool                    `json:"relay_encrypted"`
-	RelayPendingCode    string                  `json:"relay_pending_code,omitempty"`
-	TenantID            string                  `json:"tenant_id,omitempty"`
-	Identity            *api.CurrentIdentity    `json:"identity,omitempty"`
-	Tenants             []api.Tenant            `json:"tenants,omitempty"`
-	NeedsYouAvailable   bool                    `json:"needs_you_available"`
-	NeedsYouCounts      api.NeedsYouInboxCounts `json:"needs_you_counts"`
-	PendingDecisionCnt  int                     `json:"pending_decision_count"`
-	BlockedTerminalCnt  int                     `json:"blocked_terminal_count"`
-	UnreadRoomTotal     int64                   `json:"unread_room_total"`
-	OfflineViewingCache bool                    `json:"offline_viewing_cache"`
-	StatusMessage       string                  `json:"status_message,omitempty"`
-	TransientError      string                  `json:"transient_error,omitempty"`
-	PendingPairURI      string                  `json:"pending_pair_uri,omitempty"`
-	PendingDeepLink     string                  `json:"pending_deep_link,omitempty"`
-	LastHeartbeat       *time.Time              `json:"last_heartbeat,omitempty"`
-	ComposerReturnSends bool                    `json:"composer_return_sends"`
+	DemoMode              bool                             `json:"demo_mode"`
+	ActiveTab             int                              `json:"active_tab"`
+	ActiveHost            *config.HostProfile              `json:"active_host,omitempty"`
+	Prefs                 config.AppPreferences            `json:"prefs"`
+	ActiveLocale          string                           `json:"active_locale"`
+	SystemDark            bool                             `json:"system_dark"`
+	Phase                 state.ConnectionPhase            `json:"phase"`
+	SSEState              realtime.StreamState             `json:"sse_state"`
+	Online                bool                             `json:"online"`
+	Suspended             bool                             `json:"suspended"`
+	BiometricLocked       bool                             `json:"biometric_locked"`
+	RTTMs                 int                              `json:"rtt_ms"`
+	ActiveVia             string                           `json:"active_via,omitempty"`
+	ActiveRouteTier       string                           `json:"active_route_tier,omitempty"`
+	ActiveEndpoint        string                           `json:"active_endpoint,omitempty"`
+	RelayEncrypted        bool                             `json:"relay_encrypted"`
+	RelayHost             string                           `json:"relay_host,omitempty"`
+	StaticPublicKeyPinned bool                             `json:"static_public_key_pinned"`
+	SPKIPinned            bool                             `json:"spki_pinned"`
+	RouteDiagnostics      *relaytransport.RouteDiagnostics `json:"route_diagnostics,omitempty"`
+	RelayPendingCode      string                           `json:"relay_pending_code,omitempty"`
+	TenantID              string                           `json:"tenant_id,omitempty"`
+	Identity              *api.CurrentIdentity             `json:"identity,omitempty"`
+	Tenants               []api.Tenant                     `json:"tenants,omitempty"`
+	NeedsYouAvailable     bool                             `json:"needs_you_available"`
+	NeedsYouCounts        api.NeedsYouInboxCounts          `json:"needs_you_counts"`
+	PendingDecisionCnt    int                              `json:"pending_decision_count"`
+	BlockedTerminalCnt    int                              `json:"blocked_terminal_count"`
+	UnreadRoomTotal       int64                            `json:"unread_room_total"`
+	OfflineViewingCache   bool                             `json:"offline_viewing_cache"`
+	StatusMessage         string                           `json:"status_message,omitempty"`
+	TransientError        string                           `json:"transient_error,omitempty"`
+	PendingPairURI        string                           `json:"pending_pair_uri,omitempty"`
+	PendingDeepLink       string                           `json:"pending_deep_link,omitempty"`
+	LastHeartbeat         *time.Time                       `json:"last_heartbeat,omitempty"`
+	ComposerReturnSends   bool                             `json:"composer_return_sends"`
 }
 
 // PendingDecisionDTO mirrors state.PendingDecisionItem with stable snake_case JSON tags.
@@ -251,20 +257,22 @@ type HelpersScopeDTO struct {
 
 // SettingsScopeDTO is returned for scope "settings".
 type SettingsScopeDTO struct {
-	Prefs            config.AppPreferences        `json:"prefs"`
-	ActiveLocale     string                       `json:"active_locale"`
-	Hosts            []config.HostProfile         `json:"hosts"`
-	ActiveHost       *config.HostProfile          `json:"active_host,omitempty"`
-	CompanionStatus  *api.CompanionStatus         `json:"companion_status,omitempty"`
-	CompanionHealth  *api.CompanionHealth         `json:"companion_health,omitempty"`
-	CompanionDevices []api.CompanionDevice        `json:"companion_devices,omitempty"`
-	PushStatus       pushbridge.Status            `json:"push_status"`
-	EdgeStatus       edgemodel.EngineStatus       `json:"edge_status"`
-	CacheStats       cache.CacheStats             `json:"cache_stats"`
-	Update           updater.Snapshot             `json:"update"`
-	PendingHandoffs  int                          `json:"pending_handoffs"`
-	PendingQuickAsks int                          `json:"pending_quick_asks"`
-	LiveHandoff      *pushbridge.LiveHandoffState `json:"live_handoff,omitempty"`
+	Prefs                config.AppPreferences            `json:"prefs"`
+	ActiveLocale         string                           `json:"active_locale"`
+	Hosts                []config.HostProfile             `json:"hosts"`
+	ActiveHost           *config.HostProfile              `json:"active_host,omitempty"`
+	CompanionStatus      *api.CompanionStatus             `json:"companion_status,omitempty"`
+	CompanionCloudStatus *companion.ReadOnlySummary       `json:"companion_cloud_status,omitempty"`
+	CompanionHealth      *api.CompanionHealth             `json:"companion_health,omitempty"`
+	CompanionDevices     []api.CompanionDevice            `json:"companion_devices,omitempty"`
+	RouteDiagnostics     *relaytransport.RouteDiagnostics `json:"route_diagnostics,omitempty"`
+	PushStatus           pushbridge.Status                `json:"push_status"`
+	EdgeStatus           edgemodel.EngineStatus           `json:"edge_status"`
+	CacheStats           cache.CacheStats                 `json:"cache_stats"`
+	Update               updater.Snapshot                 `json:"update"`
+	PendingHandoffs      int                              `json:"pending_handoffs"`
+	PendingQuickAsks     int                              `json:"pending_quick_asks"`
+	LiveHandoff          *pushbridge.LiveHandoffState     `json:"live_handoff,omitempty"`
 }
 
 // DiscoveredHostDTO mirrors discovery.DiscoveredHost with stable snake_case JSON tags.
@@ -284,11 +292,12 @@ type DiscoveredHostDTO struct {
 
 // DiagnosticsScopeDTO is returned for scope "diagnostics".
 type DiagnosticsScopeDTO struct {
-	Text          string                  `json:"text"`
-	StreamCursors map[string]int64        `json:"stream_cursors,omitempty"`
-	HostProbes    map[string]HostProbeDTO `json:"host_probes,omitempty"`
-	CacheStats    cache.CacheStats        `json:"cache_stats"`
-	Discovered    []DiscoveredHostDTO     `json:"discovered,omitempty"`
+	Text             string                           `json:"text"`
+	StreamCursors    map[string]int64                 `json:"stream_cursors,omitempty"`
+	HostProbes       map[string]HostProbeDTO          `json:"host_probes,omitempty"`
+	CacheStats       cache.CacheStats                 `json:"cache_stats"`
+	Discovered       []DiscoveredHostDTO              `json:"discovered,omitempty"`
+	RouteDiagnostics *relaytransport.RouteDiagnostics `json:"route_diagnostics,omitempty"`
 }
 
 // HostProbeDTO mirrors state.HostProbeResult with snake_case tags.
@@ -336,11 +345,14 @@ type VoicePreparedSessionDTO struct {
 
 // QRDecodeResultDTO is returned by qr.decodeGray and qr.decodeImage.
 type QRDecodeResultDTO struct {
-	Found        bool   `json:"found"`
-	Text         string `json:"text,omitempty"`
-	IsPairingURI bool   `json:"is_pairing_uri"`
-	Mode         string `json:"mode,omitempty"` // "companion" | "relay" when IsPairingURI is true
-	Kind         string `json:"kind,omitempty"` // validated deeplink kind when recognized
-	HostName     string `json:"host_name,omitempty"`
-	Error        string `json:"error,omitempty"` // validation detail when a non-pairing QR is decoded
+	Found                 bool   `json:"found"`
+	Text                  string `json:"text,omitempty"`
+	IsPairingURI          bool   `json:"is_pairing_uri"`
+	Mode                  string `json:"mode,omitempty"` // "companion" | "relay" when IsPairingURI is true
+	Kind                  string `json:"kind,omitempty"` // validated deeplink kind when recognized
+	HostName              string `json:"host_name,omitempty"`
+	RelayCount            int    `json:"relay_count,omitempty"`
+	StaticPublicKeyPinned bool   `json:"static_public_key_pinned,omitempty"`
+	SPKIPinned            bool   `json:"spki_pinned,omitempty"`
+	Error                 string `json:"error,omitempty"` // validation detail when a non-pairing QR is decoded
 }

@@ -2,10 +2,13 @@ package dev.oldwinter.lingerx.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.util.Locale
 
 /** Sub-screens reachable from the Workspace & AI Settings card in MoreScreen. */
 enum class SettingsDetailSection {
+    COMPANION,
     RULES,
     PROFILE,
     INTEGRATIONS,
@@ -725,3 +728,143 @@ object PushTokenHelper {
         return "${trimmed.take(4)}...${trimmed.takeLast(4)}"
     }
 }
+
+// --- 7. Companion Sync, Entitlement & Route Diagnostics (Read-Only) ---
+
+@Serializable
+data class CompanionEntitlementQuotasDto(
+    @SerialName("sync_storage_bytes") val syncStorageBytes: Long = 0L,
+    @SerialName("max_devices") val maxDevices: Int = 0,
+    @SerialName("max_gardens") val maxGardens: Int = 0,
+    @SerialName("snapshot_retention_days") val snapshotRetentionDays: Int = 0,
+)
+
+@Serializable
+data class CompanionReadOnlySummaryDto(
+    val available: Boolean = false,
+    val mode: String = "local_only",
+    @SerialName("endpoint_url") val endpointUrl: String = "",
+    @SerialName("device_name") val deviceName: String = "",
+    val configured: Boolean = false,
+    val authenticated: Boolean = false,
+    @SerialName("vault_unlocked") val vaultUnlocked: Boolean = false,
+    @SerialName("sync_enabled") val syncEnabled: Boolean = false,
+    @SerialName("relay_enabled") val relayEnabled: Boolean = false,
+    @SerialName("air_gapped") val airGapped: Boolean = false,
+    @SerialName("air_gapped_by_env") val airGappedByEnv: Boolean = false,
+    val plan: String = "free",
+    @SerialName("entitlement_state") val entitlementState: String = "free",
+    @SerialName("local_features_free") val localFeaturesFree: Boolean = true,
+    val features: List<String> = emptyList(),
+    val quotas: CompanionEntitlementQuotasDto = CompanionEntitlementQuotasDto(),
+    @SerialName("expires_at") val expiresAt: String? = null,
+    @SerialName("grace_until") val graceUntil: String? = null,
+    @SerialName("last_synced_at") val lastSyncedAt: String? = null,
+    @SerialName("last_server_seq") val lastServerSeq: Long = 0L,
+    @SerialName("last_head_commit_id") val lastHeadCommitId: String = "",
+    @SerialName("last_sync_error") val lastSyncError: String = "",
+    @SerialName("open_conflict_count") val openConflictCount: Int = 0,
+    @SerialName("cloud_snapshot_count") val cloudSnapshotCount: Int = 0,
+    @SerialName("total_snapshot_count") val totalSnapshotCount: Int = 0,
+    @SerialName("latest_snapshot_at") val latestSnapshotAt: String? = null,
+    @SerialName("garden_count") val gardenCount: Int = 0,
+    @SerialName("host_relay_url") val hostRelayUrl: String = "",
+    @SerialName("host_relay_host") val hostRelayHost: String = "",
+    @SerialName("host_relay_connected") val hostRelayConnected: Boolean = false,
+    @SerialName("host_relay_key_pinned") val hostRelayKeyPinned: Boolean = false,
+    @SerialName("host_relay_spki_pin_count") val hostRelaySpkiPinCount: Int = 0,
+    @SerialName("lan_addresses") val lanAddresses: List<String> = emptyList(),
+    @SerialName("tailscale_addresses") val tailscaleAddresses: List<String> = emptyList(),
+    @SerialName("fetched_at") val fetchedAt: String = "",
+)
+
+@Serializable
+data class SettingsCompanionStatusDto(
+    @SerialName("has_active_host") val hasActiveHost: Boolean = false,
+    @SerialName("host_id") val hostId: String = "",
+    @SerialName("host_name") val hostName: String = "",
+    @SerialName("host_mode") val hostMode: String = "",
+    val phase: String = "disconnected",
+    val online: Boolean = true,
+    @SerialName("preferred_route") val preferredRoute: String = RoutePreference.AUTO,
+    @SerialName("route_diagnostics") val routeDiagnostics: RouteDiagnosticsDto = RouteDiagnosticsDto(),
+    val companion: CompanionReadOnlySummaryDto? = null,
+    @SerialName("unavailable_reason") val unavailableReason: String = "",
+    val demo: Boolean = false,
+)
+
+@Serializable
+data class TryLanUpgradeResultDto(
+    val upgraded: Boolean = false,
+    val demo: Boolean = false,
+    @SerialName("route_diagnostics") val routeDiagnostics: RouteDiagnosticsDto = RouteDiagnosticsDto(),
+)
+
+internal fun decodeTryLanUpgradeResult(data: JsonElement?): TryLanUpgradeResultDto? =
+    data?.let { element ->
+        runCatching { CoreBridgeJson.decodeFromJsonElement<TryLanUpgradeResultDto>(element) }.getOrNull()
+    }
+
+/**
+ * Formats an RFC3339 timestamp string into compact UTC date-time ("YYYY-MM-DD HH:MM UTC")
+ * or date-only ("YYYY-MM-DD") for restrained Town metadata rows.
+ */
+fun formatCompactIsoTimestamp(raw: String?, dateOnly: Boolean = false): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    val datePart = trimmed.substringBefore('T').take(10)
+    if (dateOnly || !trimmed.contains('T')) return datePart
+    val timeRaw = trimmed.substringAfter('T').substringBefore('Z').substringBefore('+').substringBefore('.')
+    val hhmm = if (timeRaw.length >= 5) timeRaw.substring(0, 5) else timeRaw
+    return if (hhmm.isNotBlank()) "$datePart $hhmm UTC" else datePart
+}
+
+fun previewSettingsCompanionStatusDto(): SettingsCompanionStatusDto = SettingsCompanionStatusDto(
+    hasActiveHost = true,
+    hostId = "host_studio_mac",
+    hostName = "Studio Mac",
+    hostMode = "companion",
+    phase = "connected",
+    online = true,
+    preferredRoute = RoutePreference.AUTO,
+    routeDiagnostics = RouteDiagnosticsDto(
+        activeTier = "lan",
+        activeEndpoint = "https://192.168.1.42:48210",
+        preferredRoute = RoutePreference.AUTO,
+        spkiPinned = true,
+        spkiPinCount = 1,
+        e2eEncrypted = true,
+        rttMs = 12L,
+    ),
+    companion = CompanionReadOnlySummaryDto(
+        available = true,
+        mode = "official",
+        endpointUrl = "https://companion.lingerx.cloud",
+        deviceName = "Studio Mac",
+        configured = true,
+        authenticated = true,
+        vaultUnlocked = true,
+        syncEnabled = true,
+        relayEnabled = true,
+        plan = "companion_pro",
+        entitlementState = "active",
+        localFeaturesFree = true,
+        quotas = CompanionEntitlementQuotasDto(
+            syncStorageBytes = 10L * 1024L * 1024L * 1024L,
+            maxDevices = 10,
+            maxGardens = 5,
+            snapshotRetentionDays = 90,
+        ),
+        expiresAt = "2027-06-13T00:00:00Z",
+        lastSyncedAt = "2026-12-13T12:40:00Z",
+        lastServerSeq = 42L,
+        cloudSnapshotCount = 14,
+        totalSnapshotCount = 18,
+        gardenCount = 1,
+        hostRelayHost = "relay.lingerx.cloud",
+        hostRelayConnected = true,
+        hostRelayKeyPinned = true,
+        hostRelaySpkiPinCount = 2,
+    ),
+    demo = true,
+)

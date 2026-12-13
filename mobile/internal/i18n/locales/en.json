@@ -2775,5 +2775,17 @@
   "privacy.task_kind.tool_review": "Tool review",
   "privacy.task_kind.interactive_chat": "Interactive chat",
   "privacy.task_kind.deep_coding": "Deep coding",
-  "privacy.task_kind.task_delegation": "Task delegation"
+  "privacy.task_kind.task_delegation": "Task delegation",
+  "state.diag.route_transparency": "Route: tier={tier} relay_host={relay_host} static_key_pinned={static_pin} spki_pinned={spki_pin} e2ee={e2ee}",
+  "route.tier.lan_direct": "LAN Direct",
+  "route.tier.tailscale": "Tailscale",
+  "route.tier.e2ee_relay": "E2EE Relay",
+  "route.e2ee_locked": "End-to-end encrypted",
+  "route.try_lan_upgrade": "Check LAN",
+  "route.lan_upgraded": "Upgraded to LAN Direct ({rtt} ms)",
+  "companion.status.title": "Companion Sync & Entitlement",
+  "companion.status.plan": "Plan",
+  "companion.status.last_synced": "Last synced",
+  "companion.status.cloud_snapshots": "Cloud snapshots",
+  "companion.status.route_diagnostics": "Relay & Route Diagnostics"
 }

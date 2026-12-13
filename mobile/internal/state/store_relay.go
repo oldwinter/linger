@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
@@ -48,18 +49,19 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 
 	profile := config.HostProfile{
-		ID:             profileID,
-		Name:           payload.Name,
-		Mode:           config.HostModeRelay,
-		RelayURL:       primaryRelay,
-		RelayURLs:      relays,
-		RelaySPKIPins:  payload.RelaySPKIPins(),
-		LANNoiseURLs:   payload.LAN,
-		HostPublicKey:  payload.HostKey,
-		RelayHostID:    hostID,
-		PreferredRoute: config.RoutePreferenceAuto,
-		PushServiceURL: derivePushServiceURL(primaryRelay),
-		AddedAt:        time.Now().UTC(),
+		ID:                    profileID,
+		Name:                  payload.Name,
+		Mode:                  config.HostModeRelay,
+		RelayURL:              primaryRelay,
+		RelayURLs:             relays,
+		RelaySPKIPins:         payload.RelaySPKIPins(),
+		RelayStaticPublicKeys: payload.RelayStaticPublicKeys(),
+		LANNoiseURLs:          payload.LAN,
+		HostPublicKey:         payload.HostKey,
+		RelayHostID:           hostID,
+		PreferredRoute:        config.RoutePreferenceAuto,
+		PushServiceURL:        derivePushServiceURL(primaryRelay),
+		AddedAt:               time.Now().UTC(),
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -117,16 +119,23 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.notify()
 
 	client, err := api.NewClient(api.ClientConfig{
-		RelayURL:        profile.RelayURL,
-		RelayURLs:       profile.RelayURLs,
-		RelaySPKIPins:   profile.RelaySPKIPins,
-		LANNoiseURLs:    profile.LANNoiseURLs,
-		HostPublicKey:   profile.HostPublicKey,
-		PhonePrivateKey: phoneKey.Private,
-		PreferredRoute:  profile.PreferredRoute,
-		Mode:            api.AuthModeRelay,
+		RelayURL:              profile.RelayURL,
+		RelayURLs:             profile.RelayURLs,
+		RelaySPKIPins:         profile.RelaySPKIPins,
+		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
+		LANNoiseURLs:          profile.LANNoiseURLs,
+		HostPublicKey:         profile.HostPublicKey,
+		PhonePrivateKey:       phoneKey.Private,
+		PreferredRoute:        profile.PreferredRoute,
+		Mode:                  api.AuthModeRelay,
 		OnRouteChanged: func(via, ep string) {
 			s.handleRouteChanged(myGen, via, ep)
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			s.handleRouteEvent(myGen, ev)
+		},
+		OnRTTUpdated: func(rtt time.Duration) {
+			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
 			s.mergeRelayWelcome(profileID, w)
@@ -179,6 +188,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 				}
 			}
 		}
+		profile.RelayStaticPublicKeys = relaytransport.MergeRelayStaticPublicKeys(profile.RelayStaticPublicKeys, welcome.Relays)
 		if len(urls) > 0 {
 			profile.RelayURLs = urls
 			if profile.RelayURL == "" {
@@ -225,6 +235,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.activeRouteTier = client.ActiveRouteTier()
 	s.activeEndpoint = client.ActiveEndpoint()
 	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = client.RouteDiagnostics()
 	if !s.rttPinned {
 		s.rttMs = int(client.LastRTT().Milliseconds())
 	}
@@ -303,6 +314,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		s.activeRouteTier = client.ActiveRouteTier()
 		s.activeEndpoint = client.ActiveEndpoint()
 		s.relayEncrypted = client.IsRelayEncrypted()
+		s.routeDiag = client.RouteDiagnostics()
 		if !s.rttPinned {
 			s.rttMs = profile.LastRTTMs
 		}
@@ -325,16 +337,89 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 		s.mu.Unlock()
 		return
 	}
-	if s.client != nil {
-		s.activeVia = s.client.ActiveVia()
-		s.activeRouteTier = s.client.ActiveRouteTier()
-		s.relayEncrypted = s.client.IsRelayEncrypted()
+	client := s.client
+	s.mu.Unlock()
+
+	var diag relaytransport.RouteDiagnostics
+	var activeVia, activeTier string
+	var encrypted bool
+	if client != nil {
+		activeVia = client.ActiveVia()
+		activeTier = client.ActiveRouteTier()
+		encrypted = client.IsRelayEncrypted()
+		diag = client.RouteDiagnostics()
 	} else {
-		s.activeVia = via
+		activeVia = via
 	}
+
+	s.mu.Lock()
+	if s.connGen != myGen {
+		s.mu.Unlock()
+		return
+	}
+	s.activeVia = activeVia
+	if activeTier != "" {
+		s.activeRouteTier = activeTier
+	}
+	s.relayEncrypted = encrypted
 	if endpoint != "" {
 		s.activeEndpoint = endpoint
 	}
+	if diag.ActiveTier != "" {
+		s.routeDiag = diag
+		if !s.rttPinned && diag.RTTMs > 0 {
+			s.rttMs = int(diag.RTTMs)
+		}
+	}
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) {
+	s.mu.Lock()
+	if s.connGen != myGen {
+		s.mu.Unlock()
+		return
+	}
+	client := s.client
+	cb := s.onRouteEvent
+	s.mu.Unlock()
+
+	if client != nil {
+		diag := client.RouteDiagnostics()
+		s.mu.Lock()
+		if s.connGen == myGen {
+			s.activeVia = client.ActiveVia()
+			s.activeRouteTier = client.ActiveRouteTier()
+			if diag.ActiveEndpoint != "" {
+				s.activeEndpoint = diag.ActiveEndpoint
+			}
+			s.relayEncrypted = client.IsRelayEncrypted()
+			s.routeDiag = diag
+			if !s.rttPinned && diag.RTTMs > 0 {
+				s.rttMs = int(diag.RTTMs)
+			}
+		}
+		s.mu.Unlock()
+	}
+	if cb != nil {
+		cb(ev)
+	}
+	s.notify()
+}
+
+func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
+	s.mu.Lock()
+	if s.connGen != myGen {
+		s.mu.Unlock()
+		return
+	}
+	rttMs := int(rtt.Milliseconds())
+	if !s.rttPinned {
+		s.rttMs = rttMs
+	}
+	s.routeDiag.RTTMs = rtt.Milliseconds()
+	s.routeDiag.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
 	s.notify()
 }
@@ -345,22 +430,25 @@ func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayl
 	for _, r := range w.Relays {
 		if strings.TrimSpace(r.URL) != "" {
 			relayURLs = append(relayURLs, r.URL)
-			if len(r.SPKIPins) > 0 {
-				if key := relaytransport.NormalizeRelayEndpointKey(r.URL); key != "" {
-					if relayPins == nil {
-						relayPins = map[string][]string{}
-					}
-					relayPins[key] = append([]string(nil), r.SPKIPins...)
+			key := relaytransport.NormalizeRelayEndpointKey(r.URL)
+			if len(r.SPKIPins) > 0 && key != "" {
+				if relayPins == nil {
+					relayPins = map[string][]string{}
 				}
+				relayPins[key] = append([]string(nil), r.SPKIPins...)
 			}
 		}
 	}
+	relayStaticKeys := relaytransport.MergeRelayStaticPublicKeys(nil, w.Relays)
 	if strings.TrimSpace(w.Relay) != "" {
 		relayURLs = append(relayURLs, w.Relay)
 	}
 	_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
 	if len(relayPins) > 0 {
 		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
+	}
+	if len(relayStaticKeys) > 0 {
+		_, _ = s.cfg.UpdateHostRelayStaticPublicKeys(hostID, relayStaticKeys)
 	}
 }
 
@@ -435,6 +523,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 				s.activeRouteTier = client.ActiveRouteTier()
 				s.activeEndpoint = client.ActiveEndpoint()
 				s.relayEncrypted = client.IsRelayEncrypted()
+				s.routeDiag = client.RouteDiagnostics()
 				if !s.rttPinned {
 					s.rttMs = int(res.RTT.Milliseconds())
 				}
@@ -448,34 +537,112 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 }
 
 // TryLANUpgrade probes in the background whether Tier-1 LAN is reachable again
-// when the active host is currently failing over on Tailscale or Relay in Auto mode.
-func (s *AppStore) TryLANUpgrade(ctx context.Context) {
+// when the active host is currently failing over on Tailscale or Relay in Auto
+// mode. It leaves the active session untouched if LAN is still unreachable and
+// reports whether an upgrade occurred.
+func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	ah, ok := s.cfg.ActiveHost()
 	if !ok || ah.EffectivePreferredRoute() != config.RoutePreferenceAuto {
-		return
+		return false
 	}
 	client := s.Client()
 	if client == nil {
-		return
+		return false
 	}
-	tier := client.ActiveRouteTier()
-	if tier == relaytransport.RouteLAN {
-		return
+	if client.ActiveRouteTier() == relaytransport.RouteLAN {
+		return false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	if res, err := client.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout); err == nil {
-		s.mu.Lock()
+	upgraded, diag, err := client.TryLANUpgrade(probeCtx)
+	if err != nil || !upgraded {
+		return false
+	}
+	s.mu.Lock()
+	if s.client == client {
 		s.activeVia = client.ActiveVia()
 		s.activeRouteTier = client.ActiveRouteTier()
 		s.activeEndpoint = client.ActiveEndpoint()
 		s.relayEncrypted = client.IsRelayEncrypted()
-		if !s.rttPinned {
-			s.rttMs = int(res.RTT.Milliseconds())
+		s.routeDiag = diag
+		if !s.rttPinned && diag.RTTMs > 0 {
+			s.rttMs = int(diag.RTTMs)
 		}
-		s.mu.Unlock()
-		s.notify()
 	}
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+// FetchCompanionCloudStatus reads the signed-in Human's read-only LingerX
+// Companion sync, cloud snapshots, Relay posture, and entitlement summary from
+// TeamHub (`/v0/tenants/:tenantId/companion/status`) and caches it in state.
+func (s *AppStore) FetchCompanionCloudStatus(ctx context.Context) (companion.ReadOnlySummary, error) {
+	client := s.Client()
+	if client == nil {
+		return companion.ReadOnlySummary{}, errors.New("state: not connected")
+	}
+	s.mu.RLock()
+	tenantID := strings.TrimSpace(s.tenantID)
+	myGen := s.connGen
+	s.mu.RUnlock()
+	if tenantID == "" {
+		if ah, ok := s.cfg.ActiveHost(); ok {
+			tenantID = strings.TrimSpace(ah.TenantID)
+		}
+	}
+	if tenantID == "" {
+		return companion.ReadOnlySummary{}, errors.New("state: active tenant ID is unavailable")
+	}
+	summary, err := client.GetCompanionCloudStatus(ctx, tenantID)
+	if err != nil {
+		return companion.ReadOnlySummary{}, err
+	}
+	s.mu.Lock()
+	if s.connGen == myGen {
+		cp := cloneCompanionReadOnlySummary(summary)
+		s.companionCloudStatus = &cp
+	}
+	s.mu.Unlock()
+	s.notify()
+	return summary, nil
+}
+
+func cloneRouteDiagnostics(d relaytransport.RouteDiagnostics) relaytransport.RouteDiagnostics {
+	if d.LastTransition != nil {
+		ev := *d.LastTransition
+		d.LastTransition = &ev
+	}
+	return d
+}
+
+func cloneCompanionReadOnlySummary(src companion.ReadOnlySummary) companion.ReadOnlySummary {
+	if src.Features != nil {
+		src.Features = append([]string(nil), src.Features...)
+	}
+	if src.LANAddresses != nil {
+		src.LANAddresses = append([]string(nil), src.LANAddresses...)
+	}
+	if src.TailscaleAddresses != nil {
+		src.TailscaleAddresses = append([]string(nil), src.TailscaleAddresses...)
+	}
+	if src.ExpiresAt != nil {
+		t := *src.ExpiresAt
+		src.ExpiresAt = &t
+	}
+	if src.GraceUntil != nil {
+		t := *src.GraceUntil
+		src.GraceUntil = &t
+	}
+	if src.LastSyncedAt != nil {
+		t := *src.LastSyncedAt
+		src.LastSyncedAt = &t
+	}
+	if src.LatestSnapshotAt != nil {
+		t := *src.LatestSnapshotAt
+		src.LatestSnapshotAt = &t
+	}
+	return src
 }
 
 // StartPushBridge attaches OS push token refresh, foreground message, and
@@ -663,4 +830,54 @@ func derivePushServiceURL(relayURL string) string {
 	default:
 		return api.DefaultPushServiceURL
 	}
+}
+
+func snapshotClientRouteDiagnostics(clientRef *api.Client) *relaytransport.RouteDiagnostics {
+	if clientRef == nil {
+		return nil
+	}
+	d := clientRef.RouteDiagnostics()
+	return &d
+}
+
+func (s *AppStore) snapshotRouteAndCompanionLocked(liveDiag *relaytransport.RouteDiagnostics) (relaytransport.RouteDiagnostics, *companion.ReadOnlySummary, int) {
+	routeDiagCopy := cloneRouteDiagnostics(s.routeDiag)
+	if liveDiag != nil && liveDiag.ActiveTier != "" {
+		routeDiagCopy = cloneRouteDiagnostics(*liveDiag)
+	}
+	var cloudStatusCopy *companion.ReadOnlySummary
+	if s.companionCloudStatus != nil {
+		cs := cloneCompanionReadOnlySummary(*s.companionCloudStatus)
+		cloudStatusCopy = &cs
+	}
+	rttMs := s.rttMs
+	if !s.rttPinned && routeDiagCopy.RTTMs > 0 {
+		rttMs = int(routeDiagCopy.RTTMs)
+	}
+	return routeDiagCopy, cloudStatusCopy, rttMs
+}
+
+func (s *AppStore) syncClientRouteLocked(client *api.Client) {
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = client.RouteDiagnostics()
+}
+
+func appendRouteTransparencyDiagnostics(b *strings.Builder, diag relaytransport.RouteDiagnostics) {
+	if diag.ActiveTier == "" {
+		return
+	}
+	relayHost := diag.RelayHost
+	if relayHost == "" {
+		relayHost = i18n.T("common.none")
+	}
+	b.WriteString(i18n.Tf("state.diag.route_transparency", map[string]any{
+		"tier":       diag.ActiveTier,
+		"relay_host": relayHost,
+		"static_pin": fmt.Sprintf("%v", diag.StaticPublicKeyPinned),
+		"spki_pin":   fmt.Sprintf("%v", diag.SPKIPinned),
+		"e2ee":       fmt.Sprintf("%v", diag.EndToEndEncrypted),
+	}) + "\n")
 }

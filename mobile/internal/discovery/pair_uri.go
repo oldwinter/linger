@@ -47,12 +47,14 @@ type PairingPayload struct {
 	HostKey        string
 }
 
-// RelayEndpoint describes one Relay node advertised in a Noise_XK pairing URI.
+// RelayEndpoint describes one Relay node advertised in a Noise_XK pairing URI,
+// including optional leaf TLS SPKI pins and Ed25519 static identity public key.
 type RelayEndpoint struct {
-	ID       string   `json:"id"`
-	URL      string   `json:"url"`
-	Label    string   `json:"label"`
-	SPKIPins []string `json:"spki_pins,omitempty"`
+	ID              string   `json:"id"`
+	URL             string   `json:"url"`
+	Label           string   `json:"label"`
+	SPKIPins        []string `json:"spki_pins,omitempty"`
+	StaticPublicKey string   `json:"static_public_key,omitempty"`
 }
 
 // RelayPairingPayload represents TeamHub's Noise_XK pairing URI format
@@ -120,6 +122,31 @@ func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
 			out = map[string][]string{}
 		}
 		out[key] = append([]string(nil), r.SPKIPins...)
+	}
+	return out
+}
+
+// RelayStaticPublicKeys returns the normalized URL -> canonical base64url
+// 32-byte Ed25519 static identity public key map advertised in the pairing
+// URI's relay list, skipping endpoints with no pinned static key.
+func (p RelayPairingPayload) RelayStaticPublicKeys() map[string]string {
+	var out map[string]string
+	for _, r := range p.Relays {
+		staticKey := strings.TrimSpace(r.StaticPublicKey)
+		if staticKey == "" {
+			continue
+		}
+		key := relaytransport.NormalizeRelayEndpointKey(r.URL)
+		if key == "" {
+			continue
+		}
+		if decoded, err := relaytransport.ParseKey(staticKey); err == nil {
+			staticKey = relaytransport.EncodeKey(decoded)
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[key] = staticKey
 	}
 	return out
 }
@@ -239,11 +266,8 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	}
 	payload.Name = truncateUTF8Bytes(payload.Name, 128)
 	for i := range payload.Relays {
-		payload.Relays[i].URL = strings.TrimRight(strings.TrimSpace(payload.Relays[i].URL), "/")
-		if payload.Relays[i].URL != "" {
-			if err := ValidateRelayURL(payload.Relays[i].URL); err != nil {
-				return RelayPairingPayload{}, err
-			}
+		if err := validateAndNormalizeRelayEndpoint(&payload.Relays[i]); err != nil {
+			return RelayPairingPayload{}, err
 		}
 	}
 	payload.Relay = strings.TrimRight(strings.TrimSpace(payload.Relay), "/")
@@ -284,6 +308,25 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	if strings.TrimSpace(p.Invite) == "" || !isSafeToken(p.Invite) {
 		return "", errors.New("discovery: invalid relay pairing invite")
 	}
+	if len(p.Relays) > 0 {
+		relaysCopy := make([]RelayEndpoint, len(p.Relays))
+		for i, r := range p.Relays {
+			if len(r.SPKIPins) > 0 {
+				r.SPKIPins = append([]string(nil), r.SPKIPins...)
+			}
+			if err := validateAndNormalizeRelayEndpoint(&r); err != nil {
+				return "", err
+			}
+			relaysCopy[i] = r
+		}
+		p.Relays = relaysCopy
+	}
+	p.Relay = strings.TrimRight(strings.TrimSpace(p.Relay), "/")
+	if p.Relay != "" {
+		if err := ValidateRelayURL(p.Relay); err != nil {
+			return "", err
+		}
+	}
 	if len(p.RelayURLs()) == 0 && len(p.LAN) == 0 {
 		return "", errors.New("discovery: relay pairing payload requires at least one endpoint")
 	}
@@ -317,6 +360,52 @@ func ValidateRelayURL(raw string) error {
 	}
 	if parsed.User != nil {
 		return errors.New("discovery: relay URL must not contain userinfo")
+	}
+	return nil
+}
+
+func validateAndNormalizeRelayEndpoint(r *RelayEndpoint) error {
+	r.ID = truncateUTF8Bytes(strings.TrimSpace(r.ID), 128)
+	r.Label = truncateUTF8Bytes(strings.TrimSpace(r.Label), 128)
+	r.URL = strings.TrimRight(strings.TrimSpace(r.URL), "/")
+	r.StaticPublicKey = strings.TrimSpace(r.StaticPublicKey)
+
+	if r.URL == "" {
+		if len(r.SPKIPins) > 0 || r.StaticPublicKey != "" {
+			return errors.New("discovery: relay endpoint with security pins requires url")
+		}
+		return nil
+	}
+	if err := ValidateRelayURL(r.URL); err != nil {
+		return err
+	}
+	if len(r.SPKIPins) > 0 {
+		lower := strings.ToLower(r.URL)
+		if !strings.HasPrefix(lower, "wss://") && !strings.HasPrefix(lower, "https://") {
+			return fmt.Errorf("discovery: pinned relay URL %q must use wss:// or https://", r.URL)
+		}
+		seen := make(map[string]struct{}, len(r.SPKIPins))
+		cleanPins := make([]string, 0, len(r.SPKIPins))
+		for _, rawPin := range r.SPKIPins {
+			digest, err := relaytransport.ParseSPKIPin(rawPin)
+			if err != nil {
+				return fmt.Errorf("discovery: invalid relay spki_pin: %w", err)
+			}
+			canon := base64.RawURLEncoding.EncodeToString(digest)
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			cleanPins = append(cleanPins, canon)
+		}
+		r.SPKIPins = cleanPins
+	}
+	if r.StaticPublicKey != "" {
+		pub, err := relaytransport.ParseKey(r.StaticPublicKey)
+		if err != nil {
+			return fmt.Errorf("discovery: invalid relay static_public_key: %w", err)
+		}
+		r.StaticPublicKey = relaytransport.EncodeKey(pub)
 	}
 	return nil
 }

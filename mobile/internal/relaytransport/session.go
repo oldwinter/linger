@@ -36,10 +36,11 @@ type HelloPayload struct {
 // RelayEndpoint describes one Relay node advertised by the computer in a
 // pairing URI or WelcomePayload.
 type RelayEndpoint struct {
-	ID       string   `json:"id"`
-	URL      string   `json:"url"`
-	Label    string   `json:"label"`
-	SPKIPins []string `json:"spki_pins,omitempty"`
+	ID              string   `json:"id"`
+	URL             string   `json:"url"`
+	Label           string   `json:"label"`
+	SPKIPins        []string `json:"spki_pins,omitempty"`
+	StaticPublicKey string   `json:"static_public_key,omitempty"`
 }
 
 // WelcomePayload is the computer's first encrypted transport message (nonce 0).
@@ -159,18 +160,22 @@ type DialConfig struct {
 	RouteLabel string
 	// OnApproved is invoked asynchronously if a pending session becomes approved.
 	OnApproved func()
+	// OnRTTUpdated is invoked asynchronously whenever a control pong updates the
+	// measured round-trip latency of this session.
+	OnRTTUpdated func(time.Duration)
 }
 
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
 // Mobile Gateway. It implements http.RoundTripper and is safe for concurrent use.
 type Session struct {
-	wire       Wire
-	send       *noise.CipherState
-	recv       *noise.CipherState
-	welcome    WelcomePayload
-	routeLabel string
-	endpoint   string
-	onApproved func()
+	wire         Wire
+	send         *noise.CipherState
+	recv         *noise.CipherState
+	welcome      WelcomePayload
+	routeLabel   string
+	endpoint     string
+	onApproved   func()
+	onRTTUpdated func(time.Duration)
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -188,6 +193,10 @@ type Session struct {
 	confirmationCode string
 	approvedCh       chan struct{}
 	approvedOnce     sync.Once
+	lastRTT          time.Duration
+	lastPongAt       time.Time
+	pendingPingAt    time.Time
+	pongWaiters      []chan time.Duration
 }
 
 // Dial opens a WebSocket (unless cfg.Wire is provided), completes the Noise_XK
@@ -233,6 +242,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		return nil, cause
 	}
 
+	hsStart := time.Now()
 	initiator, err := NewInitiator(cfg.PhoneKey, cfg.HostPublicKey, nil)
 	if err != nil {
 		return fail(CloseProtocol, "handshake", err)
@@ -263,6 +273,13 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if err != nil {
 		return fail(CloseProtocol, "handshake", err)
 	}
+	hsElapsed := time.Since(hsStart)
+	// The 3-message Noise_XK handshake plus encrypted welcome covers two network
+	// round trips; halve it as the initial RTT estimate until the first pong.
+	initialRTT := hsElapsed / 2
+	if initialRTT <= 0 && hsElapsed > 0 {
+		initialRTT = time.Millisecond
+	}
 	welcomePlain, err := recvCipher.Decrypt(nil, nil, welcomeCiphertext)
 	if err != nil {
 		return fail(CloseProtocol, "handshake", fmt.Errorf("%w: decrypt welcome: %w", ErrHandshake, err))
@@ -292,6 +309,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		routeLabel:       cfg.RouteLabel,
 		endpoint:         cfg.EndpointURL,
 		onApproved:       cfg.OnApproved,
+		onRTTUpdated:     cfg.OnRTTUpdated,
 		ctx:              sessionCtx,
 		cancel:           sessionCancel,
 		closed:           make(chan struct{}),
@@ -302,6 +320,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		pending:          welcome.Type == "pending",
 		confirmationCode: welcome.Code,
 		approvedCh:       make(chan struct{}),
+		lastRTT:          initialRTT,
 	}
 	if !s.pending {
 		s.approvedOnce.Do(func() { close(s.approvedCh) })
@@ -395,13 +414,104 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// Ping sends a control-stream ping immediately.
+// RTT returns the most recently measured round-trip latency for this session.
+func (s *Session) RTT() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastRTT
+}
+
+// Ping sends a control-stream ping immediately and starts a live RTT timer.
 func (s *Session) Ping(ctx context.Context) error {
 	encoded, err := json.Marshal(ControlMessage{Type: "ping"})
 	if err != nil {
 		return err
 	}
-	return s.enqueue(ctx, s.urgent, FrameControl, ControlStream, encoded)
+	s.mu.Lock()
+	if s.pendingPingAt.IsZero() {
+		s.pendingPingAt = time.Now()
+	}
+	s.mu.Unlock()
+	if err := s.enqueue(ctx, s.urgent, FrameControl, ControlStream, encoded); err != nil {
+		s.mu.Lock()
+		s.pendingPingAt = time.Time{}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// MeasureRTT sends a control ping and blocks until the peer answers with a
+// control pong (updating the session's live RTT) or ctx expires.
+func (s *Session) MeasureRTT(ctx context.Context) (time.Duration, error) {
+	waitCh := make(chan time.Duration, 1)
+	s.mu.Lock()
+	if s.closing {
+		err := s.closeErr
+		if err == nil {
+			err = ErrSessionClosed
+		}
+		s.mu.Unlock()
+		return 0, err
+	}
+	s.pongWaiters = append(s.pongWaiters, waitCh)
+	s.mu.Unlock()
+
+	if err := s.Ping(ctx); err != nil {
+		s.removePongWaiter(waitCh)
+		return 0, err
+	}
+	select {
+	case rtt := <-waitCh:
+		return rtt, nil
+	case <-s.closed:
+		return 0, s.Err()
+	case <-ctx.Done():
+		s.removePongWaiter(waitCh)
+		return 0, context.Cause(ctx)
+	}
+}
+
+func (s *Session) removePongWaiter(target chan time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, ch := range s.pongWaiters {
+		if ch == target {
+			s.pongWaiters = append(s.pongWaiters[:i], s.pongWaiters[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *Session) recordPong() {
+	now := time.Now()
+	s.mu.Lock()
+	var rtt time.Duration
+	if !s.pendingPingAt.IsZero() {
+		rtt = now.Sub(s.pendingPingAt)
+		if rtt < 0 {
+			rtt = 0
+		}
+		s.lastRTT = rtt
+		s.pendingPingAt = time.Time{}
+	} else {
+		rtt = s.lastRTT
+	}
+	s.lastPongAt = now
+	waiters := s.pongWaiters
+	s.pongWaiters = nil
+	cb := s.onRTTUpdated
+	s.mu.Unlock()
+
+	for _, ch := range waiters {
+		select {
+		case ch <- rtt:
+		default:
+		}
+	}
+	if cb != nil {
+		go cb(rtt)
+	}
 }
 
 func (s *Session) run(keepalive time.Duration) {
@@ -531,6 +641,8 @@ func (s *Session) handleFrame(f Frame) error {
 				encoded, _ := json.Marshal(ControlMessage{Type: "pong"})
 				_ = s.enqueue(s.ctx, s.urgent, FrameControl, ControlStream, encoded)
 			}()
+		case "pong":
+			s.recordPong()
 		case "approved":
 			s.markApproved()
 		}
