@@ -3,9 +3,11 @@ import type {
   AgentCrewGroupRef,
   AgentCrewScenarioRef,
   AgentCrewScenarioRole,
+  AgentIdentityKnowledgeSource,
   AgentIdentityResolver,
   AgentRepresentedHuman,
   AgentType,
+  HelperPurpose,
   ResolvedAgentIdentity,
   AgentId,
 } from "../types.js";
@@ -148,6 +150,17 @@ const parseAgentIdentity = (
     context,
   });
   const crewContext = readCrewContext(value.crew_context, context);
+  const helperPurpose = readHelperPurpose(value.helper_purpose, context);
+  const helperRule = readOptionalString(
+    value.helper_rule,
+    "helper_rule",
+    2_000,
+    context,
+  );
+  const knowledgeSources = readKnowledgeSources(
+    value.knowledge_sources,
+    context,
+  );
   return Object.freeze({
     actorId,
     agentType,
@@ -157,6 +170,9 @@ const parseAgentIdentity = (
     }),
     ...(representedHuman ? { representedHuman } : {}),
     ...(crewContext ? { crewContext } : {}),
+    ...(helperPurpose ? { helperPurpose } : {}),
+    ...(helperRule ? { helperRule } : {}),
+    ...(knowledgeSources ? { knowledgeSources } : {}),
   });
 };
 
@@ -270,6 +286,112 @@ const readCrewContext = (
     groups: Object.freeze(groups),
     scenarios: Object.freeze(scenarios),
   });
+};
+
+const readHelperPurpose = (
+  value: unknown,
+  context: { identityUrl: string; status: number },
+): HelperPurpose | undefined => {
+  if (value === undefined) return undefined;
+  if (
+    value === "one_time_goal" ||
+    value === "ongoing_help" ||
+    value === "on_demand_qa"
+  ) {
+    return value;
+  }
+  throw invalidResponse(
+    context,
+    'helper_purpose must be "one_time_goal", "ongoing_help", or "on_demand_qa"',
+  );
+};
+
+const readOptionalString = (
+  value: unknown,
+  field: string,
+  maxLength: number,
+  context: { identityUrl: string; status: number },
+): string | undefined => {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > maxLength) {
+    throw invalidResponse(
+      context,
+      `${field} must be a string within ${maxLength} characters`,
+    );
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const readKnowledgeSources = (
+  value: unknown,
+  context: { identityUrl: string; status: number },
+): readonly AgentIdentityKnowledgeSource[] | undefined => {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 50) {
+    throw invalidResponse(
+      context,
+      "knowledge_sources must be an array of at most 50 items",
+    );
+  }
+  const items: AgentIdentityKnowledgeSource[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) {
+      throw invalidResponse(
+        context,
+        "knowledge_sources entry must be an object",
+      );
+    }
+    const id = readNonEmptyString(entry.id);
+    const title = readNonEmptyString(entry.title);
+    const kind = entry.source_kind;
+    if (
+      !id ||
+      !title ||
+      (kind !== "note" && kind !== "document" && kind !== "wiki_page")
+    ) {
+      throw invalidResponse(
+        context,
+        "knowledge_sources entry requires id, title, and valid source_kind",
+      );
+    }
+    const documentId = readOptionalString(
+      entry.document_id,
+      "knowledge_sources[].document_id",
+      128,
+      context,
+    );
+    const wikiPageKey = readOptionalString(
+      entry.wiki_page_key,
+      "knowledge_sources[].wiki_page_key",
+      512,
+      context,
+    );
+    const provenanceLabel = readOptionalString(
+      entry.provenance_label,
+      "knowledge_sources[].provenance_label",
+      200,
+      context,
+    );
+    const excerpt = readOptionalString(
+      entry.excerpt,
+      "knowledge_sources[].excerpt",
+      2_000,
+      context,
+    );
+    items.push(
+      Object.freeze({
+        id,
+        sourceKind: kind,
+        title,
+        ...(documentId ? { documentId } : {}),
+        ...(wikiPageKey ? { wikiPageKey } : {}),
+        ...(provenanceLabel ? { provenanceLabel } : {}),
+        ...(excerpt ? { excerpt } : {}),
+      }),
+    );
+  }
+  return items.length > 0 ? Object.freeze(items) : undefined;
 };
 
 const readRepresentedHuman = (

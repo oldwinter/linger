@@ -12,6 +12,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
+	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -80,7 +81,7 @@ type ActionResponse struct {
 // SnapshotRequest selects one or more read-only projection scopes.
 // Supported scopes: "core", "hosts", "discovered", "rooms", "room:<id>" (or "room"
 // with room_id), "run:<id>" (or "run" with run_id), "live", "work", "library",
-// "settings", "diagnostics". An empty Scopes slice defaults to ["core"].
+// "helpers", "settings", "diagnostics". An empty Scopes slice defaults to ["core"].
 type SnapshotRequest struct {
 	V        int      `json:"v,omitempty"`
 	Scopes   []string `json:"scopes,omitempty"`
@@ -236,6 +237,16 @@ type LibraryScopeDTO struct {
 	AgentAvailability map[string]api.TenantAgentAvailabilitySnapshot `json:"agent_availability,omitempty"`
 	SkillManifests    []api.SkillManifest                            `json:"skill_manifests"`
 	ActorAvatars      map[string]ResolvedAvatar                      `json:"actor_avatars"`
+}
+
+// HelpersScopeDTO is returned for scope "helpers" and helpers.list.
+type HelpersScopeDTO struct {
+	Helpers         []helpers.Helper          `json:"helpers"`
+	RecoveredDrafts []helpers.RecoveredDraft  `json:"recovered_drafts"`
+	ActorAvatars    map[string]ResolvedAvatar `json:"actor_avatars"`
+	Offline         bool                      `json:"offline"`
+	HostID          string                    `json:"host_id,omitempty"`
+	TenantID        string                    `json:"tenant_id,omitempty"`
 }
 
 // SettingsScopeDTO is returned for scope "settings".

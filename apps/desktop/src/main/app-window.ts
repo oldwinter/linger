@@ -43,6 +43,7 @@ export class AppLifecycle {
   #replacing = false;
   #updating = false;
   #relaunch = false;
+  #detachDaemonOnRestart = true;
   #quitStartedAt: number | undefined;
   #showApp: (() => void) | undefined;
   readonly #quit: () => void;
@@ -91,10 +92,16 @@ export class AppLifecycle {
     this.#showApp?.();
   }
 
-  requestRestart(): void {
-    if (!this.#replacing && !this.#updating && !this.#quitRequested)
+  requestRestart(options?: { readonly detachDaemon?: boolean }): void {
+    if (!this.#replacing && !this.#updating && !this.#quitRequested) {
       this.#relaunch = true;
+      this.#detachDaemonOnRestart = options?.detachDaemon ?? true;
+    }
     if (this.#phase !== "quitting") this.#quit();
+  }
+
+  shouldDetachDaemonOnUpdate(): boolean {
+    return this.#detachDaemonOnRestart;
   }
 
   requestUpdateQuit(): void {

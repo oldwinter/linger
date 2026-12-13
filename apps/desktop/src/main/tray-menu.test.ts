@@ -2,78 +2,342 @@ import { describe, expect, it } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { translator } from "../i18n/language.js";
-import { trayMenu, updateNotice, type TrayMenuState } from "./tray-menu.js";
+import type { LiveTrayActivitySnapshot } from "./pocket-handoff.js";
+import {
+  trayMenu,
+  trayTitle,
+  trayToolTip,
+  updateNotice,
+  type TrayMenuItem,
+  type TrayMenuState,
+} from "./tray-menu.js";
 import type { AnnouncedUpdate } from "./updater.js";
 
 const en = translator("en");
-const menu = (state: TrayMenuState) => trayMenu(state, en);
+const zh = translator("zh-CN");
+const menu = (state: TrayMenuState) =>
+  trayMenu({ platform: "darwin", ...state }, en);
 const notice = (update: AnnouncedUpdate) => updateNotice(update, en);
 
-describe("trayMenu", () => {
-  it("leads with the status, offers running tasks shortcut when busy, and ends with quit", () => {
+const flattenItems = (items: readonly TrayMenuItem[]): TrayMenuItem[] =>
+  items.flatMap((item) =>
+    item.kind === "submenu" ? [item, ...flattenItems(item.items)] : [item],
+  );
+
+const findSubmenu = (
+  items: readonly TrayMenuItem[],
+  label: string,
+): Extract<TrayMenuItem, { readonly kind: "submenu" }> | undefined =>
+  items.find(
+    (item): item is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+      item.kind === "submenu" && item.label === label,
+  );
+
+const baseActivity = (
+  overrides: Partial<LiveTrayActivitySnapshot> = {},
+): LiveTrayActivitySnapshot => ({
+  needsYouCount: 0,
+  runningCount: 0,
+  waitingWorkItemsCount: 0,
+  needsYouItems: [],
+  runningItems: [],
+  terminals: [],
+  herdrAvailable: false,
+  networkPrivacy: {
+    available: false,
+    localOnly: true,
+    pendingApprovals: 0,
+    offDeviceBytes: 0,
+  },
+  ...overrides,
+});
+
+describe("trayTitle & trayToolTip", () => {
+  it("formats dual counts on macOS menu bar cleanly across all count combinations", () => {
+    const online = {
+      tone: "online" as const,
+      label: "Online · Idle",
+      running: 0,
+    };
+    expect(trayTitle({ status: online })).toBe("");
+    expect(
+      trayTitle({
+        status: online,
+        activity: baseActivity({ needsYouCount: 3, runningCount: 14 }),
+      }),
+    ).toBe("3 · 14");
+    expect(
+      trayTitle({
+        status: online,
+        activity: baseActivity({ needsYouCount: 3, runningCount: 0 }),
+      }),
+    ).toBe("• 3");
+    expect(
+      trayTitle({
+        status: online,
+        activity: baseActivity({ needsYouCount: 0, runningCount: 14 }),
+      }),
+    ).toBe("14");
+    expect(
+      trayTitle({
+        status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      }),
+    ).toBe("2");
+    // Offline / error / setup never leak stale numbers into the menu bar.
+    expect(
+      trayTitle({
+        status: {
+          tone: "offline",
+          label: "Offline · Reconnecting",
+          running: 0,
+        },
+        activity: baseActivity({ needsYouCount: 5, runningCount: 8 }),
+      }),
+    ).toBe("");
+  });
+
+  it("formats accurate tooltips for dual counts, Computer Use, and zh-CN", () => {
+    const online = {
+      tone: "online" as const,
+      label: "Online · Idle",
+      running: 0,
+    };
+    expect(
+      trayToolTip(
+        {
+          status: online,
+          activity: baseActivity({ needsYouCount: 3, runningCount: 14 }),
+        },
+        en,
+      ),
+    ).toBe("LingerX · 3 need you · 14 running");
+    expect(
+      trayToolTip(
+        {
+          status: online,
+          activity: baseActivity({ needsYouCount: 3, runningCount: 14 }),
+        },
+        zh,
+      ),
+    ).toBe(
+      zhCN.tray.tooltipNeedsYouAndRunning
+        .replace("{needsYou}", "3")
+        .replace("{running}", "14"),
+    );
+    expect(
+      trayToolTip(
+        {
+          status: online,
+          activity: baseActivity({ needsYouCount: 1, runningCount: 0 }),
+        },
+        en,
+      ),
+    ).toBe("LingerX · 1 item needs you");
+    expect(
+      trayToolTip(
+        {
+          status: online,
+          activity: baseActivity({ needsYouCount: 0, runningCount: 4 }),
+        },
+        en,
+      ),
+    ).toBe("LingerX · 4 tasks running");
+    expect(
+      trayToolTip(
+        {
+          status: online,
+          computerUseApps: [
+            {
+              bundleId: "com.apple.Safari",
+              appName: "Safari",
+              pid: 1,
+              windowIds: [],
+            },
+          ],
+        },
+        en,
+      ),
+    ).toBe("LingerX · Controlling Safari…");
+  });
+});
+
+describe("trayMenu (Plan 2 Raycast layout)", () => {
+  it("groups live status, capture, desktop synergy, app & updates, flat logs, and quit", () => {
     const items = menu({
       status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: true,
       enrolled: true,
+      appVersion: "0.16.20",
+      quickPanelAccelerator: "CommandOrControl+Alt+Space",
+      quickNoteAccelerator: "CommandOrControl+Alt+Shift+N",
+      update: { kind: "idle" },
+      interfaceMode: "expert",
+      activity: baseActivity({
+        needsYouCount: 2,
+        runningCount: 5,
+        anotherMeName: "Linger",
+        networkPrivacy: {
+          available: true,
+          localOnly: true,
+          pendingApprovals: 0,
+          offDeviceBytes: 0,
+        },
+      }),
     });
-    expect(items[0]).toEqual({ kind: "label", label: "Running 2 Tasks" });
-    expect(items[1]).toEqual({
+
+    expect(items[0]).toEqual({
+      kind: "label",
+      label: "Online · 2 Need You · 5 Running",
+    });
+
+    const needsYouSub = findSubmenu(items, "Needs You");
+    expect(needsYouSub?.badge).toEqual({ type: "alerts", count: 2 });
+    expect(needsYouSub?.icon).toBe("needs-you");
+
+    const runningSub = findSubmenu(items, "Running Tasks");
+    expect(runningSub?.badge).toEqual({ type: "none", content: "5" });
+    expect(runningSub?.icon).toBe("running");
+
+    // Top-level action order (Plan 2 efficiency flat layout).
+    const topLevelLabels = items
+      .filter((i) => i.kind !== "separator")
+      .map((i) => i.label);
+    expect(topLevelLabels).toEqual([
+      "Online · 2 Need You · 5 Running",
+      "Needs You",
+      "Running Tasks",
+      "Open LingerX",
+      "Quick Ask Linger",
+      "New Note",
+      "Dynamic Island HUD",
+      "Privacy & Network",
+      "Terminal Workspace",
+      "Devices & Tools",
+      "About LingerX",
+      "Check for Updates…",
+      "Settings…",
+      "Show Logs",
+      "Copy Recent Logs",
+      "Save Diagnostics…",
+      "Quit LingerX",
+    ]);
+
+    // Raycast-style icons & right-aligned accelerators.
+    const quickAsk = items.find(
+      (i) => i.kind === "action" && i.action === "quick-panel",
+    );
+    expect(quickAsk).toMatchObject({
+      label: "Quick Ask Linger",
+      icon: "quick-ask",
+      accelerator: "CommandOrControl+Alt+Space",
+    });
+    const newNote = items.find(
+      (i) => i.kind === "action" && i.action === "quick-note",
+    );
+    expect(newNote).toMatchObject({
+      label: "New Note",
+      icon: "quick-note",
+      accelerator: "CommandOrControl+Alt+Shift+N",
+    });
+    const openItem = items.find(
+      (i) => i.kind === "action" && i.action === "open",
+    );
+    expect(
+      openItem && "icon" in openItem ? openItem.icon : undefined,
+    ).toBeUndefined();
+
+    const aboutItem = items.find(
+      (i) => i.kind === "action" && i.action === "open-about",
+    );
+    expect(aboutItem).toMatchObject({
+      icon: "about",
+      sublabel: "v0.16.20",
+    });
+    const settingsItem = items.find(
+      (i) => i.kind === "action" && i.action === "open-settings",
+    );
+    expect(settingsItem).toMatchObject({
+      icon: "settings",
+      accelerator: "CommandOrControl+,",
+    });
+    const quitItem = items.at(-1);
+    expect(quitItem).toEqual({
       kind: "action",
-      action: "open-action-center-running",
-      label: "View Running Tasks (2)…",
+      action: "quit",
+      label: "Quit LingerX",
+      accelerator: "Command+Q",
     });
-    expect(items).toContainEqual({
+
+    // Devices & Tools submenu holds secondary toggles & interface mode radio pair.
+    const devicesSub = findSubmenu(items, "Devices & Tools");
+    expect(devicesSub).toBeDefined();
+    expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
       label: "Keep Awake While Idle",
       checked: true,
     });
-    const actions = items.flatMap((i) => (i.kind === "action" ? i.action : []));
-    expect(actions).toEqual([
-      "open-action-center-running",
-      "open",
-      "quick-panel",
-      "quick-note",
-      "enroll",
-      "toggle-prevent-sleep",
-      "mobile-companion",
-      "toggle-hud-island",
-      "show-logs",
-      "save-diagnostics",
-      "quit",
-    ]);
+    expect(devicesSub!.items).toContainEqual({
+      kind: "action",
+      action: "quick-dispatch",
+      icon: "quick-dispatch",
+      label: "Quick Dispatch to Linger",
+    });
+    expect(devicesSub!.items).toContainEqual({
+      kind: "action",
+      action: "set-interface-mode",
+      label: "Simple Mode",
+      radio: true,
+      checked: false,
+      interfaceMode: "simple",
+    });
+    expect(devicesSub!.items).toContainEqual({
+      kind: "action",
+      action: "set-interface-mode",
+      label: "Expert Mode",
+      radio: true,
+      checked: true,
+      interfaceMode: "expert",
+    });
   });
 
-  it("offers Action Center next to New Note when enrolled and idle, and omits it before setup completes", () => {
+  it("falls back to clean Quick Ask / Quick Dispatch copy when anotherMeName is absent or legacy placeholder", () => {
+    for (const candidate of [undefined, "", "Another Me"]) {
+      const items = menu({
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        activity: baseActivity(
+          candidate !== undefined ? { anotherMeName: candidate } : {},
+        ),
+      });
+      const all = flattenItems(items);
+      const quickAsk = all.find(
+        (i): i is Extract<TrayMenuItem, { readonly kind: "action" }> =>
+          i.kind === "action" && i.action === "quick-panel",
+      );
+      const quickDispatch = all.find(
+        (i): i is Extract<TrayMenuItem, { readonly kind: "action" }> =>
+          i.kind === "action" && i.action === "quick-dispatch",
+      );
+      expect(quickAsk?.label).toBe("Quick Ask");
+      expect(quickDispatch?.label).toBe("Quick Dispatch");
+    }
+  });
+
+  it("shows Live Center single entry when idle and enrolled, and omits it before setup completes", () => {
     const idleItems = menu({
-      status: { tone: "online", label: "Online", running: 0 },
+      status: { tone: "online", label: "Online · Idle", running: 0 },
       preventSleep: false,
       enrolled: true,
     });
-    const open = idleItems.findIndex(
-      (item) => item.kind === "action" && item.action === "open",
-    );
-    expect(idleItems[open + 1]).toEqual({
-      kind: "action",
-      action: "quick-panel",
-      label: "Quick Ask Another Me",
-    });
-    expect(idleItems[open + 2]).toEqual({
-      kind: "action",
-      action: "quick-note",
-      label: "New Note",
-    });
-    expect(idleItems[open + 3]).toEqual({
+    expect(idleItems[1]).toEqual({
       kind: "action",
       action: "open-action-center",
-      label: "Action Center…",
+      icon: "live-center",
+      label: "Live Center…",
+      accelerator: "CommandOrControl+.",
     });
-    expect(
-      idleItems.filter(
-        (item) =>
-          item.kind === "action" && item.action === "open-action-center",
-      ),
-    ).toHaveLength(1);
 
     const setupItems = menu({
       status: { tone: "setup", label: "Not Connected", running: 0 },
@@ -81,141 +345,418 @@ describe("trayMenu", () => {
       enrolled: false,
     });
     expect(
-      setupItems.some(
-        (item) =>
-          item.kind === "action" && item.action === "open-action-center",
+      flattenItems(setupItems).some(
+        (i) => i.kind === "action" && i.action === "open-action-center",
+      ),
+    ).toBe(false);
+    // Connection action is elevated to Group 1 when unenrolled or offline.
+    expect(setupItems[1]).toEqual({
+      kind: "action",
+      action: "enroll",
+      icon: "reconnect",
+      label: "Connect This Computer…",
+    });
+    // Not duplicated inside Devices & Tools when already elevated.
+    const devicesSub = findSubmenu(setupItems, "Devices & Tools");
+    expect(
+      devicesSub?.items.some(
+        (i) => i.kind === "action" && i.action === "enroll",
       ),
     ).toBe(false);
   });
 
-  it("offers Send Diagnostics only while a receiver is set up", () => {
-    const actions = (canSendDiagnostics: boolean) =>
-      menu({
-        status: { tone: "error", label: "Offline", running: 0 },
+  it("elevates Reconnect This Computer into Group 1 on error/offline and tucks it into Devices & Tools when healthy", () => {
+    const offlineItems = menu({
+      status: { tone: "offline", label: "Offline · Reconnecting", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+    });
+    expect(offlineItems[1]).toEqual({
+      kind: "action",
+      action: "enroll",
+      icon: "reconnect",
+      label: "Reconnect This Computer",
+    });
+
+    const onlineItems = menu({
+      status: { tone: "online", label: "Online · Idle", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+    });
+    expect(
+      onlineItems.some((i) => i.kind === "action" && i.action === "enroll"),
+    ).toBe(false);
+    const devicesSub = findSubmenu(onlineItems, "Devices & Tools");
+    expect(devicesSub?.items).toContainEqual({
+      kind: "action",
+      action: "enroll",
+      icon: "reconnect",
+      label: "Reconnect This Computer",
+    });
+  });
+
+  it("populates Needs You, Running Tasks, and Terminal Workspace submenus with sanitized jump items and non-macOS count labels", () => {
+    const now = Date.parse("2026-12-13T08:00:00Z");
+    const activity = baseActivity({
+      needsYouCount: 3,
+      runningCount: 2,
+      needsYouItems: [
+        {
+          id: "decision:d1",
+          kind: "decision",
+          decisionId: "d1",
+          roomId: "room-ops",
+          title:
+            "Approve very long deployment command sk-1234567890abcdef across production cluster",
+          requesterName: "Ops",
+          roomName: "Control",
+          riskTier: "high",
+        },
+        {
+          id: "terminal:t1",
+          kind: "terminal",
+          title: "codex",
+          machine: "Mac mini",
+          isRemote: true,
+          terminal: { computerId: "cmp-2", address: "t1" },
+        },
+        {
+          id: "tracking:tr1",
+          kind: "tracking",
+          title: "Ship tray menu redesign",
+          overdue: true,
+        },
+      ],
+      runningItems: [
+        {
+          id: "task:tk1",
+          kind: "task",
+          title: "Audit sidebar metrics",
+          assigneeName: "Linger",
+          startedAt: "2026-12-13T07:26:00Z",
+          status: "running",
+          roomId: "room-linger",
+        },
+        {
+          id: "room:r2",
+          kind: "room",
+          title: "Architecture",
+          roomId: "room-arch",
+        },
+      ],
+      terminals: [
+        {
+          id: "t1",
+          label: "codex",
+          status: "blocked",
+          machine: "Mac mini",
+          isRemote: true,
+          computerId: "cmp-2",
+          address: "t1",
+        },
+        {
+          id: "t2",
+          label: "claude",
+          status: "working",
+          isRemote: false,
+          computerId: "cmp-1",
+          address: "t2",
+        },
+      ],
+      networkPrivacy: {
+        available: true,
+        localOnly: false,
+        pendingApprovals: 2,
+        offDeviceBytes: 1024,
+      },
+    });
+
+    const macItems = trayMenu(
+      {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
         preventSleep: false,
         enrolled: true,
-        canSendDiagnostics,
-      }).flatMap((i) => (i.kind === "action" ? i.action : []));
+        platform: "darwin",
+        now,
+        pinnedCardCount: 2,
+        activity,
+      },
+      en,
+    );
+
+    const needsSub = findSubmenu(macItems, "Needs You");
+    expect(needsSub?.items[0]).toMatchObject({
+      kind: "action",
+      action: "open-room",
+      roomId: "room-ops",
+      sublabel: "Ops · Control · High risk",
+    });
+    const firstNeedsYou = needsSub?.items[0];
+    expect(firstNeedsYou?.kind).toBe("action");
+    if (firstNeedsYou?.kind === "action") {
+      expect(firstNeedsYou.label.length).toBeLessThanOrEqual(40);
+      expect(firstNeedsYou.label).not.toContain("sk-1234567890abcdef");
+    }
+    expect(needsSub?.items[1]).toMatchObject({
+      kind: "action",
+      action: "open-terminal",
+      terminal: { computerId: "cmp-2", address: "t1" },
+      sublabel: "Mac mini · Waiting for input",
+    });
+    expect(needsSub?.items[2]).toMatchObject({
+      kind: "action",
+      action: "open-action-center-needs-you",
+      sublabel: "Overdue",
+    });
+
+    const runSub = findSubmenu(macItems, "Running Tasks");
+    expect(runSub?.items[0]).toMatchObject({
+      kind: "action",
+      action: "open-room",
+      roomId: "room-linger",
+      sublabel: "Linger · 34m",
+    });
+
+    const termSub = findSubmenu(macItems, "Terminal Workspace");
+    expect(termSub?.badge).toEqual({ type: "alerts", count: 1 });
+    expect(termSub?.items[0]).toMatchObject({
+      kind: "action",
+      action: "open-terminal",
+      terminal: { computerId: "cmp-2", address: "t1" },
+    });
+
+    const privacyItem = macItems.find(
+      (i) => i.kind === "action" && i.action === "open-network-activity",
+    );
+    expect(privacyItem).toMatchObject({
+      icon: "privacy-alert",
+      badge: { type: "alerts", count: 2 },
+    });
+
+    const devicesSub = findSubmenu(macItems, "Devices & Tools");
+    expect(devicesSub?.items).toContainEqual({
+      kind: "action",
+      action: "close-all-pinned-cards",
+      label: "Close All Pinned Cards (2)",
+    });
+    expect(devicesSub?.items).toContainEqual({
+      kind: "label",
+      label: "Open window to switch mode",
+    });
+
+    // Non-macOS includes counts directly in labels and omits macOS badges.
+    const winItems = trayMenu(
+      {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        platform: "win32",
+        now,
+        activity,
+      },
+      en,
+    );
+    expect(findSubmenu(winItems, "Needs You (3)")?.badge).toBeUndefined();
+    expect(findSubmenu(winItems, "Running Tasks (2)")?.badge).toBeUndefined();
+    expect(
+      findSubmenu(winItems, "Terminal Workspace (2)")?.badge,
+    ).toBeUndefined();
+    const winPrivacy = winItems.find(
+      (i): i is Extract<TrayMenuItem, { readonly kind: "action" }> =>
+        i.kind === "action" && i.action === "open-network-activity",
+    );
+    expect(winPrivacy?.label).toBe("Privacy & Network · 2 Approvals Pending");
+  });
+
+  it("offers Send Diagnostics only while a receiver is set up", () => {
+    const actions = (canSendDiagnostics: boolean) =>
+      flattenItems(
+        menu({
+          status: { tone: "error", label: "Offline", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          canSendDiagnostics,
+        }),
+      ).flatMap((i) => (i.kind === "action" ? i.action : []));
     expect(actions(false)).not.toContain("send-diagnostics");
     expect(actions(true)).toEqual(
-      expect.arrayContaining(["save-diagnostics", "send-diagnostics"]),
+      expect.arrayContaining([
+        "show-logs",
+        "copy-recent-logs",
+        "save-diagnostics",
+        "send-diagnostics",
+      ]),
     );
   });
 
-  it("connects an unenrolled computer and reconnects an enrolled one", () => {
-    const label = (enrolled: boolean) =>
-      menu({
-        status: { tone: "setup", label: "Not Connected", running: 0 },
-        preventSleep: false,
-        enrolled,
-      }).find((i) => i.kind === "action" && i.action === "enroll");
-    expect(label(false)).toMatchObject({ label: "Connect This Computer…" });
-    expect(label(true)).toMatchObject({ label: "Reconnect This Computer" });
-  });
+  it("preserves all 7 update states and autoInstallUpdatesWhenIdle copy in Group 4", () => {
+    const findUpdateSlice = (items: readonly TrayMenuItem[]) => {
+      const aboutIdx = items.findIndex(
+        (i) => i.kind === "action" && i.action === "open-about",
+      );
+      const settingsIdx = items.findIndex(
+        (i) => i.kind === "action" && i.action === "open-settings",
+      );
+      return items.slice(aboutIdx + 1, settingsIdx);
+    };
 
-  it("offers a downloaded update and says when it waits for tasks", () => {
-    const items = (waiting: boolean) =>
+    expect(
+      findUpdateSlice(
+        menu({
+          status: { tone: "online", label: "Online", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          update: { kind: "idle" },
+        }),
+      ),
+    ).toEqual([
+      {
+        kind: "action",
+        action: "check-update",
+        icon: "update",
+        label: "Check for Updates…",
+      },
+    ]);
+
+    expect(
+      findUpdateSlice(
+        menu({
+          status: { tone: "online", label: "Online", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          update: { kind: "checking" },
+        }),
+      ),
+    ).toEqual([{ kind: "label", label: "Checking for Updates…" }]);
+
+    expect(
+      findUpdateSlice(
+        menu({
+          status: { tone: "online", label: "Online", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+        }),
+      ),
+    ).toEqual([]);
+
+    expect(
+      findUpdateSlice(
+        menu({
+          status: { tone: "online", label: "Online", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          update: { kind: "downloading", version: "0.17.0" },
+        }),
+      ),
+    ).toEqual([{ kind: "label", label: "Downloading Update 0.17.0…" }]);
+
+    expect(
+      findUpdateSlice(
+        menu({
+          status: { tone: "online", label: "Online", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          update: {
+            kind: "available",
+            version: "0.17.0",
+            url: "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
+          },
+        }),
+      ),
+    ).toEqual([
+      {
+        kind: "action",
+        action: "install-update",
+        icon: "update",
+        label: "Download LingerX 0.17.0…",
+      },
+    ]);
+
+    const failedSlice = findUpdateSlice(
+      menu({
+        status: { tone: "online", label: "Online", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        update: { kind: "failed", error: `Couldn't unpack ${"x".repeat(200)}` },
+      }),
+    );
+    expect(failedSlice[0]).toMatchObject({ kind: "label" });
+    expect((failedSlice[0] as { label: string }).label.length).toBe(
+      "Update Failed: ".length + 80,
+    );
+    expect(failedSlice[1]).toEqual({
+      kind: "action",
+      action: "check-update",
+      icon: "update",
+      label: "Try Updating Again",
+    });
+
+    const waitingShell = findUpdateSlice(
+      menu({
+        status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+        preventSleep: false,
+        enrolled: true,
+        update: { kind: "waiting", version: "0.3.4" },
+      }),
+    );
+    expect(waitingShell).toEqual([
+      { kind: "label", label: "Waiting for Idle to Auto-Update (0.3.4)" },
+      {
+        kind: "action",
+        action: "install-update-now",
+        icon: "update",
+        label: "Stop Tasks & Update Now (0.3.4)",
+      },
+      {
+        kind: "action",
+        action: "cancel-update-wait",
+        label: "Cancel Waiting",
+      },
+    ]);
+
+    const manualWaitingShell = findUpdateSlice(
       menu({
         status: { tone: "busy", label: "Running 1 Task", running: 1 },
         preventSleep: false,
         enrolled: true,
-        update: { kind: waiting ? "waiting" : "ready", version: "0.17.0" },
-      }).slice(0, 3);
-    expect(items(false)[1]).toEqual({
-      kind: "action",
-      action: "open-action-center-running",
-      label: "View Running Task (1)…",
-    });
-    expect(items(false)[2]).toEqual({
-      kind: "action",
-      action: "install-update",
-      label: "Restart to Update (0.17.0)",
-    });
-    expect(items(true)[2]).toEqual({
+        autoInstallUpdatesWhenIdle: false,
+        update: { kind: "waiting", version: "0.3.4" },
+      }),
+    );
+    expect(manualWaitingShell[0]).toEqual({
       kind: "label",
-      label: "Waiting for Idle to Auto-Update (0.17.0)",
-    });
-  });
-
-  it("shows a download in progress", () => {
-    const items = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "downloading", version: "0.17.0" },
-    });
-    expect(items[1]).toEqual({
-      kind: "label",
-      label: "Downloading Update 0.17.0…",
-    });
-  });
-
-  it("says why an update failed and offers to try again", () => {
-    const items = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "failed", error: `Couldn't unpack ${"x".repeat(200)}` },
-    });
-    expect(items[1]).toMatchObject({ kind: "label" });
-    const label = (items[1] as { label: string }).label;
-    expect(label.startsWith("Update Failed: Couldn't unpack")).toBe(true);
-    expect(label.length).toBe("Update Failed: ".length + 80);
-    expect(items[2]).toEqual({
-      kind: "action",
-      action: "check-update",
-      label: "Try Updating Again",
-    });
-  });
-
-  it("offers Check for Updates while idle, shows Checking while checking, and omits update items when updater state is absent", () => {
-    const idleItems = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "idle" },
-    });
-    expect(idleItems[1]).toEqual({
-      kind: "action",
-      action: "check-update",
-      label: "Check for Updates…",
+      label: "Updating to 0.3.4 When Tasks Finish",
     });
 
-    const checkingItems = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "checking" },
-    });
-    expect(checkingItems[1]).toEqual({
-      kind: "label",
-      label: "Checking for Updates…",
-    });
-
-    const absentItems = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-    });
-    expect(absentItems[1]).toEqual({ kind: "separator" });
-  });
-
-  it("links a release this installation cannot apply itself", () => {
-    const item = menu({
-      status: { tone: "online", label: "Online", running: 0 },
-      preventSleep: false,
-      enrolled: true,
-      update: {
-        kind: "available",
-        version: "0.17.0",
-        url: "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
-      },
-    })[1];
-    expect(item).toEqual({
-      kind: "action",
-      action: "install-update",
-      label: "Download LingerX 0.17.0…",
-    });
+    for (const scope of ["web", "backend"] as const) {
+      expect(
+        findUpdateSlice(
+          menu({
+            status: { tone: "online", label: "Online", running: 0 },
+            preventSleep: false,
+            enrolled: true,
+            update: { kind: "ready", version: "0.1.10-v2test.1", scope },
+          }),
+        ),
+      ).toEqual([
+        {
+          kind: "action",
+          action: "install-update",
+          icon: "update",
+          label: "Update Services",
+        },
+      ]);
+      expect(
+        findUpdateSlice(
+          menu({
+            status: { tone: "online", label: "Online", running: 0 },
+            preventSleep: false,
+            enrolled: true,
+            update: { kind: "installing", version: "0.1.10-v2test.1", scope },
+          }),
+        ),
+      ).toEqual([{ kind: "label", label: "Updating Services…" }]);
+    }
   });
 
   it("shows a Computer Use submenu with Stop Using <App> and Stop All when 2+ apps are active", () => {
@@ -238,7 +779,7 @@ describe("trayMenu", () => {
       enrolled: true,
       computerUseApps: [notes],
     });
-    expect(single[2]).toEqual({
+    expect(findSubmenu(single, "Computer Use")).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -258,7 +799,7 @@ describe("trayMenu", () => {
       enrolled: true,
       computerUseApps: [notes, safari],
     });
-    expect(multi[2]).toEqual({
+    expect(findSubmenu(multi, "Computer Use")).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -285,7 +826,7 @@ describe("trayMenu", () => {
     });
   });
 
-  it("offers Dynamic Island HUD toggle and 1-click Reset HUD to Top Center when visible or repositioned", () => {
+  it("offers Dynamic Island HUD toggle at top level and Reset HUD inside Devices & Tools when visible or repositioned", () => {
     const hidden = menu({
       status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
@@ -300,7 +841,7 @@ describe("trayMenu", () => {
       checked: false,
     });
     expect(
-      hidden.some(
+      flattenItems(hidden).some(
         (i) => i.kind === "action" && i.action === "reset-hud-island-position",
       ),
     ).toBe(false);
@@ -318,32 +859,10 @@ describe("trayMenu", () => {
       label: "Dynamic Island HUD",
       checked: true,
     });
-    expect(visible).toContainEqual({
+    expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "reset-hud-island-position",
       label: "Reset HUD to Top Center",
-    });
-
-    const zh = translator("zh-CN");
-    const visibleZh = trayMenu(
-      {
-        status: { tone: "online", label: zhCN.status.idle, running: 0 },
-        preventSleep: false,
-        enrolled: true,
-        hudIslandVisible: true,
-      },
-      zh,
-    );
-    expect(visibleZh).toContainEqual({
-      kind: "action",
-      action: "toggle-hud-island",
-      label: zhCN.tray.hudIsland,
-      checked: true,
-    });
-    expect(visibleZh).toContainEqual({
-      kind: "action",
-      action: "reset-hud-island-position",
-      label: zhCN.tray.resetHudPosition,
     });
   });
 });
@@ -364,227 +883,192 @@ describe("updateNotice", () => {
 });
 
 describe("the tray in Chinese", () => {
-  it("labels the menu and the notifications from the catalog", () => {
-    const zh = translator("zh-CN");
+  it("labels all menu sections and notifications from the zh-CN catalog", () => {
     const items = trayMenu(
       {
+        platform: "darwin",
         status: { tone: "online", label: zhCN.status.idle, running: 0 },
         preventSleep: false,
         enrolled: true,
+        hudIslandVisible: true,
+        interfaceMode: "simple",
         update: { kind: "ready", version: "0.17.0" },
+        activity: baseActivity({
+          needsYouCount: 2,
+          runningCount: 3,
+          anotherMeName: "Linger",
+        }),
       },
       zh,
     );
-    expect(items).toContainEqual({
-      kind: "action",
-      action: "quick-note",
-      label: zhCN.tray.newNote,
+    const all = flattenItems(items);
+    expect(items[0]).toEqual({
+      kind: "label",
+      label: zhCN.tray.statusActiveBoth
+        .replace("{needsYou}", "2")
+        .replace("{running}", "3"),
     });
-    expect(items).toContainEqual({
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "quick-panel",
+        label: zhCN.tray.quickAskNamed.replace("{name}", "Linger"),
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "quick-note",
+        label: zhCN.tray.newNote,
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "copy-recent-logs",
+        label: zhCN.tray.copyRecentLogs,
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "open-about",
+        label: zhCN.tray.about,
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "open-settings",
+        label: zhCN.tray.settings,
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "action",
+        action: "install-update",
+        label: zhCN.tray.restartToUpdate.replace("{version}", "0.17.0"),
+      }),
+    );
+    expect(all).toContainEqual({
       kind: "action",
-      action: "open-action-center",
-      label: zhCN.tray.actionCenter,
-    });
-    expect(items).toContainEqual({
-      kind: "action",
-      action: "toggle-prevent-sleep",
-      label: zhCN.tray.preventSleep,
-      checked: false,
-    });
-    expect(items).toContainEqual({
-      kind: "action",
-      action: "quit",
-      label: zhCN.tray.quit,
-    });
-    expect(items).toContainEqual({
-      kind: "action",
-      action: "install-update",
-      label: zhCN.tray.restartToUpdate.replace("{version}", "0.17.0"),
+      action: "set-interface-mode",
+      label: zhCN.tray.interfaceModeSimple,
+      radio: true,
+      checked: true,
+      interfaceMode: "simple",
     });
     expect(updateNotice({ kind: "ready", version: "0.17.0" }, zh)).toEqual({
       title: zhCN.tray.readyTitle,
       body: zhCN.tray.ready.replace("{version}", "0.17.0"),
     });
+  });
 
-    const busyZh = trayMenu(
-      {
-        status: {
-          tone: "busy",
-          label: zhCN.status.running.other.replace("{count}", "2"),
-          running: 2,
-        },
-        preventSleep: false,
-        enrolled: true,
+  it("shows deferred background engine status and drain/cancel/force actions across phases", () => {
+    const zh = translator("zh-CN");
+
+    const pendingItems = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "pending",
+        mode: "natural_idle",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 2,
+        activeModelInvokes: 0,
+        pendingComponents: ["backend", "daemon"],
       },
-      zh,
-    );
-    expect(busyZh[1]).toEqual({
+    });
+    expect(pendingItems).toContainEqual({
+      kind: "label",
+      label: "Engine 0.16.20 Ready (2 Active Tasks)",
+    });
+    expect(pendingItems).toContainEqual({
       kind: "action",
-      action: "open-action-center-running",
-      label: zhCN.tray.viewRunningTasks.other.replace("{count}", "2"),
+      action: "drain-background-engine",
+      label: "Drain & Switch Engine After Current Tasks",
+    });
+    expect(pendingItems).toContainEqual({
+      kind: "action",
+      action: "force-switch-background-engine",
+      label: "Stop Tasks & Switch Engine Now…",
     });
 
-    const idleZh = trayMenu(
+    const drainingItems = menu({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "pending",
+        mode: "draining",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 1,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      },
+    });
+    expect(drainingItems).toContainEqual({
+      kind: "label",
+      label: "Draining to Switch Engine (0.16.20)…",
+    });
+    expect(drainingItems).toContainEqual({
+      kind: "action",
+      action: "cancel-background-engine-drain",
+      label: "Keep Allowing New Tasks Until Idle",
+    });
+
+    const switchingItems = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "switching",
+        mode: "natural_idle",
+        targetVersion: "0.16.20",
+        activeOperations: 0,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      },
+    });
+    expect(switchingItems).toContainEqual({
+      kind: "label",
+      label: "Switching Background Engine (0.16.20)…",
+    });
+    expect(
+      switchingItems.some(
+        (i) =>
+          i.kind === "action" && i.action === "force-switch-background-engine",
+      ),
+    ).toBe(false);
+
+    const failedItems = trayMenu(
       {
         status: { tone: "online", label: zhCN.status.idle, running: 0 },
         preventSleep: false,
         enrolled: true,
-        update: { kind: "idle" },
+        deferredUpgrade: {
+          phase: "failed",
+          mode: "natural_idle",
+          targetVersion: "0.16.20",
+          activeOperations: 0,
+          activeModelInvokes: 0,
+          pendingComponents: ["daemon"],
+          error: "switch failed",
+        },
       },
       zh,
     );
-    expect(idleZh).toContainEqual({
-      kind: "action",
-      action: "check-update",
-      label: zhCN.tray.checkForUpdates,
-    });
-  });
-
-  it("distinguishes service updates (web/backend) from client major updates (shell) in EN and zh-CN", () => {
-    const zh = translator("zh-CN");
-    for (const scope of ["web", "backend"] as const) {
-      expect(
-        menu({
-          status: { tone: "online", label: "Online", running: 0 },
-          preventSleep: false,
-          enrolled: true,
-          update: { kind: "ready", version: "0.1.10-v2test.1", scope },
-        })[1],
-      ).toEqual({
-        kind: "action",
-        action: "install-update",
-        label: "Update Services",
-      });
-      expect(
-        menu({
-          status: { tone: "online", label: "Online", running: 0 },
-          preventSleep: false,
-          enrolled: true,
-          update: { kind: "downloading", version: "0.1.10-v2test.1", scope },
-        })[1],
-      ).toEqual({
-        kind: "label",
-        label: "Downloading Service Update…",
-      });
-      expect(
-        menu({
-          status: { tone: "busy", label: "Running 1 Task", running: 1 },
-          preventSleep: false,
-          enrolled: true,
-          update: { kind: "waiting", version: "0.1.10-v2test.1", scope },
-        })[2],
-      ).toEqual({
-        kind: "label",
-        label: "Waiting for Idle to Auto-Update Services",
-      });
-      expect(
-        menu({
-          status: { tone: "online", label: "Online", running: 0 },
-          preventSleep: false,
-          enrolled: true,
-          update: { kind: "installing", version: "0.1.10-v2test.1", scope },
-        })[1],
-      ).toEqual({
-        kind: "label",
-        label: "Updating Services…",
-      });
-      expect(
-        trayMenu(
-          {
-            status: { tone: "online", label: zhCN.status.idle, running: 0 },
-            preventSleep: false,
-            enrolled: true,
-            update: { kind: "ready", version: "0.1.10-v2test.1", scope },
-          },
-          zh,
-        )[1],
-      ).toEqual({
-        kind: "action",
-        action: "install-update",
-        label: zhCN.tray.updateServices,
-      });
-    }
-
-    // Shell major updates keep Restart to Update wording.
-    expect(
-      menu({
-        status: { tone: "online", label: "Online", running: 0 },
-        preventSleep: false,
-        enrolled: true,
-        update: { kind: "ready", version: "0.2.0", scope: "shell" },
-      })[1],
-    ).toEqual({
-      kind: "action",
-      action: "install-update",
-      label: "Restart to Update (0.2.0)",
-    });
-
-    // Waiting state offers both immediate force-install and cancel-wait actions.
-    const waitingShell = menu({
-      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "waiting", version: "0.3.4" },
-    });
-    expect(waitingShell.slice(2, 5)).toEqual([
-      { kind: "label", label: "Waiting for Idle to Auto-Update (0.3.4)" },
-      {
-        kind: "action",
-        action: "install-update-now",
-        label: "Stop Tasks & Update Now (0.3.4)",
-      },
-      {
-        kind: "action",
-        action: "cancel-update-wait",
-        label: "Cancel Waiting",
-      },
-    ]);
-
-    const waitingService = menu({
-      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
-      preventSleep: false,
-      enrolled: true,
-      update: { kind: "waiting", version: "0.3.4", scope: "backend" },
-    });
-    expect(waitingService.slice(2, 5)).toEqual([
-      { kind: "label", label: "Waiting for Idle to Auto-Update Services" },
-      {
-        kind: "action",
-        action: "install-update-now",
-        label: "Stop Tasks & Update Services Now",
-      },
-      {
-        kind: "action",
-        action: "cancel-update-wait",
-        label: "Cancel Waiting",
-      },
-    ]);
-
-    // When auto-install-when-idle is explicitly disabled, waiting copy reflects manual queue.
-    const manualWaitingShell = menu({
-      status: { tone: "busy", label: "Running 1 Task", running: 1 },
-      preventSleep: false,
-      enrolled: true,
-      autoInstallUpdatesWhenIdle: false,
-      update: { kind: "waiting", version: "0.3.4" },
-    });
-    expect(manualWaitingShell[2]).toEqual({
+    expect(failedItems).toContainEqual({
       kind: "label",
-      label: "Updating to 0.3.4 When Tasks Finish",
+      label: zhCN.tray.deferredEngineFailed,
     });
-
-    const zhAutoWaiting = trayMenu(
-      {
-        status: { tone: "busy", label: "Running 1 Task", running: 1 },
-        preventSleep: false,
-        enrolled: true,
-        update: { kind: "waiting", version: "0.3.4" },
-      },
-      zh,
-    );
-    expect(zhAutoWaiting[2]).toEqual({
-      kind: "label",
-      label: zhCN.tray.autoWaiting.replace("{version}", "0.3.4"),
+    expect(failedItems).toContainEqual({
+      kind: "action",
+      action: "drain-background-engine",
+      label: zhCN.tray.deferredEngineDrainAction,
     });
   });
 });

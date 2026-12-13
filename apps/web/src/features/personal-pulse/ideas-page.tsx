@@ -20,6 +20,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -52,6 +53,7 @@ function routeForEvidence(
   tenantId: string,
   kind: string,
   ref?: string,
+  lifeAlchemyEnabled = false,
 ): string | null {
   const t = encodeURIComponent(tenantId);
   if (!ref) return null;
@@ -65,7 +67,7 @@ function routeForEvidence(
     case "wiki":
       return `/t/${t}/library/wiki`;
     case "undercurrent":
-      return `/t/${t}/library/life-alchemy`;
+      return lifeAlchemyEnabled ? `/t/${t}/library/life-alchemy` : null;
     default:
       return null;
   }
@@ -133,6 +135,7 @@ function originLabel(kind: PersonalIdeaOriginKind | undefined) {
 
 export function IdeasPage() {
   const { language, t } = useTranslation();
+  const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
   const locale = formatLocale(language);
   const navigate = useNavigate();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
@@ -854,6 +857,7 @@ export function IdeasPage() {
                                       tenantId,
                                       ev.kind,
                                       ev.ref,
+                                      lifeAlchemyEnabled,
                                     );
                                     const label = `${ev.label}${ev.date ? ` · ${ev.date}` : ""}`;
                                     return href ? (

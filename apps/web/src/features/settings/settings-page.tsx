@@ -2,6 +2,7 @@ import {
   Activity01Icon,
   AiBrain01Icon,
   AiChipIcon,
+  BeakerIcon,
   BubbleChatIcon,
   Idea01Icon,
   InformationCircleIcon,
@@ -68,6 +69,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "models",
   "voice",
   "services",
+  "labs",
 ]);
 
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
@@ -277,6 +279,11 @@ export function SettingsLayout() {
           </div>
 
           <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
+            <SettingsLink
+              icon={<Icon icon={BeakerIcon} size={14} />}
+              label={t(settingsMessages.labs)}
+              to="labs"
+            />
             <SettingsLink
               icon={<Icon icon={InformationCircleIcon} size={14} />}
               label={t(settingsMessages.about)}

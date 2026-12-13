@@ -118,6 +118,12 @@ export function readOffline(
     : undefined;
 }
 
+// Reports whether `file` is the single multicall TeamHub binary rather than a
+// legacy standalone `migrate` or `account` executable.
+function isMulticallTeamhubBinary(file) {
+  return /^teamhub(?:\.exe)?$/i.test(path.basename(file));
+}
+
 export function planNativeCommand(
   operation,
   repo,
@@ -155,7 +161,9 @@ export function planNativeCommand(
       return prebuilt?.migrate
         ? {
             command: prebuilt.migrate.file,
-            args: [],
+            args: isMulticallTeamhubBinary(prebuilt.migrate.file)
+              ? ["migrate"]
+              : [],
             cwd: teamhub,
             env,
             verify: prebuilt.migrate.sha256,
@@ -171,7 +179,9 @@ export function planNativeCommand(
       return prebuilt?.account
         ? {
             command: prebuilt.account.file,
-            args,
+            args: isMulticallTeamhubBinary(prebuilt.account.file)
+              ? ["account", ...args]
+              : args,
             cwd: teamhub,
             env,
             verify: prebuilt.account.sha256,

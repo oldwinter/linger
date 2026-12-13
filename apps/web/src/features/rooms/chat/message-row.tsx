@@ -34,6 +34,7 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1319,6 +1320,7 @@ function ConversationMessageActions({
       },
     });
   }
+  const tearOffEnabled = useExperimentalFeature("tear-off-pinned-cards");
   const tearOff = () =>
     openTearOff({
       tenantId,
@@ -1326,7 +1328,7 @@ function ConversationMessageActions({
       messageId: message.id,
       text: messagePlainText(rawMessage),
     });
-  if (!hasCardPayload && rawMessage) {
+  if (tearOffEnabled && !hasCardPayload && rawMessage) {
     overflowItems.push({
       icon: <Icon icon={DragDropVerticalIcon} size={14} />,
       label: t(tearOffMessages.action),

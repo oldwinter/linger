@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
 import { tenantAgentAvailabilityQueryKey } from "../room-queries";
@@ -794,7 +795,9 @@ describe("Room Chat", () => {
     fireEvent.click(slashHint);
     const btwOption = screen.getByRole("option", { name: /\/btw/i });
     expect(btwOption).toHaveTextContent("Side Cabin");
-    expect(screen.getByRole("option", { name: /\/jury/i })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /\/jury/i }),
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("option", { name: /\/skills/i })).toBeVisible();
     expect(
       screen.queryByRole("option", { name: /\/cloud/i }),
@@ -805,6 +808,7 @@ describe("Room Chat", () => {
   });
 
   it("shows bound and local skills alongside /btw, /jury, and /skills in the unified / menu", async () => {
+    setExperimentalFeatureEnabled(undefined, "local-jury", true);
     const runtime = createTestTeamHubRuntime();
     const codexAgent = runtime.seed.tenantAgents.find(
       (agent) => agent.actor.id === "actor-codex",

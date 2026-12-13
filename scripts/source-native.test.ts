@@ -90,6 +90,44 @@ describe("native source commands", () => {
     });
     expect(teamhub).not.toHaveProperty("run");
   });
+  it("dispatches migrate and account subcommands when prebuilt uses the single multicall teamhub binary", () => {
+    for (const file of [
+      "/private/prebuilt/teamhub",
+      "/private/prebuilt/teamhub.exe",
+    ]) {
+      const entry = { file, sha256: "a".repeat(64) };
+      const prebuilt = { teamhub: entry, migrate: entry, account: entry };
+      const withMulticall = { ...tools, prebuilt };
+      expect(planNativeCommand("migrate", repo, withMulticall)).toMatchObject({
+        command: file,
+        args: ["migrate"],
+        cwd: `${repo}/apps/teamhub`,
+        verify: entry.sha256,
+      });
+      expect(
+        planNativeCommand("owner", repo, withMulticall, {
+          OWNER_EMAIL: "owner@test.local",
+        }),
+      ).toMatchObject({
+        command: file,
+        args: [
+          "account",
+          "create-owner",
+          "--email",
+          "owner@test.local",
+          "--password-stdin",
+        ],
+        cwd: `${repo}/apps/teamhub`,
+        verify: entry.sha256,
+      });
+      expect(planNativeCommand("teamhub", repo, withMulticall)).toMatchObject({
+        command: file,
+        args: [],
+        env: { GIN_MODE: "release" },
+        verify: entry.sha256,
+      });
+    }
+  });
   it("runs the desktop's built services instead of the development servers", () => {
     const offline = `${repo}/${OFFLINE_DIRECTORY}`;
     const withServices = { ...tools, offline };

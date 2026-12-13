@@ -3,11 +3,13 @@ package agentregistry
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -54,9 +56,9 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	case row.CreatedByActorID != creator.ID:
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	case row.Status != "active",
-		// Another Me keeps its product-owned description and instructions; its
-		// Sponsor may only rename it or change its Runtime.
-		row.AgentType == "anotherme" && (request.Description != nil || request.Instructions != nil):
+		// Another Me keeps its product-owned description, instructions, and purpose;
+		// its Sponsor may only rename it or change its Runtime.
+		isAnotherMeImmutableFieldEdited(row, request):
 		return httpapi.TenantAgent{}, ErrAgentUpdateUnavailable
 	}
 	runtime := *request.Runtime
@@ -127,11 +129,21 @@ func (s *Service) ExecuteTenantAgentUpdate(
 		return httpapi.TenantAgent{}, ErrAgentHasActiveRuns
 	}
 	description, instructions := row.Description, row.Instructions
+	helperPurpose, helperRule := row.HelperPurpose, row.HelperRule
 	if request.Description != nil {
 		description = *request.Description
 	}
 	if request.Instructions != nil {
 		instructions = *request.Instructions
+	}
+	if request.HelperPurpose != nil {
+		helperPurpose = optionalHelperPurpose(request.HelperPurpose)
+	}
+	if request.HelperRule != nil {
+		helperRule = strings.TrimSpace(*request.HelperRule)
+	}
+	if err := pauseRoutinesForEdit(ctx, queries, creator.ID, row, request); err != nil {
+		return httpapi.TenantAgent{}, err
 	}
 	nextEffort := optionalAgentReasoningEffort(runtime.ReasoningEffort)
 	updated, err := queries.ApplyAgentConfigurationUpdate(ctx, store.ApplyAgentConfigurationUpdateParams{
@@ -140,6 +152,8 @@ func (s *Service) ExecuteTenantAgentUpdate(
 		NextRevision:            row.ConfigurationRevision + 1,
 		Description:             description,
 		Instructions:            instructions,
+		HelperPurpose:           helperPurpose,
+		HelperRule:              helperRule,
 		RuntimeModel:            runtime.Model,
 		RuntimeReasoningEffort:  nextEffort,
 		ComputerID:              *placement.ComputerId,
@@ -273,6 +287,8 @@ func syncAnotherMeRuntimeFollowersTx(
 			NextRevision:            follower.ConfigurationRevision + 1,
 			Description:             follower.Description,
 			Instructions:            follower.Instructions,
+			HelperPurpose:           follower.HelperPurpose,
+			HelperRule:              follower.HelperRule,
 			RuntimeModel:            model,
 			RuntimeReasoningEffort:  reasoningEffort,
 			ComputerID:              computerID,
@@ -300,7 +316,8 @@ func canTreatStaleFollowerUpdateAsSynced(
 		row.FollowsAnotherMeRuntime &&
 		request.ExpectedConfigurationRevision < row.ConfigurationRevision &&
 		!computerChanged && !workspaceGrantChanged &&
-		request.Name == nil && request.Description == nil && request.Instructions == nil
+		request.Name == nil && request.Description == nil && request.Instructions == nil &&
+		request.HelperPurpose == nil && request.HelperRule == nil
 }
 
 func followerRuntimeMatches(
@@ -365,5 +382,35 @@ func agentRegistrationFromUpdateRow(row store.GetAgentRegistrationForUpdateRow) 
 		ComputerID:             row.ComputerID, LocalRuntimeType: row.LocalRuntimeType, WorkspaceGrantID: row.WorkspaceGrantID,
 		CreatedByActorID: row.CreatedByActorID, VisibilityScope: row.VisibilityScope, AgentType: row.AgentType,
 		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
+		ArchivedAt: row.ArchivedAt, ArchivedByActorID: row.ArchivedByActorID,
+		HelperPurpose: row.HelperPurpose, HelperRule: row.HelperRule,
 	}
+}
+
+func isAnotherMeImmutableFieldEdited(row store.GetAgentRegistrationForUpdateRow, request httpapi.TenantAgentUpdateRequest) bool {
+	if row.AgentType != "anotherme" {
+		return false
+	}
+	return request.Description != nil || request.Instructions != nil || request.HelperPurpose != nil || request.HelperRule != nil
+}
+
+func pauseRoutinesForEdit(
+	ctx context.Context,
+	queries *store.Queries,
+	creatorID string,
+	row store.GetAgentRegistrationForUpdateRow,
+	request httpapi.TenantAgentUpdateRequest,
+) error {
+	if !shouldPauseDirectRoutinesOnPurposeChange(row.HelperPurpose, request.HelperPurpose, request.PauseRoutinesOnPurposeChange) {
+		return nil
+	}
+	_, err := reminder.PauseAgentDirectRoomRoutinesInTx(ctx, queries, row.TenantID, row.ActorID, creatorID)
+	return err
+}
+
+func shouldPauseDirectRoutinesOnPurposeChange(current pgtype.Text, next *httpapi.HelperPurpose, requested *bool) bool {
+	if next != nil && current.Valid && current.String == string(httpapi.HelperPurposeOngoingHelp) && string(*next) != string(httpapi.HelperPurposeOngoingHelp) {
+		return requested == nil || *requested
+	}
+	return requested != nil && *requested
 }

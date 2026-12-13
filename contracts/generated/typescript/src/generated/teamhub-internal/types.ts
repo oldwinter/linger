@@ -4224,6 +4224,22 @@ export interface components {
       groups: components["schemas"]["AgentCrewGroupRef"][];
       scenarios: components["schemas"]["AgentCrewScenarioRef"][];
     };
+    /**
+     * @description Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+     * @enum {string}
+     */
+    HelperPurpose: "one_time_goal" | "ongoing_help" | "on_demand_qa";
+    /** @enum {string} */
+    HelperKnowledgeSourceKind: "note" | "document" | "wiki_page";
+    AgentIdentityKnowledgeSource: {
+      id: components["schemas"]["Id"];
+      source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
+      title: string;
+      excerpt?: string;
+      document_id?: components["schemas"]["Id"];
+      wiki_page_key?: string;
+      provenance_label?: string;
+    };
     AgentIdentity: {
       agent_id: components["schemas"]["Id"];
       agent_type: components["schemas"]["AgentType"];
@@ -4231,6 +4247,9 @@ export interface components {
       sponsor: components["schemas"]["AgentSponsorRef"];
       represented_human?: components["schemas"]["AgentRepresentedHumanRef"];
       crew_context?: components["schemas"]["AgentCrewContext"];
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      helper_rule?: string;
+      knowledge_sources?: components["schemas"]["AgentIdentityKnowledgeSource"][];
     };
     /** @description Immutable, case-sensitive Skill Manifest identifier. */
     SkillManifestIdentifier: string;

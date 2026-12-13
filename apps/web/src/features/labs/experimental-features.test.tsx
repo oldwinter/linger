@@ -1,0 +1,479 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { ToastViewport } from "@/components/ui/toast";
+import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
+import { resetBotFmSession } from "@/features/bot-fm/store";
+import {
+  closeTearOff,
+  openTearOff,
+  useTearOff,
+} from "@/features/pinned-widgets/tear-off";
+import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
+import { TearOffHandle } from "@/features/rooms/chat/message-action-button";
+import { OwnMessageReceipts } from "@/features/rooms/chat/own-message-receipts";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { LayoutLauncher } from "@/features/rooms/living-ui/launcher";
+import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+
+import {
+  EXPERIMENTAL_FEATURES,
+  EXPERIMENTAL_FEATURE_IDS,
+  experimentalFeatureForJumpPlace,
+  experimentalFeatureForNavItem,
+} from "./experimental-features";
+import {
+  ExperimentalFeaturesProvider,
+  useExperimentalFeature,
+  useExperimentalFeaturesControl,
+} from "./experimental-features-context";
+import {
+  disableAllExperimentalFeatures,
+  experimentalFeaturesStorageKey,
+  readExperimentalFeatures,
+  restoreExperimentalFeatures,
+  setExperimentalFeatureEnabled,
+} from "./experimental-features-store";
+import { ExperimentalGate } from "./experimental-gate";
+import { ExperimentalRouteGate } from "./experimental-route-gate";
+import { LabsSettingsPage } from "./labs-settings-page";
+
+function createInterfaceContextValue(simple: boolean) {
+  return {
+    ComposerTools: () => null,
+    Invitation: () => null,
+    busy: false,
+    choose: vi.fn(),
+    completed: vi.fn(),
+    createRoom: vi.fn(),
+    direct: true,
+    explore: vi.fn(),
+    inChat: true,
+    invitation: undefined,
+    invite: vi.fn(),
+    markExplored: vi.fn(),
+    openActions: vi.fn(),
+    openSearch: vi.fn(),
+    openSettings: vi.fn(),
+    pending: 0,
+    preview: false,
+    reason: undefined,
+    request: undefined,
+    returnToChat: vi.fn(),
+    rooms: [],
+    setRequest: vi.fn(),
+    showExplore: false,
+    simple,
+  };
+}
+
+function makeHumanMessage(): TeamHubMessage {
+  return {
+    author: {
+      display_name: "Alex",
+      id: "act_human_1",
+      kind: "human",
+    },
+    created_at: "2026-12-13T08:00:00Z",
+    id: "msg_1",
+    message_kind: "conversation",
+    raw_message: "hello world",
+    room_id: "room_1",
+    room_seq: 1,
+    tenant_id: "tenant_1",
+  } as TeamHubMessage;
+}
+
+describe("Experimental features (Labs)", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    clearToasts();
+    closeTearOff();
+    resetBotFmSession();
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+    clearToasts();
+    closeTearOff();
+    resetBotFmSession();
+  });
+
+  it("registers all 7 tier-A features defaulting to off and blocked in Simple Mode", () => {
+    expect(EXPERIMENTAL_FEATURE_IDS).toEqual([
+      "living-ui",
+      "life-alchemy",
+      "tear-off-pinned-cards",
+      "live-studio",
+      "local-jury",
+      "voice-companion-bot-fm",
+      "instant-replay",
+    ]);
+    for (const def of EXPERIMENTAL_FEATURES) {
+      expect(def.defaultEnabled).toBe(false);
+      expect(def.allowInSimpleMode).toBe(false);
+    }
+    expect(experimentalFeatureForNavItem("studio")).toBe("live-studio");
+    expect(experimentalFeatureForNavItem("briefing")).toBe(
+      "voice-companion-bot-fm",
+    );
+    expect(experimentalFeatureForJumpPlace("studio")).toBe("live-studio");
+    expect(experimentalFeatureForJumpPlace("briefing")).toBe(
+      "voice-companion-bot-fm",
+    );
+  });
+
+  it("isolates storage per account, preserves unknown future IDs, and handles invalid JSON", () => {
+    const keyA = experimentalFeaturesStorageKey("acct_a");
+    window.localStorage.setItem(
+      keyA,
+      JSON.stringify({
+        version: 1,
+        enabled: {
+          "life-alchemy": true,
+          "future-experimental-id": true,
+        },
+      }),
+    );
+
+    expect(readExperimentalFeatures("acct_a")["life-alchemy"]).toBe(true);
+    expect(readExperimentalFeatures("acct_b")["life-alchemy"]).toBe(false);
+
+    setExperimentalFeatureEnabled("acct_a", "local-jury", true);
+    const saved = JSON.parse(window.localStorage.getItem(keyA) ?? "{}") as {
+      enabled: Record<string, boolean>;
+    };
+    expect(saved.enabled["future-experimental-id"]).toBe(true);
+    expect(saved.enabled["local-jury"]).toBe(true);
+
+    const disabled = disableAllExperimentalFeatures("acct_a");
+    expect(disabled).toEqual(["life-alchemy", "local-jury"]);
+    expect(readExperimentalFeatures("acct_a")["life-alchemy"]).toBe(false);
+    // Unknown future flag remains untouched on Disable all.
+    const afterDisable = JSON.parse(
+      window.localStorage.getItem(keyA) ?? "{}",
+    ) as { enabled: Record<string, boolean> };
+    expect(afterDisable.enabled["future-experimental-id"]).toBe(true);
+
+    restoreExperimentalFeatures("acct_a", disabled);
+    expect(readExperimentalFeatures("acct_a")["life-alchemy"]).toBe(true);
+    expect(readExperimentalFeatures("acct_a")["local-jury"]).toBe(true);
+
+    window.localStorage.setItem(keyA, "{corrupted");
+    expect(readExperimentalFeatures("acct_a")["life-alchemy"]).toBe(false);
+  });
+
+  it("synchronizes cross-tab storage updates and enforces Simple Mode isolation", () => {
+    function Probe() {
+      const effective = useExperimentalFeature("instant-replay");
+      const control = useExperimentalFeaturesControl();
+      return (
+        <div>
+          <span data-testid="effective">{String(effective)}</span>
+          <span data-testid="raw">
+            {String(control.isRawEnabled("instant-replay"))}
+          </span>
+          <span data-testid="nav-studio">
+            {String(control.isNavItemVisible("studio"))}
+          </span>
+          <span data-testid="jump-briefing">
+            {String(control.isJumpPlaceVisible("briefing"))}
+          </span>
+          <ExperimentalGate id="instant-replay">
+            <span data-testid="gated-child">visible</span>
+          </ExperimentalGate>
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <InterfaceContext value={createInterfaceContextValue(false)}>
+        <ExperimentalFeaturesProvider accountId="acct_sync">
+          <Probe />
+        </ExperimentalFeaturesProvider>
+      </InterfaceContext>,
+    );
+
+    expect(screen.getByTestId("effective").textContent).toBe("false");
+    expect(screen.queryByTestId("gated-child")).toBeNull();
+    expect(screen.getByTestId("nav-studio").textContent).toBe("false");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("false");
+
+    // Simulate another browser tab updating localStorage.
+    act(() => {
+      window.localStorage.setItem(
+        experimentalFeaturesStorageKey("acct_sync"),
+        JSON.stringify({
+          version: 1,
+          enabled: {
+            "instant-replay": true,
+            "live-studio": true,
+            "voice-companion-bot-fm": true,
+          },
+        }),
+      );
+      window.dispatchEvent(new StorageEvent("storage"));
+    });
+
+    expect(screen.getByTestId("effective").textContent).toBe("true");
+    expect(screen.getByTestId("gated-child")).toBeTruthy();
+    expect(screen.getByTestId("nav-studio").textContent).toBe("true");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
+
+    // Switching to Simple Mode hides all experimental entries while keeping raw state intact.
+    rerender(
+      <InterfaceContext value={createInterfaceContextValue(true)}>
+        <ExperimentalFeaturesProvider accountId="acct_sync">
+          <Probe />
+        </ExperimentalFeaturesProvider>
+      </InterfaceContext>,
+    );
+
+    expect(screen.getByTestId("raw").textContent).toBe("true");
+    expect(screen.getByTestId("effective").textContent).toBe("false");
+    expect(screen.queryByTestId("gated-child")).toBeNull();
+    expect(screen.getByTestId("nav-studio").textContent).toBe("false");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("false");
+  });
+
+  it("renders Settings -> Experimental features with live toggle, Open link, Disable all + Undo, and preserves feature data", () => {
+    // Seed feature-owned localStorage data that must never be deleted on toggle off.
+    const layoutKey = 'linger:agent-layout:v1:["tenant_1","acct_1","comp_1"]';
+    const zineKey = "lingerx:sunday-zine:moments:tenant_1";
+    window.localStorage.setItem(
+      layoutKey,
+      '{"variant":"A","reveal":true,"expiresAt":null}',
+    );
+    window.localStorage.setItem(
+      zineKey,
+      '[{"id":"m1","text":"quiet morning"}]',
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/settings/labs"]}>
+        <InterfaceContext value={createInterfaceContextValue(false)}>
+          <ExperimentalFeaturesProvider accountId="acct_1">
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <LabsSettingsPage />
+                    <ToastViewport />
+                  </>
+                }
+                path="/t/:tenantId/settings/labs"
+              />
+            </Routes>
+          </ExperimentalFeaturesProvider>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    const disableAllButton = screen.getByRole("button", {
+      name: "Disable all",
+    });
+    expect(disableAllButton).toBeDisabled();
+
+    const lifeAlchemyToggle = screen.getByTestId("lab-toggle-life-alchemy");
+    const livingUiToggle = screen.getByTestId("lab-toggle-living-ui");
+    expect(lifeAlchemyToggle).not.toBeChecked();
+    expect(livingUiToggle).not.toBeChecked();
+
+    fireEvent.click(lifeAlchemyToggle);
+    fireEvent.click(livingUiToggle);
+
+    expect(lifeAlchemyToggle).toBeChecked();
+    expect(livingUiToggle).toBeChecked();
+    expect(disableAllButton).toBeEnabled();
+    // Standalone route feature exposes direct "Open" link when enabled.
+    const openLink = screen.getByRole("link", { name: "Open" });
+    expect(openLink.getAttribute("href")).toBe(
+      "/t/tenant_1/library/life-alchemy",
+    );
+
+    // Click Disable all -> turns all off and shows Undo toast.
+    fireEvent.click(disableAllButton);
+    expect(lifeAlchemyToggle).not.toBeChecked();
+    expect(livingUiToggle).not.toBeChecked();
+    expect(disableAllButton).toBeDisabled();
+
+    // Feature-owned local data is completely preserved.
+    expect(window.localStorage.getItem(layoutKey)).toContain('"variant":"A"');
+    expect(window.localStorage.getItem(zineKey)).toContain("quiet morning");
+
+    // Click Undo in toast -> restores exact previous selection.
+    const toasts = getToastsSnapshot();
+    expect(toasts).toHaveLength(1);
+    const undoButton = screen.getByRole("button", { name: "Undo" });
+    fireEvent.click(undoButton);
+
+    expect(lifeAlchemyToggle).toBeChecked();
+    expect(livingUiToggle).toBeChecked();
+  });
+
+  it("shows Simple Mode notice on LabsSettingsPage when Simple Mode is active", () => {
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/settings/labs"]}>
+        <InterfaceContext value={createInterfaceContextValue(true)}>
+          <ExperimentalFeaturesProvider accountId="acct_simple">
+            <Routes>
+              <Route
+                element={<LabsSettingsPage />}
+                path="/t/:tenantId/settings/labs"
+              />
+            </Routes>
+          </ExperimentalFeaturesProvider>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("labs-simple-mode-notice")).toBeTruthy();
+  });
+
+  it("gates direct experimental route visits and mounts target in-place on Enable and open", async () => {
+    const loadSpy = vi.fn(async () => ({
+      Component: function FakeLifeAlchemy() {
+        return <div data-testid="loaded-life-alchemy">Loaded receipts</div>;
+      },
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/library/life-alchemy"]}>
+        <InterfaceContext value={createInterfaceContextValue(false)}>
+          <ExperimentalFeaturesProvider accountId="acct_route">
+            <Routes>
+              <Route
+                element={
+                  <ExperimentalRouteGate
+                    featureId="life-alchemy"
+                    load={loadSpy}
+                  />
+                }
+                path="/t/:tenantId/library/life-alchemy"
+              />
+            </Routes>
+          </ExperimentalFeaturesProvider>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByTestId("experimental-route-gate-life-alchemy"),
+    ).toBeTruthy();
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable and open" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("loaded-life-alchemy")).toBeTruthy();
+    });
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(readExperimentalFeatures("acct_route")["life-alchemy"]).toBe(true);
+  });
+
+  it("hides Instant Replay, TearOffHandle, TearOffHost, LayoutLauncher, and BotFmMiniBar by default and cleans up on disable", () => {
+    function TearOffProbe() {
+      const active = useTearOff();
+      return <span data-testid="tearoff-active">{active ? "yes" : "no"}</span>;
+    }
+
+    const message = makeHumanMessage();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <InterfaceContext value={createInterfaceContextValue(false)}>
+            <ExperimentalFeaturesProvider accountId="acct_gate">
+              <OwnMessageReceipts allowReplay message={message} />
+              <TearOffHandle
+                label="Tear off"
+                onOpen={vi.fn()}
+                releaseLabel="Release"
+              />
+              <TearOffHost rooms={[]} tenantId="tenant_1" />
+              <TearOffProbe />
+              <BotFmMiniBar rooms={[]} tenantId="tenant_1" />
+              <LayoutLauncher
+                original={false}
+                preference={{ choice: null, expired: false, save: vi.fn() }}
+                rows={[]}
+                setOriginal={vi.fn()}
+              />
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Everything experimental is strictly hidden by default.
+    expect(
+      screen.queryByRole("button", { name: /Instant Replay/i }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Tear off" })).toBeNull();
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Try two layouts/i }),
+    ).toBeNull();
+
+    // Enable tear-off, open it, then disable -> TearOffHost closes active drawer cleanly.
+    act(() => {
+      setExperimentalFeatureEnabled("acct_gate", "tear-off-pinned-cards", true);
+    });
+    expect(screen.getByRole("button", { name: "Tear off" })).toBeTruthy();
+
+    act(() => {
+      openTearOff({
+        messageId: "msg_1",
+        roomId: "room_1",
+        tenantId: "tenant_1",
+        text: "Last 7 days, 3 minutes",
+      });
+    });
+    expect(screen.getByTestId("tearoff-active").textContent).toBe("yes");
+
+    act(() => {
+      setExperimentalFeatureEnabled(
+        "acct_gate",
+        "tear-off-pinned-cards",
+        false,
+      );
+    });
+    expect(screen.getByTestId("tearoff-active").textContent).toBe("no");
+    expect(screen.queryByRole("button", { name: "Tear off" })).toBeNull();
+
+    // Instant replay stays hidden in Simple Mode even when enabled in storage.
+    act(() => {
+      setExperimentalFeatureEnabled("acct_gate", "instant-replay", true);
+    });
+    expect(
+      screen.getByRole("button", { name: /Instant Replay/i }),
+    ).toBeTruthy();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <InterfaceContext value={createInterfaceContextValue(true)}>
+            <ExperimentalFeaturesProvider accountId="acct_gate">
+              <OwnMessageReceipts allowReplay message={message} />
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.queryByRole("button", { name: /Instant Replay/i }),
+    ).toBeNull();
+    queryClient.clear();
+  });
+});

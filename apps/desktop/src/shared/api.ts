@@ -51,6 +51,7 @@ export type {
 };
 
 export type DesktopThemePreference = "system" | "light" | "dark";
+export type DesktopInterfaceMode = "simple" | "expert";
 
 export interface DesktopMobileCompanionApi {
   getState(): Promise<MobileCompanionState>;
@@ -461,6 +462,36 @@ export interface DesktopUpdatePreferencesPatch {
   readonly updateMirrorUrl?: string | null;
 }
 
+export type DesktopUpdateWaitingReason =
+  | "active_tasks"
+  | "voice_active"
+  | "breaking_update"
+  | "unsafe_runtime_path"
+  | "platform_unsupported"
+  | "incompatible_protocol"
+  | "incompatible_backend"
+  | "daemon_not_detachable";
+
+export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
+
+export type DeferredBackgroundUpgradePhase =
+  | "idle"
+  | "pending"
+  | "switching"
+  | "failed";
+
+export interface DeferredBackgroundUpgradeState {
+  readonly phase: DeferredBackgroundUpgradePhase;
+  readonly mode: DeferredBackgroundUpgradeMode;
+  readonly runningVersion?: string;
+  readonly targetVersion?: string;
+  readonly activeOperations: number;
+  readonly activeModelInvokes: number;
+  readonly pendingComponents: readonly ("backend" | "daemon" | "seed")[];
+  readonly debounceEndsAt?: string;
+  readonly error?: string;
+}
+
 // The updater's progress as the page sees it; the same states the tray shows.
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
@@ -475,6 +506,7 @@ export type DesktopUpdateState =
       readonly version: string;
       readonly scope?: UpdateScope;
       readonly action?: UpdateActionKind;
+      readonly waitingReason?: DesktopUpdateWaitingReason;
       readonly downloadPending?: boolean;
       readonly packageSize?: number;
       readonly progress?: {
@@ -751,6 +783,14 @@ export interface LingerDesktopApi {
     // Post-upgrade guard report & verified 1-click previous-version rollback.
     getGuardReport?(): Promise<DesktopUpdateGuardReport>;
     rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+    // Deferred background engine upgrade coordination after zero-interrupt shell restart.
+    getDeferredBackgroundUpgrade?(): Promise<DeferredBackgroundUpgradeState>;
+    onDeferredBackgroundUpgrade?(
+      callback: (state: DeferredBackgroundUpgradeState) => void,
+    ): () => void;
+    drainAndSwitchBackgroundEngine?(): Promise<void>;
+    cancelBackgroundEngineDrain?(): Promise<void>;
+    forceSwitchBackgroundEngine?(): Promise<void>;
   };
   // Advanced runtime info, paths, links, and update controls for Settings › About.
   readonly about?: {
@@ -822,6 +862,12 @@ export interface LingerDesktopApi {
   readonly theme?: {
     get(): Promise<DesktopThemePreference>;
     set(preference: DesktopThemePreference): Promise<void>;
+  };
+  // Active account interface mode ("simple" | "expert") synced with the tray
+  // while the main window is mounted; null clears the active account binding.
+  readonly interfaceMode?: {
+    report(mode: DesktopInterfaceMode | null): Promise<void>;
+    onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
   };
   // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
   readonly mobileCompanion?: DesktopMobileCompanionApi;
@@ -1110,6 +1156,11 @@ export const IPC = {
   updateMarkChangelogSeen: "update.mark-changelog-seen",
   updateGetGuardReport: "update:get-guard-report",
   updateRollbackToVersion: "update:rollback-to-version",
+  updateDeferredState: "update.deferred-state",
+  updateDeferredStateEvent: "update.deferred-state.event",
+  updateDeferredDrain: "update.deferred-drain",
+  updateDeferredCancelDrain: "update.deferred-cancel-drain",
+  updateDeferredForceSwitch: "update.deferred-force-switch",
   aboutInfo: "about.info",
   aboutRevealPath: "about.reveal-path",
   aboutOpenExternal: "about.open-external",
@@ -1130,6 +1181,8 @@ export const IPC = {
   languageSet: "language.set",
   themeGet: "theme.get",
   themeSet: "theme.set",
+  interfaceModeReport: "interface-mode.report",
+  interfaceModeSetEvent: "interface-mode.set.event",
   mobileCompanionState: "desktop.mobile-companion.state",
   mobileCompanionStateEvent: "desktop.mobile-companion.state.event",
   mobileCompanionRun: "desktop.mobile-companion.run",

@@ -129,7 +129,7 @@ func (s *Service) GetRoom(ctx context.Context, accountID, roomID string) (httpap
 			model = sideChatRoomModel(room, creator, store.Actor{
 				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
 				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
-			}, peer.Active)
+			}, peer.Active, peer.Archived)
 		} else if !errors.Is(sideChatErr, pgx.ErrNoRows) {
 			return httpapi.Room{}, internal("resolve Side Chat peer", sideChatErr)
 		}
@@ -141,7 +141,7 @@ func (s *Service) GetRoom(ctx context.Context, accountID, roomID string) (httpap
 			model = directRoomModel(room, creator, store.Actor{
 				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
 				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
-			}, peer.Active)
+			}, peer.Active, peer.Archived)
 		} else if !errors.Is(directErr, pgx.ErrNoRows) {
 			return httpapi.Room{}, internal("resolve Direct Room peer", directErr)
 		}

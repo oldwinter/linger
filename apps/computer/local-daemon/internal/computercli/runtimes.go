@@ -16,6 +16,22 @@ import (
 )
 
 var resolveBundledRuntimePaths = defaultBundledRuntimePaths
+var resolveBundledToolsNodePath = defaultBundledToolsNodePath
+
+func defaultBundledToolsNodePath() string {
+	executable, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	installation, err := localtools.Installed(executable)
+	if err != nil || installation == nil {
+		return ""
+	}
+	return installation.NodePath
+}
 
 func defaultBundledRuntimePaths() map[string]string {
 	executable, err := os.Executable()
@@ -140,6 +156,7 @@ func requestRuntimeChecks(ctx context.Context, types []string, request runtimeRe
 		Environment:     request.environment,
 		Runtimes:        selectedRuntimes,
 		TempBase:        request.tempBase,
+		ToolsNodePath:   resolveBundledToolsNodePath(),
 	})
 	if err != nil {
 		return nil, err

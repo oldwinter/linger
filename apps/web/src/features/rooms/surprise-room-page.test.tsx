@@ -96,4 +96,56 @@ describe("Surprise me", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Spin" }));
     expect(screen.getByText(/It landed on /)).toBeVisible();
   });
+
+  it("switches visual styles, opens Quick Peek on demand, and preserves the recent trail", async () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(prefers-reduced-motion: reduce)",
+    }));
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const runtime = createTestTeamHubRuntime();
+    const router = createMemoryRouter(
+      [
+        { element: <SurpriseRoomPage />, path: "/t/:tenantId/surprise" },
+        {
+          element: <p>Opened the room</p>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/surprise"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Wait for rooms to load, then switch across all 3 visual themes.
+    await screen.findByRole("button", { name: "Spin" });
+    fireEvent.click(screen.getByRole("radio", { name: "Orbital Dial" }));
+    expect(
+      document.querySelector('[data-deck-visual="orbital-dial"]'),
+    ).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Split-Flap" }));
+    expect(
+      document.querySelector('[data-deck-visual="split-flap"]'),
+    ).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Index Deck" }));
+    fireEvent.click(screen.getByRole("button", { name: "Spin" }));
+    expect(screen.getByText(/It landed on /)).toBeVisible();
+    expect(screen.getByTestId("surprise-recent-trail")).toBeVisible();
+
+    // Expand Quick Peek lazily.
+    fireEvent.click(screen.getByTestId("room-quick-peek-toggle"));
+    expect(await screen.findByTestId("room-quick-peek")).toBeVisible();
+  });
 });

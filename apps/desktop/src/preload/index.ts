@@ -5,7 +5,9 @@ import {
   framelessVoiceIslandInset,
   supportsFramelessVoiceIsland,
   type ComputerStatus,
+  type DeferredBackgroundUpgradeState,
   type DesktopDriverInstallState,
+  type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
   type DesktopSettings,
@@ -133,6 +135,24 @@ const api: LingerDesktopApi = {
     getGuardReport: () => ipcRenderer.invoke(IPC.updateGetGuardReport),
     rollbackToPreviousVersion: () =>
       ipcRenderer.invoke(IPC.updateRollbackToVersion),
+    getDeferredBackgroundUpgrade: () =>
+      ipcRenderer.invoke(IPC.updateDeferredState),
+    onDeferredBackgroundUpgrade: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DeferredBackgroundUpgradeState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.updateDeferredStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.updateDeferredStateEvent, listener);
+      };
+    },
+    drainAndSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredDrain),
+    cancelBackgroundEngineDrain: () =>
+      ipcRenderer.invoke(IPC.updateDeferredCancelDrain),
+    forceSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredForceSwitch),
   },
   about: {
     getInfo: () => ipcRenderer.invoke(IPC.aboutInfo),
@@ -195,6 +215,17 @@ const api: LingerDesktopApi = {
   theme: {
     get: () => ipcRenderer.invoke(IPC.themeGet),
     set: (preference) => ipcRenderer.invoke(IPC.themeSet, preference),
+  },
+  interfaceMode: {
+    report: (mode) => ipcRenderer.invoke(IPC.interfaceModeReport, mode),
+    onSet: (callback) => {
+      const listener = (_event: unknown, mode: DesktopInterfaceMode): void =>
+        callback(mode);
+      ipcRenderer.on(IPC.interfaceModeSetEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.interfaceModeSetEvent, listener);
+      };
+    },
   },
   mobileCompanion: {
     getState: () => ipcRenderer.invoke(IPC.mobileCompanionState),

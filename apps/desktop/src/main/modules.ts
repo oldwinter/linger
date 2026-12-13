@@ -41,12 +41,17 @@ export interface BusEvents {
   "computer.renamed": [];
   // The local server's installer reported new runtime or localmodels paths.
   "computer.runtime": [];
+  // An attached detached daemon differs from the expected shell/store binary.
+  "computer.binary_rotation_pending": [];
   "computer_use.changed": [apps: readonly ComputerUseApp[]];
+  "deferred-upgrade.changed": [];
   "diagnostics.changed": [];
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];
   "grants.changed": [];
   "hud-island.changed": [];
+  // Active account interface mode ("simple" | "expert") synced from the main window.
+  "interface-mode.changed": [mode: "simple" | "expert" | null];
   // The shell's language changed; menus, the tray and shell pages redraw.
   "language.changed": [language: Language];
   "local-server.busy": [busy: boolean];

@@ -35,12 +35,14 @@ type localAiControlP2 struct {
 	hubSearcher               func(context.Context, localmodelspkg.CustomHubSearchRequest) (localmodelspkg.CustomHubSearchResponse, error)
 	onIncidentEvent           func(telemetrypkg.IncidentEventInput)
 	lastAirlockSkipAt         time.Time
+	meshLoop                  computeMeshLoopState
 }
 
 func newLocalAiControlP2(nowFn func() time.Time) *localAiControlP2 {
 	return &localAiControlP2{
 		benchmarkMgr: bench.NewManager(bench.NewRunner(bench.RunnerOptions{Now: nowFn}), nowFn),
 		hubSearchSem: make(chan struct{}, maxConcurrentHubSearches),
+		meshLoop:     newComputeMeshLoopState(),
 	}
 }
 

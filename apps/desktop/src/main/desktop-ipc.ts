@@ -22,6 +22,10 @@ import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import {
+  registerDeferredUpgradeIpc,
+  runRollbackToPreviousVersion,
+} from "./desktop-ipc-deferred.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
@@ -38,8 +42,7 @@ import {
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
-import { homeRedactor, type DiagnosticsModule } from "./diagnostics.js";
-import { redactDiagnostics } from "./diagnostics-redaction.js";
+import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import {
@@ -58,6 +61,11 @@ import {
 } from "./magpie-install-gate.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
+import {
+  hasForbiddenObjectKeys,
+  rejectForbiddenKeys,
+  sanitizeErrorForRenderer,
+} from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -127,49 +135,7 @@ const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
   issues: "https://github.com/oldwinter/linger/issues",
 };
 
-const FORBIDDEN_OBJECT_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
-const MAX_IPC_ERROR_CHARS = 500;
-const MAX_INSPECT_DEPTH = 6;
-
 const noControlChars = (value: string): boolean => !hasControlChars(value);
-
-function hasForbiddenObjectKeys(value: unknown, depth = 0): boolean {
-  if (depth > MAX_INSPECT_DEPTH) return true;
-  if (value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) {
-    return value.some((item) => hasForbiddenObjectKeys(item, depth + 1));
-  }
-  for (const key of Object.keys(value)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key)) return true;
-    if (
-      hasForbiddenObjectKeys((value as Record<string, unknown>)[key], depth + 1)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function sanitizeErrorForRenderer(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const withoutHome = homeRedactor(os.homedir());
-  const redacted = withoutHome(redactDiagnostics(raw)).trim();
-  if (!redacted) return "Operation failed";
-  return redacted.length > MAX_IPC_ERROR_CHARS
-    ? `${redacted.slice(0, MAX_IPC_ERROR_CHARS - 3)}...`
-    : redacted;
-}
-
-function rejectForbiddenKeys(value: unknown): unknown {
-  if (hasForbiddenObjectKeys(value)) {
-    throw new Error("Invalid IPC payload");
-  }
-  return value;
-}
 
 const grantIdInput = z
   .string()
@@ -226,6 +192,7 @@ const pinnedCardUpdateInput = z
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
 const languageInput = z.enum(LANGUAGES);
 const themePreferenceInput = z.enum(THEME_PREFERENCES);
+const interfaceModeInput = z.enum(["simple", "expert"]).nullable();
 const channelInput = z.enum(CONFIGURED_UPDATE_CHANNELS);
 const desktopReleaseChannelInput = z.enum(DESKTOP_RELEASE_CHANNELS);
 const updateCheckIntervalMinutesInput = z.union([
@@ -856,6 +823,9 @@ export class DesktopIpcModule implements Module {
       ctx.config.update({ theme: next });
       applyShellTheme(next);
     });
+    handle(IPC.interfaceModeReport, (mode) => {
+      this.#tray?.setInterfaceMode?.(interfaceModeInput.parse(mode));
+    });
     handle(IPC.voiceWindowSetBounds, (frameName, bounds) =>
       windows.setVoiceWindowBounds(
         voiceWindowFrameNameInput.parse(frameName),
@@ -1162,25 +1132,18 @@ export class DesktopIpcModule implements Module {
         });
         throw new Error("Rollback arguments are not allowed");
       }
-      if (typeof updater.rollbackToPreviousVersion !== "function") {
-        return {
-          ok: false,
-          code: "not_available",
-          message: "Version rollback is not available in this installation.",
-        } as const;
-      }
-      try {
-        return await updater.rollbackToPreviousVersion();
-      } catch (error) {
-        ctx.log.warn("ipc.rollback_failed", {
-          error: redactDiagnostics(String(error)),
-        });
-        return {
-          ok: false,
-          code: "rollback_failed",
-          message: sanitizeErrorForRenderer(error),
-        } as const;
-      }
+      return runRollbackToPreviousVersion(
+        ctx,
+        updater,
+        sanitizeErrorForRenderer,
+      );
+    });
+    const offDeferredUpgrade = registerDeferredUpgradeIpc({
+      ctx,
+      daemon,
+      optionalModule,
+      handle,
+      sendToWindow: (channel, payload) => sendToWindow(channel, payload),
     });
     handle(IPC.aboutInfo, () => aboutInfo());
     handle(IPC.aboutRevealPath, async (rawTarget) => {
@@ -1504,6 +1467,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("bundle.update_changed", pushUpdate),
+      offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
@@ -1552,6 +1516,7 @@ export class DesktopIpcModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#tray?.setInterfaceMode?.(null);
     this.#artifactFiles?.dispose();
     this.#artifactFolders?.dispose();
     for (const off of this.#unsubscribe.splice(0)) off();

@@ -57,6 +57,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/rooms/:/events"},
 	{"GET", "/v0/rooms/:/members"},
 	{"PUT", "/v0/rooms/:/members/:"},
+	{"DELETE", "/v0/rooms/:/members/:"},
 	{"PUT", "/v0/rooms/:/participation"},
 	{"GET", "/v0/rooms/:/messages"},
 	{"GET", "/v0/rooms/:/messages/:"},
@@ -277,6 +278,20 @@ var mobileRoutes = []struct {
 	{"POST", "/v0/local-arena/debates"},
 	{"POST", "/v0/local-arena/debates/stream"},
 	{"POST", "/v0/rooms/:/jury-verdicts"},
+	// LingerX Helpers: purpose overview, reversible archive/restore, goal completion, knowledge sources, selective handoffs, and intake.
+	{"GET", "/v0/tenants/:/agents/:/archive-preview"},
+	{"POST", "/v0/tenants/:/agents/:/archive"},
+	{"POST", "/v0/tenants/:/agents/:/restore"},
+	{"GET", "/v0/tenants/:/agents/:/helper-overview"},
+	{"POST", "/v0/tenants/:/agents/:/goals/:/complete"},
+	{"GET", "/v0/tenants/:/agents/:/knowledge-sources"},
+	{"POST", "/v0/tenants/:/agents/:/knowledge-sources"},
+	{"DELETE", "/v0/tenants/:/agents/:/knowledge-sources/:"},
+	{"POST", "/v0/tenants/:/agents/:/handoffs/preview"},
+	{"POST", "/v0/tenants/:/agents/:/handoffs"},
+	{"GET", "/v0/tenants/:/agents/:/handoffs"},
+	{"POST", "/v0/tenants/:/helpers/intake-plan"},
+	{"POST", "/v0/tenants/:/helpers/from-conversation"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

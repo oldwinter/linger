@@ -117,6 +117,25 @@ func TestParseSupportedDeepLinks(t *testing.T) {
 			},
 		},
 		{
+			name: "helpers_home",
+			raw:  "lingerx://helpers?host_id=host_mac_1",
+			want: deeplink.Link{
+				Kind:   deeplink.KindHelpers,
+				RawURI: "lingerx://helpers?host_id=host_mac_1",
+				HostID: "host_mac_1",
+			},
+		},
+		{
+			name: "helper_detail",
+			raw:  "lingerx://helper/hlp_123?host_id=host_mac_1",
+			want: deeplink.Link{
+				Kind:     deeplink.KindHelper,
+				RawURI:   "lingerx://helper/hlp_123?host_id=host_mac_1",
+				HelperID: "hlp_123",
+				HostID:   "host_mac_1",
+			},
+		},
+		{
 			name: "room_with_matching_event_and_message",
 			raw:  "lingerx://room/room_1?event_id=msg_7&message=msg_7",
 			want: deeplink.Link{

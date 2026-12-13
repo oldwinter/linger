@@ -259,6 +259,7 @@ export interface ExecutionContextStore {
   ): Promise<"updated" | "not_found">;
   remove(ref: ExecutionContextRef): Promise<"removed" | "not_found">;
   removeByAgent(agentId: string): Promise<number>;
+  evictByAgent?(agentId: string): Promise<number>;
   subscribe?(
     listener: (record: Readonly<ExecutionContextRecord>) => void,
   ): () => void;

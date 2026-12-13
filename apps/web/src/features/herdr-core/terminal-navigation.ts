@@ -9,15 +9,17 @@ export type TerminalTarget =
 
 const eventName = "linger:open-terminal";
 
-export function openTerminal(target: TerminalTarget) {
-  window.dispatchEvent(new CustomEvent(eventName, { detail: target }));
+export function openTerminal(target?: TerminalTarget) {
+  window.dispatchEvent(new CustomEvent(eventName, { detail: target ?? null }));
 }
 
 export function subscribeTerminalTarget(
-  open: (target: TerminalTarget) => void,
+  open: (target?: TerminalTarget) => void,
 ) {
   function handle(event: Event) {
-    if (event instanceof CustomEvent && event.detail) open(event.detail);
+    if (event instanceof CustomEvent) {
+      open((event.detail as TerminalTarget | null | undefined) ?? undefined);
+    }
   }
   window.addEventListener(eventName, handle);
   return () => window.removeEventListener(eventName, handle);

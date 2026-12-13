@@ -219,6 +219,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
     expect(
@@ -455,6 +456,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {
@@ -581,6 +583,7 @@ describe("Browser preferences", () => {
   const PREFERENCE_KEYS = [
     "last-room.v1:account-a",
     "linger.room-composer-draft:account-a:tenant-a:room-a",
+    "room-deck-preferences.v1:account-a",
     "room-mention-snooze.v1:account-a",
     "room-mention-mute.v1:account-a",
     "room-snooze.v1:account-a",
@@ -611,6 +614,7 @@ describe("Browser preferences", () => {
     ).toEqual([
       "Last opened room",
       "Composer drafts",
+      "Room discovery stage style and audio",
       "Room mention snoozes and mutes",
       "Snoozed Rooms",
       "Room list filter",

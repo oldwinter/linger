@@ -157,5 +157,9 @@ func AgentRegistrationFromRecord(row store.GetAgentRegistrationRow) store.AgentR
 		AvatarKey:                    row.AvatarKey,
 		RuntimeConfigurationRevision: row.RuntimeConfigurationRevision,
 		FollowsAnotherMeRuntime:      row.FollowsAnotherMeRuntime,
+		ArchivedAt:                   row.ArchivedAt,
+		ArchivedByActorID:            row.ArchivedByActorID,
+		HelperPurpose:                row.HelperPurpose,
+		HelperRule:                   row.HelperRule,
 	}
 }

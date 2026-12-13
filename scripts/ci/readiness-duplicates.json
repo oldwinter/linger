@@ -5729,6 +5729,10 @@
       "apps/teamhub/internal/collaboration/message_attachments.go",
       "apps/teamhub/internal/messagecreation/core.go"
     ],
+    "viewModel.showToast(message = msg, actionLabel = actionLabel, onAction = onAction)": [
+      "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/MainActivity.kt",
+      "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/screens/HelpersRouteHost.kt"
+    ],
     "WHERE excluded.document_id=document.id AND excluded.tenant_id=document.tenant_id": [
       "apps/teamhub/internal/document/wiki_incremental.go",
       "apps/teamhub/internal/document/wiki_sources.go"

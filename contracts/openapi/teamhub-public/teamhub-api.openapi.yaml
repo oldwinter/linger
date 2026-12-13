@@ -512,11 +512,31 @@ paths:
       operationId: listTenantAgents
       summary: List every Agent Registration in an accessible Tenant.
       description: >-
-        Returns complete Agent Registration records for every status. Product Clients use
-        created_by and status to determine Sponsor-owned admission candidates.
+        Returns complete Agent Registration records. Defaults to active Agents; pass status=archived
+        or status=all to include Sponsor-owned archived Helpers. Product Clients use created_by and
+        status to determine Sponsor-owned admission candidates.
       parameters:
         - $ref: '../components/common.yaml#/components/parameters/Cursor'
         - $ref: '../components/common.yaml#/components/parameters/Limit'
+        - name: status
+          in: query
+          required: false
+          description: Filter by lifecycle status (active by default; archived and all include only Sponsor-owned archived Helpers).
+          schema:
+            $ref: '../components/helpers.yaml#/components/schemas/TenantAgentListStatusFilter'
+        - name: purpose
+          in: query
+          required: false
+          description: Optional filter by configured Helper purpose.
+          schema:
+            $ref: '../components/helpers.yaml#/components/schemas/HelperPurpose'
+        - name: q
+          in: query
+          required: false
+          description: Optional case-insensitive search substring over Helper name, description, helper_rule, and knowledge source titles.
+          schema:
+            type: string
+            maxLength: 120
       responses:
         '200':
           description: Tenant Agents in stable registration creation order.
@@ -859,6 +879,65 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/helpers/intake-plan:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperIntakePlan'
+  /v0/tenants/{tenantId}/helpers/from-conversation:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperFromConversation'
+  /v0/tenants/{tenantId}/agents/{agentId}/helper-overview:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperOverview'
+  /v0/tenants/{tenantId}/agents/{agentId}/archive-preview:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/agentArchivePreview'
+  /v0/tenants/{tenantId}/agents/{agentId}/archive:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/agentArchive'
+  /v0/tenants/{tenantId}/agents/{agentId}/restore:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/agentRestore'
+  /v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+      - $ref: '#/components/parameters/WorkItemId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperGoalComplete'
+  /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperKnowledgeSources'
+  /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+      - name: sourceId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/Id'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperKnowledgeSourceItem'
+  /v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperHandoffPreview'
+  /v0/tenants/{tenantId}/agents/{agentId}/handoffs:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-helpers.yaml#/helperHandoffs'
   /v0/tenants/{tenantId}/agents/{agentId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'

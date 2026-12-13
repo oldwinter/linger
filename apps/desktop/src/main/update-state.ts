@@ -37,6 +37,13 @@ export function shellUpdateView(
       },
     };
   }
+  if (state.kind === "waiting") {
+    return {
+      kind: "waiting",
+      version: state.version,
+      ...(state.waitingReason ? { waitingReason: state.waitingReason } : {}),
+    };
+  }
   return state;
 }
 

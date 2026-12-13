@@ -48,8 +48,12 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 
 @Composable
-internal fun rememberReplay(core: CoreScopeDto?, detail: RoomDetailScopeDto): ReplayRecorder? {
-    if (core == null || !canRecordReplay(core, detail.room) || detail.roomId != detail.room?.id) return null
+internal fun rememberReplay(
+    core: CoreScopeDto?,
+    detail: RoomDetailScopeDto,
+    enabled: Boolean = true,
+): ReplayRecorder? {
+    if (!enabled || core == null || !canRecordReplay(core, detail.room) || detail.roomId != detail.room?.id) return null
     val recorder = remember(core.activeHost?.id, core.tenantId, core.currentActorId(), detail.roomId) {
         ReplayRecorder(SystemClock::elapsedRealtime)
     }

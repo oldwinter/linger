@@ -13,14 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/livekit/protocol/auth"
-	"github.com/livekit/protocol/livekit"
-	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
-	"github.com/twitchtv/twirp"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type LiveKitConfig struct {
@@ -39,12 +33,11 @@ type LiveKitConfig struct {
 // names the epoch to record in the Room metadata and observes the recorder
 // reports it stores through the Voice Runtime API.
 type LiveKitProvider struct {
-	cfg      LiveKitConfig
-	epochs   recordingEpochs
-	rooms    *lksdk.RoomServiceClient
-	dispatch *lksdk.AgentDispatchClient
-	now      func() time.Time
-	poll     time.Duration
+	cfg    LiveKitConfig
+	epochs recordingEpochs
+	client *liveKitTwirpClient
+	now    func() time.Time
+	poll   time.Duration
 }
 
 const voiceRuntimeAgentName = "linger-voice-runtime"
@@ -68,11 +61,10 @@ func NewLiveKitProvider(cfg LiveKitConfig, pool *pgxpool.Pool) (*LiveKitProvider
 		return nil, err
 	}
 	return &LiveKitProvider{
-		cfg:      cfg,
-		epochs:   store.New(pool),
-		rooms:    lksdk.NewRoomServiceClient(cfg.APIURL, cfg.APIKey, cfg.APISecret),
-		dispatch: lksdk.NewAgentDispatchServiceClient(cfg.APIURL, cfg.APIKey, cfg.APISecret),
-		now:      time.Now, poll: 200 * time.Millisecond,
+		cfg:    cfg,
+		epochs: store.New(pool),
+		client: newLiveKitTwirpClient(cfg.APIURL, cfg.APIKey, cfg.APISecret),
+		now:    time.Now, poll: 200 * time.Millisecond,
 	}, nil
 }
 
@@ -111,26 +103,26 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
 	defer cancel()
 	if !session.RequirePublisher {
-		if _, err := p.rooms.CreateRoom(ctx, &livekit.CreateRoomRequest{
+		if _, err := p.client.CreateRoom(ctx, &liveKitCreateRoomRequest{
 			Name: session.RoomName, EmptyTimeout: 300, DepartureTimeout: 10, MaxParticipants: 8,
 		}); err != nil {
 			return err
 		}
 	}
-	participants, err := p.rooms.ListParticipants(ctx, &livekit.ListParticipantsRequest{Room: session.RoomName})
+	participants, err := p.client.ListParticipants(ctx, &liveKitListParticipantsRequest{Room: session.RoomName})
 	if session.RequirePublisher && isLiveKitNotFound(err) {
 		return errPublisherAbsent
 	}
 	if err != nil {
 		return err
 	}
-	var participantList []*livekit.ParticipantInfo
+	var participantList []*liveKitParticipantInfo
 	if participants != nil {
 		participantList = participants.Participants
 	}
 	participantIdentities := make(map[string]struct{}, len(participantList))
 	for _, participant := range participantList {
-		if participant != nil && participant.Identity != "" && participant.State == livekit.ParticipantInfo_ACTIVE {
+		if participant != nil && participant.Identity != "" && participant.State == liveKitParticipantStateActive {
 			participantIdentities[participant.Identity] = struct{}{}
 		}
 	}
@@ -139,11 +131,11 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 			return errPublisherAbsent
 		}
 	}
-	dispatches, err := p.dispatch.ListDispatch(ctx, &livekit.ListAgentDispatchRequest{Room: session.RoomName})
+	dispatches, err := p.client.ListDispatch(ctx, &liveKitListAgentDispatchRequest{Room: session.RoomName})
 	if err != nil {
 		return err
 	}
-	var dispatchList []*livekit.AgentDispatch
+	var dispatchList []*liveKitAgentDispatch
 	if dispatches != nil {
 		dispatchList = dispatches.AgentDispatches
 	}
@@ -166,7 +158,7 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 func (p *LiveKitProvider) ensureAgentDispatch(
 	ctx context.Context,
 	roomName, agent string,
-	dispatches []*livekit.AgentDispatch,
+	dispatches []*liveKitAgentDispatch,
 	metadata string,
 	participantIdentities map[string]struct{},
 	lastInputStartedAt time.Time,
@@ -175,15 +167,15 @@ func (p *LiveKitProvider) ensureAgentDispatch(
 		return nil
 	}
 	for _, dispatchID := range staleVoiceRuntimeDispatches(agent, dispatches, metadata, participantIdentities, lastInputStartedAt) {
-		_, deleteErr := p.dispatch.DeleteDispatch(ctx, &livekit.DeleteAgentDispatchRequest{
-			DispatchId: dispatchID,
+		_, deleteErr := p.client.DeleteDispatch(ctx, &liveKitDeleteAgentDispatchRequest{
+			DispatchID: dispatchID,
 			Room:       roomName,
 		})
 		if deleteErr != nil && !isLiveKitNotFound(deleteErr) {
 			return deleteErr
 		}
 	}
-	_, err := p.dispatch.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
+	_, err := p.client.CreateDispatch(ctx, &liveKitCreateAgentDispatchRequest{
 		Room: roomName, AgentName: agent, Metadata: metadata,
 	})
 	return err
@@ -214,10 +206,9 @@ func (p *LiveKitProvider) CommitDictationTurn(ctx context.Context, session provi
 		return err
 	}
 	topic := "linger.voice.dictation.commit"
-	_, err = p.rooms.SendData(ctx, &livekit.SendDataRequest{
-		Room: session.RoomName, Data: data, Kind: livekit.DataPacket_RELIABLE, Topic: &topic,
+	return p.client.SendData(ctx, &liveKitSendDataRequest{
+		Room: session.RoomName, Data: data, Kind: liveKitDataPacketReliable, Topic: &topic,
 	})
-	return err
 }
 
 type publisherPhoneIDKey struct{}
@@ -247,7 +238,7 @@ func (p *LiveKitProvider) IssuePublisherGrant(
 	// hardware_control recording sessions remain strictly publish-only.
 	interactive := session.Purpose == PurposeChatLive || session.Purpose == PurposeChatDictation
 	canPublish, canSubscribe, canPublishData := true, interactive, interactive
-	grant := &auth.VideoGrant{
+	grant := &liveKitVideoGrant{
 		RoomJoin: true, Room: session.RoomName,
 		CanPublish: &canPublish, CanSubscribe: &canSubscribe, CanPublishData: &canPublishData,
 		CanPublishSources: []string{"microphone"},
@@ -259,18 +250,18 @@ func (p *LiveKitProvider) IssuePublisherGrant(
 	if phoneID := publisherPhoneID(ctx); phoneID != "" {
 		attributes["linger.voice_phone_id"] = phoneID
 	}
-	token, err := auth.NewAccessToken(p.cfg.APIKey, p.cfg.APISecret).
-		SetIdentity(session.ParticipantIdentity).
-		SetValidFor(p.cfg.CredentialTTL).
-		SetAttributes(attributes).
-		SetVideoGrant(grant).
-		ToJWT()
+	issuedAt := p.now()
+	token, err := signLiveKitJWT(p.cfg.APIKey, p.cfg.APISecret, issuedAt, p.cfg.CredentialTTL, liveKitTokenClaims{
+		Identity:   session.ParticipantIdentity,
+		Attributes: attributes,
+		Video:      grant,
+	})
 	if err != nil {
 		return PublisherGrant{}, err
 	}
 	return PublisherGrant{
 		Endpoint: p.cfg.PublicURL, Credential: token,
-		ExpiresAt: p.now().Add(p.cfg.CredentialTTL), Generation: generation,
+		ExpiresAt: issuedAt.Add(p.cfg.CredentialTTL), Generation: generation,
 	}, nil
 }
 
@@ -282,7 +273,7 @@ func (p *LiveKitProvider) RuntimeInputStatus(ctx context.Context, session provid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	participants, err := p.rooms.ListParticipants(ctx, &livekit.ListParticipantsRequest{Room: session.RoomName})
+	participants, err := p.client.ListParticipants(ctx, &liveKitListParticipantsRequest{Room: session.RoomName})
 	if isLiveKitNotFound(err) {
 		return RuntimeInputStatus{}, nil
 	}
@@ -295,12 +286,12 @@ func (p *LiveKitProvider) RuntimeInputStatus(ctx context.Context, session provid
 	generationStr := strconv.FormatInt(generation, 10)
 	publisherTracks := make(map[string]bool)
 	for _, participant := range participants.Participants {
-		if participant == nil || participant.State != livekit.ParticipantInfo_ACTIVE || participant.Identity != session.ParticipantIdentity ||
+		if participant == nil || participant.State != liveKitParticipantStateActive || participant.Identity != session.ParticipantIdentity ||
 			participant.Attributes["linger.voice_generation"] != generationStr {
 			continue
 		}
 		for _, track := range participant.Tracks {
-			if track != nil && track.Sid != "" && track.Source == livekit.TrackSource_MICROPHONE {
+			if track != nil && track.Sid != "" && track.Source == liveKitTrackSourceMicrophone {
 				publisherTracks[track.Sid] = true
 			}
 		}
@@ -308,7 +299,7 @@ func (p *LiveKitProvider) RuntimeInputStatus(ctx context.Context, session provid
 	var failureCode string
 	var failureTerminal bool
 	for _, participant := range participants.Participants {
-		if participant == nil || participant.State != livekit.ParticipantInfo_ACTIVE || participant.Kind != livekit.ParticipantInfo_AGENT {
+		if participant == nil || participant.State != liveKitParticipantStateActive || participant.Kind != liveKitParticipantKindAgent {
 			continue
 		}
 		if len(publisherTracks) > 0 {
@@ -357,7 +348,7 @@ func agentAsrFailure(attributes map[string]string, generationStr string) (string
 func (p *LiveKitProvider) RevokePublisher(ctx context.Context, session providerSession) error {
 	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
 	defer cancel()
-	_, err := p.rooms.DeleteRoom(ctx, &livekit.DeleteRoomRequest{
+	err := p.client.DeleteRoom(ctx, &liveKitDeleteRoomRequest{
 		Room: session.RoomName,
 	})
 	if isLiveKitNotFound(err) {
@@ -372,7 +363,7 @@ func (p *LiveKitProvider) RevokePublisher(ctx context.Context, session providerS
 func (p *LiveKitProvider) DisconnectPublisher(ctx context.Context, session providerSession) error {
 	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
 	defer cancel()
-	_, err := p.rooms.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{
+	err := p.client.RemoveParticipant(ctx, &liveKitRemoveParticipantRequest{
 		Room:     session.RoomName,
 		Identity: session.ParticipantIdentity,
 	})
@@ -384,7 +375,7 @@ func (p *LiveKitProvider) DisconnectPublisher(ctx context.Context, session provi
 
 func hasVoiceRuntimeDispatch(
 	agent string,
-	dispatches []*livekit.AgentDispatch,
+	dispatches []*liveKitAgentDispatch,
 	metadata string,
 	participantIdentities map[string]struct{},
 	lastInputStartedAt time.Time,
@@ -399,7 +390,7 @@ func hasVoiceRuntimeDispatch(
 
 func activeVoiceRuntimeDispatch(
 	agent string,
-	dispatch *livekit.AgentDispatch,
+	dispatch *liveKitAgentDispatch,
 	metadata string,
 	participantIdentities map[string]struct{},
 	lastInputStartedAt time.Time,
@@ -412,13 +403,13 @@ func activeVoiceRuntimeDispatch(
 		return dispatchAwaitingAssignment(state, unassignedDispatchGrace)
 	}
 	for _, job := range state.Jobs {
-		if job == nil || job.State == nil || job.State.Status == livekit.JobStatus_JS_PENDING {
+		if job == nil || job.State == nil || job.State.Status == liveKitJobStatusPending {
 			if dispatchAwaitingAssignment(state, time.Minute) {
 				return true
 			}
 			continue
 		}
-		if job.State.Status == livekit.JobStatus_JS_RUNNING {
+		if job.State.Status == liveKitJobStatusRunning {
 			if job.State.ParticipantIdentity == "" {
 				if dispatchAwaitingAssignment(state, time.Minute) {
 					return true
@@ -450,7 +441,7 @@ const unassignedDispatchGrace = 15 * time.Second
 
 // dispatchAwaitingAssignment reports whether a dispatch without a joined job
 // is still young enough to keep waiting for a worker.
-func dispatchAwaitingAssignment(state *livekit.AgentDispatchState, grace time.Duration) bool {
+func dispatchAwaitingAssignment(state *liveKitAgentDispatchState, grace time.Duration) bool {
 	if state == nil || state.CreatedAt <= 0 {
 		return false
 	}
@@ -460,7 +451,7 @@ func dispatchAwaitingAssignment(state *livekit.AgentDispatchState, grace time.Du
 
 func staleVoiceRuntimeDispatches(
 	agent string,
-	dispatches []*livekit.AgentDispatch,
+	dispatches []*liveKitAgentDispatch,
 	metadata string,
 	participantIdentities map[string]struct{},
 	lastInputStartedAt time.Time,
@@ -468,25 +459,11 @@ func staleVoiceRuntimeDispatches(
 	stale := make([]string, 0, len(dispatches))
 	for _, dispatch := range dispatches {
 		if dispatch != nil && dispatch.AgentName == agent &&
-			!activeVoiceRuntimeDispatch(agent, dispatch, metadata, participantIdentities, lastInputStartedAt) && dispatch.Id != "" {
-			stale = append(stale, dispatch.Id)
+			!activeVoiceRuntimeDispatch(agent, dispatch, metadata, participantIdentities, lastInputStartedAt) && dispatch.ID != "" {
+			stale = append(stale, dispatch.ID)
 		}
 	}
 	return stale
-}
-
-// isLiveKitNotFound reads the structured error code only. The LiveKit client
-// surfaces a plain Twirp error, or a gRPC status when the response carries
-// error details.
-func isLiveKitNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	var twirpErr twirp.Error
-	if errors.As(err, &twirpErr) {
-		return twirpErr.Code() == twirp.NotFound
-	}
-	return status.Code(err) == codes.NotFound
 }
 
 // recordingDirective is the Room metadata Voice Runtime follows: while it names
@@ -521,15 +498,15 @@ func (p *LiveKitProvider) StartCapture(ctx context.Context, capture providerCapt
 }
 
 func providerFailureCode(err error) string {
-	var rpcError twirp.Error
+	var rpcError *liveKitTwirpError
 	if errors.As(err, &rpcError) {
-		return string(rpcError.Code())
+		return rpcError.Code
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "deadline_exceeded"
+		return twirpCodeDeadlineExceeded
 	}
 	if errors.Is(err, context.Canceled) {
-		return "canceled"
+		return twirpCodeCanceled
 	}
 	return "provider_failed"
 }
@@ -571,12 +548,12 @@ func (p *LiveKitProvider) StopCapture(ctx context.Context, capture providerCaptu
 }
 
 func (p *LiveKitProvider) recordingDirective(ctx context.Context, roomName string) (recordingDirective, error) {
-	response, err := p.rooms.ListRooms(ctx, &livekit.ListRoomsRequest{Names: []string{roomName}})
+	response, err := p.client.ListRooms(ctx, &liveKitListRoomsRequest{Names: []string{roomName}})
 	if err != nil {
 		return recordingDirective{}, err
 	}
 	if response == nil || len(response.Rooms) == 0 || response.Rooms[0] == nil {
-		return recordingDirective{}, twirp.NotFoundError("room does not exist")
+		return recordingDirective{}, newLiveKitTwirpError(twirpCodeNotFound, "room does not exist")
 	}
 	var directive recordingDirective
 	if raw := response.Rooms[0].Metadata; raw != "" {
@@ -592,7 +569,7 @@ func (p *LiveKitProvider) setRecordingDirective(ctx context.Context, roomName st
 	if err != nil {
 		return err
 	}
-	_, err = p.rooms.UpdateRoomMetadata(ctx, &livekit.UpdateRoomMetadataRequest{Room: roomName, Metadata: string(encoded)})
+	_, err = p.client.UpdateRoomMetadata(ctx, &liveKitUpdateRoomMetadataRequest{Room: roomName, Metadata: string(encoded)})
 	return err
 }
 

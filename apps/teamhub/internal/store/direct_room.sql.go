@@ -43,6 +43,36 @@ func (q *Queries) DirectRoomPeerIsActive(ctx context.Context, roomID string) (bo
 	return column_1, err
 }
 
+const directRoomPeerIsNotRevoked = `-- name: DirectRoomPeerIsNotRevoked :one
+SELECT coalesce((
+  SELECT registration.status<>'revoked'
+  FROM rooms room
+  LEFT JOIN rooms direct
+    ON direct.id=coalesce(room.side_chat_of_room_id,room.id)
+   AND direct.tenant_id=room.tenant_id
+   AND room.side_chat_kind<>'btw'
+  LEFT JOIN active_room_members btw_agent_member
+    ON btw_agent_member.room_id=room.id
+   AND btw_agent_member.tenant_id=room.tenant_id
+   AND btw_agent_member.actor_id<>room.owner_human_actor_id
+   AND room.side_chat_kind='btw'
+  JOIN agent_registrations registration
+    ON registration.actor_id=coalesce(direct.direct_agent_actor_id,direct.channel_agent_actor_id,btw_agent_member.actor_id)
+   AND registration.tenant_id=room.tenant_id
+  WHERE room.id=$1::text
+  LIMIT 1
+),true)::boolean
+`
+
+// Direct Rooms of active or archived Agents remain immutable and cannot be
+// room-archived or deleted until the Agent registration is permanently revoked.
+func (q *Queries) DirectRoomPeerIsNotRevoked(ctx context.Context, roomID string) (bool, error) {
+	row := q.db.QueryRow(ctx, directRoomPeerIsNotRevoked, roomID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getChannelRoomByPair = `-- name: GetChannelRoomByPair :one
 SELECT id,tenant_id,name,description,created_by_actor_id,
        next_room_seq,created_at,updated_at,
@@ -245,7 +275,8 @@ func (q *Queries) GetDirectRoomByPair(ctx context.Context, arg GetDirectRoomByPa
 const getDirectRoomPeerForAccount = `-- name: GetDirectRoomPeerForAccount :one
 SELECT peer.id,peer.tenant_id,peer.kind,peer.display_name,
        peer.account_id,peer.handle,peer.created_at,
-       (registration.status='active')::boolean AS active
+       (registration.status='active')::boolean AS active,
+       (registration.status='archived')::boolean AS archived
 FROM rooms direct
 JOIN actors caller
   ON caller.id=direct.direct_human_actor_id
@@ -275,6 +306,7 @@ type GetDirectRoomPeerForAccountRow struct {
 	Handle      pgtype.Text        `json:"handle"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	Active      bool               `json:"active"`
+	Archived    bool               `json:"archived"`
 }
 
 func (q *Queries) GetDirectRoomPeerForAccount(ctx context.Context, arg GetDirectRoomPeerForAccountParams) (GetDirectRoomPeerForAccountRow, error) {
@@ -289,6 +321,7 @@ func (q *Queries) GetDirectRoomPeerForAccount(ctx context.Context, arg GetDirect
 		&i.Handle,
 		&i.CreatedAt,
 		&i.Active,
+		&i.Archived,
 	)
 	return i, err
 }

@@ -4,6 +4,7 @@ import { lazy, Suspense, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { useT } from "@/i18n/use-translation";
 import { HoldButton } from "./hold-button";
 import type { useAgentLayout } from "./use-agent-layout";
@@ -22,7 +23,15 @@ function PreviewUnavailable({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function LayoutLauncher({
+export function LayoutLauncher(
+  props: ReturnType<typeof useAgentLayout>["controls"],
+) {
+  const enabled = useExperimentalFeature("living-ui");
+  if (!enabled) return null;
+  return <LayoutLauncherActive {...props} />;
+}
+
+function LayoutLauncherActive({
   rows,
   preference,
   original,

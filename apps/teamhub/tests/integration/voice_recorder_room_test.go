@@ -17,9 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/livekit/protocol/livekit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
-	"google.golang.org/protobuf/proto"
 )
 
 // voiceRecorderRoom fakes the LiveKit RoomService that carries the recording
@@ -43,7 +41,7 @@ type voiceRecorderRoom struct {
 	refuse func(http.ResponseWriter) bool
 	// handle serves other RoomService calls; it returns nil for an
 	// unexpected call.
-	handle func(path string, body []byte) proto.Message
+	handle func(path string, body []byte) any
 	// stops counts directive withdrawals.
 	stops atomic.Int32
 }
@@ -97,21 +95,26 @@ func (r *voiceRecorderRoom) serve(w http.ResponseWriter, request *http.Request) 
 		r.t.Error(err)
 		return
 	}
-	var result proto.Message
+	var result any
 	switch {
 	case strings.HasSuffix(request.URL.Path, "/ListRooms"):
-		var list livekit.ListRoomsRequest
-		if err = proto.Unmarshal(body, &list); err != nil || len(list.Names) != 1 {
+		var list struct {
+			Names []string `json:"names"`
+		}
+		if err = json.Unmarshal(body, &list); err != nil || len(list.Names) != 1 {
 			r.t.Errorf("unexpected ListRooms request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		r.mutex.Lock()
-		result = &livekit.ListRoomsResponse{Rooms: []*livekit.Room{{Name: list.Names[0], Metadata: r.metadata[list.Names[0]]}}}
+		result = map[string]any{"rooms": []map[string]any{{"name": list.Names[0], "metadata": r.metadata[list.Names[0]]}}}
 		r.mutex.Unlock()
 	case strings.HasSuffix(request.URL.Path, "/UpdateRoomMetadata"):
-		var update livekit.UpdateRoomMetadataRequest
-		if err = proto.Unmarshal(body, &update); err != nil {
+		var update struct {
+			Room     string `json:"room"`
+			Metadata string `json:"metadata"`
+		}
+		if err = json.Unmarshal(body, &update); err != nil {
 			r.t.Error(err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -137,7 +140,7 @@ func (r *voiceRecorderRoom) serve(w http.ResponseWriter, request *http.Request) 
 				r.report(request.Context(), next, "active", time.Now(), 0)
 			}
 		}
-		result = &livekit.Room{Name: update.Room, Metadata: update.Metadata}
+		result = map[string]any{"name": update.Room, "metadata": update.Metadata}
 	default:
 		if r.handle != nil {
 			result = r.handle(request.URL.Path, body)
@@ -148,13 +151,13 @@ func (r *voiceRecorderRoom) serve(w http.ResponseWriter, request *http.Request) 
 			return
 		}
 	}
-	encoded, err := proto.Marshal(result)
+	encoded, err := json.Marshal(result)
 	if err != nil {
 		r.t.Error(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/protobuf")
+	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(encoded)
 }
 

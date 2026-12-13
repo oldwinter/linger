@@ -24,6 +24,7 @@ import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   SegmentedTabs,
   type SegmentedTab,
@@ -238,6 +239,8 @@ function localizeEditionNarration(
 
 export function MomentsPage() {
   const { language, t } = useTranslation();
+  const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
+  const liveStudioEnabled = useExperimentalFeature("live-studio");
   const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const todayStr = dayKey(new Date());
@@ -1092,16 +1095,20 @@ export function MomentsPage() {
                   label={t(m.flywheelLinkGoals)}
                   to={`/t/${encodeURIComponent(tenantId)}/goals`}
                 />
-                <MarginLink
-                  icon={Ticket02Icon}
-                  label={t(m.flywheelLinkAlchemy)}
-                  to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
-                />
-                <MarginLink
-                  icon={Building02Icon}
-                  label={t(m.flywheelLinkStudio)}
-                  to={`/t/${encodeURIComponent(tenantId)}/studio`}
-                />
+                {lifeAlchemyEnabled ? (
+                  <MarginLink
+                    icon={Ticket02Icon}
+                    label={t(m.flywheelLinkAlchemy)}
+                    to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+                  />
+                ) : null}
+                {liveStudioEnabled ? (
+                  <MarginLink
+                    icon={Building02Icon}
+                    label={t(m.flywheelLinkStudio)}
+                    to={`/t/${encodeURIComponent(tenantId)}/studio`}
+                  />
+                ) : null}
               </nav>
             </section>
           </aside>

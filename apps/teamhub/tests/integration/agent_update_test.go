@@ -5,6 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"image"
+	"image/color"
+	_ "image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -412,10 +416,19 @@ func TestTenantAgentUpdateRejectsRunningAndSteeringLocalWork(t *testing.T) {
 func assertAgentAvatarLifecycle(t *testing.T, env *testEnv, sponsor, otherDevice *http.Client, actorID string) {
 	t.Helper()
 	path := "/v0/tenants/" + acmeTenant + "/agents/" + actorID + "/avatar"
-	imageBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
-	image := "data:image/png;base64," + base64.StdEncoding.EncodeToString(imageBytes)
+	pngSrc := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for y := 4; y < 12; y++ {
+		for x := 4; x < 12; x++ {
+			pngSrc.SetNRGBA(x, y, color.NRGBA{R: 38, G: 138, B: 146, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, pngSrc); err != nil {
+		t.Fatalf("encode png fixture: %v", err)
+	}
+	avatarImage := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBuf.Bytes())
 	status, _, body := env.request(sponsor, http.MethodPut, path, map[string]any{
-		"avatar_key": "image:3366ff", "avatar_image": image,
+		"avatar_key": "image:3366ff", "avatar_image": avatarImage,
 	}, "")
 	var avatar tenantAgentUpdateView
 	decode(t, body, &avatar)
@@ -429,13 +442,16 @@ func assertAgentAvatarLifecycle(t *testing.T, env *testEnv, sponsor, otherDevice
 	if listed.AvatarKey != "image:3366ff" || listed.AvatarImageURL != firstURL {
 		t.Fatalf("listed avatar key=%q url=%q want %q", listed.AvatarKey, listed.AvatarImageURL, firstURL)
 	}
-	// Any Human who sees the Agent reads the bytes; the named version is immutable.
+	// Any Human who sees the Agent reads the re-encoded PNG bytes; the named version is immutable.
 	status, header, body := env.request(otherDevice, http.MethodGet, firstURL, nil, "")
-	if status != http.StatusOK || !bytes.Equal(body, imageBytes) ||
+	if status != http.StatusOK ||
 		header.Get("Content-Type") != "image/png" ||
 		header.Get("Cache-Control") != "private, max-age=31536000, immutable" ||
 		header.Get("ETag") == "" || header.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("avatar image status=%d headers=%v body=%q", status, header, body)
+		t.Fatalf("avatar image status=%d headers=%v bodyLen=%d", status, header, len(body))
+	}
+	if cfg, format, err := image.DecodeConfig(bytes.NewReader(body)); err != nil || format != "png" || cfg.Width != 16 || cfg.Height != 16 {
+		t.Fatalf("served avatar image decode err=%v format=%q dims=%dx%d", err, format, cfg.Width, cfg.Height)
 	}
 	etag := header.Get("ETag")
 	conditional, err := http.NewRequest(http.MethodGet, env.server.URL+firstURL, nil)
@@ -457,18 +473,22 @@ func assertAgentAvatarLifecycle(t *testing.T, env *testEnv, sponsor, otherDevice
 	if status != http.StatusOK || avatar.AvatarKey != "image:ff6633" || avatar.AvatarImageURL != firstURL {
 		t.Fatalf("keep avatar image status=%d body=%s", status, body)
 	}
-	// A new image is a new version: a new URL, and the old one stops caching.
+	// A new valid static WebP image is decoded and re-encoded to a safe static format with a new version URL.
+	const opaqueWebPBase64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvD8ADAAdQxZpUsv+BiOh/AAA="
 	status, _, body = env.request(sponsor, http.MethodPut, path, map[string]any{
-		"avatar_key": "image:ff6633", "avatar_image": "data:image/webp;base64,UklGRg==",
+		"avatar_key": "image:ff6633", "avatar_image": "data:image/webp;base64," + opaqueWebPBase64,
 	}, "")
 	decode(t, body, &avatar)
 	if status != http.StatusOK || avatar.AvatarImageURL == "" || avatar.AvatarImageURL == firstURL {
 		t.Fatalf("replace avatar image status=%d url=%q first=%q", status, avatar.AvatarImageURL, firstURL)
 	}
-	status, header, _ = env.request(otherDevice, http.MethodGet, firstURL, nil, "")
-	if status != http.StatusOK || header.Get("Content-Type") != "image/webp" ||
+	status, header, body = env.request(otherDevice, http.MethodGet, firstURL, nil, "")
+	if status != http.StatusOK || header.Get("Content-Type") != "image/jpeg" ||
 		header.Get("Cache-Control") != "private, no-cache" {
 		t.Fatalf("stale avatar version status=%d headers=%v", status, header)
+	}
+	if cfg, format, err := image.DecodeConfig(bytes.NewReader(body)); err != nil || format != "jpeg" || cfg.Width != 16 || cfg.Height != 16 {
+		t.Fatalf("re-encoded webp avatar decode err=%v format=%q dims=%dx%d", err, format, cfg.Width, cfg.Height)
 	}
 	status, _, body = env.request(sponsor, http.MethodPut, path, map[string]any{
 		"avatar_key": "orb:9f56f2", "avatar_image": "",
@@ -485,7 +505,13 @@ func assertAgentAvatarLifecycle(t *testing.T, env *testEnv, sponsor, otherDevice
 		!containsJSONText(body, "AGENT_AVATAR_IMAGE_NOT_FOUND") {
 		t.Fatalf("cleared avatar image status=%d body=%s", status, body)
 	}
+	htmlAsPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("<html><script>alert('xss')</script></html>"))
+	webpPolyglot := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(append([]byte{'R', 'I', 'F', 'F', 4, 0, 0, 0, 'W', 'E', 'B', 'P'}, []byte("<html><script>alert(1)</script></html>")...))
 	for _, invalid := range []map[string]any{
+		{"avatar_key": "orb:9f56f2", "avatar_image": htmlAsPNG},
+		{"avatar_key": "orb:9f56f2", "avatar_image": webpPolyglot},
+		{"avatar_key": "orb:9f56f2", "avatar_image": "data:image/webp;base64,UklGRg=="},
+		{"avatar_key": "image:FF00AA"},
 		{"avatar_key": "orb:9f56f2", "avatar_image": "data:image/gif;base64,R0lGOD=="},
 		{"avatar_key": "orb:9f56f2", "avatar_image": "data:image/png;base64,not base64!"},
 		{"avatar_key": "orb:9f56f2", "avatar_image": "data:image/png;base64," + strings.Repeat("A", 131072)},

@@ -71,6 +71,13 @@ it("stops an earlier release before an install replaces its files", () => {
   expect(script).not.toContain("Programs\\Simplex");
 });
 
+it("enables solid LZMA compression and datablock deduplication", () => {
+  expect(script).toMatch(/^SetCompressor \/SOLID lzma$/m);
+  expect(script).toMatch(/^SetDatablockOptimize on$/m);
+  expect(script).not.toMatch(/^SetCompressor zlib$/m);
+  expect(script).not.toMatch(/^SetDatablockOptimize off$/m);
+});
+
 it("stores pre-compressed archives uncompressed while keeping regular files compressed", () => {
   const section = block('Section "LingerX"', "SectionEnd");
   expect(section).not.toContain('\n  File /r "${STAGE}\\*"');

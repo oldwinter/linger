@@ -225,12 +225,29 @@ export interface AgentCrewContext {
   readonly scenarios: readonly AgentCrewScenarioRef[];
 }
 
+export type HelperPurpose = "one_time_goal" | "ongoing_help" | "on_demand_qa";
+
+export type HelperKnowledgeSourceKind = "note" | "document" | "wiki_page";
+
+export interface AgentIdentityKnowledgeSource {
+  readonly id: string;
+  readonly sourceKind: HelperKnowledgeSourceKind;
+  readonly title: string;
+  readonly documentId?: string;
+  readonly wikiPageKey?: string;
+  readonly provenanceLabel?: string;
+  readonly excerpt?: string;
+}
+
 export interface ResolvedAgentIdentity {
   readonly actorId: ActorId;
   readonly agentType: AgentType;
   readonly representedHuman?: AgentRepresentedHuman;
   readonly sponsor: AgentSponsorIdentity;
   readonly crewContext?: AgentCrewContext;
+  readonly helperPurpose?: HelperPurpose;
+  readonly helperRule?: string;
+  readonly knowledgeSources?: readonly AgentIdentityKnowledgeSource[];
 }
 
 export interface AgentIdentityResolver {

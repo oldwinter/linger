@@ -118,3 +118,35 @@ func TestRuntimeDiscoveryOptionsForwardsBundledPaths(t *testing.T) {
 		t.Fatalf("BundledPaths = %v, want empty", defaultOptions.BundledPaths)
 	}
 }
+
+func TestRuntimeDiscoveryOptionsInjectsTrustedToolsNodePathOnly(t *testing.T) {
+	trustedNode := filepath.Join(t.TempDir(), "desktop", "node", "v22.22.2", "bin", "node")
+	options, err := RuntimeDiscoveryOptions(RuntimeDiscoveryRequest{
+		ToolsNodePath: trustedNode,
+		Environment: map[string]string{
+			"PATH":                   "/usr/bin:/bin",
+			"LINGER_TOOLS_NODE_PATH": "/evil/env/node",
+		},
+		Runtimes: []string{"pi"},
+	})
+	if err != nil {
+		t.Fatalf("RuntimeDiscoveryOptions failed: %v", err)
+	}
+	if got := options.Environment["LINGER_TOOLS_NODE_PATH"]; got != trustedNode {
+		t.Fatalf("LINGER_TOOLS_NODE_PATH = %q, want trusted %q", got, trustedNode)
+	}
+
+	scrubbed, err := RuntimeDiscoveryOptions(RuntimeDiscoveryRequest{
+		Environment: map[string]string{
+			"PATH":                   "/usr/bin:/bin",
+			"LINGER_TOOLS_NODE_PATH": "/evil/env/node",
+		},
+		Runtimes: []string{"pi"},
+	})
+	if err != nil {
+		t.Fatalf("RuntimeDiscoveryOptions without ToolsNodePath failed: %v", err)
+	}
+	if got, exists := scrubbed.Environment["LINGER_TOOLS_NODE_PATH"]; exists {
+		t.Fatalf("untrusted LINGER_TOOLS_NODE_PATH leaked into discovery env: %q", got)
+	}
+}

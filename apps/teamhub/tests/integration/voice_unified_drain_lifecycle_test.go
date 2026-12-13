@@ -17,13 +17,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/livekit/protocol/livekit"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicetranscription"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestVoiceClosingSessionReleasesForegroundLockWhileDrainingCapture(t *testing.T) {
@@ -838,9 +836,9 @@ func TestLocalArchiveRecoveryYieldsToForegroundLocalRecording(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	env, alice, _ := newHardwareVoiceCaptureEnvWithStorageAndLimitsAndConfig(t, 1<<20, 1<<30, nil)
 	recorder := newVoiceRecorderRoom(t, env.pool)
-	recorder.handle = func(path string, _ []byte) proto.Message {
+	recorder.handle = func(path string, _ []byte) any {
 		if strings.HasSuffix(path, "/DeleteRoom") {
-			return &livekit.DeleteRoomResponse{}
+			return map[string]any{}
 		}
 		return nil
 	}

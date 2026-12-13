@@ -547,6 +547,74 @@ export interface DiagnosticsOptions {
   readonly userHome?: string;
 }
 
+export interface RecentLogsOptions {
+  readonly logsDir: string;
+  readonly homes?: readonly string[];
+  readonly maxBytes?: number;
+  readonly maxFiles?: number;
+  readonly userHome?: string;
+}
+
+// Reads the tail of the newest regular .log files inside `logsDir`, applying
+// the same secret, credential, service-log, and home-path redaction pipeline
+// as `collectDiagnostics`. Returns null when no non-empty log files exist.
+export const readRecentRedactedLogs = async (
+  options: RecentLogsOptions,
+): Promise<string | null> => {
+  const logsDir = path.resolve(options.logsDir);
+  const maxBytes = Math.max(1_024, Math.floor(options.maxBytes ?? 24_000));
+  const maxFiles = Math.max(1, Math.floor(options.maxFiles ?? 3));
+  let entries: string[];
+  try {
+    entries = await readdir(logsDir);
+  } catch {
+    return null;
+  }
+  const candidates = entries
+    .filter((name) => name.toLowerCase().endsWith(".log"))
+    .map((name) => path.join(logsDir, name))
+    .filter((file) => !excludedFromDiagnostics(file));
+  const recentFiles = await newestRegularFiles(candidates, maxFiles);
+  if (recentFiles.length === 0) return null;
+
+  const homes = [
+    ...new Set((options.homes ?? []).map((home) => path.resolve(home))),
+  ];
+  const keys = [
+    ...new Set([
+      ...homes.flatMap((home) => savedSecretValues(home, LOCAL_INSTANCE)),
+      ...(
+        await Promise.all(homes.map((home) => localmodelsSecretValues(home)))
+      ).flat(),
+    ]),
+  ].sort((a, b) => b.length - a.length);
+  const withoutHome = homeRedactor(options.userHome ?? os.homedir());
+
+  const perFileBudget = Math.max(
+    1_024,
+    Math.floor(maxBytes / recentFiles.length),
+  );
+  const sections: string[] = [];
+  for (const file of recentFiles) {
+    if (!(await isFileBelow(logsDir, file))) continue;
+    let raw: string;
+    try {
+      raw = await readTail(file, perFileBudget);
+    } catch {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let sanitized = trimmed;
+    for (const key of keys) sanitized = sanitized.replaceAll(key, "[REDACTED]");
+    sanitized = withoutHome(redactServiceLogText(redactDiagnostics(sanitized)));
+    sections.push(`=== ${path.basename(file)} ===\n${sanitized}`);
+  }
+  if (sections.length === 0) return null;
+  const combined = sections.join("\n\n");
+  return combined.length > maxBytes ? combined.slice(-maxBytes) : combined;
+};
+
 // Writes linger-diagnostics-<time>.zip with every text redacted and
 // returns its path, entries and size.
 export const collectDiagnostics = async (
@@ -801,6 +869,26 @@ export class DiagnosticsModule implements Module {
   async openLogs(): Promise<void> {
     const error = await this.#options.openFolder(this.#options.logs);
     if (error) throw new Error(`Couldn't open ${this.#options.logs}: ${error}`);
+  }
+
+  // Reads and redacts the tail of recent desktop/daemon log files for one-click
+  // clipboard copy from the tray menu. Returns null when no log entries exist.
+  async readRecentLogs(maxBytes = 24_000): Promise<string | null> {
+    const logsDir = path.resolve(this.#options.logs);
+    const local =
+      this.#optionalModule<LocalServerStatusReader>("LocalServer")?.status();
+    const homes = [
+      ...new Set(
+        [this.#options.home, ...(local ? [local.location.path] : [])].map((h) =>
+          path.resolve(h),
+        ),
+      ),
+    ];
+    return readRecentRedactedLogs({
+      logsDir,
+      homes,
+      maxBytes,
+    });
   }
 
   // Saves the bundle and shows it in its folder; one at a time.

@@ -70,6 +70,9 @@ fun SettingsDetailHost(
     onBack: () -> Unit,
     onRefreshSettingsScope: () -> Unit,
     onShowToast: (message: String, isError: Boolean) -> Unit,
+    onShowUndoToast: (message: String, actionLabel: String, onAction: () -> Unit) -> Unit = { msg, _, _ ->
+        onShowToast(msg, false)
+    },
     modifier: Modifier = Modifier,
     showBackButton: Boolean = true,
 ) {
@@ -121,6 +124,11 @@ fun SettingsDetailHost(
                 controller = controller,
                 onBack = onBack,
                 onShowToast = onShowToast,
+                modifier = modifier,
+            )
+            SettingsDetailSection.LABS -> SettingsLabsScreen(
+                onBack = onBack,
+                onShowUndoToast = onShowUndoToast,
                 modifier = modifier,
             )
         }

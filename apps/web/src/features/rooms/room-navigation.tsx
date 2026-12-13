@@ -34,6 +34,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -605,10 +606,20 @@ export function RoomNavigation({
     tenant.id,
   ]);
 
-  const navZones = useMemo(
-    () => resolvePrimaryNavZones(navPreferences, activeRouteItemId),
-    [activeRouteItemId, navPreferences],
-  );
+  const labs = useExperimentalFeaturesControl();
+  const navZones = useMemo(() => {
+    const resolved = resolvePrimaryNavZones(navPreferences, activeRouteItemId);
+    return {
+      hiddenItems: resolved.hiddenItems.filter(labs.isNavItemVisible),
+      primaryItems: resolved.primaryItems.filter(labs.isNavItemVisible),
+      temporaryActiveItem:
+        resolved.temporaryActiveItem &&
+        labs.isNavItemVisible(resolved.temporaryActiveItem)
+          ? resolved.temporaryActiveItem
+          : null,
+      utilityItems: resolved.utilityItems.filter(labs.isNavItemVisible),
+    };
+  }, [activeRouteItemId, labs, navPreferences]);
 
   // Stay subscribed across every signed-in route so the primary rail badge
   // never goes blind outside /rooms, throttling slightly while off /rooms.

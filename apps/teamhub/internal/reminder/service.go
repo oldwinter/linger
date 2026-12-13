@@ -279,6 +279,13 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
+		if err := requireTemplateAgentActive(ctx, queries, store.RoomReminder{
+			TenantID:       authority.TenantID,
+			RoomID:         roomID,
+			MentionActorID: optionalText(input.MentionActorID),
+		}); err != nil {
+			return Result{}, err
+		}
 		if err := lockMention(ctx, queries, roomID, input.MentionActorID); err != nil {
 			return Result{}, err
 		}

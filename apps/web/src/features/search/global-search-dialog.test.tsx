@@ -1163,7 +1163,7 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(21);
+    expect(options).toHaveLength(22);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
@@ -1242,8 +1242,6 @@ describe("Global search dialog", () => {
     ["goals", /^Goals/, `/t/${TENANT}/goals`],
     ["meetings", /^Meetings/, `/t/${TENANT}/library?tab=meetings`],
     ["wiki", /^Wiki/, `/t/${TENANT}/library/wiki`],
-    ["briefing", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
-    ["studio", /^Live Studio/, `/t/${TENANT}/studio`],
     ["connectors", /^Connectors/, `/t/${TENANT}/apps`],
     ["settings", /^Settings/, `/t/${TENANT}/settings/general`],
     ["profile", /^Settings/, `/t/${TENANT}/settings/general`],
@@ -1263,6 +1261,7 @@ describe("Global search dialog", () => {
     ["composio", /^Third party/, `/t/${TENANT}/apps`],
     ["system", /^System/, `/t/${TENANT}/settings/system`],
     ["privacy", /^Privacy Airlock/, `/t/${TENANT}/settings/privacy-router`],
+    ["labs", /^Experimental features/, `/t/${TENANT}/settings/labs`],
     ["about", /^About/, `/t/${TENANT}/settings/about`],
   ])(
     "opens the %s place directly from Cmd+K",
@@ -1306,8 +1305,6 @@ describe("Global search dialog", () => {
     ["\u76ee\u6807", /^Goals/, `/t/${TENANT}/goals`],
     ["\u70b9\u5b50", /^Ideas/, `/t/${TENANT}/ideas`],
     ["\u52a8\u6001", /^Moments/, `/t/${TENANT}/moments`],
-    ["\u5de5\u4f5c\u5ba4", /^Live Studio/, `/t/${TENANT}/studio`],
-    ["\u7b80\u62a5", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
   ])(
     "matches bilingual Chinese query %s to its destination",
     async (query, rowPattern, expectedPath) => {
@@ -1322,7 +1319,6 @@ describe("Global search dialog", () => {
         name: rowPattern,
       });
       fireEvent.click(option);
-
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(expectedPath),
       );
@@ -1533,6 +1529,7 @@ describe("Global search dialog", () => {
     ["who is awake", /Active agents/, `/t/${TENANT}/awake`],
     ["awake", /Active agents/, `/t/${TENANT}/awake`],
     ["catch up", /Jump to Catch up/, `/t/${TENANT}/rooms/catch-up`],
+    ["surprise me", /Surprise me/, `/t/${TENANT}/surprise`],
   ])(
     "matches and opens %s from Cmd+K query results",
     async (query, rowPattern, expectedPath) => {
@@ -1547,7 +1544,6 @@ describe("Global search dialog", () => {
         name: rowPattern,
       });
       fireEvent.click(option);
-
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(expectedPath),
       );

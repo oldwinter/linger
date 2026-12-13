@@ -211,6 +211,7 @@ type ExecutionResolver struct {
 	ServiceCommand       []string
 	TeamHubCLIBin        string
 	TeamHubCLINodePath   string
+	ToolsNodePath        string
 	ToolGuide            string // describes the Computer's local tools to every Operation
 	CodexDirectGuide     string // injected from localtools.CodexUIExecDirectGuide when guide_v2 is enabled
 	HostEnvironmentGuide string // describes host OS environment caveats to every Operation
@@ -434,11 +435,19 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			}
 		}
 	}
-	// Strip any untrusted LINGER_CLI_NODE_PATH before binding the locally
-	// configured runtime Node executable for installed TeamHub CLI wrappers.
+	// Strip any untrusted LINGER_CLI_NODE_PATH / LINGER_TOOLS_NODE_PATH before
+	// binding the locally validated Node executables for installed CLI wrappers.
 	for name := range spec.Environment {
-		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") {
+		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") {
 			delete(spec.Environment, name)
+		}
+	}
+	if command.RuntimeType == "pi" {
+		if toolsNodePath := strings.TrimSpace(r.ToolsNodePath); toolsNodePath != "" && filepath.IsAbs(toolsNodePath) {
+			if spec.Environment == nil {
+				spec.Environment = make(map[string]string)
+			}
+			spec.Environment["LINGER_TOOLS_NODE_PATH"] = toolsNodePath
 		}
 	}
 	// The profile path is stable and depends only on the Agent-level credential,

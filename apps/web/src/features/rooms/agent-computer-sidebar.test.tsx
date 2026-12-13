@@ -9,6 +9,7 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalComputerPage,
@@ -583,6 +584,10 @@ describe("RoomSecondaryNavigation multi-computer grouping (Proposal A)", () => {
 });
 
 describe("Living UI in Room navigation", () => {
+  beforeEach(() => {
+    setExperimentalFeatureEnabled(undefined, "living-ui", true);
+  });
+
   function view() {
     return renderSidebar({
       agents: [

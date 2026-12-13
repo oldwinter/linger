@@ -5,11 +5,16 @@ import type {
 } from "../../executor/context-ref.js";
 import type {
   AgentCrewContext,
+  AgentIdentityKnowledgeSource,
   AgentRepresentedHuman,
   AgentSponsorIdentity,
   AgentType,
+  HelperPurpose,
 } from "../../executor/types.js";
-import { renderAgentInstructions } from "../../prompt/agent-instructions.js";
+import {
+  renderAgentInstructions,
+  renderHelperContextBlock,
+} from "../../prompt/agent-instructions.js";
 import { renderCrewContext } from "../../prompt/crew-context.js";
 import { renderBehaviorPattern } from "../../prompt/behavior-pattern.js";
 import type { InstructionTier } from "../../prompt/instruction-tier.js";
@@ -46,6 +51,9 @@ interface ExecutionContextDeveloperInstructionsCommonInput {
   readonly agentType: AgentType;
   readonly representedHuman?: AgentRepresentedHuman;
   readonly sponsor: AgentSponsorIdentity;
+  readonly helperPurpose?: HelperPurpose;
+  readonly helperRule?: string;
+  readonly knowledgeSources?: readonly AgentIdentityKnowledgeSource[];
   /** TeamHub has a Composio API key, so the connected app commands work. */
   readonly connectedApps: boolean;
   /** Keys of the apps with an account granted to this Agent. */
@@ -99,6 +107,15 @@ export function assembleExecutionContextDeveloperInstructions(
   const representedHuman = input.representedHuman ?? input.sponsor;
   const tier = input.instructionTier;
   const shellDialect = input.shellDialect ?? "posix";
+  const helperBlock = renderHelperContextBlock({
+    ...(input.helperPurpose !== undefined
+      ? { helperPurpose: input.helperPurpose }
+      : {}),
+    ...(input.helperRule !== undefined ? { helperRule: input.helperRule } : {}),
+    ...(input.knowledgeSources !== undefined
+      ? { knowledgeSources: input.knowledgeSources }
+      : {}),
+  });
   if (input.contextKind === "meta") {
     const renderMeta =
       tier === "minimal"
@@ -131,9 +148,13 @@ export function assembleExecutionContextDeveloperInstructions(
       agentType: input.agentType,
       crewContext: input.crewContext,
     });
-    return crewBlock
-      ? { static: split.static, dynamic: `${split.dynamic}\n\n${crewBlock}` }
-      : split;
+    const extraBlocks = [helperBlock, crewBlock].filter(Boolean);
+    if (extraBlocks.length === 0) return split;
+    const suffix = extraBlocks.join("\n\n");
+    return {
+      ...split,
+      dynamic: split.dynamic ? `${split.dynamic}\n\n${suffix}` : suffix,
+    };
   }
   const compact = tier !== "full";
   const staticParts: string[] = [
@@ -168,6 +189,9 @@ export function assembleExecutionContextDeveloperInstructions(
       representedHuman,
     }),
   ];
+  if (helperBlock) {
+    dynamicParts.push(helperBlock);
+  }
   if (input.contextKind === "alter_ego") {
     dynamicParts.push(renderAlterEgoTaskContext(input.taskId, compact));
     if (input.taskSkills?.length) {

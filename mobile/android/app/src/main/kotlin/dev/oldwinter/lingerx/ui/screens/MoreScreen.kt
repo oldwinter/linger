@@ -51,6 +51,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.CompanionDeviceDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
+import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.RoutePreference
@@ -69,6 +70,7 @@ import dev.oldwinter.lingerx.core.hasRelayConfig
 import dev.oldwinter.lingerx.core.phase
 import dev.oldwinter.lingerx.core.routeOptions
 import dev.oldwinter.lingerx.ui.components.ExploreEntry
+import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -121,6 +123,7 @@ fun MoreScreen(
     onOpenBriefing: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
+    onOpenHelpers: (() -> Unit)? = null,
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -201,6 +204,14 @@ fun MoreScreen(
             SettingsCard(verticalPadding = 2.dp, horizontalPadding = 0.dp) {
                 ModeMenuRow()
                 ExploreEntry()
+                if (onOpenHelpers != null) {
+                    TownHairline()
+                    TownSheetActionRow(
+                        iconRes = R.drawable.ic_town_sparkles,
+                        label = stringResource(R.string.helpers_title),
+                        onClick = onOpenHelpers,
+                    )
+                }
                 if (modes.session.simple) {
                     TownHairline()
                     TownSheetActionRow(
@@ -448,19 +459,25 @@ fun MoreScreen(
             }
         }
 
-        // Companion Surfaces (Briefing, QuickTalk, Pinned Cards)
+        // Companion Surfaces (QuickTalk + opt-in Briefing & Pinned Cards)
+        val labs = LocalExperimentalFeatures.current
+        val simpleMode = modes?.session?.simple == true
+        val showBriefingEntry = labs?.isEffectiveEnabled(ExperimentalFeatureId.VOICE_COMPANION_BOT_FM, simpleMode) == true
+        val showPinnedCardsEntry = labs?.isEffectiveEnabled(ExperimentalFeatureId.TEAR_OFF_PINNED_CARDS, simpleMode) == true
         SectionEyebrow(stringResource(R.string.companion_more_section))
         SettingsCard(verticalPadding = 4.dp) {
-            CompanionEntryRow(
-                iconRes = R.drawable.ic_town_waveform,
-                title = stringResource(R.string.companion_entry_briefing_title),
-                subtitle = stringResource(R.string.companion_entry_briefing_subtitle),
-                onClick = {
-                    haptics?.tick()
-                    onOpenBriefing()
-                },
-            )
-            TownHairline(startInset = 28.dp)
+            if (showBriefingEntry) {
+                CompanionEntryRow(
+                    iconRes = R.drawable.ic_town_waveform,
+                    title = stringResource(R.string.companion_entry_briefing_title),
+                    subtitle = stringResource(R.string.companion_entry_briefing_subtitle),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenBriefing()
+                    },
+                )
+                TownHairline(startInset = 28.dp)
+            }
             CompanionEntryRow(
                 iconRes = R.drawable.ic_town_mic,
                 title = stringResource(R.string.companion_entry_quicktalk_title),
@@ -470,16 +487,18 @@ fun MoreScreen(
                     onOpenQuickTalk()
                 },
             )
-            TownHairline(startInset = 28.dp)
-            CompanionEntryRow(
-                iconRes = R.drawable.ic_town_pin,
-                title = stringResource(R.string.companion_entry_pinned_title),
-                subtitle = stringResource(R.string.companion_entry_pinned_subtitle),
-                onClick = {
-                    haptics?.tick()
-                    onOpenPinnedCards()
-                },
-            )
+            if (showPinnedCardsEntry) {
+                TownHairline(startInset = 28.dp)
+                CompanionEntryRow(
+                    iconRes = R.drawable.ic_town_pin,
+                    title = stringResource(R.string.companion_entry_pinned_title),
+                    subtitle = stringResource(R.string.companion_entry_pinned_subtitle),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenPinnedCards()
+                    },
+                )
+            }
         }
 
         // Saved computers
@@ -600,6 +619,11 @@ fun MoreScreen(
                     SettingsDetailSection.PUSH_NOTIFICATIONS,
                     R.drawable.ic_town_live,
                     R.string.sdepth_more_push_title to R.string.sdepth_more_push_sub,
+                ),
+                Triple(
+                    SettingsDetailSection.LABS,
+                    R.drawable.ic_town_sparkles,
+                    R.string.sdepth_more_labs_title to R.string.sdepth_more_labs_sub,
                 ),
             )
             entries.forEachIndexed { idx, (section, iconRes, textPair) ->

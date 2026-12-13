@@ -54,7 +54,7 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 	if err != nil {
 		return teamhubinternal.AgentIdentity{}, internal("resolve Agent crew context", err)
 	}
-	return teamhubinternal.AgentIdentity{
+	identity := teamhubinternal.AgentIdentity{
 		AgentId:   registration.AgentManagementID.String,
 		AgentType: teamhubinternal.AgentType(registration.AgentType),
 		Actor: teamhubinternal.AgentActorRef{
@@ -66,7 +66,58 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 		},
 		RepresentedHuman: representedHuman,
 		CrewContext:      crewContext,
-	}, nil
+	}
+	if raw, ok := helperPurposeText(registration.HelperPurpose); ok {
+		purpose := teamhubinternal.HelperPurpose(raw)
+		identity.HelperPurpose = &purpose
+	}
+	if registration.HelperRule != "" {
+		rule := registration.HelperRule
+		identity.HelperRule = &rule
+	}
+	sources, err := s.queries.ListAgentKnowledgeSources(ctx, store.ListAgentKnowledgeSourcesParams{
+		TenantID: registration.TenantID, AgentActorID: registration.ActorID, RowLimit: 30,
+	})
+	if err != nil {
+		return teamhubinternal.AgentIdentity{}, internal("list Agent knowledge sources for identity", err)
+	}
+	if len(sources) > 0 {
+		projected := make([]teamhubinternal.AgentIdentityKnowledgeSource, 0, len(sources))
+		for _, source := range sources {
+			item := teamhubinternal.AgentIdentityKnowledgeSource{
+				Id:         source.ID,
+				SourceKind: teamhubinternal.HelperKnowledgeSourceKind(source.SourceKind),
+				Title:      source.Title,
+			}
+			if source.DocumentID.Valid && source.DocumentID.String != "" {
+				docID := source.DocumentID.String
+				item.DocumentId = &docID
+			}
+			if source.WikiPageKey.Valid && source.WikiPageKey.String != "" {
+				pageKey := source.WikiPageKey.String
+				item.WikiPageKey = &pageKey
+			}
+			if source.ProvenanceLabel != "" {
+				label := source.ProvenanceLabel
+				item.ProvenanceLabel = &label
+			}
+			if source.SourceKind == string(httpapi.HelperKnowledgeSourceKindNote) && source.Content != "" {
+				excerpt := truncateKnowledgeExcerpt(source.Content, 800)
+				item.Excerpt = &excerpt
+			}
+			projected = append(projected, item)
+		}
+		identity.KnowledgeSources = &projected
+	}
+	return identity, nil
+}
+
+func truncateKnowledgeExcerpt(content string, maxRunes int) string {
+	runes := []rune(content)
+	if len(runes) <= maxRunes {
+		return content
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 // ErrInvalidAgentCursor reports a directory cursor that names no listed Agent.
@@ -74,14 +125,22 @@ var ErrInvalidAgentCursor = errors.New("Agent directory cursor is invalid")
 
 // DirectoryPage is one cursor page of the Tenant Agent directory.
 type DirectoryPage struct {
-	Cursor string
-	Limit  int32
+	Cursor  string
+	Limit   int32
+	Status  string
+	Purpose string
+	Query   string
 }
 
 func (s *Service) tenantAgentDirectoryPage(ctx context.Context, accountID, tenantID, action string, page DirectoryPage) ([]store.ListTenantAgentsForAccountRow, bool, error) {
+	statusFilter := page.Status
+	if statusFilter == "" {
+		statusFilter = "active"
+	}
 	if page.Cursor != "" {
 		exists, err := s.queries.AgentRegistrationCursorExists(ctx, store.AgentRegistrationCursorExistsParams{
 			ActorID: page.Cursor, TenantID: tenantID, AccountID: accountID,
+			StatusFilter: statusFilter, PurposeFilter: page.Purpose, SearchQuery: page.Query,
 		})
 		if err != nil {
 			return nil, false, internal("validate Tenant Agent directory cursor", err)
@@ -92,6 +151,7 @@ func (s *Service) tenantAgentDirectoryPage(ctx context.Context, accountID, tenan
 	}
 	rows, err := s.queries.ListTenantAgentsForAccount(ctx, store.ListTenantAgentsForAccountParams{
 		TenantID: tenantID, AccountID: accountID, Cursor: page.Cursor, PageLimit: page.Limit + 1,
+		StatusFilter: statusFilter, PurposeFilter: page.Purpose, SearchQuery: page.Query,
 	})
 	if err != nil {
 		return nil, false, internal(action, err)
@@ -141,6 +201,9 @@ func (s *Service) ListTenantAgents(ctx context.Context, accountID, tenantID stri
 // ListTenantAgentAvailability lists the availability of the Tenant's Agents
 // the Account can see, from the Local Computer observations TeamHub stored.
 func (s *Service) ListTenantAgentAvailability(ctx context.Context, accountID, tenantID string, page DirectoryPage) (httpapi.TenantAgentAvailabilityPage, error) {
+	page.Status = "active"
+	page.Purpose = ""
+	page.Query = ""
 	rows, hasMore, err := s.tenantAgentDirectoryPage(ctx, accountID, tenantID, "list Tenant Agent availability", page)
 	if err != nil {
 		return httpapi.TenantAgentAvailabilityPage{}, err

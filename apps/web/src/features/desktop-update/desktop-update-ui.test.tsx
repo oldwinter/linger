@@ -1291,4 +1291,155 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       within(errorCard).queryByTestId("desktop-whats-new-fallback"),
     ).toBeNull();
   });
+
+  it("renders the deferred background engine strip across phases with drain, cancel-drain, and two-step force-switch confirmation", async () => {
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+    let deferredListener: ((next: unknown) => void) | undefined;
+    const drainAndSwitch = vi.fn(async () => {});
+    const cancelDrain = vi.fn(async () => {});
+    const forceSwitch = vi.fn(async () => {});
+
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getDeferredBackgroundUpgrade = vi.fn(async () => ({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.19",
+      targetVersion: "0.16.20",
+      activeOperations: 2,
+      activeModelInvokes: 1,
+      pendingComponents: ["local_server", "daemon"],
+    }));
+    host.update.onDeferredBackgroundUpgrade = vi.fn(
+      (cb: (next: unknown) => void) => {
+        deferredListener = cb;
+        return () => {
+          deferredListener = undefined;
+        };
+      },
+    );
+    host.update.drainAndSwitchBackgroundEngine = drainAndSwitch;
+    host.update.cancelBackgroundEngineDrain = cancelDrain;
+    host.update.forceSwitchBackgroundEngine = forceSwitch;
+
+    const { container } = render(
+      <aside
+        data-testid="collapsed-nav-aside"
+        style={{ width: "62px", transform: "translateX(0px)" }}
+      >
+        <DesktopUpdateEntry />
+      </aside>,
+    );
+
+    // Pending with 3 active tasks -> portals to document.body (outside the
+    // transformed 62px <aside> containing block) so it docks cleanly in the
+    // viewport bottom-right even in Simple/Collapsed sidebar modes.
+    const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
+    expect(strip).toBeVisible();
+    expect(strip.parentElement).toBe(document.body);
+    expect(
+      container
+        .querySelector('[data-testid="collapsed-nav-aside"]')
+        ?.contains(strip),
+    ).toBe(false);
+    expect(strip).toHaveTextContent(/3/);
+    expect(strip).toHaveTextContent(/0\.16\.20/);
+
+    // Clicking Drain triggers drainAndSwitchBackgroundEngine.
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-drain"));
+    expect(drainAndSwitch).toHaveBeenCalledOnce();
+
+    // Switching to draining mode replaces Drain with Cancel Drain.
+    await act(async () => {
+      deferredListener?.({
+        phase: "pending",
+        mode: "draining",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 1,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      });
+    });
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-cancel-drain"));
+    expect(cancelDrain).toHaveBeenCalledOnce();
+
+    // Force switch requires explicit two-step confirmation.
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-force"));
+    expect(forceSwitch).not.toHaveBeenCalled();
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-cancel-force"));
+    expect(forceSwitch).not.toHaveBeenCalled();
+
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-force"));
+    fireEvent.click(
+      within(strip).getByTestId("desktop-deferred-confirm-force"),
+    );
+    expect(forceSwitch).toHaveBeenCalledOnce();
+
+    // Switching phase hides action buttons.
+    await act(async () => {
+      deferredListener?.({
+        phase: "switching",
+        mode: "natural_idle",
+        targetVersion: "0.16.20",
+        activeOperations: 0,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      });
+    });
+    expect(within(strip).queryByTestId("desktop-deferred-force")).toBeNull();
+
+    // Failed phase shows retry button.
+    await act(async () => {
+      deferredListener?.({
+        phase: "failed",
+        mode: "natural_idle",
+        targetVersion: "0.16.20",
+        activeOperations: 0,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+        lastError: "switch failed",
+      });
+    });
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-retry"));
+    expect(drainAndSwitch).toHaveBeenCalledTimes(2);
+
+    // Returning to idle hides the strip completely.
+    await act(async () => {
+      deferredListener?.({
+        phase: "idle",
+        mode: "natural_idle",
+        activeOperations: 0,
+        activeModelInvokes: 0,
+        pendingComponents: [],
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("desktop-deferred-upgrade-strip")).toBeNull(),
+    );
+  });
+
+  it("explains breaking_update waitingReason inside DesktopUpdateSheet", async () => {
+    installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.17.0",
+        waitingReason: "breaking_update",
+      },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+
+    render(<DesktopUpdateEntry />);
+    const orb = await screen.findByRole("button");
+    fireEvent.click(orb);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      desktopUpdateMessages.subWaitingBreaking.source,
+    );
+  });
 });

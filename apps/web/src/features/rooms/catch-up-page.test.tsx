@@ -241,4 +241,66 @@ describe("Catch up", () => {
     fireEvent.click(screen.getByRole("button", { name: "Previous" }));
     expect(screen.getByRole("heading", { name: "Design" })).toBeVisible();
   });
+
+  it("marks a room read via TeamHub read-state API and advances to the next card", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const readCalls: Array<{ roomId: string; throughRoomSeq: number }> = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [
+        room("room-notes", "Notes", 2, "Ship the brief"),
+        room("room-launch", "Launch", 1, "Call Mom"),
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "PUT",
+      "/v0/rooms/{roomId}/read-state",
+      ({ body, params }) => {
+        const throughRoomSeq = (body as { through_room_seq: number })
+          .through_room_seq;
+        readCalls.push({
+          roomId: params.roomId ?? "",
+          throughRoomSeq,
+        });
+        return {
+          read_through_room_seq: throughRoomSeq,
+          room_id: params.roomId,
+        };
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        { element: <CatchUpPage />, path: "/t/:tenantId/rooms/catch-up" },
+        {
+          element: <div>Chat</div>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/catch-up"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "Notes" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Mark read & next" }));
+    await waitFor(() =>
+      expect(readCalls).toEqual([{ roomId: "room-notes", throughRoomSeq: 2 }]),
+    );
+    expect(screen.getByRole("heading", { name: "Launch" })).toBeVisible();
+
+    // Switch style to Orbital Dial and verify gauge mounts.
+    fireEvent.click(screen.getByRole("radio", { name: "Orbital Dial" }));
+    expect(
+      document.querySelector('[data-deck-visual="orbital-dial"]'),
+    ).not.toBeNull();
+  });
 });

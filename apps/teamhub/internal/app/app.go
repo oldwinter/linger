@@ -818,6 +818,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.needsYouInbox = needsyouinbox.New(a.pool, a.typedCards)
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
+	a.agents.SetWorkItemService(a.workItems)
 	a.registerAgentPackages()
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
