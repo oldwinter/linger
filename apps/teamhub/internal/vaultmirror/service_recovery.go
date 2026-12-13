@@ -296,36 +296,6 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		return RestoreResult{}, err
 	}
 
-	ws, err := s.backend.CollectWorkspace(ctx, owner)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	liveRendered, _, liveRedactions, err := s.renderWorkspace(ws)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-
-	// Step 1: Mandatory Fail-Closed pre_rollback safety snapshot so the rollback
-	// itself is 100% reversible with one click.
-	policy, err := LoadPolicy(recoveryDir)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	safetySnap, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
-		TenantID:               owner.TenantID,
-		OwnerActorID:           owner.OwnerActorID,
-		Trigger:                TriggerPreRollback,
-		Scope:                  ScopeWorkspace,
-		RestoredFromSnapshotID: snapshotID,
-		Note:                   fmt.Sprintf("Safety snapshot before restoring %s", snapshotID),
-		Files:                  mapValuesSorted(liveRendered),
-		Redactions:             liveRedactions,
-		Now:                    s.now().UTC(),
-	}, policy)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("create mandatory pre_rollback safety snapshot: %w", err)
-	}
-
 	pathFilter := make(map[string]bool, len(paths))
 	for _, p := range paths {
 		clean, valErr := ValidateRelativePath(p)
@@ -335,17 +305,15 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		pathFilter[clean] = true
 	}
 
-	agentByActorID := make(map[string]AgentWorkspaceData, len(ws.Agents))
-	for _, ag := range ws.Agents {
-		agentByActorID[ag.Agent.ActorID] = ag
+	// Pre-read and SHA-256-verify all blobs needed from the target snapshot
+	// BEFORE Step 1 WriteSnapshot triggers retention pruning / blob GC.
+	type preloadedEntry struct {
+		entry      SnapshotEntry
+		rawContent []byte
+		rawStruct  []byte
 	}
-
-	appliedPaths := make([]string, 0)
+	selectedEntries := make([]preloadedEntry, 0, len(snap.Entries))
 	skippedItems := make([]RestoreSkippedItem, 0)
-	forceMirror := make(map[string]bool)
-	notifyMgmtIDs := make([]string, 0)
-
-	// Step 2 & 3: Verify blobs and restore each selected entry.
 	for _, entry := range snap.Entries {
 		if len(pathFilter) > 0 && !pathFilter[entry.RelativePath] {
 			continue
@@ -368,7 +336,81 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		if bErr != nil {
 			return RestoreResult{}, bErr
 		}
-		if ContainsRedactionPlaceholder(string(rawContent)) {
+		var rawStruct []byte
+		if entry.StructuredSHA256 != "" {
+			rawStruct, bErr = ReadBlob(recoveryDir, entry.StructuredSHA256)
+			if bErr != nil {
+				return RestoreResult{}, bErr
+			}
+		}
+		selectedEntries = append(selectedEntries, preloadedEntry{
+			entry:      entry,
+			rawContent: rawContent,
+			rawStruct:  rawStruct,
+		})
+	}
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	liveRendered, _, liveRedactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
+	// Step 1: Mandatory Fail-Closed pre_rollback safety snapshot so the rollback
+	// itself is 100% reversible with one click. Retention pruning explicitly
+	// protects both safetySnap.ID and RestoredFromSnapshotID.
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	safetySnap, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
+		TenantID:               owner.TenantID,
+		OwnerActorID:           owner.OwnerActorID,
+		Trigger:                TriggerPreRollback,
+		Scope:                  ScopeWorkspace,
+		RestoredFromSnapshotID: snapshotID,
+		Note:                   "",
+		Files:                  mapValuesSorted(liveRendered),
+		Redactions:             liveRedactions,
+		Now:                    s.now().UTC(),
+	}, policy)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("create mandatory pre_rollback safety snapshot: %w", err)
+	}
+
+	agentByActorID := make(map[string]AgentWorkspaceData, len(ws.Agents))
+	for _, ag := range ws.Agents {
+		agentByActorID[ag.Agent.ActorID] = ag
+	}
+
+	appliedPaths := make([]string, 0)
+	forceMirror := make(map[string]bool)
+	notifyMgmtIDs := make([]string, 0)
+	finishedCleanly := false
+	defer func() {
+		if finishedCleanly || len(appliedPaths) == 0 {
+			return
+		}
+		// Partial restore succeeded for earlier entries before an error: still
+		// re-sync mirror and notify daemons so authority, disk, and runtime stay aligned.
+		_, _ = s.syncLocked(ctx, owner, forceMirror)
+		if len(notifyMgmtIDs) > 0 {
+			slices.Sort(notifyMgmtIDs)
+			notifyMgmtIDs = slices.Compact(notifyMgmtIDs)
+			s.backend.NotifyAgentsChanged(ctx, notifyMgmtIDs)
+		}
+	}()
+
+	// Step 2 & 3: Restore each pre-verified entry into authoritative TeamHub state.
+	for _, item := range selectedEntries {
+		entry := item.entry
+		rawContent := item.rawContent
+		rawStruct := item.rawStruct
+
+		if entry.AssetKind != AssetKindMCPs && ContainsRedactionPlaceholder(string(rawContent)) {
 			skippedItems = append(skippedItems, RestoreSkippedItem{
 				RelativePath: entry.RelativePath,
 				Reason:       "redacted_secret",
@@ -396,6 +438,9 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "invalid_soul_snapshot"})
 				continue
 			}
+			// Explicit full-field restore: omitted optional YAML keys clear back to empty string.
+			parsed.HasDescription = true
+			parsed.HasHelperRule = true
 			if err := s.backend.UpdateAgentSoul(ctx, owner, ag.Agent, parsed); err != nil {
 				return RestoreResult{}, err
 			}
@@ -420,11 +465,9 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "invalid_memory_snapshot"})
 				continue
 			}
-			var summaryPtr *string
-			if parsed.HasSummary {
-				v := parsed.Summary
-				summaryPtr = &v
-			}
+			// Explicit summary restore so rolling back to an empty summary clears it.
+			summaryVal := parsed.Summary
+			summaryPtr := &summaryVal
 			if err := s.backend.UpdateAgentMemory(ctx, owner, ag.Agent, ag.Memory.Revision, parsed.Memory, summaryPtr, "Restored from recovery snapshot "+snapshotID); err != nil {
 				return RestoreResult{}, err
 			}
@@ -451,11 +494,7 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 			forceMirror[entry.RelativePath] = true
 
 		case AssetKindRules:
-			if entry.StructuredSHA256 != "" {
-				rawStruct, sErr := ReadBlob(recoveryDir, entry.StructuredSHA256)
-				if sErr != nil {
-					return RestoreResult{}, sErr
-				}
+			if len(rawStruct) > 0 {
 				var payload RulesSnapshotPayload
 				if err := json.Unmarshal(rawStruct, &payload); err != nil {
 					return RestoreResult{}, err
@@ -477,13 +516,9 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 
 		case AssetKindLookAround:
 			ag, ok := agentByActorID[entry.AgentActorID]
-			if !ok || ag.Agent.Status != "active" || entry.StructuredSHA256 == "" {
+			if !ok || ag.Agent.Status != "active" || len(rawStruct) == 0 {
 				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "agent_unavailable"})
 				continue
-			}
-			rawStruct, sErr := ReadBlob(recoveryDir, entry.StructuredSHA256)
-			if sErr != nil {
-				return RestoreResult{}, sErr
 			}
 			var doc LookAroundMirrorDoc
 			if err := json.Unmarshal(rawStruct, &doc); err != nil {
@@ -497,13 +532,9 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 
 		case AssetKindRoutines:
 			ag, ok := agentByActorID[entry.AgentActorID]
-			if !ok || ag.Agent.Status != "active" || entry.StructuredSHA256 == "" {
+			if !ok || ag.Agent.Status != "active" || len(rawStruct) == 0 {
 				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "agent_unavailable"})
 				continue
-			}
-			rawStruct, sErr := ReadBlob(recoveryDir, entry.StructuredSHA256)
-			if sErr != nil {
-				return RestoreResult{}, sErr
 			}
 			var items []RoutineMirrorItem
 			if err := json.Unmarshal(rawStruct, &items); err != nil {
@@ -517,19 +548,35 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 
 		case AssetKindMCPs:
 			ag, ok := agentByActorID[entry.AgentActorID]
-			if !ok || ag.Agent.Status != "active" || entry.StructuredSHA256 == "" {
+			if !ok || ag.Agent.Status != "active" || len(rawStruct) == 0 {
 				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "agent_unavailable"})
 				continue
-			}
-			rawStruct, sErr := ReadBlob(recoveryDir, entry.StructuredSHA256)
-			if sErr != nil {
-				return RestoreResult{}, sErr
 			}
 			var doc MCPsMirrorDoc
 			if err := json.Unmarshal(rawStruct, &doc); err != nil {
 				return RestoreResult{}, err
 			}
-			if extraSkipped := s.backend.RestoreMCPs(ctx, owner, ag.Agent.ActorID, doc); len(extraSkipped) > 0 {
+			// Check redaction placeholders ONLY on fields RestoreMCPs actually
+			// writes back (Name, AllowedTools), so read-only sanitized Args/URLs
+			// never block restoring MCP enablement, inheritance, or tool allowlists.
+			safeDoc := MCPsMirrorDoc{
+				InheritSharedMCPs: doc.InheritSharedMCPs,
+				Servers:           make([]MCPMirrorServer, 0, len(doc.Servers)),
+			}
+			for _, srv := range doc.Servers {
+				if srv.Scope != "agent" {
+					continue
+				}
+				if mcpRestoredFieldsRedacted(srv) {
+					skippedItems = append(skippedItems, RestoreSkippedItem{
+						RelativePath: fmt.Sprintf("%s#%s", entry.RelativePath, srv.ID),
+						Reason:       "redacted_secret",
+					})
+					continue
+				}
+				safeDoc.Servers = append(safeDoc.Servers, srv)
+			}
+			if extraSkipped := s.backend.RestoreMCPs(ctx, owner, ag.Agent.ActorID, safeDoc); len(extraSkipped) > 0 {
 				skippedItems = append(skippedItems, extraSkipped...)
 			}
 			appliedPaths = append(appliedPaths, entry.RelativePath)
@@ -552,6 +599,7 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		notifyMgmtIDs = slices.Compact(notifyMgmtIDs)
 		s.backend.NotifyAgentsChanged(ctx, notifyMgmtIDs)
 	}
+	finishedCleanly = true
 
 	return RestoreResult{
 		SafetySnapshotID:       safetySnap.ID,
@@ -561,4 +609,16 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		MirrorSyncedAt:         s.now().UTC(),
 		Status:                 syncRes.Status,
 	}, nil
+}
+
+func mcpRestoredFieldsRedacted(srv MCPMirrorServer) bool {
+	if ContainsRedactionPlaceholder(srv.Name) {
+		return true
+	}
+	for _, tool := range srv.AllowedTools {
+		if ContainsRedactionPlaceholder(tool) {
+			return true
+		}
+	}
+	return false
 }

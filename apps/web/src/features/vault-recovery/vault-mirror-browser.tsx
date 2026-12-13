@@ -7,7 +7,7 @@ import {
   Search01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -76,6 +76,66 @@ function statusPillProps(
   }
 }
 
+const SIMPLE_CORE_KINDS = new Set([
+  "user_profile",
+  "rules",
+  "agent_soul",
+  "agent_memory",
+  "agent_journal",
+]);
+
+function hasPendingDiskChange(status: VaultMirrorFileSyncStatus): boolean {
+  return (
+    status === "local_modified" ||
+    status === "conflict" ||
+    status === "read_only_modified" ||
+    status === "orphaned_local_edit"
+  );
+}
+
+function agentSubpath(relativePath: string): string {
+  if (!relativePath.startsWith("agents/")) return relativePath;
+  const rest = relativePath.slice("agents/".length);
+  const slashIdx = rest.indexOf("/");
+  return slashIdx >= 0 ? rest.slice(slashIdx + 1) : rest;
+}
+
+function agentDirFallbackName(relativePath: string): string {
+  if (!relativePath.startsWith("agents/")) return relativePath;
+  const rest = relativePath.slice("agents/".length);
+  const slashIdx = rest.indexOf("/");
+  const dir = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const sep = dir.lastIndexOf("--");
+  return sep > 0 ? dir.slice(0, sep).replace(/-/g, " ") : dir;
+}
+
+function rowDisplayLabel(
+  entry: VaultMirrorTreeEntry,
+  isExpert: boolean,
+  t: ReturnType<typeof useT>,
+): string {
+  const subpath = entry.relative_path.startsWith("agents/")
+    ? agentSubpath(entry.relative_path)
+    : entry.relative_path;
+  if (isExpert) return subpath;
+  switch (entry.asset_kind) {
+    case "user_profile":
+      return t(m.simpleLabelProfile);
+    case "rules":
+      return t(m.simpleLabelRules);
+    case "agent_soul":
+      return t(m.simpleLabelSoul);
+    case "agent_memory":
+      return t(m.simpleLabelMemory);
+    case "agent_journal": {
+      const period = subpath.replace(/^journal\//, "").replace(/\.md$/i, "");
+      return t(m.simpleLabelJournal, { period });
+    }
+    default:
+      return subpath;
+  }
+}
+
 export function VaultMirrorBrowser({
   applyPending,
   blockedSecrets,
@@ -96,6 +156,7 @@ export function VaultMirrorBrowser({
 }: VaultMirrorBrowserProps) {
   const t = useT();
   const [search, setSearch] = useState("");
+  const [showAdvancedInSimple, setShowAdvancedInSimple] = useState(false);
   const [autoSyncDraft, setAutoSyncDraft] = useState(policy.auto_sync);
   const [debounceDraft, setDebounceDraft] = useState(
     String(policy.debounce_ms),
@@ -110,46 +171,96 @@ export function VaultMirrorBrowser({
     String(Math.round(policy.max_total_bytes / (1024 * 1024))),
   );
 
-  const filtered = useMemo(() => {
+  // Sync policy form state when refreshed from server or switched across tenants.
+  useEffect(() => {
+    setAutoSyncDraft(policy.auto_sync);
+    setDebounceDraft(String(policy.debounce_ms));
+    setRetentionDraft(String(policy.retention_days));
+    setMaxSnapshotsDraft(String(policy.max_snapshots));
+    setMaxMiBDraft(String(Math.round(policy.max_total_bytes / (1024 * 1024))));
+  }, [
+    tenantId,
+    policy.auto_sync,
+    policy.debounce_ms,
+    policy.retention_days,
+    policy.max_snapshots,
+    policy.max_total_bytes,
+  ]);
+
+  const { hiddenAdvancedCount, visibleEntries } = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (entry.asset_kind === "readme" && !isExpert) return false;
-      if (!q) return true;
-      return (
+    let hidden = 0;
+    const out: VaultMirrorTreeEntry[] = [];
+    for (const entry of entries) {
+      const matchesSearch =
+        !q ||
         entry.relative_path.toLowerCase().includes(q) ||
-        (entry.agent_name?.toLowerCase().includes(q) ?? false)
-      );
-    });
-  }, [entries, isExpert, search]);
+        (entry.agent_name?.toLowerCase().includes(q) ?? false);
+      if (!matchesSearch) continue;
+
+      const isAdvancedOnly =
+        !SIMPLE_CORE_KINDS.has(entry.asset_kind) &&
+        !hasPendingDiskChange(entry.sync_status);
+      if (!isExpert && !showAdvancedInSimple && isAdvancedOnly) {
+        hidden += 1;
+        continue;
+      }
+      out.push(entry);
+    }
+    return { hiddenAdvancedCount: hidden, visibleEntries: out };
+  }, [entries, isExpert, search, showAdvancedInSimple]);
 
   const profileEntries = useMemo(
     () =>
-      filtered.filter(
+      visibleEntries.filter(
         (e) =>
           e.asset_kind === "user_profile" ||
           e.asset_kind === "rules" ||
           e.asset_kind === "readme",
       ),
-    [filtered],
+    [visibleEntries],
   );
-  const agentEntries = useMemo(
-    () =>
-      filtered.filter(
-        (e) =>
-          e.asset_kind !== "user_profile" &&
-          e.asset_kind !== "rules" &&
-          e.asset_kind !== "readme",
-      ),
-    [filtered],
-  );
+
+  const agentGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        readonly key: string;
+        readonly label: string;
+        readonly entries: VaultMirrorTreeEntry[];
+      }
+    >();
+    for (const entry of visibleEntries) {
+      if (
+        entry.asset_kind === "user_profile" ||
+        entry.asset_kind === "rules" ||
+        entry.asset_kind === "readme"
+      ) {
+        continue;
+      }
+      const key =
+        entry.agent_actor_id ||
+        entry.agent_name ||
+        agentDirFallbackName(entry.relative_path);
+      const existing = map.get(key);
+      if (existing) {
+        existing.entries.push(entry);
+      } else {
+        map.set(key, {
+          key,
+          label: entry.agent_name || agentDirFallbackName(entry.relative_path),
+          entries: [entry],
+        });
+      }
+    }
+    return [...map.values()];
+  }, [visibleEntries]);
 
   const effectivePath =
     selectedPath && entries.some((e) => e.relative_path === selectedPath)
       ? selectedPath
-      : (filtered.find(
-          (e) =>
-            e.sync_status === "local_modified" || e.sync_status === "conflict",
-        )?.relative_path ?? filtered[0]?.relative_path);
+      : (visibleEntries.find((e) => hasPendingDiskChange(e.sync_status))
+          ?.relative_path ?? visibleEntries[0]?.relative_path);
 
   const fileQuery = useVaultMirrorFile(client, tenantId, effectivePath);
   const detail = fileQuery.data;
@@ -197,7 +308,7 @@ export function VaultMirrorBrowser({
             </div>
 
             <div className="max-h-140 flex-1 overflow-y-auto p-2">
-              {filtered.length === 0 ? (
+              {visibleEntries.length === 0 && hiddenAdvancedCount === 0 ? (
                 <p className="px-2.5 py-6 text-center text-xs text-app-muted">
                   {t(m.mirrorEmpty)}
                 </p>
@@ -212,7 +323,9 @@ export function VaultMirrorBrowser({
                         {profileEntries.map((entry) => (
                           <FileTreeRow
                             entry={entry}
+                            isExpert={isExpert}
                             key={entry.relative_path}
+                            label={rowDisplayLabel(entry, isExpert, t)}
                             onSelect={onSelectPath}
                             selected={entry.relative_path === effectivePath}
                           />
@@ -221,21 +334,46 @@ export function VaultMirrorBrowser({
                     </div>
                   ) : null}
 
-                  {agentEntries.length > 0 ? (
-                    <div>
-                      <div className="px-2 pb-1 text-[11px] font-medium text-app-muted">
+                  {agentGroups.length > 0 ? (
+                    <div className="space-y-2.5">
+                      <div className="px-2 text-[11px] font-medium text-app-muted">
                         {t(m.mirrorGroupAgents)}
                       </div>
-                      <div className="space-y-0.5">
-                        {agentEntries.map((entry) => (
-                          <FileTreeRow
-                            entry={entry}
-                            key={entry.relative_path}
-                            onSelect={onSelectPath}
-                            selected={entry.relative_path === effectivePath}
-                          />
-                        ))}
-                      </div>
+                      {agentGroups.map((group) => (
+                        <div className="space-y-0.5" key={group.key}>
+                          <div className="truncate px-2 pb-0.5 text-[11px] font-medium text-app-ink/80">
+                            {group.label}
+                          </div>
+                          {group.entries.map((entry) => (
+                            <FileTreeRow
+                              entry={entry}
+                              isExpert={isExpert}
+                              key={entry.relative_path}
+                              label={rowDisplayLabel(entry, isExpert, t)}
+                              onSelect={onSelectPath}
+                              selected={entry.relative_path === effectivePath}
+                            />
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {!isExpert &&
+                  (hiddenAdvancedCount > 0 || showAdvancedInSimple) ? (
+                    <div className="border-t border-app-border pt-2">
+                      <button
+                        className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
+                        data-voice-close={showAdvancedInSimple ? "" : undefined}
+                        onClick={() => setShowAdvancedInSimple((prev) => !prev)}
+                        type="button"
+                      >
+                        {showAdvancedInSimple
+                          ? t(m.mirrorHideAdvancedFiles)
+                          : t(m.mirrorShowAdvancedFiles, {
+                              count: hiddenAdvancedCount,
+                            })}
+                      </button>
                     </div>
                   ) : null}
                 </div>
@@ -349,10 +487,8 @@ export function VaultMirrorBrowser({
                   </div>
                 ) : null}
 
-                {/* External Edit / Conflict Review Bar */}
-                {detail.entry.sync_status === "local_modified" ||
-                detail.entry.sync_status === "conflict" ||
-                detail.entry.sync_status === "read_only_modified" ? (
+                {/* External Edit / Conflict / Orphaned Review Bar */}
+                {hasPendingDiskChange(detail.entry.sync_status) ? (
                   <div className="space-y-3">
                     <div
                       className={cn(
@@ -366,18 +502,23 @@ export function VaultMirrorBrowser({
                         <p className="font-medium text-app-ink">
                           {detail.entry.sync_status === "conflict"
                             ? t(m.conflictBannerTitle)
-                            : t(m.externalEditBannerTitle)}
+                            : detail.entry.sync_status === "orphaned_local_edit"
+                              ? t(m.orphanedBannerTitle)
+                              : t(m.externalEditBannerTitle)}
                         </p>
                         <p className="text-app-muted">
                           {detail.entry.sync_status === "conflict"
                             ? t(m.conflictBannerBody)
-                            : t(m.externalEditBannerBody)}
+                            : detail.entry.sync_status === "orphaned_local_edit"
+                              ? t(m.orphanedBannerBody)
+                              : t(m.externalEditBannerBody)}
                         </p>
                       </div>
 
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
                         {detail.entry.editable &&
-                        !detail.entry.apply_back_blocked ? (
+                        !detail.entry.apply_back_blocked &&
+                        detail.entry.sync_status !== "orphaned_local_edit" ? (
                           <Button
                             loading={applyPending}
                             onClick={() =>
@@ -404,19 +545,29 @@ export function VaultMirrorBrowser({
                           size="compact"
                           tone="secondary"
                         >
-                          {t(m.discardLocalChanges)}
+                          {detail.entry.sync_status === "orphaned_local_edit"
+                            ? t(m.discardOrphanedFile)
+                            : t(m.discardLocalChanges)}
                         </Button>
                       </div>
                     </div>
 
-                    <DiffViewer
-                      addedLines={detail.added_lines}
-                      afterLabel={t(m.diffLabelLocalDisk)}
-                      beforeLabel={t(m.diffLabelAuthority)}
-                      hunks={detail.diff_hunks}
-                      removedLines={detail.removed_lines}
-                      title={detail.entry.relative_path}
-                    />
+                    {detail.diff_hunks.length > 0 ? (
+                      <DiffViewer
+                        addedLines={detail.added_lines}
+                        afterLabel={t(m.diffLabelLocalDisk)}
+                        beforeLabel={t(m.diffLabelAuthority)}
+                        hunks={detail.diff_hunks}
+                        removedLines={detail.removed_lines}
+                        title={detail.entry.relative_path}
+                      />
+                    ) : (
+                      <div className="overflow-hidden rounded-lg border border-app-border bg-app-surface-soft">
+                        <pre className="max-h-104 overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
+                          {detail.disk_content ?? detail.authority_content}
+                        </pre>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="overflow-hidden rounded-lg border border-app-border bg-app-surface-soft">
@@ -516,15 +667,18 @@ export function VaultMirrorBrowser({
 
 function FileTreeRow({
   entry,
+  isExpert,
+  label,
   onSelect,
   selected,
 }: {
   readonly entry: VaultMirrorTreeEntry;
+  readonly isExpert: boolean;
+  readonly label: string;
   readonly selected: boolean;
   readonly onSelect: (path: string) => void;
 }) {
-  const isChanged =
-    entry.sync_status === "local_modified" || entry.sync_status === "conflict";
+  const isChanged = hasPendingDiskChange(entry.sync_status);
   return (
     <button
       className={cn(
@@ -534,6 +688,7 @@ function FileTreeRow({
           : "text-app-ink hover:bg-app-hover",
       )}
       onClick={() => onSelect(entry.relative_path)}
+      title={entry.relative_path}
       type="button"
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -542,8 +697,10 @@ function FileTreeRow({
           icon={entry.editable ? File01Icon : LockIcon}
           size={14}
         />
-        <span className="truncate font-mono text-[11.5px]">
-          {entry.relative_path}
+        <span
+          className={cn("truncate", isExpert ? "font-mono text-[11.5px]" : "")}
+        >
+          {label}
         </span>
       </span>
       {isChanged ? (

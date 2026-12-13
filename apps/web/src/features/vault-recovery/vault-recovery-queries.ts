@@ -1,5 +1,6 @@
 import {
   queryOptions,
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
@@ -99,19 +100,25 @@ export function useRecoverySnapshots(
     readonly enabled?: boolean;
   },
 ) {
-  return useQuery({
+  return useInfiniteQuery({
     queryKey: recoverySnapshotsQueryKey(
       tenantId,
       options?.agentId,
       options?.trigger,
     ),
-    queryFn: ({ signal }) =>
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
       client.listSnapshots(tenantId, {
         agentId: options?.agentId,
-        trigger: options?.trigger,
+        cursor: pageParam,
         limit: 50,
         signal,
+        trigger: options?.trigger,
       }),
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more && lastPage.next_cursor
+        ? lastPage.next_cursor
+        : undefined,
     enabled: (options?.enabled ?? true) && Boolean(tenantId),
     refetchOnWindowFocus: false,
     retry: false,

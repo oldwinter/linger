@@ -257,8 +257,12 @@ func WriteSnapshot(recoveryDir string, input WriteSnapshotInput, policy Policy) 
 	}
 
 	// Prune old/excess snapshots and GC unreferenced blobs (never deleting the
-	// snapshot we just wrote or pinned snapshots).
-	_, _ = pruneSnapshotsAndGC(recoveryDir, policy, now, snapID)
+	// snapshot we just wrote, any snapshot being restored from, or pinned snapshots).
+	protectIDs := map[string]struct{}{snapID: {}}
+	if input.RestoredFromSnapshotID != "" {
+		protectIDs[input.RestoredFromSnapshotID] = struct{}{}
+	}
+	_, _ = pruneSnapshotsAndGC(recoveryDir, policy, now, protectIDs)
 	return manifest, false, nil
 }
 
@@ -474,10 +478,10 @@ func StorageStats(recoveryDir string) (int, int64, error) {
 
 // PruneSnapshots enforces retention policy immediately and sweeps unreferenced blobs.
 func PruneSnapshots(recoveryDir string, policy Policy, now time.Time) (int, error) {
-	return pruneSnapshotsAndGC(recoveryDir, policy, now, "")
+	return pruneSnapshotsAndGC(recoveryDir, policy, now, nil)
 }
 
-func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, protectID string) (int, error) {
+func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, protectIDs map[string]struct{}) (int, error) {
 	summaries, err := readSnapshotIndex(recoveryDir)
 	if err != nil || len(summaries) == 0 {
 		return 0, err
@@ -488,9 +492,9 @@ func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, prote
 	keep := make([]SnapshotSummary, 0, len(summaries))
 	removedIDs := make([]string, 0)
 
-	// Pass 1: age limit (never prune pinned, protectID, or the single newest snapshot).
+	// Pass 1: age limit (never prune pinned, protected IDs, or the single newest snapshot).
 	for i, s := range summaries {
-		if i == 0 || s.Pinned || s.ID == protectID {
+		if i == 0 || s.Pinned || isProtectedSnapshot(s.ID, protectIDs) {
 			keep = append(keep, s)
 			continue
 		}
@@ -503,7 +507,7 @@ func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, prote
 
 	// Pass 2: max snapshot count (prune oldest unpinned first).
 	for len(keep) > policy.MaxSnapshots {
-		victimIdx := oldestUnpinnedIndex(keep, protectID)
+		victimIdx := oldestUnpinnedIndex(keep, protectIDs)
 		if victimIdx < 0 {
 			break
 		}
@@ -514,7 +518,7 @@ func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, prote
 	// Pass 3: max total byte budget (prune oldest unpinned while over cap).
 	if policy.MaxTotalBytes > 0 {
 		for estimateStorageBytes(recoveryDir, keep) > policy.MaxTotalBytes {
-			victimIdx := oldestUnpinnedIndex(keep, protectID)
+			victimIdx := oldestUnpinnedIndex(keep, protectIDs)
 			if victimIdx < 0 {
 				break
 			}
@@ -536,9 +540,17 @@ func pruneSnapshotsAndGC(recoveryDir string, policy Policy, now time.Time, prote
 	return len(removedIDs), nil
 }
 
-func oldestUnpinnedIndex(summaries []SnapshotSummary, protectID string) int {
+func isProtectedSnapshot(id string, protectIDs map[string]struct{}) bool {
+	if len(protectIDs) == 0 {
+		return false
+	}
+	_, ok := protectIDs[id]
+	return ok
+}
+
+func oldestUnpinnedIndex(summaries []SnapshotSummary, protectIDs map[string]struct{}) int {
 	for i := len(summaries) - 1; i >= 1; i-- {
-		if !summaries[i].Pinned && summaries[i].ID != protectID {
+		if !summaries[i].Pinned && !isProtectedSnapshot(summaries[i].ID, protectIDs) {
 			return i
 		}
 	}
@@ -546,25 +558,34 @@ func oldestUnpinnedIndex(summaries []SnapshotSummary, protectID string) int {
 }
 
 func estimateStorageBytes(recoveryDir string, keep []SnapshotSummary) int64 {
+	root, err := os.OpenRoot(recoveryDir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+
 	seenBlobs := make(map[string]int64)
 	var manifestBytes int64
 	for _, s := range keep {
+		if !validSnapshotIDPattern.MatchString(s.ID) {
+			continue
+		}
 		m, err := GetSnapshot(recoveryDir, s.ID)
 		if err != nil {
 			continue
 		}
-		if info, statErr := os.Stat(filepath.Join(recoveryDir, filepath.FromSlash(snapshotRelPath(s.ID)))); statErr == nil {
+		if info, statErr := root.Stat(snapshotRelPath(s.ID)); statErr == nil {
 			manifestBytes += info.Size()
 		}
 		for _, entry := range m.Entries {
 			for _, hash := range []string{entry.ContentSHA256, entry.StructuredSHA256} {
-				if hash == "" {
+				if hash == "" || !validSHA256Pattern.MatchString(hash) {
 					continue
 				}
 				if _, ok := seenBlobs[hash]; ok {
 					continue
 				}
-				if info, statErr := os.Stat(filepath.Join(recoveryDir, filepath.FromSlash(blobRelPath(hash)))); statErr == nil {
+				if info, statErr := root.Stat(blobRelPath(hash)); statErr == nil {
 					seenBlobs[hash] = info.Size()
 				}
 			}
@@ -582,7 +603,9 @@ func sweepUnreferencedBlobs(recoveryDir string, remaining []SnapshotSummary) (in
 	for _, s := range remaining {
 		m, err := GetSnapshot(recoveryDir, s.ID)
 		if err != nil {
-			continue
+			// Fail-Closed: if any surviving snapshot manifest cannot be read,
+			// abort blob GC immediately so live CAS blobs are never deleted.
+			return 0, fmt.Errorf("abort blob gc: read snapshot %s: %w", s.ID, err)
 		}
 		for _, entry := range m.Entries {
 			if entry.ContentSHA256 != "" {
@@ -725,12 +748,18 @@ func blobRelPath(hash string) string {
 }
 
 func isRestorableAsset(file RenderedFile) bool {
+	if file.AssetKind == AssetKindMCPs {
+		// MCP mirror files are always read-only on disk and may contain sanitized
+		// URLs or command args, while Time Machine restores only non-secret fields
+		// (inherit_shared_mcps, name, enabled, allowed_tools).
+		return true
+	}
 	if file.ApplyBackBlocked {
 		return false
 	}
 	switch file.AssetKind {
 	case AssetKindUserProfile, AssetKindRules, AssetKindAgentMemory,
-		AssetKindLookAround, AssetKindRoutines, AssetKindMCPs:
+		AssetKindLookAround, AssetKindRoutines:
 		return true
 	case AssetKindAgentSoul:
 		return file.Editable

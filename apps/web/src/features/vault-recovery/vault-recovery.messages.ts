@@ -20,9 +20,18 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   savingBackup: "Saving...",
   tabMirror: "Local Mirror",
   tabSnapshots: "Time Machine",
-  statFiles: "{count} mirrored files",
-  statSnapshots: "{count} snapshots",
-  statPendingEdits: "{count} external edits waiting",
+  statFiles: {
+    one: "{count} mirrored file",
+    other: "{count} mirrored files",
+  },
+  statSnapshots: {
+    one: "{count} snapshot",
+    other: "{count} snapshots",
+  },
+  statPendingEdits: {
+    one: "{count} external edit waiting",
+    other: "{count} external edits waiting",
+  },
   statNoPendingEdits: "All files in sync",
   statLastSynced: "Last synced {time}",
   statNeverSynced: "Not synced to disk yet",
@@ -32,6 +41,16 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   // Mirror browser
   mirrorGroupProfile: "Profile & Rules",
   mirrorGroupAgents: "Helpers & Agents",
+  mirrorShowAdvancedFiles: {
+    one: "Show {count} advanced config file",
+    other: "Show {count} advanced config files",
+  },
+  mirrorHideAdvancedFiles: "Hide advanced config files",
+  simpleLabelProfile: "My Profile",
+  simpleLabelRules: "My Rules",
+  simpleLabelSoul: "Instructions (SOUL.md)",
+  simpleLabelMemory: "Working Memory",
+  simpleLabelJournal: "Journal · {period}",
   mirrorSearchPlaceholder: "Filter files...",
   mirrorEmpty:
     "No mirrored files yet. Click Sync Now to write your readable mirror.",
@@ -55,12 +74,16 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   conflictBannerTitle: "Both local disk and LingerX changed",
   conflictBannerBody:
     "This file changed in LingerX after your last mirror sync. Applying will replace the newer version after saving a safety snapshot.",
+  orphanedBannerTitle: "Orphaned local edit preserved on disk",
+  orphanedBannerBody:
+    "The original Helper or asset was removed in LingerX, so your local file was preserved untouched. Review it below or discard the leftover file.",
   secretBlockedTitle: "Apply blocked by secret scanner",
   secretBlockedBody:
     "Potential credentials or redaction placeholders were found in your local file. Remove them before applying back.",
   applyLocalChanges: "Apply Local Changes",
   applyForceChanges: "Save Safety Snapshot & Overwrite",
   discardLocalChanges: "Discard Local Edit",
+  discardOrphanedFile: "Discard Leftover File",
   applySuccess: "Local edits applied. Safety snapshot saved.",
   discardSuccess: "Local file restored to current LingerX state.",
   syncSuccess: "Mirror synced: {written} updated, {unchanged} unchanged.",
@@ -112,8 +135,14 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   snapshotRestoreDescription:
     "A safety snapshot of your current state is saved automatically first, so even this restore can be undone in one click.",
   snapshotRestoreConfirm: "Restore Now",
-  snapshotRestoreSuccess:
-    "Restored {count} asset(s) and refreshed local mirror.",
+  snapshotRestoreSuccess: {
+    one: "Restored {count} asset and refreshed local mirror.",
+    other: "Restored {count} assets and refreshed local mirror.",
+  },
+  snapshotAutoTitlePreRollback: "Safety snapshot before restoring {id}",
+  snapshotAutoTitleWithAgent: "{trigger} · {agent}",
+  loadMoreSnapshots: "Load more snapshots",
+  loadingMoreSnapshots: "Loading more...",
   undoRollbackBanner:
     "Rollback complete. Changed your mind? Undo this rollback in one click.",
   undoRollbackAction: "Undo This Rollback",
@@ -134,11 +163,20 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   triggerPreMirrorApply: "Before Apply Local Edit",
   triggerPreRollback: "Safety Pre-Rollback",
   triggerNightlyDreaming: "Nightly Dreaming",
-  snapshotAssetsCount: "{count} assets",
+  snapshotAssetsCount: {
+    one: "{count} asset",
+    other: "{count} assets",
+  },
   snapshotDiffLoading: "Computing line-level diff...",
-  snapshotDiffFilesChanged: "{count} file(s) differ from current state",
+  snapshotDiffFilesChanged: {
+    one: "{count} file differs from current state",
+    other: "{count} files differ from current state",
+  },
   snapshotIdenticalToCurrent:
     "This snapshot already matches your current state.",
-  snapshotSkippedNote: "{count} read-only item(s) kept unchanged.",
+  snapshotSkippedNote: {
+    one: "{count} read-only item kept unchanged.",
+    other: "{count} read-only items kept unchanged.",
+  },
   cancel: "Cancel",
 });

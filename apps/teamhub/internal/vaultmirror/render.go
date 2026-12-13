@@ -51,11 +51,11 @@ type AgentMirrorInput struct {
 type AgentSoulFrontmatter struct {
 	ActorID               string `yaml:"actor_id"`
 	Name                  string `yaml:"name"`
-	Description           string `yaml:"description,omitempty"`
+	Description           string `yaml:"description"`
 	AgentType             string `yaml:"agent_type"`
 	Status                string `yaml:"status"`
 	HelperPurpose         string `yaml:"helper_purpose,omitempty"`
-	HelperRule            string `yaml:"helper_rule,omitempty"`
+	HelperRule            string `yaml:"helper_rule"`
 	AvatarKey             string `yaml:"avatar_key,omitempty"`
 	ConfigurationRevision int64  `yaml:"configuration_revision"`
 	Editable              bool   `yaml:"editable"`
@@ -80,7 +80,7 @@ type ParsedAgentSoul struct {
 type AgentMemoryFrontmatter struct {
 	ActorID   string `yaml:"actor_id"`
 	Revision  int    `yaml:"revision"`
-	Summary   string `yaml:"summary,omitempty"`
+	Summary   string `yaml:"summary"`
 	Editable  bool   `yaml:"editable"`
 	UpdatedAt string `yaml:"updated_at,omitempty"`
 }
@@ -238,7 +238,7 @@ func SafeAgentDirName(displayName, actorID string) string {
 // SplitFrontmatter splits an optional leading YAML frontmatter block (`---\n...\n---\n`)
 // from the Markdown body.
 func SplitFrontmatter(raw string) (string, string, bool) {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized := strings.ReplaceAll(strings.TrimPrefix(raw, "\uFEFF"), "\r\n", "\n")
 	if !strings.HasPrefix(normalized, "---\n") {
 		return "", normalized, false
 	}

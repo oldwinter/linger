@@ -140,12 +140,14 @@ func SyncToDisk(
 		}
 
 		prevEntry, hadPrev := prev.Entries[cleanRel]
-		externallyModified := hasDisk && hadPrev && diskHash != prevEntry.SyncedSHA256 && diskHash != file.SHA256
+		externallyModified := hasDisk && diskHash != file.SHA256 && (!hadPrev || diskHash != prevEntry.SyncedSHA256)
 		if externallyModified && !forceOverwrite[cleanRel] {
-			// Preserve the user's external edit untouched and keep the previous
-			// synced baseline so conflict/local_modified detection remains exact.
+			// Preserve the user's external edit untouched (including when manifest.json
+			// is missing or corrupt) and keep the previous synced baseline if one existed.
 			preserved = append(preserved, cleanRel)
-			nextEntries[cleanRel] = prevEntry
+			if hadPrev {
+				nextEntries[cleanRel] = prevEntry
+			}
 			continue
 		}
 

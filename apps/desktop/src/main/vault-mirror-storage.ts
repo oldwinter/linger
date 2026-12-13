@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { instanceRoot } from "@linger/local-installation/instance";
 import { z } from "zod";
 
 import { IPC, type VaultMirrorStorageActionResult } from "../shared/api.js";
@@ -11,6 +12,7 @@ import {
   isPathWithinRoot,
   normalizePlatformPath,
 } from "./local-models-storage.js";
+import { LOCAL_INSTANCE } from "./modules.js";
 
 // Directory extensions that macOS LaunchServices executes as bundles instead
 // of opening in Finder when passed to shell.openPath.
@@ -52,7 +54,10 @@ export interface VaultMirrorStorageHost {
 
 export function storageHosts(
   daemon: { localmodelsBaseDirectory(): string | undefined },
-  localServer: { readonly home: string },
+  localServer: {
+    readonly home: string;
+    activeHome?: () => Promise<string>;
+  },
   shell: {
     openPath(directoryPath: string): Promise<string>;
     showItemInFolder(filePath: string): void;
@@ -70,7 +75,12 @@ export function storageHosts(
       showItemInFolder,
     }),
     vaultMirrorStorage: new VaultMirrorStorage({
-      resolveLocalHomeDir: () => localServer.home,
+      resolveLocalHomeDir: async () => {
+        const home = localServer.activeHome
+          ? await localServer.activeHome()
+          : localServer.home;
+        return home ? instanceRoot({ name: LOCAL_INSTANCE, home }) : undefined;
+      },
       openPath,
       openWithXdg,
       showItemInFolder,
@@ -82,7 +92,11 @@ export function storageHosts(
 export interface VaultMirrorStorageOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly resolveLocalHomeDir: () => string | undefined;
+  /** Resolves the desktop instance root (`<LINGER_HOME>/instances/desktop`). */
+  readonly resolveLocalHomeDir: () =>
+    | string
+    | undefined
+    | Promise<string | undefined>;
   readonly fs?: VaultMirrorStorageFs;
   readonly openPath: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
@@ -127,7 +141,10 @@ function hasMacOSPackageSegment(
 export class VaultMirrorStorage implements VaultMirrorStorageHost {
   readonly #platform: NodeJS.Platform;
   readonly #env: Readonly<Record<string, string | undefined>>;
-  readonly #resolveLocalHomeDir: () => string | undefined;
+  readonly #resolveLocalHomeDir: () =>
+    | string
+    | undefined
+    | Promise<string | undefined>;
   readonly #fs: VaultMirrorStorageFs;
   readonly #openPath: (directoryPath: string) => Promise<string>;
   readonly #openWithXdg: ((directoryPath: string) => Promise<void>) | undefined;
@@ -304,7 +321,12 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
       }
     | { readonly ok: false; readonly result: VaultMirrorStorageActionResult }
   > {
-    const homeDir = this.#resolveLocalHomeDir();
+    let homeDir: string | undefined;
+    try {
+      homeDir = await this.#resolveLocalHomeDir();
+    } catch {
+      return { ok: false, result: { ok: false, code: "NOT_AVAILABLE" } };
+    }
     if (!homeDir || !isAbsolutePlatformPath(homeDir, this.#platform)) {
       return { ok: false, result: { ok: false, code: "NOT_AVAILABLE" } };
     }

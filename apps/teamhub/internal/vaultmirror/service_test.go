@@ -29,6 +29,8 @@ type fakeAuthorityBackend struct {
 	notifiedMgmtIDs  []string
 	failSoulUpdate   error
 	failMemoryUpdate error
+	onUpdateSoul     func()
+	onUpdateMemory   func()
 }
 
 func newFakeWorkspace() *fakeAuthorityBackend {
@@ -219,6 +221,22 @@ func (f *fakeAuthorityBackend) ResolveOwnerByAgentManagementID(_ context.Context
 	return OwnerIdentity{}, "", ErrNotFound
 }
 
+func (f *fakeAuthorityBackend) ResolveRoutineTarget(_ context.Context, accountID, routineID string) (OwnerIdentity, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if accountID != f.owner.AccountID {
+		return OwnerIdentity{}, "", ErrNotFound
+	}
+	for _, ag := range f.workspace.Agents {
+		for _, r := range ag.Routines {
+			if r.ID == routineID {
+				return f.owner, ag.Agent.ActorID, nil
+			}
+		}
+	}
+	return OwnerIdentity{}, "", ErrNotFound
+}
+
 func (f *fakeAuthorityBackend) CollectWorkspace(_ context.Context, _ OwnerIdentity) (WorkspaceSnapshotData, error) {
 	f.collectCalls.Add(1)
 	f.mu.Lock()
@@ -263,6 +281,9 @@ func (f *fakeAuthorityBackend) UpdateAgentSoul(_ context.Context, _ OwnerIdentit
 				f.workspace.Agents[i].Agent.HelperRule = parsed.HelperRule
 			}
 			f.workspace.Agents[i].Agent.ConfigurationRevision++
+			if f.onUpdateSoul != nil {
+				f.onUpdateSoul()
+			}
 			return nil
 		}
 	}
@@ -285,6 +306,9 @@ func (f *fakeAuthorityBackend) UpdateAgentMemory(_ context.Context, _ OwnerIdent
 				f.workspace.Agents[i].Memory.Summary = *summary
 			}
 			f.workspace.Agents[i].Memory.Revision++
+			if f.onUpdateMemory != nil {
+				f.onUpdateMemory()
+			}
 			return nil
 		}
 	}

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   VaultMirrorStorage,
+  storageHosts,
   type VaultMirrorStorageFs,
 } from "./vault-mirror-storage.js";
 
@@ -187,6 +188,87 @@ describe("VaultMirrorStorage (POSIX security & containment)", () => {
       ok: false,
       code: "INVALID_PATH",
     });
+  });
+
+  it("storageHosts resolves <activeHome>/instances/desktop/data/vault-mirror matching TeamHub ArtifactStorageRoot", async () => {
+    const staleHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-stale-home-"),
+    );
+    const activeLingerHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-active-home-"),
+    );
+    tempDirs.push(staleHome, activeLingerHome);
+
+    // Exact path TeamHub derives from ArtifactStorageRoot = <LINGER_HOME>/instances/desktop/data/artifacts:
+    // filepath.Join(filepath.Dir(ArtifactStorageRoot), "vault-mirror", tenantId, ownerActorId)
+    const artifactStorageRoot = path.join(
+      activeLingerHome,
+      "instances",
+      "desktop",
+      "data",
+      "artifacts",
+    );
+    const teamHubMirrorDir = path.join(
+      path.dirname(artifactStorageRoot),
+      "vault-mirror",
+      "ten_live",
+      "act_owner",
+    );
+    const soulFile = path.join(
+      teamHubMirrorDir,
+      "agents",
+      "Release-Writer--7a1015",
+      "SOUL.md",
+    );
+    await fs.mkdir(path.dirname(soulFile), { recursive: true });
+    await fs.writeFile(soulFile, "# Release Writer\n", "utf8");
+
+    // Wrong root missing instances/desktop must be rejected as OUTSIDE_ROOT.
+    const wrongNonInstanceMirror = path.join(
+      activeLingerHome,
+      "data",
+      "vault-mirror",
+      "ten_live",
+      "act_owner",
+    );
+    await fs.mkdir(wrongNonInstanceMirror, { recursive: true });
+
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const { vaultMirrorStorage } = storageHosts(
+      { localmodelsBaseDirectory: () => undefined },
+      {
+        home: staleHome,
+        activeHome: async () => activeLingerHome,
+      },
+      { openPath, showItemInFolder },
+      undefined,
+      openExternal,
+    );
+
+    const expectedRealDir = await fs.realpath(teamHubMirrorDir);
+    const expectedRealFile = await fs.realpath(soulFile);
+
+    expect(await vaultMirrorStorage.openFolder(teamHubMirrorDir)).toEqual({
+      ok: true,
+    });
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(expectedRealDir);
+
+    expect(await vaultMirrorStorage.revealPath(soulFile)).toEqual({ ok: true });
+    expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(expectedRealFile);
+
+    expect(await vaultMirrorStorage.openInObsidian(teamHubMirrorDir)).toEqual({
+      ok: true,
+    });
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+      `obsidian://open?path=${encodeURIComponent(expectedRealDir)}`,
+    );
+
+    expect(await vaultMirrorStorage.openFolder(wrongNonInstanceMirror)).toEqual(
+      { ok: false, code: "OUTSIDE_ROOT" },
+    );
   });
 });
 

@@ -31,6 +31,7 @@ type vaultMirrorService interface {
 	DiffSnapshot(ctx context.Context, accountID, tenantID, snapshotID, compareTo, pathFilter string) (vaultmirror.SnapshotDiffResult, error)
 	RestoreSnapshot(ctx context.Context, accountID, tenantID, snapshotID string, paths []string, agentActorID string) (vaultmirror.RestoreResult, error)
 	CapturePreMutationSnapshot(ctx context.Context, accountID, tenantID string, trigger vaultmirror.SnapshotTrigger, targetAgentActorID, note string)
+	CapturePreMutationSnapshotByRoutineID(ctx context.Context, accountID, routineID string, trigger vaultmirror.SnapshotTrigger, note string)
 	CapturePreMutationForAgentManagementID(ctx context.Context, agentManagementID string, trigger vaultmirror.SnapshotTrigger, note string)
 	ScheduleSync(ctx context.Context, accountID, tenantID string)
 	ScheduleSyncForAgentManagementID(ctx context.Context, agentManagementID string)
@@ -100,6 +101,17 @@ func (a *App) captureVaultPreMutationForTenant(ctx context.Context, accountID, t
 		return
 	}
 	a.vaultMirror.CapturePreMutationSnapshot(ctx, accountID, tenantID, trigger, targetAgentActorID, note)
+}
+
+func (a *App) captureVaultPreMutationByRoutineID(c *gin.Context, routineID string, trigger vaultmirror.SnapshotTrigger, note string) {
+	if a == nil || a.vaultMirror == nil || strings.TrimSpace(routineID) == "" {
+		return
+	}
+	principal := currentPrincipal(c)
+	if principal.Session.AccountID == "" {
+		return
+	}
+	a.vaultMirror.CapturePreMutationSnapshotByRoutineID(c.Request.Context(), principal.Session.AccountID, routineID, trigger, note)
 }
 
 func (a *App) scheduleVaultMirrorSyncForTenant(ctx context.Context, accountID, tenantID string) {

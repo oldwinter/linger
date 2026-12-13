@@ -314,7 +314,7 @@ describe("VaultRecoveryPage", () => {
 
     const matches = await screen.findAllByText("Before editing Release Writer");
     expect(matches.length).toBeGreaterThan(0);
-    await screen.findByText("1 file(s) differ from current state");
+    await screen.findByText("1 file differs from current state");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Restore This Snapshot" }),
@@ -343,5 +343,166 @@ describe("VaultRecoveryPage", () => {
         undefined,
       ),
     );
+  });
+
+  it("groups agent files with relative subpaths, hides advanced files in Simple mode, and renders orphaned edits", async () => {
+    const client = makeFakeClient();
+    const baseTree = await client.getTree("ten_demo");
+    client.getTree = vi.fn(async () => ({
+      ...baseTree,
+      entries: [
+        ...baseTree.entries,
+        {
+          agent_actor_id: "act_writer",
+          agent_name: "Release Writer",
+          apply_back_blocked: false,
+          asset_kind: "agent_mcps" as const,
+          editable: false,
+          redaction_count: 0,
+          relative_path: "agents/release-writer--123456/mcps.yaml",
+          size_bytes: 120,
+          sync_status: "synced" as const,
+          updated_at: "2026-12-13T10:00:00Z",
+        },
+        {
+          agent_actor_id: "act_deleted",
+          agent_name: "Deleted Helper",
+          apply_back_blocked: true,
+          asset_kind: "agent_soul" as const,
+          editable: false,
+          readonly_reason: "authority_removed",
+          redaction_count: 0,
+          relative_path: "agents/deleted-helper--999999/SOUL.md",
+          size_bytes: 90,
+          sync_status: "orphaned_local_edit" as const,
+          updated_at: "2026-12-13T10:00:00Z",
+        },
+      ],
+    }));
+    const origGetFile = client.getFile;
+    client.getFile = vi.fn(async (tenantId, relPath) => {
+      if (relPath === "agents/deleted-helper--999999/SOUL.md") {
+        return {
+          added_lines: 0,
+          authority_content: "",
+          diff_hunks: [],
+          disk_content: "# Preserved local notes for deleted helper",
+          entry: {
+            agent_actor_id: "act_deleted",
+            agent_name: "Deleted Helper",
+            apply_back_blocked: true,
+            asset_kind: "agent_soul" as const,
+            editable: false,
+            readonly_reason: "authority_removed",
+            redaction_count: 0,
+            relative_path: relPath,
+            size_bytes: 90,
+            sync_status: "orphaned_local_edit" as const,
+            updated_at: "2026-12-13T10:00:00Z",
+          },
+          redactions: [],
+          removed_lines: 0,
+        };
+      }
+      return origGetFile(tenantId, relPath);
+    });
+
+    renderPage({ client, isExpertOverride: false });
+
+    // Agent group heading appears, and Simple mode hides mcps.yaml until expanded.
+    await screen.findByText("Release Writer");
+    expect(screen.queryByText("mcps.yaml")).not.toBeInTheDocument();
+    const showAdvanced = await screen.findByRole("button", {
+      name: /Show 1 advanced config file/i,
+    });
+    fireEvent.click(showAdvanced);
+    await screen.findByText("mcps.yaml");
+
+    // Clicking the orphaned file opens the orphaned review bar + disk content + discard button.
+    const orphanedBtn = screen.getByTitle(
+      "agents/deleted-helper--999999/SOUL.md",
+    );
+    fireEvent.click(orphanedBtn);
+    await screen.findByText("Orphaned local edit preserved on disk");
+    await screen.findByText("# Preserved local notes for deleted helper");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Discard Leftover File" }),
+    );
+    await waitFor(() =>
+      expect(client.discardEdits).toHaveBeenCalledWith("ten_demo", {
+        paths: ["agents/deleted-helper--999999/SOUL.md"],
+      }),
+    );
+  });
+
+  it("paginates snapshots with Load more and localizes empty-note auto snapshot titles", async () => {
+    const client = makeFakeClient();
+    client.listSnapshots = vi.fn(async (_tenantId, opts) => {
+      if (opts?.cursor === "cursor_page_2") {
+        return {
+          has_more: false,
+          items: [
+            {
+              asset_count: 1,
+              assets_summary: ["profile/RULES.md"],
+              composite_sha256: "ccc333",
+              created_at: "2026-12-12T08:00:00Z",
+              id: "snap_page2",
+              note: "",
+              pinned: false,
+              redaction_count: 0,
+              restored_from_snapshot_id: "snap_v1",
+              scope: "workspace" as const,
+              total_bytes: 512,
+              trigger: "pre_rollback" as const,
+            },
+          ],
+          total_bytes: 1536,
+          total_count: 2,
+        };
+      }
+      return {
+        has_more: true,
+        items: [
+          {
+            asset_count: 2,
+            assets_summary: ["agents/release-writer--123456/SOUL.md"],
+            composite_sha256: "aaa111",
+            created_at: "2026-12-13T10:00:00Z",
+            id: "snap_v1",
+            note: "",
+            pinned: false,
+            redaction_count: 0,
+            scope: "asset" as const,
+            target_agent_actor_id: "act_writer",
+            target_agent_name: "Release Writer",
+            total_bytes: 1024,
+            trigger: "pre_soul_edit" as const,
+          },
+        ],
+        next_cursor: "cursor_page_2",
+        total_bytes: 1536,
+        total_count: 2,
+      };
+    });
+
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    const autoTitles = await screen.findAllByText(
+      "Before SOUL Edit · Release Writer",
+    );
+    expect(autoTitles.length).toBeGreaterThan(0);
+
+    const loadMoreBtn = await screen.findByRole("button", {
+      name: "Load more snapshots",
+    });
+    fireEvent.click(loadMoreBtn);
+
+    await screen.findByText("Safety snapshot before restoring snap_v1");
+    await screen.findByText("1 asset");
   });
 });

@@ -98,6 +98,9 @@ func (s *stubVaultMirrorService) RestoreSnapshot(_ context.Context, _, _, _ stri
 func (s *stubVaultMirrorService) CapturePreMutationSnapshot(_ context.Context, _, _ string, _ vaultmirror.SnapshotTrigger, _, _ string) {
 }
 
+func (s *stubVaultMirrorService) CapturePreMutationSnapshotByRoutineID(_ context.Context, _, _ string, _ vaultmirror.SnapshotTrigger, _ string) {
+}
+
 func (s *stubVaultMirrorService) CapturePreMutationForAgentManagementID(_ context.Context, _ string, _ vaultmirror.SnapshotTrigger, _ string) {
 }
 

@@ -147,7 +147,10 @@ export function VaultRecoveryPage({
 
   const status = treeQuery.data?.status;
   const entries = treeQuery.data?.entries ?? [];
-  const snapshots = snapshotsQuery.data?.items ?? [];
+  const snapshots = useMemo(
+    () => snapshotsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    [snapshotsQuery.data],
+  );
 
   function setTab(nextTab: "mirror" | "snapshots", snapshotId?: string) {
     setSearchParams(
@@ -632,9 +635,12 @@ export function VaultRecoveryPage({
         <RecoveryTimelinePanel
           client={client}
           deletePending={deleteSnapshotMutation.isPending}
+          hasMore={Boolean(snapshotsQuery.hasNextPage)}
           isExpert={isExpert}
           isLoading={snapshotsQuery.isPending}
+          loadingMore={snapshotsQuery.isFetchingNextPage}
           onDeleteSnapshot={handleDeleteSnapshot}
+          onLoadMore={() => void snapshotsQuery.fetchNextPage()}
           onRestoreSnapshot={(id) => handleRestoreSnapshot(id, false)}
           onSelectSnapshot={(id) => setTab("snapshots", id)}
           onTogglePin={handleTogglePin}

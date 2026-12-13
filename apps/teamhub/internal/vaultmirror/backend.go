@@ -80,6 +80,7 @@ type authorityBackend interface {
 	ResolveOwner(ctx context.Context, accountID, tenantID string) (OwnerIdentity, error)
 	ResolveOwnerByActorID(ctx context.Context, tenantID, ownerActorID string) (OwnerIdentity, error)
 	ResolveOwnerByAgentManagementID(ctx context.Context, agentManagementID string) (OwnerIdentity, string, error)
+	ResolveRoutineTarget(ctx context.Context, accountID, routineID string) (OwnerIdentity, string, error)
 	CollectWorkspace(ctx context.Context, owner OwnerIdentity) (WorkspaceSnapshotData, error)
 	UpdateAgentSoul(ctx context.Context, owner OwnerIdentity, agent AgentMirrorInput, parsed ParsedAgentSoul) error
 	UpdateAgentMemory(ctx context.Context, owner OwnerIdentity, agent AgentMirrorInput, expectedRevision int, memory string, summary *string, note string) error
@@ -159,9 +160,18 @@ func (b *pgAuthorityBackend) ResolveOwnerByAgentManagementID(ctx context.Context
 	var tenantID, ownerActorID, agentActorID string
 	var accountID pgtype.Text
 	err := b.pool.QueryRow(ctx, `
-		SELECT ar.tenant_id, ar.created_by_actor_id, ar.actor_id, human.account_id
+		SELECT ar.tenant_id,
+		       CASE WHEN ar.agent_type = 'anotherme' AND ar.represented_human_actor_id IS NOT NULL
+		            THEN ar.represented_human_actor_id
+		            ELSE ar.created_by_actor_id END AS owner_actor_id,
+		       ar.actor_id,
+		       human.account_id
 		FROM agent_registrations ar
-		JOIN actors human ON human.id = ar.created_by_actor_id AND human.tenant_id = ar.tenant_id
+		JOIN actors human
+		  ON human.id = CASE WHEN ar.agent_type = 'anotherme' AND ar.represented_human_actor_id IS NOT NULL
+		                     THEN ar.represented_human_actor_id
+		                     ELSE ar.created_by_actor_id END
+		 AND human.tenant_id = ar.tenant_id
 		WHERE ar.agent_management_id = $1
 		LIMIT 1
 	`, agentManagementID).Scan(&tenantID, &ownerActorID, &agentActorID, &accountID)
@@ -176,6 +186,39 @@ func (b *pgAuthorityBackend) ResolveOwnerByAgentManagementID(ctx context.Context
 		OwnerActorID: ownerActorID,
 		AccountID:    accountID.String,
 	}, agentActorID, nil
+}
+
+func (b *pgAuthorityBackend) ResolveRoutineTarget(ctx context.Context, accountID, routineID string) (OwnerIdentity, string, error) {
+	if b == nil || b.pool == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(routineID) == "" {
+		return OwnerIdentity{}, "", ErrNotFound
+	}
+	var tenantID, ownerActorID string
+	var targetAgent pgtype.Text
+	err := b.pool.QueryRow(ctx, `
+		SELECT rr.tenant_id,
+		       arm.actor_id,
+		       COALESCE(rr.mention_actor_id, rr.template_agent_actor_id, '')
+		FROM room_reminders rr
+		JOIN rooms rm ON rm.id = rr.room_id AND rm.tenant_id = rr.tenant_id AND rm.deleted_at IS NULL
+		JOIN active_room_members arm ON arm.room_id = rr.room_id AND arm.tenant_id = rr.tenant_id
+		JOIN actors human ON human.id = arm.actor_id AND human.tenant_id = rr.tenant_id
+		WHERE rr.id = $1
+		  AND human.account_id = $2
+		  AND human.kind = 'human'
+		  AND human.deleted_at IS NULL
+		LIMIT 1
+	`, routineID, accountID).Scan(&tenantID, &ownerActorID, &targetAgent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return OwnerIdentity{}, "", ErrNotFound
+	}
+	if err != nil {
+		return OwnerIdentity{}, "", err
+	}
+	return OwnerIdentity{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		AccountID:    accountID,
+	}, strings.TrimSpace(targetAgent.String), nil
 }
 
 func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerIdentity) (WorkspaceSnapshotData, error) {
@@ -255,7 +298,7 @@ func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerId
 				b.logger.Warn("vaultmirror.load_look_around_failed", "agent_actor_id", agent.ActorID, "error", laErr)
 			}
 		}
-		if routines, rErr := b.loadAgentRoutines(ctx, owner.TenantID, agent.ActorID); rErr == nil {
+		if routines, rErr := b.loadAgentRoutines(ctx, owner.TenantID, owner.OwnerActorID, agent.ActorID); rErr == nil {
 			item.Routines = routines
 		} else if b.logger != nil {
 			b.logger.Warn("vaultmirror.load_routines_failed", "agent_actor_id", agent.ActorID, "error", rErr)
@@ -304,7 +347,7 @@ func (b *pgAuthorityBackend) loadOwnerAgents(ctx context.Context, tenantID, owne
 		FROM agent_registrations ar
 		JOIN actors a ON a.id = ar.actor_id AND a.tenant_id = ar.tenant_id
 		WHERE ar.tenant_id = $1
-		  AND ar.created_by_actor_id = $2
+		  AND (ar.created_by_actor_id = $2 OR (ar.agent_type = 'anotherme' AND ar.represented_human_actor_id = $2))
 		  AND ar.status IN ('active', 'archived')
 		ORDER BY CASE WHEN ar.agent_type = 'anotherme' THEN 0 ELSE 1 END,
 		         a.created_at ASC,
@@ -344,18 +387,20 @@ func (b *pgAuthorityBackend) loadOwnerAgents(ctx context.Context, tenantID, owne
 	return out, rows.Err()
 }
 
-func (b *pgAuthorityBackend) loadAgentRoutines(ctx context.Context, tenantID, agentActorID string) ([]RoutineMirrorItem, error) {
+func (b *pgAuthorityBackend) loadAgentRoutines(ctx context.Context, tenantID, ownerActorID, agentActorID string) ([]RoutineMirrorItem, error) {
 	rows, err := b.pool.Query(ctx, `
-		SELECT id, room_id, name, COALESCE(cadence_kind, ''), timezone, COALESCE(cron_expression, ''),
-		       hour, minute, weekdays, interval_minutes, instruction,
-		       COALESCE(model_override, ''), enabled,
-		       (precheck_command IS NOT NULL AND precheck_command <> '') AS has_precheck
-		FROM room_reminders
-		WHERE tenant_id = $1
-		  AND (mention_actor_id = $2 OR template_agent_actor_id = $2)
-		  AND cadence_kind IN ('daily', 'weekly', 'every_n_minutes', 'cron')
-		ORDER BY created_at ASC, id ASC
-	`, tenantID, agentActorID)
+		SELECT rr.id, rr.room_id, rr.name, COALESCE(rr.cadence_kind, ''), rr.timezone, COALESCE(rr.cron_expression, ''),
+		       rr.hour, rr.minute, rr.weekdays, rr.interval_minutes, rr.instruction,
+		       COALESCE(rr.model_override, ''), rr.enabled,
+		       (rr.precheck_command IS NOT NULL AND rr.precheck_command <> '') AS has_precheck
+		FROM room_reminders rr
+		JOIN rooms rm ON rm.id = rr.room_id AND rm.tenant_id = rr.tenant_id AND rm.deleted_at IS NULL
+		JOIN active_room_members arm ON arm.room_id = rr.room_id AND arm.tenant_id = rr.tenant_id AND arm.actor_id = $3
+		WHERE rr.tenant_id = $1
+		  AND (rr.mention_actor_id = $2 OR rr.template_agent_actor_id = $2)
+		  AND rr.cadence_kind IN ('daily', 'weekly', 'every_n_minutes', 'cron')
+		ORDER BY rr.created_at ASC, rr.id ASC
+	`, tenantID, agentActorID, ownerActorID)
 	if err != nil {
 		return nil, err
 	}
@@ -628,7 +673,13 @@ func (b *pgAuthorityBackend) UpdateRules(ctx context.Context, owner OwnerIdentit
 		TenantID: owner.TenantID,
 		ActorID:  owner.OwnerActorID,
 	}, rules, deleted, note)
-	return err
+	if err != nil {
+		if errors.Is(err, proactive.ErrInvalidRule) || errors.Is(err, proactive.ErrRuleLimitReached) {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (b *pgAuthorityBackend) UpdateLookAround(ctx context.Context, owner OwnerIdentity, agentActorID string, doc LookAroundMirrorDoc) error {
@@ -703,6 +754,9 @@ func (b *pgAuthorityBackend) RestoreRoutines(ctx context.Context, owner OwnerIde
 			mo := item.ModelOverride
 			moPtr := &mo
 			input.ModelOverride = &moPtr
+		} else {
+			var clearPtr *string
+			input.ModelOverride = &clearPtr
 		}
 		if _, err := b.reminders.Update(ctx, caller, item.ID, "", nil, input); err != nil {
 			skipped = append(skipped, RestoreSkippedItem{

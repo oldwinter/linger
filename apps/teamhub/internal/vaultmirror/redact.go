@@ -17,7 +17,7 @@ var (
 		rule    string
 		pattern *regexp.Regexp
 	}{
-		{"pem_private_key", regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----.*?-----END [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`)},
+		{"pem_private_key", regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:.*?-----END [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:\r?\n[A-Za-z0-9+/= \t]+)*)`)},
 		{"anthropic_api_key", regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}`)},
 		{"openai_api_key", regexp.MustCompile(`\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}`)},
 		{"stripe_secret_key", regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`)},

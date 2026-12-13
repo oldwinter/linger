@@ -360,6 +360,7 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 		path      string
 		file      RenderedFile
 		rawText   string
+		diskSHA   string
 		soul      *ParsedAgentSoul
 		memory    *ParsedAgentMemory
 		profileMD string
@@ -401,7 +402,7 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 			continue
 		}
 
-		pe := parsedEdit{path: rel, file: file, rawText: rawText}
+		pe := parsedEdit{path: rel, file: file, rawText: rawText, diskSHA: sha256Hex(diskBytes)}
 		switch file.AssetKind {
 		case AssetKindAgentSoul:
 			parsed, parseErr := ParseAgentSoul(rawText)
@@ -463,7 +464,7 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 		OwnerActorID: owner.OwnerActorID,
 		Trigger:      TriggerPreMirrorApply,
 		Scope:        ScopeWorkspace,
-		Note:         fmt.Sprintf("Before applying %d external local edit(s)", len(edits)),
+		Note:         "",
 		Files:        mapValuesSorted(rendered),
 		Redactions:   redactions,
 		Now:          s.now().UTC(),
@@ -478,8 +479,31 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 	}
 
 	appliedPaths := make([]string, 0, len(edits))
-	forceSync := make(map[string]bool, len(edits))
+	appliedDiskSHA := make(map[string]string, len(edits))
 	notifyMgmtIDs := make([]string, 0)
+	computeForceSync := func() map[string]bool {
+		forceSync := make(map[string]bool, len(appliedDiskSHA))
+		for rel, expectedSHA := range appliedDiskSHA {
+			// Only overwrite on disk if the file has not been edited again concurrently.
+			currentDisk, readErr := readContainedFile(mirrorDir, rel, MaxMirrorFileReadBytes)
+			if readErr == nil && sha256Hex(currentDisk) == expectedSHA {
+				forceSync[rel] = true
+			}
+		}
+		return forceSync
+	}
+	finishedCleanly := false
+	defer func() {
+		if finishedCleanly || len(appliedPaths) == 0 {
+			return
+		}
+		if len(notifyMgmtIDs) > 0 {
+			slices.Sort(notifyMgmtIDs)
+			notifyMgmtIDs = slices.Compact(notifyMgmtIDs)
+			s.backend.NotifyAgentsChanged(ctx, notifyMgmtIDs)
+		}
+		_, _ = s.syncLocked(ctx, owner, computeForceSync())
+	}()
 
 	for _, pe := range edits {
 		switch pe.file.AssetKind {
@@ -523,7 +547,7 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 			}
 		}
 		appliedPaths = append(appliedPaths, pe.path)
-		forceSync[pe.path] = true
+		appliedDiskSHA[pe.path] = pe.diskSHA
 	}
 
 	if len(notifyMgmtIDs) > 0 {
@@ -532,10 +556,11 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 		s.backend.NotifyAgentsChanged(ctx, notifyMgmtIDs)
 	}
 
-	syncRes, err := s.syncLocked(ctx, owner, forceSync)
+	syncRes, err := s.syncLocked(ctx, owner, computeForceSync())
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	finishedCleanly = true
 	return ApplyResult{
 		SafetySnapshotID: safetySnap.ID,
 		AppliedPaths:     appliedPaths,
@@ -681,6 +706,19 @@ func (s *Service) CapturePreMutationForAgentManagementID(ctx context.Context, ag
 	s.capturePreMutationForOwner(ctx, owner, trigger, agentActorID, note)
 }
 
+// CapturePreMutationSnapshotByRoutineID resolves the authorized Human owner
+// and target Agent for routineID before a Routine update or delete runs.
+func (s *Service) CapturePreMutationSnapshotByRoutineID(ctx context.Context, accountID, routineID string, trigger SnapshotTrigger, note string) {
+	if s == nil || s.recoveryRoot == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(routineID) == "" {
+		return
+	}
+	owner, targetAgentActorID, err := s.backend.ResolveRoutineTarget(ctx, accountID, routineID)
+	if err != nil {
+		return
+	}
+	s.capturePreMutationForOwner(ctx, owner, trigger, targetAgentActorID, note)
+}
+
 // ScheduleSync queues a coalesced debounced mirror sync for a Human owner.
 func (s *Service) ScheduleSync(ctx context.Context, accountID, tenantID string) {
 	if s == nil || s.mirrorRoot == "" {
@@ -776,7 +814,7 @@ func (s *Service) capturePreMutationForOwner(ctx context.Context, owner OwnerIde
 		Scope:              scope,
 		TargetAgentActorID: targetAgentActorID,
 		TargetAgentName:    targetName,
-		Note:               note,
+		Note:               "",
 		Files:              files,
 		Redactions:         redactions,
 		Now:                s.now().UTC(),
@@ -911,17 +949,63 @@ func (s *Service) detectOutOfBandDreamingLocked(owner OwnerIdentity, ws Workspac
 		return
 	}
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	// Distinguish normal human/app rule edits made while AutoSync was off or
+	// before a debounced mirror flush from true out-of-band Nightly Dreaming:
+	// if a pre_rules_edit / pre_mirror_apply / pre_rollback snapshot was already
+	// captured for version ws.RulesVersion-1 (or after the manifest was written
+	// covering this transition), do not misclassify it as nightly_dreaming.
+	if hasTrackedRulesTransition(recoveryDir, prevVersion, ws.RulesVersion) {
+		return
+	}
 	policy, _ := LoadPolicy(recoveryDir)
 	_, _, _ = WriteSnapshot(recoveryDir, WriteSnapshotInput{
 		TenantID:     owner.TenantID,
 		OwnerActorID: owner.OwnerActorID,
 		Trigger:      TriggerNightlyDreaming,
 		Scope:        ScopeAsset,
-		Note:         fmt.Sprintf("Detected out-of-band rules update v%d -> v%d", prevVersion, ws.RulesVersion),
+		Note:         "",
 		Files:        []RenderedFile{rulesFile},
 		Redactions:   redactions,
 		Now:          s.now().UTC(),
 	}, policy)
+}
+
+func hasTrackedRulesTransition(recoveryDir string, prevVersion, liveVersion int) bool {
+	summaries, err := readSnapshotIndex(recoveryDir)
+	if err != nil || len(summaries) == 0 {
+		return false
+	}
+	// Inspect the most recent snapshots (newest-first) for a handled pre-mutation
+	// snapshot captured at liveVersion-1 (or an already-recorded nightly_dreaming
+	// snapshot at liveVersion).
+	limit := min(len(summaries), 25)
+	for _, s := range summaries[:limit] {
+		switch s.Trigger {
+		case TriggerPreRulesEdit, TriggerPreMirrorApply, TriggerPreRollback, TriggerNightlyDreaming:
+		default:
+			continue
+		}
+		m, mErr := GetSnapshot(recoveryDir, s.ID)
+		if mErr != nil {
+			continue
+		}
+		for _, entry := range m.Entries {
+			if entry.RelativePath != "profile/RULES.md" || entry.BaseRevision == "" {
+				continue
+			}
+			rev, convErr := strconv.Atoi(entry.BaseRevision)
+			if convErr != nil {
+				continue
+			}
+			if s.Trigger == TriggerNightlyDreaming && rev == liveVersion {
+				return true
+			}
+			if s.Trigger != TriggerNightlyDreaming && rev >= prevVersion && rev >= liveVersion-1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) renderWorkspace(ws WorkspaceSnapshotData) (map[string]RenderedFile, map[string]string, []RedactionFinding, error) {

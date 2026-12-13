@@ -17,7 +17,7 @@ import type {
   RecoverySnapshotTrigger,
   VaultMirrorClient,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation, type useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { DiffViewer } from "./diff-viewer";
@@ -30,6 +30,9 @@ export interface RecoveryTimelinePanelProps {
   readonly tenantId: string;
   readonly snapshots: readonly RecoverySnapshotSummary[];
   readonly isLoading: boolean;
+  readonly hasMore?: boolean;
+  readonly loadingMore?: boolean;
+  readonly onLoadMore?: () => void;
   readonly isExpert: boolean;
   readonly triggerFilter: RecoverySnapshotTrigger | "";
   readonly onTriggerFilterChange: (next: RecoverySnapshotTrigger | "") => void;
@@ -53,6 +56,8 @@ const TRIGGER_OPTIONS: readonly RecoverySnapshotTrigger[] = [
   "pre_look_around_edit",
   "pre_skill_change",
   "pre_agent_import",
+  "pre_agent_archive",
+  "pre_agent_delete",
   "pre_mirror_apply",
   "pre_rollback",
   "nightly_dreaming",
@@ -111,10 +116,10 @@ function triggerTone(
   }
 }
 
-function formatSnapshotTime(iso: string): string {
+function formatSnapshotTime(iso: string, locale: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(locale, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -122,35 +127,58 @@ function formatSnapshotTime(iso: string): string {
   }).format(date);
 }
 
+function snapshotDisplayTitle(
+  snap: RecoverySnapshotSummary,
+  t: ReturnType<typeof useT>,
+): string {
+  const customNote = snap.note?.trim();
+  if (customNote) return customNote;
+  if (snap.trigger === "pre_rollback" && snap.restored_from_snapshot_id) {
+    return t(m.snapshotAutoTitlePreRollback, {
+      id: snap.restored_from_snapshot_id.slice(0, 14),
+    });
+  }
+  const triggerText = triggerLabel(snap.trigger, t);
+  if (snap.target_agent_name) {
+    return t(m.snapshotAutoTitleWithAgent, {
+      agent: snap.target_agent_name,
+      trigger: triggerText,
+    });
+  }
+  return triggerText;
+}
+
 function SnapshotSummaryCard({
   isExpert,
+  locale,
   snapshot,
   t,
 }: {
   readonly isExpert: boolean;
+  readonly locale: string;
   readonly snapshot: RecoverySnapshotSummary | undefined;
   readonly t: ReturnType<typeof useT>;
 }) {
   if (!snapshot) return null;
   return (
-    <div className="rounded-lg border border-app-border bg-app-surface-soft px-3 py-2.5 text-xs">
-      <div className="flex items-center justify-between gap-2">
-        <StatusPill tone={triggerTone(snapshot.trigger)}>
-          {triggerLabel(snapshot.trigger, t)}
-        </StatusPill>
-        <span className="shrink-0 text-[11px] text-app-muted">
-          {formatSnapshotTime(snapshot.created_at)}
-        </span>
+    <div className="px-5">
+      <div className="rounded-lg border border-app-border bg-app-surface-soft px-3 py-2.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <StatusPill tone={triggerTone(snapshot.trigger)}>
+            {triggerLabel(snapshot.trigger, t)}
+          </StatusPill>
+          <span className="shrink-0 text-[11px] text-app-muted">
+            {formatSnapshotTime(snapshot.created_at, locale)}
+          </span>
+        </div>
+        <p className="mt-1.5 font-medium text-app-ink">
+          {snapshotDisplayTitle(snapshot, t)}
+        </p>
+        <p className="mt-0.5 text-[11px] text-app-muted">
+          {t(m.snapshotAssetsCount, { count: snapshot.asset_count })}
+          {isExpert ? ` · ${snapshot.id}` : ""}
+        </p>
       </div>
-      <p className="mt-1.5 font-medium text-app-ink">
-        {snapshot.note ||
-          snapshot.target_agent_name ||
-          triggerLabel(snapshot.trigger, t)}
-      </p>
-      <p className="mt-0.5 text-[11px] text-app-muted">
-        {t(m.snapshotAssetsCount, { count: snapshot.asset_count })}
-        {isExpert ? ` · ${snapshot.id}` : ""}
-      </p>
     </div>
   );
 }
@@ -158,9 +186,12 @@ function SnapshotSummaryCard({
 export function RecoveryTimelinePanel({
   client,
   deletePending,
+  hasMore = false,
   isExpert,
   isLoading,
+  loadingMore = false,
   onDeleteSnapshot,
+  onLoadMore,
   onRestoreSnapshot,
   onSelectSnapshot,
   onTogglePin,
@@ -171,7 +202,7 @@ export function RecoveryTimelinePanel({
   tenantId,
   triggerFilter,
 }: RecoveryTimelinePanelProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const [restoreConfirmId, setRestoreConfirmId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
@@ -245,16 +276,12 @@ export function RecoveryTimelinePanel({
                             {triggerLabel(snap.trigger, t)}
                           </StatusPill>
                           <span className="shrink-0 text-[11px] text-app-muted">
-                            {formatSnapshotTime(snap.created_at)}
+                            {formatSnapshotTime(snap.created_at, language)}
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate text-xs font-medium text-app-ink">
-                            {snap.note ||
-                              snap.target_agent_name ||
-                              t(m.snapshotAssetsCount, {
-                                count: snap.asset_count,
-                              })}
+                            {snapshotDisplayTitle(snap, t)}
                           </span>
                           {snap.pinned ? (
                             <Icon
@@ -279,6 +306,21 @@ export function RecoveryTimelinePanel({
                       </button>
                     );
                   })}
+                  {hasMore && onLoadMore ? (
+                    <div className="pt-2">
+                      <Button
+                        className="w-full"
+                        loading={loadingMore}
+                        onClick={onLoadMore}
+                        size="compact"
+                        tone="secondary"
+                      >
+                        {loadingMore
+                          ? t(m.loadingMoreSnapshots)
+                          : t(m.loadMoreSnapshots)}
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -298,15 +340,15 @@ export function RecoveryTimelinePanel({
                       size={15}
                     />
                     <span className="text-sm font-medium text-app-ink">
-                      {selectedSnapshot.note ||
-                        triggerLabel(selectedSnapshot.trigger, t)}
+                      {snapshotDisplayTitle(selectedSnapshot, t)}
                     </span>
                     {selectedSnapshot.pinned ? (
                       <StatusPill tone="info">{t(m.snapshotPinned)}</StatusPill>
                     ) : null}
                   </div>
                   <p className="mt-0.5 text-[11px] text-app-muted">
-                    {formatSnapshotTime(selectedSnapshot.created_at)} ·{" "}
+                    {formatSnapshotTime(selectedSnapshot.created_at, language)}{" "}
+                    ·{" "}
                     {t(m.snapshotAssetsCount, {
                       count: selectedSnapshot.asset_count,
                     })}
@@ -426,6 +468,7 @@ export function RecoveryTimelinePanel({
         >
           <SnapshotSummaryCard
             isExpert={isExpert}
+            locale={language}
             snapshot={snapshots.find((s) => s.id === restoreConfirmId)}
             t={t}
           />
@@ -461,6 +504,7 @@ export function RecoveryTimelinePanel({
         >
           <SnapshotSummaryCard
             isExpert={isExpert}
+            locale={language}
             snapshot={snapshots.find((s) => s.id === deleteConfirmId)}
             t={t}
           />

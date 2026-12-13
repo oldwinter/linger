@@ -12802,9 +12802,15 @@
     "savingBackup": "正在备份…",
     "tabMirror": "本地镜像",
     "tabSnapshots": "时光机",
-    "statFiles": "{count} 个镜像文件",
-    "statSnapshots": "{count} 个快照",
-    "statPendingEdits": "{count} 处本地修改待采用",
+    "statFiles": {
+      "other": "{count} 个镜像文件"
+    },
+    "statSnapshots": {
+      "other": "{count} 个快照"
+    },
+    "statPendingEdits": {
+      "other": "{count} 处本地修改待采用"
+    },
     "statNoPendingEdits": "全部文件已同步",
     "statLastSynced": "上次同步于 {time}",
     "statNeverSynced": "尚未同步到磁盘",
@@ -12812,6 +12818,15 @@
     "clearAgentFilter": "查看全部工作区文件",
     "mirrorGroupProfile": "个人画像与规则",
     "mirrorGroupAgents": "助手与 Agent",
+    "mirrorShowAdvancedFiles": {
+      "other": "展开 {count} 个高级配置文件"
+    },
+    "mirrorHideAdvancedFiles": "收起高级配置文件",
+    "simpleLabelProfile": "我的画像",
+    "simpleLabelRules": "我的规则",
+    "simpleLabelSoul": "角色设定 (SOUL.md)",
+    "simpleLabelMemory": "工作记忆",
+    "simpleLabelJournal": "月度日志 · {period}",
     "mirrorSearchPlaceholder": "筛选文件…",
     "mirrorEmpty": "暂无镜像文件，点击“立即同步”生成本地可读镜像。",
     "mirrorSelectPrompt": "在左侧选择一个文件以预览内容或查看外部修改差异。",
@@ -12830,11 +12845,14 @@
     "externalEditBannerBody": "LingerX 已完整保留你的本地改动，不会静默覆盖。核对下方 Diff 后可一键采用。",
     "conflictBannerTitle": "本地磁盘与 LingerX 均有新改动",
     "conflictBannerBody": "上次同步后 LingerX 内也有更新。点击覆盖前会自动保存一份安全快照。",
+    "orphanedBannerTitle": "磁盘上保留了已失效的本地修改",
+    "orphanedBannerBody": "原助手或资产已在 LingerX 中移除，你的本地修改已被完整保留。可在下方查看内容或清理残留文件。",
     "secretBlockedTitle": "敏感凭据扫描拦截了回写",
     "secretBlockedBody": "检测到本地文件中包含疑似密钥或脱敏占位符，请清理后再尝试采用。",
     "applyLocalChanges": "采用本地修改",
     "applyForceChanges": "备份安全快照并覆盖",
     "discardLocalChanges": "放弃本地修改",
+    "discardOrphanedFile": "放弃本地残留文件",
     "applySuccess": "已采用本地修改，并自动保存了回写前快照。",
     "discardSuccess": "已放弃本地改动并恢复为 LingerX 当前内容。",
     "syncSuccess": "镜像同步完成：更新 {written} 个，未变动 {unchanged} 个。",
@@ -12875,7 +12893,13 @@
     "snapshotRestoreTitle": "确认回滚到此快照？",
     "snapshotRestoreDescription": "回滚前会自动保存一份当前状态的安全快照，连本次回滚也可以一键撤销。",
     "snapshotRestoreConfirm": "立即回滚",
-    "snapshotRestoreSuccess": "已回滚 {count} 项资产并同步刷新本地镜像。",
+    "snapshotRestoreSuccess": {
+      "other": "已回滚 {count} 项资产并同步刷新本地镜像。"
+    },
+    "snapshotAutoTitlePreRollback": "回滚 {id} 前的安全快照",
+    "snapshotAutoTitleWithAgent": "{trigger} · {agent}",
+    "loadMoreSnapshots": "加载更多快照",
+    "loadingMoreSnapshots": "正在加载更多…",
     "undoRollbackBanner": "回滚已完成。如需反悔，可一键撤销本次回滚。",
     "undoRollbackAction": "撤销本次回滚",
     "undoRollbackSuccess": "已撤销回滚，恢复到回滚前的状态。",
@@ -12895,11 +12919,17 @@
     "triggerPreMirrorApply": "采用本地修改前",
     "triggerPreRollback": "回滚前安全快照",
     "triggerNightlyDreaming": "夜间整理更新",
-    "snapshotAssetsCount": "{count} 项资产",
+    "snapshotAssetsCount": {
+      "other": "{count} 项资产"
+    },
     "snapshotDiffLoading": "正在计算行级 Diff…",
-    "snapshotDiffFilesChanged": "共 {count} 个文件与当前状态不同",
+    "snapshotDiffFilesChanged": {
+      "other": "共 {count} 个文件与当前状态不同"
+    },
     "snapshotIdenticalToCurrent": "此快照与当前状态完全一致。",
-    "snapshotSkippedNote": "已跳过 {count} 项只读资产。",
+    "snapshotSkippedNote": {
+      "other": "已跳过 {count} 项只读资产。"
+    },
     "cancel": "取消"
   }
 }
