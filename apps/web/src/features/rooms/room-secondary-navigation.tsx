@@ -197,7 +197,10 @@ import {
 import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
 import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
 import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
-import { SidebarSortMenu } from "./sidebar-organization/sidebar-sort-menu";
+import {
+  SidebarActiveFilterChip,
+  SidebarFilterSortMenu,
+} from "./sidebar-organization/sidebar-sort-menu";
 import { useSidebarDragDrop } from "./sidebar-organization/use-sidebar-drag-drop";
 import {
   AgentHostTag,
@@ -383,6 +386,7 @@ export function RoomSecondaryNavigation({
     ? latestShadowLine(rules.data.divergences, Date.now(), t)
     : undefined;
   const [createLocalAgentOpen, setCreateLocalAgentOpen] = useState(false);
+  const [filterSortMenuOpen, setFilterSortMenuOpen] = useState(false);
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -750,9 +754,31 @@ export function RoomSecondaryNavigation({
     return ids;
   }, [effectiveRunningTasksByRoom, runningRoomIds, sideChatRollupByParentId]);
   const visibleChats = chats.filter((room) => visibleRoomIds.has(room.id));
+  const unreadChatCount = visibleChats.filter(
+    (room) =>
+      room.unread_message_count > 0 ||
+      room.unread_mention_count > 0 ||
+      extraUnreadRoomIds.has(room.id),
+  ).length;
+  const mentionChatCount = visibleChats.filter(
+    (room) => room.unread_mention_count > 0,
+  ).length;
   const runningChatCount = visibleChats.filter((room) =>
     activeActivityRoomIds.has(room.id),
   ).length;
+  const filterCounts = {
+    mentions: mentionChatCount,
+    running: runningChatCount,
+    unread: unreadChatCount,
+  };
+  const activeFilterCount =
+    filterMode === "unread"
+      ? unreadChatCount
+      : filterMode === "mentions"
+        ? mentionChatCount
+        : filterMode === "running"
+          ? runningChatCount
+          : 0;
   const listedChats = roomFilterRows(
     visibleChats,
     effectiveActiveParentRoomId,
@@ -1443,8 +1469,11 @@ export function RoomSecondaryNavigation({
             <NavSection
               action={
                 <>
-                  <SidebarSortMenu
+                  <SidebarFilterSortMenu
+                    counts={filterCounts}
+                    filterMode={filterMode}
                     helperGrouping={sidebarHelpers.helperGrouping}
+                    onChangeFilterMode={setFilterMode}
                     onChangeHelperGrouping={
                       sidebarHelpers.handleHelperGroupingChange
                     }
@@ -1452,20 +1481,24 @@ export function RoomSecondaryNavigation({
                     onCreateSection={() =>
                       setSectionDialogIntent({ mode: "create" })
                     }
+                    onOpenChange={setFilterSortMenuOpen}
+                    open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                   />
-                  <Button
-                    aria-label={t(roomListMessages.markAllRoomsAsRead)}
-                    className="border-0 text-app-muted"
-                    disabled={unreadRoomCount === 0}
-                    loading={markAllRead.running}
-                    onClick={() => void markAllRead.markAll(chats)}
-                    size="icon"
-                    title={t(roomListMessages.markAllAsRead)}
-                    tone="ghost"
-                  >
-                    <Icon icon={TickDouble02Icon} size={16} />
-                  </Button>
+                  {unreadRoomCount > 0 || markAllRead.running ? (
+                    <Button
+                      aria-label={t(roomListMessages.markAllRoomsAsRead)}
+                      className="border-0 text-app-muted"
+                      disabled={unreadRoomCount === 0}
+                      loading={markAllRead.running}
+                      onClick={() => void markAllRead.markAll(chats)}
+                      size="icon"
+                      title={t(roomListMessages.markAllAsRead)}
+                      tone="ghost"
+                    >
+                      <Icon icon={TickDouble02Icon} size={16} />
+                    </Button>
+                  ) : null}
                   <AgentCreateMenu
                     onCreateHelper={() => {
                       sidebarHelpers.setHelperDialogIntent({ mode: "create" });
@@ -1481,6 +1514,22 @@ export function RoomSecondaryNavigation({
               }
               expandNonce={revealMessagesNonce}
               title={t(roomListMessages.messages)}
+              titleAccessory={
+                filterMode !== "all" ? (
+                  <SidebarActiveFilterChip
+                    count={activeFilterCount}
+                    menuOpen={filterSortMenuOpen}
+                    mode={filterMode}
+                    onOpenMenu={() =>
+                      setFilterSortMenuOpen((current) => !current)
+                    }
+                    onReset={() => {
+                      setFilterSortMenuOpen(false);
+                      setFilterMode("all");
+                    }}
+                  />
+                ) : undefined
+              }
             >
               {markAllRead.running && markAllRead.progress ? (
                 <p className="px-2 text-xs text-app-muted" role="status">
@@ -1497,11 +1546,6 @@ export function RoomSecondaryNavigation({
                   {markAllRead.report.message}
                 </p>
               ) : null}
-              <RoomFilterChoice
-                mode={filterMode}
-                onChange={setFilterMode}
-                runningCount={runningChatCount}
-              />
               <LayoutLauncher key={layout.key} {...layout.controls} />
               {manualOrderNoticeVisible &&
               organization.sortMode === "manual" ? (
@@ -2355,93 +2399,6 @@ export function RoomSecondaryNavigation({
   );
 }
 
-const filterChoices = [
-  {
-    label: roomListMessages.filterAll,
-    mode: "all" as RoomFilterMode,
-    title: roomListMessages.showAllRooms,
-  },
-  {
-    label: roomListMessages.filterUnread,
-    mode: "unread" as RoomFilterMode,
-    title: roomListMessages.showUnreadRooms,
-  },
-  {
-    label: roomListMessages.filterMentions,
-    mode: "mentions" as RoomFilterMode,
-    title: roomListMessages.showMentionRooms,
-  },
-  {
-    label: roomListMessages.filterRunning,
-    mode: "running" as RoomFilterMode,
-    title: roomListMessages.showRunningRooms,
-  },
-];
-
-/**
- * The four choices read as pressed toggles rather than commands: each announces
- * its state and its title names what pressing it does, and pressing the chosen
- * filter again returns to every Room.
- */
-function RoomFilterChoice({
-  mode,
-  onChange,
-  runningCount = 0,
-}: {
-  mode: RoomFilterMode;
-  onChange: (mode: RoomFilterMode) => void;
-  runningCount?: number;
-}) {
-  const t = useT();
-  return (
-    <div
-      aria-label={t(roomListMessages.roomFilter)}
-      className="mb-1 flex items-center gap-0.5 rounded-lg bg-app-hover p-0.5"
-      role="group"
-    >
-      {filterChoices.map((choice) => {
-        const active = choice.mode === mode;
-        const showRunningCount = choice.mode === "running" && runningCount > 0;
-        const label = t(choice.label);
-        return (
-          <button
-            aria-label={
-              showRunningCount
-                ? t(roomListMessages.filterRunningWithCount, {
-                    count: runningCount,
-                  })
-                : undefined
-            }
-            aria-pressed={active}
-            className={cn(
-              "flex min-h-8 min-w-0 flex-auto items-center justify-center gap-1 truncate rounded-md px-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              active
-                ? "bg-app-surface text-app-ink shadow-sm"
-                : "text-app-muted hover:text-app-ink",
-            )}
-            key={choice.mode}
-            onClick={() =>
-              onChange(active && choice.mode !== "all" ? "all" : choice.mode)
-            }
-            title={active ? t(roomListMessages.showAllRooms) : t(choice.title)}
-            type="button"
-          >
-            <span className="truncate">{label}</span>
-            {showRunningCount ? (
-              <span
-                aria-hidden="true"
-                className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-(--app-status-success-surface) px-1 text-2xs leading-none font-medium text-(--app-status-success-text) tabular-nums"
-              >
-                {runningCount > 99 ? "99+" : runningCount}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 function FilterEmptyState({
   mode,
   onShowAll,
@@ -2560,11 +2517,13 @@ function NavSection({
   children,
   expandNonce = 0,
   title,
+  titleAccessory,
 }: {
   action?: ReactNode;
   children: ReactNode;
   expandNonce?: number;
   title: string;
+  titleAccessory?: ReactNode;
 }) {
   const [collapseState, setCollapseState] = useState({
     collapsed: false,
@@ -2575,12 +2534,15 @@ function NavSection({
   return (
     <section className="space-y-1">
       <div
-        className={`flex h-7 items-center gap-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
+        className={`flex h-7 min-w-0 items-center gap-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
       >
-        <h2 className="min-w-0 flex-1">
+        <h2 className={cn("min-w-0", titleAccessory ? "shrink" : "flex-1")}>
           <button
             aria-expanded={!collapsed}
-            className="flex h-7 w-full min-w-0 items-center gap-1 text-left text-sm leading-[18px] text-muted-foreground transition-colors duration-150 hover:text-foreground"
+            className={cn(
+              "flex h-7 min-w-0 items-center gap-1 rounded-md text-left text-sm leading-[18px] text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              titleAccessory ? "max-w-full" : "w-full",
+            )}
             onClick={() =>
               setCollapseState({ collapsed: !collapsed, nonce: expandNonce })
             }
@@ -2594,8 +2556,13 @@ function NavSection({
             <span className="truncate">{title}</span>
           </button>
         </h2>
+        {titleAccessory ? (
+          <div className="flex min-w-0 shrink items-center pl-0.5">
+            {titleAccessory}
+          </div>
+        ) : null}
         {action ? (
-          <div className="relative flex shrink-0 items-center gap-1">
+          <div className="relative ml-auto flex shrink-0 items-center gap-0.5">
             {action}
           </div>
         ) : null}

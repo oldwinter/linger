@@ -138,7 +138,11 @@ function collectViolations(
 ): string[] {
   const offenders: string[] = [];
   for (const [id, text] of entries) {
+    const isUpstreamAttributionKey = id.startsWith("upstreamAttribution.");
     for (const [rule, pattern] of rules) {
+      if (isUpstreamAttributionKey && rule === "bare legacy Linger brand") {
+        continue;
+      }
       if (pattern.test(text)) {
         offenders.push(`${id} (${rule}): ${text}`);
       }

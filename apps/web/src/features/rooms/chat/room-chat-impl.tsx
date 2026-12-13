@@ -1,9 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
-import { Button } from "@/components/ui/button";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { modeMessages } from "../interface-mode/mode.messages";
 import { isProfileSetupCard } from "./use-paced-setup-messages";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dialog";
@@ -57,10 +55,8 @@ export function RoomChatImpl() {
   const voiceSelectionActive = Boolean(voiceModeSession?.session);
   const location = useLocation();
   const mode = useInterfaceMode();
-  const [showIntro, setShowIntro] = useState(false);
   const initialChat = Boolean(
     mode?.simple &&
-    !showIntro &&
     !data.linkedMessageId &&
     !room.archived_at &&
     !room.channel &&
@@ -188,16 +184,6 @@ export function RoomChatImpl() {
           state={state}
           initialChat={initialChat}
         />
-        {initialChat && state.orderedMessages.length > 0 && (
-          <Button
-            className="mx-auto mb-2"
-            tone="ghost"
-            size="compact"
-            onClick={() => setShowIntro(true)}
-          >
-            {t(modeMessages.welcome)}
-          </Button>
-        )}
         <RoomReadStateSync
           roomId={roomId}
           tenantId={tenantId}

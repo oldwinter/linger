@@ -217,6 +217,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Evolution Atlas",
       "Check for Updates…",
       "Settings…",
+      "Onboarding Guide…",
       "Show Logs",
       "Copy Recent Logs",
       "Save Diagnostics…",

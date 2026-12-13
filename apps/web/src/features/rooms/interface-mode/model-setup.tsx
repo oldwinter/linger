@@ -20,10 +20,12 @@ export function ModelSetup({
   tenantId,
   computerId,
   computer,
+  embedded = false,
 }: {
   tenantId: string;
   computerId: string;
   computer: string;
+  embedded?: boolean;
 }) {
   const { client } = useTeamHubRuntime();
   const t = useT();
@@ -36,7 +38,13 @@ export function ModelSetup({
     : undefined;
   const [tab, setTab] = useState<"local" | "byok">();
   return (
-    <section className="mb-3 space-y-2 rounded-xl border border-border bg-card p-3 text-xs">
+    <section
+      className={
+        embedded
+          ? "space-y-2 text-xs"
+          : "mb-3 space-y-2 rounded-xl border border-border bg-card p-3 text-xs"
+      }
+    >
       <p className="font-medium">{t(m.noModel, { computer })}</p>
       <p className="text-app-muted">
         {candidate && candidate.download_bytes > 0 && candidate.memory_bytes > 0

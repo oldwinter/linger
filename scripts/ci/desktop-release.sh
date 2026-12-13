@@ -35,6 +35,11 @@ set -euo pipefail
 #
 # Inputs (environment):
 #   DESKTOP_VERSION              release version, as printed by `version` (compile, package)
+#   LINGER_PACKAGE_PROFILE       Wave 2B desktop package profile: `slim` or `offline-full`
+#                                (default: `offline-full`)
+#   LINGER_EMIT_OFFLINE_FULL     when `true` with `LINGER_PACKAGE_PROFILE=slim`, also emits
+#                                companion `-offline-full` installers from the same compiled
+#                                `dist/` tree without recompiling Go/Node/Web
 #   DESKTOP_REQUIRE_MACOS_SIGNING
 #                                when `true`, fail darwin-arm64 packaging instead of ad-hoc signing
 #                                if Developer ID or notary credentials are missing
@@ -125,6 +130,14 @@ release_version() {
   [[ "${DESKTOP_VERSION:-}" =~ $version_pattern ]] ||
     die "set DESKTOP_VERSION to the release version (see: $0 version <tag>)"
   echo "$DESKTOP_VERSION"
+}
+
+package_profile() {
+  local profile="${LINGER_PACKAGE_PROFILE:-offline-full}"
+  case "$profile" in
+    slim|offline-full) echo "$profile" ;;
+    *) die "LINGER_PACKAGE_PROFILE must be slim or offline-full, not $profile" ;;
+  esac
 }
 
 # Tags are v<semver> (avoiding upstream desktop-v<semver> collisions).
@@ -409,9 +422,10 @@ stage_bundled_localmodels_kit() {
 }
 
 cmd_compile() {
-  local target="${1:-}" version out commit shipped_source full_source
+  local target="${1:-}" version profile out commit shipped_source full_source
   check_target "$target"
   version="$(release_version)"
+  profile="$(package_profile)"
   verify_bundled_localmodels_kit "$target"
   out="$(out_dir)"
   commit="$(git -C "$repo_root" rev-parse --verify "HEAD^{commit}")"
@@ -427,7 +441,8 @@ cmd_compile() {
   (
     cd "$desktop"
     rm -rf dist
-    LINGER_NATIVE_POSTGRES_DIR="$(native_dir)" \
+    LINGER_PACKAGE_PROFILE="$profile" \
+      LINGER_NATIVE_POSTGRES_DIR="$(native_dir)" \
       LINGER_BUNDLED_LOCALMODELS_KIT_DIR="${LINGER_BUNDLED_LOCALMODELS_KIT_DIR:-}" \
       LINGER_SOURCE_ARCHIVE_FILE="$shipped_source" \
       LINGER_BUILD_SOURCE_ARCHIVE_FILE="$full_source" \
@@ -458,48 +473,38 @@ ensure_docker_image() {
   docker build --label "linger.dockerfile.sha256=$sha" -t "$tag" "$dir"
 }
 
-package_darwin() {
-  local version="$1" pkg="$2" assets="$3" args=()
-  if [[ "${DESKTOP_REQUIRE_MACOS_SIGNING:-}" == true ]]; then
-    [[ -n "${MACOS_DEVELOPER_ID_P12:-}" && -n "${MACOS_DEVELOPER_ID_PASSWORD_FILE:-}" && -n "${MACOS_NOTARY_KEY:-}" ]] ||
-      die "MACOS_DEVELOPER_ID_P12, MACOS_DEVELOPER_ID_PASSWORD_FILE, and MACOS_NOTARY_KEY are required when DESKTOP_REQUIRE_MACOS_SIGNING=true (docs/desktop-release.md)"
+build_optional_packs() {
+  local target="$1" version="$2" assets="$3" stage_root pack_args=() expected_packs=() pack_id pack_file
+  stage_root="$desktop/dist/optional-packs-staging/$target"
+  pack_args=(
+    --profile slim
+    --target "$target"
+    --version "$version"
+    --format tar.zst
+    --release-assets
+    --app-name "$app_name"
+    --tag-prefix "$tag_prefix"
+    --output "$assets"
+  )
+  expected_packs=(voice computer-use)
+  if [[ "$target" == "win32-x64" ]]; then
+    expected_packs+=(windows-shell)
   fi
-  ensure_docker_image dmgtool "$desktop/packaging/mac"
-  args+=(--arch arm64 --rcodesign "${RCODESIGN:-rcodesign}" --out "$pkg")
-  if [[ -n "${MACOS_DEVELOPER_ID_P12:-}" ]]; then
-    args+=(--developer-id "$MACOS_DEVELOPER_ID_P12" --developer-id-password "${MACOS_DEVELOPER_ID_PASSWORD_FILE:?MACOS_DEVELOPER_ID_PASSWORD_FILE is required with MACOS_DEVELOPER_ID_P12}")
-    [[ -n "${MACOS_NOTARY_KEY:-}" ]] && args+=(--notary-key "$MACOS_NOTARY_KEY")
-  elif [[ -n "${MACOS_SELF_SIGNED_P12:-}" ]]; then
-    echo "desktop-release: signing macOS app with persistent self-signed certificate" >&2
-    args+=(--self-signed-cert "$MACOS_SELF_SIGNED_P12" --self-signed-password "${MACOS_SELF_SIGNED_PASSWORD_FILE:?MACOS_SELF_SIGNED_PASSWORD_FILE is required with MACOS_SELF_SIGNED_P12}")
-  else
-    echo "desktop-release: no Developer ID or self-signed certificate; the app gets an ad-hoc signature" >&2
-  fi
-  args+=(--update-archive)
-  (cd "$desktop" && python3 packaging/mac/package.py "${args[@]}")
-  mv "$pkg/$app_name-$version-arm64.dmg" "$assets/$app_name-$version-macos-arm64.dmg"
-  # The installed app replaces itself with this archive (updater.ts).
-  # Ship solid .tar.zst alongside legacy .tar.gz for v0.5.0 auto-update compatibility.
-  if [[ -f "$pkg/$app_name-$version-arm64.app.tar.zst" ]]; then
-    mv "$pkg/$app_name-$version-arm64.app.tar.zst" "$assets/$app_name-$version-macos-arm64.app.tar.zst"
-  fi
-  mv "$pkg/$app_name-$version-arm64.app.tar.gz" "$assets/$app_name-$version-macos-arm64.app.tar.gz"
+  for pack_id in "${expected_packs[@]}"; do
+    [[ -d "$stage_root/$pack_id" ]] ||
+      die "slim packaging for $target is missing staged optional pack directory: $stage_root/$pack_id"
+    pack_args+=("--${pack_id}-dir" "$stage_root/$pack_id")
+  done
+  node "$desktop/scripts/build-optional-packs.mjs" "${pack_args[@]}" >/dev/null
+  for pack_id in "${expected_packs[@]}"; do
+    pack_file="$assets/$app_name-$version-optional-$pack_id-$target.tar.zst"
+    [[ -f "$pack_file" && -s "$pack_file" ]] ||
+      die "optional pack build did not emit $pack_file"
+  done
 }
 
-package_linux() {
-  local version="$1" pkg="$2" assets="$3"
-  (cd "$desktop" && python3 packaging/linux/package.py --out "$pkg")
-  if [[ -f "$pkg/$app_name-$version-linux-x64.tar.zst" ]]; then
-    mv "$pkg/$app_name-$version-linux-x64.tar.zst" "$assets/"
-  fi
-  mv "$pkg/$app_name-$version-linux-x64.tar.gz" "$assets/"
-}
-
-package_windows() {
-  local version="$1" pkg="$2" assets="$3" setup
-  ensure_docker_image wintool "$desktop/packaging/win"
-  (cd "$desktop" && python3 packaging/win/package.py --out "$pkg")
-  setup="$pkg/$app_name-$version-x64-setup.exe"
+sign_windows_setup() {
+  local setup="$1"
   if [[ -n "${WINDOWS_SIGNING_P12:-}" ]]; then
     command -v osslsigncode >/dev/null || die "WINDOWS_SIGNING_P12 is set but osslsigncode is not installed"
     osslsigncode sign -pkcs12 "$WINDOWS_SIGNING_P12" \
@@ -510,14 +515,75 @@ package_windows() {
   else
     echo "desktop-release: no Authenticode certificate; the setup program is unsigned" >&2
   fi
-  mv "$setup" "$assets/$app_name-$version-windows-x64-setup.exe"
-  mv "$pkg/$app_name-$version-x64.zip" "$assets/$app_name-$version-windows-x64-portable.zip"
+}
+
+package_darwin() {
+  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" include_update="${5:-true}" output_suffix="${6:-}" args=()
+  if [[ "${DESKTOP_REQUIRE_MACOS_SIGNING:-}" == true ]]; then
+    [[ -n "${MACOS_DEVELOPER_ID_P12:-}" && -n "${MACOS_DEVELOPER_ID_PASSWORD_FILE:-}" && -n "${MACOS_NOTARY_KEY:-}" ]] ||
+      die "MACOS_DEVELOPER_ID_P12, MACOS_DEVELOPER_ID_PASSWORD_FILE, and MACOS_NOTARY_KEY are required when DESKTOP_REQUIRE_MACOS_SIGNING=true (docs/desktop-release.md)"
+  fi
+  ensure_docker_image dmgtool "$desktop/packaging/mac"
+  args+=(--arch arm64 --profile "$profile" --rcodesign "${RCODESIGN:-rcodesign}" --out "$pkg")
+  if [[ -n "${MACOS_DEVELOPER_ID_P12:-}" ]]; then
+    args+=(--developer-id "$MACOS_DEVELOPER_ID_P12" --developer-id-password "${MACOS_DEVELOPER_ID_PASSWORD_FILE:?MACOS_DEVELOPER_ID_PASSWORD_FILE is required with MACOS_DEVELOPER_ID_P12}")
+    [[ -n "${MACOS_NOTARY_KEY:-}" ]] && args+=(--notary-key "$MACOS_NOTARY_KEY")
+  elif [[ -n "${MACOS_SELF_SIGNED_P12:-}" ]]; then
+    echo "desktop-release: signing macOS app with persistent self-signed certificate" >&2
+    args+=(--self-signed-cert "$MACOS_SELF_SIGNED_P12" --self-signed-password "${MACOS_SELF_SIGNED_PASSWORD_FILE:?MACOS_SELF_SIGNED_PASSWORD_FILE is required with MACOS_SELF_SIGNED_P12}")
+  else
+    echo "desktop-release: no Developer ID or self-signed certificate; the app gets an ad-hoc signature" >&2
+  fi
+  if [[ "$include_update" == "true" ]]; then
+    args+=(--update-archive)
+  fi
+  (cd "$desktop" && python3 packaging/mac/package.py "${args[@]}")
+  mv "$pkg/$app_name-$version-arm64.dmg" "$assets/$app_name-$version-macos-arm64${output_suffix}.dmg"
+  if [[ "$include_update" == "true" ]]; then
+    # The installed app replaces itself with this archive (updater.ts).
+    # Ship solid .tar.zst alongside legacy .tar.gz for v0.5.0 auto-update compatibility.
+    if [[ -f "$pkg/$app_name-$version-arm64.app.tar.zst" ]]; then
+      mv "$pkg/$app_name-$version-arm64.app.tar.zst" "$assets/$app_name-$version-macos-arm64.app.tar.zst"
+    fi
+    mv "$pkg/$app_name-$version-arm64.app.tar.gz" "$assets/$app_name-$version-macos-arm64.app.tar.gz"
+  fi
+}
+
+package_linux() {
+  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" archive_format="${5:-both}" output_suffix="${6:-}"
+  (cd "$desktop" && python3 packaging/linux/package.py --out "$pkg" --profile "$profile" --archive-format "$archive_format")
+  if [[ -f "$pkg/$app_name-$version-linux-x64.tar.zst" ]]; then
+    mv "$pkg/$app_name-$version-linux-x64.tar.zst" "$assets/$app_name-$version-linux-x64${output_suffix}.tar.zst"
+  fi
+  if [[ -f "$pkg/$app_name-$version-linux-x64.tar.gz" ]]; then
+    mv "$pkg/$app_name-$version-linux-x64.tar.gz" "$assets/$app_name-$version-linux-x64${output_suffix}.tar.gz"
+  fi
+}
+
+package_windows() {
+  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" setup_only="${5:-false}" output_suffix="${6:-}" setup args=()
+  ensure_docker_image wintool "$desktop/packaging/win"
+  args=(--out "$pkg" --profile "$profile")
+  if [[ "$profile" == "slim" ]]; then
+    args+=(--windows-shell-out "$desktop/dist/optional-packs-staging/win32-x64/windows-shell")
+  fi
+  if [[ "$setup_only" == "true" ]]; then
+    args+=(--setup-only)
+  fi
+  (cd "$desktop" && python3 packaging/win/package.py "${args[@]}")
+  setup="$pkg/$app_name-$version-x64-setup.exe"
+  sign_windows_setup "$setup"
+  mv "$setup" "$assets/$app_name-$version-windows-x64${output_suffix}-setup.exe"
+  if [[ "$setup_only" != "true" ]]; then
+    mv "$pkg/$app_name-$version-x64.zip" "$assets/$app_name-$version-windows-x64-portable.zip"
+  fi
 }
 
 cmd_package() {
-  local target="${1:-}" version out pkg assets
+  local target="${1:-}" version profile out pkg assets
   check_target "$target"
   version="$(release_version)"
+  profile="$(package_profile)"
   [[ -d "$desktop/dist/installer" ]] || die "run '$0 compile $target' first"
   out="$(out_dir)"
   pkg="$out/package-$target"
@@ -526,10 +592,25 @@ cmd_package() {
   mkdir -p "$assets"
   set_package_version "$version"
   case "$target" in
-    darwin-arm64) package_darwin "$version" "$pkg" "$assets" ;;
-    linux-x64) package_linux "$version" "$pkg" "$assets" ;;
-    win32-x64) package_windows "$version" "$pkg" "$assets" ;;
+    darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
+    linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
+    win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
   esac
+  if [[ "$profile" == "slim" ]]; then
+    build_optional_packs "$target" "$version" "$assets"
+    if [[ "${LINGER_EMIT_OFFLINE_FULL:-false}" == "true" ]]; then
+      echo "desktop-release: overlaying offline-full companion payload for $target (no recompilation)"
+      node "$desktop/scripts/overlay-offline-full.mjs" \
+        --target "$target" \
+        --native-dir "$(native_dir)"
+      rm -rf "$pkg"
+      case "$target" in
+        darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
+        linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
+        win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
+      esac
+    fi
+  fi
   rm -rf "$pkg"
   ls -l "$assets"
 }
@@ -587,15 +668,64 @@ cmd_manifest() {
   done
   # The key file is read only here; the built-in public key decides whether
   # installed apps would accept the signature.
-  node - "$dir" "$version" "$DESKTOP_UPDATE_KEY" "$desktop/src/main/update-manifest.ts" "${packages[@]}" <<'NODE' ||
+  node - "$dir" "$version" "$DESKTOP_UPDATE_KEY" "$desktop/src/main/update-manifest.ts" "$app_name" "$tag_prefix" "$desktop/scripts/optional-packs-catalog.mjs" "${packages[@]}" <<'NODE' ||
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const [dir, version, keyFile, source, ...pairs] = process.argv.slice(2);
+const { pathToFileURL } = require("url");
+const [dir, version, keyFile, source, appName, tagPrefix, catalogPath, ...pairs] = process.argv.slice(2);
+const FALLBACK_CATALOG = {
+  voice: {
+    id: "voice",
+    label: "Voice Calls & Meeting Recorder",
+    description: "LiveKit SFU, audio-minimal FFmpeg/FFprobe, @livekit/rtc-ffi-bindings, sharp/libvips, and @linger/voice-runtime.",
+    mode: "expert",
+    required: false,
+    defaultSelected: false,
+    extractTo: "extensions/voice",
+    platforms: ["darwin-arm64", "linux-x64", "win32-x64"],
+  },
+  "computer-use": {
+    id: "computer-use",
+    label: "Computer-Use & Browser Agent",
+    description: "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, quickjs-wasi, and jiti.",
+    mode: "expert",
+    required: false,
+    defaultSelected: false,
+    extractTo: "extensions/computer-use",
+    platforms: ["darwin-arm64", "linux-x64", "win32-x64"],
+  },
+  "windows-shell": {
+    id: "windows-shell",
+    label: "Windows Expert Shell Pack",
+    description: "Pruned PortableGit and PowerShell 7 runtime when native Windows Git Bash or pwsh is unavailable.",
+    mode: "expert",
+    required: false,
+    defaultSelected: false,
+    extractTo: "extensions/windows-shell",
+    platforms: ["win32-x64"],
+  },
+};
+const CORE_TARGETS = ["darwin-arm64", "linux-x64", "win32-x64"];
+function inferFormat(file) {
+  const lower = file.toLowerCase();
+  if (lower.endsWith(".tar.zst") || lower.endsWith(".tzst")) return "tar.zst";
+  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) return "tar.gz";
+  if (lower.endsWith(".zip")) return "zip";
+  if (lower.endsWith(".exe")) return "exe";
+  return "tar.gz";
+}
 async function sha256Stream(filePath) {
   const hash = crypto.createHash("sha256");
   for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
   return hash.digest("hex");
+}
+async function loadCatalog() {
+  if (catalogPath && fs.existsSync(catalogPath)) {
+    const mod = await import(pathToFileURL(catalogPath).href);
+    if (mod && mod.OPTIONAL_PACK_CATALOG) return mod.OPTIONAL_PACK_CATALOG;
+  }
+  return FALLBACK_CATALOG;
 }
 (async () => {
   const packages = {};
@@ -607,9 +737,72 @@ async function sha256Stream(filePath) {
       size: fs.statSync(filePath).size,
     };
   }
-  const manifest = Buffer.from(
-    JSON.stringify({ schema: 2, version, packages }, null, 2) + "\n",
-  );
+  const catalog = await loadCatalog();
+  const optionalComponents = [];
+  for (const packId of ["voice", "computer-use", "windows-shell"]) {
+    const meta = catalog[packId];
+    if (!meta) continue;
+    const targetMap = {};
+    for (const target of meta.platforms) {
+      const fileName = `${appName}-${version}-optional-${packId}-${target}.tar.zst`;
+      const fullPath = path.join(dir, fileName);
+      if (!fs.existsSync(fullPath)) continue;
+      targetMap[target] = {
+        url: `download/${tagPrefix}${version}/${fileName}`,
+        sizeBytes: fs.statSync(fullPath).size,
+        sha256: await sha256Stream(fullPath),
+        format: "tar.zst",
+        extractTo: meta.extractTo,
+      };
+    }
+    const availablePlatforms = Object.keys(targetMap);
+    if (availablePlatforms.length === 0) continue;
+    optionalComponents.push({
+      id: meta.id,
+      label: meta.label,
+      description: meta.description,
+      mode: meta.mode,
+      required: Boolean(meta.required),
+      defaultSelected: Boolean(meta.defaultSelected),
+      platforms: availablePlatforms,
+      extractTo: meta.extractTo,
+      targets: targetMap,
+    });
+  }
+  const payload = { schema: 2, version, packages };
+  if (optionalComponents.length > 0) {
+    const coreTargets = {};
+    for (const target of CORE_TARGETS) {
+      const candidates = target.startsWith("win32-")
+        ? [`${target}-zst`, `${target}-archive`, target]
+        : [`${target}-zst`, target];
+      const chosenKey = candidates.find((candidate) => packages[candidate]);
+      if (!chosenKey) continue;
+      const pkg = packages[chosenKey];
+      coreTargets[target] = {
+        url: `download/${tagPrefix}${version}/${pkg.file}`,
+        sizeBytes: pkg.size,
+        sha256: pkg.sha256,
+        format: inferFormat(pkg.file),
+        extractTo: ".",
+      };
+    }
+    payload.components = [
+      {
+        id: "core",
+        label: `${appName} Core`,
+        description: "Desktop shell, local TeamHub backend, embedded Postgres, and Pi agent runtime (Simple Mode).",
+        mode: "simple",
+        required: true,
+        defaultSelected: true,
+        platforms: Object.keys(coreTargets),
+        extractTo: ".",
+        targets: coreTargets,
+      },
+      ...optionalComponents,
+    ];
+  }
+  const manifest = Buffer.from(JSON.stringify(payload, null, 2) + "\n");
   const key = crypto.createPrivateKey(fs.readFileSync(keyFile));
   const signature = crypto.sign(null, manifest, key);
   const builtIn = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
@@ -621,7 +814,10 @@ async function sha256Stream(filePath) {
   }
   fs.writeFileSync(path.join(dir, "manifest.json"), manifest);
   fs.writeFileSync(path.join(dir, "manifest.json.sig"), signature.toString("base64") + "\n");
-  console.log(`desktop-release: signed manifest.json for ${version}: ${Object.keys(packages).sort().join(", ")}`);
+  const componentSummary = payload.components
+    ? ` components=[${payload.components.map((c) => c.id).join(",")}]`
+    : "";
+  console.log(`desktop-release: signed manifest.json for ${version}: ${Object.keys(packages).sort().join(", ")}${componentSummary}`);
 })().catch((error) => {
   console.error(error);
   process.exit(1);
@@ -631,8 +827,9 @@ NODE
 }
 
 # Every release ships the three installers; SHA256SUMS.txt covers each file
-# of the version, extra ones such as the portable zip and the app archive,
-# and the update manifest and its signature when there are.
+# of the version, extra ones such as the portable zip, app archives, optional
+# capability packs, web installers, Android voice pack metadata, and the update
+# manifest and its signature when present.
 cmd_checksums() {
   local dir="${1:-}" version="${2:-}" required file files=()
   [[ -d "$dir" ]] || die "checksums needs the folder holding the release files"
@@ -642,7 +839,7 @@ cmd_checksums() {
   done
   while IFS= read -r file; do
     files+=("$(basename "$file")")
-  done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name manifest.json -o -name manifest.json.sig -o -name changelog.json \) | LC_ALL=C sort)
+  done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name "$app_name-Installer-$version-*" -o -name "voice-pack-manifest-*.json" -o -name manifest.json -o -name manifest.json.sig -o -name changelog.json \) | LC_ALL=C sort)
   : >"$dir/SHA256SUMS.txt.part"
   for file in "${files[@]}"; do
     printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$dir/SHA256SUMS.txt.part"

@@ -111,17 +111,20 @@ describe("Room shell, decision cards, bootstrap queries & hit targets (#602 / #6
     expect(screen.getByRole("link", { name: "Core Design" })).toBeVisible();
 
     // #603: sidebar create, more actions (which houses Pin/Rename/etc.),
-    // mark-all-read, sort all >= 32px
+    // and filter/sort trigger all >= 32px; mark-all-read stays hidden when 0 unread.
     const createButton = screen.getByRole("button", { name: /Create chat/i });
     expect(createButton).toHaveClass("size-8");
     const moreButton = screen.getByRole("button", {
       name: /More actions for Core Design/i,
     });
     expect(moreButton).toHaveClass("size-8");
-    const markAllButton = screen.getByRole("button", {
-      name: /Mark all.*read/i,
+    const filterSortButton = screen.getByRole("button", {
+      name: /Filter & sort/i,
     });
-    expect(markAllButton).toHaveClass("ui-button-icon");
+    expect(filterSortButton).toHaveClass("ui-button-icon");
+    expect(
+      screen.queryByRole("button", { name: /Mark all.*read/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders CatchUpPage back-to-chats link with min-h-8 (>= 32px) hit target (#603)", async () => {

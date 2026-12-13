@@ -96,6 +96,7 @@ type Config struct {
 	RoomDocument     RoomDocumentConfig
 	LocalMedia       LocalMediaConfig
 	RoutinePrecheck  RoutinePrecheckConfig
+	Enterprise       EnterpriseConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -281,6 +282,9 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyRoutinePrecheck(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := applyEnterpriseEnvironment(&cfg); err != nil {
+		return Config{}, err
+	}
 	// Caller edits land after every environment-reading helper, so a valid
 	// override cannot be clobbered, and before validate, so no edit can
 	// smuggle an invalid value past it.
@@ -413,6 +417,7 @@ func Default() Config {
 			Enabled: true,
 			Timeout: DefaultRoutinePrecheckTimeout,
 		},
+		Enterprise: defaultEnterpriseConfig(),
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
 			// only recovers a notification lost while River's LISTEN connection
@@ -571,6 +576,9 @@ func validate(cfg *Config) error {
 		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
 	}
 	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {
+		return err
+	}
+	if err := validateEnterprise(&cfg.Enterprise); err != nil {
 		return err
 	}
 	return validateRoomDocument(&cfg.RoomDocument)

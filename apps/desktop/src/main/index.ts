@@ -116,6 +116,7 @@ import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
+import * as lx from "./onboarding-lx/wire.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
 import { applyShellTheme } from "./shell-theme.js";
 import { markStartMenuShortcut } from "./start-menu-shortcut.js";
@@ -139,6 +140,7 @@ import {
   UpdaterModule,
   updateInstallFor,
 } from "./updater.js";
+import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -182,6 +184,7 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
 
 async function main(lifecycle: AppLifecycle): Promise<void> {
   if (lifecycle.shouldAbortStart()) return;
+  applyDesktopAboutPanelOptions(app, VERSION);
   if (process.platform === "darwin" && process.env.LINGER_NO_FOCUS === "1") {
     app.dock?.hide();
   }
@@ -490,6 +493,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onClosedWithoutApp: () => app.quit(),
     ...(macPermissions ? { permissions: macPermissions } : {}),
   });
+  const onboardingLx = lx.create(here, VERSION, activeDaemonExecutable);
   const language = new LanguageModule({
     systemLanguages: () => app.getPreferredSystemLanguages(),
   });
@@ -1162,6 +1166,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     releaseOrchestrator,
     diagnostics,
     setup,
+    onboardingLx,
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,

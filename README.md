@@ -356,3 +356,8 @@ Have an idea? [Open a feature request](https://github.com/simplexai-labs/linger/
 This repository is licensed under the [Linger Open Source License](LICENSE),
 based on Apache 2.0 with additional conditions. [NOTICE](NOTICE) lists
 third-party code and the logos and images that this license does not cover.
+
+LingerX (`oldwinter/linger`) is based on upstream [Linger](https://github.com/simplexai-labs/linger),
+© 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD. In accordance with Section 1(b) of the
+[Modified Apache License 2.0](LICENSE), original upstream Linger logo and
+copyright attributions are preserved across frontend and desktop surfaces.

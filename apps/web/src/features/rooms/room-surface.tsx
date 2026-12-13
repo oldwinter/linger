@@ -50,6 +50,7 @@ import {
   RoomHelperWorkspaceSlot,
   useRoomHelperSurface,
 } from "@/features/helpers/room-helper-host";
+import { OnboardingLxChecklistPill } from "@/features/onboarding-lx/checklist-pill";
 import { RecentChats } from "./interface-mode/mode-controls";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
@@ -1552,6 +1553,7 @@ function RoomHeader({
             />
           </Button>
         ) : null}
+        {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
           actions={[
             ...(simple || compact

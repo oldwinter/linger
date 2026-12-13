@@ -179,10 +179,15 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       screen.getByRole("button", "Privacy protection status and controls"),
     ).toBeVisible();
 
-    // Running filter shows empty state when idle on Another Me's Room.
-    await screen.getByRole("button", "Running").tap();
+    // Running filter via the unified Filter & sort popover shows empty state when idle on Another Me's Room.
+    await screen.getByTestId("sidebar-filter-sort-trigger").tap();
+    await screen.getByRole("menuitemradio", "Running").tap();
     await expect(screen.getByText("No running Rooms")).toBeVisible();
-    await screen.getByRole("button", "All").tap();
+    await expect(
+      screen.getByTestId("sidebar-active-filter-chip"),
+    ).toBeVisible();
+    await screen.getByTestId("sidebar-active-filter-reset").tap();
+    await expect(screen.getByTestId("sidebar-active-filter-chip")).toBeHidden();
 
     // Open floating Pocket Notes, write text, wait for Saved, and dismiss via Escape.
     await screen.getByRole("button", "Pocket Notes").tap();
