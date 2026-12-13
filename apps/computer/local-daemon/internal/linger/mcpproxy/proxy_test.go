@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -486,4 +487,167 @@ func TestProxyWaitsThroughDeploymentWithoutReplayingDispatchedWork(t *testing.T)
 			})
 		})
 	}
+}
+
+type cancelInterruptBody struct {
+	readStarted chan struct{}
+	closed      chan struct{}
+	startOnce   sync.Once
+	closeOnce   sync.Once
+}
+
+func (b *cancelInterruptBody) Read([]byte) (int, error) {
+	if b.readStarted != nil {
+		b.startOnce.Do(func() { close(b.readStarted) })
+	}
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *cancelInterruptBody) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestProxyCancelledContextReturnsServiceUnavailable(t *testing.T) {
+	upstreamURL, err := url.Parse("http://relay.invalid/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{}}}`
+
+	t.Run("already_cancelled_with_before_request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		item := &proxy{
+			ctx:        ctx,
+			upstream:   upstreamURL,
+			localPath:  "/mcp",
+			slots:      make(chan struct{}, 1),
+			descriptor: Descriptor{ExpiresAt: time.Now().Add(time.Minute)},
+			operation: OperationIdentity{
+				BeforeRequest: func(reqCtx context.Context) error { return reqCtx.Err() },
+			},
+			client: &http.Client{Transport: recoveryRoundTripper(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			})},
+		}
+		body := &cancelInterruptBody{closed: make(chan struct{})}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", body)
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		item.handle(recorder, req)
+		if recorder.Code != http.StatusServiceUnavailable || calls != 0 {
+			t.Fatalf("already-cancelled proxy returned status=%d calls=%d, want 503 and 0", recorder.Code, calls)
+		}
+	})
+
+	t.Run("already_cancelled_without_before_request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		item := &proxy{
+			ctx:        ctx,
+			upstream:   upstreamURL,
+			localPath:  "/mcp",
+			slots:      make(chan struct{}, 1),
+			descriptor: Descriptor{ExpiresAt: time.Now().Add(time.Minute)},
+			client: &http.Client{Transport: recoveryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return nil, req.Context().Err()
+			})},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		item.handle(recorder, req)
+		if recorder.Code != http.StatusServiceUnavailable || calls != 0 {
+			t.Fatalf("already-cancelled proxy without BeforeRequest returned status=%d calls=%d, want 503 and 0", recorder.Code, calls)
+		}
+	})
+
+	t.Run("cancelled_during_body_read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		calls := 0
+		item := &proxy{
+			ctx:        ctx,
+			upstream:   upstreamURL,
+			localPath:  "/mcp",
+			slots:      make(chan struct{}, 1),
+			descriptor: Descriptor{ExpiresAt: time.Now().Add(time.Minute)},
+			client: &http.Client{Transport: recoveryRoundTripper(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			})},
+		}
+		body := &cancelInterruptBody{
+			readStarted: make(chan struct{}),
+			closed:      make(chan struct{}),
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", body)
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			item.handle(recorder, req)
+		}()
+		select {
+		case <-body.readStarted:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not start reading request body")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not return after proxy cancellation during body read")
+		}
+		if recorder.Code != http.StatusServiceUnavailable || calls != 0 {
+			t.Fatalf("proxy cancelled during body read returned status=%d calls=%d, want 503 and 0", recorder.Code, calls)
+		}
+	})
+
+	t.Run("cancelled_during_upstream_dispatch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		item := &proxy{
+			ctx:        ctx,
+			upstream:   upstreamURL,
+			localPath:  "/mcp",
+			slots:      make(chan struct{}, 1),
+			descriptor: Descriptor{ExpiresAt: time.Now().Add(time.Minute)},
+			client: &http.Client{Transport: recoveryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			item.handle(recorder, req)
+		}()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not reach upstream transport")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not return after proxy cancellation during upstream dispatch")
+		}
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("proxy cancelled during upstream dispatch returned status=%d, want 503", recorder.Code)
+		}
+	})
 }

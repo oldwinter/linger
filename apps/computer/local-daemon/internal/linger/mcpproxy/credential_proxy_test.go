@@ -599,3 +599,51 @@ func TestCredentialProxyStripsNominatedHeadersAndSetConcurrencyRace(t *testing.T
 	_ = set.Revoke("nonexistent")
 	<-done
 }
+
+func TestCredentialProxyRevokeDuringBodyReadReturnsServiceUnavailable(t *testing.T) {
+	cp, err := NewCredentialProxy(WithAllowUnsafeTargetsForTest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cp.Close()
+
+	ep, err := cp.Register(CredentialServerSpec{
+		ID:          "srv_body_cancel",
+		Name:        "body_cancel",
+		UpstreamURL: "http://127.0.0.1:1/mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := &cancelInterruptBody{
+		readStarted: make(chan struct{}),
+		closed:      make(chan struct{}),
+	}
+	req := httptest.NewRequest(http.MethodPost, credentialRoutePrefix+"srv_body_cancel", body)
+	req.Header.Set("Authorization", "Bearer "+ep.SessionToken)
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cp.serveHTTP(recorder, req)
+	}()
+
+	select {
+	case <-body.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("credential proxy handler did not start reading request body")
+	}
+	if !cp.Revoke("srv_body_cancel") {
+		t.Fatal("expected Revoke to cancel active route")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("credential proxy handler did not return after route revocation")
+	}
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("credential proxy cancelled during body read returned status=%d, want 503", recorder.Code)
+	}
+}
