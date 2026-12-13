@@ -20,6 +20,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 data class HelpersUiState(
     val loading: Boolean = false,
@@ -52,8 +53,10 @@ class HelpersController(
 ) {
     private val _state = MutableStateFlow(HelpersUiState())
     val state: StateFlow<HelpersUiState> = _state.asStateFlow()
+    private val completionPreviewRequestSeq = AtomicLong(0L)
 
     fun resetForHostSwitch() {
+        completionPreviewRequestSeq.incrementAndGet()
         _state.value = HelpersUiState()
     }
 
@@ -62,6 +65,7 @@ class HelpersController(
     }
 
     fun clearPreviews() {
+        completionPreviewRequestSeq.incrementAndGet()
         _state.update { it.copy(completionPreview = null, archiveImpact = null, recommendation = null, error = null) }
     }
 
@@ -230,8 +234,13 @@ class HelpersController(
         enableReminder: Boolean = false,
         reminderConfirmed: Boolean = false,
         reminderCadence: String = "daily",
-        reminderHour: Int = 9,
-        reminderMinute: Int = 0,
+        reminderHour: Int? = 9,
+        reminderMinute: Int? = 0,
+        reminderWeekdays: List<String>? = null,
+        reminderIntervalHours: Int? = null,
+        reminderIntervalMinutes: Int? = null,
+        reminderRunAt: String? = null,
+        reminderTimezone: String? = null,
         sourceNoteTitle: String = "",
         sourceNoteContent: String = "",
         sourceHelperId: String = "",
@@ -255,9 +264,19 @@ class HelpersController(
                 if (enableReminder && reminderConfirmed && kind == HelperKind.ONGOING) {
                     put("enable_reminder", true)
                     put("reminder_confirmed", true)
-                    put("reminder_cadence", reminderCadence)
-                    put("reminder_hour", reminderHour)
-                    put("reminder_minute", reminderMinute)
+                    val cadKind = reminderCadence.trim().lowercase()
+                    put("reminder_cadence", cadKind)
+                    if (cadKind.isEmpty() || cadKind == "daily" || cadKind == "weekly") {
+                        if (reminderHour != null) put("reminder_hour", reminderHour)
+                        if (reminderMinute != null) put("reminder_minute", reminderMinute)
+                    }
+                    if (!reminderWeekdays.isNullOrEmpty()) {
+                        put("reminder_weekdays", buildJsonArray { reminderWeekdays.forEach { add(JsonPrimitive(it)) } })
+                    }
+                    if (reminderIntervalHours != null) put("reminder_interval_hours", reminderIntervalHours)
+                    if (reminderIntervalMinutes != null) put("reminder_interval_minutes", reminderIntervalMinutes)
+                    if (!reminderRunAt.isNullOrBlank()) put("reminder_run_at", reminderRunAt.trim())
+                    if (!reminderTimezone.isNullOrBlank()) put("reminder_timezone", reminderTimezone.trim())
                 }
                 if (sourceNoteTitle.isNotBlank()) put("source_note_title", sourceNoteTitle.trim())
                 if (sourceNoteContent.isNotBlank()) put("source_note_content", sourceNoteContent.trim())
@@ -294,22 +313,26 @@ class HelpersController(
 
     fun updateHelper(
         helperId: String,
-        name: String,
-        description: String,
-        rule: String,
-        kind: HelperKind,
+        name: String? = null,
+        description: String? = null,
+        rule: String? = null,
+        kind: HelperKind? = null,
         confirmKindChange: Boolean = false,
         onSaved: () -> Unit = {},
     ) {
+        if (name == null && description == null && rule == null && kind == null) {
+            onSaved()
+            return
+        }
         _state.update { it.copy(busyAction = "update", error = null) }
         scope.launch {
             val payload = buildJsonObject {
                 put("helper_id", helperId)
-                put("name", name.trim())
-                put("description", description.trim())
-                put("rule", rule.trim())
-                put("kind", kind.wireValue)
-                put("confirm_kind_change", confirmKindChange)
+                if (name != null) put("name", name.trim())
+                if (description != null) put("description", description.trim())
+                if (rule != null) put("rule", rule.trim())
+                if (kind != null) put("kind", kind.wireValue)
+                if (confirmKindChange) put("confirm_kind_change", true)
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.update", payload) }
             withContext(callbackDispatcher) {
@@ -363,6 +386,7 @@ class HelpersController(
     }
 
     fun loadCompletionPreview(helperId: String, goalId: String) {
+        val reqSeq = completionPreviewRequestSeq.incrementAndGet()
         _state.update { it.copy(busyAction = "complete_preview", completionPreview = null, error = null) }
         scope.launch {
             val payload = buildJsonObject {
@@ -371,12 +395,19 @@ class HelpersController(
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.goal.completePreview", payload) }
             withContext(callbackDispatcher) {
+                if (completionPreviewRequestSeq.get() != reqSeq) return@withContext
                 _state.update { it.copy(busyAction = null) }
                 if (resp.ok && resp.data != null) {
                     val decoded = runCatching { CoreBridgeJson.decodeFromJsonElement<HelperCompletionPreviewDto>(resp.data) }.getOrNull()
                     if (decoded != null) {
-                        _state.update {
-                            it.copy(completionPreview = HelpersOrganizer.sanitizeCompletionPreview(decoded))
+                        val normalized = decoded.copy(
+                            helperId = decoded.helperId.ifBlank { helperId },
+                            goalId = decoded.goalId.ifBlank { goalId },
+                        )
+                        if (normalized.helperId.trim() == helperId.trim()) {
+                            _state.update {
+                                it.copy(completionPreview = HelpersOrganizer.sanitizeCompletionPreview(normalized))
+                            }
                         }
                     }
                 } else {
@@ -397,6 +428,17 @@ class HelpersController(
         idempotencyKey: String? = null,
         onCompleted: () -> Unit = {},
     ) {
+        val activePreview = _state.value.completionPreview
+        if (activePreview != null &&
+            activePreview.helperId.trim() == helperId.trim() &&
+            activePreview.goalId.trim() == goalId.trim() &&
+            !activePreview.canComplete
+        ) {
+            val err = strings(completionBlockedReasonRes(activePreview.blockedReason))
+            _state.update { it.copy(error = err) }
+            showToast(err, true)
+            return
+        }
         val cleanIds = selectedItemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleanIds.isNotEmpty() && handoffTargetHelperId.isNullOrBlank()) {
             val err = strings(R.string.helpers_complete_pick_target_prompt).format(cleanIds.size)
@@ -456,23 +498,41 @@ class HelpersController(
         routineId: String? = null,
         enabled: Boolean,
         confirmed: Boolean,
-        cadenceKind: String = "daily",
-        hour: Int = 9,
-        minute: Int = 0,
+        cadenceKind: String? = null,
+        hour: Int? = null,
+        minute: Int? = null,
+        weekdays: List<String>? = null,
+        intervalHours: Int? = null,
+        intervalMinutes: Int? = null,
+        runAt: String? = null,
+        timezone: String? = null,
         instruction: String = "",
         onDone: () -> Unit = {},
     ) {
         if (enabled && !confirmed) return
         _state.update { it.copy(busyAction = "reminder", error = null) }
         scope.launch {
+            val resolvedCadence = cadenceKind?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: if (enabled && routineId.isNullOrBlank()) "daily" else null
             val payload = buildJsonObject {
                 put("helper_id", helperId)
                 if (!routineId.isNullOrBlank()) put("routine_id", routineId)
                 put("enabled", enabled)
                 put("confirmed", confirmed)
-                put("cadence_kind", cadenceKind)
-                put("hour", hour)
-                put("minute", minute)
+                if (resolvedCadence != null) {
+                    put("cadence_kind", resolvedCadence)
+                    if (resolvedCadence == "daily" || resolvedCadence == "weekly") {
+                        put("hour", hour ?: 9)
+                        put("minute", minute ?: 0)
+                    }
+                }
+                if (!weekdays.isNullOrEmpty()) {
+                    put("weekdays", buildJsonArray { weekdays.forEach { add(JsonPrimitive(it)) } })
+                }
+                if (intervalHours != null) put("interval_hours", intervalHours)
+                if (intervalMinutes != null) put("interval_minutes", intervalMinutes)
+                if (!runAt.isNullOrBlank()) put("run_at", runAt.trim())
+                if (!timezone.isNullOrBlank()) put("timezone", timezone.trim())
                 if (instruction.isNotBlank()) put("instruction", instruction.trim())
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.reminder.configure", payload) }
@@ -749,4 +809,11 @@ class HelpersController(
             }
         }
     }
+}
+
+fun completionBlockedReasonRes(blockedReason: String): Int = when (blockedReason.trim().lowercase()) {
+    "helper_archived" -> R.string.helpers_complete_blocked_archived
+    "goal_running" -> R.string.helpers_complete_blocked_running
+    "decision_pending" -> R.string.helpers_complete_blocked_decision
+    else -> R.string.helpers_complete_blocked_default
 }

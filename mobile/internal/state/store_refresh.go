@@ -1,0 +1,417 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/helpers"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+)
+
+func (s *AppStore) beginRefreshAttempt() (*api.Client, uint64, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == nil {
+		return nil, s.connGen, 0
+	}
+	s.refreshSeq++
+	return s.client, s.connGen, s.refreshSeq
+}
+
+func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.connGen != connGen || s.client != client || seq < s.appliedRefreshSeq
+}
+
+func (s *AppStore) preserveUnloadedHelperSlicesLocked(
+	tenantID string,
+	agentsLoaded, workItemsLoaded bool,
+	agents, allAgents *[]api.TenantAgent,
+	workItems *[]api.WorkItem,
+) {
+	if tenantID != s.tenantID {
+		return
+	}
+	if !agentsLoaded {
+		*agents = append([]api.TenantAgent(nil), s.agents...)
+		*allAgents = append([]api.TenantAgent(nil), s.allHelperAgents...)
+	}
+	if !workItemsLoaded {
+		*workItems = append([]api.WorkItem(nil), s.workItems...)
+	}
+}
+
+// RefreshActiveHost fetches identity, companion status, rooms, work items,
+// routines, pocket notes, documents, computers, and updates SQLite cache.
+func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
+	return s.refreshActiveHost(ctx, nil)
+}
+
+func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
+	client, connGen, myRefreshSeq := s.beginRefreshAttempt()
+	if client == nil {
+		return errors.New(i18n.T("state.err.not_connected"))
+	}
+
+	me, err := client.GetMe(ctx)
+	if err != nil {
+		return err
+	}
+
+	tenants, tenantErr := client.ListTenants(ctx)
+	tenantID := ""
+	if len(tenants) > 0 {
+		tenantID = tenants[0].ID
+	} else if len(me.Actors) > 0 {
+		tenantID = me.Actors[0].TenantID
+	}
+	if tenantErr != nil && tenantID == "" && !routineAccessLost(tenantErr) {
+		// Without an actor fallback a transient error cannot establish that
+		// the previous tenant is gone.
+		return tenantErr
+	}
+
+	var compStatus *api.CompanionStatus
+	if client.Mode() == api.AuthModeCompanion {
+		if st, stErr := client.GetCompanionStatus(ctx); stErr == nil {
+			compStatus = &st
+		}
+	}
+
+	var rooms []api.RoomListItem
+	var activeRuns []api.RoomRunStatus
+	var runningTasks []api.TenantRunningTask
+	runningRoomSet := map[string]bool{}
+	var workItems []api.WorkItem
+	var roomsLoaded, directoryComplete, agentsLoaded, workItemsLoaded bool
+	var notes []api.PocketNote
+	var docs []api.Document
+	var computers []api.LocalComputer
+	var localModels *api.LocalModelsView
+	var modelSource *api.ModelSourceView
+	var actors []api.Actor
+	var agents []api.TenantAgent
+	var allAgents []api.TenantAgent
+	var avail []api.TenantAgentAvailabilitySnapshot
+	var skills []api.SkillManifest
+	var needsYouAvailable bool
+	var needsYouCounts api.NeedsYouInboxCounts
+	var blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	var snoozedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	var waitingWorkItems []api.NeedsYouInboxWorkItemEntry
+	var snoozedWorkItems []api.NeedsYouInboxWorkItemEntry
+	var needsYouDecisions []PendingDecisionItem
+	var snoozedDecisions []PendingDecisionItem
+	var studioSnap *api.LiveStudioSnapshotResponse
+	var studioSyncedAt time.Time
+	var pinnedList *api.PinnedWidgetListResponse
+	var pinnedSyncedAt time.Time
+	var backendHelpers []helpers.Helper
+	var backendHelpersLoaded bool
+	s.mu.RLock()
+	pinnedStartGen := s.pinnedWidgetsMutGen
+	helperBackend := s.helperBackend
+	s.mu.RUnlock()
+
+	if tenantID != "" {
+		const maxRefreshConcurrency = 6
+		sem := make(chan struct{}, maxRefreshConcurrency)
+		var wg sync.WaitGroup
+		runBounded := func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				fn()
+			}()
+		}
+
+		runBounded(func() {
+			if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
+				needsYouAvailable = true
+				needsYouCounts = ny.Counts
+				needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
+				waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
+				blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
+			}
+		})
+		runBounded(func() {
+			if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
+				rooms = rp.Items
+				roomsLoaded = true
+				directoryComplete = !rp.Page.HasMore && (rp.Page.NextCursor == nil || *rp.Page.NextCursor == "")
+			} else if routineAccessLost(rErr) {
+				roomsLoaded, directoryComplete = true, true
+			}
+		})
+		runBounded(func() {
+			if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
+				runningTasks = NormalizeRunningTasks(act.RunningTasks)
+				for _, rid := range act.RunningRoomIDs {
+					if rid == "" {
+						continue
+					}
+					runningRoomSet[rid] = true
+					if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
+						activeRuns = append(activeRuns, runs...)
+					}
+				}
+			}
+		})
+		runBounded(func() {
+			if ap, aErr := client.ListActors(ctx, tenantID, 100, ""); aErr == nil {
+				actors = ap.Items
+			}
+		})
+		runBounded(func() {
+			if ag, aErr := client.ListTenantAgentsFiltered(ctx, tenantID, "all", "", ""); aErr == nil {
+				allAgents = ag.Items
+				activeOnly := make([]api.TenantAgent, 0, len(ag.Items))
+				for _, item := range ag.Items {
+					if !strings.EqualFold(strings.TrimSpace(item.Status), "archived") && item.ArchivedAt == nil {
+						activeOnly = append(activeOnly, item)
+					}
+				}
+				agents = activeOnly
+				agentsLoaded = true
+			} else if ag, fallbackErr := client.ListTenantAgents(ctx, tenantID); fallbackErr == nil {
+				agents = ag.Items
+				allAgents = ag.Items
+				agentsLoaded = true
+			}
+		})
+		runBounded(func() {
+			if av, aErr := client.ListTenantAgentAvailability(ctx, tenantID); aErr == nil {
+				avail = av
+			}
+		})
+		runBounded(func() {
+			if sk, sErr := client.ListSkillManifests(ctx, tenantID); sErr == nil {
+				skills = sk.Items
+			}
+		})
+		runBounded(func() {
+			if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
+				workItems = wp.Items
+				workItemsLoaded = true
+			}
+		})
+		runBounded(func() {
+			if np, nErr := client.ListPocketNotes(ctx, tenantID, 14, ""); nErr == nil {
+				notes = np.Items
+			}
+		})
+		runBounded(func() {
+			if cs, cErr := client.ListLocalComputers(ctx, tenantID); cErr == nil {
+				computers = cs
+				if len(cs) > 0 {
+					if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
+						localModels = &lm
+					}
+					if ms, msErr := client.GetLocalComputerModelSource(ctx, tenantID, cs[0].ComputerID); msErr == nil {
+						modelSource = &ms
+					}
+				}
+			}
+		})
+		runBounded(func() {
+			if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
+				studioSnap = cloneStudioSnapshot(&stSnap)
+				studioSyncedAt = time.Now().UTC()
+			}
+		})
+		runBounded(func() {
+			if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
+				cp := pwList
+				pinnedList = &cp
+				pinnedSyncedAt = time.Now().UTC()
+			}
+		})
+		runBounded(func() {
+			if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
+				docs = dp.Items
+			}
+		})
+		if helperBackend != nil {
+			runBounded(func() {
+				if hs, supported, hErr := helperBackend.ListHelpers(ctx, client, tenantID); hErr == nil && supported {
+					backendHelpers = hs
+					backendHelpersLoaded = true
+				}
+			})
+		}
+		wg.Wait()
+	} else {
+		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
+			docs = dp.Items
+		}
+	}
+
+	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
+		return nil
+	}
+
+	// Reconcile membership even on directory or unrelated invalidations.
+	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
+		return err
+	}
+
+	// Legacy fallback: only scan the first 12 rooms when connected to an older host
+	// that does not expose /v0/tenants/{tenantId}/inbox/needs-you.
+	scannedMsgs := map[string][]api.Message{}
+	if !needsYouAvailable {
+		for i, rm := range rooms {
+			if i >= 12 {
+				break
+			}
+			if mp, mErr := client.ListMessages(ctx, rm.ID, 30, ""); mErr == nil {
+				scannedMsgs[rm.ID] = mp.Items
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if s.connGen != connGen || s.client != client {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if myRefreshSeq < s.appliedRefreshSeq {
+		s.mu.Unlock()
+		return nil
+	}
+	// Pairing may select another profile before it replaces this client.
+	// Only persist the identity for the host bound to this generation.
+	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if !current {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.appliedRefreshSeq = myRefreshSeq
+	s.identity = &me
+	s.tenants = tenants
+	if !roomsLoaded && tenantID == s.tenantID {
+		rooms = append([]api.RoomListItem(nil), s.rooms...)
+	}
+	s.preserveUnloadedHelperSlicesLocked(tenantID, agentsLoaded, workItemsLoaded, &agents, &allAgents, &workItems)
+	s.tenantID = tenantID
+	s.companionStatus = compStatus
+	// Clone slices so post-unlock cache upserts cannot race with store mutations.
+	s.rooms = append([]api.RoomListItem(nil), rooms...)
+	s.activeRuns = activeRuns
+	s.runningTasks = runningTasks
+	s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
+	s.actors = actors
+	s.agents = agents
+	s.allHelperAgents = allAgents
+	s.agentAvailability = make(map[string]api.TenantAgentAvailabilitySnapshot, len(avail))
+	for _, av := range avail {
+		s.agentAvailability[av.ActorID] = av
+	}
+	s.skillManifests = skills
+	s.needsYouAvailable = needsYouAvailable
+	s.needsYouCounts = needsYouCounts
+	s.blockedTerminals = blockedTerminals
+	s.snoozedTerminals = snoozedTerminals
+	s.waitingWorkItems = waitingWorkItems
+	s.snoozedWorkItems = snoozedWorkItems
+	s.needsYouDecisions = needsYouDecisions
+	s.snoozedDecisions = snoozedDecisions
+	if studioSnap != nil {
+		s.studioSnapshot = studioSnap
+		s.studioErr = ""
+		s.studioLastSyncedAt = studioSyncedAt
+	}
+	if pinnedList != nil && s.pinnedWidgetsMutGen == pinnedStartGen {
+		s.applyPinnedWidgetListLocked(*pinnedList, pinnedSyncedAt)
+	}
+	s.workItems = append([]api.WorkItem(nil), workItems...)
+	s.pocketNotes = append([]api.PocketNote(nil), notes...)
+	s.documents = append([]api.Document(nil), docs...)
+	s.computers = computers
+	if localModels != nil {
+		lmCopy := *localModels
+		s.localModels = &lmCopy
+	} else {
+		s.localModels = nil
+	}
+	s.modelSource = modelSource
+	s.workingRoomIDs = make(map[string]bool)
+	for rid := range runningRoomSet {
+		s.workingRoomIDs[rid] = true
+	}
+	for _, run := range activeRuns {
+		if run.Status == "active" && !run.Replied {
+			s.workingRoomIDs[run.RoomID] = true
+		}
+	}
+	for roomID, msgs := range scannedMsgs {
+		// The legacy inbox scan can finish after a newer detail page.
+		if roomID != s.roomBodies.current {
+			s.roomMessages[roomID] = msgs
+		}
+	}
+	s.rebuildPendingDecisionsLocked()
+	var freshHelpers []helpers.Helper
+	if backendHelpersLoaded {
+		s.helpers = cloneHelpers(backendHelpers)
+		s.attachRecoveredDraftsLocked()
+		freshHelpers = cloneHelpers(s.helpers)
+	} else {
+		freshHelpers = s.rebuildHelpersFromStateLocked()
+	}
+	if !s.rttPinned {
+		s.rttMs = int(client.LastRTT().Milliseconds())
+	}
+	s.offlineViewingCache = false
+	s.transientError = ""
+	cs := s.cacheStore
+	s.mu.Unlock()
+
+	if tenantID != "" {
+		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
+	}
+
+	if cs != nil && ctx.Err() == nil {
+		// Re-verify generation before touching SQLite cache so a concurrent
+		// Disconnect() cannot race with cache writes or stats updates.
+		s.mu.RLock()
+		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq
+		s.mu.RUnlock()
+		if !stillCurrent {
+			return context.Canceled
+		}
+		_ = cs.UpsertRooms(ctx, rooms)
+		_ = cs.UpsertWorkItems(ctx, workItems)
+		if tenantID != "" {
+			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)
+			_ = cs.ReplaceHelpers(ctx, tenantID, freshHelpers)
+		}
+		_ = cs.UpsertDocuments(ctx, docs)
+		if localModels != nil {
+			_ = cs.SaveLocalModelsSnapshot(ctx, localModels.Computer.ComputerID, *localModels)
+		}
+		if st, err := cs.Stats(ctx); err == nil {
+			s.mu.Lock()
+			if s.connGen == connGen && s.client == client {
+				s.cacheStats = st
+			}
+			s.mu.Unlock()
+		}
+	}
+	s.notify()
+	return nil
+}

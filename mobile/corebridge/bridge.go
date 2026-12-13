@@ -686,6 +686,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.store.Disconnect()
 		r.mu.Lock()
 		r.httpClient = nil
+		r.createAttempts, r.handoffAttempts = nil, nil
 		r.mu.Unlock()
 		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"disconnected": true}, "", nil
@@ -1811,6 +1812,7 @@ func (r *Runtime) demoRef() *demoState {
 func (r *Runtime) disableDemoIfActive() {
 	r.mu.Lock()
 	r.demo = nil
+	r.createAttempts, r.handoffAttempts = nil, nil
 	r.mu.Unlock()
 }
 

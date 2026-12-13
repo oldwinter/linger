@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -333,5 +334,227 @@ func TestProjectHelpersFromRawMapsRealDataWithoutFakeItems(t *testing.T) {
 	}
 	if len(h.CollaborationRooms) != 2 {
 		t.Fatalf("expected primary DM + 1 collab room, got %+v", h.CollaborationRooms)
+	}
+}
+
+func TestRefreshActiveHostDropsStaleConcurrentRefreshAndPreservesDataOnPartialSubfetchFailure(t *testing.T) {
+	ctx := context.Background()
+	f, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer f.Close()
+	f.SeedAllFixtures()
+
+	now := time.Now().UTC()
+	purpose := "one_time_goal"
+	dmRoomID := "room_dm_new_1"
+	newAgent := api.TenantAgent{
+		Actor:         api.Actor{ID: "agt_new_1", TenantID: f.TenantID, Kind: "agent", DisplayName: "Mobile R3 CrossHelper"},
+		AgentType:     "general",
+		Status:        "active",
+		HelperPurpose: &purpose,
+		Description:   "Created helper",
+		UpdatedAt:     now,
+	}
+	newRoom := api.RoomListItem{
+		ID:         dmRoomID,
+		TenantID:   f.TenantID,
+		Kind:       "direct",
+		Name:       "Mobile R3 CrossHelper",
+		DirectPeer: &api.ActorRef{ID: "agt_new_1", Kind: "agent", DisplayName: "Mobile R3 CrossHelper"},
+		UpdatedAt:  now,
+	}
+	newWI := api.WorkItem{
+		ID:           "wi_new_1",
+		TenantID:     f.TenantID,
+		Kind:         "issue",
+		Title:        "Confirm Web opens Mobile R3 goal",
+		State:        "open",
+		OriginRoomID: &dmRoomID,
+		Assignees:    []api.WorkItemAssignment{{Actor: api.ActorRef{ID: "agt_new_1", Kind: "agent", DisplayName: "Mobile R3 CrossHelper"}}},
+		UpdatedAt:    now,
+	}
+
+	var mu sync.Mutex
+	staleRefreshStarted := make(chan struct{})
+	releaseStaleRefresh := make(chan struct{})
+	var staleTrapArmed atomic.Bool
+	var staleTrapHit atomic.Bool
+	var failWorkItems500 atomic.Bool
+	var serveComplete atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+f.TenantID+"/agents":
+			mu.Lock()
+			items := append([]api.TenantAgent(nil), f.Agents...)
+			items = append(items, newAgent)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.TenantAgentPage{Items: items})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+f.TenantID+"/rooms":
+			mu.Lock()
+			items := append([]api.RoomListItem(nil), f.Rooms...)
+			if serveComplete.Load() {
+				items = append(items, newRoom)
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.RoomListPage{Items: items})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+f.TenantID+"/work-items":
+			if failWorkItems500.Load() {
+				http.Error(w, `{"code":"INTERNAL","message":"transient work-items failure"}`, http.StatusInternalServerError)
+				return
+			}
+			if staleTrapArmed.Load() && staleTrapHit.CompareAndSwap(false, true) {
+				// Simulate an older concurrent refresh that read work-items before the initial goal existed,
+				// then paused until AFTER a newer refresh already applied complete state.
+				mu.Lock()
+				startedCh := staleRefreshStarted
+				releaseCh := releaseStaleRefresh
+				mu.Unlock()
+				close(startedCh)
+				<-releaseCh
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.WorkItemPage{Items: []api.WorkItem{}})
+				return
+			}
+			mu.Lock()
+			items := []api.WorkItem{}
+			if serveComplete.Load() {
+				items = append(items, newWI)
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.WorkItemPage{Items: items})
+			return
+		}
+		f.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	store, _ := newTestStore(nil)
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, f.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	// Start Refresh 1 (older, incomplete: sees newAgent without DM room or goal) and block it mid-flight.
+	staleTrapArmed.Store(true)
+	refresh1Err := make(chan error, 1)
+	go func() {
+		refresh1Err <- store.RefreshActiveHost(ctx)
+	}()
+	select {
+	case <-staleRefreshStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale refresh to start")
+	}
+
+	// Server now has the complete room + initial goal; Refresh 2 starts and finishes cleanly.
+	serveComplete.Store(true)
+	if err := store.RefreshActiveHost(ctx); err != nil {
+		t.Fatalf("Refresh 2 failed: %v", err)
+	}
+
+	// Release older Refresh 1; it MUST NOT overwrite Refresh 2's newer snapshot!
+	close(releaseStaleRefresh)
+	if err := <-refresh1Err; err != nil {
+		t.Fatalf("superseded Refresh 1 should not surface disconnect error: %v", err)
+	}
+
+	findNew := func() (helpers.Helper, bool) {
+		for _, h := range store.Helpers() {
+			if h.ID == "agt_new_1" {
+				return h, true
+			}
+		}
+		return helpers.Helper{}, false
+	}
+	got, ok := findNew()
+	if !ok {
+		t.Fatal("expected agt_new_1 in store after concurrent refreshes")
+	}
+	if got.RoomID != dmRoomID || len(got.Goals) != 1 || got.ActiveGoalCount != 1 {
+		t.Fatalf("stale concurrent refresh overwrote newer state: room_id=%q goals=%d active_goals=%d", got.RoomID, len(got.Goals), got.ActiveGoalCount)
+	}
+
+	// Transient HTTP 500 on work-items sub-fetch during a later refresh MUST NOT wipe existing goals!
+	failWorkItems500.Store(true)
+	if err := store.RefreshActiveHost(ctx); err != nil {
+		t.Fatalf("Refresh with transient work-items 500: %v", err)
+	}
+	gotAfter500, ok := findNew()
+	if !ok || gotAfter500.RoomID != dmRoomID || len(gotAfter500.Goals) != 1 || gotAfter500.ActiveGoalCount != 1 {
+		t.Fatalf("transient work-items 500 wiped helper goals: %+v", gotAfter500)
+	}
+
+	// ReconcileHelperReceipt must reject mismatched client or tenant (no cross-host/tenant leakage),
+	// and when accepted must advance refreshSeq so an older in-flight refresh cannot overwrite it.
+	failWorkItems500.Store(false)
+	otherClient, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, Token: f.ValidToken, AllowPlainHTTP: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer otherClient.Close()
+	receipt := helpers.Helper{
+		ID:              "agt_receipt_1",
+		TenantID:        f.TenantID,
+		AgentID:         "agt_receipt_1",
+		RoomID:          "room_receipt_1",
+		Name:            "Receipt Guard Helper",
+		Kind:            helpers.KindGoal,
+		ActiveGoalCount: 1,
+		Goals: []helpers.Goal{{
+			ID:         "wi_receipt_1",
+			WorkItemID: "wi_receipt_1",
+			Title:      "Preserve receipt across stale refresh",
+			Status:     "active",
+			UpdatedAt:  now,
+		}},
+		UpdatedAt: now,
+	}
+	if store.ReconcileHelperReceipt(otherClient, f.TenantID, receipt) {
+		t.Fatal("ReconcileHelperReceipt must reject mismatched client")
+	}
+	if store.ReconcileHelperReceipt(store.Client(), "ten_other", receipt) {
+		t.Fatal("ReconcileHelperReceipt must reject mismatched tenant")
+	}
+
+	staleRefreshStarted2 := make(chan struct{})
+	releaseStaleRefresh2 := make(chan struct{})
+	mu.Lock()
+	staleRefreshStarted = staleRefreshStarted2
+	releaseStaleRefresh = releaseStaleRefresh2
+	mu.Unlock()
+	staleTrapHit.Store(false)
+	staleTrapArmed.Store(true)
+	refresh3Err := make(chan error, 1)
+	go func() {
+		refresh3Err <- store.RefreshActiveHost(ctx)
+	}()
+	select {
+	case <-staleRefreshStarted2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second stale refresh")
+	}
+	if !store.ReconcileHelperReceipt(store.Client(), f.TenantID, receipt) {
+		t.Fatal("ReconcileHelperReceipt failed for matching client and tenant")
+	}
+	close(releaseStaleRefresh2)
+	if err := <-refresh3Err; err != nil {
+		t.Fatalf("superseded Refresh 3 returned unexpected error: %v", err)
+	}
+	var foundReceipt bool
+	for _, h := range store.Helpers() {
+		if h.ID == "agt_receipt_1" && h.RoomID == "room_receipt_1" && len(h.Goals) == 1 && h.ActiveGoalCount == 1 {
+			foundReceipt = true
+		}
+	}
+	if !foundReceipt {
+		t.Fatalf("older in-flight refresh overwrote reconciled receipt: %+v", store.Helpers())
 	}
 }

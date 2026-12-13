@@ -54,8 +54,8 @@ fun RenderRoomsWithHelpers(
         onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
         onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
         onOpenHostConnect = { viewModel.openConnect(returnTo = state.route) },
-        onShowToast = { msg, actionLabel, onAction ->
-            viewModel.showToast(message = msg, actionLabel = actionLabel, onAction = onAction)
+        onShowToast = { text, action, callback ->
+            viewModel.showToast(text, actionLabel = action, onAction = callback)
         },
         currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
         roomAdmin = viewModel.roomAdmin,
