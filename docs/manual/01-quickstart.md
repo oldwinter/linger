@@ -77,7 +77,12 @@ Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）同样提供
 - **按需语音 Split APK**：`LingerX-<version>-android-arm64-voice-pack.apk`（配套 `voice-pack-manifest-arm64-v8a.json`，需要实时语音时按需安装）。
 - **离线完整版 APK**：`LingerX-<version>-android-arm64-offline-full.apk`（已内置全部语音原生库，单包直装）。
 
-安装后打开 App，在 **More › Connection Hub** 中扫描桌面端展示的配对二维码（或输入 6 位 PIN 码），即可通过局域网 TLS 1.3 + SPKI 证书锁定网关或 Relay 连接到你的电脑。详见 [05 · Android 伴侣与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)。
+安装后打开 App，即可体验面向移动端的 **15 秒快速配对与首聊闭环**：
+
+1. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
+2. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（详见 [05 · Android 伴侣与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
+3. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
+4. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
 
 ### 方式四：Docker Compose 自托管与引导脚本
 
@@ -110,13 +115,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install\install.ps1
 
 LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可同时安装并运行在同一台电脑上而互不覆盖数据：
 
-| 项目                             | LingerX 专属标识与路径                                                                                                                                         |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 应用名称与 Bundle ID             | `LingerX.app` / `LingerX.exe` / `lingerx`；桌面 ID `dev.oldwinter.lingerx.desktop`；Android ID `dev.oldwinter.lingerx.mobile`                                  |
-| 深度链接协议                     | `lingerx://`（同时兼容解析旧版 `linger://pair` 配对链接）                                                                                                      |
-| 本地安装主目录（`LINGER_HOME`）  | 默认 `~/.lingerx`（存放安装审计日志、本地实例与运行态元数据）                                                                                                  |
-| 桌面端用户数据目录（`userData`） | macOS：`~/Library/Application Support/LingerX`<br>Windows：`%APPDATA%\LingerX`<br>Linux：`~/.config/LingerX`（可通过环境变量 `LINGER_DESKTOP_USER_DATA` 覆盖） |
-| 更新源（Feed URL）               | 默认指向 `https://github.com/oldwinter/linger/releases`，使用独立 Ed25519 公钥验签                                                                             |
+| 项目                             | LingerX 专属标识与路径                                                                                                                                                             |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 应用名称与 Bundle ID             | `LingerX.app` / `LingerX.exe` / `lingerx`；桌面 ID `dev.oldwinter.lingerx.desktop`；Android ID `dev.oldwinter.lingerx.mobile`                                                      |
+| 深度链接协议                     | `lingerx://` 与 `linger://`（支持唤起桌面、跳转助手/房间/设置、预填不自动发送的 `ask`、知识库 Vault、飞行模式安全确认及移动配对链接 `lingerx://pair?d=...` / `linger://pair?...`） |
+| 本地安装主目录（`LINGER_HOME`）  | 默认 `~/.lingerx`（存放安装审计日志、本地实例与运行态元数据）                                                                                                                      |
+| 桌面端用户数据目录（`userData`） | macOS：`~/Library/Application Support/LingerX`<br>Windows：`%APPDATA%\LingerX`<br>Linux：`~/.config/LingerX`（可通过环境变量 `LINGER_DESKTOP_USER_DATA` 覆盖）                     |
+| 更新源（Feed URL）               | 默认指向 `https://github.com/oldwinter/linger/releases`，使用独立 Ed25519 公钥验签                                                                                                 |
 
 ## 首次引导与环境检查
 
@@ -164,7 +169,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
      - **整理零散想法（Organize scattered thoughts）**：将会议要点或待办整理成带负责人与截止时间的行动清单；
      - **只读挂载本地文件夹或 Obsidian Vault**：原地只读授权（不移动、不复制原始文件），让 Another Me 基于本地资料回答；
      - **直接与 Another Me 聊天**：进入简洁专注的首聊界面。
-2. **直接发送需求与 6 项渐进清单**：在底部输入框输入自然语言指令，按 `Enter` 发送（`Shift + Enter` 换行）；可按自己的节奏逐项完成主页的 **Getting started checklist**（首聊并核验 `0 B outbound`、呼出 Quick Panel、挂载本地目录/Obsidian Vault、保存为 Routine、手机扫码配对、预览专家模式），也可随时隐藏清单胶囊。
+2. **直接发送需求与 6 项渐进清单**：在底部输入框输入自然语言指令，按 `Enter` 发送（`Shift + Enter` 换行）；可按自己的节奏逐项完成主页的 **Getting started checklist**（首聊并核验 `0 B outbound`、呼出 Quick Panel、挂载本地目录/Obsidian Vault、保存为 Routine 或 Helper、单二维码手机配对、预览专家模式），也可随时隐藏清单胶囊。其中第 5 项会直接打开统一的 **Pair your phone** 单二维码配对弹层——自动按需开启临时局域网通道并出示大尺寸二维码（若未配对即关闭，临时通道自动停用），下方支持一键切换 **LAN Direct（推荐） / Encrypted Relay / 6-Digit Code**，并在弹层内原地完成 Relay 6 位确认码审批。
 3. **拖拽或添加附件与工具**：点击输入框左侧加号按钮（**Add a file or use a tool**）即可上传本地文件，或按需呼出 **Routines / Terminals / Tasks / Collaboration** 临时工具抽屉。
 4. **验证隐私与运行状态**：在输入框旁可以看到当前目标设备、模型来源与绿色本地信任徽章（点击可查看首次安装验签域名、组件数与实时流量）；若本机尚未加载可用模型，系统会提示选择或下载模型，且你已输入的草稿会被完整保留。
 
