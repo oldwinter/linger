@@ -850,6 +850,63 @@ func TestOperationPrepareCancellationDiscardsUnadmittedAuthority(t *testing.T) {
 	}
 }
 
+func TestOperationPrepareCancelSuppressesReceiptBeforeCancelling(t *testing.T) {
+	for _, trigger := range []string{"operation_cancel", "gateway_disconnect"} {
+		t.Run(trigger, func(t *testing.T) {
+			// Keep the speculative timer well clear of the cancel hook rewrite so
+			// -race cannot race with an early timeout on a slow host.
+			shortenForTest(t, &operationMCPPrepareTimeout, time.Minute)
+			backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
+			d, stream, prepare := prepareDaemonFixture(t, backend)
+			connCtx, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			if err := d.handleOperationPrepare(connCtx, stream, prepare); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-backend.prepareStarted:
+			case <-time.After(time.Second):
+				t.Fatal("prepare did not reach provider")
+			}
+			d.preparationMu.Lock()
+			pending := d.preparedOperations[prepare.OperationID]
+			d.preparationMu.Unlock()
+			if pending == nil {
+				t.Fatal("pending preparation missing")
+			}
+			// Force the scheduler interleaving where runOperationPrepare wakes
+			// from context cancellation and runs through sendReceipt before the
+			// cancelling goroutine executes anything after cancel().
+			origCancel := pending.cancel
+			var first atomic.Bool
+			pending.cancel = func() {
+				origCancel()
+				if first.CompareAndSwap(false, true) {
+					d.preparationWG.Wait()
+				}
+			}
+
+			if trigger == "operation_cancel" {
+				cancel := prepare
+				cancel.Type = protocol.CommandOperationCancel
+				cancel.CommandID = "cancel-" + prepare.OperationID
+				cancel.Payload = json.RawMessage(`{"reason":"cloud cancelled before start"}`)
+				if err := d.handleOperationCancel(cancel); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				disconnect()
+			}
+			d.WaitForOperations()
+			for _, event := range stream.snapshotEvents() {
+				if event.Type == protocol.EventOperationPrepared {
+					t.Fatalf("cancelled preparation emitted a stale receipt: %+v", event)
+				}
+			}
+		})
+	}
+}
+
 func TestOperationPrepareReservesItsContextUntilStartOrCancel(t *testing.T) {
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)

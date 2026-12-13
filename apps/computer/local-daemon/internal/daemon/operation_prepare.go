@@ -224,11 +224,13 @@ func (d *Daemon) handleOperationPrepare(ctx context.Context, stream transport.St
 	}
 	prepared.stopConnection = context.AfterFunc(ctx, func() {
 		prepared.cancelMu.Lock()
-		defer prepared.cancelMu.Unlock()
-		if !prepared.adopted {
-			if prepared.cancelSource == "" {
-				prepared.cancelSource = "gateway_context"
-			}
+		shouldCancel := !prepared.adopted
+		if shouldCancel && prepared.cancelSource == "" {
+			prepared.cancelSource = "gateway_context"
+		}
+		prepared.cancelMu.Unlock()
+		if shouldCancel {
+			prepared.suppressReceipt()
 			prepared.cancel()
 		}
 	})
@@ -500,8 +502,10 @@ func (d *Daemon) discardPreparedOperationAsync(prepared *preparedOperation, sour
 	}
 	prepared.cleanupOnce.Do(func() {
 		d.cleanupWG.Add(1)
-		prepared.cancelFrom(source)
+		// Suppress readiness-only receipts before cancelling prepareCtx so
+		// runOperationPrepare cannot wake up and emit a stale fallback receipt.
 		prepared.suppressReceipt()
+		prepared.cancelFrom(source)
 		slog.Info("runner.operation.prepare", "phase", "cleanup_start", "operation_id", prepared.command.OperationID, "cancellation_source", source)
 		go func() {
 			defer d.cleanupWG.Done()
