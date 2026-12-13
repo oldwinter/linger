@@ -257,6 +257,7 @@ func TestPersistRejectsMisplacedOrigins(t *testing.T) {
 		"routine without id":              {Kind: "agent_runtime", FiredRoutine: &FiredRoutine{Instruction: "Send the brief."}},
 		"card kind without title":         {CardKind: "profile"},
 		"unknown card kind":               {CardKind: "report", CardTitle: "Report"},
+		"zero-width only card title":      {Kind: "conversation", CardTitle: "\u200b\ufeff\u2060"},
 		"external non-owner without flag": {Kind: "agent_runtime", ExternalNonOwner: true},
 		"external non-owner with steer":   {Kind: "agent_runtime", ExternalTrigger: true, ExternalNonOwner: true, DeliveryMode: "steer"},
 	} {
@@ -265,5 +266,38 @@ func TestPersistRejectsMisplacedOrigins(t *testing.T) {
 		if _, err := Persist(context.Background(), nil, draft); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: err=%v, want ErrInvalid", name, err)
 		}
+	}
+}
+
+func TestValidCardTitleRejectsInvisibleUnicodeAndAcceptsVisibleTitles(t *testing.T) {
+	t.Parallel()
+	for _, rejected := range []string{
+		" ",
+		"\t",
+		"\u200b",
+		"\ufeff\u2060",
+		"\u200c\u200d",
+		" \u200b ",
+		"Line1\nLine2",
+		string([]byte{0xff, 0xfe}),
+	} {
+		if validCardTitle(rejected, "conversation") {
+			t.Errorf("validCardTitle(%q, conversation) = true, want false", rejected)
+		}
+	}
+	for _, accepted := range []string{
+		"",
+		"Weekly Summary",
+		"?",
+		"---",
+		"👍",
+		"👨‍👩‍👧",
+	} {
+		if !validCardTitle(accepted, "conversation") {
+			t.Errorf("validCardTitle(%q, conversation) = false, want true", accepted)
+		}
+	}
+	if validCardTitle("Weekly Summary", "agent_runtime") {
+		t.Error("validCardTitle accepted non-conversation messageKind")
 	}
 }

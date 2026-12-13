@@ -142,6 +142,7 @@ func validCardTitle(title, messageKind string) bool {
 		return true
 	}
 	return messageKind == "conversation" && strings.TrimSpace(title) == title &&
+		utf8.ValidString(title) && NormalizeVisibleText(title) != "" &&
 		utf8.RuneCountInString(title) <= maxCardTitleRunes && !strings.ContainsAny(title, "\r\n")
 }
 
