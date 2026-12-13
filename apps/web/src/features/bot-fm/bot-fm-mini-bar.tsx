@@ -11,7 +11,7 @@ import { useEffect, useRef } from "react";
 import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 

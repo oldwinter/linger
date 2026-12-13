@@ -12,7 +12,6 @@ import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
-import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { createAppQueryClient } from "@/app/query-client";
 import { translate } from "@/i18n/language";
 import {
@@ -1243,8 +1242,6 @@ describe("Global search dialog", () => {
     ["goals", /^Goals/, `/t/${TENANT}/goals`],
     ["meetings", /^Meetings/, `/t/${TENANT}/library?tab=meetings`],
     ["wiki", /^Wiki/, `/t/${TENANT}/library/wiki`],
-    ["briefing", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
-    ["studio", /^Live Studio/, `/t/${TENANT}/studio`],
     ["connectors", /^Connectors/, `/t/${TENANT}/apps`],
     ["settings", /^Settings/, `/t/${TENANT}/settings/general`],
     ["profile", /^Settings/, `/t/${TENANT}/settings/general`],
@@ -1269,15 +1266,6 @@ describe("Global search dialog", () => {
   ])(
     "opens the %s place directly from Cmd+K",
     async (query, rowPattern, expectedPath) => {
-      if (query === "briefing") {
-        setExperimentalFeatureEnabled(
-          undefined,
-          "voice-companion-bot-fm",
-          true,
-        );
-      } else if (query === "studio") {
-        setExperimentalFeatureEnabled(undefined, "live-studio", true);
-      }
       const harness = await renderDialog();
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });
@@ -1317,20 +1305,9 @@ describe("Global search dialog", () => {
     ["\u76ee\u6807", /^Goals/, `/t/${TENANT}/goals`],
     ["\u70b9\u5b50", /^Ideas/, `/t/${TENANT}/ideas`],
     ["\u52a8\u6001", /^Moments/, `/t/${TENANT}/moments`],
-    ["\u5de5\u4f5c\u5ba4", /^Live Studio/, `/t/${TENANT}/studio`],
-    ["\u7b80\u62a5", /^Bot FM & Briefing/, `/t/${TENANT}/briefing`],
   ])(
     "matches bilingual Chinese query %s to its destination",
     async (query, rowPattern, expectedPath) => {
-      if (query === "\u5de5\u4f5c\u5ba4") {
-        setExperimentalFeatureEnabled(undefined, "live-studio", true);
-      } else if (query === "\u7b80\u62a5") {
-        setExperimentalFeatureEnabled(
-          undefined,
-          "voice-companion-bot-fm",
-          true,
-        );
-      }
       const harness = await renderDialog();
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });

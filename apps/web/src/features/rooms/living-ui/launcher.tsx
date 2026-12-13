@@ -4,7 +4,7 @@ import { lazy, Suspense, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { useT } from "@/i18n/use-translation";
 import { HoldButton } from "./hold-button";
 import type { useAgentLayout } from "./use-agent-layout";

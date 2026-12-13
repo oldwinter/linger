@@ -31,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { DesktopBarTitle } from "@/app/desktop-frame";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { useTabIndicator } from "@/components/ui/tab-indicator";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import type {
   TeamHubDocument,

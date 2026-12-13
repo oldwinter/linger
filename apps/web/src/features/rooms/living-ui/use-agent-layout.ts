@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import {
   groupDirectRoomsByComputer,

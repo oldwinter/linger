@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { commonMessages } from "@/i18n/common.messages";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { mirrorStyles } from "@/features/rooms/chat/voice-mode/voice-pip";

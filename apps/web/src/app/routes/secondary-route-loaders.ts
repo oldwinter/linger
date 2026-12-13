@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
 
-import { createExperimentalRouteComponent } from "@/features/labs/experimental-route-gate";
+import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 import {
   teamHubIdentityQueryOptions,

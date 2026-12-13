@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 
-import { createExperimentalRouteComponent } from "@/features/labs/experimental-route-gate";
+import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 export type LibraryRouteKey =
   | "layout"

@@ -34,7 +34,7 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";

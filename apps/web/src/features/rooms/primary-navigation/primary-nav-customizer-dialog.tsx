@@ -9,7 +9,7 @@ import { type DragEvent, type RefObject, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";

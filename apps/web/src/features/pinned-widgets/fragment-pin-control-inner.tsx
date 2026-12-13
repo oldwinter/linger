@@ -320,7 +320,11 @@ export default function ConnectedFragmentPinControl({
               "inline-flex max-w-72 items-start gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium shadow-sm",
               feedback.kind === "status"
                 ? "border-app-border bg-app-surface text-app-ink"
-                : "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+                : cn(
+                    "border-(--app-status-danger-border)",
+                    "bg-(--app-status-danger-surface)",
+                    "text-(--app-status-danger-text)",
+                  ),
             )}
             onBlur={() => {
               if (feedback.kind === "status") scheduleStatusClear();

@@ -24,7 +24,7 @@ import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   SegmentedTabs,
   type SegmentedTab,

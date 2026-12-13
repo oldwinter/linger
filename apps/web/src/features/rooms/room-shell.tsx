@@ -41,7 +41,7 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
-import { ExperimentalFeaturesProvider } from "@/features/labs/experimental-features-context";
+import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";

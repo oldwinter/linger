@@ -11,7 +11,7 @@ import { Link, useParams, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
 import { dayReviewPath } from "@/features/memory/day-review";

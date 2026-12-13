@@ -5,7 +5,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useMeetings } from "@/features/memory/memory-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {

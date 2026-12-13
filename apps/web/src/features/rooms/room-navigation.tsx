@@ -34,7 +34,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
-import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";

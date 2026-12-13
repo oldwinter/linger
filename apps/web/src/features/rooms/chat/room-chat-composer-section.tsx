@@ -37,7 +37,7 @@ import { useT } from "@/i18n/use-translation";
 import { Button } from "@/components/ui/button";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
 import { RoomArchivedBanner } from "../room-archived-banner";

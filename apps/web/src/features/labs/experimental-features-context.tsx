@@ -1,7 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import type { PrimaryNavItemId } from "@/features/rooms/primary-navigation/primary-nav-registry";
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 
 import {
   EXPERIMENTAL_FEATURE_IDS,
@@ -9,6 +8,7 @@ import {
   experimentalFeatureForNavItem,
   getExperimentalFeatureDefinition,
   type ExperimentalFeatureId,
+  type ExperimentalNavItemId,
 } from "./experimental-features";
 import {
   useExperimentalFeaturesStore,
@@ -109,7 +109,7 @@ export function useExperimentalFeaturesControl() {
         const def = getExperimentalFeatureDefinition(featureId);
         return !(isSimpleMode && !def.allowInSimpleMode);
       },
-      isNavItemVisible: (navItemId: PrimaryNavItemId) => {
+      isNavItemVisible: (navItemId: ExperimentalNavItemId) => {
         const featureId = experimentalFeatureForNavItem(navItemId);
         if (!featureId) return true;
         if (!store.enabledMap[featureId]) return false;

@@ -13,13 +13,14 @@ import { SettingsStatusBadge } from "@/features/settings/settings-ui";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import {
   getExperimentalFeatureDefinition,
   type ExperimentalFeatureId,
 } from "./experimental-features";
-import { useExperimentalFeaturesControl } from "./experimental-features-context";
 import { labsMessages as m } from "./labs.messages";
+import { useExperimentalFeaturesControl } from "./use-labs";
 
 const FEATURE_TITLE_MESSAGES: Readonly<
   Record<ExperimentalFeatureId, Message<string>>
@@ -93,7 +94,10 @@ export function ExperimentalRouteGate({
         <div className="flex max-w-md flex-col items-center gap-4">
           <div
             aria-hidden="true"
-            className="flex size-11 items-center justify-center rounded-xl border border-border/70 bg-card text-muted-foreground shadow-xs"
+            className={cn(
+              "flex size-11 items-center justify-center rounded-xl",
+              "border border-border/70 bg-card text-muted-foreground shadow-xs",
+            )}
           >
             <Icon icon={BeakerIcon} size={20} />
           </div>

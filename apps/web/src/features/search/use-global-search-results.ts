@@ -12,7 +12,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
-import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useAgentComputerDirectory } from "@/features/rooms/use-agent-computer-directory";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";

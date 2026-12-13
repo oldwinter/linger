@@ -1,5 +1,7 @@
 import type { PrimaryNavItemId } from "@/features/rooms/primary-navigation/primary-nav-registry";
 
+export type ExperimentalNavItemId = PrimaryNavItemId;
+
 export const EXPERIMENTAL_FEATURE_IDS = [
   "living-ui",
   "life-alchemy",

@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
 
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 export interface FragmentPinContext {

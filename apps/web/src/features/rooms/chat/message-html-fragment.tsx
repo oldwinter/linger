@@ -17,7 +17,7 @@ import { useInRouterContext, useNavigate } from "react-router";
 import { subscribeToTheme } from "@/app/theme";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   FragmentPinControl,
   type FragmentPinContext,

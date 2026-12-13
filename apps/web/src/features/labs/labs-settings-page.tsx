@@ -29,8 +29,8 @@ import {
   type ExperimentalFeatureDefinition,
   type ExperimentalFeatureId,
 } from "./experimental-features";
-import { useExperimentalFeaturesControl } from "./experimental-features-context";
 import { labsMessages as m } from "./labs.messages";
+import { useExperimentalFeaturesControl } from "./use-labs";
 
 interface FeaturePresentation {
   readonly icon: IconSvgElement;
