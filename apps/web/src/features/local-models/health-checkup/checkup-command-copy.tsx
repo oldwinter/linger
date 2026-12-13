@@ -3,13 +3,12 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useInterfaceMode as useWorkspaceInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { checkupMessages as m } from "./local-model-checkup.messages";
 
-export const useCheckupInterfaceMode = useWorkspaceInterfaceMode;
+export { useInterfaceMode as useCheckupInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 
 export const CHECKUP_DANGER_SURFACE_CLASS =
   "border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)]/45";

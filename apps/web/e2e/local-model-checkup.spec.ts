@@ -4,8 +4,8 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 import { createStaticHost } from "../static-host.mjs";
-import { blockExternalFonts } from "./room-document-collaboration-test-support";
-import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
+import { blockExternalFonts as blockGoogleFonts } from "./room-document-collaboration-test-support";
+import { RoomDocumentE2EHarnessClient as RealStackHarnessClient } from "./room-document-e2e-harness-client";
 
 type Schemas = components["schemas"];
 
@@ -719,8 +719,9 @@ async function installCheckupRoutes(
     },
   );
 
+  const computerApiBase = `**/v0/tenants/${tenantId}/local-computers/${computerId}`;
   await page.route(
-    `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models/download-source`,
+    `${computerApiBase}/local-models/download-source`,
     async (route) => {
       await route.fulfill({
         contentType: "application/json",
@@ -1166,7 +1167,7 @@ async function installStandaloneBaseTeamHubRoutes(
 
 test.afterEach(async ({ request }) => {
   if (!STANDALONE_MODE) {
-    await new RoomDocumentE2EHarnessClient(request).cleanup();
+    await new RealStackHarnessClient(request).cleanup();
   }
 });
 
@@ -1175,7 +1176,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   request,
 }) => {
   test.setTimeout(120_000);
-  await blockExternalFonts(page);
+  await blockGoogleFonts(page);
 
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
@@ -1217,7 +1218,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         tenantId,
       });
     } else {
-      const harness = new RoomDocumentE2EHarnessClient(request);
+      const harness = new RealStackHarnessClient(request);
       const fixture = await harness.reset();
       tenantId = fixture.tenant_id;
       await harness.connectOwnerComputer();

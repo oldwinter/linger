@@ -16,6 +16,7 @@ import { cn } from "@/lib/cn";
 
 import {
   CHECKUP_DANGER_SURFACE_CLASS,
+  CHECKUP_TOGGLE_LINK_CLASS,
   ExternalCommandBlock,
 } from "./checkup-command-copy";
 import type { LocalHealthOverviewResponse } from "./checkup-queries";
@@ -269,7 +270,10 @@ export function CheckupSimpleView({
       {overview.viewer_is_owner ? (
         <div className="flex justify-end pt-1">
           <button
-            className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={cn(
+              CHECKUP_TOGGLE_LINK_CLASS,
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            )}
             data-testid="simple-view-technical-toggle"
             onClick={onShowTechnicalDetails}
             type="button"
