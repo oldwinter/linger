@@ -174,6 +174,7 @@ const MeetingCarryBar = lazy(async () => ({
 const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
 }));
+const LazyCrewHost = lazy(() => import("@/features/crew/crew-shell-host"));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
 
@@ -654,6 +655,29 @@ function RoomShellContent({
   const [webTopBarHost, setWebTopBarHost] = useState<HTMLElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const [crewState, setCrewState] = useState<{
+    readonly entry: "manual" | "proactive";
+    readonly initialStep?: "preview" | "review";
+    readonly revisionId?: string;
+    readonly scopeKey: string;
+    readonly suggestionId?: string;
+  } | null>(null);
+  const crewScope = `${identity.account.id}:${tenantId}`;
+  const activeCrew = crewState?.scopeKey === crewScope ? crewState : null;
+  const openCrewOrganizer = useCallback(
+    (intent?: {
+      readonly entry: "manual" | "proactive";
+      readonly initialStep?: "preview" | "review";
+      readonly revisionId?: string;
+      readonly suggestionId?: string;
+    }) => {
+      setCrewState({
+        ...(intent ?? { entry: "manual" }),
+        scopeKey: crewScope,
+      });
+    },
+    [crewScope],
+  );
   const shellHelpers = useRoomShellHelpers({ rooms, tenantId });
   const { openCreateHelper } = shellHelpers;
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1296,19 +1320,57 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
+            {activeCrew ? (
+              <Suspense fallback={null}>
+                <LazyCrewHost
+                  accountId={safeIdentity.account.id}
+                  anotherMeActorId={anotherMeActorId}
+                  anotherMeRoomId={anotherMeRoomId}
+                  intent={activeCrew}
+                  mode="dialog"
+                  onClose={() => setCrewState(null)}
+                  rooms={rooms}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
           </div>
         </OpenMobileNavigationContext>
       </UnifiedSidebarToggleContext>
     </ActorAvatarImageProvider>
   );
+  const activeRoomItem = rooms.find((room) => room.id === activeRoom);
   return (
     <InterfaceContext
       value={{
         ...preferences,
         ComposerTools,
         Invitation,
+        anotherMeRoomId,
+        openCrewOrganizer,
+        renderCrewProactiveCard:
+          anotherMeRoomId &&
+          activeRoom === anotherMeRoomId &&
+          activeRoomItem?.kind === "direct" &&
+          !activeRoomItem.channel &&
+          !activeRoomItem.archived_at &&
+          !activeRoomItem.direct_peer_archived
+            ? (cardBusy) => (
+                <Suspense fallback={null}>
+                  <LazyCrewHost
+                    accountId={safeIdentity.account.id}
+                    activeRoom={activeRoomItem}
+                    anotherMeRoomId={anotherMeRoomId}
+                    busy={cardBusy}
+                    mode="proactive"
+                    onOpenOrganizer={openCrewOrganizer}
+                    tenantId={tenantId}
+                  />
+                </Suspense>
+              )
+            : undefined,
         inChat,
-        direct: rooms.find((room) => room.id === activeRoom)?.kind === "direct",
+        direct: activeRoomItem?.kind === "direct",
         openSearch: openGlobalSearch,
         openActions: () =>
           onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
@@ -1322,6 +1384,7 @@ function RoomShellContent({
           actionCenterOpen ||
           needsYouCount > 0 ||
           createRoomOpen ||
+          Boolean(activeCrew) ||
           shellHelpers.busy ||
           searchOpen ||
           accountMenuOpen ||

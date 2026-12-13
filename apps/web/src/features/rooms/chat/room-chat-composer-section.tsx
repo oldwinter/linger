@@ -900,6 +900,15 @@ export function RoomChatComposerSection({
           tenantId={tenantId}
         />
       ) : null}
+      {mode?.renderCrewProactiveCard?.(
+        agentWorking ||
+          Boolean(
+            pendingHighRiskSend ||
+            airlockOverview?.pending_decisions.length ||
+            delivery.outboxError ||
+            dockVisible,
+          ),
+      )}
       {mode?.simple &&
         (() => {
           const simpleBusy =

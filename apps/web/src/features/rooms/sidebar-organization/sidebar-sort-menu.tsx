@@ -2,6 +2,7 @@ import {
   Add01Icon,
   Cancel01Icon,
   ListFilterIcon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -18,6 +19,7 @@ import { createPortal } from "react-dom";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick as suppressMenuOutsideClick } from "@/components/ui/suppress-follow-up-click";
+import { crewEntryMessages as cm } from "@/features/crew/crew-entry.messages";
 import type { HelperSidebarGrouping } from "@/features/helpers/profile";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
@@ -343,6 +345,7 @@ export function SidebarFilterSortMenu({
   onChangeSortMode,
   onCreateSection,
   onOpenChange,
+  onOrganizeCrew,
   open: controlledOpen,
   sortMode,
 }: {
@@ -354,6 +357,7 @@ export function SidebarFilterSortMenu({
   onChangeSortMode: (mode: RoomSidebarSortMode) => void;
   onCreateSection: () => void;
   onOpenChange?: (open: boolean) => void;
+  onOrganizeCrew?: () => void;
   open?: boolean;
   sortMode: RoomSidebarSortMode;
 }) {
@@ -538,6 +542,14 @@ export function SidebarFilterSortMenu({
                     onCreateSection();
                   }}
                   onHoverFocus={focusHoveredItem}
+                  onOrganizeCrew={
+                    onOrganizeCrew
+                      ? () => {
+                          closeMenu({ restoreFocus: true });
+                          onOrganizeCrew();
+                        }
+                      : undefined
+                  }
                   onSelectFilter={(mode) => {
                     onChangeFilterMode(mode);
                     closeMenu({ restoreFocus: true });
@@ -618,6 +630,7 @@ function SidebarFilterSortPopoverContent({
   helperGrouping,
   onCreateSection,
   onHoverFocus,
+  onOrganizeCrew,
   onSelectFilter,
   onSelectHelperGrouping,
   onSelectSort,
@@ -628,6 +641,7 @@ function SidebarFilterSortPopoverContent({
   helperGrouping: HelperSidebarGrouping;
   onCreateSection: () => void;
   onHoverFocus: (target: HTMLButtonElement) => void;
+  onOrganizeCrew?: () => void;
   onSelectFilter: (mode: RoomFilterMode) => void;
   onSelectHelperGrouping?: (grouping: HelperSidebarGrouping) => void;
   onSelectSort: (mode: RoomSidebarSortMode) => void;
@@ -796,6 +810,32 @@ function SidebarFilterSortPopoverContent({
         </span>
         <span className="min-w-0 flex-1 truncate">{t(m.newSection)}</span>
       </button>
+      {onOrganizeCrew ? (
+        <button
+          className="room-nav-action-item text-foreground"
+          data-testid="sidebar-organize-crew-item"
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onOrganizeCrew();
+          }}
+          onPointerEnter={(event) => {
+            if (event.pointerType !== "touch") {
+              onHoverFocus(event.currentTarget);
+            }
+          }}
+          role="menuitem"
+          tabIndex={-1}
+          type="button"
+        >
+          <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
+            <Icon icon={SparklesIcon} size={14} />
+          </span>
+          <span className="min-w-0 flex-1 truncate">
+            {t(cm.organizeMyCrew)}
+          </span>
+        </button>
+      ) : null}
     </div>
   );
 }
