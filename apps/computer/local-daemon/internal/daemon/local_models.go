@@ -153,6 +153,11 @@ const serviceFeatureLocalModelsForwardCompat = "local_models_forward_compat"
 // and ENGINE_UPGRADE_UNSUPPORTED / MODEL_BUSY refusal codes.
 const serviceFeatureLocalModelsEngineUpgrade = "local_models_engine_upgrade"
 
+// serviceFeatureLocalHealthTuning in runner.welcome's service_features says the
+// Agent Service accepts foreground_quiet_ms and standby_policy on
+// LocalModelsSnapshot frames.
+const serviceFeatureLocalHealthTuning = "local_health_tuning"
+
 const legacyLocalModelsSnapshotMaxItems = 256
 
 // serviceFeatureLocalModelLoadingStatus in runner.welcome's service_features
@@ -279,9 +284,10 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 	if d.localModels == nil || runtimeType != "pi" || model == "" {
 		return "", nil
 	}
+	willLoad := d.willLoadLocalModel(runtimeType, model)
 	snap, hasSnap := acceptedLocalModelFeaturesFromContext(ctx)
 	if hasSnap && snap.loadingStatus && snap.emit != nil && snap.loadingEmitted != nil &&
-		!snap.loadingEmitted.Load() && d.willLoadLocalModel(runtimeType, model) &&
+		!snap.loadingEmitted.Load() && willLoad &&
 		snap.loadingEmitted.CompareAndSwap(false, true) {
 		_ = snap.emit(ctx, protocol.Event{
 			Type:    protocol.EventOperationEvent,
@@ -289,7 +295,11 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 			Payload: mustJSON(map[string]any{"type": "status.changed", "status": "queued", "stage": "loading_local_model"}),
 		})
 	}
+	loadStarted := time.Now()
 	err := d.localModels.EnsureLoaded(ctx, model)
+	if willLoad {
+		d.recordHealthColdLoad(model, d.resolveLocalPiEngine(runtimeType, model), time.Since(loadStarted), err != nil && ctx.Err() == nil)
+	}
 	if err == nil || ctx.Err() != nil {
 		return "", err
 	}
@@ -740,6 +750,10 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	}
 	if !d.localModelsEngineUpgrade.Load() {
 		snapshot = stripLocalModelsEngineUpdate(snapshot)
+	}
+	if !d.localHealthTuning.Load() {
+		snapshot.ForegroundQuietMs = nil
+		snapshot.StandbyPolicy = ""
 	}
 	d.localModelsRevision++
 	sentAt := time.Now().UTC()

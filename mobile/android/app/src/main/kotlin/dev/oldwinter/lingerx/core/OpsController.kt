@@ -15,6 +15,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import java.util.UUID
 
 /** Seam over CoreBridge so OpsController stays JVM-testable and preview-safe. */
 interface OpsCoreGateway {
@@ -85,6 +86,7 @@ data class OpsUiState(
     val localModels: LocalModelsViewDto? = null,
     val modelSource: ModelSourceViewDto? = null,
     val systemTelemetry: SystemTelemetryViewDto? = null,
+    val localHealthOverview: LocalHealthOverviewDto? = null,
     val usageSummary: TenantUsageSummaryDto? = null,
     val companionStatus: CompanionStatusDto? = null,
     val companionHealth: CompanionHealthDto? = null,
@@ -134,6 +136,18 @@ data class OpsUiState(
     val byokProviderModelsUrl: String = "",
     val byokDetectedBackend: String? = null,
     val byokBrowserSheetOpen: Boolean = false,
+
+    // Local Model Health Checkup & Rollback
+    val localHealthSheetOpen: Boolean = false,
+    val localHealthLoading: Boolean = false,
+    val localHealthRunBusy: Boolean = false,
+    val localHealthApplyBusy: Boolean = false,
+    val localHealthApplyStage: LocalHealthApplyStage = LocalHealthApplyStage.IDLE,
+    val localHealthRollbackBusy: Boolean = false,
+    val localHealthDismissBusy: Boolean = false,
+    val localHealthError: String? = null,
+    val localHealthApplyConflict: LocalHealthConflictDto? = null,
+    val localHealthRollbackDriftDialog: LocalHealthRollbackDriftDialogState? = null,
 ) {
     val activeComputerId: String
         get() = selectedComputerId.ifBlank {
@@ -148,7 +162,8 @@ data class OpsUiState(
                 (localModels != null || modelSource != null || systemTelemetry != null) &&
                 (localModels == null || localModels.computer.computerId == id) &&
                 (modelSource == null || modelSource.computerId == id) &&
-                (systemTelemetry == null || systemTelemetry.computerId == id)
+                (systemTelemetry == null || systemTelemetry.computerId == id) &&
+                (localHealthOverview == null || localHealthOverview.computerId.isBlank() || localHealthOverview.computerId == id)
         }
 
     val activeComputer: LocalComputerDto?
@@ -171,6 +186,12 @@ class OpsController(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
     private val _state = MutableStateFlow(OpsUiState())
+    internal val mutableState: MutableStateFlow<OpsUiState> get() = _state
+    internal val coreGateway: OpsCoreGateway get() = gateway
+    internal val toastCallback: (String) -> Unit get() = onToast
+    internal val controllerScope: CoroutineScope get() = scope
+    internal val mainCoroutineDispatcher: CoroutineDispatcher get() = mainDispatcher
+    internal var localHealthReloadSettleDelayMs: Long = 1_500L
     val state: StateFlow<OpsUiState> = _state.asStateFlow()
 
     fun onDirty(dirty: List<String>, activeTab: String) {
@@ -537,6 +558,17 @@ class OpsController(
         localModels = null,
         modelSource = null,
         systemTelemetry = null,
+        localHealthOverview = null,
+        localHealthSheetOpen = false,
+        localHealthLoading = false,
+        localHealthRunBusy = false,
+        localHealthApplyBusy = false,
+        localHealthApplyStage = LocalHealthApplyStage.IDLE,
+        localHealthRollbackBusy = false,
+        localHealthDismissBusy = false,
+        localHealthError = null,
+        localHealthApplyConflict = null,
+        localHealthRollbackDriftDialog = null,
         recheckBusy = false,
         modelBusyActions = emptyMap(),
         makeRoomDialog = null,
@@ -582,6 +614,7 @@ class OpsController(
                         localModels = dto.localModels,
                         modelSource = dto.modelSource,
                         systemTelemetry = dto.systemTelemetry,
+                        localHealthOverview = dto.localHealth,
                         usageSummary = dto.usageSummary,
                         companionStatus = dto.companionStatus,
                         companionHealth = dto.companionHealth,
@@ -945,7 +978,7 @@ class OpsController(
 
     // A command can wait in the IO queue, or finish after a switch back to the
     // same computer. Invalidate both cases without cancelling same-host dirty updates.
-    private fun dispatchModelCommand(
+    internal fun dispatchModelCommand(
         computerId: String,
         type: String,
         payload: JsonElement,
@@ -1299,6 +1332,84 @@ class OpsController(
         )
     }
 
-    private inline fun <reified T> decodeOrNull(element: JsonElement): T? =
+    // --- Local Model Health Checkup ---
+
+    fun openLocalHealthSheet(computerId: String = _state.value.selectedComputerId) =
+        openLocalHealthSheetImpl(computerId)
+
+    fun dismissLocalHealthSheet() = dismissLocalHealthSheetImpl()
+
+    fun refreshLocalHealth(computerId: String = _state.value.selectedComputerId) =
+        refreshLocalHealthImpl(computerId)
+
+    fun runLocalHealthCheckup(computerId: String, force: Boolean = false, doneToast: String = "") =
+        runLocalHealthCheckupImpl(computerId, force, doneToast)
+
+    fun applyLocalHealthTuning(
+        computerId: String,
+        reportId: String,
+        findingIds: List<String>,
+        expectedDaemonConfigGen: Long? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        appliedToast: String = "",
+    ) = applyLocalHealthTuningImpl(
+        computerId = computerId,
+        reportId = reportId,
+        findingIds = findingIds,
+        expectedDaemonConfigGen = expectedDaemonConfigGen,
+        idempotencyKey = idempotencyKey,
+        appliedToast = appliedToast,
+    )
+
+    fun rollbackLocalHealthTuning(
+        computerId: String,
+        snapshotId: String,
+        force: Boolean = false,
+        skipDriftedKeys: Boolean = false,
+        reason: String? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        rolledBackToast: String = "",
+    ) = rollbackLocalHealthTuningImpl(
+        computerId = computerId,
+        snapshotId = snapshotId,
+        force = force,
+        skipDriftedKeys = skipDriftedKeys,
+        reason = reason,
+        idempotencyKey = idempotencyKey,
+        rolledBackToast = rolledBackToast,
+    )
+
+    fun dismissLocalHealthRollbackDriftDialog() {
+        _state.update { it.copy(localHealthRollbackDriftDialog = null) }
+    }
+
+    fun clearLocalHealthFeedback() {
+        _state.update { it.copy(localHealthError = null, localHealthApplyConflict = null) }
+    }
+
+    fun dismissLocalHealthFinding(
+        computerId: String,
+        reportId: String,
+        action: String,
+        findingId: String? = null,
+        ruleId: String? = null,
+        dedupFingerprint: String? = null,
+        snoozeDays: Int? = null,
+        doneToast: String = "",
+    ) = dismissLocalHealthFindingImpl(
+        computerId = computerId,
+        reportId = reportId,
+        action = action,
+        findingId = findingId,
+        ruleId = ruleId,
+        dedupFingerprint = dedupFingerprint,
+        snoozeDays = snoozeDays,
+        doneToast = doneToast,
+    )
+
+    internal inline fun <reified T> decodePayload(element: JsonElement): T? =
         runCatching { CoreBridgeJson.decodeFromJsonElement<T>(element) }.getOrNull()
+
+    private inline fun <reified T> decodeOrNull(element: JsonElement): T? =
+        decodePayload(element)
 }

@@ -42,8 +42,15 @@ import {
   resolveWorkloadPlacement,
   workloadKindForModelCall,
 } from "./runtime-model-call-workload.js";
+import {
+  classifyModelInvokeFailure,
+  COMPUTER_OFFLINE_MESSAGE,
+  LOCAL_MODEL_STANDBY_MESSAGE,
+} from "./agent/runner-gateway/standby-policy.js";
 
 export {
+  COMPUTER_OFFLINE_MESSAGE,
+  LOCAL_MODEL_STANDBY_MESSAGE,
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
   createTeamHubModelCallUsageReporter,
@@ -291,6 +298,8 @@ export interface RuntimeModelCall extends ModelCall {
 export type ModelCallErrorKind =
   /** Offline, updating or draining: retry once the Computer is back. */
   | "computer_offline"
+  /** Target local model is currently unloaded on standby (distinct from offline). */
+  | "local_model_standby"
   /** No supported, ready Runtime on the Computer. */
   | "runtime_unavailable"
   /** No owner given and not exactly one Another Me, or the owner or Another
@@ -319,10 +328,6 @@ export type ModelCallRuntimeOutcome =
   | "runtime_incompatible"
   | "unsupported";
 
-/** Shared by every offline ModelCallError, so a failure that only survives as
- * a message can still be recognized. */
-export const COMPUTER_OFFLINE_MESSAGE = "The owner's Local Computer is offline";
-
 export class ModelCallError extends Error {
   override readonly name = "ModelCallError";
   /** The model's text when it did not match the schema, for a correction,
@@ -336,6 +341,8 @@ export class ModelCallError extends Error {
   readonly sessionInstanceId?: string;
   /** The Daemon's structured outcome when kind is runtime_unavailable. */
   readonly runtimeOutcome?: ModelCallRuntimeOutcome;
+  /** Structured Daemon failure classification (e.g. `local_model_standby`). */
+  readonly failureCode?: ModelInvoked["failure_code"];
   /** The Daemon stopped the call because its connection closed, it began
    * shutting down, or the caller cancelled it; the Runtime did not fail. */
   readonly canceled?: boolean;
@@ -351,6 +358,7 @@ export class ModelCallError extends Error {
       readonly statefulSession?: boolean;
       readonly sessionInstanceId?: string;
       readonly runtimeOutcome?: ModelCallRuntimeOutcome;
+      readonly failureCode?: ModelInvoked["failure_code"];
       readonly canceled?: boolean;
       readonly rateLimited?: boolean;
     },
@@ -361,6 +369,7 @@ export class ModelCallError extends Error {
     this.statefulSession = options?.statefulSession;
     this.sessionInstanceId = options?.sessionInstanceId;
     this.runtimeOutcome = options?.runtimeOutcome;
+    this.failureCode = options?.failureCode;
     if (options?.canceled) this.canceled = true;
     if (options?.rateLimited) this.rateLimited = true;
   }
@@ -1675,7 +1684,13 @@ async function invokeAttempt(
     model: outcome.model ?? null,
     duration_ms: state.now() - startedAt,
     ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
-    ...(failure ? { reason: logReason(failure.message) } : {}),
+    ...(failure
+      ? {
+          error_kind: failure.kind,
+          ...(failure.failureCode ? { failure_code: failure.failureCode } : {}),
+          reason: logReason(failure.message),
+        }
+      : {}),
   });
   if (failure) {
     if (signal.aborted) throw signal.reason;
@@ -1919,16 +1934,20 @@ function reportBackgroundOutcome(
   )
     return;
   let failure: BackgroundFailureReason | undefined;
+  let failureCode: ModelInvoked["failure_code"] | undefined;
   if ("error" in outcome) {
     if (entry.controller.signal.aborted) return;
     failure = backgroundFailureReason(outcome.error);
     if (!failure) return;
+    if (outcome.error instanceof ModelCallError)
+      failureCode = outcome.error.failureCode;
   }
   report({
     tenantId: placement.tenantId,
     agentActorId: placement.agentActorId,
     kind: call.kind,
     ...(failure ? { failure } : {}),
+    ...(failureCode ? { failureCode } : {}),
   });
 }
 
@@ -1953,6 +1972,7 @@ function backgroundFailureReason(
     case "invalid_output":
     case "invalid_request":
       return "unknown";
+    case "local_model_standby":
     case "computer_offline":
     case "owner_unresolved":
     case "pending":
@@ -2305,66 +2325,22 @@ function closeModelCall(state: ModelCallState): void {
 function outcomeFailure(
   outcome: Pick<
     ModelInvoked,
-    "outcome" | "reason" | "text" | "session_mismatch"
+    "outcome" | "reason" | "text" | "session_mismatch" | "failure_code"
   >,
 ): ModelCallError | undefined {
-  const reason = outcome.reason ? `: ${outcome.reason}` : "";
-  const streamed = outcome.text ? { output: outcome.text } : {};
-  switch (outcome.outcome) {
-    case "completed":
-      return undefined;
-    case "unavailable":
-      return new ModelCallError(
-        "computer_offline",
-        `${COMPUTER_OFFLINE_MESSAGE}${reason}`,
-      );
-    case "runtime_unavailable":
-    case "auth_required":
-    case "runtime_incompatible":
-    case "unsupported":
-      return new ModelCallError(
-        "runtime_unavailable",
-        `The Local Computer Runtime cannot run model calls (${outcome.outcome})${reason}`,
-        { runtimeOutcome: outcome.outcome },
-      );
-    case "context_too_long":
-      return new ModelCallError(
-        "invalid_request",
-        `Model invocation prompt exceeded the model context window${reason}`,
-      );
-    case "timed_out":
-      return new ModelCallError(
-        "timed_out",
-        "The Runtime did not answer in time",
-        streamed,
-      );
-    case "output_limited":
-      return new ModelCallError(
-        "output_limited",
-        `The model reply passed its output limit${reason}`,
-        streamed,
-      );
-    case "canceled":
-      return new ModelCallError(
-        "failed",
-        `Model invocation canceled${reason}`,
-        { canceled: true },
-      );
-    case "rate_limited":
-      return new ModelCallError(
-        "failed",
-        `Model invocation rate limited${reason}`,
-        { rateLimited: true },
-      );
-    case "failed":
-      if (outcome.session_mismatch === true) {
-        return new ModelCallError(
-          "session_stale",
-          `Resident model session is no longer active${reason}`,
-        );
-      }
-      return new ModelCallError("failed", `Model invocation failed${reason}`);
-  }
+  const classified = classifyModelInvokeFailure(outcome);
+  if (!classified) return undefined;
+  return new ModelCallError(classified.kind, classified.message, {
+    ...(classified.output !== undefined ? { output: classified.output } : {}),
+    ...(classified.runtimeOutcome !== undefined
+      ? { runtimeOutcome: classified.runtimeOutcome }
+      : {}),
+    ...(classified.failureCode !== undefined
+      ? { failureCode: classified.failureCode }
+      : {}),
+    ...(classified.canceled ? { canceled: true } : {}),
+    ...(classified.rateLimited ? { rateLimited: true } : {}),
+  });
 }
 
 /** Redacted before truncation, so a cut never leaves part of a credential unmatched. */

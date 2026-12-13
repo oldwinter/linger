@@ -32,6 +32,7 @@ import {
   endpointKey,
   isByokModelId,
 } from "./model-queue-health.js";
+import { resolveForegroundQuietMs } from "./standby-policy.js";
 export { isByokModelId };
 import {
   findRuntimeModel,
@@ -317,7 +318,7 @@ export function endpointLocality(
     return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
   });
   return {
-    foregroundHoldMs: constrained ? CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS : 0,
+    foregroundHoldMs: resolveForegroundQuietMs(localModels, constrained),
     hasLoadedModel: rows.length > 0,
     modelIdentity: JSON.stringify([
       modelId,
@@ -788,6 +789,7 @@ export class ModelQueue {
     leaseId: symbol,
   ): ModelLease {
     const startedAt = this.now();
+    const queuedMs = Math.max(0, Math.round(startedAt - queuedAt));
     const nonBackground = !isBackgroundModelCall(work.kind);
     let result: ModelLeaseResult | undefined;
     let warmUntil: number | undefined;
@@ -819,7 +821,7 @@ export class ModelQueue {
         computer_id: state.endpoint.computerId,
         runtime_type: state.endpoint.runtimeType,
         outcome: result.outcome,
-        queued_ms: startedAt - queuedAt,
+        queued_ms: queuedMs,
         run_ms: this.now() - startedAt,
         limit: this.#limits.get(state.key)?.value,
         ...(result.usage === undefined ? {} : { usage: result.usage }),
@@ -830,6 +832,7 @@ export class ModelQueue {
       get suspended() {
         return suspended;
       },
+      queuedMs,
       borrow() {
         if (result) throw new Error("The model lease was released");
         borrowers++;

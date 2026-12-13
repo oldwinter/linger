@@ -14,6 +14,8 @@ type NetworkActivityEvent = Schemas["NetworkActivityEvent"];
 type NetworkActivitySnapshot = Schemas["NetworkActivitySnapshot"];
 type RoomPage = Schemas["RoomPage"];
 type TenantFailedRoomRun = Schemas["TenantFailedRoomRun"];
+type TenantLocalHealthSummaryResponse =
+  Schemas["TenantLocalHealthSummaryResponse"];
 type TenantRoomActivity = Schemas["TenantRoomActivity"];
 type TenantRunningTask = Schemas["TenantRunningTask"];
 
@@ -198,6 +200,21 @@ export interface LiveNetworkPrivacySummary {
   readonly offDeviceBytes: number;
 }
 
+export type LiveLocalModelCheckupSeverity =
+  | "none"
+  | "collecting"
+  | "healthy"
+  | "advisory"
+  | "critical"
+  | "regressed";
+
+export interface LiveLocalModelCheckupSummary {
+  readonly severity: LiveLocalModelCheckupSeverity;
+  readonly actionableCount: number;
+  readonly regressedCount: number;
+  readonly computerId?: string;
+}
+
 export interface LiveTrayActivitySnapshot {
   readonly needsYouCount: number;
   readonly runningCount: number;
@@ -208,6 +225,7 @@ export interface LiveTrayActivitySnapshot {
   readonly herdrAvailable: boolean;
   readonly anotherMeName?: string;
   readonly networkPrivacy: LiveNetworkPrivacySummary;
+  readonly localModelCheckup?: LiveLocalModelCheckupSummary;
 }
 
 export interface ParsedRoomActivity {
@@ -592,6 +610,133 @@ export function findUncoveredRunningRoomIds(
   return uncovered;
 }
 
+const CHECKUP_SEVERITIES = new Set<LiveLocalModelCheckupSeverity>([
+  "none",
+  "collecting",
+  "healthy",
+  "advisory",
+  "critical",
+  "regressed",
+]);
+
+function isCheckupSeverity(
+  value: unknown,
+): value is LiveLocalModelCheckupSeverity {
+  return (
+    typeof value === "string" &&
+    CHECKUP_SEVERITIES.has(value as LiveLocalModelCheckupSeverity)
+  );
+}
+
+/**
+ * Summarizes tenant-wide local model health for the Group 3 tray entry.
+ * Returns `undefined` when healthy, collecting, cloud-only, snoozed, or when
+ * speaking to an older TeamHub server that does not expose the endpoint.
+ */
+export function summarizeLocalModelCheckup(
+  body: Partial<TenantLocalHealthSummaryResponse> | undefined,
+  nowMs: number = Date.now(),
+): LiveLocalModelCheckupSummary | undefined {
+  if (!body || !isCheckupSeverity(body.highest_severity)) return undefined;
+  const severity = body.highest_severity;
+  if (
+    severity === "none" ||
+    severity === "collecting" ||
+    severity === "healthy"
+  ) {
+    return undefined;
+  }
+
+  const computers = Array.isArray(body.computers) ? body.computers : [];
+  const eligibleComputers = computers.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (!item.supported || !item.viewer_is_owner) return false;
+    if (item.status === "hidden_cloud_only") return false;
+    if (item.status === "regressed" || item.rollback_recommended) return true;
+    if (item.status === "critical") return true;
+    if (item.status === "advisory" && item.actionable_finding_count > 0) {
+      return !(
+        typeof item.snoozed_until_ms === "number" &&
+        item.snoozed_until_ms > nowMs
+      );
+    }
+    return false;
+  });
+
+  // If the server sent per-computer details and every advisory computer is snoozed, stay quiet.
+  if (
+    computers.length > 0 &&
+    severity === "advisory" &&
+    eligibleComputers.length === 0
+  ) {
+    return undefined;
+  }
+
+  const prioritized = [...eligibleComputers].sort((a, b) => {
+    const rank = (c: typeof a) =>
+      c.status === "regressed" || c.rollback_recommended
+        ? 3
+        : c.status === "critical"
+          ? 2
+          : 1;
+    const diff = rank(b) - rank(a);
+    if (diff !== 0) return diff;
+    return b.actionable_finding_count - a.actionable_finding_count;
+  });
+  const topComputerId = prioritized[0]?.computer_id;
+
+  const actionableCount =
+    typeof body.actionable_count === "number" &&
+    Number.isFinite(body.actionable_count) &&
+    body.actionable_count > 0
+      ? Math.floor(body.actionable_count)
+      : eligibleComputers.reduce(
+          (sum, item) => sum + Math.max(0, item.actionable_finding_count),
+          0,
+        );
+  const regressedCount =
+    typeof body.regressed_count === "number" &&
+    Number.isFinite(body.regressed_count) &&
+    body.regressed_count > 0
+      ? Math.floor(body.regressed_count)
+      : eligibleComputers.filter(
+          (item) => item.status === "regressed" || item.rollback_recommended,
+        ).length;
+
+  if (severity === "advisory" && actionableCount <= 0) {
+    return undefined;
+  }
+
+  return {
+    severity,
+    actionableCount,
+    regressedCount,
+    ...(topComputerId ? { computerId: topComputerId } : {}),
+  };
+}
+
+/**
+ * Best-effort read of tenant-wide local model health summary. Silently returns
+ * `undefined` on 404/non-200/network errors for mixed-version compatibility.
+ */
+export async function fetchLocalModelCheckupSummary(
+  fetchJson: (pathname: string) => Promise<Response>,
+  encodedTenant: string,
+  nowMs: number,
+): Promise<LiveLocalModelCheckupSummary | undefined> {
+  try {
+    const res = await fetchJson(
+      `/v0/tenants/${encodedTenant}/local-health/summary`,
+    );
+    if (!res.ok) return undefined;
+    const body =
+      (await res.json()) as Partial<TenantLocalHealthSummaryResponse>;
+    return summarizeLocalModelCheckup(body, nowMs);
+  } catch {
+    return undefined;
+  }
+}
+
 export function buildLiveTrayActivity(params: {
   readonly needsYouItems: readonly HudNeedsYouItem[];
   readonly dueTrackingItems: readonly LiveNeedsYouTrackingPreview[];
@@ -609,6 +754,7 @@ export function buildLiveTrayActivity(params: {
   readonly waitingWorkItemsCount: number;
   readonly anotherMeName?: string;
   readonly networkPrivacy: LiveNetworkPrivacySummary;
+  readonly localModelCheckup?: LiveLocalModelCheckupSummary;
 }): LiveTrayActivitySnapshot {
   const blockedTerminals = params.mergedTerminals.filter(
     (item) => item.status === "blocked",
@@ -718,5 +864,8 @@ export function buildLiveTrayActivity(params: {
     herdrAvailable: params.herdrAvailable || params.mergedTerminals.length > 0,
     ...(params.anotherMeName ? { anotherMeName: params.anotherMeName } : {}),
     networkPrivacy: params.networkPrivacy,
+    ...(params.localModelCheckup
+      ? { localModelCheckup: params.localModelCheckup }
+      : {}),
   };
 }

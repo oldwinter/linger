@@ -75,7 +75,7 @@ export function hugeiconsPerIconImports(): Plugin {
     // Runs after TypeScript is stripped, so type-only specifiers are already gone.
     enforce: "post",
     transform(code, id) {
-      if (id.includes("/node_modules/")) return undefined;
+      if (/[\\/]node_modules[\\/]/.test(id)) return undefined;
       files ??= readHugeiconsFiles();
       const result = rewriteHugeiconsImports(code, files);
       return result === undefined ? undefined : { code: result, map: null };

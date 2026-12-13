@@ -87,6 +87,8 @@ export interface BackgroundCallOutcome {
   readonly kind: ModelCallKind;
   /** Absent for a completed call. */
   readonly failure?: BackgroundFailureReason;
+  /** Structured Daemon failure code (for example `local_model_standby`) when present. */
+  readonly failureCode?: ModelInvoked["failure_code"];
 }
 
 /** One Runtime invocation's token usage passed to usage accounting. */

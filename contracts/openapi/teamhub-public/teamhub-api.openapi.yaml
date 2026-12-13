@@ -2171,6 +2171,20 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/local-health/summary:
+    $ref: '../paths/teamhub-public-local-health.yaml#/tenantLocalHealthSummary'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthOverview'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthRun'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthApply'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthRollback'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthDismiss'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/localComputerPerfRollup'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs:

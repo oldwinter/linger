@@ -2879,14 +2879,16 @@ func (LocalModelsUnavailableReason) RequiredFields() []string { return []string{
 
 // LocalModelsSnapshot mirrors the LocalModelsSnapshot schema shape.
 type LocalModelsSnapshot struct {
-	Available   bool                          `json:"available"`
-	Reason      *LocalModelsUnavailableReason `json:"reason,omitempty"`
-	ObservedAt  string                        `json:"observed_at"`
-	ToolVersion string                        `json:"tool_version,omitempty"`
-	Host        *LocalModelHost               `json:"host,omitempty"`
-	Pools       []LocalModelPool              `json:"pools"`
-	Models      []LocalModel                  `json:"models"`
-	Debug       *LocalModelsDebugInfo         `json:"debug,omitempty"`
+	Available         bool                          `json:"available"`
+	Reason            *LocalModelsUnavailableReason `json:"reason,omitempty"`
+	ObservedAt        string                        `json:"observed_at"`
+	ToolVersion       string                        `json:"tool_version,omitempty"`
+	Host              *LocalModelHost               `json:"host,omitempty"`
+	Pools             []LocalModelPool              `json:"pools"`
+	Models            []LocalModel                  `json:"models"`
+	ForegroundQuietMs *uint64                       `json:"foreground_quiet_ms,omitempty"`
+	StandbyPolicy     string                        `json:"standby_policy,omitempty"`
+	Debug             *LocalModelsDebugInfo         `json:"debug,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalModelsSnapshot.
@@ -4662,6 +4664,7 @@ type ContextRunStartRequest struct {
 	RunContext      ContextRunContext       `json:"run_context"`
 	CLIRunContext   *CliRunContext          `json:"cli_run_context,omitempty"`
 	RunResources    LocalRunResources       `json:"run_resources"`
+	QueueWaitMs     *uint64                 `json:"queue_wait_ms,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ContextRunStartRequest.
@@ -5129,6 +5132,7 @@ type ModelInvoke struct {
 	WakeLocalModel            *bool             `json:"wake_local_model,omitempty"`
 	StreamDeltas              *bool             `json:"stream_deltas,omitempty"`
 	ExpectedSessionInstanceID string            `json:"expected_session_instance_id,omitempty"`
+	QueueWaitMs               *uint64           `json:"queue_wait_ms,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ModelInvoke.
@@ -5186,6 +5190,7 @@ type ModelInvoked struct {
 	RunnerID          string             `json:"runner_id"`
 	InvokeID          string             `json:"invoke_id"`
 	Outcome           string             `json:"outcome"`
+	FailureCode       string             `json:"failure_code,omitempty"`
 	Text              string             `json:"text,omitempty"`
 	WorkspaceFiles    []ModelInvokeFile  `json:"workspace_files,omitempty"`
 	Model             string             `json:"model,omitempty"`

@@ -56,6 +56,8 @@ import { cn } from "@/lib/cn";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
+import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
+import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
 
@@ -193,6 +195,10 @@ export function SettingsLayout() {
     enabled: companionMeshEnabled,
     retry: false,
   });
+  const localHealthSummary = useQuery({
+    ...tenantLocalHealthSummaryQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+  });
 
   const mode = useWorkspaceMode();
   const isSimpleMode = Boolean(mode?.simple);
@@ -210,6 +216,7 @@ export function SettingsLayout() {
   });
 
   const phoneCount = phones.data?.items.length;
+  const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
   return (
@@ -335,6 +342,7 @@ export function SettingsLayout() {
                   <SettingsLink
                     icon={<Icon icon={AiChipIcon} size={14} />}
                     label={t(settingsMessages.models)}
+                    statusDot={modelsStatusDot}
                     to="models"
                   />
                   <SettingsLink
@@ -446,11 +454,13 @@ function SettingsLink({
   count,
   icon,
   label,
+  statusDot,
   to,
 }: {
   count?: number;
   icon: ReactNode;
   label: string;
+  statusDot?: "danger" | "warning";
   to: string;
 }) {
   return (
@@ -473,6 +483,16 @@ function SettingsLink({
     >
       {icon}
       <span className="truncate">{label}</span>
+      {statusDot ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "ml-auto size-1.5 shrink-0 rounded-full",
+            statusDot === "danger" ? "bg-telemetry-bad" : "bg-telemetry-warn",
+          )}
+          data-settings-status-dot={statusDot}
+        />
+      ) : null}
       {count !== undefined && count > 0 ? (
         <span
           aria-hidden="true"

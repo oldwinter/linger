@@ -99,7 +99,9 @@ export type ServiceFeature =
   | "runner_draining"
   | "routine_precheck"
   | "look_around_probe"
-  | "agent_task_worktree";
+  | "agent_task_worktree"
+  | "model_invoke_failure_code"
+  | "local_health_tuning";
 export type JsonValue =
   | null
   | boolean
@@ -391,6 +393,15 @@ export type LocalAiControlAction =
   | "local_benchmark_cancel"
   | "local_models_hub_search"
   | "local_perf_rollup"
+  | "local_health_summary"
+  | "local_health_overview"
+  | "local_health_run_checkup"
+  | "local_health_prepare_apply"
+  | "local_health_apply_daemon"
+  | "local_health_finalize_snapshot"
+  | "local_health_rollback_daemon"
+  | "local_health_dismiss"
+  | "local_health_policy_update"
   | "local_vault_list"
   | "local_vault_status"
   | "local_vault_reindex"
@@ -2316,6 +2327,10 @@ export interface ModelInvoke {
    * Optional resident session instance identifier previously returned in ModelInvoked.session_instance_id. When set, the Daemon executes only if the live retained resident session for session_key matches this instance and otherwise fails fast with session_mismatch=true without spawning an empty process. Sent only to Computer 0.78.0 and later.
    */
   expected_session_instance_id?: string;
+  /**
+   * Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.
+   */
+  queue_wait_ms?: number;
 }
 export interface ModelInvokeFile {
   path: string;
@@ -2331,6 +2346,10 @@ export interface ContextRunStartRequest {
   run_context: ContextRunContext;
   cli_run_context?: CliRunContext;
   run_resources: LocalRunResources;
+  /**
+   * Milliseconds the Run waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics.
+   */
+  queue_wait_ms?: number;
 }
 /**
  * Identifies the superseded native session of this Context so a fresh run.start can export its local transcript (current Daemon builds write ./playground/.previous-context/<idx>.md) and inject the exported path into the turn's <system-reminder>.
@@ -2704,6 +2723,14 @@ export interface LocalModelsSnapshot {
    * @maxItems 1024
    */
   models: LocalModel[];
+  /**
+   * Configured quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware. Sent only after a runner.welcome whose service_features names local_health_tuning.
+   */
+  foreground_quiet_ms?: number;
+  /**
+   * Configured policy for background model calls when the target local model is on standby. Sent only after a runner.welcome whose service_features names local_health_tuning.
+   */
+  standby_policy?: "skip_when_standby" | "wake_on_demand" | "fallback_route";
   debug?: LocalModelsDebugInfo;
 }
 /**
@@ -4922,6 +4949,24 @@ export interface ModelInvoked {
     | "context_too_long"
     | "unsupported"
     | "rate_limited"
+    | "failed";
+  /**
+   * Optional structured failure classification for non-completed outcomes, keeping local_model_standby distinct from computer_offline. Sent only after a runner.welcome whose service_features names model_invoke_failure_code.
+   */
+  failure_code?:
+    | "local_model_standby"
+    | "computer_offline"
+    | "daemon_draining"
+    | "agent_locally_stopped"
+    | "local_model_load_failed"
+    | "model_gateway_unavailable"
+    | "runtime_unavailable"
+    | "auth_required"
+    | "rate_limited"
+    | "context_too_long"
+    | "unsupported"
+    | "timed_out"
+    | "canceled"
     | "failed";
   /**
    * The reply of a completed call. For a session call that timed_out, was output_limited or canceled, what the model had streamed so far, when anything.

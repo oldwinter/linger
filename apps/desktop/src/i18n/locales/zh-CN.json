@@ -800,6 +800,17 @@
     "interfaceModeExpert": "专家模式",
     "interfaceModeSimple": "极简模式",
     "interfaceModeUnavailable": "打开主窗口后可切换模式",
+    "localModelCheckup": "本地模型体检",
+    "localModelCheckupAdvisory": {
+      "other": "本地模型体检 · {count} 项建议"
+    },
+    "localModelCheckupCritical": "本地模型体检 · 需处理异常",
+    "localModelCheckupRegressed": "本地模型体检 · 建议回滚",
+    "localModelCheckupSublabelAdvisory": {
+      "other": "发现 {count} 项可应用调优建议"
+    },
+    "localModelCheckupSublabelCritical": "检测到本地推理异常 · 点击查看",
+    "localModelCheckupSublabelRegressed": "近期调优后效果下降 · 可一键回滚",
     "localRunningFallback": {
       "other": "本机正在运行 {count} 个任务"
     },

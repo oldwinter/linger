@@ -7,7 +7,9 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   type FormEvent,
+  lazy,
   type ReactNode,
+  Suspense,
   useEffect,
   useEffectEvent,
   useId,
@@ -53,6 +55,11 @@ import {
   type ModelSourceStatus,
   testByokEndpoint,
 } from "./model-source-queries";
+
+const LazyExternalCheckupStrip = lazy(async () => ({
+  default: (await import("./health-checkup/checkup-strip"))
+    .LocalModelCheckupStrip,
+}));
 
 function backendDisplayLabel(
   backend: ByokDetectedBackend | undefined,
@@ -498,257 +505,288 @@ export function ByokPanel({
     );
   }
 
+  const localExternalBackend =
+    detectedBackend === "ollama" ||
+    detectedBackend === "lmstudio" ||
+    detectedBackend === "llamacpp"
+      ? detectedBackend
+      : undefined;
+
   // One endpoint per Computer, so its settings are the page: no summary to
   // open, and Save appears once something changes.
   return (
-    <form aria-label={t(m.modeByok)} onSubmit={save}>
-      <div className={settingsCardClassName}>
-        <ByokRow
-          description={
-            [
-              parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined,
-              detectedBackendLabel,
-            ]
-              .filter(Boolean)
-              .join(" · ") || undefined
-          }
-          htmlFor={`${ids}-url`}
-          label={t(m.byokUrl)}
-        >
-          <input
-            aria-describedby={
-              urlInvalid
-                ? urlHintId
-                : originChangedWithSavedKey
-                  ? `${ids}-key-hint`
-                  : undefined
-            }
-            aria-invalid={urlInvalid || undefined}
-            autoComplete="off"
-            className="ui-field-control ui-field-quiet w-full text-sm"
-            disabled={disabled}
-            id={`${ids}-url`}
-            inputMode="url"
-            onBlur={() => dispatchDraft({ type: "normalizeUrl" })}
-            onChange={(event) => {
-              dispatchDraft({ type: "setUrl", value: event.target.value });
-              resetAll();
-            }}
-            placeholder="https://api.openai.com/v1/chat/completions"
-            spellCheck={false}
-            value={urlValue}
+    <>
+      {localExternalBackend ? (
+        <Suspense fallback={null}>
+          <LazyExternalCheckupStrip
+            className="mb-4 mt-0"
+            client={client}
+            computerId={computerId}
+            externalEngineHint={localExternalBackend}
+            offline={disabled}
+            readOnlyExternal
+            tenantId={tenantId}
           />
-          {urlInvalid ? (
-            <p className="mt-1.5 text-xs text-app-danger" id={urlHintId}>
-              {t(m.byokUrlInvalid)}
-            </p>
-          ) : originChangedWithSavedKey ? (
-            <p
-              className="mt-1.5 text-xs text-muted-foreground"
-              id={`${ids}-key-hint`}
-            >
-              {t(m.byokOriginKeyHint)}
-            </p>
-          ) : null}
-        </ByokRow>
-
-        <ByokRow htmlFor={`${ids}-key`} label={t(m.apiKey)}>
-          <div className="relative">
+        </Suspense>
+      ) : null}
+      <form aria-label={t(m.modeByok)} onSubmit={save}>
+        <div className={settingsCardClassName}>
+          <ByokRow
+            description={
+              [
+                parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined,
+                detectedBackendLabel,
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined
+            }
+            htmlFor={`${ids}-url`}
+            label={t(m.byokUrl)}
+          >
             <input
-              autoComplete="new-password"
-              className="ui-field-control ui-field-quiet w-full pr-9 text-sm"
+              aria-describedby={
+                urlInvalid
+                  ? urlHintId
+                  : originChangedWithSavedKey
+                    ? `${ids}-key-hint`
+                    : undefined
+              }
+              aria-invalid={urlInvalid || undefined}
+              autoComplete="off"
+              className="ui-field-control ui-field-quiet w-full text-sm"
               disabled={disabled}
-              id={`${ids}-key`}
+              id={`${ids}-url`}
+              inputMode="url"
+              onBlur={() => dispatchDraft({ type: "normalizeUrl" })}
               onChange={(event) => {
-                dispatchDraft({ type: "setApiKey", value: event.target.value });
+                dispatchDraft({ type: "setUrl", value: event.target.value });
                 resetAll();
               }}
-              placeholder={canReuseSavedKey ? t(m.keySavedHint) : undefined}
-              type={apiKeyVisible ? "text" : "password"}
-              value={apiKey}
+              placeholder="https://api.openai.com/v1/chat/completions"
+              spellCheck={false}
+              value={urlValue}
             />
-            {apiKey ? (
-              <button
-                aria-label={t(
-                  apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey,
-                )}
-                aria-pressed={apiKeyVisible}
-                className="absolute inset-y-0 right-1 my-auto grid size-7 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-                disabled={disabled}
-                onClick={() => setApiKeyVisible((visible) => !visible)}
-                title={t(apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey)}
-                type="button"
+            {urlInvalid ? (
+              <p className="mt-1.5 text-xs text-app-danger" id={urlHintId}>
+                {t(m.byokUrlInvalid)}
+              </p>
+            ) : originChangedWithSavedKey ? (
+              <p
+                className="mt-1.5 text-xs text-muted-foreground"
+                id={`${ids}-key-hint`}
               >
-                <Icon icon={apiKeyVisible ? ViewOffIcon : ViewIcon} size={14} />
-              </button>
+                {t(m.byokOriginKeyHint)}
+              </p>
+            ) : null}
+          </ByokRow>
+
+          <ByokRow htmlFor={`${ids}-key`} label={t(m.apiKey)}>
+            <div className="relative">
+              <input
+                autoComplete="new-password"
+                className="ui-field-control ui-field-quiet w-full pr-9 text-sm"
+                disabled={disabled}
+                id={`${ids}-key`}
+                onChange={(event) => {
+                  dispatchDraft({
+                    type: "setApiKey",
+                    value: event.target.value,
+                  });
+                  resetAll();
+                }}
+                placeholder={canReuseSavedKey ? t(m.keySavedHint) : undefined}
+                type={apiKeyVisible ? "text" : "password"}
+                value={apiKey}
+              />
+              {apiKey ? (
+                <button
+                  aria-label={t(
+                    apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey,
+                  )}
+                  aria-pressed={apiKeyVisible}
+                  className="absolute inset-y-0 right-1 my-auto grid size-7 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                  disabled={disabled}
+                  onClick={() => setApiKeyVisible((visible) => !visible)}
+                  title={t(apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey)}
+                  type="button"
+                >
+                  <Icon
+                    icon={apiKeyVisible ? ViewOffIcon : ViewIcon}
+                    size={14}
+                  />
+                </button>
+              ) : null}
+            </div>
+          </ByokRow>
+
+          <ByokRow htmlFor={`${ids}-model`} label={t(m.model)}>
+            <ByokCombobox
+              aria-describedby={models.isError ? modelHintId : undefined}
+              disabled={disabled}
+              id={`${ids}-model`}
+              label={t(m.model)}
+              onCommit={() => dispatchDraft({ type: "trimModelId" })}
+              onOpenChange={setMenuOpen}
+              onValueChange={(value) => {
+                dispatchDraft({ type: "setModelId", value });
+                resetTest();
+              }}
+              open={menuOpen}
+              options={modelOptions}
+              placeholder="provider/model-name"
+              trailing={
+                <Button
+                  aria-busy={models.isPending || undefined}
+                  aria-label={t(m.listModels)}
+                  disabled={disabled || !address || models.isPending}
+                  onClick={() => {
+                    if (!address) return;
+                    models.mutate(address, {
+                      onSuccess: () => setMenuOpen(true),
+                    });
+                  }}
+                  className="size-7!"
+                  size="compactIcon"
+                  title={t(m.listModels)}
+                  tone="ghost"
+                >
+                  {models.isPending ? (
+                    <Spinner size={14} />
+                  ) : (
+                    <Icon icon={RefreshIcon} size={14} />
+                  )}
+                </Button>
+              }
+              value={modelId}
+            />
+            {models.isError ? (
+              <p
+                className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
+                id={modelHintId}
+              >
+                {failureCopy(models.error, t)}
+              </p>
+            ) : null}
+          </ByokRow>
+        </div>
+
+        {inspectedModel || loadedNativeModels.length > 0 ? (
+          <div
+            className="mt-3 space-y-2.5 rounded-2xl border border-border/70 bg-card px-4 py-3 text-xs tabular-nums"
+            data-byok-native-spec=""
+          >
+            {loadedNativeModels.length > 0 && detectedBackendLabel ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t(m.byokNativeLoadedStrip, {
+                      backend: detectedBackendLabel,
+                    })}
+                  </span>
+                  <span className="town-badge town-badge-neutral">
+                    {detectedBackendLabel}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {loadedNativeModels.map((model) => {
+                    const selected = model.id === trimmedModelId;
+                    return (
+                      <button
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          selected
+                            ? "border-foreground/35 bg-muted text-foreground"
+                            : "border-border/70 bg-background/70 text-muted-foreground hover:border-border-hover hover:text-foreground",
+                        )}
+                        disabled={disabled}
+                        key={model.id}
+                        onClick={() => {
+                          dispatchDraft({
+                            type: "setModelId",
+                            value: model.id,
+                          });
+                          resetTest();
+                        }}
+                        type="button"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 rounded-full bg-telemetry-ok"
+                        />
+                        <span>{model.id}</span>
+                        {model.vram_bytes && model.vram_bytes > 0 ? (
+                          <span className="text-muted-foreground">
+                            · {formatGiB(model.vram_bytes, language)}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {inspectedModel ? (
+              <ByokNativeSpecDetail
+                backendLabel={
+                  backendDisplayLabel(
+                    inspectedModel.detected_backend ?? detectedBackend,
+                    t,
+                  ) ?? undefined
+                }
+                language={language}
+                model={inspectedModel}
+                t={t}
+              />
             ) : null}
           </div>
-        </ByokRow>
+        ) : null}
 
-        <ByokRow htmlFor={`${ids}-model`} label={t(m.model)}>
-          <ByokCombobox
-            aria-describedby={models.isError ? modelHintId : undefined}
-            disabled={disabled}
-            id={`${ids}-model`}
-            label={t(m.model)}
-            onCommit={() => dispatchDraft({ type: "trimModelId" })}
-            onOpenChange={setMenuOpen}
-            onValueChange={(value) => {
-              dispatchDraft({ type: "setModelId", value });
-              resetTest();
-            }}
-            open={menuOpen}
-            options={modelOptions}
-            placeholder="provider/model-name"
-            trailing={
-              <Button
-                aria-busy={models.isPending || undefined}
-                aria-label={t(m.listModels)}
-                disabled={disabled || !address || models.isPending}
-                onClick={() => {
-                  if (!address) return;
-                  models.mutate(address, {
-                    onSuccess: () => setMenuOpen(true),
-                  });
-                }}
-                className="size-7!"
-                size="compactIcon"
-                title={t(m.listModels)}
-                tone="ghost"
-              >
-                {models.isPending ? (
-                  <Spinner size={14} />
-                ) : (
-                  <Icon icon={RefreshIcon} size={14} />
-                )}
-              </Button>
-            }
-            value={modelId}
-          />
-          {models.isError ? (
-            <p
-              className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
-              id={modelHintId}
+        <div className="mt-3 flex min-h-7 items-center gap-2 px-1">
+          <div className="min-w-0 flex-1">{testResultNode}</div>
+          <Button
+            disabled={disabled || !complete}
+            loading={test.isPending}
+            onClick={runTest}
+            size="compact"
+            tone="subtle"
+          >
+            {t(m.byokTest)}
+          </Button>
+          {dirty && hasSavedConfig ? (
+            <Button
+              disabled={disabled}
+              onClick={cancelEditing}
+              size="compact"
+              tone="ghost"
             >
-              {failureCopy(models.error, t)}
-            </p>
+              {t(commonMessages.cancel)}
+            </Button>
           ) : null}
-        </ByokRow>
-      </div>
-
-      {inspectedModel || loadedNativeModels.length > 0 ? (
-        <div
-          className="mt-3 space-y-2.5 rounded-2xl border border-border/70 bg-card px-4 py-3 text-xs tabular-nums"
-          data-byok-native-spec=""
-        >
-          {loadedNativeModels.length > 0 && detectedBackendLabel ? (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  {t(m.byokNativeLoadedStrip, {
-                    backend: detectedBackendLabel,
-                  })}
-                </span>
-                <span className="town-badge town-badge-neutral">
-                  {detectedBackendLabel}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {loadedNativeModels.map((model) => {
-                  const selected = model.id === trimmedModelId;
-                  return (
-                    <button
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        selected
-                          ? "border-foreground/35 bg-muted text-foreground"
-                          : "border-border/70 bg-background/70 text-muted-foreground hover:border-border-hover hover:text-foreground",
-                      )}
-                      disabled={disabled}
-                      key={model.id}
-                      onClick={() => {
-                        dispatchDraft({ type: "setModelId", value: model.id });
-                        resetTest();
-                      }}
-                      type="button"
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="size-1.5 rounded-full bg-telemetry-ok"
-                      />
-                      <span>{model.id}</span>
-                      {model.vram_bytes && model.vram_bytes > 0 ? (
-                        <span className="text-muted-foreground">
-                          · {formatGiB(model.vram_bytes, language)}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          {inspectedModel ? (
-            <ByokNativeSpecDetail
-              backendLabel={
-                backendDisplayLabel(
-                  inspectedModel.detected_backend ?? detectedBackend,
-                  t,
-                ) ?? undefined
-              }
-              language={language}
-              model={inspectedModel}
-              t={t}
-            />
+          {dirty || !hasSavedConfig ? (
+            <Button
+              disabled={disabled || !complete}
+              loading={switcher.pending?.mode === "byok"}
+              size="compact"
+              tone="primary"
+              type="submit"
+            >
+              {t(active ? commonMessages.save : m.saveAndSwitch)}
+            </Button>
+          ) : !active ? (
+            <Button
+              disabled={disabled || !complete}
+              loading={switcher.pending?.mode === "byok"}
+              onClick={submitByok}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.switchModel)}
+            </Button>
           ) : null}
         </div>
-      ) : null}
-
-      <div className="mt-3 flex min-h-7 items-center gap-2 px-1">
-        <div className="min-w-0 flex-1">{testResultNode}</div>
-        <Button
-          disabled={disabled || !complete}
-          loading={test.isPending}
-          onClick={runTest}
-          size="compact"
-          tone="subtle"
-        >
-          {t(m.byokTest)}
-        </Button>
-        {dirty && hasSavedConfig ? (
-          <Button
-            disabled={disabled}
-            onClick={cancelEditing}
-            size="compact"
-            tone="ghost"
-          >
-            {t(commonMessages.cancel)}
-          </Button>
-        ) : null}
-        {dirty || !hasSavedConfig ? (
-          <Button
-            disabled={disabled || !complete}
-            loading={switcher.pending?.mode === "byok"}
-            size="compact"
-            tone="primary"
-            type="submit"
-          >
-            {t(active ? commonMessages.save : m.saveAndSwitch)}
-          </Button>
-        ) : !active ? (
-          <Button
-            disabled={disabled || !complete}
-            loading={switcher.pending?.mode === "byok"}
-            onClick={submitByok}
-            size="compact"
-            tone="primary"
-          >
-            {t(m.switchModel)}
-          </Button>
-        ) : null}
-      </div>
-    </form>
+      </form>
+    </>
   );
 }
 

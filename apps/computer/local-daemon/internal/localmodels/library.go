@@ -408,11 +408,8 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if (initialTool != nil || len(library.backends) > 0) && library.idleUnloadTTL > 0 && library.track(1) {
-		go func() {
-			defer library.wg.Done()
-			library.runIdleSweeper()
-		}()
+	if initialTool != nil || len(library.backends) > 0 {
+		library.ensureIdleSweeperRunning()
 	}
 	return library
 }
@@ -4534,7 +4531,7 @@ func (l *Library) runIdleSweeper() {
 func (l *Library) sweepIdleModels() {
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
-	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.idleUnloadTTL <= 0 {
+	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.IdleUnloadTTL() <= 0 {
 		return
 	}
 	type candidate struct {
