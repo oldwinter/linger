@@ -1,4 +1,4 @@
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
+import { resolveHelperProfile } from "@/features/helpers/profile";
 import type {
   TeamHubActor,
   TeamHubTenantAgent,
@@ -21,7 +21,7 @@ export function eligibleRoomAgents({
   return agents
     .filter(
       (agent) =>
-        !resolveHelperProfileFromAgent({ agent }).archived &&
+        !resolveHelperProfile({ agent }).archived &&
         (agent.visibility_scope === "workspace" ||
           agent.created_by.id === sponsorActorId) &&
         !roomMemberIds.has(agent.actor.id),

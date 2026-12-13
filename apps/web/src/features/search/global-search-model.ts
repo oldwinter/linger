@@ -42,8 +42,8 @@ import {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { resolveHelperProfile } from "@/features/helpers/profile";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type { SearchTarget, SearchTargetActor } from "./global-search-recent";
 
@@ -454,7 +454,7 @@ export function buildSearchCommands(
   return [
     {
       action: "new-helper",
-      detail: t(helpersMessages.createHelperTitle),
+      detail: t(helperUiMsg.createHelperTitle),
       id: "new-helper",
       keywords: [
         "new",
@@ -467,7 +467,7 @@ export function buildSearchCommands(
         "\u957f\u671f\u5e2e\u5fd9",
         "\u968f\u65f6\u95ee",
       ],
-      title: t(helpersMessages.newHelper),
+      title: t(helperUiMsg.newHelper),
     },
     {
       action: "new-room",
@@ -745,8 +745,12 @@ export interface ResultSection {
 export interface TargetContext {
   /** Resolved host computer identities for Agent search rows when multi-computer applies. */
   agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
-  /** Peer Actor ids whose Direct Room is archived (read-only history). */
+  /** Peer Actor ids whose Direct Room itself is archived (distinct from helper archive). */
   archivedDirectRoomPeerIds?: ReadonlySet<string>;
+  /** Peer Actor ids whose Helper/Agent is archived (`direct_peer_archived`). */
+  archivedHelperPeerIds?: ReadonlySet<string>;
+  /** Room ids whose direct peer Helper is archived (`direct_peer_archived`). */
+  archivedHelperRoomIds?: ReadonlySet<string>;
   /** Direct Room id by peer Actor id: an Agent's row opens that conversation. */
   directRoomIdByPeer: Map<string, string>;
   roomNames: Map<string, string>;
@@ -881,6 +885,8 @@ export function resultTarget(
   result: TargetResult,
   {
     archivedDirectRoomPeerIds,
+    archivedHelperPeerIds,
+    archivedHelperRoomIds,
     directRoomIdByPeer,
     roomNames,
     tenantId,
@@ -911,7 +917,10 @@ export function resultTarget(
           0,
           MESSAGE_PREVIEW_LENGTH,
         ),
-        ...(room?.archived_at ? { archived: true } : {}),
+        ...(room?.archived_at ||
+        (room?.id && archivedHelperRoomIds?.has(room.id))
+          ? { archived: true }
+          : {}),
       };
     }
     case "document": {
@@ -932,13 +941,17 @@ export function resultTarget(
     case "agent": {
       const { agent } = result;
       const actorId = agent.actor?.id ?? "";
-      const directRoomId = actorId
-        ? directRoomIdByPeer.get(actorId)
-        : undefined;
-      const helperProfile = resolveHelperProfileFromAgent({ agent });
-      const archived =
+      const directRoomId =
+        (actorId ? directRoomIdByPeer.get(actorId) : undefined) ??
+        agent.direct_room_id;
+      const helperProfile = resolveHelperProfile({ agent });
+      const helperArchived =
         helperProfile.archived ||
+        Boolean(actorId && archivedHelperPeerIds?.has(actorId));
+      const directRoomArchived =
+        !helperArchived &&
         Boolean(actorId && archivedDirectRoomPeerIds?.has(actorId));
+      const archived = helperArchived || directRoomArchived;
       return {
         agentType: agent.agent_type,
         description: agentDisplayDescription(agent, t),
@@ -948,6 +961,8 @@ export function resultTarget(
         ...(directRoomId ? { path: roomChatPath(tenantId, directRoomId) } : {}),
         ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
         ...(archived ? { archived: true } : {}),
+        ...(helperArchived ? { helperArchived: true } : {}),
+        ...(directRoomArchived ? { directRoomArchived: true } : {}),
         ...(helperProfile.purpose
           ? { helperPurpose: helperProfile.purpose }
           : {}),

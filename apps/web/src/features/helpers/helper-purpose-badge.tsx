@@ -11,8 +11,8 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type { HelperPurpose } from "./helper-surface-lite";
-import { helperSurfaceMessages as m } from "./helper-surface.messages";
+import type { HelperPurpose } from "./profile";
+import { helperUiMsg as m } from "./ui.messages";
 
 export interface HelperPurposePresentation {
   readonly icon: IconSvgElement;

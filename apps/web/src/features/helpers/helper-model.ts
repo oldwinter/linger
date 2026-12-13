@@ -18,11 +18,8 @@ export {
   type HelperSidebarGrouping,
   type ReferenceCitation,
   type SidebarPurposeGroup,
-} from "./helper-surface-lite";
-import type {
-  HelperProfileSummary,
-  HelperPurpose,
-} from "./helper-surface-lite";
+} from "./profile";
+import type { HelperProfileSummary, HelperPurpose } from "./profile";
 
 export interface HelperPurposeRecommendation {
   readonly purpose: HelperPurpose;

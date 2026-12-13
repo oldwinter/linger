@@ -8,7 +8,7 @@ import {
 import { Icon } from "@/components/ui/icon";
 
 import { ActionMenu } from "@/components/ui/action-menu";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { roomListMessages } from "./room-list.messages";
@@ -40,7 +40,7 @@ export function AgentCreateMenu({
         ...(onCreateHelper
           ? [
               {
-                label: t(helpersMessages.newHelper),
+                label: t(helperUiMsg.newHelper),
                 icon: <Icon icon={SparklesIcon} size={14} />,
                 onSelect: onCreateHelper,
               },

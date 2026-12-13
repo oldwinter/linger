@@ -5,7 +5,7 @@ import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoom } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
-import { helperChatMessages as helpersMessages } from "@/features/helpers/helper-chat.messages";
+import { helperChatMsg } from "@/features/helpers/chat.messages";
 import { ChatComposerNotice, ChatSoftBanner } from "./chat/chat-notice-bar";
 import { roomSurfaceMessages as m } from "./room-surface.messages";
 import { useRoomArchive } from "./use-room-archive";
@@ -67,7 +67,7 @@ export function RoomArchivedBanner({
             >
               <Icon icon={ArchiveRestoreIcon} size={14} />
               {isArchivedHelper
-                ? t(helpersMessages.restoreHelperAction)
+                ? t(helperChatMsg.restoreHelperAction)
                 : archive.isPending
                   ? t(m.restoringRoom)
                   : t(m.restoreRoom)}
@@ -80,7 +80,7 @@ export function RoomArchivedBanner({
           <Icon className="shrink-0" icon={Archive02Icon} size={15} />
           <span>
             {isArchivedHelper
-              ? t(helpersMessages.archivedHelpersHint)
+              ? t(helperChatMsg.archivedHelpersHint)
               : t(owner ? m.archivedBannerOwner : m.archivedBannerMember)}
           </span>
         </span>

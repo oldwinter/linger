@@ -44,8 +44,11 @@ import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
 export {
   buildHelperDirectory,
   fromWireHelperPurpose,
+  resolveHelperProfile,
   resolveHelperProfileFromAgent,
-} from "./helper-surface-lite";
+} from "./profile";
+
+export const helperMemoryQueryKey = agentMemoryQueryKey;
 
 /**
  * Capability flags confirming the shared `lx-helpers-core` OpenAPI contracts
@@ -590,6 +593,134 @@ export async function saveSnippetToHelperMaterials(
     input.tenantId,
     undefined,
     input.targetAgentActorId,
+  );
+  return created;
+}
+
+export interface CreateHelperFromConversationInput {
+  readonly tenantId: string;
+  readonly name: string;
+  readonly purpose: HelperPurpose;
+  readonly expectation: string;
+  readonly confirmedSummary: string;
+  readonly topic: string;
+  readonly placement: HelperPlacementInput;
+  readonly sourceRoomId?: string;
+  readonly sourceMessageIds?: readonly string[];
+}
+
+/**
+ * Creates a brand-new Helper from explicitly selected & confirmed conversation
+ * snippet content via `POST /v0/tenants/{tenantId}/helpers/from-conversation`
+ * (`action: "create_helper"`, `confirmed: true`). Carries ONLY the user's
+ * confirmed snippet text — never raw chat history, permissions, or reminders.
+ */
+export async function createHelperFromConversation(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: CreateHelperFromConversationInput,
+): Promise<{
+  readonly actorId: string;
+  readonly roomId: string;
+  readonly response: TeamHubHelperFromConversationResponse;
+}> {
+  const confirmedSummary = input.confirmedSummary.trim();
+  const topic = input.topic.trim();
+  const expectation = input.expectation.trim();
+  const instructions = composeHelperInstructions({
+    confirmedExperiences: confirmedSummary ? [confirmedSummary] : undefined,
+    description: topic || confirmedSummary.slice(0, 140),
+    expectation,
+    purpose: input.purpose,
+  });
+
+  const body: TeamHubHelperFromConversationRequest = {
+    action: "create_helper",
+    confirmed: true,
+    confirmed_summary: confirmedSummary,
+    description: (topic || confirmedSummary).slice(0, 240),
+    helper_purpose: toWireHelperPurpose(input.purpose),
+    ...(expectation ? { helper_rule: expectation } : {}),
+    instructions,
+    name: input.name.trim(),
+    ...(topic ? { note_title: topic } : {}),
+    runtime: {
+      model: input.placement.model.trim(),
+      ...(input.placement.reasoningEffort
+        ? { reasoning_effort: input.placement.reasoningEffort }
+        : {}),
+      placement: {
+        computer_id: input.placement.computerId,
+        runtime_type: input.placement.runtimeType,
+        type: "local" as const,
+        workspace_grant_id: input.placement.workspaceGrantId,
+      },
+    },
+    ...(input.sourceRoomId ? { source_room_id: input.sourceRoomId } : {}),
+    ...(input.sourceMessageIds?.length
+      ? { source_message_ids: [...input.sourceMessageIds] }
+      : {}),
+  };
+
+  const response = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/helpers/from-conversation", {
+      params: {
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: { tenantId: input.tenantId },
+      },
+      body,
+    }),
+  );
+
+  const actorId = response.agent.actor.id;
+  let roomId = response.direct_room_id;
+  if (!roomId) {
+    const directRoom = await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/direct-rooms", {
+        params: { path: { tenantId: input.tenantId } },
+        body: { peer_actor_id: actorId },
+      }),
+    );
+    roomId = directRoom.id;
+  }
+
+  await invalidateHelperQueries(queryClient, input.tenantId, roomId, actorId);
+  return { actorId, response, roomId };
+}
+
+/** Creates a goal WorkItem assigned to a Helper in its Direct Room. */
+export async function createHelperGoal(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: {
+    readonly tenantId: string;
+    readonly roomId: string;
+    readonly assigneeActorId: string;
+    readonly title: string;
+    readonly criteria: string;
+  },
+): Promise<TeamHubWorkItem> {
+  const created = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/work-items", {
+      params: {
+        path: { tenantId: input.tenantId },
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+      },
+      body: {
+        assignee_actor_ids: [input.assigneeActorId],
+        description: input.criteria.trim(),
+        kind: "issue",
+        origin_room_id: input.roomId,
+        priority: "medium",
+        title: input.title.trim(),
+      },
+    }),
+  );
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    input.roomId,
+    input.assigneeActorId,
   );
   return created;
 }

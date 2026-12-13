@@ -41,7 +41,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
+import { resolveHelperProfile } from "@/features/helpers/profile";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
 import { RoutineListRow } from "./routine-list-row";
 import {
@@ -245,7 +245,7 @@ export function RoutinesPage() {
     const isActiveAgent = (actor: TeamHubActorRef) => {
       if (actor.kind !== "agent") return false;
       const record = agentsByActorId.get(actor.id);
-      if (record && resolveHelperProfileFromAgent({ agent: record }).archived) {
+      if (record && resolveHelperProfile({ agent: record }).archived) {
         return false;
       }
       return true;

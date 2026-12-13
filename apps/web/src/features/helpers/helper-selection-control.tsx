@@ -7,7 +7,7 @@ import { Icon } from "@/components/ui/icon";
 import { readVisibleQuote } from "@/features/rooms/documents/document-voice-selection-control";
 import { useT } from "@/i18n/use-translation";
 
-import { helperChatMessages as cm } from "./helper-chat.messages";
+import { helperChatMsg as cm } from "./chat.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface HelperSnippetDraft {

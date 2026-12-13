@@ -1,5 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
@@ -199,5 +200,197 @@ describe("HelperSaveSnippetDialog", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Storage unavailable",
     );
+  });
+
+  it("plans intake via planHelperIntake, requires preview and confirmation, and creates a new helper carrying only the selected snippet", async () => {
+    function LocationEcho() {
+      const location = useLocation();
+      return <div data-testid="snippet-location">{location.pathname}</div>;
+    }
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-1",
+          display_name: "Studio Mac",
+          platform: "darwin",
+          status: "online",
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              display_name: "Workspace",
+              path: "/Users/test/workspace",
+            },
+          ],
+          runtimes: [
+            {
+              type: "codex",
+              status: "ready",
+              models: [{ id: "gpt-5", label: "GPT-5" }],
+            },
+          ],
+        },
+      ],
+    }));
+
+    const intakeRequests: unknown[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/helpers/intake-plan",
+      ({ body }) => {
+        intakeRequests.push(body);
+        return {
+          consent_required: true,
+          conversation_extracts: [
+            {
+              author_display_name: "Owner",
+              created_at: "2026-12-01T00:00:00Z",
+              excerpt: "UNSELECTED_SECRET_TOKEN_FROM_OTHER_CHAT",
+              message_id: "msg-99",
+            },
+          ],
+          default_runtime_available: true,
+          purpose_options: [
+            {
+              creates_enabled_routine_by_default: false,
+              follow_up_field: "reminder_preference",
+              purpose: "ongoing_help",
+            },
+          ],
+          selected_purpose: "ongoing_help",
+          similar_helpers: [
+            {
+              helper: {
+                actor_id: "actor-existing",
+                name: "Recipe Advisor",
+              },
+              match_reason: "name_match",
+            },
+          ],
+        };
+      },
+    );
+
+    const createRequests: Array<Record<string, unknown>> = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/helpers/from-conversation",
+      ({ body }) => {
+        createRequests.push(body as Record<string, unknown>);
+        return {
+          action: "create_helper",
+          agent: {
+            actor: {
+              id: "actor-created-from-snippet",
+              display_name: "Sunday Dinner Coach",
+            },
+          },
+          direct_room_id: "room-created-from-snippet",
+        };
+      },
+    );
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms/room-chat/chat"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={
+                  <>
+                    <LocationEcho />
+                    <HelperSaveSnippetDialog
+                      draft={{
+                        content:
+                          "Confirm vegetarian option before ordering groceries",
+                        initialTopic: "Sunday Dinner Coach",
+                        sourceLabel: "Family Chat",
+                        sourceMessageId: "msg-99",
+                        sourceRoomId: "room-chat",
+                      }}
+                      helpers={[makeHelper({ actorId: "actor-existing" })]}
+                      onClose={onClose}
+                      tenantId="t-1"
+                    />
+                  </>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Switch to Create new helper mode
+    fireEvent.click(screen.getByRole("tab", { name: "Create new helper" }));
+
+    // planHelperIntake runs with exact source room + message id
+    await waitFor(() => {
+      expect(intakeRequests).toHaveLength(1);
+    });
+    expect(intakeRequests[0]).toMatchObject({
+      intent: "Sunday Dinner Coach",
+      source_message_ids: ["msg-99"],
+      source_room_id: "room-chat",
+    });
+
+    // Server-recommended purpose (ongoing_help) and similar helper suggestion appear
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Ongoing help" }),
+      ).toHaveAttribute("aria-pressed", "true");
+    });
+    expect(screen.getByTestId("snippet-similar-helpers")).toHaveTextContent(
+      "Use Recipe Advisor instead",
+    );
+
+    // Wait for local computer placement summary
+    expect(await screen.findByText(/Runs on Studio Mac · GPT-5/)).toBeVisible();
+
+    // First submit opens Preview & Confirmation step — does NOT post yet
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preview and confirm" }),
+    );
+    expect(createRequests).toHaveLength(0);
+    const preview = screen.getByTestId("helper-snippet-create-preview");
+    expect(preview).toHaveTextContent(
+      "Confirm vegetarian option before ordering groceries",
+    );
+    expect(preview).toHaveTextContent(
+      "Carries only the confirmed snippet above. Other chat history, permissions, and reminders stay behind.",
+    );
+    expect(preview.textContent).not.toContain(
+      "UNSELECTED_SECRET_TOKEN_FROM_OTHER_CHAT",
+    );
+
+    // Explicit confirm creates helper carrying ONLY the confirmed snippet
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm and create helper" }),
+    );
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(createRequests).toHaveLength(1);
+    expect(createRequests[0]).toMatchObject({
+      action: "create_helper",
+      confirmed: true,
+      confirmed_summary: "Confirm vegetarian option before ordering groceries",
+      helper_purpose: "ongoing_help",
+      name: "Sunday Dinner Coach",
+      source_message_ids: ["msg-99"],
+      source_room_id: "room-chat",
+    });
+    expect(JSON.stringify(createRequests[0])).not.toContain(
+      "UNSELECTED_SECRET_TOKEN_FROM_OTHER_CHAT",
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("snippet-location")).toHaveTextContent(
+        "/t/t-1/rooms/room-created-from-snippet/chat",
+      );
+    });
   });
 });

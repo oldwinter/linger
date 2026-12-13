@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
-import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
 import { useRoomWorkItems } from "@/features/rooms/chat/use-room-work-items";
 import {
   roomDocumentsQueryOptions,
@@ -27,8 +26,9 @@ import {
   buildHelperDirectory,
   deleteHelperKnowledgeSource,
   helperArchivePreviewQueryOptions,
+  helperMemoryQueryKey,
   helperOverviewQueryOptions,
-  resolveHelperProfileFromAgent,
+  resolveHelperProfile,
   restoreHelper,
 } from "./helper-contract";
 import { HelperCreateEditDialog } from "./helper-create-edit-dialog";
@@ -47,7 +47,7 @@ import {
   HelperWorkspaceBar,
   parseHelperMaterialEntries,
 } from "./helper-workspace-bar";
-import { helperSurfaceMessages as sm } from "./helper-surface.messages";
+import { helperUiMsg as sm } from "./ui.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 const EMPTY_DOCUMENTS: readonly TeamHubDocument[] = [];
@@ -135,7 +135,7 @@ export function HelperRoomWorkspace({
   );
   const helper = useMemo(() => {
     if (resolvedAgent) {
-      return resolveHelperProfileFromAgent({
+      return resolveHelperProfile({
         agent: resolvedAgent,
         currentActorId,
         directRoom: directRoomListItem ?? {
@@ -198,7 +198,7 @@ export function HelperRoomWorkspace({
     enabled: helper.purpose === "reference",
   });
   const memoryQuery = useQuery({
-    queryKey: agentMemoryQueryKey(tenantId, agentActorId),
+    queryKey: helperMemoryQueryKey(tenantId, agentActorId),
     queryFn: () =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/memory", {

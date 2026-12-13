@@ -11,7 +11,7 @@ import {
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
 
-import type { HelperPurpose } from "@/features/helpers/helper-surface-lite";
+import type { HelperPurpose } from "@/features/helpers/profile";
 import {
   GLOBAL_SEARCH_RECENT_PREFIX as storagePrefix,
   SEARCH_HISTORY_CHANGED,
@@ -58,6 +58,8 @@ export type SearchTarget =
       agentType: string;
       avatarKey?: string;
       archived?: boolean;
+      helperArchived?: boolean;
+      directRoomArchived?: boolean;
       helperPurpose?: HelperPurpose;
     }
   | {

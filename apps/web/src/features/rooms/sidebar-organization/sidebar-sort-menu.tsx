@@ -7,8 +7,8 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import type { HelperSidebarGrouping } from "@/features/helpers/helper-surface-lite";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import type { HelperSidebarGrouping } from "@/features/helpers/profile";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -30,13 +30,13 @@ const SORT_MODES: readonly {
 const HELPER_GROUPINGS: readonly {
   grouping: HelperSidebarGrouping;
   label:
-    | typeof helpersMessages.groupByDefault
-    | typeof helpersMessages.groupByPurpose
-    | typeof helpersMessages.groupByComputer;
+    | typeof helperUiMsg.groupByDefault
+    | typeof helperUiMsg.groupByPurpose
+    | typeof helperUiMsg.groupByComputer;
 }[] = [
-  { grouping: "default", label: helpersMessages.groupByDefault },
-  { grouping: "purpose", label: helpersMessages.groupByPurpose },
-  { grouping: "computer", label: helpersMessages.groupByComputer },
+  { grouping: "default", label: helperUiMsg.groupByDefault },
+  { grouping: "purpose", label: helperUiMsg.groupByPurpose },
+  { grouping: "computer", label: helperUiMsg.groupByComputer },
 ];
 
 export function SidebarSortMenu({

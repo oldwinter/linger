@@ -1,6 +1,6 @@
-import type { HelperPurpose } from "@/features/helpers/helper-surface-lite";
+import type { HelperPurpose } from "@/features/helpers/profile";
 import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import type {
   TeamHubActorRef,
   TeamHubRoomMember,
@@ -113,8 +113,8 @@ export function RoomHeaderIdentityPill({
       {headerPeer && helperPurpose ? (
         onEditHelper ? (
           <button
-            aria-label={t(helpersMessages.editPurposeAria, { name: roomName })}
-            className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label={t(helperUiMsg.editPurposeAria, { name: roomName })}
+            className="hidden shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex"
             data-desktop-no-drag=""
             data-testid="room-header-helper-purpose"
             onClick={onEditHelper}
@@ -123,7 +123,10 @@ export function RoomHeaderIdentityPill({
             <HelperPurposeBadge purpose={helperPurpose} />
           </button>
         ) : (
-          <HelperPurposeBadge className="shrink-0" purpose={helperPurpose} />
+          <HelperPurposeBadge
+            className="hidden shrink-0 sm:inline-flex"
+            purpose={helperPurpose}
+          />
         )
       ) : null}
     </div>

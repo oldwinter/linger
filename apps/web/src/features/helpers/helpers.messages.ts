@@ -5,7 +5,7 @@ import { defineMessages } from "@/i18n/messages";
  * Uses only the three active purposes plus Archived, with no engineering jargon.
  */
 export const helpersMessages = defineMessages("helpers", {
-  // Core 3 + 1 taxonomy (hot-path surface labels live in helper-surface.messages.ts)
+  // Core 3 + 1 taxonomy (hot-path surface labels live in ui.messages.ts)
   myHelpers: "My Helpers",
 
   // Purpose plain-language descriptions
@@ -62,6 +62,12 @@ export const helpersMessages = defineMessages("helpers", {
     "Existing notes, materials, and conversation history stay intact. Other helpers are unaffected.",
   convertPurposeNotePauseReminders:
     "Active reminders for this helper will pause until you confirm new ones.",
+  convertPurposePauseToggleLabel: {
+    one: "Pause {count} active reminder during this change",
+    other: "Pause {count} active reminders during this change",
+  },
+  convertPurposePauseDefaultHint:
+    "Reminders default to paused when leaving Ongoing help so nothing fires unexpectedly.",
   convertPurposeConfirm: "Confirm change",
   editBlockedRunning:
     "Finish or wait for active work before changing this helper.",
@@ -199,6 +205,19 @@ export const helpersMessages = defineMessages("helpers", {
   // Save conversation snippet
   saveSnippetFloatingButton: "Save snippet",
   saveSnippetDialogTitle: "Save to helper materials",
+  saveSnippetModeExisting: "Save to existing helper",
+  saveSnippetModeCreate: "Create new helper",
+  saveSnippetPrivacyNotice:
+    "Carries only the confirmed snippet above. Other chat history, permissions, and reminders stay behind.",
+  saveSnippetPreviewTitle: "Review before creating helper",
+  saveSnippetPreviewSubmit: "Preview and confirm",
+  saveSnippetConfirmCreate: "Confirm and create helper",
+  saveSnippetPreviewCarryLabel: "Only this selected content will be carried",
+  saveSnippetPlanLoading: "Checking similar helpers and recommended purpose…",
+  saveSnippetCreatedSuccess: "Created {name} with your confirmed snippet.",
+  saveSnippetCreateFailed:
+    "Could not create a helper from this snippet. Try again.",
+  saveSnippetSwitchToExisting: "Use {name} instead",
   saveSnippetTopicLabel: "Title",
   saveSnippetTopicPlaceholder: "Give this material a short title",
   saveSnippetContentLabel: "Content",

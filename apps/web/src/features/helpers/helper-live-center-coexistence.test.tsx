@@ -20,7 +20,7 @@ import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { writeHelperSidebarGrouping } from "./helper-surface-lite";
+import { writeHelperSidebarGrouping } from "./profile";
 
 vi.mock("@/features/rooms/room-mention-notifications", () => ({
   useRoomMentionNotifications: () => {},

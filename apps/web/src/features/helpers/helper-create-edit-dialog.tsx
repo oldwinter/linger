@@ -1,8 +1,6 @@
 import {
   AlertCircleIcon,
-  ArrowDown01Icon,
   ArrowRight01Icon,
-  ComputerIcon,
   SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -15,67 +13,34 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useNavigate } from "react-router";
-import { chooseLocalAgentPlacement } from "@linger/service-kit/agent-defaults";
+import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { SelectItem } from "@/components/ui/select";
-import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
 import {
-  appNames,
-  runtimeStatusLabels,
-} from "@/features/local-computer/computer-readiness";
-import { ComputerSetupInstructions } from "@/features/local-computer/computer-setup-instructions";
-import { computerSetupMessages } from "@/features/local-computer/computer-setup.messages";
-import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
-import { DesktopComputerSetup } from "@/features/local-computer/desktop-computer-setup";
-import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
-import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
-import { LocalRuntimeInstallGuidance } from "@/features/local-computer/local-runtime-install-guidance";
-import { LocalRuntimeUpdateGuidance } from "@/features/local-computer/local-runtime-update-guidance";
-import {
-  classifyPiLocalModelsState,
-  piAuthRequiredStatusMessage,
-  PiRuntimeSetupGuidance,
-} from "@/features/local-computer/pi-runtime-setup-guidance";
-import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
-import { ServerConnection } from "@/features/local-computer/server-connection";
-import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
-import { createAgentMessages } from "@/features/rooms/create-agent.messages";
-import { formatRuntimeModel } from "@/features/rooms/members/runtime-model-label";
-import {
-  ChoiceLabel,
-  ComputerStatus,
-  hasMultipleLocalPiEngines,
-  localPiModelMap,
-  RuntimeModelOption,
-  RuntimeModelTriggerLabel,
-  SettingSelect,
-  StatusDot,
-} from "@/features/rooms/members/runtime-setting-rows";
-import {
-  normalizeLocalPiModel,
-  reasoningEffortLabel,
-} from "@/features/rooms/members/use-agent-model-selection";
+  LocalComputerPlacementSection,
+  useLocalComputerPlacement,
+} from "@/features/local-computer/local-computer-placement-section";
 import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
+import {
+  tenantAgentsQueryOptions,
+  tenantRoomsQueryOptions,
+} from "@/features/rooms/room-queries";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type {
-  TeamHubAgentReasoningEffort,
-  TeamHubLocalRuntimeType,
-  TeamHubRoutine,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { RichMessage, useT } from "@/i18n/use-translation";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  buildHelperDirectory,
   commitReuseExperienceHandoff,
   createHelperWithPlacement,
+  helperOverviewQueryOptions,
   previewHelperHandoff,
   updateHelperProfile,
 } from "./helper-contract";
@@ -92,8 +57,9 @@ import {
   HELPER_PURPOSE_META,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
-import { helperSurfaceMessages as sm } from "./helper-surface.messages";
+import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
+import { helperUiMsg as sm } from "./ui.messages";
 
 const PURPOSE_DIALOG_COPY = {
   goal: {
@@ -112,17 +78,6 @@ const PURPOSE_DIALOG_COPY = {
     followUpPlaceholder: m.followUpReferencePlaceholder,
   },
 } as const;
-
-const LOCAL_RUNTIME_LABELS: Record<TeamHubLocalRuntimeType, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  pi: "Pi",
-  antigravity: "Antigravity",
-  gemini: "Gemini CLI",
-  cursor: "Cursor CLI",
-  opencode: "OpenCode",
-  hermes: "Hermes",
-};
 
 export interface HelperEditTarget {
   readonly actorId: string;
@@ -204,6 +159,25 @@ export function HelperCreateEditDialog({
         : "",
   }));
 
+  // Hydrate authoritative routines in edit mode if the caller did not pass them
+  // (e.g., opened from the sidebar before entering the helper's room).
+  const editOverviewQuery = useQuery({
+    ...helperOverviewQueryOptions(client, tenantId, editTarget?.actorId ?? ""),
+    enabled:
+      isEdit &&
+      Boolean(editTarget?.actorId) &&
+      editTarget?.enabledRoutines === undefined &&
+      typeof client.api?.GET === "function",
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const resolvedEnabledRoutines = useMemo(() => {
+    const source =
+      editTarget?.enabledRoutines ?? editOverviewQuery.data?.routines ?? [];
+    return source.filter((item) => item.enabled);
+  }, [editOverviewQuery.data?.routines, editTarget?.enabledRoutines]);
+
   const reusePreviewQuery = useQuery({
     queryKey: [
       "teamhub",
@@ -248,128 +222,22 @@ export function HelperCreateEditDialog({
     }
     return list;
   }, [reusePreviewQuery.data?.candidate_items, reuseSource]);
+
   const [selectedExperiences, setSelectedExperiences] = useState<
     ReadonlySet<string>
   >(() => new Set());
   const [customExperience, setCustomExperience] = useState("");
 
-  // Purpose change confirmation step for Edit mode
+  // Purpose change confirmation step for Edit mode; defaults to pausing reminders
+  // whenever leaving Ongoing help so nothing keeps firing unexpectedly.
   const [confirmConversion, setConfirmConversion] = useState(false);
+  const [pauseRemindersOnConvert, setPauseRemindersOnConvert] = useState(true);
 
-  // Device / Runtime / Model placement (for Create & Reuse)
-  const [deviceSettingsOpen, setDeviceSettingsOpen] = useState(false);
-  const [computerId, setComputerId] = useState("");
-  const [runtimeType, setRuntimeType] = useState<TeamHubLocalRuntimeType>();
-  const [modelId, setModelId] = useState("");
-  const [effort, setEffort] = useState<TeamHubAgentReasoningEffort>();
-
-  const desktop = useDesktopComputer();
-  const desktopComputerId = desktop?.status?.computerId;
-
-  const computers = useQuery({
-    queryKey: localComputersQueryKey(tenantId),
-    queryFn: () => client.listTenantLocalComputers(tenantId),
+  const placementState = useLocalComputerPlacement({
+    client,
     enabled: needsPlacement,
-    retry: false,
-    staleTime: 0,
-    refetchOnMount: "always",
+    tenantId,
   });
-
-  const computerItems = useMemo(
-    () =>
-      (Array.isArray(computers.data?.items) ? computers.data.items : []).map(
-        (computer) => ({
-          ...computer,
-          workspace_grants: Array.isArray(computer.workspace_grants)
-            ? computer.workspace_grants
-            : [],
-          runtimes: (Array.isArray(computer.runtimes)
-            ? computer.runtimes
-            : []
-          ).map((runtime) => ({
-            ...runtime,
-            models: Array.isArray(runtime.models) ? runtime.models : [],
-          })),
-        }),
-      ),
-    [computers.data?.items],
-  );
-
-  const placement = useMemo(
-    () =>
-      chooseLocalAgentPlacement(
-        computers.isFetchedAfterMount && !computers.error ? computerItems : [],
-        {
-          computerId,
-          preferredComputerId: desktopComputerId,
-          runtimeType,
-          modelId,
-          effort,
-        },
-      ),
-    [
-      computerId,
-      computerItems,
-      computers.error,
-      computers.isFetchedAfterMount,
-      desktopComputerId,
-      effort,
-      modelId,
-      runtimeType,
-    ],
-  );
-
-  const selectableComputers = placement.computers;
-  const selectedComputer = placement.computer;
-  const selectedRuntime = placement.runtime;
-  const modelOptions = placement.models;
-  const selectedModel = placement.model;
-  const selectedEffort = placement.effort;
-  const selectedGrants = Array.isArray(selectedComputer?.workspace_grants)
-    ? selectedComputer.workspace_grants
-    : [];
-  const selectedRuntimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
-    : [];
-  const allowedEfforts = selectedModel?.allowed_reasoning_effort ?? [];
-  const placementPending =
-    needsPlacement &&
-    (computers.isPending ||
-      (!computers.isFetchedAfterMount && computers.isFetching));
-  const placementReady =
-    !needsPlacement ||
-    Boolean(
-      selectedComputer && selectedRuntime && selectedModel && selectedGrants[0],
-    );
-  const setupNeeded =
-    needsPlacement &&
-    !placementPending &&
-    !computers.error &&
-    !selectableComputers.length;
-  const loginRuntime =
-    selectedRuntime?.status === "authentication_required"
-      ? selectedRuntime
-      : undefined;
-  const piModelsComputerId = selectedComputer?.computer_id ?? "";
-  const localModels = useQuery({
-    ...localModelsQueryOptions(client, tenantId, piModelsComputerId),
-    enabled: Boolean(
-      needsPlacement &&
-      piModelsComputerId &&
-      (selectedRuntime?.type === "pi" ||
-        selectedRuntimes.some(
-          (runtime) =>
-            runtime.type === "pi" &&
-            runtime.status === "authentication_required",
-        )),
-    ),
-  });
-  const piModelsState = classifyPiLocalModelsState(localModels.data);
-  const localPiModels =
-    selectedRuntime?.type === "pi"
-      ? localPiModelMap(localModels.data)
-      : undefined;
-  const showStandardEngine = hasMultipleLocalPiEngines(localPiModels);
 
   useEffect(() => {
     if (!isEdit) {
@@ -377,10 +245,45 @@ export function HelperCreateEditDialog({
     }
   }, [isEdit]);
 
+  const shouldFetchDirectory =
+    mode === "create" &&
+    existingHelpers.length === 0 &&
+    typeof client.api?.GET === "function";
+  const directoryAgentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled: shouldFetchDirectory,
+    retry: false,
+  });
+  const directoryRoomsQuery = useQuery({
+    ...tenantRoomsQueryOptions(client, tenantId),
+    enabled: shouldFetchDirectory,
+    retry: false,
+  });
+  const resolvedExistingHelpers = useMemo(() => {
+    if (existingHelpers.length > 0) return existingHelpers;
+    return buildHelperDirectory({
+      agents: directoryAgentsQuery.data?.items ?? [],
+      rooms: directoryRoomsQuery.data?.items ?? [],
+    });
+  }, [
+    directoryAgentsQuery.data?.items,
+    directoryRoomsQuery.data?.items,
+    existingHelpers,
+  ]);
+
   const similarHelpers = useMemo(
     () =>
-      mode === "create" ? findSimilarHelpers(intent, existingHelpers, 2) : [],
-    [existingHelpers, intent, mode],
+      mode === "create"
+        ? findSimilarHelpers(intent, resolvedExistingHelpers, 2)
+        : [],
+    [intent, mode, resolvedExistingHelpers],
+  );
+
+  const leavingOngoing = Boolean(
+    isEdit &&
+    editTarget &&
+    editTarget.purpose === "ongoing" &&
+    purpose !== "ongoing",
   );
 
   const conversionImpact = useMemo(() => {
@@ -388,15 +291,21 @@ export function HelperCreateEditDialog({
     if (editTarget.purpose === purpose) return null;
     return computePurposeChangeImpact({
       currentPurpose: editTarget.purpose,
-      enabledRoutinesCount: (editTarget.enabledRoutines ?? []).filter(
-        (item) => item.enabled,
-      ).length,
+      enabledRoutinesCount: resolvedEnabledRoutines.length,
       isWorking: Boolean(editTarget.isWorking),
       nextPurpose: purpose,
     });
-  }, [editTarget, isEdit, purpose]);
+  }, [editTarget, isEdit, purpose, resolvedEnabledRoutines.length]);
 
   const currentExpectation = expectationsByPurpose[purpose] ?? "";
+  const cadenceChangedWithRoutines = Boolean(
+    isEdit &&
+    editTarget &&
+    editTarget.purpose === "ongoing" &&
+    purpose === "ongoing" &&
+    (editTarget.expectation ?? "").trim() !== currentExpectation.trim() &&
+    resolvedEnabledRoutines.length > 0,
+  );
 
   const confirmedReuseExperiences = useMemo(() => {
     const entries = [...selectedExperiences];
@@ -409,14 +318,13 @@ export function HelperCreateEditDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       if (isEdit && editTarget) {
-        const pausedOnPurposeChange = Boolean(
-          conversionImpact?.willPauseRoutines,
-        );
-        const shouldPauseScheduleChange =
-          !pausedOnPurposeChange &&
-          editTarget.purpose === "ongoing" &&
-          purpose === "ongoing" &&
-          (editTarget.expectation ?? "").trim() !== currentExpectation.trim();
+        // Leaving Ongoing help defaults to pausing reminders (`true`) unless the
+        // user explicitly unchecks it while switching to a non-reference purpose.
+        const shouldPauseOnPurposeChange = leavingOngoing
+          ? purpose === "reference"
+            ? true
+            : pauseRemindersOnConvert
+          : undefined;
         await updateHelperProfile(client, queryClient, {
           agentId: editTarget.actorId,
           description: intent.trim(),
@@ -424,33 +332,20 @@ export function HelperCreateEditDialog({
           expectation: currentExpectation.trim(),
           expectedConfigurationRevision: editTarget.configurationRevision,
           name: name.trim(),
-          pauseEnabledRoutines: shouldPauseScheduleChange
-            ? editTarget.enabledRoutines
+          pauseEnabledRoutines: cadenceChangedWithRoutines
+            ? resolvedEnabledRoutines
             : undefined,
-          pauseRoutinesOnPurposeChange: pausedOnPurposeChange,
+          pauseRoutinesOnPurposeChange: shouldPauseOnPurposeChange,
           purpose,
           tenantId,
         });
         return { actorId: editTarget.actorId, roomId: undefined };
       }
 
-      const firstGrant = selectedGrants[0];
-      if (
-        !selectedComputer ||
-        !selectedRuntime ||
-        !selectedModel ||
-        !firstGrant
-      ) {
+      const placementInput = placementState.resolvedPlacement;
+      if (!placementInput) {
         throw new Error(t(m.deviceSetupNeeded));
       }
-
-      const placementInput = {
-        computerId: selectedComputer.computer_id,
-        model: selectedModel.id,
-        reasoningEffort: selectedEffort,
-        runtimeType: selectedRuntime.type,
-        workspaceGrantId: firstGrant.grant_id,
-      };
 
       if (isReuse && reuseSource) {
         const reuseDraft = buildReuseExperienceDraft({
@@ -543,7 +438,12 @@ export function HelperCreateEditDialog({
     event.preventDefault();
     if (!canSubmit || mutation.isPending) return;
     if (isEdit && editTarget?.isWorking) return;
-    if (isEdit && conversionImpact && !confirmConversion) {
+    if (
+      isEdit &&
+      (conversionImpact || cadenceChangedWithRoutines) &&
+      !confirmConversion
+    ) {
+      setPauseRemindersOnConvert(true);
       setConfirmConversion(true);
       return;
     }
@@ -553,7 +453,7 @@ export function HelperCreateEditDialog({
   const canSubmit =
     name.trim().length > 0 &&
     intent.trim().length > 0 &&
-    placementReady &&
+    placementState.placementReady &&
     !(isEdit && editTarget?.isWorking) &&
     (!isReuse || confirmedReuseExperiences.length > 0);
 
@@ -569,22 +469,26 @@ export function HelperCreateEditDialog({
       ? t(m.reuseHelperTitle)
       : t(sm.createHelperTitle);
 
-  const modelsLink = (text: string) => (
-    <Link
-      className="whitespace-nowrap font-medium text-foreground underline underline-offset-2"
-      onClick={onClose}
-      to={`/t/${encodeURIComponent(tenantId)}/settings/models?computer=${encodeURIComponent(piModelsComputerId)}`}
-    >
-      {text}
-    </Link>
-  );
-
-  // Purpose conversion confirmation step inside Edit mode
-  if (confirmConversion && isEdit && editTarget && conversionImpact) {
+  // Purpose / schedule conversion confirmation step inside Edit mode
+  if (
+    confirmConversion &&
+    isEdit &&
+    editTarget &&
+    (conversionImpact || cadenceChangedWithRoutines)
+  ) {
     const fromLabel = editTarget.purpose
       ? t(HELPER_PURPOSE_META[editTarget.purpose].label)
       : t(sm.purposeUnclassified);
     const toLabel = t(HELPER_PURPOSE_META[purpose].label);
+    const showPauseToggle =
+      leavingOngoing &&
+      resolvedEnabledRoutines.length > 0 &&
+      purpose !== "reference";
+    const willPauseReminders = Boolean(
+      conversionImpact?.willPauseRoutines ||
+      cadenceChangedWithRoutines ||
+      (leavingOngoing && pauseRemindersOnConvert),
+    );
     return (
       <ModalDialog
         onClose={() => {
@@ -613,7 +517,10 @@ export function HelperCreateEditDialog({
           </>
         }
       >
-        <div className="space-y-3 px-5 py-4 text-sm text-app-body">
+        <div
+          className="space-y-3 px-5 py-4 text-sm text-app-body"
+          data-testid="helper-convert-confirm-dialog"
+        >
           <p>
             {t(m.convertPurposeBody, {
               from: fromLabel,
@@ -621,9 +528,34 @@ export function HelperCreateEditDialog({
               to: toLabel,
             })}
           </p>
-          <div className="space-y-1.5 rounded-xl border border-border bg-muted/45 px-3.5 py-3 text-xs leading-5 text-app-muted">
+          <div className="space-y-2 rounded-xl border border-border bg-muted/45 px-3.5 py-3 text-xs leading-5 text-app-muted">
             <p>{t(m.convertPurposeNoteKeep)}</p>
-            {conversionImpact.willPauseRoutines ? (
+            {showPauseToggle ? (
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-foreground"
+                htmlFor={`${formId}-pause-reminders`}
+              >
+                <input
+                  checked={pauseRemindersOnConvert}
+                  className="mt-0.5 size-4 shrink-0 accent-primary"
+                  data-testid="helper-convert-pause-reminders-checkbox"
+                  id={`${formId}-pause-reminders`}
+                  onChange={(event) =>
+                    setPauseRemindersOnConvert(event.target.checked)
+                  }
+                  type="checkbox"
+                />
+                <span className="min-w-0 flex-1 font-medium">
+                  {t(m.convertPurposePauseToggleLabel, {
+                    count: resolvedEnabledRoutines.length,
+                  })}
+                  <span className="mt-0.5 block text-2xs font-normal text-app-muted">
+                    {t(m.convertPurposePauseDefaultHint)}
+                  </span>
+                </span>
+              </label>
+            ) : null}
+            {willPauseReminders ? (
               <p className="font-medium text-(--app-status-warning-text)">
                 {t(m.convertPurposeNotePauseReminders)}
               </p>
@@ -640,9 +572,6 @@ export function HelperCreateEditDialog({
   }
 
   const purposeMeta = PURPOSE_DIALOG_COPY[purpose];
-  const formattedModelLabel = selectedModel
-    ? formatRuntimeModel(selectedModel, t).name
-    : "";
 
   return (
     <ModalDialog
@@ -773,7 +702,7 @@ export function HelperCreateEditDialog({
                   {t(m.reuseCustomEntryLabel)}
                 </span>
                 <input
-                  className="w-full rounded-lg border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={HELPER_INPUT_CLASS}
                   maxLength={200}
                   onChange={(event) => setCustomExperience(event.target.value)}
                   placeholder={t(m.reuseCustomEntryPlaceholder)}
@@ -790,7 +719,7 @@ export function HelperCreateEditDialog({
             {t(m.intentLabel)}
           </span>
           <textarea
-            className="w-full resize-none rounded-xl border border-input bg-card px-3 py-2.5 text-sm leading-6 text-foreground placeholder:text-app-placeholder transition-colors hover:border-border-hover focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={HELPER_TEXTAREA_CLASS}
             maxLength={240}
             onChange={(event) => handleIntentChange(event.target.value)}
             placeholder={t(m.intentPlaceholder)}
@@ -864,7 +793,7 @@ export function HelperCreateEditDialog({
             {t(purposeMeta.followUpLabel)}
           </span>
           <input
-            className="w-full rounded-xl border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder transition-colors hover:border-border-hover focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={HELPER_INPUT_CLASS}
             maxLength={140}
             onChange={(event) =>
               setExpectationsByPurpose((current) => ({
@@ -883,7 +812,7 @@ export function HelperCreateEditDialog({
             {t(m.nicknameLabel)}
           </span>
           <input
-            className="w-full rounded-xl border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder transition-colors hover:border-border-hover focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={HELPER_INPUT_CLASS}
             maxLength={40}
             onChange={(event) => {
               setName(event.target.value);
@@ -927,293 +856,17 @@ export function HelperCreateEditDialog({
         ) : null}
 
         {needsPlacement ? (
-          <section className="rounded-xl border border-border bg-muted/30">
-            {placementPending ? (
-              <div className="flex items-center gap-2 px-3.5 py-2.5 text-xs text-app-muted">
-                <Spinner size={13} />
-                <span>{t(commonMessages.loading)}</span>
-              </div>
-            ) : computers.error ? (
-              <div
-                className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs text-app-danger"
-                role="alert"
-              >
-                <span>{t(createAgentMessages.computersUnavailable)}</span>
-                <Button
-                  onClick={() => void computers.refetch()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {t(createAgentMessages.retry)}
-                </Button>
-              </div>
-            ) : setupNeeded ? (
-              <div className="space-y-3 px-3.5 py-3">
-                {desktop ? (
-                  <DesktopComputerSetup desktop={desktop} />
-                ) : (
-                  <>
-                    <ComputerSetupInstructions
-                      connected={false}
-                      waitingForNewComputer={false}
-                    />
-                    <ServerConnection tenantId={tenantId} />
-                  </>
-                )}
-              </div>
-            ) : (
-              <div>
-                <button
-                  aria-expanded={deviceSettingsOpen || !placementReady}
-                  className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-xs text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => setDeviceSettingsOpen((current) => !current)}
-                  type="button"
-                >
-                  <Icon className="shrink-0" icon={ComputerIcon} size={14} />
-                  <span className="min-w-0 flex-1 truncate">
-                    {selectedComputer && selectedModel
-                      ? t(m.deviceSummaryLabel, {
-                          computer: selectedComputer.display_name,
-                          model: formattedModelLabel,
-                        })
-                      : t(m.deviceSetupNeeded)}
-                  </span>
-                  <span className="shrink-0 text-2xs font-medium text-foreground">
-                    {t(
-                      deviceSettingsOpen || !placementReady
-                        ? m.deviceSummaryHide
-                        : m.deviceSummaryConfigure,
-                    )}
-                  </span>
-                  <Icon
-                    className={cn(
-                      "shrink-0 transition-transform",
-                      deviceSettingsOpen || !placementReady ? "rotate-180" : "",
-                    )}
-                    icon={ArrowDown01Icon}
-                    size={13}
-                  />
-                </button>
-                {deviceSettingsOpen || !placementReady ? (
-                  <div className="space-y-1 border-t border-border px-2 pb-2.5 pt-1.5">
-                    <SettingSelect
-                      aria-label={t(createAgentMessages.computer)}
-                      label={t(createAgentMessages.computer)}
-                      onValueChange={(value) => {
-                        setComputerId(value);
-                        setRuntimeType(undefined);
-                        setModelId("");
-                        setEffort(undefined);
-                      }}
-                      placeholder={t(createAgentMessages.selectComputer)}
-                      value={selectedComputer?.computer_id ?? ""}
-                    >
-                      {selectableComputers.map((computer) => (
-                        <SelectItem
-                          key={computer.computer_id}
-                          triggerLabel={
-                            <ChoiceLabel
-                              name={computer.display_name}
-                              status={<ComputerStatus computer={computer} />}
-                            />
-                          }
-                          value={computer.computer_id}
-                        >
-                          <ChoiceLabel
-                            name={computer.display_name}
-                            status={
-                              <ComputerStatus computer={computer} labelled />
-                            }
-                          />
-                        </SelectItem>
-                      ))}
-                    </SettingSelect>
-                    {selectedComputer ? (
-                      <>
-                        <SettingSelect
-                          aria-label={t(createAgentMessages.runtime)}
-                          disabled={!selectedRuntimes.length}
-                          label={t(createAgentMessages.runtime)}
-                          onValueChange={(value) => {
-                            setRuntimeType(value as TeamHubLocalRuntimeType);
-                            setModelId("");
-                            setEffort(undefined);
-                          }}
-                          placeholder={t(createAgentMessages.noRuntimes)}
-                          value={selectedRuntime?.type ?? ""}
-                        >
-                          {selectedRuntimes.map((runtime) => (
-                            <SelectItem
-                              key={runtime.type}
-                              triggerLabel={
-                                <ChoiceLabel
-                                  leading={<RuntimeLogo type={runtime.type} />}
-                                  name={LOCAL_RUNTIME_LABELS[runtime.type]}
-                                />
-                              }
-                              value={runtime.type}
-                            >
-                              <ChoiceLabel
-                                leading={<RuntimeLogo type={runtime.type} />}
-                                name={LOCAL_RUNTIME_LABELS[runtime.type]}
-                                status={
-                                  <>
-                                    <StatusDot
-                                      tone={
-                                        runtime.status === "ready"
-                                          ? "ok"
-                                          : "warn"
-                                      }
-                                    />
-                                    {t(
-                                      runtime.type === "pi" &&
-                                        runtime.status ===
-                                          "authentication_required"
-                                        ? piAuthRequiredStatusMessage(
-                                            piModelsState,
-                                          )
-                                        : runtimeStatusLabels[runtime.status],
-                                    )}
-                                  </>
-                                }
-                              />
-                            </SelectItem>
-                          ))}
-                        </SettingSelect>
-                        <SettingSelect
-                          aria-label={t(createAgentMessages.model)}
-                          disabled={!modelOptions.length}
-                          label={t(createAgentMessages.model)}
-                          onValueChange={(value) => {
-                            setModelId(value);
-                            setEffort(undefined);
-                          }}
-                          placeholder={t(createAgentMessages.noModels)}
-                          popupClassName="runtime-model-select-popup"
-                          value={selectedModel?.id ?? ""}
-                        >
-                          {modelOptions.map((model) => {
-                            const formatted = formatRuntimeModel(model, t);
-                            const localModel = localPiModels?.get(
-                              normalizeLocalPiModel(model.id),
-                            );
-                            return (
-                              <SelectItem
-                                key={model.id}
-                                triggerLabel={
-                                  <RuntimeModelTriggerLabel
-                                    formatted={formatted}
-                                    localModel={localModel}
-                                    showStandardEngine={showStandardEngine}
-                                  />
-                                }
-                                value={model.id}
-                              >
-                                <RuntimeModelOption
-                                  formatted={formatted}
-                                  localModel={localModel}
-                                  selected={model.id === selectedModel?.id}
-                                  showStandardEngine={showStandardEngine}
-                                />
-                              </SelectItem>
-                            );
-                          })}
-                        </SettingSelect>
-                        {allowedEfforts.length > 0 ? (
-                          <SettingSelect
-                            aria-label={t(createAgentMessages.thinkingEffort)}
-                            label={t(createAgentMessages.thinkingEffort)}
-                            onValueChange={(value) => setEffort(value)}
-                            placeholder={t(
-                              createAgentMessages.effortNotSupported,
-                            )}
-                            value={selectedEffort ?? ""}
-                          >
-                            {allowedEfforts.map((value) => (
-                              <SelectItem key={value} value={value}>
-                                {reasoningEffortLabel(value, t)}
-                              </SelectItem>
-                            ))}
-                          </SettingSelect>
-                        ) : null}
-                        {!selectedModel && !loginRuntime ? (
-                          <div className="px-2 pt-1">
-                            {selectedRuntime?.status === "incompatible" ? (
-                              <LocalRuntimeUpdateGuidance
-                                computerName={selectedComputer.display_name}
-                                diagnosticMessage={selectedRuntime.message}
-                                platform={selectedComputer.platform}
-                                runtimeType={selectedRuntime.type}
-                              />
-                            ) : selectedRuntime?.status === "not_installed" ? (
-                              <LocalRuntimeInstallGuidance
-                                computerName={selectedComputer.display_name}
-                                platform={selectedComputer.platform}
-                                runtimeTypes={[selectedRuntime.type]}
-                              />
-                            ) : selectedRuntime?.type === "pi" ? (
-                              <p
-                                className="text-xs text-muted-foreground"
-                                role="status"
-                              >
-                                <RichMessage
-                                  message={createAgentMessages.downloadModel}
-                                  tags={{ link: modelsLink }}
-                                />
-                              </p>
-                            ) : selectedRuntime?.status === "error" ? (
-                              <p
-                                className="text-xs text-(--app-status-warning-text)"
-                                role="alert"
-                              >
-                                {t(
-                                  computerSetupMessages.runtimeCheckFailedTitle,
-                                  {
-                                    app: appNames[selectedRuntime.type],
-                                  },
-                                )}
-                              </p>
-                            ) : (
-                              <p
-                                className="text-xs text-app-muted"
-                                role="status"
-                              >
-                                {t(createAgentMessages.noRuntimeModels)}
-                              </p>
-                            )}
-                          </div>
-                        ) : null}
-                        {loginRuntime ? (
-                          <div className="px-2 pt-1">
-                            {loginRuntime.type === "pi" ? (
-                              <PiRuntimeSetupGuidance
-                                computerName={selectedComputer.display_name}
-                                isLoadingModels={localModels.isLoading}
-                                modelsLink={modelsLink}
-                                state={piModelsState}
-                              />
-                            ) : (
-                              <div
-                                className="text-xs text-app-muted"
-                                role="status"
-                              >
-                                <LocalRuntimeAuthenticationGuidance
-                                  computer={selectedComputer}
-                                  computerName={selectedComputer.display_name}
-                                  runtimeType={loginRuntime.type}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        ) : null}
-                      </>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            )}
-          </section>
+          <LocalComputerPlacementSection
+            hideLabel={t(m.deviceSummaryHide)}
+            onNavigateAway={onClose}
+            setupNeededLabel={t(m.deviceSetupNeeded)}
+            showLabel={t(m.deviceSummaryConfigure)}
+            state={placementState}
+            summaryLabel={(computer, model) =>
+              t(m.deviceSummaryLabel, { computer, model })
+            }
+            tenantId={tenantId}
+          />
         ) : null}
 
         {errorMessage ? (

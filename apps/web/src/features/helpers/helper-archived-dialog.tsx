@@ -27,8 +27,8 @@ import {
   HELPER_PURPOSE_META,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
-import { helperChatMessages as cm } from "./helper-chat.messages";
-import { helperSurfaceMessages as sm } from "./helper-surface.messages";
+import { helperChatMsg as cm } from "./chat.messages";
+import { helperUiMsg as sm } from "./ui.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface ArchivedHelperListEntry {

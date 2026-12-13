@@ -121,7 +121,7 @@ import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { showToast } from "@/components/ui/toast-store";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 
@@ -670,7 +670,7 @@ function RoomShellContent({
     onSuccess: (_data, target) => {
       if (target.isArchivedAgent) {
         showToast({
-          message: t(helpersMessages.restoreSuccess, { name: target.name }),
+          message: t(helperUiMsg.restoreSuccess, { name: target.name }),
           tone: "success",
         });
       }

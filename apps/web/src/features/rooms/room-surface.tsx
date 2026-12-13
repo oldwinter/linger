@@ -17,7 +17,6 @@ import {
   Search01Icon,
   Share08Icon,
   SidebarRightIcon,
-  SparklesIcon,
   StopIcon,
   UserGroupIcon,
   WorkflowSquare01Icon,
@@ -25,8 +24,6 @@ import {
 import {
   lazy,
   Suspense,
-  type CSSProperties,
-  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -46,14 +43,13 @@ import {
   useSearchParams,
 } from "react-router";
 
+import type { HelperPurpose } from "@/features/helpers/profile";
 import {
-  buildHelperDirectory,
-  resolveHelperProfileFromAgent,
-  type HelperPurpose,
-} from "@/features/helpers/helper-surface-lite";
-import { helperChatMessages } from "@/features/helpers/helper-chat.messages";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
-import type { HelperSnippetDraft } from "@/features/helpers/helper-snippet-saver";
+  buildRoomHeaderHelperActions,
+  RoomHelperSnippetDialogSlot,
+  RoomHelperWorkspaceSlot,
+  useRoomHelperSurface,
+} from "@/features/helpers/room-helper-host";
 import { RecentChats } from "./interface-mode/mode-controls";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
@@ -76,7 +72,6 @@ import type {
   TeamHubActor,
   TeamHubMessage,
   TeamHubRoom,
-  TeamHubRoomListItem,
   TeamHubRoomMember,
   TeamHubRoomPage,
   TeamHubTenantAgent,
@@ -84,10 +79,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import {
-  roomOffersVoiceMaterials,
-  VoiceMaterialsProvider,
-} from "./chat/voice-mode/voice-materials-context";
-import { useOptionalVoiceModeSession } from "./chat/voice-mode/voice-mode-session";
+  RoomCollaborationScope,
+  RoomPanelSidebarFallback,
+} from "./room-surface-slots";
 import { RoomRealtimeSync } from "./chat/room-realtime-sync";
 import { PinnedMessagesControl } from "./chat/message-pins/pinned-messages-control";
 import { handOffPath } from "./hand-off";
@@ -134,10 +128,7 @@ import {
   readAgentTaskSidebarPinned,
   writeAgentTaskSidebarPinned,
 } from "./task-sidebar/agent-task-sidebar/agent-task-sidebar-storage";
-import {
-  PANEL_SIDEBAR_OVERLAY_BREAKPOINT,
-  readPanelSidebarWidth,
-} from "./task-sidebar/panel-width";
+import { PANEL_SIDEBAR_OVERLAY_BREAKPOINT } from "./task-sidebar/panel-width";
 import { AuthenticatedRouteLoading } from "./route-loading-surface";
 import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
@@ -195,14 +186,6 @@ const LazyAnotherMeBackgroundFailureBanner = lazy(async () => ({
   default: (await import("./chat/another-me-background-failure-banner"))
     .AnotherMeBackgroundFailureBanner,
 }));
-const LazyHelperRoomWorkspace = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-room-workspace"))
-    .HelperRoomWorkspace,
-}));
-const LazyHelperSaveSnippetDialog = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-snippet-saver"))
-    .HelperSaveSnippetDialog,
-}));
 
 function RoomPanelSidebar(
   props: Parameters<
@@ -228,7 +211,6 @@ export { LazyRoomChat, preloadRoomChat } from "./room-chat-loader";
 const EMPTY_ACTORS: TeamHubActor[] = [];
 const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
 const EMPTY_AVAILABILITY: TeamHubTenantAgentAvailabilitySnapshot[] = [];
-const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
 
 export function RoomSurface() {
   const queryClient = useQueryClient();
@@ -399,12 +381,6 @@ function RoomSurfaceContent({
   const availabilityItems =
     tenantAgentAvailability?.items ?? EMPTY_AVAILABILITY;
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [helperEditOpen, setHelperEditOpen] = useState(false);
-  const [helperArchiveOpen, setHelperArchiveOpen] = useState(false);
-  const [helperRestoreOpen, setHelperRestoreOpen] = useState(false);
-  const [snippetDraft, setSnippetDraft] = useState<HelperSnippetDraft | null>(
-    null,
-  );
   const [panelLoadingRevealed, setPanelLoadingRevealed] = useState(false);
   const revealPanelLoading = useCallback(
     () => setPanelLoadingRevealed(true),
@@ -447,60 +423,14 @@ function RoomSurfaceContent({
   const directAgent = isDirectRoom
     ? tenantAgentItems.find((agent) => agent.actor.id === room.direct_peer?.id)
     : undefined;
-  const cachedRooms =
-    queryClient.getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
-      ?.items ?? EMPTY_ROOMS;
-  const directHelperProfile = useMemo(
-    () =>
-      isMainDirectRoom && directAgent && directAgent.agent_type !== "anotherme"
-        ? resolveHelperProfileFromAgent({
-            agent: directAgent,
-            currentActorId,
-            directRoom: {
-              ...room,
-              latest_room_seq: 0,
-              read_through_room_seq: 0,
-              unread_mention_count: 0,
-              unread_message_count: 0,
-            },
-          })
-        : undefined,
-    [currentActorId, directAgent, isMainDirectRoom, room],
-  );
-  const helperDirectory = useMemo(
-    () =>
-      snippetDraft
-        ? buildHelperDirectory({
-            agents: tenantAgentItems,
-            currentActorId,
-            rooms: cachedRooms,
-          })
-        : [],
-    [cachedRooms, currentActorId, snippetDraft, tenantAgentItems],
-  );
-  const isHelperArchived = Boolean(
-    isMainDirectRoom &&
-    room.direct_peer_archived &&
-    room.direct_peer?.kind === "agent",
-  );
-  const directHelperActorId =
-    directAgent?.agent_type !== "anotherme"
-      ? (directAgent?.actor.id ??
-        (isHelperArchived ? room.direct_peer?.id : undefined))
-      : undefined;
-  const mountHelperWorkspace = Boolean(
-    isMainDirectRoom &&
-    directHelperActorId &&
-    (isHelperArchived ||
-      directHelperProfile?.purpose ||
-      directHelperProfile?.archived ||
-      helperEditOpen ||
-      helperArchiveOpen ||
-      helperRestoreOpen),
-  );
-  const handleSaveHelperSnippet = useCallback((draft: HelperSnippetDraft) => {
-    setSnippetDraft(draft);
-  }, []);
+  const helperSurface = useRoomHelperSurface({
+    currentActorId,
+    directAgent,
+    isMainDirectRoom,
+    room,
+    tenantAgentItems,
+    tenantId,
+  });
   const directAgentSnapshot = directAgent
     ? availabilityItems.find(
         (snapshot) => snapshot.actor_id === directAgent.actor.id,
@@ -894,11 +824,14 @@ function RoomSurfaceContent({
       ...(isMainDirectRoom && canCreateSideChat
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
-      ...(isHelperArchived
-        ? { onRequestRestoreHelper: () => setHelperRestoreOpen(true) }
+      ...(helperSurface.isHelperArchived
+        ? {
+            onRequestRestoreHelper: () =>
+              helperSurface.setHelperRestoreOpen(true),
+          }
         : {}),
       ...(!room.archived_at && !room.direct_peer_archived
-        ? { onSaveHelperSnippet: handleSaveHelperSnippet }
+        ? { onSaveHelperSnippet: helperSurface.handleSaveHelperSnippet }
         : {}),
       ...(canOpenBtwCabin
         ? {
@@ -916,9 +849,8 @@ function RoomSurfaceContent({
       canOpenBtwCabin,
       focusMessageId,
       handleForkToSideChat,
-      handleSaveHelperSnippet,
+      helperSurface,
       insertComposerDraft,
-      isHelperArchived,
       isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
@@ -977,19 +909,22 @@ function RoomSurfaceContent({
                 directAgentAvailability={directAgentAvailability}
                 directAgentComputer={directAgentComputer}
                 helperCanArchive={Boolean(
-                  directHelperProfile?.canArchive || isHelperArchived,
+                  helperSurface.directHelperProfile?.canArchive ||
+                  helperSurface.isHelperArchived,
                 )}
-                helperCanEdit={Boolean(directHelperProfile?.canEdit)}
-                helperPurpose={directHelperProfile?.purpose}
+                helperCanEdit={Boolean(
+                  helperSurface.directHelperProfile?.canEdit,
+                )}
+                helperPurpose={helperSurface.directHelperProfile?.purpose}
                 initialRoomSeq={initialRoomSeq}
                 pendingBootstrap={pendingBootstrap}
                 isChatView={isChatView}
                 members={members.items}
                 onAppliedRoomSeq={setLastAppliedRoomSeq}
-                onArchiveHelper={() => setHelperArchiveOpen(true)}
-                onEditHelper={() => setHelperEditOpen(true)}
+                onArchiveHelper={() => helperSurface.setHelperArchiveOpen(true)}
+                onEditHelper={() => helperSurface.setHelperEditOpen(true)}
                 onOpenSearch={shell?.openRoomSearch}
-                onRestoreHelper={() => setHelperRestoreOpen(true)}
+                onRestoreHelper={() => helperSurface.setHelperRestoreOpen(true)}
                 onMessageCreated={openDeliveredMessageFile}
                 onTeamMdPublished={() => {
                   if (!mode?.simple) openCollaboration();
@@ -1044,35 +979,23 @@ function RoomSurfaceContent({
                 />
               ) : null}
 
-              {mountHelperWorkspace && directHelperActorId ? (
-                <Suspense fallback={null}>
-                  <LazyHelperRoomWorkspace
-                    accountId={identity.account.id}
-                    agentActorId={directHelperActorId}
-                    archiveOpen={helperArchiveOpen}
-                    currentActorId={currentActorId}
-                    directAgent={directAgent}
-                    editOpen={helperEditOpen}
-                    isRunning={runningRoomIds.includes(roomId)}
-                    onCloseArchive={() => setHelperArchiveOpen(false)}
-                    onCloseEdit={() => setHelperEditOpen(false)}
-                    onCloseRestore={() => setHelperRestoreOpen(false)}
-                    onOpenRestore={() => setHelperRestoreOpen(true)}
-                    onOpenRoutines={() =>
-                      openPanelTabFromRoom({
-                        kind: "routines",
-                        title: PANEL_COLLECTION_TAB_TITLES.routines,
-                      })
-                    }
-                    onOpenTaskPanel={toggleTaskPanel}
-                    restoreOpen={helperRestoreOpen}
-                    room={presentationRoom}
-                    rooms={cachedRooms}
-                    tenantAgents={tenantAgentItems}
-                    tenantId={tenantId}
-                  />
-                </Suspense>
-              ) : null}
+              <RoomHelperWorkspaceSlot
+                accountId={identity.account.id}
+                currentActorId={currentActorId}
+                directAgent={directAgent}
+                isRunning={runningRoomIds.includes(roomId)}
+                onOpenRoutines={() =>
+                  openPanelTabFromRoom({
+                    kind: "routines",
+                    title: PANEL_COLLECTION_TAB_TITLES.routines,
+                  })
+                }
+                onOpenTaskPanel={toggleTaskPanel}
+                room={presentationRoom}
+                state={helperSurface}
+                tenantAgentItems={tenantAgentItems}
+                tenantId={tenantId}
+              />
 
               {/* A layout-neutral wrapper; the desktop app draws it as a card. */}
               <div className="room-surface-card flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1172,63 +1095,15 @@ function RoomSurfaceContent({
                 />
               </Suspense>
             ) : null}
-            {snippetDraft ? (
-              <Suspense fallback={null}>
-                <LazyHelperSaveSnippetDialog
-                  defaultTargetActorId={
-                    directAgent?.agent_type !== "anotherme"
-                      ? directAgent?.actor.id
-                      : undefined
-                  }
-                  draft={snippetDraft}
-                  helpers={helperDirectory}
-                  onClose={() => setSnippetDraft(null)}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            ) : null}
+            <RoomHelperSnippetDialogSlot
+              directAgent={directAgent}
+              state={helperSurface}
+              tenantId={tenantId}
+            />
           </div>
         </div>
       </RoomCollaborationScope>
     </RoomChromeProvider>
-  );
-}
-
-/** Chat and its kept-alive panels share one account/Room-scoped collaboration state. */
-function RoomCollaborationScope({
-  accountId,
-  room,
-  tenantId,
-  voiceEnabled,
-  children,
-}: {
-  accountId: string;
-  room: TeamHubRoom;
-  tenantId: string;
-  voiceEnabled: boolean;
-  children: ReactNode;
-}) {
-  const voice = useOptionalVoiceModeSession();
-  const voiceRoomId = voice?.session?.target.roomId;
-  // While Voice Mode runs for another Room, Message text selected here is
-  // collected for that Room's next turn.
-  const remote =
-    voiceRoomId !== undefined &&
-    voiceRoomId !== room.id &&
-    voice?.session?.target.tenantId === tenantId;
-  const targetRoomId = remote ? voiceRoomId : room.id;
-  const scope = useMemo(
-    () => ({ accountId, roomId: targetRoomId, tenantId }),
-    [accountId, targetRoomId, tenantId],
-  );
-  return (
-    <VoiceMaterialsProvider
-      scope={scope}
-      enabled={voiceEnabled && (remote || roomOffersVoiceMaterials(room))}
-      remote={remote}
-    >
-      {children}
-    </VoiceMaterialsProvider>
   );
 }
 
@@ -1257,57 +1132,6 @@ function roomProfileSearchParams(current: URLSearchParams, actorId?: string) {
     next.delete("profile");
   }
   return next;
-}
-
-function RoomPanelSidebarFallback({
-  accountId,
-  onClose,
-  onReveal,
-}: {
-  accountId: string;
-  onClose: () => void;
-  onReveal: () => void;
-}) {
-  const t = useT();
-  useLayoutEffect(onReveal, [onReveal]);
-  return (
-    <aside
-      aria-busy="true"
-      aria-label={t(roomSurfaceMessages.loadingPanelSidebar)}
-      className="panel-sidebar relative h-full min-h-0 shrink-0 bg-app-sidebar"
-      data-open="true"
-      data-voice-area="sidebar"
-      style={
-        {
-          "--panel-sidebar-width": `${readPanelSidebarWidth(accountId)}px`,
-        } as CSSProperties
-      }
-    >
-      <div className="panel-sidebar-body flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden px-1 pb-1">
-        <div className="flex h-11 shrink-0 items-center gap-2 px-1">
-          <span className="text-xs text-app-muted">
-            {t(roomSurfaceMessages.sidebar)}
-          </span>
-          <Button
-            data-voice-close
-            aria-label={t(roomSurfaceMessages.hideSidebar)}
-            className="ml-auto !rounded-lg border-0 text-app-muted"
-            onClick={onClose}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={SidebarRightIcon} size={16} />
-          </Button>
-        </div>
-        <div
-          className="flex min-h-0 flex-1 items-center justify-center rounded-xl bg-card/60 text-sm text-app-muted"
-          role="status"
-        >
-          {t(roomSurfaceMessages.loadingSidebar)}
-        </div>
-      </div>
-    </aside>
-  );
 }
 
 function RoomHeader({
@@ -1442,6 +1266,16 @@ function RoomHeader({
   const isArchived = Boolean(room.archived_at || room.direct_peer_archived);
   const canManageArchive =
     currentActorIsOwner && isArchivableRoom(room) && !room.direct_peer_archived;
+  const helperMenuActions = buildRoomHeaderHelperActions({
+    canManageArchive,
+    helperCanArchive,
+    helperCanEdit,
+    isArchived,
+    onArchiveHelper,
+    onEditHelper,
+    onRestoreHelper,
+    t,
+  });
   const headerPeer =
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
@@ -1731,39 +1565,9 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
-            ...(helperCanEdit && onEditHelper
-              ? [
-                  {
-                    icon: <Icon icon={SparklesIcon} size={14} />,
-                    label: t(helpersMessages.adjustHelperAction),
-                    onSelect: onEditHelper,
-                  },
-                ]
-              : []),
+            ...helperMenuActions.editActions,
             ...archivedSideChatsMenuAction,
-            ...(!canManageArchive && helperCanArchive
-              ? [
-                  {
-                    icon: (
-                      <Icon
-                        icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
-                        size={14}
-                      />
-                    ),
-                    label: t(
-                      isArchived
-                        ? helperChatMessages.restoreHelperAction
-                        : helpersMessages.archiveHelperAction,
-                    ),
-                    onSelect: () => {
-                      if (isArchived) onRestoreHelper?.();
-                      else onArchiveHelper?.();
-                    },
-                    separatorBefore: true,
-                    voiceRisk: "never" as const,
-                  },
-                ]
-              : []),
+            ...helperMenuActions.lifecycleActions,
             ...(canManageArchive
               ? [
                   {

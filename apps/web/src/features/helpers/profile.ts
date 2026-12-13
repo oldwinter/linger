@@ -62,8 +62,12 @@ export function fromWireHelperPurpose(
   return undefined;
 }
 
-/** Reads structured helper fields from a TeamHub TenantAgent + optional Direct Room. */
-export function resolveHelperProfileFromAgent({
+/**
+ * Reads structured helper fields from a TeamHub TenantAgent + optional Direct Room.
+ * Distinguishes helper archival (`agent.status === "archived"`, `agent.archived_at`,
+ * or `directRoom.direct_peer_archived`) from private direct-chat archival alone.
+ */
+export function resolveHelperProfile({
   agent,
   currentActorId,
   directRoom,
@@ -73,11 +77,13 @@ export function resolveHelperProfileFromAgent({
   readonly directRoom?: TeamHubRoomListItem;
 }): HelperProfileSummary {
   const purpose = fromWireHelperPurpose(agent.helper_purpose);
-  const archivedAt = agent.archived_at ?? directRoom?.archived_at;
   const archived =
     agent.status === "archived" ||
-    Boolean(directRoom?.direct_peer_archived) ||
-    Boolean(archivedAt);
+    Boolean(agent.archived_at) ||
+    Boolean(directRoom?.direct_peer_archived);
+  const archivedAt =
+    agent.archived_at ??
+    (directRoom?.direct_peer_archived ? directRoom.archived_at : undefined);
   const isAnotherMe = agent.agent_type === "anotherme";
   const sponsorOwned =
     currentActorId !== undefined && agent.created_by.id === currentActorId;
@@ -99,6 +105,8 @@ export function resolveHelperProfileFromAgent({
   };
 }
 
+export const resolveHelperProfileFromAgent = resolveHelperProfile;
+
 /** Builds a normalized list of HelperProfileSummary values from real TeamHub queries. */
 export function buildHelperDirectory({
   agents,
@@ -118,7 +126,7 @@ export function buildHelperDirectory({
   return agents
     .filter((agent) => Boolean(agent?.actor?.id))
     .map((agent) =>
-      resolveHelperProfileFromAgent({
+      resolveHelperProfile({
         agent,
         currentActorId,
         directRoom: directRoomByActorId.get(agent.actor.id),
@@ -251,6 +259,6 @@ export function writeCollapsedPurposeGroups(
       window.localStorage.setItem(key, JSON.stringify([...collapsed]));
     }
   } catch {
-    // Collapsed state remains in memory when storage is unavailable.
+    // Collapsed state remains active in memory when storage is unavailable.
   }
 }

@@ -37,6 +37,7 @@ import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
 import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { AgentHostTag } from "@/features/rooms/agent-computer-badge";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
@@ -337,10 +338,17 @@ function TargetRowContent({
           {target.kind === "agent" && agentComputer ? (
             <AgentHostTag identity={agentComputer} />
           ) : null}
-          {(target.kind === "message" ||
-            target.kind === "room" ||
-            target.kind === "agent") &&
-          target.archived ? (
+          {target.kind === "agent" && target.helperArchived ? (
+            <span
+              className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-2xs font-medium leading-none text-muted-foreground"
+              data-testid="search-archived-helper-badge"
+            >
+              {t(helperUiMsg.archivedReadOnlyBadge)}
+            </span>
+          ) : (target.kind === "message" ||
+              target.kind === "room" ||
+              target.kind === "agent") &&
+            target.archived ? (
             <ArchivedTag />
           ) : null}
         </span>

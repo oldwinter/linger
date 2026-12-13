@@ -14,11 +14,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { showToast } from "@/components/ui/toast-store";
-import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
-import {
-  createTeamHubIdempotencyKey,
-  TeamHubError,
-} from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentArchivePreview,
@@ -30,7 +26,7 @@ import { useT } from "@/i18n/use-translation";
 
 import {
   completeHelperGoalWithHandoff,
-  invalidateHelperQueries,
+  createHelperGoal,
 } from "./helper-contract";
 import {
   buildInitialHandoffSelection,
@@ -40,6 +36,7 @@ import {
   type HelperProfileSummary,
   type HelperPurpose,
 } from "./helper-model";
+import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
 
 /**
@@ -69,26 +66,14 @@ export function HelperNewGoalDialog({
   const [criteria, setCriteria] = useState("");
 
   const createGoal = useMutation({
-    mutationFn: async () => {
-      const created = await teamHubData(
-        client.api.POST("/v0/tenants/{tenantId}/work-items", {
-          params: {
-            path: { tenantId },
-            header: idempotencyHeader(createTeamHubIdempotencyKey()),
-          },
-          body: {
-            assignee_actor_ids: [assigneeActorId],
-            description: criteria.trim(),
-            kind: "issue",
-            origin_room_id: roomId,
-            priority: "medium",
-            title: title.trim(),
-          },
-        }),
-      );
-      await invalidateHelperQueries(queryClient, tenantId, roomId);
-      return created;
-    },
+    mutationFn: () =>
+      createHelperGoal(client, queryClient, {
+        assigneeActorId,
+        criteria,
+        roomId,
+        tenantId,
+        title,
+      }),
     onSuccess: (created) => {
       onCreated?.(created);
       onClose();
@@ -136,7 +121,7 @@ export function HelperNewGoalDialog({
             {t(m.newGoalTitleLabel)}
           </span>
           <input
-            className="w-full rounded-xl border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={HELPER_INPUT_CLASS}
             maxLength={140}
             onChange={(event) => setTitle(event.target.value)}
             placeholder={t(m.newGoalTitlePlaceholder, { name: helperName })}
@@ -149,7 +134,7 @@ export function HelperNewGoalDialog({
             {t(m.newGoalCriteriaLabel)}
           </span>
           <textarea
-            className="w-full resize-none rounded-xl border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={HELPER_TEXTAREA_CLASS}
             maxLength={320}
             onChange={(event) => setCriteria(event.target.value)}
             placeholder={t(m.newGoalCriteriaPlaceholder)}

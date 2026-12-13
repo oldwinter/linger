@@ -16,7 +16,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { activityTimestamp } from "../sidebar-organization/sidebar-organization";
 import type { useRoomActivity } from "../use-room-activity";
 import { roomListMessages } from "../room-list.messages";
@@ -81,7 +81,7 @@ export function RecentChats({
           ...(mode?.createHelper
             ? [
                 {
-                  label: t(helpersMessages.newHelper),
+                  label: t(helperUiMsg.newHelper),
                   icon: <Icon icon={SparklesIcon} size={15} />,
                   onSelect: mode.createHelper,
                 },
@@ -96,7 +96,7 @@ export function RecentChats({
           ...(mode?.openArchivedHelpers && archivedCount > 0
             ? [
                 {
-                  label: t(helpersMessages.archivedHelpersTitle),
+                  label: t(helperUiMsg.archivedHelpersTitle),
                   icon: <Icon icon={Archive02Icon} size={15} />,
                   trailing: String(archivedCount),
                   onSelect: mode.openArchivedHelpers,
@@ -110,8 +110,8 @@ export function RecentChats({
         <Button
           size="compactIcon"
           tone="ghost"
-          aria-label={t(helpersMessages.newHelper)}
-          title={t(helpersMessages.newHelper)}
+          aria-label={t(helperUiMsg.newHelper)}
+          title={t(helperUiMsg.newHelper)}
           onClick={mode.createHelper}
         >
           <Icon icon={PlusSignIcon} size={16} />

@@ -34,7 +34,8 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
-import { helperChatMessages as helpersMessages } from "@/features/helpers/helper-chat.messages";
+import { helperChatMsg } from "@/features/helpers/chat.messages";
+import { MessageReferenceCitationsSlot } from "@/features/helpers/helper-citations-slot";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -113,11 +114,6 @@ import { MessageMarkdown } from "./message-markdown";
 const AgentMessageAirlockReceiptBadge = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .AgentMessageAirlockReceiptBadge,
-}));
-
-const LazyMessageReferenceCitations = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-citations-strip"))
-    .MessageReferenceCitations,
 }));
 
 function AgentMessageAirlockReceiptSlot({
@@ -1040,20 +1036,12 @@ function ConversationMessageRow({
                 tenantId={tenantId}
               />
             ) : null}
-            {isAgent &&
-            !card &&
-            ((message.attachments?.length ?? 0) > 0 ||
-              message.segments?.some(
-                (segment) =>
-                  segment.type === "document" || segment.type === "file",
-              )) ? (
-              <Suspense fallback={null}>
-                <LazyMessageReferenceCitations
-                  message={message}
-                  onOpenMessageFile={onOpenMessageFile}
-                />
-              </Suspense>
-            ) : null}
+            <MessageReferenceCitationsSlot
+              hasCard={Boolean(card)}
+              isAgent={isAgent}
+              message={message}
+              onOpenMessageFile={onOpenMessageFile}
+            />
           </div>
           {bubbled ? null : messageSideMeta}
         </div>
@@ -1299,7 +1287,7 @@ function ConversationMessageActions({
   if (onSaveToHelper && !hasCardPayload && rawMessage.trim()) {
     overflowItems.push({
       icon: <Icon icon={NoteEditIcon} size={14} />,
-      label: t(helpersMessages.saveSnippetAction),
+      label: t(helperChatMsg.saveSnippetAction),
       onSelect: () => onSaveToHelper(message),
     });
   }

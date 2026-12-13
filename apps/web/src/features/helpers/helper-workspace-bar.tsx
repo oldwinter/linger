@@ -28,8 +28,8 @@ import {
   summarizeHelperGoals,
   type HelperProfileSummary,
 } from "./helper-model";
-import { helperChatMessages as cm } from "./helper-chat.messages";
-import { helperSurfaceMessages as sm } from "./helper-surface.messages";
+import { helperChatMsg as cm } from "./chat.messages";
+import { helperUiMsg as sm } from "./ui.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface HelperMaterialEntry {
@@ -212,7 +212,7 @@ export function HelperWorkspaceBar({
     return (
       <section
         aria-label={t(m.workspaceOngoingHeading)}
-        className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-xs shadow-outline"
+        className="mx-3 mt-2 flex flex-col gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-xs shadow-outline sm:flex-row sm:items-center sm:justify-between"
         data-testid="helper-workspace-bar"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -256,10 +256,10 @@ export function HelperWorkspaceBar({
         className="mx-3 mt-2 overflow-hidden rounded-xl border border-border bg-card text-xs shadow-outline"
         data-testid="helper-workspace-bar"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <div className="flex flex-col gap-2 px-3.5 py-2 sm:flex-row sm:items-center sm:justify-between">
           <button
             aria-expanded={expanded}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex w-full min-w-0 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto sm:flex-1"
             onClick={() => setExpanded((value) => !value)}
             type="button"
           >
@@ -359,10 +359,10 @@ export function HelperWorkspaceBar({
       className="mx-3 mt-2 overflow-hidden rounded-xl border border-border bg-card text-xs shadow-outline"
       data-testid="helper-workspace-bar"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+      <div className="flex flex-col gap-2 px-3.5 py-2 sm:flex-row sm:items-center sm:justify-between">
         <button
           aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex w-full min-w-0 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto sm:flex-1"
           onClick={() => setExpanded((value) => !value)}
           type="button"
         >
@@ -370,7 +370,7 @@ export function HelperWorkspaceBar({
             <Icon icon={Flag01Icon} size={13} />
           </span>
           <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            <span className="font-medium text-foreground tabular-nums">
+            <span className="whitespace-nowrap font-medium text-foreground tabular-nums">
               {t(m.workspaceGoalsSummary, {
                 count: goalSummary.activeGoals.length,
               })}
@@ -390,7 +390,7 @@ export function HelperWorkspaceBar({
               </span>
             ) : null}
             {goalSummary.completedGoals.length > 0 ? (
-              <span className="text-2xs text-app-muted tabular-nums">
+              <span className="whitespace-nowrap text-2xs text-app-muted tabular-nums">
                 {t(m.workspaceCompletedCount, {
                   count: goalSummary.completedGoals.length,
                 })}
@@ -406,7 +406,7 @@ export function HelperWorkspaceBar({
             size={14}
           />
         </button>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0">
           {goalSummary.completedGoals.length > 0 && onReuseExperience ? (
             <Button
               onClick={onReuseExperience}

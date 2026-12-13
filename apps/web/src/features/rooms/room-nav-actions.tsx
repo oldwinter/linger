@@ -37,7 +37,7 @@ import { createPortal } from "react-dom";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
-import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { tenantLocalModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
@@ -954,7 +954,7 @@ export function AgentRowMenu({
             ? [
                 {
                   icon: <Icon icon={SparklesIcon} size={14} />,
-                  label: t(helpersMessages.adjustHelperAction),
+                  label: t(helperUiMsg.adjustHelperAction),
                   onSelect: () => onAdjustHelper(registration),
                 },
               ]
@@ -980,7 +980,7 @@ export function AgentRowMenu({
               ? [
                   {
                     icon: <Icon icon={Archive02Icon} size={14} />,
-                    label: t(helpersMessages.archiveHelperAction),
+                    label: t(helperUiMsg.archiveHelperAction),
                     onSelect: () => onArchiveHelper(registration),
                     separatorBefore: true,
                     voiceRisk: "never" as const,
