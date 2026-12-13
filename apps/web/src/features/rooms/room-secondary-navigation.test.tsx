@@ -490,13 +490,14 @@ describe("RoomSecondaryNavigation attention", () => {
       });
       expect(resume).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
       expect(resume).toHaveTextContent("Resume catch up");
-      const allFilter = screen.getByRole("button", { name: "All" });
-      expect(allFilter).toHaveAttribute("aria-pressed", "true");
-      expect(allFilter).toHaveClass(
-        "bg-app-surface",
-        "text-app-ink",
-        "shadow-sm",
-      );
+      expect(
+        screen.queryByRole("group", { name: "Room filter" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", {
+          name: "Filter & sort: All, Smart default",
+        }),
+      ).toBeVisible();
     } finally {
       window.sessionStorage.clear();
     }
@@ -2665,13 +2666,22 @@ describe("Room navigation unread filter", () => {
     return screen.getByRole("button", { name: "Messages" }).closest("section")!;
   }
 
-  function filterButton(name: "All" | "Mentions" | "Unread") {
-    return within(
-      within(messagesSection()).getByRole("group", { name: "Room filter" }),
-    ).getByRole("button", { name });
+  function filterSortTrigger() {
+    return within(messagesSection()).getByTestId("sidebar-filter-sort-trigger");
   }
 
-  it("keeps unread Rooms and the active Room, and remembers the choice", () => {
+  function openFilterSortPopover() {
+    if (!screen.queryByTestId("sidebar-filter-sort-popover")) {
+      fireEvent.click(filterSortTrigger());
+    }
+    return screen.getByTestId("sidebar-filter-sort-popover");
+  }
+
+  function filterRadio(name: RegExp | string) {
+    return within(openFilterSortPopover()).getByRole("menuitemradio", { name });
+  }
+
+  it("keeps unread Rooms and the active Room via the Filter & sort popover, and remembers the choice", () => {
     renderList({
       accountId: "account-a",
       activeRoomId: "room-active",
@@ -2682,8 +2692,13 @@ describe("Room navigation unread filter", () => {
         room("room-read", 0, 0),
       ],
     });
-    expect(filterButton("All")).toHaveAttribute("aria-pressed", "true");
-    expect(filterButton("Unread")).toHaveAttribute("aria-pressed", "false");
+    // Calm default omits any permanent segmented filter bar or header chip.
+    expect(
+      within(messagesSection()).queryByRole("group", { name: "Room filter" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
     expect(
       within(messagesSection()).getByRole("button", { name: "Create chat" }),
     ).toBeVisible();
@@ -2691,9 +2706,21 @@ describe("Room navigation unread filter", () => {
       within(messagesSection()).getByRole("link", { name: "room-read" }),
     ).toBeVisible();
 
-    fireEvent.click(filterButton("Unread"));
+    expect(filterRadio("All")).toHaveAttribute("aria-checked", "true");
+    const unreadOption = filterRadio("Unread (2)");
+    expect(unreadOption).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(unreadOption);
 
-    expect(filterButton("Unread")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.queryByTestId("sidebar-filter-sort-popover"),
+    ).not.toBeInTheDocument();
+    const activeChip = within(messagesSection()).getByTestId(
+      "sidebar-active-filter-chip",
+    );
+    expect(activeChip).toHaveTextContent("Unread");
+    expect(
+      within(activeChip).getByTestId("sidebar-active-filter-count"),
+    ).toHaveTextContent("2");
     for (const name of ["room-active", "room-unread", "room-mentioned"]) {
       expect(
         within(messagesSection()).getByRole("link", { name }),
@@ -2706,9 +2733,21 @@ describe("Room navigation unread filter", () => {
       '"unread"',
     );
 
-    fireEvent.click(filterButton("Unread"));
+    // One-click reset returns to All without collapsing Messages or opening the popover.
+    fireEvent.click(
+      within(activeChip).getByTestId("sidebar-active-filter-reset"),
+    );
 
-    expect(filterButton("All")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("sidebar-filter-sort-popover"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Messages" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     expect(
       within(messagesSection()).getByRole("link", { name: "room-read" }),
     ).toBeVisible();
@@ -2726,9 +2765,11 @@ describe("Room navigation unread filter", () => {
         room("room-read", 0, 0),
       ],
     });
-    fireEvent.click(filterButton("Mentions"));
+    fireEvent.click(filterRadio("Mentions (1)"));
 
-    expect(filterButton("Mentions")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "mentions");
     expect(
       within(messagesSection()).getByRole("link", { name: "room-active" }),
     ).toBeVisible();
@@ -2763,7 +2804,10 @@ describe("Room navigation unread filter", () => {
       rooms: [room("room-active", 0, 0), room("room-read", 0, 0)],
     });
 
-    expect(filterButton("Unread")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "unread");
+    expect(filterRadio("Unread")).toHaveAttribute("aria-checked", "true");
     expect(
       within(messagesSection()).queryByRole("link", { name: "room-read" }),
     ).not.toBeInTheDocument();
@@ -2778,7 +2822,10 @@ describe("Room navigation unread filter", () => {
       rooms: [room("room-mentioned", 0, 1), room("room-unread", 2, 0)],
     });
 
-    expect(filterButton("Mentions")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "mentions");
+    expect(filterRadio("Mentions (1)")).toHaveAttribute("aria-checked", "true");
     expect(
       within(messagesSection()).getByRole("link", { name: "room-mentioned" }),
     ).toBeVisible();
@@ -2789,7 +2836,7 @@ describe("Room navigation unread filter", () => {
 
   it("explains an empty unread filter and shows every Room again", () => {
     renderList({ rooms: [room("room-read", 0, 0)] });
-    fireEvent.click(filterButton("Unread"));
+    fireEvent.click(filterRadio("Unread"));
 
     expect(
       within(messagesSection()).getByText("No unread Rooms"),
@@ -2808,12 +2855,14 @@ describe("Room navigation unread filter", () => {
     expect(
       within(messagesSection()).queryByText("No unread Rooms"),
     ).not.toBeInTheDocument();
-    expect(filterButton("All")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
   });
 
   it("explains an empty mentions filter and shows every Room again", () => {
     renderList({ rooms: [room("room-unread", 3, 0)] });
-    fireEvent.click(filterButton("Mentions"));
+    fireEvent.click(filterRadio("Mentions"));
 
     expect(
       within(messagesSection()).getByText("No unread mentions"),
@@ -2832,7 +2881,9 @@ describe("Room navigation unread filter", () => {
     expect(
       within(messagesSection()).queryByText("No unread mentions"),
     ).not.toBeInTheDocument();
-    expect(filterButton("All")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
   });
 
   it("turns the filter off when another surface clears this browser's preferences", () => {
@@ -2842,20 +2893,18 @@ describe("Room navigation unread filter", () => {
       rooms: [room("room-read", 0, 0)],
     });
 
-    expect(screen.getByRole("button", { name: "Unread" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "unread");
     expect(
       within(messagesSection()).queryByRole("link", { name: "room-read" }),
     ).not.toBeInTheDocument();
 
     act(() => clearRoomUnreadFilter());
 
-    expect(screen.getByRole("button", { name: "Unread" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
     expect(
       within(messagesSection()).getByRole("link", { name: "room-read" }),
     ).toBeVisible();
@@ -2868,10 +2917,137 @@ describe("Room navigation unread filter", () => {
       rooms: [room("room-read", 0, 0)],
     });
 
-    expect(filterButton("All")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
     expect(
       within(messagesSection()).getByRole("link", { name: "room-read" }),
     ).toBeVisible();
+  });
+
+  it("supports 1-4 keyboard shortcuts, arrow navigation, Escape dismiss, and active chip click-to-switch without collapsing", () => {
+    renderList({
+      accountId: "account-kbd",
+      activeRoomId: "room-active",
+      rooms: [
+        room("room-active", 0, 0),
+        room("room-unread", 2, 0),
+        room("room-mentioned", 0, 1),
+        room("room-read", 0, 0),
+      ],
+    });
+
+    const messagesToggle = screen.getByRole("button", { name: "Messages" });
+    expect(messagesToggle).toHaveAttribute("aria-expanded", "true");
+
+    // Open popover, arrow through items, and dismiss via Escape.
+    const popover = openFilterSortPopover();
+    expect(
+      within(popover).getByRole("group", { name: "Filter" }),
+    ).toBeVisible();
+    expect(within(popover).getByRole("group", { name: "Sort" })).toBeVisible();
+    fireEvent.keyDown(popover, { key: "ArrowDown" });
+    expect(document.activeElement).toHaveAttribute(
+      "data-filter-mode",
+      "unread",
+    );
+    fireEvent.keyDown(popover, { key: "End" });
+    expect(document.activeElement).toHaveTextContent("New section");
+    fireEvent.keyDown(popover, { key: "Home" });
+    expect(document.activeElement).toHaveAttribute("data-filter-mode", "all");
+    fireEvent.keyDown(popover, { key: "Escape" });
+    expect(
+      screen.queryByTestId("sidebar-filter-sort-popover"),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(filterSortTrigger());
+
+    // Number keys 2, 3, 4, 1 switch filters directly while open.
+    fireEvent.keyDown(openFilterSortPopover(), { key: "2" });
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "unread");
+    expect(
+      screen.queryByTestId("sidebar-filter-sort-popover"),
+    ).not.toBeInTheDocument();
+
+    // Clicking the active chip body opens the popover without collapsing Messages.
+    fireEvent.click(
+      within(messagesSection()).getByTestId("sidebar-active-filter-trigger"),
+    );
+    expect(messagesToggle).toHaveAttribute("aria-expanded", "true");
+    const reopened = screen.getByTestId("sidebar-filter-sort-popover");
+    fireEvent.keyDown(reopened, { key: "3" });
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "mentions");
+
+    fireEvent.keyDown(openFilterSortPopover(), { key: "4" });
+    expect(
+      within(messagesSection()).getByTestId("sidebar-active-filter-chip"),
+    ).toHaveAttribute("data-filter-mode", "running");
+    expect(
+      within(messagesSection()).getByTestId(
+        "sidebar-active-filter-running-dot",
+      ),
+    ).toBeVisible();
+
+    fireEvent.keyDown(openFilterSortPopover(), { key: "1" });
+    expect(
+      within(messagesSection()).queryByTestId("sidebar-active-filter-chip"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows calm-state signal dot with running > unread/mentions priority and hides it when all zero or filtered", () => {
+    const calm = renderList({
+      rooms: [room("room-read", 0, 0)],
+    });
+    // Calm state with 0 unread & 0 running: only 2 icons (Filter & sort + Create chat) and no dot.
+    const calmHeaderActions = within(messagesSection()).getByTestId(
+      "sidebar-filter-sort-trigger",
+    ).parentElement!;
+    expect(within(calmHeaderActions).getAllByRole("button")).toHaveLength(2);
+    expect(
+      screen.queryByTestId("sidebar-filter-signal-dot"),
+    ).not.toBeInTheDocument();
+    calm.unmount();
+
+    // Unread only -> info/blue signal dot.
+    const unreadView = renderList({
+      rooms: [room("room-unread", 2, 0)],
+    });
+    expect(screen.getByTestId("sidebar-filter-signal-dot")).toHaveAttribute(
+      "data-signal-tone",
+      "unread",
+    );
+    // Filtering hides the calm-state signal dot because the active chip is visible.
+    fireEvent.click(filterRadio("Unread (1)"));
+    expect(
+      screen.queryByTestId("sidebar-filter-signal-dot"),
+    ).not.toBeInTheDocument();
+    unreadView.unmount();
+
+    // Running takes priority over unread -> green running dot.
+    const runningRoom = room("room-busy", 0, 0);
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-signal"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[runningRoom, room("room-unread", 3, 0)]}
+          runningRoomIds={[runningRoom.id]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("sidebar-filter-signal-dot")).toHaveAttribute(
+      "data-signal-tone",
+      "running",
+    );
   });
 });
 
@@ -3390,12 +3566,12 @@ describe("Room navigation draft hint", () => {
 });
 
 describe("Room navigation Mark all as read", () => {
-  it("disables the action when no Room has unread Messages", () => {
+  it("hides the action when no Room has unread Messages", () => {
     renderMarkAllRead([room("room-read", 0, 0)]);
 
     expect(
-      screen.getByRole("button", { name: "Mark all Rooms as read" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "Mark all Rooms as read" }),
+    ).not.toBeInTheDocument();
   });
 
   it("marks every unread Room with its own cursor and reports the total", async () => {
@@ -3404,9 +3580,11 @@ describe("Room navigation Mark all as read", () => {
       unreadNavRoom("room-b", 7, 3),
       room("room-read", 0, 0),
     ]);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Mark all Rooms as read" }),
-    );
+    const markAllButton = screen.getByRole("button", {
+      name: "Mark all Rooms as read",
+    });
+    expect(markAllButton).toHaveClass("ui-button-icon");
+    fireEvent.click(markAllButton);
 
     await waitFor(() => expect(navigation.requests).toHaveLength(2));
     expect(navigation.requests).toEqual(
@@ -3811,14 +3989,19 @@ describe("Live task pulse, row task badges, and Running filter", () => {
       </MemoryRouter>,
     );
 
-    const filterGroup = screen.getByRole("group", { name: "Room filter" });
-    const runningButton = within(filterGroup).getByRole("button", {
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    const popover = screen.getByTestId("sidebar-filter-sort-popover");
+    const runningOption = within(popover).getByRole("menuitemradio", {
       name: "Running (2)",
     });
-    expect(runningButton).toHaveTextContent("2");
+    expect(runningOption).toHaveTextContent("2");
 
-    fireEvent.click(runningButton);
-    expect(runningButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(runningOption);
+    const activeChip = screen.getByTestId("sidebar-active-filter-chip");
+    expect(activeChip).toHaveAttribute("data-filter-mode", "running");
+    expect(
+      within(activeChip).getByTestId("sidebar-active-filter-count"),
+    ).toHaveTextContent("2");
     expect(screen.getByRole("link", { name: "room-active" })).toBeVisible();
     expect(
       screen.getByRole("link", { name: "room-chat-running" }),
@@ -4027,10 +4210,12 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(roomLinkLabels()[0]).toBe("pinned-idle");
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sort chats: Smart default" }),
+      screen.getByRole("button", {
+        name: "Filter & sort: All, Smart default",
+      }),
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Running first" }),
+      await screen.findByRole("menuitemradio", { name: "Running first" }),
     );
 
     // Running chats and bots with background tasks rise to the top Running section.
@@ -4039,7 +4224,9 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
       "group-replying",
     ]);
     expect(
-      screen.getByRole("button", { name: "Sort chats: Running first" }),
+      screen.getByRole("button", {
+        name: "Filter & sort: All, Running first",
+      }),
     ).toBeVisible();
   });
 
@@ -4233,9 +4420,12 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
 
     // Switching to Running filter hides empty custom section, auto-expands Specialist Agents,
     // and keeps activeRoomId visible.
-    const filterGroup = screen.getByRole("group", { name: "Room filter" });
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
     fireEvent.click(
-      within(filterGroup).getByRole("button", { name: "Running (1)" }),
+      within(screen.getByTestId("sidebar-filter-sort-popover")).getByRole(
+        "menuitemradio",
+        { name: "Running (1)" },
+      ),
     );
     expect(
       screen.queryByRole("button", { name: "Empty Bench" }),
@@ -4244,7 +4434,7 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(screen.getByRole("link", { name: "room-active" })).toBeVisible();
 
     // Return to All filter and verify browser preference reset clears custom sections & collapse state.
-    fireEvent.click(within(filterGroup).getByRole("button", { name: "All" }));
+    fireEvent.click(screen.getByTestId("sidebar-active-filter-reset"));
     expect(screen.queryByRole("link", { name: "QA Bot" })).toBeNull();
 
     act(() => clearRoomSidebarOrganization());
@@ -4275,7 +4465,9 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     });
     expect(screen.getByRole("button", { name: "Synced Group" })).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Sort chats: Manual order" }),
+      screen.getByRole("button", {
+        name: "Filter & sort: All, Manual order",
+      }),
     ).toBeVisible();
   });
 
@@ -4829,7 +5021,13 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     );
 
     // Switching to Running filter keeps the parent visible and reveals the running Side Chat.
-    fireEvent.click(screen.getByRole("button", { name: /^Running/ }));
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Filter" })).getByRole(
+        "menuitemradio",
+        { name: /^Running/ },
+      ),
+    );
     const runningList = await screen.findByTestId("agent-side-chats-dm-ops");
     expect(
       within(runningList).getByRole("link", { name: /PR conflict audit/ }),
