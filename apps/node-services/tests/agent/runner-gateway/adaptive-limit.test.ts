@@ -257,4 +257,213 @@ describe("AdaptiveLimit", () => {
       expect(limit.value).toBe(2);
     });
   });
+
+  describe("latency strategy backoff and initial-capacity recovery", () => {
+    it("ignores lone-request rate limits and debounces concurrent overload bursts to one drop per cooldown window", () => {
+      const limit = new AdaptiveLimit({ initial: 10, max: 10 });
+      let now = 10_000;
+
+      // Lone-request rate_limit (e.g. exhausted account quota) must not collapse concurrency.
+      const lone = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 1, peak: 1 }, saturated: false, now },
+      );
+      expect(lone.change).toBeUndefined();
+      expect(limit.value).toBe(10);
+      expect(limit.ceiling).toBeUndefined();
+      expect(limit.cooldownRemainingMs(now)).toBe(60_000);
+
+      // A wave of concurrent 429 failures within one cooldown window drops 10 -> 5 only once.
+      now += 70_000;
+      const wave1 = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 5, peak: 5 }, saturated: false, now },
+      );
+      expect(wave1.change).toMatchObject({
+        from: 10,
+        to: 5,
+        reason: "overload",
+      });
+      expect(limit.value).toBe(5);
+      expect(limit.ceiling).toBe(10);
+
+      const wave2 = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        {
+          concurrency: { mean: 4, peak: 4 },
+          saturated: false,
+          now: now + 3_000,
+        },
+      );
+      const wave3 = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        {
+          concurrency: { mean: 3, peak: 3 },
+          saturated: false,
+          now: now + 3_020,
+        },
+      );
+      expect(wave2.change).toBeUndefined();
+      expect(wave3.change).toBeUndefined();
+      expect(limit.value).toBe(5);
+
+      // Sustained concurrent overload after the 60s window still steps down 5 -> 2.
+      now += 65_000;
+      const sustained = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 3, peak: 3 }, saturated: false, now },
+      );
+      expect(sustained.change).toMatchObject({
+        from: 5,
+        to: 2,
+        reason: "overload",
+      });
+      expect(limit.value).toBe(2);
+      expect(limit.ceiling).toBe(5);
+    });
+
+    it("recovers backed-off concurrency back toward range.initial with exponential retry backoff on repeated overload", () => {
+      const limit = new AdaptiveLimit({ initial: 10, max: 10 });
+      let now = 1_000;
+
+      // Sustained concurrent overloads step down 10 -> 5 -> 2 -> 1.
+      limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 5, peak: 5 }, saturated: false, now },
+      );
+      now += 65_000;
+      limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 3, peak: 3 }, saturated: false, now },
+      );
+      now += 65_000;
+      limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 2, peak: 2 }, saturated: false, now },
+      );
+      expect(limit.value).toBe(1);
+      expect(limit.ceiling).toBe(2);
+      const firstRetryAt = now + 5 * 60_000;
+      expect(limit.nextRecoveryAt()).toBe(firstRetryAt);
+      expect(limit.recover(firstRetryAt - 1)).toBeUndefined();
+
+      // At 5m, recover steps 1 -> 2.
+      now = firstRetryAt;
+      expect(limit.recover(now)).toMatchObject({
+        from: 1,
+        to: 2,
+        reason: "recovered",
+      });
+      expect(limit.value).toBe(2);
+      expect(limit.nextRecoveryAt()).toBe(now + 60_000);
+
+      // Immediate concurrent overload at 2 drops right back to 1 and doubles retry backoff to 10m.
+      now += 10_000;
+      const relapsed = limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        { concurrency: { mean: 2, peak: 2 }, saturated: false, now },
+      );
+      expect(relapsed.change).toMatchObject({
+        from: 2,
+        to: 1,
+        reason: "overload",
+      });
+      const secondRetryAt = now + 10 * 60_000;
+      expect(limit.nextRecoveryAt()).toBe(secondRetryAt);
+
+      // A lone-request rate limit before retry extends cooldown without dropping further;
+      // once past retry + cooldown, recovery climbs 1 -> 2 -> 4 -> 8 -> 10.
+      now = secondRetryAt;
+      expect(limit.recover(now)).toMatchObject({
+        from: 1,
+        to: 2,
+        reason: "recovered",
+      });
+      // A lone rate_limit while climbing defers the next recovery step past its 60s cooldown.
+      limit.observe(
+        { type: "overload", reason: "rate_limit" },
+        {
+          concurrency: { mean: 1, peak: 1 },
+          saturated: false,
+          now: now + 30_000,
+        },
+      );
+      expect(limit.value).toBe(2);
+      expect(limit.recover(now + 60_000)).toBeUndefined();
+
+      now += 90_000;
+      expect(limit.recover(now)).toMatchObject({
+        from: 2,
+        to: 4,
+        reason: "recovered",
+      });
+      expect(limit.ceiling).toBeUndefined();
+
+      now += 60_000;
+      expect(limit.recover(now)).toMatchObject({
+        from: 4,
+        to: 8,
+        reason: "recovered",
+      });
+      now += 60_000;
+      expect(limit.recover(now)).toMatchObject({
+        from: 8,
+        to: 10,
+        reason: "recovered",
+      });
+      expect(limit.value).toBe(10);
+      expect(limit.nextRecoveryAt()).toBe(Infinity);
+    });
+
+    it("recovers after a latency slowdown drop below initial, and never auto-recovers initial=1 endpoints", () => {
+      const sub = new AdaptiveLimit({ initial: 2, max: 2 });
+      let now = 10_000;
+      for (let i = 0; i < 3; i += 1) {
+        now += 10_000;
+        sub.observe(
+          {
+            type: "latency",
+            source: "run",
+            latencyMs: 500,
+            endedMsAgo: 0,
+            workTokens: 1_000,
+          },
+          { concurrency: { mean: 1, peak: 1 }, saturated: false, now },
+        );
+      }
+      let lowered;
+      for (let i = 0; i < 4; i += 1) {
+        now += 10_000;
+        lowered = sub.observe(
+          {
+            type: "latency",
+            source: "run",
+            latencyMs: 1_500,
+            endedMsAgo: 0,
+            workTokens: 1_000,
+          },
+          { concurrency: { mean: 2, peak: 2 }, saturated: false, now },
+        );
+      }
+      expect(lowered?.change).toMatchObject({
+        from: 2,
+        to: 1,
+        reason: "slower",
+      });
+      expect(sub.value).toBe(1);
+      expect(sub.recover(now + 5 * 60_000 - 1)).toBeUndefined();
+      expect(sub.recover(now + 5 * 60_000)).toMatchObject({
+        from: 1,
+        to: 2,
+        reason: "recovered",
+      });
+      expect(sub.value).toBe(2);
+
+      // Unknown API endpoint starting at initial=1 must keep relying on background probes.
+      const api = new AdaptiveLimit({ initial: 1, max: 8 });
+      expect(api.nextRecoveryAt()).toBe(Infinity);
+      expect(api.recover(now + 60 * 60_000)).toBeUndefined();
+      expect(api.value).toBe(1);
+    });
+  });
 });
