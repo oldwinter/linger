@@ -300,10 +300,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Wave 5 Companion Surfaces: Briefing, QuickTalk, Pinned Cards, and World Radio. */
     val companion = CompanionSurfacesController(
-        scope = viewModelScope,
-        isNativeCoreActive = { _uiState.value.nativeCoreActive },
-        showToast = { message, isError -> showToast(message, isError = isError) },
-        strings = { resId -> appString(resId) },
+        viewModelScope, { _uiState.value.nativeCoreActive },
+        { message, isError -> showToast(message, isError = isError) }, ::appString,
     )
     val worldRadio = WorldRadioController(application.applicationContext, viewModelScope, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
 

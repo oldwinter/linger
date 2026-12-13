@@ -72,30 +72,8 @@ export type {
   DesktopPinnedCardsApi,
   PinnedCardSizePreset,
 };
-import type {
-  WorldRadioBreakMode,
-  WorldRadioBridgeInfo,
-  WorldRadioCommand,
-  WorldRadioCommandAction,
-  WorldRadioDesktopApi,
-  WorldRadioDesktopState,
-  WorldRadioPowerEvent,
-  WorldRadioRecallPayload,
-  WorldRadioRecallReason,
-  WorldRadioSourceMode,
-} from "./world-radio.js";
-export type {
-  WorldRadioBreakMode,
-  WorldRadioBridgeInfo,
-  WorldRadioCommand,
-  WorldRadioCommandAction,
-  WorldRadioDesktopApi,
-  WorldRadioDesktopState,
-  WorldRadioPowerEvent,
-  WorldRadioRecallPayload,
-  WorldRadioRecallReason,
-  WorldRadioSourceMode,
-};
+import type { WorldRadioDesktopApi } from "./world-radio.js";
+export type * from "./world-radio.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";

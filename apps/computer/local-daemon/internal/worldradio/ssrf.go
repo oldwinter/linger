@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
+	ng "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
@@ -34,6 +34,8 @@ var (
 	ErrTooManyRedirects = errors.New("too many radio stream redirects")
 )
 
+type netIPLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 // SSRFClientOptions configures the SSRF-hardened upstream HTTP client.
 // Leave DialContext, LookupNetIP, and ValidateAddr nil in production to
 // enforce strict netguard.IsPublicIP checks on every dial and redirect hop.
@@ -45,7 +47,7 @@ type SSRFClientOptions struct {
 
 	// Test hooks for loopback httptest.Server coverage without weakening production defaults.
 	DialContext  func(ctx context.Context, network, address string) (net.Conn, error)
-	LookupNetIP  func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	LookupNetIP  netIPLookupFunc
 	ValidateAddr func(addr netip.Addr) error
 }
 
@@ -57,7 +59,7 @@ type UpstreamGuard struct {
 	maxRedirects          int
 	airGap                AirGapChecker
 	dialContextOverride   func(ctx context.Context, network, address string) (net.Conn, error)
-	lookupNetIP           func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	lookupNetIP           netIPLookupFunc
 	validateAddr          func(addr netip.Addr) error
 }
 
@@ -124,7 +126,7 @@ func (g *UpstreamGuard) ValidateURL(rawURL string) (*url.URL, error) {
 	} else {
 		if ip, parseErr := netip.ParseAddr(netaddr.NormalizeHost(host)); parseErr == nil {
 			if err := g.validateAddr(ip); err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrSSRFBlocked, err)
+				return nil, fmt.Errorf("%w: %w", ErrSSRFBlocked, err)
 			}
 		}
 	}
@@ -194,7 +196,7 @@ func (g *UpstreamGuard) dialContext() func(ctx context.Context, network, address
 		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
 		}
 		if g.validateAddr == nil {
 			if err := validatePublicHost(host); err != nil {
@@ -239,7 +241,7 @@ func (g *UpstreamGuard) dialContext() func(ctx context.Context, network, address
 func (g *UpstreamGuard) checkResolvedIP(ip netip.Addr) error {
 	if g.validateAddr != nil {
 		if err := g.validateAddr(ip); err != nil {
-			return fmt.Errorf("%w: %v", ErrSSRFBlocked, err)
+			return fmt.Errorf("%w: %w", ErrSSRFBlocked, err)
 		}
 		return nil
 	}
@@ -248,7 +250,7 @@ func (g *UpstreamGuard) checkResolvedIP(ip netip.Addr) error {
 
 func validatePublicHost(host string) error {
 	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
-		return fmt.Errorf("%w: %v", ErrSSRFBlocked, err)
+		return fmt.Errorf("%w: %w", ErrSSRFBlocked, err)
 	}
 	if ip, err := netip.ParseAddr(netaddr.NormalizeHost(host)); err == nil {
 		return validatePublicIP(ip)
@@ -260,7 +262,7 @@ func validatePublicIP(addr netip.Addr) error {
 	if !addr.IsValid() || addr.Zone() != "" {
 		return fmt.Errorf("%w: invalid or zoned IP", ErrSSRFBlocked)
 	}
-	if netguard.IsDisallowedIP(addr) || !netguard.IsPublicIP(addr) {
+	if ng.IsDisallowedIP(addr) || !ng.IsPublicIP(addr) {
 		return fmt.Errorf("%w: non-public IP %s", ErrSSRFBlocked, addr.Unmap().String())
 	}
 	return nil

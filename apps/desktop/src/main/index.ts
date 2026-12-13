@@ -1214,7 +1214,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       pinnedCards,
-      worldRadio,
       optionalPacks: optionalPacks.manager,
       ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
       artifactFiles: new ArtifactFiles({

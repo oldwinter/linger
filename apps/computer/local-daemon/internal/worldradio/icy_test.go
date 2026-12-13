@@ -2,6 +2,7 @@ package worldradio
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -59,7 +60,7 @@ func TestICYDemuxReaderStripsMetadataAndParsesTitles(t *testing.T) {
 			if n > 0 {
 				audioOut.Write(chunk[:n])
 			}
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {

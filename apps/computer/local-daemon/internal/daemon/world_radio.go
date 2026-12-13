@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	daemonlm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worldradio"
+	wr "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worldradio"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -49,22 +49,22 @@ func (a daemonWorldRadioASR) Available() bool {
 	return true
 }
 
-func (a daemonWorldRadioASR) Transcribe(ctx context.Context, req worldradio.ASRRequest) (worldradio.ASRResult, error) {
+func (a daemonWorldRadioASR) Transcribe(ctx context.Context, req wr.ASRRequest) (wr.ASRResult, error) {
 	if a.speech == nil {
-		return worldradio.ASRResult{}, worldradio.ErrLocalASRUnavailable
+		return wr.ASRResult{}, wr.ErrLocalASRUnavailable
 	}
-	res, err := a.speech.Transcribe(ctx, localmodels.SpeechTranscribeRequest{
+	res, err := a.speech.Transcribe(ctx, daemonlm.SpeechTranscribeRequest{
 		AudioWavBase64: req.AudioWavBase64,
 		Language:       req.Language,
 	})
 	if err != nil {
-		var speechErr *localmodels.SpeechTranscribeError
+		var speechErr *daemonlm.SpeechTranscribeError
 		if errors.As(err, &speechErr) && isSpeechUnavailableCode(speechErr.Code) {
-			return worldradio.ASRResult{}, fmt.Errorf("%w: %v", worldradio.ErrLocalASRUnavailable, err)
+			return wr.ASRResult{}, fmt.Errorf("%w: %w", wr.ErrLocalASRUnavailable, err)
 		}
-		return worldradio.ASRResult{}, err
+		return wr.ASRResult{}, err
 	}
-	return worldradio.ASRResult{
+	return wr.ASRResult{
 		Text:     res.Text,
 		Language: res.Language,
 		Duration: res.Duration,
@@ -74,8 +74,8 @@ func (a daemonWorldRadioASR) Transcribe(ctx context.Context, req worldradio.ASRR
 
 func isSpeechUnavailableCode(code string) bool {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
-	case localmodels.CodeToolNotInstalled,
-		localmodels.CodeSpeechUnsupported,
+	case daemonlm.CodeToolNotInstalled,
+		daemonlm.CodeSpeechUnsupported,
 		"MODEL_FILES_MISSING",
 		"ENGINE_NOT_INSTALLED",
 		"NO_MODEL_LOADED",
@@ -101,24 +101,24 @@ func (t daemonWorldRadioTTS) Available() bool {
 	return true
 }
 
-func (t daemonWorldRadioTTS) Synthesize(ctx context.Context, req worldradio.TTSRequest) (worldradio.TTSResult, error) {
+func (t daemonWorldRadioTTS) Synthesize(ctx context.Context, req wr.TTSRequest) (wr.TTSResult, error) {
 	if t.tts == nil {
-		return worldradio.TTSResult{}, worldradio.ErrLocalTTSUnavailable
+		return wr.TTSResult{}, wr.ErrLocalTTSUnavailable
 	}
-	res, err := t.tts.Synthesize(ctx, localmodels.TtsSynthesizeRequest{
+	res, err := t.tts.Synthesize(ctx, daemonlm.TtsSynthesizeRequest{
 		Input:          req.Text,
 		Voice:          req.Voice,
 		Speed:          req.Speed,
 		ResponseFormat: "wav",
 	})
 	if err != nil {
-		var ttsErr *localmodels.TtsSynthesizeError
+		var ttsErr *daemonlm.TtsSynthesizeError
 		if errors.As(err, &ttsErr) && isTTSUnavailableCode(ttsErr.Code) {
-			return worldradio.TTSResult{}, fmt.Errorf("%w: %v", worldradio.ErrLocalTTSUnavailable, err)
+			return wr.TTSResult{}, fmt.Errorf("%w: %w", wr.ErrLocalTTSUnavailable, err)
 		}
-		return worldradio.TTSResult{}, err
+		return wr.TTSResult{}, err
 	}
-	return worldradio.TTSResult{
+	return wr.TTSResult{
 		AudioWavBase64:  res.AudioWavBase64,
 		ContentType:     res.ContentType,
 		SampleRate:      int(res.SampleRate),
@@ -130,8 +130,8 @@ func (t daemonWorldRadioTTS) Synthesize(ctx context.Context, req worldradio.TTSR
 
 func isTTSUnavailableCode(code string) bool {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
-	case localmodels.CodeToolNotInstalled,
-		localmodels.CodeTtsUnsupported,
+	case daemonlm.CodeToolNotInstalled,
+		daemonlm.CodeTtsUnsupported,
 		"MODEL_FILES_MISSING",
 		"ENGINE_NOT_INSTALLED",
 		"NO_MODEL_LOADED",
@@ -205,7 +205,7 @@ func (l *daemonWorldRadioLLM) resolveHotTarget() (baseURL, servedModel, apiKey s
 		}
 	}
 	if authFn == nil {
-		if authProv, hasAuth := l.daemon.localModels.(localmodels.BackendAuthProvider); hasAuth {
+		if authProv, hasAuth := l.daemon.localModels.(daemonlm.BackendAuthProvider); hasAuth {
 			authFn = authProv.LookupProbeAuth
 		}
 	}
@@ -223,10 +223,10 @@ func (l *daemonWorldRadioLLM) Available() bool {
 	return ok
 }
 
-func (l *daemonWorldRadioLLM) Complete(ctx context.Context, req worldradio.LLMCompletionRequest) (worldradio.LLMCompletionResult, error) {
+func (l *daemonWorldRadioLLM) Complete(ctx context.Context, req wr.LLMCompletionRequest) (wr.LLMCompletionResult, error) {
 	baseURL, servedModel, apiKey, ok := l.resolveHotTarget()
 	if !ok {
-		return worldradio.LLMCompletionResult{}, worldradio.ErrLocalLLMUnavailable
+		return wr.LLMCompletionResult{}, wr.ErrLocalLLMUnavailable
 	}
 	endpointURL := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(endpointURL, "/chat/completions") {
@@ -253,12 +253,12 @@ func (l *daemonWorldRadioLLM) Complete(ctx context.Context, req worldradio.LLMCo
 	}
 	reqBytes, err := json.Marshal(bodyObj)
 	if err != nil {
-		return worldradio.LLMCompletionResult{}, err
+		return wr.LLMCompletionResult{}, err
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(reqBytes))
 	if err != nil {
-		return worldradio.LLMCompletionResult{}, err
+		return wr.LLMCompletionResult{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set(privacy.HeaderOMLXCacheStore, "off")
@@ -268,19 +268,19 @@ func (l *daemonWorldRadioLLM) Complete(ctx context.Context, req worldradio.LLMCo
 
 	resp, err := l.client.Do(httpReq)
 	if err != nil {
-		return worldradio.LLMCompletionResult{}, err
+		return wr.LLMCompletionResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return worldradio.LLMCompletionResult{}, fmt.Errorf("hot loopback LLM returned HTTP %d", resp.StatusCode)
+		return wr.LLMCompletionResult{}, fmt.Errorf("hot loopback LLM returned HTTP %d", resp.StatusCode)
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxWorldRadioLocalLLMBodyBytes+1))
 	if err != nil {
-		return worldradio.LLMCompletionResult{}, err
+		return wr.LLMCompletionResult{}, err
 	}
 	if len(rawBody) > maxWorldRadioLocalLLMBodyBytes {
-		return worldradio.LLMCompletionResult{}, errors.New("hot loopback LLM response exceeded size limit")
+		return wr.LLMCompletionResult{}, errors.New("hot loopback LLM response exceeded size limit")
 	}
 
 	var completion struct {
@@ -291,12 +291,12 @@ func (l *daemonWorldRadioLLM) Complete(ctx context.Context, req worldradio.LLMCo
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(rawBody, &completion); err != nil {
-		return worldradio.LLMCompletionResult{}, err
+		return wr.LLMCompletionResult{}, err
 	}
 	if len(completion.Choices) == 0 {
-		return worldradio.LLMCompletionResult{}, errors.New("hot loopback LLM returned no choices")
+		return wr.LLMCompletionResult{}, errors.New("hot loopback LLM returned no choices")
 	}
-	return worldradio.LLMCompletionResult{
+	return wr.LLMCompletionResult{
 		Content: strings.TrimSpace(completion.Choices[0].Message.Content),
 		Model:   servedModel,
 	}, nil
@@ -314,7 +314,8 @@ func loopbackOnlyDialContext(timeout time.Duration) func(ctx context.Context, ne
 			if !ip.Unmap().IsLoopback() {
 				return nil, fmt.Errorf("refusing non-loopback local LLM dial to %s", ip.String())
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			targetAddr := net.JoinHostPort(ip.Unmap().String(), port)
+			return dialer.DialContext(ctx, network, targetAddr)
 		}
 		if clean != "localhost" {
 			return nil, fmt.Errorf("refusing non-loopback local LLM host %q", host)
@@ -338,7 +339,7 @@ func loopbackOnlyDialContext(timeout time.Duration) func(ctx context.Context, ne
 	}
 }
 
-func resolveDefaultWorldRadio(d *Daemon, explicit *worldradio.Gateway, extraAllowedOrigins []string) *worldradio.Gateway {
+func resolveDefaultWorldRadio(d *Daemon, explicit *wr.Gateway, extraAllowedOrigins []string) *wr.Gateway {
 	if explicit != nil {
 		return explicit
 	}
@@ -353,7 +354,7 @@ func resolveDefaultWorldRadio(d *Daemon, explicit *worldradio.Gateway, extraAllo
 	}
 	allowed = append(allowed, extraAllowedOrigins...)
 
-	gw, err := worldradio.NewGateway(worldradio.GatewayOptions{
+	gw, err := wr.NewGateway(wr.GatewayOptions{
 		StateDirectory: d.stateDirectory,
 		AllowedOrigins: allowed,
 		LocalASR:       daemonWorldRadioASR{speech: d.localSpeech},
@@ -368,7 +369,7 @@ func resolveDefaultWorldRadio(d *Daemon, explicit *worldradio.Gateway, extraAllo
 }
 
 // WorldRadio exposes the Daemon's loopback World Radio gateway, or nil when disabled.
-func (d *Daemon) WorldRadio() *worldradio.Gateway {
+func (d *Daemon) WorldRadio() *wr.Gateway {
 	if d == nil {
 		return nil
 	}

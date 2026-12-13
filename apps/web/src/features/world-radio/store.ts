@@ -24,7 +24,6 @@ import {
 import { getLanguage } from "@/i18n/language";
 
 import {
-  applyAiTuneFilterWithFallback,
   buildAiTuneChips,
   isAiTuneFilterEmpty,
   removeAiTuneChip,
@@ -42,13 +41,19 @@ import {
   notifyDesktopWorldRadioBreakRecall,
   subscribeDesktopWorldRadioCommands,
   subscribeDesktopWorldRadioPowerEvents,
-  syncWorldRadioDesktopState,
 } from "./desktop-bridge";
+import { findNearestStation } from "./geo-math";
 import {
-  classifyWmoWeatherCode,
-  estimateLocalTime,
-  findNearestStation,
-} from "./geo-math";
+  createSessionUuid,
+  filterWorldRadioStations,
+  isHttpsPage,
+  isOfflineBrowser,
+  mergedStationsList,
+  syncWorldRadioDesktopSnapshot,
+  syncWorldRadioMediaSession,
+} from "./store-helpers";
+
+export { filterWorldRadioStations };
 import type {
   WorldRadioAiTuneChip,
   WorldRadioAiTuneFilter,
@@ -239,26 +244,6 @@ function setState(patch: Partial<WorldRadioState>): void {
   emit();
 }
 
-function createSessionUuid(): string {
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.randomUUID === "function"
-  ) {
-    return crypto.randomUUID();
-  }
-  return `wr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function isHttpsPage(): boolean {
-  return (
-    typeof window !== "undefined" && window.location?.protocol === "https:"
-  );
-}
-
-function isOfflineBrowser(): boolean {
-  return typeof navigator !== "undefined" && navigator.onLine === false;
-}
-
 function persistPreferences(): void {
   const snapshot: WorldRadioPersistedPreferences = {
     version: 1,
@@ -445,87 +430,21 @@ function detachDeviceChangeListener(): void {
 }
 
 function syncMediaSession(): void {
-  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) {
-    return;
-  }
-  const session = navigator.mediaSession;
-  if (!session) return;
-
-  const active =
-    state.hasActiveSession &&
-    (state.playbackStatus === "playing" ||
-      state.playbackStatus === "paused" ||
-      state.playbackStatus === "buffering");
-
-  if (!active || !state.currentStation) {
-    try {
-      session.metadata = null;
-      session.playbackState = "none";
-      session.setActionHandler("play", null);
-      session.setActionHandler("pause", null);
-      session.setActionHandler("nexttrack", null);
-    } catch {
-      // Some browsers restrict MediaSession handler clearing.
-    }
-    return;
-  }
-
-  const station = state.currentStation;
-  try {
-    if (typeof MediaMetadata === "function") {
-      session.metadata = new MediaMetadata({
-        title: state.icyTitle || station.name,
-        artist: `${station.city}, ${station.countryCode}`,
-        album: "LingerX World Radio",
-      });
-    }
-    session.playbackState =
-      state.playbackStatus === "playing" ? "playing" : "paused";
-    session.setActionHandler("play", () => {
+  syncWorldRadioMediaSession(state, {
+    onPlay: () => {
       void toggleWorldRadioPlayback();
-    });
-    session.setActionHandler("pause", () => {
+    },
+    onPause: () => {
       pauseWorldRadio();
-    });
-    session.setActionHandler("nexttrack", () => {
+    },
+    onNext: () => {
       void roamNextWorldRadioStation({ playStatic: true });
-    });
-  } catch {
-    // Ignore unsupported MediaSession action handlers.
-  }
+    },
+  });
 }
 
 function syncDesktopState(): void {
-  const station = state.currentStation;
-  const weather = station ? state.weatherByStationId[station.id] : undefined;
-  const weatherLabel = weather
-    ? `${weather.temperatureC}\u00b0C ${classifyWmoWeatherCode(weather.weatherCode)}`
-    : undefined;
-  const localTime = station ? estimateLocalTime(station.lon).hhmm : "";
-
-  syncWorldRadioDesktopState({
-    labEnabled: state.labEnabled,
-    playing: state.playbackStatus === "playing",
-    buffering: state.playbackStatus === "buffering",
-    muted: state.muted,
-    sourceMode: state.sourceMode,
-    airGapped: state.airGapped,
-    stationId: station?.id ?? "",
-    stationName: station?.name ?? "",
-    city: station?.city ?? "",
-    countryCode: station?.countryCode ?? "",
-    localTime,
-    ...(state.icyTitle ? { icyTitle: state.icyTitle } : {}),
-    ...(weatherLabel ? { weatherLabel } : {}),
-    breakMode: {
-      active: state.breakState.active,
-      watchingCount: state.breakState.watchingRoomIds.length,
-      recalled: state.breakState.recalled,
-      ...(state.breakState.recallReason
-        ? { recallReason: state.breakState.recallReason }
-        : {}),
-    },
-  });
+  syncWorldRadioDesktopSnapshot(state);
 }
 
 async function resolveDaemonBridge(
@@ -555,86 +474,6 @@ async function resolveDaemonBridge(
       isOfflineBrowser(),
   });
   return health?.ok ? bridge : null;
-}
-
-function mergedStationsList(
-  publicStations: readonly WorldRadioStation[],
-  customStations: readonly WorldRadioStation[],
-): WorldRadioStation[] {
-  if (customStations.length === 0) return [...publicStations];
-  const seen = new Set<string>();
-  const out: WorldRadioStation[] = [];
-  for (const s of customStations) {
-    seen.add(s.id);
-    out.push(s);
-  }
-  for (const s of publicStations) {
-    if (!seen.has(s.id)) out.push(s);
-  }
-  return out;
-}
-
-/** Filters available stations by HTTPS safety, country lock, language mode, and AI-tune chips. */
-export function filterWorldRadioStations(
-  current: WorldRadioState,
-  now: Date = new Date(),
-): WorldRadioStation[] {
-  const requireHttps = !current.daemonBridgeAvailable && isHttpsPage();
-  let pool = current.stations.filter((station) =>
-    requireHttps ? station.httpsReady : true,
-  );
-
-  if (current.countryLock) {
-    const locked = pool.filter(
-      (s) => s.countryCode.toUpperCase() === current.countryLock,
-    );
-    if (locked.length > 0) pool = locked;
-  }
-
-  if (
-    current.languageFilterMode === "skip-known" &&
-    current.skipKnownLanguages.length > 0
-  ) {
-    const skip = new Set(
-      current.skipKnownLanguages.map((l) => l.toLowerCase()),
-    );
-    const unfamiliar = pool.filter(
-      (s) =>
-        s.languages.length === 0 ||
-        !s.languages.some((l) => skip.has(l.toLowerCase())),
-    );
-    if (unfamiliar.length > 0) pool = unfamiliar;
-  } else if (
-    current.languageFilterMode === "learn" &&
-    current.learnLanguages.length > 0
-  ) {
-    const learn = new Set(current.learnLanguages.map((l) => l.toLowerCase()));
-    const learning = pool.filter((s) =>
-      s.languages.some((l) => learn.has(l.toLowerCase())),
-    );
-    if (learning.length > 0) pool = learning;
-  }
-
-  if (!isAiTuneFilterEmpty(current.aiTuneFilter)) {
-    const aiMatched = applyAiTuneFilterWithFallback(
-      pool,
-      current.aiTuneFilter,
-      now,
-    );
-    if (aiMatched.length > 0) {
-      pool = aiMatched;
-    } else {
-      // Relax language filter if AI prompt explicitly asked for a specific combo.
-      const globalAi = applyAiTuneFilterWithFallback(
-        current.stations.filter((s) => (requireHttps ? s.httpsReady : true)),
-        current.aiTuneFilter,
-        now,
-      );
-      if (globalAi.length > 0) pool = globalAi;
-    }
-  }
-
-  return pool;
 }
 
 function pickNextStationFromPool(

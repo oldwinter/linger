@@ -134,7 +134,6 @@ import {
   MIN_PINNED_CARD_OPACITY,
 } from "../shared/pinned-cards.js";
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
-import type { WorldRadioHost } from "./world-radio/index.js";
 import { registerWorldRadioIpc } from "./world-radio/ipc.js";
 
 export interface DesktopMobileCompanionHost {
@@ -551,7 +550,6 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
-  readonly #worldRadio: WorldRadioHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -576,7 +574,6 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
-    worldRadio?: WorldRadioHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -611,7 +608,6 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
-    this.#worldRadio = options.worldRadio;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -1546,14 +1542,8 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
-    // Labs World Radio
     this.#unsubscribe.push(
-      registerWorldRadioIpc({
-        handle: handleMainFrame,
-        sendToWindow,
-        ctx,
-        ...(this.#worldRadio ? { host: this.#worldRadio } : {}),
-      }),
+      registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
     );
   }
 
