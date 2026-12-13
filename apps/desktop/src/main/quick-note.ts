@@ -393,6 +393,7 @@ export class QuickNoteModule implements Module {
     if (!this.#ctx || this.#stopping) return;
     this.#mode = mode;
     this.#resetAutoClose();
+    this.#ctx.bus.emit("quick-panel.shown", mode);
     if (this.#window && !this.#window.isDestroyed()) {
       const wasHidden =
         typeof this.#window.isVisible === "function" &&

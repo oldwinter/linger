@@ -44,6 +44,12 @@ inputs:
   upload-artifacts:
     description: Upload individual release files as workflow artifacts (set false when caller uploads grouped test artifacts).
     default: "true"
+  package-profile:
+    description: Wave 2B desktop package profile (slim or offline-full).
+    default: "offline-full"
+  emit-offline-full:
+    description: When true with package-profile=slim, also emit companion offline-full installers without recompiling.
+    default: "false"
 
 runs:
   using: composite
@@ -269,6 +275,8 @@ runs:
         LINGER_DIAGNOSTICS_UPLOAD_URL: ${{ inputs.diagnostics-upload-url }}
         DESKTOP_REQUIRE_MACOS_SIGNING: ${{ inputs.require-macos-signing }}
         LINGER_MACOS_WINDOW_SHARE_BIN: ${{ inputs.macos-window-share-bin }}
+        LINGER_PACKAGE_PROFILE: ${{ inputs.package-profile }}
+        LINGER_EMIT_OFFLINE_FULL: ${{ inputs.emit-offline-full }}
       run: scripts/ci/desktop-release.sh build ${{ inputs.target }}
     - name: Prune unused Go build cache entries
       if: success() && steps.gobuild.outputs.cache-hit != 'true'
@@ -382,6 +390,78 @@ runs:
       if: inputs.upload-artifacts == 'true' && inputs.target == 'win32-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/windows-setup.sha256
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    # Wave 2B optional capability packs (emitted in slim profile).
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'darwin-arm64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-voice-darwin-arm64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'darwin-arm64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-computer-use-darwin-arm64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'linux-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-voice-linux-x64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'linux-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-computer-use-linux-x64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'win32-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-voice-win32-x64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'win32-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-computer-use-win32-x64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.target == 'win32-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-windows-shell-win32-x64.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    # Wave 2B companion offline-full installers (overlaid from the same compiled dist/).
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'darwin-arm64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64-offline-full.dmg
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'linux-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64-offline-full.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'win32-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-windows-x64-offline-full-setup.exe
         archive: false
         if-no-files-found: error
         retention-days: 14

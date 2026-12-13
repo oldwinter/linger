@@ -1,51 +1,91 @@
-import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
-  Activity01Icon,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
+import {
   ArrowExpand01Icon,
   ArrowShrink01Icon,
   Cancel01Icon,
-  CheckListIcon,
-  Clock01Icon,
-  ComputerTerminal01Icon,
-  File01Icon,
-  Globe02Icon,
-  HierarchyIcon,
-  InformationCircleIcon,
-  Message01Icon,
   PlusSignIcon,
-  RoboticIcon,
-  Settings01Icon,
   SidebarRightIcon,
 } from "@hugeicons/core-free-icons";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { roomSurfaceMessages } from "../room-surface.messages";
-import { ActorAvatar } from "../members/actor-avatar";
-
 import type { PanelCreateChoice } from "./panel-create-items";
 import { panelCreateItems } from "./panel-create-items";
+import { PanelTabContextMenu } from "./panel-tab-context-menu";
+import { PanelTabGlyph } from "./panel-tab-icon";
+import { resolvePanelCreateIcon } from "./panel-tab-icons";
 import { panelTabText } from "./panel-tab-label";
+import {
+  computeDragTargetIndex,
+  computeDragTranslateOffsets,
+  computeTabTooltipPosition,
+  getCollidingTabIds,
+  measureDragGeometry,
+  type FloatingPosition,
+  type PanelTabDragGeometry,
+} from "./panel-tab-strip-helpers";
 import type { PanelTab } from "./panel-tab-types";
 import { sidePanelMessages as m } from "./side-panel.messages";
 
-const kindIcons = {
-  agentActivity: Activity01Icon,
-  taskActivity: Activity01Icon,
-  agentInfo: RoboticIcon,
-  agentTasks: CheckListIcon,
-  file: File01Icon,
-  thread: Message01Icon,
-  roomSettings: Settings01Icon,
-  roomInfo: InformationCircleIcon,
-  routines: Clock01Icon,
-  collaboration: HierarchyIcon,
-  terminals: ComputerTerminal01Icon,
-  url: Globe02Icon,
-} as const;
-
 export type { PanelCreateChoice };
+
+export type PanelTabStatus = "running" | "awaitingConfirm" | "failed";
+
+type TabPresentation = "active" | "compact" | "icon";
+
+interface TabTooltipState {
+  anchor: HTMLElement;
+  label: string;
+  status?: PanelTabStatus;
+  tabId: string;
+}
+
+interface TabContextMenuState {
+  anchor: HTMLElement;
+  label: string;
+  tabId: string;
+  x: number;
+  y: number;
+}
+
+function statusDotClass(status: PanelTabStatus): string {
+  if (status === "failed") return "bg-app-danger";
+  if (status === "awaitingConfirm") return "bg-app-warning";
+  return "bg-app-success";
+}
+
+function statusLabel(status: PanelTabStatus, t: Translate): string {
+  if (status === "failed") return t(m.tabStatusFailed);
+  if (status === "awaitingConfirm") return t(m.tabStatusAwaitingConfirm);
+  return t(m.tabStatusRunning);
+}
+
+function formatTabTitleWithStatus(
+  label: string,
+  status: PanelTabStatus | null | undefined,
+  t: Translate,
+): string {
+  if (status === "failed") return t(m.tabTooltipFailed, { title: label });
+  if (status === "awaitingConfirm") {
+    return t(m.tabTooltipAwaitingConfirm, { title: label });
+  }
+  if (status === "running") return t(m.tabTooltipRunning, { title: label });
+  return label;
+}
 
 export function PanelTabStrip({
   activeTabId,
@@ -55,6 +95,7 @@ export function PanelTabStrip({
   maximized = false,
   onActivate,
   onClose,
+  onCloseOthers,
   onReorder,
   onCollapse,
   onCreate,
@@ -69,38 +110,79 @@ export function PanelTabStrip({
   maximized?: boolean;
   onActivate: (tabId: string) => void;
   onClose: (tabId: string) => void;
+  onCloseOthers?: (keepTabId: string) => void;
   onReorder?: (tabId: string, targetId: string) => void;
   onCollapse: () => void;
   onCreate: (choice: PanelCreateChoice) => void;
   onToggleMaximize: () => void;
-  statusByTabId?: Record<
-    string,
-    "running" | "awaitingConfirm" | "failed" | null | undefined
-  >;
+  statusByTabId?: Record<string, PanelTabStatus | null | undefined>;
   tabs: PanelTab[];
 }) {
   const t = useT();
+  const tooltipId = useId();
+  const [tooltip, setTooltip] = useState<TabTooltipState | null>(null);
+  const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(
+    null,
+  );
+  const pointerDownTabRef = useRef<string | null>(null);
   const { scrollRef, preview, clearDrag, onDragOver, onDrop, onDragStart } =
     usePanelTabDrag({ activeTabId, launcherOpen, onReorder, tabs });
+
+  const visibleTooltip =
+    tooltip &&
+    !contextMenu &&
+    !preview &&
+    !launcherOpen &&
+    tooltip.tabId !== activeTabId &&
+    tabs.some((candidate) => candidate.id === tooltip.tabId)
+      ? tooltip
+      : null;
+
+  const visibleContextMenu =
+    contextMenu &&
+    !launcherOpen &&
+    tabs.some((candidate) => candidate.id === contextMenu.tabId)
+      ? contextMenu
+      : null;
+
   useEffect(() => {
     if (!activeTabId || launcherOpen) return;
     document
       .getElementById(`panel-tab-${activeTabId}`)
       ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activeTabId, launcherOpen]);
+
+  const dismissOverlays = () => {
+    setTooltip(null);
+    setContextMenu(null);
+  };
+
+  const handleCloseOthers = (keepTabId: string) => {
+    if (onCloseOthers) {
+      onCloseOthers(keepTabId);
+      return;
+    }
+    if (keepTabId !== activeTabId) {
+      onActivate(keepTabId);
+    }
+    for (const candidate of tabs) {
+      if (candidate.id !== keepTabId) {
+        onClose(candidate.id);
+      }
+    }
+  };
+
   const resizeLabel = t(maximized ? m.restoreSidebar : m.maximizeSidebar);
   const hideLabel = t(roomSurfaceMessages.hideSidebar);
   const resizeIcon = maximized ? ArrowShrink01Icon : ArrowExpand01Icon;
   const createItems: ActionMenuItem[] = panelCreateItems(
     includeAgentInfo,
     isDirectRoom,
-  ).map((item) => {
-    return {
-      icon: <Icon icon={kindIcons[item.kind] ?? File01Icon} size={14} />,
-      label: t(item.label),
-      onSelect: () => onCreate(item.kind),
-    };
-  });
+  ).map((item) => ({
+    icon: <Icon icon={resolvePanelCreateIcon(item.kind)} size={14} />,
+    label: t(item.label),
+    onSelect: () => onCreate(item.kind),
+  }));
 
   if (launcherOpen) {
     return (
@@ -134,6 +216,15 @@ export function PanelTabStrip({
     );
   }
 
+  const collidingTabIds = getCollidingTabIds(tabs);
+  const dragOffsets = preview
+    ? computeDragTranslateOffsets(
+        preview.geometry,
+        preview.source,
+        preview.target,
+      )
+    : null;
+
   return (
     <div
       className="flex h-11 shrink-0 items-center bg-sidebar pl-1"
@@ -143,143 +234,59 @@ export function PanelTabStrip({
         {/* eslint-disable-next-line jsx-a11y/interactive-supports-focus -- composite widget: focus is managed on its child items */}
         <div
           aria-label={t(m.panelTabs)}
-          className="panel-tab-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden pr-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="panel-tab-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           ref={scrollRef}
           role="tablist"
           onDragOver={onDragOver}
           onDrop={onDrop}
+          onScroll={() => setTooltip(null)}
         >
           {tabs.map((tab, index) => {
-            let position = index;
-            if (preview) {
-              if (index === preview.source) position = preview.target;
-              else if (
-                preview.source < preview.target &&
-                index > preview.source &&
-                index <= preview.target
-              )
-                position -= 1;
-              else if (
-                preview.source > preview.target &&
-                index >= preview.target &&
-                index < preview.source
-              )
-                position += 1;
-            }
-            const isGhost = preview?.source === index;
             const selected = tab.id === activeTabId;
-            const tabIcon = kindIcons[tab.kind] ?? File01Icon;
-            const status = statusByTabId[tab.id];
-            // The icons identify Agent and Activity tabs; show just the name.
+            const presentation: TabPresentation = selected
+              ? "active"
+              : collidingTabIds.has(tab.id)
+                ? "compact"
+                : "icon";
+            const status = statusByTabId[tab.id] ?? undefined;
             const { label, name: visibleLabel } = panelTabText(tab, t);
             return (
-              <div
-                className={`group relative flex h-8 shrink-0 items-stretch rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "outline outline-1 outline-dashed outline-app-focus bg-app-hover [&>button]:opacity-25" : ""} ${
-                  selected
-                    ? "min-w-[140px] max-w-[220px] bg-card text-foreground shadow-outline"
-                    : "min-w-[116px] max-w-[180px] bg-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-                }`}
+              <PanelTabStripItem
+                canReorder={Boolean(onReorder)}
+                index={index}
+                isGhost={preview?.source === index}
                 key={tab.id}
-                data-drag-placeholder={isGhost ? "true" : undefined}
-                style={
-                  preview
-                    ? {
-                        transform: `translateX(${preview.positions[position]! - preview.positions[index]!}px)`,
-                      }
-                    : undefined
+                label={label}
+                offsetX={dragOffsets?.[index]}
+                onActivate={onActivate}
+                onClose={onClose}
+                onDismissOverlays={dismissOverlays}
+                onDragEnd={clearDrag}
+                onDragStart={onDragStart}
+                onHideTooltip={(tabId) =>
+                  setTooltip((current) =>
+                    current?.tabId === tabId ? null : current,
+                  )
                 }
-              >
-                <button
-                  aria-label={label}
-                  aria-controls={`panel-view-${tab.id}`}
-                  aria-selected={selected}
-                  draggable={Boolean(onReorder)}
-                  title={label}
-                  onDragStart={(event) => onDragStart(event, tab, index)}
-                  onDragEnd={clearDrag}
-                  className="flex min-w-0 flex-1 items-center gap-1 pl-1.5 pr-1 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
-                  data-active={selected ? "true" : undefined}
-                  id={`panel-tab-${tab.id}`}
-                  onClick={() => onActivate(tab.id)}
-                  onKeyDown={(event) => {
-                    const currentIndex = tabs.findIndex(
-                      (candidate) => candidate.id === tab.id,
-                    );
-                    if (
-                      event.altKey &&
-                      event.shiftKey &&
-                      (event.key === "ArrowLeft" || event.key === "ArrowRight")
-                    ) {
-                      const target =
-                        tabs[
-                          currentIndex + (event.key === "ArrowLeft" ? -1 : 1)
-                        ];
-                      event.preventDefault();
-                      if (target) onReorder?.(tab.id, target.id);
-                      return;
-                    }
-                    const nextIndex =
-                      event.key === "ArrowRight"
-                        ? (currentIndex + 1) % tabs.length
-                        : event.key === "ArrowLeft"
-                          ? (currentIndex - 1 + tabs.length) % tabs.length
-                          : event.key === "Home"
-                            ? 0
-                            : event.key === "End"
-                              ? tabs.length - 1
-                              : null;
-                    if (nextIndex == null || currentIndex < 0) return;
-                    const nextTab = tabs[nextIndex];
-                    if (!nextTab) return;
-                    event.preventDefault();
-                    document.getElementById(`panel-tab-${nextTab.id}`)?.focus();
-                    onActivate(nextTab.id);
-                  }}
-                  role="tab"
-                  tabIndex={selected ? 0 : -1}
-                  type="button"
-                >
-                  {tab.kind === "agentInfo" && tab.actorId ? (
-                    // An Agent tab shows that Agent's own avatar.
-                    <ActorAvatar
-                      actorId={tab.actorId}
-                      kind="agent"
-                      name={visibleLabel}
-                      size="micro"
-                    />
-                  ) : (
-                    <Icon className="shrink-0" icon={tabIcon} size={16} />
-                  )}
-                  {status ? (
-                    <span
-                      aria-hidden
-                      className={`size-1.5 shrink-0 rounded-full ${
-                        status === "failed"
-                          ? "bg-app-danger"
-                          : status === "awaitingConfirm"
-                            ? "bg-app-warning"
-                            : "bg-app-success"
-                      }`}
-                    />
-                  ) : null}
-                  <span className="min-w-0 flex-1 truncate font-medium">
-                    {visibleLabel}
-                  </span>
-                </button>
-                <button
-                  data-voice-close
-                  aria-label={t(m.closeTab, { title: label })}
-                  className={`mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus ${
-                    selected
-                      ? "opacity-100"
-                      : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                  }`}
-                  onClick={() => onClose(tab.id)}
-                  type="button"
-                >
-                  <Icon icon={Cancel01Icon} size={12} />
-                </button>
-              </div>
+                onOpenContextMenu={(menu) => {
+                  setTooltip(null);
+                  setContextMenu(menu);
+                }}
+                onReorder={onReorder}
+                onShowTooltip={(nextTooltip) => {
+                  if (preview || contextMenu) return;
+                  setTooltip(nextTooltip);
+                }}
+                pointerDownTabRef={pointerDownTabRef}
+                presentation={presentation}
+                selected={selected}
+                showingTooltip={visibleTooltip?.tabId === tab.id}
+                status={status}
+                tab={tab}
+                tabs={tabs}
+                tooltipId={tooltipId}
+                visibleLabel={visibleLabel}
+              />
             );
           })}
         </div>
@@ -314,7 +321,358 @@ export function PanelTabStrip({
           <SidebarVisibilityIcon />
         </button>
       </div>
+
+      {visibleTooltip ? (
+        <PanelTabTooltip
+          anchor={visibleTooltip.anchor}
+          id={tooltipId}
+          label={visibleTooltip.label}
+          status={visibleTooltip.status}
+        />
+      ) : null}
+
+      {visibleContextMenu ? (
+        <PanelTabContextMenu
+          anchor={visibleContextMenu.anchor}
+          ariaLabel={t(m.tabActionsMenu, { title: visibleContextMenu.label })}
+          canCloseOthers={tabs.length > 1}
+          onCloseMenu={() => setContextMenu(null)}
+          onCloseOthers={() => handleCloseOthers(visibleContextMenu.tabId)}
+          onCloseTab={() => onClose(visibleContextMenu.tabId)}
+          x={visibleContextMenu.x}
+          y={visibleContextMenu.y}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function PanelTabStripItem({
+  canReorder,
+  index,
+  isGhost,
+  label,
+  offsetX,
+  onActivate,
+  onClose,
+  onDismissOverlays,
+  onDragEnd,
+  onDragStart,
+  onHideTooltip,
+  onOpenContextMenu,
+  onReorder,
+  onShowTooltip,
+  pointerDownTabRef,
+  presentation,
+  selected,
+  showingTooltip,
+  status,
+  tab,
+  tabs,
+  tooltipId,
+  visibleLabel,
+}: {
+  canReorder: boolean;
+  index: number;
+  isGhost: boolean;
+  label: string;
+  offsetX: number | undefined;
+  onActivate: (tabId: string) => void;
+  onClose: (tabId: string) => void;
+  onDismissOverlays: () => void;
+  onDragEnd: () => void;
+  onDragStart: (
+    event: DragEvent<HTMLButtonElement>,
+    tab: PanelTab,
+    index: number,
+  ) => void;
+  onHideTooltip: (tabId: string) => void;
+  onOpenContextMenu: (menu: TabContextMenuState) => void;
+  onReorder?: (tabId: string, targetId: string) => void;
+  onShowTooltip: (tooltip: TabTooltipState) => void;
+  pointerDownTabRef: RefObject<string | null>;
+  presentation: TabPresentation;
+  selected: boolean;
+  showingTooltip: boolean;
+  status?: PanelTabStatus;
+  tab: PanelTab;
+  tabs: PanelTab[];
+  tooltipId: string;
+  visibleLabel: string;
+}) {
+  const t = useT();
+  const titleText = formatTabTitleWithStatus(label, status, t);
+  const wrapperPresentationClass =
+    presentation === "active"
+      ? "shrink min-w-[88px] max-w-44 bg-popover text-foreground shadow-sm"
+      : presentation === "compact"
+        ? "shrink min-w-16 max-w-[92px] bg-muted/50 text-muted-foreground shadow-outline hover:bg-muted hover:text-foreground"
+        : "size-8 shrink-0 bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground";
+  const buttonPresentationClass =
+    presentation === "active"
+      ? "flex min-w-0 flex-1 items-center gap-1 rounded-l-full pl-2 pr-0.5 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+      : presentation === "compact"
+        ? "flex min-w-0 flex-1 items-center gap-1 rounded-full px-2 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+        : "flex size-full items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus";
+  const badgeRingClassName =
+    presentation === "active" ? "ring-popover" : "ring-sidebar";
+
+  const handleAuxClick = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onDismissOverlays();
+    onClose(tab.id);
+  };
+
+  const handleContextMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onOpenContextMenu({
+      anchor: event.currentTarget,
+      label,
+      tabId: tab.id,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.key === "ContextMenu" ||
+      (event.shiftKey && event.key === "F10")
+    ) {
+      event.preventDefault();
+      const rect = event.currentTarget.getBoundingClientRect();
+      onOpenContextMenu({
+        anchor: event.currentTarget,
+        label,
+        tabId: tab.id,
+        x: rect.left + rect.width / 2,
+        y: rect.bottom + 4,
+      });
+      return;
+    }
+    const currentIndex = tabs.findIndex((candidate) => candidate.id === tab.id);
+    if (
+      event.altKey &&
+      event.shiftKey &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    ) {
+      const target = tabs[currentIndex + (event.key === "ArrowLeft" ? -1 : 1)];
+      event.preventDefault();
+      if (target) onReorder?.(tab.id, target.id);
+      return;
+    }
+    const nextIndex =
+      event.key === "ArrowRight"
+        ? (currentIndex + 1) % tabs.length
+        : event.key === "ArrowLeft"
+          ? (currentIndex - 1 + tabs.length) % tabs.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? tabs.length - 1
+              : null;
+    if (nextIndex == null || currentIndex < 0) return;
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    event.preventDefault();
+    onDismissOverlays();
+    document.getElementById(`panel-tab-${nextTab.id}`)?.focus();
+    onActivate(nextTab.id);
+  };
+
+  return (
+    <div
+      className={`group relative flex h-8 items-stretch rounded-full transition-colors motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "bg-app-hover outline outline-1 outline-dashed outline-app-focus [&>button]:opacity-25" : ""} ${wrapperPresentationClass}`}
+      data-drag-placeholder={isGhost ? "true" : undefined}
+      data-tab-presentation={presentation}
+      style={
+        offsetX !== undefined
+          ? { transform: `translateX(${offsetX}px)` }
+          : undefined
+      }
+    >
+      <button
+        aria-controls={`panel-view-${tab.id}`}
+        aria-describedby={showingTooltip ? tooltipId : undefined}
+        aria-label={label}
+        aria-selected={selected}
+        className={buttonPresentationClass}
+        data-active={selected ? "true" : undefined}
+        draggable={canReorder}
+        id={`panel-tab-${tab.id}`}
+        onAuxClick={handleAuxClick}
+        onBlur={() => onHideTooltip(tab.id)}
+        onClick={() => {
+          pointerDownTabRef.current = null;
+          onDismissOverlays();
+          onActivate(tab.id);
+        }}
+        onContextMenu={handleContextMenu}
+        onDragEnd={onDragEnd}
+        onDragStart={(event) => {
+          onDismissOverlays();
+          onDragStart(event, tab, index);
+        }}
+        onFocus={(event) => {
+          if (selected || pointerDownTabRef.current === tab.id) {
+            pointerDownTabRef.current = null;
+            return;
+          }
+          onShowTooltip({
+            anchor: event.currentTarget,
+            label,
+            status,
+            tabId: tab.id,
+          });
+        }}
+        onKeyDown={handleKeyDown}
+        onMouseDown={(event) => {
+          pointerDownTabRef.current = tab.id;
+          onHideTooltip(tab.id);
+          if (event.button === 1) {
+            // Prevent browser autoscroll on middle-click before auxclick closes the tab.
+            event.preventDefault();
+          }
+        }}
+        onMouseEnter={(event) => {
+          if (selected) return;
+          onShowTooltip({
+            anchor: event.currentTarget,
+            label,
+            status,
+            tabId: tab.id,
+          });
+        }}
+        onMouseLeave={() => onHideTooltip(tab.id)}
+        role="tab"
+        tabIndex={selected ? 0 : -1}
+        title={showingTooltip ? undefined : titleText}
+        type="button"
+      >
+        <PanelTabGlyph
+          badgeRingClassName={badgeRingClassName}
+          name={visibleLabel}
+          size={16}
+          tab={tab}
+        />
+        {status && presentation === "icon" ? (
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute right-1 top-1 size-1.5 rounded-full ring-2 ring-sidebar ${statusDotClass(status)}`}
+            data-tab-status={status}
+            data-testid={`panel-tab-status-${tab.id}`}
+          />
+        ) : null}
+        {status && presentation !== "icon" ? (
+          <span
+            aria-hidden="true"
+            className={`size-1.5 shrink-0 rounded-full ${statusDotClass(status)}`}
+            data-tab-status={status}
+            data-testid={`panel-tab-status-${tab.id}`}
+          />
+        ) : null}
+        {presentation !== "icon" ? (
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {visibleLabel}
+          </span>
+        ) : null}
+      </button>
+      {selected ? (
+        <button
+          aria-label={t(m.closeTab, { title: label })}
+          className="mr-1 flex size-6 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+          data-voice-close
+          onClick={() => {
+            onDismissOverlays();
+            onClose(tab.id);
+          }}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={12} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function PanelTabTooltip({
+  anchor,
+  id,
+  label,
+  status,
+}: {
+  anchor: HTMLElement;
+  id: string;
+  label: string;
+  status?: PanelTabStatus;
+}) {
+  const t = useT();
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<FloatingPosition>(() =>
+    computeTabTooltipPosition(
+      anchor.getBoundingClientRect(),
+      { height: 24, width: 120 },
+      { height: window.innerHeight, width: window.innerWidth },
+    ),
+  );
+
+  useLayoutEffect(() => {
+    const updatePosition = () => {
+      const tooltipEl = tooltipRef.current;
+      const bounds = tooltipEl?.getBoundingClientRect();
+      const size = {
+        height: tooltipEl?.offsetHeight || bounds?.height || 24,
+        width: tooltipEl?.offsetWidth || bounds?.width || 120,
+      };
+      const next = computeTabTooltipPosition(
+        anchor.getBoundingClientRect(),
+        size,
+        { height: window.innerHeight, width: window.innerWidth },
+      );
+      setPosition((current) =>
+        current.left === next.left &&
+        current.top === next.top &&
+        current.side === next.side
+          ? current
+          : next,
+      );
+    };
+    updatePosition();
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? undefined
+        : new ResizeObserver(updatePosition);
+    if (tooltipRef.current) observer?.observe(tooltipRef.current);
+    return () => observer?.disconnect();
+  }, [anchor, label, status]);
+
+  const portalContainer = anchor.closest("dialog[open]") ?? document.body;
+
+  return createPortal(
+    <div
+      className="town-tooltip-enter pointer-events-none fixed z-[100] flex max-w-60 items-center gap-1.5 rounded-md bg-primary px-2 py-1 text-xs leading-4 text-primary-foreground shadow-md"
+      data-side={position.side}
+      data-testid="panel-tab-tooltip"
+      id={id}
+      ref={tooltipRef}
+      role="tooltip"
+      style={{ left: position.left, top: position.top }}
+    >
+      <span className="truncate font-medium">{label}</span>
+      {status ? (
+        <span className="inline-flex shrink-0 items-center gap-1 opacity-85">
+          <span
+            aria-hidden="true"
+            className={`size-1.5 rounded-full ${statusDotClass(status)}`}
+          />
+          <span>{statusLabel(status, t)}</span>
+        </span>
+      ) : null}
+    </div>,
+    portalContainer,
   );
 }
 
@@ -344,13 +702,13 @@ function usePanelTabDrag({
   const scrollRef = useRef<HTMLDivElement>(null);
   const draggedTab = useRef<string | null>(null);
   const [preview, setPreview] = useState<{
+    geometry: PanelTabDragGeometry;
     source: number;
     target: number;
-    positions: number[];
   } | null>(null);
   const dragGeometry = useRef<{
-    positions: number[];
-    centers: number[];
+    geometry: PanelTabDragGeometry;
+    source: number;
   } | null>(null);
   const dropIndex = useRef<number | null>(null);
   const clearDrag = () => {
@@ -402,11 +760,11 @@ function usePanelTabDrag({
     if (event.clientX < bounds.left + 32) strip.scrollLeft -= 20;
     else if (event.clientX > bounds.right - 32) strip.scrollLeft += 20;
     const x = event.clientX + strip.scrollLeft;
-    const centers = dragGeometry.current.centers;
-    let target = centers.findIndex((center) => x < center);
-    if (target < 0) target = tabs.length - 1;
-    else if (target > 0 && x - centers[target - 1]! < centers[target]! - x)
-      target -= 1;
+    const target = computeDragTargetIndex(
+      dragGeometry.current.geometry,
+      dragGeometry.current.source,
+      x,
+    );
     dropIndex.current = target;
     setPreview((current) =>
       current && current.target !== target ? { ...current, target } : current,
@@ -430,15 +788,10 @@ function usePanelTabDrag({
     const bounds = Array.from(strip.children).map((child) =>
       child.getBoundingClientRect(),
     );
-    const positions = bounds.map((rect) => rect.left + strip.scrollLeft);
-    dragGeometry.current = {
-      positions,
-      centers: bounds.map(
-        (rect) => rect.left + rect.width / 2 + strip.scrollLeft,
-      ),
-    };
+    const geometry = measureDragGeometry(bounds, strip.scrollLeft);
+    dragGeometry.current = { geometry, source: index };
     dropIndex.current = index;
-    setPreview({ source: index, target: index, positions });
+    setPreview({ geometry, source: index, target: index });
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", tab.id);
   };

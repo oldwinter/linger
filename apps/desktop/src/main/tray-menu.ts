@@ -26,6 +26,7 @@ export const NETWORK_ACTIVITY_NAVIGATE_PATH = "/settings/network";
 export const PINNED_CARDS_NAVIGATE_PATH = "/library/pinned-cards";
 export const SETTINGS_NAVIGATE_PATH = "/settings";
 export const ABOUT_NAVIGATE_PATH = "/settings/about";
+export const EVOLUTION_ATLAS_NAVIGATE_PATH = "/evolution";
 
 const MAX_SUBMENU_LABEL_CHARS = 40;
 const MAX_TERMINALS_SUBMENU_ITEMS = 8;
@@ -50,6 +51,8 @@ export type TrayMenuIconName =
   | "reconnect"
   | "mobile-companion"
   | "about"
+  | "evolution-atlas"
+  | "onboarding"
   | "update"
   | "settings"
   | "logs"
@@ -89,6 +92,8 @@ export type TrayAction =
   | "stop-computer-use-app"
   | "stop-all-computer-use"
   | "open-about"
+  | "open-evolution-atlas"
+  | "open-onboarding"
   | "open-settings"
   | "install-update"
   | "install-update-now"
@@ -814,6 +819,12 @@ export const trayMenu = (
       label: t(m.about),
       ...(state.appVersion ? { sublabel: `v${state.appVersion}` } : {}),
     },
+    {
+      kind: "action",
+      action: "open-evolution-atlas",
+      icon: "evolution-atlas",
+      label: t(m.evolutionAtlas),
+    },
     ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
     {
       kind: "action",
@@ -821,6 +832,12 @@ export const trayMenu = (
       icon: "settings",
       label: t(m.settings),
       accelerator: "CommandOrControl+,",
+    },
+    {
+      kind: "action",
+      action: "open-onboarding",
+      icon: "onboarding",
+      label: t(m.gettingStarted),
     },
   ];
 

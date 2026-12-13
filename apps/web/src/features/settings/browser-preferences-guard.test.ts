@@ -23,6 +23,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/desktop-update/release-unbox-model.ts":
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
+  "features/evolution-atlas/evolution-atlas-storage.ts":
+    "Evolution Atlas seen-edition watermark and explored-milestone markers (`lingerx.evolutionAtlas.*`), managed inline inside the Evolution Atlas; clearing browser caches must not reset explored progress.",
   "features/herdr-core/terminal-project.ts":
     "Per-account, Computer and Room terminal layout and local launch receipts, managed inside the terminal workspace.",
   "features/labs/experimental-features-store.ts":
@@ -41,6 +43,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The line you chose to tell from a meeting; clearing it would forget which part you picked.",
   "features/memory/meeting-follow-ups.ts":
     "Checked to-dos for one meeting on this computer; clearing them would mark that list undone.",
+  "features/onboarding-lx/store.ts":
+    "Account-scoped in-app onboarding completion and checklist milestone progress (`linger.onboarding-lx.v1:*`); clearing browser caches must not replay onboarding.",
   "features/rooms/agent-computer-identity.ts":
     "Per-Tenant collapsed Computer Space group state in the sidebar (`linger:sidebar-collapsed-computers:*`), layout state toggled inline on Computer group headers.",
   "features/rooms/interface-mode/discovery.ts":

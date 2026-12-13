@@ -499,6 +499,11 @@ export function createAppRoutes(
           path: "goals",
         },
         {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("evolution-atlas"),
+          path: "evolution",
+        },
+        {
           path: "apps/webhooks",
           loader: ({ params }) =>
             redirect(`/t/${params.tenantId}/apps?tab=webhooks`),

@@ -29,7 +29,7 @@ VIAddVersionKey "FileDescription" "LingerX Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "LingerX"
-VIAddVersionKey "LegalCopyright" "LingerX"
+VIAddVersionKey "LegalCopyright" "Based on Linger · © 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD."
 
 !define MUI_ICON "${STAGE}\resources\linger.ico"
 !define MUI_UNICON "${STAGE}\resources\linger.ico"

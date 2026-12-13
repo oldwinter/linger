@@ -2,6 +2,7 @@
 
 !apps/web/Dockerfile
 !.dockerignore
+!LICENSE
 !NOTICE
 !third_party
 !third_party/licenses

@@ -214,8 +214,10 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Terminal Workspace",
       "Devices & Tools",
       "About LingerX",
+      "Evolution Atlas",
       "Check for Updates…",
       "Settings…",
+      "Onboarding Guide…",
       "Show Logs",
       "Copy Recent Logs",
       "Save Diagnostics…",
@@ -591,13 +593,13 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
 
   it("preserves all 7 update states and autoInstallUpdatesWhenIdle copy in Group 4", () => {
     const findUpdateSlice = (items: readonly TrayMenuItem[]) => {
-      const aboutIdx = items.findIndex(
-        (i) => i.kind === "action" && i.action === "open-about",
+      const atlasIdx = items.findIndex(
+        (i) => i.kind === "action" && i.action === "open-evolution-atlas",
       );
       const settingsIdx = items.findIndex(
         (i) => i.kind === "action" && i.action === "open-settings",
       );
-      return items.slice(aboutIdx + 1, settingsIdx);
+      return items.slice(atlasIdx + 1, settingsIdx);
     };
 
     expect(

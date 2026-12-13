@@ -67,6 +67,8 @@ tags:
     description: Local-first Moments editorial editions, Ideas signal alchemy desk, and Host-Verified Autonomous Goals wired to Work Items, Proactive Rules, and Another Me.
   - name: Local Mirror & Recovery
     description: Human-readable local Agent Vault Mirror with secret redaction, explicit external-edit apply-back, and reversible Local Recovery time-machine snapshots.
+  - name: Enterprise
+    description: On-premises Team Edition organization governance, offline Ed25519 licensing, RBAC and offboarding, SSO/OIDC/LDAP providers, security policy locks, tamper-evident audit exports, and shared inference pool.
 security:
   - sessionCookie: []
 paths:
@@ -7614,8 +7616,56 @@ paths:
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
         '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/enterprise/sso/providers:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/enterprisePublicSSOProviders'
+  /v0/enterprise/sso/{providerSlug}/start:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/enterpriseSSOLoginStart'
+  /v0/enterprise/sso/{providerSlug}/callback:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/enterpriseSSOCallback'
+  /v0/tenants/{tenantId}/enterprise/status:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseStatus'
+  /v0/tenants/{tenantId}/enterprise/organization:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseOrganization'
+  /v0/tenants/{tenantId}/enterprise/license:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseLicense'
+  /v0/tenants/{tenantId}/enterprise/members:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseMembers'
+  /v0/tenants/{tenantId}/enterprise/members/{memberId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseMemberById'
+  /v0/tenants/{tenantId}/enterprise/members/{memberId}/offboard:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseMemberOffboard'
+  /v0/tenants/{tenantId}/enterprise/members/invitations:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseMemberInvitations'
+  /v0/tenants/{tenantId}/enterprise/members/invitations/{invitationId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseMemberInvitationById'
+  /v0/tenants/{tenantId}/enterprise/sso/providers:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseSSOProviders'
+  /v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseSSOProviderById'
+  /v0/tenants/{tenantId}/enterprise/security-policy:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseSecurityPolicy'
+  /v0/tenants/{tenantId}/enterprise/audit-events:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseAuditEvents'
+  /v0/tenants/{tenantId}/enterprise/audit-events/export:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseAuditExport'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/nodes:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceNodes'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceNodeById'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/quotas:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceQuotas'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/quotas/{quotaId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceQuotaById'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/tokens:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceTokens'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/tokens/{tokenId}:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceTokenById'
+  /v0/tenants/{tenantId}/enterprise/inference-pool/usage:
+    $ref: '../paths/teamhub-public-enterprise.yaml#/tenantEnterpriseInferenceUsage'
 components:
   schemas:
+    EnterpriseErrorCode:
+      $ref: '../components/enterprise.yaml#/components/schemas/EnterpriseErrorCode'
     VoiceLiveClientEvent:
       $ref: '../components/voice-media.yaml#/components/schemas/VoiceLiveClientEvent'
     VoiceLiveRuntimeEvent:

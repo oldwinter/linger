@@ -45,6 +45,10 @@ export function buildOptionalPacks(options?: {
   version?: string;
   format?: "tar.zst" | "tar.gz";
   outputDir?: string;
+  manifestDir?: string;
+  releaseAssets?: boolean;
+  appName?: string;
+  tagPrefix?: string;
   mirrorBases?: readonly string[];
   packDirs?: Partial<
     Record<"voice" | "computer-use" | "windows-shell", string>

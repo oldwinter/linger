@@ -67,11 +67,16 @@ import {
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
+  DESKTOP_ABOUT_EXTERNAL_URLS,
+  DESKTOP_ABOUT_LINK_TARGETS,
+} from "./upstream-attribution.js";
+import {
   hasForbiddenObjectKeys,
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import { registerOnboardingLxDesktopIpc } from "./onboarding-lx/ipc.js";
 import {
   registerOptionalPacksIpc,
   type OptionalPackManager,
@@ -137,12 +142,6 @@ export interface DesktopAboutHost {
   readonly openExternal?: (url: string) => Promise<void>;
   readonly restartApp?: () => Promise<void>;
 }
-
-const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
-  repo: "https://github.com/oldwinter/linger",
-  releases: "https://github.com/oldwinter/linger/releases",
-  issues: "https://github.com/oldwinter/linger/issues",
-};
 
 const noControlChars = (value: string): boolean => !hasControlChars(value);
 
@@ -253,7 +252,7 @@ const updatePreferencesPatchInput = z
   })
   .strict();
 const aboutPathTargetInput = z.enum(["config", "logs", "localHome", "updates"]);
-const aboutLinkTargetInput = z.enum(["repo", "releases", "issues"]);
+const aboutLinkTargetInput = z.enum(DESKTOP_ABOUT_LINK_TARGETS);
 const changelogVersionInput = z
   .string()
   .trim()
@@ -1186,7 +1185,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.aboutOpenExternal, async (rawTarget) => {
       const target: DesktopAboutLinkTarget =
         aboutLinkTargetInput.parse(rawTarget);
-      const url = ABOUT_EXTERNAL_URLS[target];
+      const url = DESKTOP_ABOUT_EXTERNAL_URLS[target];
       if (this.#aboutHost?.openExternal) {
         await this.#aboutHost.openExternal(url);
         return;
@@ -1344,34 +1343,30 @@ export class DesktopIpcModule implements Module {
     const agentPackages = this.#agentPackages;
     if (agentPackages) {
       handleMainFrame(IPC.agentPackageSave, (request) => {
+        const req = request as { bytes?: unknown; filename?: unknown } | null;
         if (
-          !request ||
-          typeof request !== "object" ||
-          typeof (request as { filename?: unknown }).filename !== "string" ||
-          !((request as { bytes?: unknown }).bytes instanceof Uint8Array)
+          !req ||
+          typeof req !== "object" ||
+          typeof req.filename !== "string" ||
+          !(req.bytes instanceof Uint8Array)
         ) {
           return { ok: false, code: "INVALID_REQUEST" } as const;
         }
-        const { bytes, filename } = request as {
-          filename: string;
-          bytes: Uint8Array;
-        };
-        return agentPackages.savePackage({ filename, bytes });
+        const { bytes, filename } = req;
+        return agentPackages.savePackage({ bytes, filename });
       });
-      handleMainFrame(IPC.agentPackageReveal, (savedPath) => {
-        if (typeof savedPath !== "string" || !savedPath.trim()) {
-          return { ok: false, code: "NOT_ALLOWED" } as const;
-        }
-        return agentPackages.revealSavedPackage(savedPath);
-      });
+      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
+        typeof savedPath === "string" && savedPath.trim()
+          ? agentPackages.revealSavedPackage(savedPath)
+          : ({ ok: false, code: "NOT_ALLOWED" } as const),
+      );
     }
 
     const piPrewarmer = this.#piPrewarmer;
-    if (piPrewarmer) {
-      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
-        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
-      });
-    }
+    if (piPrewarmer)
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) =>
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`),
+      );
 
     handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
       getMagpieInstallSpec(),
@@ -1543,6 +1538,8 @@ export class DesktopIpcModule implements Module {
           ]
         : []),
     );
+    // LingerX onboarding-lx
+    registerOnboardingLxDesktopIpc(handle, ctx);
   }
 
   async stop(): Promise<void> {

@@ -15,6 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { UpstreamAttributionInline } from "@/components/upstream-attribution";
+import { UpstreamAttributionAboutCard } from "@/components/upstream-attribution/about-card";
 import type {
   DesktopAboutApi,
   DesktopAboutInfo,
@@ -27,6 +29,7 @@ import type {
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -636,11 +639,13 @@ export function AboutSettingsPage() {
                     }`
                   : t(m.desktopOnlyUpdatesHint)}
               </p>
+              <UpstreamAttributionInline className="mt-2" />
             </div>
           </div>
 
           {hasDesktopUpdateBridge ? (
             <div className="flex flex-wrap items-center gap-2">
+              <AboutEvolutionAtlasButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
@@ -780,7 +785,9 @@ export function AboutSettingsPage() {
                 </Button>
               ) : null}
             </div>
-          ) : null}
+          ) : (
+            <AboutEvolutionAtlasButton />
+          )}
         </div>
 
         {hasDesktopUpdateBridge ? (
@@ -1398,6 +1405,9 @@ export function AboutSettingsPage() {
         pathError={pathError}
         pathRows={pathRows}
       />
+
+      {/* Open Source & Upstream Attribution (Modified Apache 2.0 §1(b)) */}
+      <UpstreamAttributionAboutCard onOpenLink={handleOpenLink} />
 
       {/* Project & Links */}
       <section

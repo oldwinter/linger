@@ -94,7 +94,9 @@ export function resolveToolsNodePath(
   }
   const stagedNodeRoot = path.join(options.home, "store", "runtime", "node");
   for (const entry of listDir(stagedNodeRoot)) {
-    if (entry.endsWith(".verified.json")) continue;
+    if (entry.endsWith(".verified.json") || entry.includes(".staging-")) {
+      continue;
+    }
     candidates.push(path.join(stagedNodeRoot, entry, nodeExe));
     candidates.push(path.join(stagedNodeRoot, entry, "bin", nodeExe));
   }

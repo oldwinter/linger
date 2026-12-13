@@ -86,6 +86,8 @@ export const trayMessages = defineMessages("tray", {
   interfaceModeExpert: "Expert Mode",
   interfaceModeUnavailable: "Open window to switch mode",
   about: "About LingerX",
+  evolutionAtlas: "Evolution Atlas",
+  gettingStarted: "Onboarding Guide…",
   settings: "Settings…",
   reconnect: "Reconnect This Computer",
   connect: "Connect This Computer…",

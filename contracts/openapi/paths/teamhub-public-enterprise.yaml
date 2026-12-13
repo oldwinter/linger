@@ -1,0 +1,1027 @@
+enterprisePublicSSOProviders:
+  get:
+    tags: [Enterprise]
+    operationId: listPublicEnterpriseSSOProviders
+    summary: List enabled SSO providers for the enterprise login screen.
+    description: >-
+      Unauthenticated discovery endpoint used by login screens to display
+      configured enterprise OIDC/SAML/LDAP sign-in options. Returns an empty
+      provider list with enterprise_mode=false on personal installations.
+    security: []
+    responses:
+      "200":
+        description: Enabled public SSO provider descriptors.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/PublicEnterpriseSSOProviderListResponse"
+      "500":
+        $ref: "../components/common.yaml#/components/responses/InternalError"
+
+enterpriseSSOLoginStart:
+  parameters:
+    - name: providerSlug
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 2
+        maxLength: 63
+        pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+  post:
+    tags: [Enterprise]
+    operationId: startEnterpriseSSOLogin
+    summary: Initiate an enterprise OIDC PKCE sign-in flow.
+    security: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/StartEnterpriseSSOLoginRequest"
+    responses:
+      "200":
+        description: Authorization redirect URL and OIDC state token.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/StartEnterpriseSSOLoginResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+enterpriseSSOCallback:
+  parameters:
+    - name: providerSlug
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 2
+        maxLength: 63
+        pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+  get:
+    tags: [Enterprise]
+    operationId: completeEnterpriseSSOCallback
+    summary: Complete an enterprise OIDC callback and establish a TeamHub session.
+    security: []
+    parameters:
+      - name: code
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: state
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - name: error
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: error_description
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 1024
+    responses:
+      "200":
+        description: Authenticated enterprise session.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/domain.yaml#/components/schemas/Session"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseStatus:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: getEnterpriseStatus
+    summary: Read enterprise mode status, organization identity, seat usage, and effective license decision.
+    responses:
+      "200":
+        description: Current enterprise status and license evaluation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseStatusResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseOrganization:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Enterprise]
+    operationId: updateEnterpriseOrganization
+    summary: Update enterprise organization display name, slug, or deployment fingerprint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpdateEnterpriseOrganizationRequest"
+    responses:
+      "200":
+        description: Updated enterprise organization.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseOrganization"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantEnterpriseLicense:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: getEnterpriseLicense
+    summary: Read the active offline Ed25519 enterprise license state and clock watermark.
+    responses:
+      "200":
+        description: Current license state and seat usage.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseLicenseResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [Enterprise]
+    operationId: installEnterpriseLicense
+    summary: Offline-verify and install a signed lingerx.license/v1 envelope.
+    description: >-
+      Verifies the Ed25519 signature, payload schema, and optional deployment
+      fingerprint completely offline without outbound network access. Always
+      remains accessible in unlicensed, grace, and expired_readonly states so
+      administrators can install renewed licenses.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/InstallEnterpriseLicenseRequest"
+    responses:
+      "200":
+        description: Installed license decision.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseLicenseResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseMembers:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseMembers
+    summary: List organization RBAC memberships and occupied seat count.
+    parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseMembershipStatus"
+      - name: role
+        in: query
+        required: false
+        schema:
+          $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseRole"
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+    responses:
+      "200":
+        description: Enterprise membership directory.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseMemberListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseMemberById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: memberId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Enterprise]
+    operationId: updateEnterpriseMember
+    summary: Update an enterprise member's RBAC role, department, or status.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpdateEnterpriseMemberRequest"
+    responses:
+      "200":
+        description: Updated enterprise membership.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseMember"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantEnterpriseMemberOffboard:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: memberId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Enterprise]
+    operationId: offboardEnterpriseMember
+    summary: Offboard a member, reclaim their seat, and revoke all active sessions and inference tokens.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/OffboardEnterpriseMemberRequest"
+    responses:
+      "200":
+        description: Offboarding summary with revoked session and token counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/OffboardEnterpriseMemberResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseMemberInvitations:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseMemberInvitations
+    summary: List organization member invitations.
+    parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInvitationStatus"
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+    responses:
+      "200":
+        description: Invitation list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseMemberInvitationListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Enterprise]
+    operationId: createEnterpriseMemberInvitation
+    summary: Create an organization member invitation subject to licensed seat cap.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseMemberInvitationRequest"
+    responses:
+      "201":
+        description: Created invitation and one-time token.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseMemberInvitationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantEnterpriseMemberInvitationById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: invitationId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Enterprise]
+    operationId: revokeEnterpriseMemberInvitation
+    summary: Revoke a pending organization member invitation.
+    responses:
+      "204":
+        description: Invitation revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseSSOProviders:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseSSOProviders
+    summary: List configured enterprise SSO and LDAP identity providers.
+    responses:
+      "200":
+        description: Configured identity providers.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseSSOProviderListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Enterprise]
+    operationId: createEnterpriseSSOProvider
+    summary: Configure a new enterprise OIDC, SAML, or LDAP identity provider.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseSSOProviderRequest"
+    responses:
+      "201":
+        description: Created SSO provider.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseSSOProvider"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantEnterpriseSSOProviderById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: providerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Enterprise]
+    operationId: updateEnterpriseSSOProvider
+    summary: Update an enterprise SSO or LDAP provider configuration.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpdateEnterpriseSSOProviderRequest"
+    responses:
+      "200":
+        description: Updated SSO provider.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseSSOProvider"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  delete:
+    tags: [Enterprise]
+    operationId: deleteEnterpriseSSOProvider
+    summary: Delete an enterprise SSO or LDAP provider configuration.
+    responses:
+      "204":
+        description: Provider deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseSecurityPolicy:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: getEnterpriseSecurityPolicy
+    summary: Read the centrally enforced enterprise security policy and locked fields.
+    description: >-
+      Remains readable and enforced even when the deployment license enters
+      expired_readonly so zero-egress and DLP controls never weaken.
+    responses:
+      "200":
+        description: Effective security policy lock configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseSecurityPolicy"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [Enterprise]
+    operationId: updateEnterpriseSecurityPolicy
+    summary: Update the centrally enforced enterprise security policy lock.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpdateEnterpriseSecurityPolicyRequest"
+    responses:
+      "200":
+        description: Updated security policy.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseSecurityPolicy"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseAuditEvents:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseAuditEvents
+    summary: Query append-only hash-chained enterprise audit events.
+    parameters:
+      - name: category
+        in: query
+        required: false
+        schema:
+          $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseAuditCategory"
+      - name: action
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 128
+      - name: outcome
+        in: query
+        required: false
+        schema:
+          $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseAuditOutcome"
+      - name: actor_account_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: before_seq
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+    responses:
+      "200":
+        description: Page of append-only audit events.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseAuditEventListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseAuditExport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Enterprise]
+    operationId: exportEnterpriseAuditReport
+    summary: Export a tamper-evident lingerx.audit.export/v1 compliance JSON report.
+    description: >-
+      Exports a contiguous hash-chained slice of enterprise_audit_events that can
+      be verified completely offline with lingerx-license-tool verify-audit.
+      Remains permanently accessible even in expired_readonly license state.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/ExportEnterpriseAuditReportRequest"
+    responses:
+      "200":
+        description: Hash-chained compliance audit report.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseAuditExportReport"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceNodes:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseInferenceNodes
+    summary: List on-premises shared inference pool nodes and health state.
+    responses:
+      "200":
+        description: Inference pool nodes.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceNodeListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Enterprise]
+    operationId: createEnterpriseInferenceNode
+    summary: Register a new shared on-premises inference pool node.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseInferenceNodeRequest"
+    responses:
+      "201":
+        description: Created inference pool node.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceNode"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantEnterpriseInferenceNodeById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: nodeId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Enterprise]
+    operationId: updateEnterpriseInferenceNode
+    summary: Update an enterprise shared inference node.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpdateEnterpriseInferenceNodeRequest"
+    responses:
+      "200":
+        description: Updated inference pool node.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceNode"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  delete:
+    tags: [Enterprise]
+    operationId: deleteEnterpriseInferenceNode
+    summary: Remove a shared inference pool node.
+    responses:
+      "204":
+        description: Inference node removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceQuotas:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseInferenceQuotas
+    summary: List org, role, and account inference pool quota rules.
+    responses:
+      "200":
+        description: Configured inference quotas.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceQuotaListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [Enterprise]
+    operationId: upsertEnterpriseInferenceQuota
+    summary: Create or update an inference pool quota rule.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/UpsertEnterpriseInferenceQuotaRequest"
+    responses:
+      "200":
+        description: Saved inference quota rule.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceQuota"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceQuotaById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: quotaId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Enterprise]
+    operationId: deleteEnterpriseInferenceQuota
+    summary: Delete an inference pool quota rule.
+    responses:
+      "204":
+        description: Quota rule deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceTokens:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseInferenceTokens
+    summary: List scoped shared inference pool tokens without returning secrets.
+    parameters:
+      - name: account_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Scoped inference tokens.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceTokenListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Enterprise]
+    operationId: createEnterpriseInferenceToken
+    summary: Issue a new scoped token for the shared on-premises inference pool.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseInferenceTokenRequest"
+    responses:
+      "201":
+        description: Created token metadata and one-time secret value.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/CreateEnterpriseInferenceTokenResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceTokenById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: tokenId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Enterprise]
+    operationId: revokeEnterpriseInferenceToken
+    summary: Revoke a scoped shared inference pool token.
+    responses:
+      "204":
+        description: Token revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantEnterpriseInferenceUsage:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Enterprise]
+    operationId: listEnterpriseInferenceUsage
+    summary: Query daily shared inference pool token and request usage aggregates.
+    parameters:
+      - name: from_date
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+      - name: to_date
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+      - name: account_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: node_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: model
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 100
+    responses:
+      "200":
+        description: Daily inference usage records.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/enterprise.yaml#/components/schemas/EnterpriseInferenceUsageResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

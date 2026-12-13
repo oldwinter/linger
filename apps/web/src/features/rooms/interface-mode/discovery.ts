@@ -28,7 +28,7 @@ export function modeKey(account: string) {
 
 // Read before the first Room records its visit. Never infer another person's
 // experience from machine-wide theme, installation date or window dimensions.
-function hasPreviousUse(account: string) {
+export function hasPreviousUse(account: string) {
   const id = encodeURIComponent(account);
   const keys = ACCOUNT_PREFERENCE_KEY_PREFIXES;
   return Boolean(

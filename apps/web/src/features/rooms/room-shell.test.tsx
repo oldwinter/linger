@@ -744,6 +744,7 @@ describe("Room shell Account menu", () => {
     const settings = within(menu).getByRole("menuitem", { name: "Settings" });
     await waitFor(() => expect(settings).toHaveFocus());
     fireEvent.keyDown(settings, { key: "ArrowDown" });
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
     expect(
       within(menu).getByRole("menuitem", { name: "Log out" }),
     ).toHaveFocus();
@@ -1111,7 +1112,8 @@ describe("Room shell Tenant transition", () => {
 
   it("keeps the Settings navigation mounted while a section loads", async () => {
     const runtime = createTestTeamHubRuntime();
-
+    const acct = runtime.seed.identity.account.id;
+    localStorage.setItem(`linger.interface.v1:${acct}`, '{"mode":"expert"}');
     const router = createMemoryRouter(
       [
         {
@@ -1159,7 +1161,6 @@ describe("Room shell Tenant transition", () => {
       {},
       { timeout: 10_000 },
     );
-
     fireEvent.click(await shellControl("Account menu"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
 
