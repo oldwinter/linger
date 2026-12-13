@@ -749,6 +749,14 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"wiki_propose": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 
 	// Wave 1A: Privacy Airlock & Hybrid Router.
 	"privacy_status": {

@@ -3445,6 +3445,45 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/proposals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List Agent-submitted Personal Wiki write proposals awaiting or after Human review. */
+    get: operations["listPersonalWikiProposals"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/proposals/{proposalId}/decision": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        proposalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Accept or reject a pending Personal Wiki write proposal submitted by an Agent. */
+    post: operations["decidePersonalWikiProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/memory": {
     parameters: {
       query?: never;
@@ -15007,6 +15046,61 @@ export interface components {
       version_id?: components["schemas"]["Id"];
       wiki_id?: components["schemas"]["Id"];
     };
+    /**
+     * @description Review status of a Personal Wiki write proposal.
+     * @enum {string}
+     */
+    WikiProposalStatus: "pending" | "accepted" | "rejected";
+    /**
+     * @description Kind of structured Personal Wiki write proposal submitted by an Agent.
+     * @enum {string}
+     */
+    WikiProposalKind:
+      | "add_fact"
+      | "update_claim"
+      | "add_adr"
+      | "add_runbook"
+      | "add_idea"
+      | "correction";
+    WikiProposal: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      proposer_actor_id: components["schemas"]["Id"];
+      proposer_display_name: string;
+      page_key: string;
+      kind: components["schemas"]["WikiProposalKind"];
+      title: string;
+      target_section: string;
+      content: string;
+      source_refs: string[];
+      status: components["schemas"]["WikiProposalStatus"];
+      decision_note: string;
+      decided_by_actor_id?: components["schemas"]["Id"];
+      decided_at?: components["schemas"]["Timestamp"];
+      merged_annotation_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    WikiProposalListResponse: {
+      items: components["schemas"]["WikiProposal"][];
+      pending_count: number;
+    };
+    DecideWikiProposalRequest: {
+      /**
+       * @description Accept merges the proposal as a high-priority Wiki curation annotation and requests a targeted incremental refresh; reject declines it.
+       * @enum {string}
+       */
+      decision: "accept" | "reject";
+      /** @description Optional owner note recorded alongside the decision. */
+      decision_note?: string;
+    };
+    DecideWikiProposalResponse: {
+      proposal: components["schemas"]["WikiProposal"];
+      annotation?: components["schemas"]["WikiPageAnnotation"];
+      /** @description True when accepting the proposal also queued a targeted Personal Wiki incremental refresh. */
+      refresh_queued: boolean;
+    };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
     MeetingFiles: {
@@ -25293,6 +25387,66 @@ export interface operations {
       404: components["responses"]["NotFound"];
       413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPersonalWikiProposals: {
+    parameters: {
+      query?: {
+        status?: components["schemas"]["WikiProposalStatus"];
+        page_key?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal Wiki write proposals for the authenticated Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiProposalListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  decidePersonalWikiProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        proposalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DecideWikiProposalRequest"];
+      };
+    };
+    responses: {
+      /** @description Decision recorded, with merged curation annotation when accepted. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DecideWikiProposalResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
     };
   };
   listPersonalMemoryEntries: {

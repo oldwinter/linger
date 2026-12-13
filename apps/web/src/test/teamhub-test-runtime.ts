@@ -40,6 +40,7 @@ import {
 import { installLocalAiTestSeedRoutes } from "./teamhub-test-companion-health";
 import { teamHubErrorResponse, TeamHubTestServer } from "./teamhub-test-server";
 import { installUsageTelemetrySeedRoutes } from "./teamhub-usage-summary-fixture";
+import { installWikiProposalSeedRoutes } from "./teamhub-test-wiki-proposals";
 
 export interface TestTeamHubRuntime extends TeamHubRuntime {
   events: TestEventTransport;
@@ -64,6 +65,7 @@ export function createTestTeamHubRuntime(
   const server = new TeamHubTestServer();
   installSeedRoutes(server, seed);
   installUsageTelemetrySeedRoutes(server);
+  installWikiProposalSeedRoutes(server);
   const client = createHttpTeamHubClient({
     fetchRequest: server.fetch,
     onAuthenticationRequired: () => undefined,

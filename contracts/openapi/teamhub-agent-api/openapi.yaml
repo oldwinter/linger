@@ -1724,6 +1724,8 @@ paths:
     $ref: "../paths/agent-wiki-sync.yaml#/pullCorrections"
   /api/agent/v1/wiki/garden/export:
     $ref: "../paths/agent-wiki-sync.yaml#/exportGarden"
+  /api/agent/v1/wiki/proposals:
+    $ref: "../paths/agent-wiki-proposals.yaml#/createProposal"
   /api/agent/v1/privacy/status:
     $ref: "../paths/agent-privacy.yaml#/status"
   /api/agent/v1/privacy/savings:

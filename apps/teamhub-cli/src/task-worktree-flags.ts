@@ -27,6 +27,10 @@ export const taskCreateOptions: Readonly<Record<string, CommandOption>> = {
     description:
       "Optional Git base branch or ref for --worktree (defaults to repository HEAD).",
   },
+  "--wiki-context": {
+    description:
+      'Optional Personal Wiki context mount ("auto" or a project/page slug or key) injected into the Task brief.',
+  },
 };
 
 export const parseTaskWorktreeFlags = (

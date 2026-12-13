@@ -34,6 +34,7 @@ func TestAppActionPolicyTableCrossCheck(t *testing.T) {
 		"wiki_sync_export",
 		"wiki_sync_pull",
 		"wiki_garden_export",
+		"wiki_propose",
 		"jury_guard",
 		"jury_run",
 		"jury_post_verdict",

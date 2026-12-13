@@ -302,6 +302,7 @@
     "mcp list": ["查工具服务列表"],
     "wiki sync": ["同步知识库", "双向同步维基", "同步黑曜石笔记"],
     "wiki export-garden": ["导出知识花园", "脱敏导出维基", "公开知识花园"],
+    "wiki propose": ["提交知识库提案", "建议更新维基", "提议修改Wiki"],
     "privacy status": ["隐私状态", "看隐私气闸", "查隐私策略", "脱敏统计"],
     "privacy savings get": ["隐私节省", "本地省钱统计", "本地分流比例"],
     "privacy savings set-reference": ["设置基准模型", "改省钱对比模型"],

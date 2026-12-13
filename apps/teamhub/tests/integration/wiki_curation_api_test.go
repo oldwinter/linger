@@ -104,7 +104,7 @@ func TestPersonalWikiDisplayStatesAndAnnotationsAPI(t *testing.T) {
 	if err := json.Unmarshal(body, &created); err != nil {
 		t.Fatalf("decode created annotation: %v", err)
 	}
-	if created.PageKey != "projects/alpha" || created.Kind != httpapi.PinnedFact {
+	if created.PageKey != "projects/alpha" || created.Kind != httpapi.WikiPageAnnotationKindPinnedFact {
 		t.Fatalf("created annotation=%+v", created)
 	}
 
@@ -143,7 +143,7 @@ func TestPersonalWikiDisplayStatesAndAnnotationsAPI(t *testing.T) {
 	if err := json.Unmarshal(body, &patched); err != nil {
 		t.Fatalf("decode patched annotation: %v", err)
 	}
-	if patched.Kind != httpapi.Correction ||
+	if patched.Kind != httpapi.WikiPageAnnotationKindCorrection ||
 		patched.Content != "Primary runtime target is Apple Silicon 24GB with 15.5 GiB safe cap." {
 		t.Fatalf("patched annotation=%+v", patched)
 	}

@@ -1700,6 +1700,57 @@ func (e AgentWatchPrStatePausedReason) Valid() bool {
 	}
 }
 
+// Defines values for AgentWikiProposalStatus.
+const (
+	AgentWikiProposalStatusAccepted AgentWikiProposalStatus = "accepted"
+	AgentWikiProposalStatusPending  AgentWikiProposalStatus = "pending"
+	AgentWikiProposalStatusRejected AgentWikiProposalStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiProposalStatus enum.
+func (e AgentWikiProposalStatus) Valid() bool {
+	switch e {
+	case AgentWikiProposalStatusAccepted:
+		return true
+	case AgentWikiProposalStatusPending:
+		return true
+	case AgentWikiProposalStatusRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiProposalKind.
+const (
+	AddAdr      AgentWikiProposalKind = "add_adr"
+	AddFact     AgentWikiProposalKind = "add_fact"
+	AddIdea     AgentWikiProposalKind = "add_idea"
+	AddRunbook  AgentWikiProposalKind = "add_runbook"
+	Correction  AgentWikiProposalKind = "correction"
+	UpdateClaim AgentWikiProposalKind = "update_claim"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiProposalKind enum.
+func (e AgentWikiProposalKind) Valid() bool {
+	switch e {
+	case AddAdr:
+		return true
+	case AddFact:
+		return true
+	case AddIdea:
+		return true
+	case AddRunbook:
+		return true
+	case Correction:
+		return true
+	case UpdateClaim:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionId.
 const (
 	ComputerPermissionIdAccessibility   ComputerPermissionId = "accessibility"
@@ -2983,43 +3034,43 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	Accepted           WebhookDeliveryStatus = "accepted"
-	DeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
-	Disabled           WebhookDeliveryStatus = "disabled"
-	FilteredOut        WebhookDeliveryStatus = "filtered_out"
-	PayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
-	RateLimited        WebhookDeliveryStatus = "rate_limited"
-	RoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
-	RoutedProactive    WebhookDeliveryStatus = "routed_proactive"
-	RoutedRoom         WebhookDeliveryStatus = "routed_room"
-	RoutedSubscription WebhookDeliveryStatus = "routed_subscription"
-	SignatureFailed    WebhookDeliveryStatus = "signature_failed"
+	WebhookDeliveryStatusAccepted           WebhookDeliveryStatus = "accepted"
+	WebhookDeliveryStatusDeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
+	WebhookDeliveryStatusDisabled           WebhookDeliveryStatus = "disabled"
+	WebhookDeliveryStatusFilteredOut        WebhookDeliveryStatus = "filtered_out"
+	WebhookDeliveryStatusPayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
+	WebhookDeliveryStatusRateLimited        WebhookDeliveryStatus = "rate_limited"
+	WebhookDeliveryStatusRoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
+	WebhookDeliveryStatusRoutedProactive    WebhookDeliveryStatus = "routed_proactive"
+	WebhookDeliveryStatusRoutedRoom         WebhookDeliveryStatus = "routed_room"
+	WebhookDeliveryStatusRoutedSubscription WebhookDeliveryStatus = "routed_subscription"
+	WebhookDeliveryStatusSignatureFailed    WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
 func (e WebhookDeliveryStatus) Valid() bool {
 	switch e {
-	case Accepted:
+	case WebhookDeliveryStatusAccepted:
 		return true
-	case DeliveryFailed:
+	case WebhookDeliveryStatusDeliveryFailed:
 		return true
-	case Disabled:
+	case WebhookDeliveryStatusDisabled:
 		return true
-	case FilteredOut:
+	case WebhookDeliveryStatusFilteredOut:
 		return true
-	case PayloadInvalid:
+	case WebhookDeliveryStatusPayloadInvalid:
 		return true
-	case RateLimited:
+	case WebhookDeliveryStatusRateLimited:
 		return true
-	case RoutedOnceWait:
+	case WebhookDeliveryStatusRoutedOnceWait:
 		return true
-	case RoutedProactive:
+	case WebhookDeliveryStatusRoutedProactive:
 		return true
-	case RoutedRoom:
+	case WebhookDeliveryStatusRoutedRoom:
 		return true
-	case RoutedSubscription:
+	case WebhookDeliveryStatusRoutedSubscription:
 		return true
-	case SignatureFailed:
+	case WebhookDeliveryStatusSignatureFailed:
 		return true
 	default:
 		return false
@@ -3894,6 +3945,9 @@ type AgentCreateTaskRequest struct {
 	// Skills Effective Skill names the Task must follow. Duplicates are removed in first-seen order.
 	Skills *[]string `json:"skills,omitempty"`
 
+	// WikiContext Optional Personal Wiki context mount selector ("auto" or a project/page slug or key) to inject bounded summaries from matching published Wiki pages into the Task brief.
+	WikiContext *string `json:"wiki_context,omitempty"`
+
 	// Worktree When true, provision an isolated Git worktree on the assigned Local Computer for this Task so concurrent Tasks never collide on disk.
 	Worktree *bool `json:"worktree,omitempty"`
 }
@@ -3908,6 +3962,9 @@ type AgentCreateTaskResponse struct {
 
 	// DuplicateRequest True only when TeamHub recovered a prior committed invocation.
 	DuplicateRequest bool `json:"duplicate_request"`
+
+	// MountedWikiPages Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief.
+	MountedWikiPages *[]string `json:"mounted_wiki_pages,omitempty"`
 
 	// Status A delegated Task starts running immediately.
 	Status string `json:"status"`
@@ -3941,6 +3998,32 @@ type AgentCreateTeamMdResponse struct {
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId Id `json:"room_id"`
+}
+
+// AgentCreateWikiProposalRequest defines model for AgentCreateWikiProposalRequest.
+type AgentCreateWikiProposalRequest struct {
+	// Content Proposed factual claim, ADR, runbook step, idea, or correction in plain text or Markdown.
+	Content string `json:"content"`
+
+	// Kind Kind of structured Personal Wiki write proposal submitted by an Agent.
+	Kind AgentWikiProposalKind `json:"kind"`
+
+	// PageKey Target Personal Wiki page key (for example projects/lingerx, adrs/river-queue, runbooks/migration-recovery, ideas/multi-agent-wiki).
+	PageKey string `json:"page_key"`
+
+	// SourceRefs Optional citations supporting the proposal (document IDs, teamhub:// URIs, PR URLs, or commit refs).
+	SourceRefs *[]string `json:"source_refs,omitempty"`
+
+	// TargetSection Optional target Markdown section heading within the page.
+	TargetSection *string `json:"target_section,omitempty"`
+
+	// Title Concise summary title for the proposed Wiki update.
+	Title string `json:"title"`
+}
+
+// AgentCreateWikiProposalResponse defines model for AgentCreateWikiProposalResponse.
+type AgentCreateWikiProposalResponse struct {
+	Proposal AgentWikiProposal `json:"proposal"`
 }
 
 // AgentCreationActorIds Duplicate-free TeamHub Actor identifiers in caller-supplied order.
@@ -6423,6 +6506,34 @@ type AgentWebhookUpdateRequest struct {
 	WebhookId WebhookId `json:"webhook_id"`
 }
 
+// AgentWikiProposal defines model for AgentWikiProposal.
+type AgentWikiProposal struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Kind of structured Personal Wiki write proposal submitted by an Agent.
+	Kind    AgentWikiProposalKind `json:"kind"`
+	PageKey string                `json:"page_key"`
+
+	// ProposerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ProposerActorId Id                      `json:"proposer_actor_id"`
+	SourceRefs      []string                `json:"source_refs"`
+	Status          AgentWikiProposalStatus `json:"status"`
+	TargetSection   string                  `json:"target_section"`
+	Title           string                  `json:"title"`
+}
+
+// AgentWikiProposalStatus defines model for AgentWikiProposal.Status.
+type AgentWikiProposalStatus string
+
+// AgentWikiProposalKind Kind of structured Personal Wiki write proposal submitted by an Agent.
+type AgentWikiProposalKind string
+
 // AgentWorkItem defines model for AgentWorkItem.
 type AgentWorkItem struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -8614,6 +8725,9 @@ type ExportAgentWikiPagesJSONRequestBody = WikiSyncExportRequest
 
 // PullAgentWikiCorrectionsJSONRequestBody defines body for PullAgentWikiCorrections for application/json ContentType.
 type PullAgentWikiCorrectionsJSONRequestBody = WikiSyncPullRequest
+
+// CreateAgentWikiProposalJSONRequestBody defines body for CreateAgentWikiProposal for application/json ContentType.
+type CreateAgentWikiProposalJSONRequestBody = AgentCreateWikiProposalRequest
 
 // CreateAgentCliWorkItemJSONRequestBody defines body for CreateAgentCliWorkItem for application/json ContentType.
 type CreateAgentCliWorkItemJSONRequestBody = AgentCliWorkItemCreateRequest

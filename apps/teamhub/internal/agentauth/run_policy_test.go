@@ -84,6 +84,7 @@ func TestReadOnlySweepActionAllowlist(t *testing.T) {
 		"wiki_sync_export",
 		"wiki_sync_pull",
 		"wiki_garden_export",
+		"wiki_propose",
 		"create_webhook",
 		"delete_webhook",
 		"create_agent",
@@ -137,6 +138,7 @@ func TestExternalNonOwnerBlockedActions(t *testing.T) {
 		"wiki_sync_export",
 		"wiki_sync_pull",
 		"wiki_garden_export",
+		"wiki_propose",
 		"update_look_around_config",
 		"trigger_look_around_run",
 		"create_webhook",
@@ -184,6 +186,9 @@ func TestTaskContextBlocksExternalChannelAdminActions(t *testing.T) {
 		if !taskContextBlocked(action) {
 			t.Errorf("taskContextBlocked(%q) = false, want true", action)
 		}
+	}
+	if taskContextBlocked("wiki_propose") {
+		t.Error("taskContextBlocked(\"wiki_propose\") = true, want false")
 	}
 }
 

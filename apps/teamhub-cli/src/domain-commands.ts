@@ -32,6 +32,7 @@ import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { agentAvatarCommandDefinitions } from "./agent-avatar-commands.js";
 import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
+import { wikiProposalCommandDefinitions } from "./wiki-proposal-commands.js";
 import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { privacyCommandDefinitions } from "./privacy-commands.js";
 import { modelsCommandDefinitions } from "./models-commands.js";
@@ -66,6 +67,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...agentAvatarCommandDefinitions,
   ...agentPackageCommandDefinitions,
   ...wikiSyncCommandDefinitions,
+  ...wikiProposalCommandDefinitions,
   ...privacyCommandDefinitions,
   ...modelsCommandDefinitions,
   ...systemCommandDefinitions,

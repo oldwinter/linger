@@ -42,17 +42,25 @@ func (a *App) createAgentTask(c *gin.Context) {
 	if request.BaseBranch != nil {
 		input.BaseBranch = *request.BaseBranch
 	}
+	if request.WikiContext != nil {
+		input.WikiContext = *request.WikiContext
+	}
 	result, err := a.taskDelegation.Create(c.Request.Context(), token, input)
 	if a.writeAgentTaskError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, teamhubagentapi.AgentCreateTaskResponse{
+	resp := teamhubagentapi.AgentCreateTaskResponse{
 		Accepted:         true,
 		TaskId:           result.TaskID,
 		AssigneeAgentId:  optionalNonEmptyString(result.AssigneeAgentID),
 		Status:           "running",
 		DuplicateRequest: result.Replay,
-	})
+	}
+	if len(result.MountedWikiPages) > 0 {
+		pages := result.MountedWikiPages
+		resp.MountedWikiPages = &pages
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // checkAgentTask shows one delegated Task, or lists those the caller's Room

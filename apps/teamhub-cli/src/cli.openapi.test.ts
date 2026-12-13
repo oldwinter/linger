@@ -39,6 +39,7 @@ import {
   findOpenAPIPath,
   openAPIContract,
 } from "./test-support/openapi-requests.js";
+import { mockWikiAgentEndpoint } from "./test-support/wiki-openapi-mocks.js";
 import { displayText } from "./display-text.js";
 
 const roots: string[] = [];
@@ -1101,68 +1102,8 @@ async function respond(request: Request): Promise<Response> {
       },
       findings: [],
     });
-  if (endpoint === "/api/agent/v1/wiki/pages/export") {
-    const md = "# Local AI\n\nNotes on [Architecture](./architecture.md).\n";
-    return Response.json({
-      wiki_revision_id: "document_wiki_revision_one",
-      published_at: "2026-12-06T12:00:00Z",
-      pages: [
-        {
-          document_id: "document_wiki_1",
-          page_key: "topics/local-ai.md",
-          title: "Local AI",
-          collection: "topics",
-          version_id: "version_wiki_1",
-          sha256: digest(md),
-          size_bytes: Buffer.byteLength(md, "utf8"),
-          updated_at: "2026-12-06T12:00:00Z",
-          markdown: md,
-        },
-      ],
-    });
-  }
-  if (endpoint === "/api/agent/v1/wiki/pages/pull-corrections") {
-    const payload = (await request.clone().json()) as {
-      dry_run?: boolean;
-      edits: Array<{ page_key: string }>;
-    };
-    return Response.json({
-      dry_run: payload.dry_run === true,
-      results: payload.edits.map((edit) => ({
-        page_key: edit.page_key,
-        status: payload.dry_run ? "dry_run" : "applied",
-        message: "Validated local Wiki vault edit.",
-        ...(payload.dry_run
-          ? {}
-          : { correction_document_id: "document_corr_1" }),
-      })),
-    });
-  }
-  if (endpoint === "/api/agent/v1/wiki/garden/export") {
-    return Response.json({
-      blocked: false,
-      pages: [
-        {
-          document_id: "document_wiki_1",
-          page_key: "topics/local-ai.md",
-          slug: "local-ai",
-          title: "Local AI",
-          collection: "topics",
-          updated_at: "2026-12-06T12:00:00Z",
-          original_markdown: "# Local AI\n\nPrivate note alice@corp.io.\n",
-          sanitized_markdown:
-            '---\ntitle: "Local AI"\nslug: "local-ai"\npublished_from: lingerx-wiki\nsanitized: true\n---\n\n# Local AI\n\nPrivate note [redacted-email].\n',
-          redactions: [
-            {
-              kind: "personal_emails",
-              count: 1,
-              description: "Redacted personal email addresses",
-            },
-          ],
-        },
-      ],
-    });
-  }
+  const wikiResponse = await mockWikiAgentEndpoint(endpoint, request, digest);
+  if (wikiResponse) return wikiResponse;
   if (endpoint === "/api/agent/v1/privacy/status") {
     return Response.json({
       computer_id: "lc_one",

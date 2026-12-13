@@ -1,0 +1,106 @@
+components:
+  schemas:
+    AgentWikiProposalKind:
+      type: string
+      description: Kind of structured Personal Wiki write proposal submitted by an Agent.
+      enum:
+        - add_fact
+        - update_claim
+        - add_adr
+        - add_runbook
+        - add_idea
+        - correction
+    AgentCreateWikiProposalRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - kind
+        - title
+        - content
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Target Personal Wiki page key (for example projects/lingerx, adrs/river-queue, runbooks/migration-recovery, ideas/multi-agent-wiki).
+        kind:
+          $ref: "#/components/schemas/AgentWikiProposalKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Concise summary title for the proposed Wiki update.
+        target_section:
+          type: string
+          maxLength: 200
+          description: Optional target Markdown section heading within the page.
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Proposed factual claim, ADR, runbook step, idea, or correction in plain text or Markdown.
+        source_refs:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+          description: Optional citations supporting the proposal (document IDs, teamhub:// URIs, PR URLs, or commit refs).
+    AgentWikiProposal:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - page_key
+        - kind
+        - title
+        - target_section
+        - content
+        - source_refs
+        - status
+        - proposer_actor_id
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/AgentWikiProposalKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        source_refs:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        status:
+          type: string
+          enum: [pending, accepted, rejected]
+        proposer_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    AgentCreateWikiProposalResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - proposal
+      properties:
+        proposal:
+          $ref: "#/components/schemas/AgentWikiProposal"

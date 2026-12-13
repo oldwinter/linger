@@ -67,6 +67,7 @@ import {
 } from "./wiki-page-search";
 import { useWikiHybridSearch } from "./use-wiki-hybrid-search";
 import { useWikiPageHrefs } from "./wiki-page-links";
+import { WikiProposalsPanel } from "./wiki-proposals-panel";
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
 import {
   WikiRefreshButton,
@@ -711,6 +712,7 @@ function WikiOverview({
           refreshing={refreshing}
           tenantId={tenantId}
         />
+        <WikiProposalsPanel pageHrefs={pageHrefs} tenantId={tenantId} />
         {pageRefreshFeedback ? (
           <p
             className="mb-4 text-xs text-app-muted"

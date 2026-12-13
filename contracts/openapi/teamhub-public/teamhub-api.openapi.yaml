@@ -3918,6 +3918,74 @@ paths:
           $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/personal-wiki/proposals:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Personal Wiki]
+      operationId: listPersonalWikiProposals
+      summary: List Agent-submitted Personal Wiki write proposals awaiting or after Human review.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '../components/personal-wiki.yaml#/components/schemas/WikiProposalStatus'
+        - name: page_key
+          in: query
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+      responses:
+        '200':
+          description: Personal Wiki write proposals for the authenticated Human.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/WikiProposalListResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/personal-wiki/proposals/{proposalId}/decision:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: proposalId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/Id'
+    post:
+      tags: [Personal Wiki]
+      operationId: decidePersonalWikiProposal
+      summary: Accept or reject a pending Personal Wiki write proposal submitted by an Agent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/personal-wiki.yaml#/components/schemas/DecideWikiProposalRequest'
+      responses:
+        '200':
+          description: Decision recorded, with merged curation annotation when accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/DecideWikiProposalResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
   /v0/tenants/{tenantId}/memory:
     parameters:
       - $ref: '#/components/parameters/TenantId'

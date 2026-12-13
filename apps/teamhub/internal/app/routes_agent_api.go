@@ -102,6 +102,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/wiki/pages/export", nil, a.exportAgentWikiPages),
 		route(http.MethodPost, "/api/agent/v1/wiki/pages/pull-corrections", nil, a.pullAgentWikiCorrections),
 		route(http.MethodPost, "/api/agent/v1/wiki/garden/export", nil, a.exportAgentWikiGarden),
+		route(http.MethodPost, "/api/agent/v1/wiki/proposals", nil, a.createAgentWikiProposal),
 		route(http.MethodGet, "/api/agent/v1/mcp-servers", nil, a.listAgentCliMcpServers),
 		route(http.MethodGet, "/api/agent/v1/look-around/config", teamhubagentapi.GetAgentCliLookAroundConfigParams{}, a.getAgentCliLookAroundConfig),
 		route(http.MethodPatch, "/api/agent/v1/look-around/config", teamhubagentapi.UpdateAgentCliLookAroundConfigParams{}, a.updateAgentCliLookAroundConfig),

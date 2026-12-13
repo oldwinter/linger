@@ -507,4 +507,29 @@ export const wikiMessages = defineMessages("wiki", {
   devSourcesSaveFailed: "Could not save developer source whitelist.",
   devSourcesInvalidBounds:
     "Max source size must be between 1 and 4096 KiB, and minimum prose between 0 and 10000 bytes.",
+
+  // Multi-agent Wiki write proposal queue.
+  proposalsPanelTitle: "Pending Agent Wiki proposals",
+  proposalsPanelDescription:
+    "Review cited updates suggested by specialized Agents before merging them into your Wiki.",
+  proposalsProposedBy: "Proposed by {author}",
+  proposalsTargetPage: "Target page: {page}",
+  proposalsSectionLabel: "Section: {section}",
+  proposalsSourcesLabel: "Sources:",
+  proposalsAcceptAction: "Accept & merge",
+  proposalsAcceptingAction: "Merging…",
+  proposalsRejectAction: "Reject",
+  proposalsRejectingAction: "Rejecting…",
+  proposalsAcceptedNotice:
+    'Merged "{title}" into Wiki curation and queued an incremental refresh.',
+  proposalsAcceptedNoRefreshNotice:
+    'Merged "{title}" into Wiki curation; it will apply on the next refresh.',
+  proposalsRejectedNotice: 'Rejected proposal "{title}".',
+  proposalsDecisionFailed: "Could not record proposal decision.",
+  proposalsKindAddFact: "Fact",
+  proposalsKindUpdateClaim: "Claim update",
+  proposalsKindAddAdr: "ADR",
+  proposalsKindAddRunbook: "Runbook",
+  proposalsKindAddIdea: "Idea",
+  proposalsKindCorrection: "Correction",
 });

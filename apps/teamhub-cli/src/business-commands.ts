@@ -1548,6 +1548,7 @@ const taskCreate = definition(
         ...optional("agent_id", option(args, "--agent-id")),
         ...(skills.length ? { skills } : {}),
         ...parseTaskWorktreeFlags(args),
+        ...optional("wiki_context", option(args, "--wiki-context")),
       }),
     };
   },
