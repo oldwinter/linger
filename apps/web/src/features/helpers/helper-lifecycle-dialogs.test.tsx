@@ -1,5 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
@@ -611,6 +612,169 @@ describe("helper lifecycle dialogs", () => {
     expect(
       screen.getByTestId("handoff-selected-target-summary").textContent,
     ).toContain("Use private rubric SecretRubric Beta");
+  });
+
+  it("blocks handoff on whitespace/Unicode-equivalent twins with consistent inspect links, while allowing a distinct third peer or zero-item completion", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const handoffTargets: string[] = [];
+    const digest = "d".repeat(64);
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
+      () => ({
+        agent: { actor: { id: "actor-src", display_name: "Goal Helper" } },
+        suggested_handoff_targets: [],
+        work_item: makeWorkItem({ state: "resolved", resolution: "completed" }),
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview",
+      ({ body }) => {
+        const parsed = body as {
+          selected_items?: Array<{ content: string; title: string }>;
+          target_agent_actor_id?: string;
+        };
+        return {
+          candidate_items: [],
+          confirmed_items: parsed.selected_items ?? [],
+          isolation_notice: {
+            alters_source_helper: false,
+            copies_chat_history: false,
+            copies_credentials: false,
+            copies_routines: false,
+          },
+          mode: "to_existing_helper",
+          payload_sha256: digest,
+          source_agent_actor_id: "actor-src",
+          source_agent_name: "Goal Helper",
+          target_agent_actor_id: parsed.target_agent_actor_id,
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
+      ({ body }) => {
+        const parsed = body as { target_agent_actor_id: string };
+        handoffTargets.push(parsed.target_agent_actor_id);
+        return {
+          handoff: {
+            confirmed_payload_sha256: digest,
+            created_at: "2026-12-01T00:00:00Z",
+            created_knowledge_source_ids: ["ks-distinct"],
+            id: "hof-distinct",
+            items: [],
+            mode: "to_existing_helper",
+            source_agent_actor_id: "actor-src",
+            source_agent_name: "Goal Helper",
+            target_agent_actor_id: parsed.target_agent_actor_id,
+            target_agent_name: "Caf\u00e9 Guide",
+            tenant_id: "t-1",
+          },
+          target_agent: {
+            actor: {
+              id: parsed.target_agent_actor_id,
+              display_name: "Caf\u00e9 Guide",
+            },
+          },
+        };
+      },
+    );
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperCompleteGoalDialog
+              candidates={[
+                {
+                  id: "c-ws-1",
+                  title: "Roast schedule",
+                  content: "Order beans every Friday morning",
+                },
+              ]}
+              helpers={[
+                makeHelper({ actorId: "actor-src", name: "Goal Helper" }),
+                makeHelper({
+                  actorId: "actor_cafe_nfc",
+                  roomId: "room-cafe-1",
+                  name: "Caf\u00e9 Guide",
+                  purpose: "reference",
+                  expectation: undefined,
+                  description: "Kitchen Guide",
+                }),
+                makeHelper({
+                  actorId: "actor_cafe_nfd",
+                  roomId: "room-cafe-2",
+                  name: "Cafe\u0301  Guide",
+                  purpose: "reference",
+                  expectation: undefined,
+                  description: "Kitchen  Guide",
+                }),
+                makeHelper({
+                  actorId: "actor_cafe_distinct",
+                  roomId: "room-cafe-3",
+                  name: "Caf\u00e9 Guide",
+                  purpose: "reference",
+                  expectation: undefined,
+                  description: "Patio Espresso Bar",
+                }),
+              ]}
+              onClose={onClose}
+              roomId="room-src"
+              sourceHelperActorId="actor-src"
+              sourceHelperName="Goal Helper"
+              tenantId="t-1"
+              workItem={makeWorkItem()}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const checkbox = screen.getByRole("checkbox");
+    fireEvent.click(checkbox);
+    const combobox = screen.getByRole("combobox", {
+      name: "Save selected items to",
+    });
+    fireEvent.click(combobox);
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(3);
+
+    // Selecting either whitespace/NFC-equivalent twin blocks submit AND exposes BOTH inspect links
+    fireEvent.click(options[1]!);
+    const warning = screen.getByTestId("handoff-ambiguous-target-warning");
+    expect(warning).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Inspect helper 1" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Inspect helper 2" }),
+    ).toBeVisible();
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm completion",
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    // Unchecking the item re-enables zero-item goal completion
+    fireEvent.click(checkbox);
+    expect(confirmBtn).not.toBeDisabled();
+
+    // Re-checking and choosing the distinct 3rd peer enables exact ID-based handoff
+    fireEvent.click(checkbox);
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Save selected items to" }),
+    );
+    fireEvent.click(await screen.findByRole("option", { name: /Patio/ }));
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(handoffTargets).toEqual(["actor_cafe_distinct"]);
   });
 
   it("blocks silent archive while work is actively running", () => {

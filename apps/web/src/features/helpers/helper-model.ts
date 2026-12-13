@@ -419,6 +419,23 @@ export interface DistinctHelperOption {
   readonly ambiguous: boolean;
 }
 
+/**
+ * Normalizes user-visible helper text to match CSS `white-space: normal`
+ * rendering (collapsed whitespace, trimmed edges) and Unicode NFC composition
+ * while leaving persisted source fields untouched.
+ */
+export function normalizeVisibleHelperText(text: string): string {
+  return text.normalize("NFC").replace(/\s+/gu, " ").trim();
+}
+
+/**
+ * Case-insensitive comparison key over visually normalized helper text so name
+ * grouping, ambiguity detection, and inspect-room lookup always agree.
+ */
+export function normalizeVisibleHelperKey(text: string): string {
+  return normalizeVisibleHelperText(text).toLowerCase();
+}
+
 const graphemeSegmenter =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
@@ -456,12 +473,14 @@ function distinguishDetailExcerpt(
   otherDetails: readonly string[],
   maxGraphemes = 18,
 ): string {
-  const units = splitGraphemes(detail);
-  if (units.length <= maxGraphemes) return detail;
+  const normalizedText = normalizeVisibleHelperText(detail);
+  const units = splitGraphemes(normalizedText);
+  if (units.length <= maxGraphemes) return normalizedText;
 
-  const normalizedSelf = detail.toLowerCase();
+  const normalizedSelf = normalizedText.toLowerCase();
   let maxSharedPrefix = 0;
-  for (const other of otherDetails) {
+  for (const rawOther of otherDetails) {
+    const other = normalizeVisibleHelperText(rawOther);
     if (!other || other.toLowerCase() === normalizedSelf) continue;
     const prefix = commonGraphemePrefixLength(units, splitGraphemes(other));
     if (prefix > maxSharedPrefix && prefix < units.length) {
@@ -483,69 +502,129 @@ function distinguishDetailExcerpt(
   return `${leadingEllipsis}${units.slice(start, start + budget - 1).join("")}…`;
 }
 
-function selectDistinguishingDetail(
-  helper: HelperProfileSummary,
-  sameNameAndPurpose: readonly HelperProfileSummary[],
-): string {
-  const expectation = (helper.expectation ?? "").trim();
-  const description = helper.description.trim();
-  const peers = sameNameAndPurpose.filter(
-    (peer) => peer.actorId !== helper.actorId,
-  );
-  if (expectation) {
-    const expectationDiffers = peers.some(
-      (peer) =>
-        (peer.expectation ?? "").trim().toLowerCase() !==
-        expectation.toLowerCase(),
-    );
-    if (expectationDiffers || !description) return expectation;
+function resolveGroupDistinguishingDetails(
+  group: readonly HelperProfileSummary[],
+): Map<string, string> {
+  const entries = group.map((helper) => {
+    const exp = normalizeVisibleHelperText(helper.expectation ?? "");
+    const desc = normalizeVisibleHelperText(helper.description);
+    const expKey = exp.toLowerCase();
+    const descKey = desc.toLowerCase();
+    const combined =
+      exp && desc && expKey !== descKey ? `${exp} · ${desc}` : exp || desc;
+    return {
+      actorId: helper.actorId,
+      combined,
+      combinedKey: combined.toLowerCase(),
+      desc,
+      descKey,
+      exp,
+      expKey,
+    };
+  });
+
+  const expCounts = new Map<string, number>();
+  const descCounts = new Map<string, number>();
+  const combinedCounts = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.expKey) {
+      expCounts.set(entry.expKey, (expCounts.get(entry.expKey) ?? 0) + 1);
+    }
+    if (entry.descKey) {
+      descCounts.set(entry.descKey, (descCounts.get(entry.descKey) ?? 0) + 1);
+    }
+    if (entry.combinedKey) {
+      combinedCounts.set(
+        entry.combinedKey,
+        (combinedCounts.get(entry.combinedKey) ?? 0) + 1,
+      );
+    }
   }
-  if (description) {
-    const descriptionDiffers = peers.some(
-      (peer) =>
-        peer.description.trim().toLowerCase() !== description.toLowerCase(),
-    );
-    if (descriptionDiffers || !expectation) return description;
+
+  const chosen = entries.map((entry) => {
+    if (entry.exp && (expCounts.get(entry.expKey) ?? 0) === 1) {
+      return { detail: entry.exp, entry };
+    }
+    if (entry.desc && (descCounts.get(entry.descKey) ?? 0) === 1) {
+      return { detail: entry.desc, entry };
+    }
+    if (entry.combined && (combinedCounts.get(entry.combinedKey) ?? 0) === 1) {
+      return { detail: entry.combined, entry };
+    }
+    return { detail: entry.combined, entry };
+  });
+
+  // Resolve cross-field collisions (e.g. one peer's unique expectation matching another's unique description).
+  const chosenCounts = new Map<string, number>();
+  for (const item of chosen) {
+    const key = item.detail.toLowerCase();
+    if (key) chosenCounts.set(key, (chosenCounts.get(key) ?? 0) + 1);
   }
-  if (expectation && description) {
-    return expectation.toLowerCase() === description.toLowerCase()
-      ? expectation
-      : `${expectation} · ${description}`;
+
+  const resolved = new Map<string, string>();
+  for (const item of chosen) {
+    const key = item.detail.toLowerCase();
+    const detail =
+      key && (chosenCounts.get(key) ?? 0) > 1 && item.entry.combinedKey !== key
+        ? item.entry.combined
+        : item.detail;
+    resolved.set(item.entry.actorId, detail);
   }
-  return expectation || description;
+  return resolved;
 }
 
-/** Returns true when another helper in `peers` shares the same display name. */
+/** Returns true when another helper in `peers` shares the same visible display name. */
 export function hasSameNamePeer(
   helper: HelperProfileSummary,
   peers: readonly HelperProfileSummary[],
 ): boolean {
-  const normalized = helper.name.trim().toLowerCase();
+  const normalized = normalizeVisibleHelperKey(helper.name);
   return (
-    peers.filter((peer) => peer.name.trim().toLowerCase() === normalized)
+    peers.filter((peer) => normalizeVisibleHelperKey(peer.name) === normalized)
       .length > 1
   );
 }
 
 /**
  * Resolves human-readable option labels across `peers`, preserving differing
- * Chinese/emoji tails on long shared prefixes, never exposing internal actor
- * IDs, and marking genuinely indistinguishable final labels as `ambiguous`.
+ * Chinese/emoji tails on long shared prefixes, normalizing visible whitespace
+ * and Unicode NFC for comparison, never exposing internal actor IDs, and
+ * marking genuinely indistinguishable final labels as `ambiguous`.
  */
 export function describeDistinctHelperOptions(
   peers: readonly HelperProfileSummary[],
   purposeLabel?: (purpose: HelperPurpose) => string,
 ): DistinctHelperOption[] {
+  const sameNameGroups = new Map<string, HelperProfileSummary[]>();
+  for (const helper of peers) {
+    const nameKey = normalizeVisibleHelperKey(helper.name);
+    const list = sameNameGroups.get(nameKey);
+    if (list) list.push(helper);
+    else sameNameGroups.set(nameKey, [helper]);
+  }
+
+  const resolvedDetailByGroup = new Map<string, Map<string, string>>();
+  const detailForHelper = (
+    helper: HelperProfileSummary,
+    sameNameAndPurpose: readonly HelperProfileSummary[],
+  ): string => {
+    const groupKey = `${normalizeVisibleHelperKey(helper.name)}\0${helper.purpose ?? ""}`;
+    let map = resolvedDetailByGroup.get(groupKey);
+    if (!map) {
+      map = resolveGroupDistinguishingDetails(sameNameAndPurpose);
+      resolvedDetailByGroup.set(groupKey, map);
+    }
+    return map.get(helper.actorId) ?? "";
+  };
+
   const prelim = peers.map((helper) => {
-    const normalized = helper.name.trim().toLowerCase();
-    const sameName = peers.filter(
-      (peer) => peer.name.trim().toLowerCase() === normalized,
-    );
+    const nameKey = normalizeVisibleHelperKey(helper.name);
+    const sameName = sameNameGroups.get(nameKey) ?? [helper];
     const sameNameCollision = sameName.length > 1;
-    const rawDetail = selectDistinguishingDetail(
-      helper,
-      sameName.filter((peer) => peer.purpose === helper.purpose),
+    const sameNameAndPurpose = sameName.filter(
+      (peer) => peer.purpose === helper.purpose,
     );
+    const rawDetail = detailForHelper(helper, sameNameAndPurpose);
     if (!sameNameCollision) {
       return {
         helper,
@@ -560,18 +639,13 @@ export function describeDistinctHelperOptions(
 
     const purposeText =
       helper.purpose && purposeLabel ? purposeLabel(helper.purpose) : "";
-    const sameNameAndPurpose = sameName.filter(
-      (peer) => peer.purpose === helper.purpose,
-    );
     const excerpt =
       sameNameAndPurpose.length > 1 && rawDetail
         ? distinguishDetailExcerpt(
             rawDetail,
             sameNameAndPurpose
               .filter((peer) => peer.actorId !== helper.actorId)
-              .map((peer) =>
-                selectDistinguishingDetail(peer, sameNameAndPurpose),
-              ),
+              .map((peer) => detailForHelper(peer, sameNameAndPurpose)),
           )
         : "";
     const parts: string[] = [];
@@ -594,13 +668,14 @@ export function describeDistinctHelperOptions(
 
   const labelCounts = new Map<string, number>();
   for (const item of prelim) {
-    const key = item.label.trim().toLowerCase();
+    const key = normalizeVisibleHelperKey(item.label);
     labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
   }
 
   return prelim.map((item) => ({
     ...item,
-    ambiguous: (labelCounts.get(item.label.trim().toLowerCase()) ?? 0) > 1,
+    ambiguous:
+      (labelCounts.get(normalizeVisibleHelperKey(item.label)) ?? 0) > 1,
   }));
 }
 

@@ -592,6 +592,205 @@ describe("helper-model", () => {
       expect(twinLabelB).not.toContain("actor_");
     });
 
+    it("treats collapsed whitespace, newlines, and Unicode NFC/NFD equivalents as visually identical across name grouping and ambiguity", () => {
+      const labelFor = (p: "goal" | "ongoing" | "reference") =>
+        p === "goal" ? "Goal" : p === "ongoing" ? "Ongoing" : "Reference";
+
+      // 1) Repeated spaces in description: "Kitchen Guide" vs "Kitchen  Guide"
+      const spA = makeHelper({
+        actorId: "actor_sp_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Kitchen Guide",
+      });
+      const spB = makeHelper({
+        actorId: "actor_sp_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Kitchen  Guide",
+      });
+      const spOptions = describeDistinctHelperOptions([spA, spB], labelFor);
+      expect(spOptions.map((item) => item.ambiguous)).toEqual([true, true]);
+      // Original persisted description must remain intact on option.helper
+      expect(spOptions[1]!.helper.description).toBe("Kitchen  Guide");
+
+      // 2) Space vs newline in description
+      const nlA = makeHelper({
+        actorId: "actor_nl_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "\u6bcf\u5468\u4e94 \u6838\u5bf9",
+      });
+      const nlB = makeHelper({
+        actorId: "actor_nl_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "\u6bcf\u5468\u4e94\n\u6838\u5bf9",
+      });
+      const nlOptions = describeDistinctHelperOptions([nlA, nlB], labelFor);
+      expect(nlOptions.map((item) => item.ambiguous)).toEqual([true, true]);
+
+      // 3) Unicode NFC ("Caf\u00e9") vs NFD ("Cafe\u0301") in description and name
+      const nfcDesc = makeHelper({
+        actorId: "actor_nfc_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Caf\u00e9",
+      });
+      const nfdDesc = makeHelper({
+        actorId: "actor_nfd_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Cafe\u0301",
+      });
+      const normOptions = describeDistinctHelperOptions(
+        [nfcDesc, nfdDesc],
+        labelFor,
+      );
+      expect(normOptions.map((item) => item.ambiguous)).toEqual([true, true]);
+
+      const nfcName = makeHelper({
+        actorId: "actor_name_1",
+        name: "Caf\u00e9 Guide",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Daily  menu",
+      });
+      const nfdName = makeHelper({
+        actorId: "actor_name_2",
+        name: "Cafe\u0301  Guide",
+        purpose: "reference",
+        expectation: undefined,
+        description: "Daily\nmenu",
+      });
+      expect(hasSameNamePeer(nfcName, [nfcName, nfdName])).toBe(true);
+      expect(hasSameNamePeer(nfdName, [nfcName, nfdName])).toBe(true);
+      const nameNormOptions = describeDistinctHelperOptions(
+        [nfcName, nfdName],
+        labelFor,
+      );
+      expect(nameNormOptions.map((item) => item.sameNameCollision)).toEqual([
+        true,
+        true,
+      ]);
+      expect(nameNormOptions.map((item) => item.ambiguous)).toEqual([
+        true,
+        true,
+      ]);
+    });
+
+    it("distinguishes three same-name same-purpose helpers when two share an expectation but differ in description, and blocks only indistinguishable twins", () => {
+      const labelFor = (p: "goal" | "ongoing" | "reference") =>
+        p === "goal" ? "Goal" : p === "ongoing" ? "Ongoing" : "Reference";
+
+      // Three same-name same-purpose helpers: two share expectation, descriptions differ
+      const trioA = makeHelper({
+        actorId: "actor_trio_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e94\u6c47\u603b",
+        description: "\u8d1f\u8d23\u53a8\u623f\u91c7\u8d2d",
+      });
+      const trioB = makeHelper({
+        actorId: "actor_trio_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e94\u6c47\u603b",
+        description: "\u8d1f\u8d23\u5ba2\u5385\u91c7\u8d2d",
+      });
+      const trioC = makeHelper({
+        actorId: "actor_trio_3",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e00\u6c47\u603b",
+        description: "\u8d1f\u8d23\u4e66\u623f\u91c7\u8d2d",
+      });
+      const trioOptions = describeDistinctHelperOptions(
+        [trioA, trioB, trioC],
+        labelFor,
+      );
+      expect(trioOptions.map((item) => item.ambiguous)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(trioOptions[0]!.label).toContain("\u53a8\u623f");
+      expect(trioOptions[1]!.label).toContain("\u5ba2\u5385");
+      expect(trioOptions[0]!.label).not.toBe(trioOptions[1]!.label);
+      expect(trioOptions[0]!.label).not.toBe(trioOptions[2]!.label);
+      expect(trioOptions[1]!.label).not.toBe(trioOptions[2]!.label);
+
+      // Cross-field collision: H1(exp=X, desc=Y), H2(exp=X, desc=Z), H3(exp=Y, desc=W)
+      const crossA = makeHelper({
+        actorId: "actor_cross_1",
+        name: "Ops",
+        purpose: "reference",
+        expectation: "Shared rule",
+        description: "Kitchen",
+      });
+      const crossB = makeHelper({
+        actorId: "actor_cross_2",
+        name: "Ops",
+        purpose: "reference",
+        expectation: "Shared rule",
+        description: "Garage",
+      });
+      const crossC = makeHelper({
+        actorId: "actor_cross_3",
+        name: "Ops",
+        purpose: "reference",
+        expectation: "Kitchen",
+        description: "Garden",
+      });
+      const crossOptions = describeDistinctHelperOptions(
+        [crossA, crossB, crossC],
+        labelFor,
+      );
+      expect(crossOptions.map((item) => item.ambiguous)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+
+      // Three same-name same-purpose helpers: two visually identical, third distinct
+      const partialA = makeHelper({
+        actorId: "actor_part_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e94 \u6838\u5bf9",
+        description: "Kitchen Guide",
+      });
+      const partialB = makeHelper({
+        actorId: "actor_part_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e94\n\u6838\u5bf9",
+        description: "Kitchen  Guide",
+      });
+      const partialC = makeHelper({
+        actorId: "actor_part_3",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u6bcf\u5468\u4e00\u6838\u5bf9",
+        description: "Living Room Guide",
+      });
+      const partialOptions = describeDistinctHelperOptions(
+        [partialA, partialB, partialC],
+        labelFor,
+      );
+      expect(partialOptions.map((item) => item.ambiguous)).toEqual([
+        true,
+        true,
+        false,
+      ]);
+    });
+
     it("persists and clears UI-only sidebar grouping preference", () => {
       clearHelperSidebarPreferences();
       expect(hasHelperSidebarPreferences()).toBe(false);

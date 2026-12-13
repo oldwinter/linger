@@ -5,7 +5,10 @@ import { Icon } from "@/components/ui/icon";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { useT } from "@/i18n/use-translation";
 
-import type { DistinctHelperOption } from "./helper-model";
+import {
+  normalizeVisibleHelperKey,
+  type DistinctHelperOption,
+} from "./helper-model";
 import { helpersMessages as m } from "./helpers.messages";
 
 function RoomInspectButtons({
@@ -113,9 +116,9 @@ export function HelperTargetClarification({
   if (!selectedOption) return null;
 
   if (selectedOption.ambiguous) {
-    const labelKey = selectedOption.label.trim().toLowerCase();
+    const labelKey = normalizeVisibleHelperKey(selectedOption.label);
     const matchingRooms = options
-      .filter((item) => item.label.trim().toLowerCase() === labelKey)
+      .filter((item) => normalizeVisibleHelperKey(item.label) === labelKey)
       .map((item) => item.helper.roomId)
       .filter((roomId): roomId is string => Boolean(roomId));
 

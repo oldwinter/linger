@@ -519,4 +519,63 @@ describe("HelperSaveSnippetDialog", () => {
     expect(saveBtnBlocked).toBeDisabled();
     expect(writes).toEqual(["actor_home_2222"]);
   });
+
+  it("never auto-selects whitespace or NFC/NFD-equivalent same-name helpers and exposes both inspect actions when blocked", async () => {
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperSaveSnippetDialog
+              defaultTargetActorId="actor_ws_1"
+              draft={{
+                content: "Keep extra filters in top cabinet",
+                initialTopic: "Filters",
+                sourceLabel: "Home Chat",
+              }}
+              helpers={[
+                makeHelper({
+                  actorId: "actor_ws_1",
+                  roomId: "room-ws-1",
+                  name: "Caf\u00e9 Guide",
+                  purpose: "reference",
+                  expectation: undefined,
+                  description: "\u6bcf\u5468\u4e94 \u6838\u5bf9",
+                }),
+                makeHelper({
+                  actorId: "actor_ws_2",
+                  roomId: "room-ws-2",
+                  name: "Cafe\u0301  Guide",
+                  purpose: "reference",
+                  expectation: undefined,
+                  description: "\u6bcf\u5468\u4e94\n\u6838\u5bf9",
+                }),
+              ]}
+              onClose={vi.fn()}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const saveBtn = screen.getByRole("button", { name: "Save material" });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Save to helper" }));
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(2);
+    fireEvent.click(options[1]!);
+
+    expect(
+      screen.getByTestId("snippet-ambiguous-target-warning"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Inspect helper 1" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Inspect helper 2" }),
+    ).toBeVisible();
+    expect(saveBtn).toBeDisabled();
+  });
 });
