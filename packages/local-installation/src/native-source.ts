@@ -51,7 +51,10 @@ import {
 } from "./release-descriptor.js";
 import { readPrivate } from "./private-files.js";
 import { readUserEnvironment } from "./user-environment.js";
-import { checkTeamhubBinaries } from "./teamhub-binaries.js";
+import {
+  checkTeamhubBinaries,
+  resolveTeamhubSubcommand,
+} from "./teamhub-binaries.js";
 import { sourceRegion } from "@linger/service-kit";
 import { npmRegistryEnvironment } from "./npm-registry.js";
 import {
@@ -238,40 +241,9 @@ export function planBundleNativeCommand(
           GIN_MODE: "release",
         },
       };
-    case "migrate": {
-      const legacyBinary = path.join(teamhubDir, exe("migrate"));
-      if (existsSync(legacyBinary)) {
-        return {
-          command: legacyBinary,
-          args: [],
-          cwd: teamhubDir,
-          env: {},
-        };
-      }
-      return {
-        command: path.join(teamhubDir, exe("teamhub")),
-        args: ["migrate"],
-        cwd: teamhubDir,
-        env: {},
-      };
-    }
-    case "account": {
-      const legacyBinary = path.join(teamhubDir, exe("account"));
-      if (existsSync(legacyBinary)) {
-        return {
-          command: legacyBinary,
-          args: [],
-          cwd: teamhubDir,
-          env: {},
-        };
-      }
-      return {
-        command: path.join(teamhubDir, exe("teamhub")),
-        args: ["account"],
-        cwd: teamhubDir,
-        env: {},
-      };
-    }
+    case "migrate":
+    case "account":
+      return resolveTeamhubSubcommand(teamhubDir, operation, platform);
   }
 }
 

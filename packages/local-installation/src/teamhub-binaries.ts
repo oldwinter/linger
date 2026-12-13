@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Transform } from "node:stream";
@@ -392,4 +392,32 @@ export async function checkTeamhubBinaries(
     );
     return "removed";
   }
+}
+
+export function resolveTeamhubSubcommand(
+  teamhubDir: string,
+  subcommand: "migrate" | "account",
+  platform: NodeJS.Platform = process.platform,
+): {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+} {
+  const exe = (name: string) => (platform === "win32" ? `${name}.exe` : name);
+  const legacyBinary = path.join(teamhubDir, exe(subcommand));
+  if (existsSync(legacyBinary)) {
+    return {
+      command: legacyBinary,
+      args: [],
+      cwd: teamhubDir,
+      env: {},
+    };
+  }
+  return {
+    command: path.join(teamhubDir, exe("teamhub")),
+    args: [subcommand],
+    cwd: teamhubDir,
+    env: {},
+  };
 }
