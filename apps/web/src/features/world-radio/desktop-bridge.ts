@@ -130,6 +130,16 @@ export function syncWorldRadioDesktopState(
     city: stripControlChars(state.city ?? "", 120),
     countryCode: stripControlChars(state.countryCode ?? "", 8),
     localTime: stripControlChars(state.localTime ?? "", 32),
+    ...(typeof state.bitrateKbps === "number" &&
+    Number.isFinite(state.bitrateKbps) &&
+    state.bitrateKbps > 0
+      ? {
+          bitrateKbps: Math.min(
+            2048,
+            Math.max(0, Math.round(state.bitrateKbps)),
+          ),
+        }
+      : {}),
     ...(state.icyTitle !== undefined
       ? { icyTitle: stripControlChars(state.icyTitle, 240) }
       : {}),

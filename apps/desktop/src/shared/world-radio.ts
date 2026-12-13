@@ -89,6 +89,7 @@ export interface WorldRadioDesktopState {
   readonly city: string;
   readonly countryCode: string;
   readonly localTime: string;
+  readonly bitrateKbps?: number;
   readonly icyTitle?: string;
   readonly weatherLabel?: string;
   readonly breakMode?: WorldRadioBreakMode;
@@ -191,6 +192,7 @@ export const worldRadioDesktopStateSchema = z
     city: boundedString(WORLD_RADIO_LIMITS.city, "city"),
     countryCode: boundedString(WORLD_RADIO_LIMITS.countryCode, "countryCode"),
     localTime: boundedString(WORLD_RADIO_LIMITS.localTime, "localTime"),
+    bitrateKbps: z.number().int().min(0).max(2048).optional(),
     icyTitle: boundedString(WORLD_RADIO_LIMITS.icyTitle, "icyTitle").optional(),
     weatherLabel: boundedString(
       WORLD_RADIO_LIMITS.weatherLabel,
@@ -254,6 +256,9 @@ export function parseWorldRadioDesktopState(
     city: parsed.city,
     countryCode: parsed.countryCode,
     localTime: parsed.localTime,
+    ...(parsed.bitrateKbps !== undefined
+      ? { bitrateKbps: parsed.bitrateKbps }
+      : {}),
     ...(parsed.icyTitle !== undefined ? { icyTitle: parsed.icyTitle } : {}),
     ...(parsed.weatherLabel !== undefined
       ? { weatherLabel: parsed.weatherLabel }

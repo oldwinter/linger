@@ -150,6 +150,7 @@
   gap: 7px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
   height: 32px;
   padding: 0 8px;
   border: 0;
@@ -166,12 +167,15 @@
 }
 
 .wr-minibar-city {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--app-font-sans);
   font-size: 12px;
   font-weight: 580;
   color: var(--app-ink);
   white-space: nowrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
 }
 
 .wr-minibar-clock {
@@ -1161,9 +1165,14 @@
 
 /* Below the md breakpoint, the shell mobile header already renders the compact
  * Local Lock control; suppress the desktop frame bar on World Radio to avoid
- * duplicate Local Lock rows on narrow viewports (e.g. 390x844). */
+ * duplicate Local Lock rows on narrow viewports (e.g. 390x844). Also retire the
+ * wide telemetry pill from the mini-bar so station metadata never collides. */
 @media (max-width: 767.98px) {
   .app-work-surface:has(.wr-stage) > .desktop-frame-bar {
+    display: none;
+  }
+
+  .wr-minibar-pill {
     display: none;
   }
 }
@@ -1173,6 +1182,28 @@
  * ------------------------------------------------------------------------- */
 
 @media (max-width: 640px) {
+  [data-testid="bot-fm-mini-bar"] .wr-fft-bars,
+  .wr-minibar-clock,
+  .wr-minibar-secondary-btn {
+    display: none;
+  }
+
+  .wr-minibar-station-btn {
+    gap: 5px;
+    padding: 0 4px;
+  }
+
+  .wr-minibar-icy {
+    display: none;
+  }
+
+  .wr-popover {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+
   .wr-stage {
     grid-template-rows: auto minmax(220px, 1fr) auto;
   }

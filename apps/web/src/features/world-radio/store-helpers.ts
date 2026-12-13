@@ -1,7 +1,72 @@
+import { getLanguage } from "@/i18n/language";
+
 import { applyAiTuneFilterWithFallback, isAiTuneFilterEmpty } from "./ai-tuner";
 import { syncWorldRadioDesktopState } from "./desktop-bridge";
 import { classifyWmoWeatherCode, estimateLocalTime } from "./geo-math";
 import type { WorldRadioState, WorldRadioStation } from "./types";
+
+type WeatherKind = ReturnType<typeof classifyWmoWeatherCode>;
+
+// Repository source files are English-only; Simplified Chinese labels use \uXXXX escapes.
+const WEATHER_LABELS_EN: Readonly<Record<WeatherKind, string>> = {
+  clear: "Clear",
+  cloudy: "Cloudy",
+  fog: "Fog",
+  drizzle: "Drizzle",
+  rain: "Rain",
+  snow: "Snow",
+  storm: "Storm",
+};
+
+const WEATHER_LABELS_ZH: Readonly<Record<WeatherKind, string>> = {
+  clear: "\u6674\u6717",
+  cloudy: "\u591a\u4e91",
+  fog: "\u8584\u96fe",
+  drizzle: "\u5fae\u96e8",
+  rain: "\u964d\u96e8",
+  snow: "\u964d\u96ea",
+  storm: "\u96f7\u66b4",
+};
+
+const RECALL_REASON_LABELS_EN: Readonly<Record<string, string>> = {
+  agent_completed: "Your Agent finished its task",
+  needs_you: "An Agent needs your input",
+  break_timer_complete: "Your break timer is up",
+};
+
+const RECALL_REASON_LABELS_ZH: Readonly<Record<string, string>> = {
+  agent_completed: "\u4f60\u7684 Agent \u5df2\u5b8c\u6210\u4efb\u52a1",
+  needs_you: "\u6709 Agent \u9700\u8981\u4f60\u5904\u7406",
+  break_timer_complete: "\u4f11\u6574\u8ba1\u65f6\u5df2\u7ed3\u675f",
+};
+
+function isZhLanguage(locale: string): boolean {
+  return locale.trim().toLowerCase().startsWith("zh");
+}
+
+export function formatDesktopWeatherLabel(
+  temperatureC: number,
+  weatherCode: number,
+  locale: string = getLanguage(),
+): string {
+  const kind = classifyWmoWeatherCode(weatherCode);
+  const word = isZhLanguage(locale)
+    ? WEATHER_LABELS_ZH[kind]
+    : WEATHER_LABELS_EN[kind];
+  return `${temperatureC}\u00b0C ${word}`;
+}
+
+export function formatDesktopRecallReason(
+  rawReason: string | null | undefined,
+  locale: string = getLanguage(),
+): string | undefined {
+  const trimmed = rawReason?.trim();
+  if (!trimmed) return undefined;
+  const table = isZhLanguage(locale)
+    ? RECALL_REASON_LABELS_ZH
+    : RECALL_REASON_LABELS_EN;
+  return table[trimmed] ?? trimmed;
+}
 
 export function isHttpsPage(): boolean {
   return (
@@ -167,12 +232,25 @@ export function syncWorldRadioMediaSession(
 }
 
 export function syncWorldRadioDesktopSnapshot(current: WorldRadioState): void {
+  const locale = getLanguage();
   const station = current.currentStation;
   const weather = station ? current.weatherByStationId[station.id] : undefined;
   const weatherLabel = weather
-    ? `${weather.temperatureC}\u00b0C ${classifyWmoWeatherCode(weather.weatherCode)}`
+    ? formatDesktopWeatherLabel(
+        weather.temperatureC,
+        weather.weatherCode,
+        locale,
+      )
     : undefined;
   const localTime = station ? estimateLocalTime(station.lon).hhmm : "";
+  const bitrateKbps =
+    current.sourceMode === "world-radio"
+      ? (current.streamBitrateKbps ?? station?.bitrate)
+      : undefined;
+  const formattedRecallReason = formatDesktopRecallReason(
+    current.breakState.recallReason,
+    locale,
+  );
 
   syncWorldRadioDesktopState({
     labEnabled: current.labEnabled,
@@ -186,15 +264,16 @@ export function syncWorldRadioDesktopSnapshot(current: WorldRadioState): void {
     city: station?.city ?? "",
     countryCode: station?.countryCode ?? "",
     localTime,
+    ...(typeof bitrateKbps === "number" && bitrateKbps > 0
+      ? { bitrateKbps: Math.round(bitrateKbps) }
+      : {}),
     ...(current.icyTitle ? { icyTitle: current.icyTitle } : {}),
     ...(weatherLabel ? { weatherLabel } : {}),
     breakMode: {
       active: current.breakState.active,
       watchingCount: current.breakState.watchingRoomIds.length,
       recalled: current.breakState.recalled,
-      ...(current.breakState.recallReason
-        ? { recallReason: current.breakState.recallReason }
-        : {}),
+      ...(formattedRecallReason ? { recallReason: formattedRecallReason } : {}),
     },
   });
 }

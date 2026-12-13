@@ -140,9 +140,11 @@ function BotFmMiniBarActive({
 
   const worldRadioActive =
     botFm.worldRadioActive || isWorldRadioPlaybackActive();
+  const worldRadioSession =
+    worldRadioActive || (botFm.worldRadioHasSession && !botFm.barDismissed);
   const shouldShowBar =
     botFm.enabled ||
-    worldRadioActive ||
+    worldRadioSession ||
     botFm.audioStatus === "suspended" ||
     (botFm.hasActiveSession && !botFm.barDismissed);
   if (!shouldShowBar || isOnRadioStage) {
@@ -156,6 +158,8 @@ function BotFmMiniBarActive({
     normalizedPathname === `/t/${tenantId}/briefing`;
 
   const isPlayingAny = botFm.enabled || worldRadioActive;
+  const isPureWorldRadioBar =
+    worldRadioSession && !botFm.enabled && !botFm.hasActiveSession;
 
   const statusText =
     botFm.audioStatus === "suspended"
@@ -173,7 +177,7 @@ function BotFmMiniBarActive({
                 : t(m.statusOff);
 
   const handlePrimaryPlayPause = () => {
-    if (worldRadioActive) {
+    if (worldRadioActive || isPureWorldRadioBar) {
       void import("@/features/world-radio/store").then((mod) =>
         mod.toggleWorldRadioPlayback(),
       );
@@ -185,8 +189,14 @@ function BotFmMiniBarActive({
   return (
     <section
       aria-label={t(m.miniBarLabel)}
-      className="flex min-h-11 shrink-0 items-center gap-1.5 border-t border-app-border bg-app-surface px-2.5 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none"
-      data-bot-fm-status={worldRadioActive ? "playing" : botFm.audioStatus}
+      className="flex min-h-11 w-full min-w-0 max-w-full shrink-0 items-center gap-1 overflow-hidden border-t border-app-border bg-app-surface px-2 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none sm:gap-1.5 sm:px-2.5"
+      data-bot-fm-status={
+        worldRadioActive
+          ? "playing"
+          : isPureWorldRadioBar
+            ? "paused"
+            : botFm.audioStatus
+      }
       data-testid="bot-fm-mini-bar"
     >
       <button
@@ -222,8 +232,8 @@ function BotFmMiniBarActive({
         />
       </button>
 
-      {worldRadioActive && !isOnRadioStage ? (
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      {(worldRadioActive || isPureWorldRadioBar) && !isOnRadioStage ? (
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden sm:gap-1.5">
           <Suspense fallback={null}>
             <LazyWorldRadioMiniBarEnhancement
               accountId={labs.accountId}
@@ -232,7 +242,7 @@ function BotFmMiniBarActive({
           </Suspense>
         </div>
       ) : (
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
           <span className="inline-flex shrink-0 items-center gap-1 font-medium text-app-ink">
             <Icon icon={HeadphonesIcon} size={13} />
             <span>{t(m.brandTitle)}</span>
@@ -266,10 +276,12 @@ function BotFmMiniBarActive({
 
       {!isOnBriefingPage ? (
         <Link
-          className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none md:min-h-8"
+          aria-label={t(m.openFullView)}
+          className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none sm:px-2 md:min-h-8"
+          title={t(m.openFullView)}
           to={briefingHref}
         >
-          <span>{t(m.openFullView)}</span>
+          <span className="hidden sm:inline">{t(m.openFullView)}</span>
           <Icon icon={ArrowRight01Icon} size={12} />
         </Link>
       ) : null}

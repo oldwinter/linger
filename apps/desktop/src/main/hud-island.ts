@@ -1417,6 +1417,9 @@ export class HudIslandModule implements Module {
         city: radio.city,
         countryCode: radio.countryCode,
         localTime: radio.localTime,
+        ...(radio.bitrateKbps !== undefined
+          ? { bitrateKbps: radio.bitrateKbps }
+          : {}),
         ...(radio.icyTitle !== undefined ? { icyTitle: radio.icyTitle } : {}),
         ...(radio.weatherLabel !== undefined
           ? { weatherLabel: radio.weatherLabel }

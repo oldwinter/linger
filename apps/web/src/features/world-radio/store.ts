@@ -7,6 +7,7 @@ import {
   getBotFmState,
   notifyWorldRadioPlaybackActive,
   registerWorldRadioAudioBridge,
+  syncBotFmMutedFromWorldRadio,
   type BotFmActivitySignal,
 } from "@/features/bot-fm/store";
 import {
@@ -46,6 +47,7 @@ import { findNearestStation } from "./geo-math";
 import {
   createSessionUuid,
   filterWorldRadioStations,
+  formatDesktopRecallReason,
   isHttpsPage,
   isOfflineBrowser,
   mergedStationsList,
@@ -157,7 +159,9 @@ let engineFactory: () => WorldRadioAudioEngine = () =>
   createWorldRadioAudioEngine({
     onStatusChange: (nextStatus) => {
       setState({ playbackStatus: nextStatus });
-      notifyWorldRadioPlaybackActive(nextStatus === "playing");
+      notifyWorldRadioPlaybackActive(nextStatus === "playing", {
+        hasSession: state.hasActiveSession,
+      });
       syncMediaSession();
       syncDesktopState();
     },
@@ -225,6 +229,7 @@ function ensureBotFmBridgeRegistered(): void {
   registerWorldRadioAudioBridge({
     isPlaying: () => state.playbackStatus === "playing",
     isActiveSession: () => state.hasActiveSession,
+    isMuted: () => state.muted,
     pauseForExclusiveAudio: () => {
       if (
         state.playbackStatus !== "playing" &&
@@ -234,6 +239,9 @@ function ensureBotFmBridgeRegistered(): void {
       }
       pauseWorldRadioSync();
       return true;
+    },
+    dismissMiniBar: () => {
+      dismissWorldRadioMiniBar();
     },
     resetSession: () => {
       resetWorldRadioSession();
@@ -845,7 +853,9 @@ export async function tuneWorldRadioStation(
       playbackStatus: "error",
       errorCode: "all_streams_failed",
     });
-    notifyWorldRadioPlaybackActive(false);
+    notifyWorldRadioPlaybackActive(false, {
+      hasSession: state.hasActiveSession,
+    });
     syncMediaSession();
     syncDesktopState();
   }
@@ -888,7 +898,9 @@ export function pauseWorldRadioSync(): void {
   clearStreamObservers();
   clearTimers();
   audioEngine?.suspendSync();
-  notifyWorldRadioPlaybackActive(false);
+  notifyWorldRadioPlaybackActive(false, {
+    hasSession: state.hasActiveSession,
+  });
   if (state.playbackStatus !== "off") {
     setState({ playbackStatus: "paused" });
   }
@@ -898,6 +910,21 @@ export function pauseWorldRadioSync(): void {
 
 export function pauseWorldRadio(): void {
   pauseWorldRadioSync();
+}
+
+export function dismissWorldRadioMiniBar(): void {
+  tuneGen += 1;
+  clearStreamObservers();
+  clearTimers();
+  audioEngine?.suspendSync();
+  setState({
+    ...(state.playbackStatus !== "off" ? { playbackStatus: "paused" } : {}),
+    hasActiveSession: false,
+    popoverOpen: false,
+  });
+  notifyWorldRadioPlaybackActive(false, { hasSession: false });
+  syncMediaSession();
+  syncDesktopState();
 }
 
 export async function toggleWorldRadioPlayback(): Promise<void> {
@@ -964,6 +991,7 @@ export async function setWorldRadioSourceMode(
 export function setWorldRadioMuted(muted: boolean): void {
   audioEngine?.setMuted(muted);
   setState({ muted });
+  syncBotFmMutedFromWorldRadio(muted);
   syncDesktopState();
 }
 
@@ -1297,9 +1325,14 @@ export async function triggerWorldRadioBreakRecall(
     },
   });
   syncDesktopState();
+  const locale = getLanguage();
+  const defaultTitle = locale.trim().toLowerCase().startsWith("zh")
+    ? "\u4f60\u7684 Agent \u5df2\u51c6\u5907\u597d"
+    : "Your Agent is ready";
+  const defaultBody = formatDesktopRecallReason(reason, locale) ?? reason;
   notifyDesktopWorldRadioBreakRecall({
-    title: notificationCopy?.title ?? "Your Agent is ready",
-    body: notificationCopy?.body ?? reason,
+    title: notificationCopy?.title ?? defaultTitle,
+    body: notificationCopy?.body ?? defaultBody,
     reason,
     ...(roomId ? { roomId } : {}),
   });
@@ -1309,7 +1342,9 @@ export async function triggerWorldRadioBreakRecall(
     await audioEngine.fadeOutAndPause(2_500);
     if (recallGen !== tuneGen) return;
     setState({ playbackStatus: "paused" });
-    notifyWorldRadioPlaybackActive(false);
+    notifyWorldRadioPlaybackActive(false, {
+      hasSession: state.hasActiveSession,
+    });
     syncDesktopState();
   }
 }
@@ -1348,7 +1383,7 @@ export function resetWorldRadioSession(): void {
   bridgeChecked = false;
   daemonBridge = null;
   recentStationIds = [];
-  notifyWorldRadioPlaybackActive(false);
+  notifyWorldRadioPlaybackActive(false, { hasSession: false });
   setState({
     labEnabled: false,
     playbackStatus: "off",
@@ -1377,7 +1412,9 @@ export function setWorldRadioAudioEngineFactoryForTest(
       createWorldRadioAudioEngine({
         onStatusChange: (nextStatus) => {
           setState({ playbackStatus: nextStatus });
-          notifyWorldRadioPlaybackActive(nextStatus === "playing");
+          notifyWorldRadioPlaybackActive(nextStatus === "playing", {
+            hasSession: state.hasActiveSession,
+          });
         },
       }));
 }
