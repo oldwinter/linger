@@ -70,6 +70,7 @@ import dev.oldwinter.lingerx.core.effectivePreferredRoute
 import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.core.fraction
 import dev.oldwinter.lingerx.core.hasRelayConfig
+import dev.oldwinter.lingerx.core.isOfflineFullFallbackToSlim
 import dev.oldwinter.lingerx.core.phase
 import dev.oldwinter.lingerx.core.resolveTransparentRoute
 import dev.oldwinter.lingerx.core.routeOptions
@@ -103,6 +104,7 @@ private sealed interface MoreSheet {
     data object ConfirmDisconnect : MoreSheet
     data object ConfirmDownloadVoicePack : MoreSheet
     data object ConfirmRemoveVoicePack : MoreSheet
+    data class ConfirmSlimDowngradeUpdate(val installImmediately: Boolean) : MoreSheet
 }
 
 /**
@@ -789,12 +791,18 @@ fun MoreScreen(
         // Updates
         SectionEyebrow(stringResource(R.string.settings_section_updates))
         SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+            val downgradeRisk = settings.update.isOfflineFullFallbackToSlim(BuildConfig.VOICE_NATIVE_LIBS_BUNDLED)
             UpdatesSection(
                 update = settings.update,
-                onCheck = { controller.checkForUpdate() },
-                onDownload = { controller.downloadUpdate() },
-                onCancelDownload = { controller.cancelUpdateDownload() },
-                onInstall = { controller.installUpdate() },
+                downgradeRisk = downgradeRisk,
+                onCheck = controller::checkForUpdate,
+                onDownload = {
+                    if (downgradeRisk) sheet = MoreSheet.ConfirmSlimDowngradeUpdate(false) else controller.downloadUpdate()
+                },
+                onCancelDownload = controller::cancelUpdateDownload,
+                onInstall = {
+                    if (downgradeRisk) sheet = MoreSheet.ConfirmSlimDowngradeUpdate(true) else controller.installUpdate()
+                },
                 onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context.applicationContext) },
             )
         }
@@ -1036,12 +1044,29 @@ private fun MoreSheets(
                 voicePackActions.onRemove()
             },
         )
+
+        is MoreSheet.ConfirmSlimDowngradeUpdate -> TownConfirmSheet(
+            title = stringResource(R.string.settings_update_slim_fallback_confirm_title),
+            body = stringResource(R.string.settings_update_slim_fallback_confirm_body),
+            confirmLabel = stringResource(
+                if (sheet.installImmediately) R.string.settings_update_slim_fallback_confirm_install
+                else R.string.settings_update_slim_fallback_confirm_download,
+            ),
+            destructive = true,
+            loading = false,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                if (sheet.installImmediately) controller.installUpdate() else controller.downloadUpdate()
+            },
+        )
     }
 }
 
 @Composable
 private fun UpdatesSection(
     update: UpdaterSnapshotDto,
+    downgradeRisk: Boolean,
     onCheck: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
@@ -1073,6 +1098,13 @@ private fun UpdatesSection(
             text = status,
             style = TownTheme.typography.meta,
             color = if (phase == UpdatePhase.ERROR) colors.danger else colors.inkMuted,
+        )
+    }
+    if (downgradeRisk && (phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.PERMISSION_NEEDED || phase == UpdatePhase.READY_TO_INSTALL)) {
+        Text(
+            text = stringResource(R.string.settings_update_slim_fallback_warning),
+            style = TownTheme.typography.meta,
+            color = colors.danger,
         )
     }
     if (phase == UpdatePhase.DOWNLOADING) {

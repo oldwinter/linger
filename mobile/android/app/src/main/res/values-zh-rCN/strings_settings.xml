@@ -70,6 +70,11 @@
     <string name="settings_update_error_signature">此版本的签名与已安装版本不同</string>
     <string name="settings_update_error_no_apk">没有适用于此设备的安装包</string>
     <string name="settings_update_error_generic">更新失败，请重试。</string>
+    <string name="settings_update_slim_fallback_warning">此版本未提供离线完整包（offline-full）。继续安装精简版将移除内置 LiveKit 语音库，需后续联网单独下载语音包。</string>
+    <string name="settings_update_slim_fallback_confirm_title">确定切换为精简版安装包？</string>
+    <string name="settings_update_slim_fallback_confirm_body">当前离线完整版包含内置 LiveKit WebRTC 语音库，而此版本仅提供精简版 APK。继续更新将移除内置语音库，实时语音通话需后续联网单独下载语音包。</string>
+    <string name="settings_update_slim_fallback_confirm_download">仍要下载精简版</string>
+    <string name="settings_update_slim_fallback_confirm_install">仍要安装精简版</string>
 
     <!-- Feedback -->
     <string name="settings_toast_switched">已切换到 %1$s</string>

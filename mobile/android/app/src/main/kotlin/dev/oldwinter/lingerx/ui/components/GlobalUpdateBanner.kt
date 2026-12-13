@@ -39,11 +39,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.UpdatePhase
 import dev.oldwinter.lingerx.core.UpdaterSnapshotDto
 import dev.oldwinter.lingerx.core.fraction
+import dev.oldwinter.lingerx.core.isOfflineFullFallbackToSlim
 import dev.oldwinter.lingerx.core.phase
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -171,7 +173,10 @@ fun GlobalUpdateBannerHost(
                         state = shown,
                         onOpenUpdates = onOpenUpdates,
                         onPrimaryAction = {
-                            if (shown.kind == UpdateBannerKind.READY_TO_INSTALL) {
+                            val downgradeRisk = update.isOfflineFullFallbackToSlim(
+                                localVoiceLibsBundled = BuildConfig.VOICE_NATIVE_LIBS_BUNDLED,
+                            )
+                            if (shown.kind == UpdateBannerKind.READY_TO_INSTALL && !downgradeRisk) {
                                 onInstallUpdate()
                             } else {
                                 onOpenUpdates()

@@ -95,6 +95,8 @@
     <string name="voice_pack_err_file_too_large">Voice pack exceeded the allowed download size limit.</string>
     <string name="voice_pack_err_remove_failed">Could not remove the voice pack. Try again.</string>
     <string name="voice_pack_err_install_failed">Could not install the voice pack. Try again.</string>
+    <string name="voice_pack_resume_notif_title">Live voice pack ready</string>
+    <string name="voice_pack_resume_notif_body">Tap to return to LingerX and resume your voice call.</string>
 
     <!-- Global in-app update banner -->
     <string name="update_banner_available">LingerX v%1$s is available</string>

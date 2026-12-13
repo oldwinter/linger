@@ -39,8 +39,8 @@ type CheckResult struct {
 }
 
 // FetchLatestRelease queries endpointURL (GitHub Releases /releases/latest)
-// with conditional ETag caching, matches an ABI-compatible Android APK, and
-// resolves the expected SHA-256 from SHA256SUMS.txt when present.
+// with conditional ETag caching, matches an ABI-compatible Android APK (defaulting
+// to the slim track), and resolves the expected SHA-256 from SHA256SUMS.txt when present.
 func FetchLatestRelease(
 	ctx context.Context,
 	client *http.Client,
@@ -50,6 +50,35 @@ func FetchLatestRelease(
 	cachedRelease *ReleaseInfo,
 	supportedABIs []string,
 	strictABI bool,
+	allowHTTP bool,
+) (CheckResult, error) {
+	return FetchLatestReleaseForProfile(
+		ctx,
+		client,
+		endpointURL,
+		appVersion,
+		etag,
+		cachedRelease,
+		supportedABIs,
+		strictABI,
+		false,
+		allowHTTP,
+	)
+}
+
+// FetchLatestReleaseForProfile queries endpointURL with conditional ETag caching,
+// preserving the caller's Android build variant (preferring offline-full when
+// preferOfflineFull is true and surfacing VariantFallbackToSlim if only slim is published).
+func FetchLatestReleaseForProfile(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	appVersion string,
+	etag string,
+	cachedRelease *ReleaseInfo,
+	supportedABIs []string,
+	strictABI bool,
+	preferOfflineFull bool,
 	allowHTTP bool,
 ) (CheckResult, error) {
 	if err := ValidateURL(endpointURL, allowHTTP); err != nil {
@@ -154,7 +183,8 @@ func FetchLatestRelease(
 		}
 	}
 
-	apkAsset := MatchAPKAsset(assets, supportedABIs, strictABI)
+	apkMatch := MatchAPKAssetForProfile(assets, supportedABIs, strictABI, preferOfflineFull)
+	apkAsset := apkMatch.Asset
 
 	var publishedAt time.Time
 	if strings.TrimSpace(payload.PublishedAt) != "" {
@@ -173,15 +203,17 @@ func FetchLatestRelease(
 	}
 
 	rel := &ReleaseInfo{
-		TagName:      strings.TrimSpace(payload.TagName),
-		Version:      ver.String(),
-		Name:         displayName,
-		Body:         strings.TrimSpace(payload.Body),
-		HTMLURL:      htmlURL,
-		PublishedAt:  publishedAt,
-		Prerelease:   payload.Prerelease,
-		APKAsset:     apkAsset,
-		ChecksumsURL: checksumsURL,
+		TagName:               strings.TrimSpace(payload.TagName),
+		Version:               ver.String(),
+		Name:                  displayName,
+		Body:                  strings.TrimSpace(payload.Body),
+		HTMLURL:               htmlURL,
+		PublishedAt:           publishedAt,
+		Prerelease:            payload.Prerelease,
+		APKAsset:              apkAsset,
+		APKVariant:            apkMatch.Variant,
+		VariantFallbackToSlim: apkMatch.FallbackToSlim,
+		ChecksumsURL:          checksumsURL,
 	}
 
 	// Best-effort prefetch of SHA256SUMS.txt during check; DownloadAndInstall
@@ -320,11 +352,28 @@ func sanitizeChecksumFilename(name string) (string, bool) {
 	return strings.ToLower(trimmed), true
 }
 
+// APKMatchResult captures the matched Android base APK along with its build variant
+// and whether an offline-full build had to fall back to a slim APK.
+type APKMatchResult struct {
+	Asset          *ReleaseAsset
+	Variant        string
+	FallbackToSlim bool
+}
+
 // MatchAPKAsset selects the best Android base APK asset for supportedABIs,
 // excluding companion split APKs (such as on-demand voice-pack splits) and
 // preferring the default slim base APK over companion offline-full APKs.
 // When strictABI is true (Android runtime), APKs targeting an incompatible ABI are rejected.
 func MatchAPKAsset(assets []ReleaseAsset, supportedABIs []string, strictABI bool) *ReleaseAsset {
+	return MatchAPKAssetForProfile(assets, supportedABIs, strictABI, false).Asset
+}
+
+// MatchAPKAssetForProfile selects the best Android base APK asset for supportedABIs
+// while preserving the running build's packaging variant. When preferOfflineFull is
+// true, matching offline-full APKs are selected first; if none are published for a
+// compatible ABI, it falls back to slim APKs with FallbackToSlim set to true so the
+// UI can warn the user before removing bundled voice native libraries.
+func MatchAPKAssetForProfile(assets []ReleaseAsset, supportedABIs []string, strictABI bool, preferOfflineFull bool) APKMatchResult {
 	var (
 		standard    []ReleaseAsset
 		offlineFull []ReleaseAsset
@@ -343,10 +392,38 @@ func MatchAPKAsset(assets []ReleaseAsset, supportedABIs []string, strictABI bool
 		}
 		standard = append(standard, a)
 	}
-	if matched := matchAPKFromList(standard, supportedABIs, strictABI); matched != nil {
-		return matched
+	if preferOfflineFull {
+		if matched := matchAPKFromList(offlineFull, supportedABIs, strictABI); matched != nil {
+			return APKMatchResult{
+				Asset:          matched,
+				Variant:        BuildProfileOfflineFull,
+				FallbackToSlim: false,
+			}
+		}
+		if matched := matchAPKFromList(standard, supportedABIs, strictABI); matched != nil {
+			return APKMatchResult{
+				Asset:          matched,
+				Variant:        BuildProfileSlim,
+				FallbackToSlim: true,
+			}
+		}
+		return APKMatchResult{}
 	}
-	return matchAPKFromList(offlineFull, supportedABIs, strictABI)
+	if matched := matchAPKFromList(standard, supportedABIs, strictABI); matched != nil {
+		return APKMatchResult{
+			Asset:          matched,
+			Variant:        BuildProfileSlim,
+			FallbackToSlim: false,
+		}
+	}
+	if matched := matchAPKFromList(offlineFull, supportedABIs, strictABI); matched != nil {
+		return APKMatchResult{
+			Asset:          matched,
+			Variant:        BuildProfileOfflineFull,
+			FallbackToSlim: false,
+		}
+	}
+	return APKMatchResult{}
 }
 
 func matchAPKFromList(apks []ReleaseAsset, supportedABIs []string, strictABI bool) *ReleaseAsset {

@@ -43,6 +43,8 @@ data class ReleaseInfoDto(
     @SerialName("html_url") val htmlUrl: String = "",
     @SerialName("published_at") val publishedAt: String? = null,
     @SerialName("apk_asset") val apkAsset: ReleaseAssetDto? = null,
+    @SerialName("apk_variant") val apkVariant: String = "",
+    @SerialName("variant_fallback_to_slim") val variantFallbackToSlim: Boolean = false,
 )
 
 @Serializable
@@ -57,6 +59,7 @@ data class DownloadProgressDto(
 data class UpdaterSnapshotDto(
     @SerialName("Status") val status: String = "idle",
     @SerialName("CurrentVersion") val currentVersion: String = "",
+    @SerialName("BuildProfile") val buildProfile: String = "",
     @SerialName("CanSelfInstall") val canSelfInstall: Boolean = false,
     @SerialName("CanInstallPackages") val canInstallPackages: Boolean = false,
     @SerialName("Release") val release: ReleaseInfoDto? = null,
@@ -118,6 +121,26 @@ fun DownloadProgressDto.fraction(): Float? = when {
     percent in 0..100 && totalBytes > 0L -> percent / 100f
     totalBytes > 0L -> (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
     else -> null
+}
+
+/**
+ * True when an `offline-full` installation matched only a slim APK fallback, meaning
+ * upgrading would remove the bundled LiveKit WebRTC native voice libraries until the
+ * on-demand Voice Pack split is downloaded separately.
+ */
+fun UpdaterSnapshotDto.isOfflineFullFallbackToSlim(
+    localVoiceLibsBundled: Boolean = false,
+): Boolean {
+    val rel = release ?: return false
+    if (rel.variantFallbackToSlim) return true
+    val runningOfflineFull = localVoiceLibsBundled ||
+        buildProfile.trim().equals(HostBridge.BUILD_PROFILE_OFFLINE_FULL, ignoreCase = true)
+    if (!runningOfflineFull) return false
+    val variant = rel.apkVariant.trim().lowercase(java.util.Locale.ROOT)
+    if (variant == HostBridge.BUILD_PROFILE_SLIM) return true
+    val assetName = rel.apkAsset?.name.orEmpty().trim().lowercase(java.util.Locale.ROOT)
+    if (!assetName.endsWith(".apk")) return false
+    return !assetName.contains("offline-full") && !assetName.contains("offline_full")
 }
 
 /** Route preference keys accepted by `host.setPreferredRoute` (config.RoutePreference*). */

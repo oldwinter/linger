@@ -33,6 +33,11 @@ const (
 	EnvUpdateURL = "LINGER_MOBILE_UPDATE_URL"
 	// EnvAllowInsecureHTTP opts into plain HTTP endpoints in local tests only.
 	EnvAllowInsecureHTTP = "LINGER_MOBILE_UPDATE_ALLOW_HTTP"
+
+	// BuildProfileSlim identifies the default Android base APK without bundled LiveKit WebRTC libs.
+	BuildProfileSlim = "slim"
+	// BuildProfileOfflineFull identifies the self-contained Android APK with bundled LiveKit WebRTC libs.
+	BuildProfileOfflineFull = "offline-full"
 )
 
 // BuildVersion may be injected at link time via:
@@ -123,13 +128,45 @@ func CodeOf(err error) ErrorCode {
 
 // AppInfo describes the currently installed mobile app runtime and device capabilities.
 type AppInfo struct {
-	VersionName        string   `json:"versionName"`
-	VersionCode        int64    `json:"versionCode"`
-	PrimaryABI         string   `json:"primaryAbi"`
-	SupportedABIs      []string `json:"supportedAbis"`
-	CacheDir           string   `json:"cacheDir"`
-	CanInstallPackages bool     `json:"canInstallPackages"`
-	CanSelfInstall     bool     `json:"canSelfInstall"`
+	VersionName            string   `json:"versionName"`
+	VersionCode            int64    `json:"versionCode"`
+	PrimaryABI             string   `json:"primaryAbi"`
+	SupportedABIs          []string `json:"supportedAbis"`
+	CacheDir               string   `json:"cacheDir"`
+	CanInstallPackages     bool     `json:"canInstallPackages"`
+	CanSelfInstall         bool     `json:"canSelfInstall"`
+	VoiceNativeLibsBundled bool     `json:"voiceNativeLibsBundled,omitempty"`
+	BuildProfile           string   `json:"buildProfile,omitempty"`
+}
+
+// NormalizeBuildProfile canonicalizes a build variant identifier to
+// BuildProfileOfflineFull, BuildProfileSlim, or empty when unknown.
+func NormalizeBuildProfile(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "offline-full", "offline_full", "full":
+		return BuildProfileOfflineFull
+	case "slim", "standard":
+		return BuildProfileSlim
+	default:
+		return ""
+	}
+}
+
+// PreferOfflineFullAPK reports whether the running build bundles voice native
+// libraries and should stay on the offline-full APK track when upgrading.
+func (a AppInfo) PreferOfflineFullAPK() bool {
+	return a.VoiceNativeLibsBundled || NormalizeBuildProfile(a.BuildProfile) == BuildProfileOfflineFull
+}
+
+// EffectiveBuildProfile returns the canonical build profile for the installed app.
+func (a AppInfo) EffectiveBuildProfile() string {
+	if a.PreferOfflineFullAPK() {
+		return BuildProfileOfflineFull
+	}
+	if norm := NormalizeBuildProfile(a.BuildProfile); norm != "" {
+		return norm
+	}
+	return BuildProfileSlim
 }
 
 // ReleaseAsset describes one downloadable artifact attached to a GitHub Release.
@@ -142,16 +179,18 @@ type ReleaseAsset struct {
 
 // ReleaseInfo describes a parsed GitHub Release with matched Android APK and checksum metadata.
 type ReleaseInfo struct {
-	TagName        string        `json:"tag_name"`
-	Version        string        `json:"version"`
-	Name           string        `json:"name"`
-	Body           string        `json:"body"`
-	HTMLURL        string        `json:"html_url"`
-	PublishedAt    time.Time     `json:"published_at"`
-	Prerelease     bool          `json:"prerelease,omitempty"`
-	APKAsset       *ReleaseAsset `json:"apk_asset,omitempty"`
-	ChecksumsURL   string        `json:"checksums_url,omitempty"`
-	ExpectedSHA256 string        `json:"expected_sha256,omitempty"`
+	TagName               string        `json:"tag_name"`
+	Version               string        `json:"version"`
+	Name                  string        `json:"name"`
+	Body                  string        `json:"body"`
+	HTMLURL               string        `json:"html_url"`
+	PublishedAt           time.Time     `json:"published_at"`
+	Prerelease            bool          `json:"prerelease,omitempty"`
+	APKAsset              *ReleaseAsset `json:"apk_asset,omitempty"`
+	APKVariant            string        `json:"apk_variant,omitempty"`
+	VariantFallbackToSlim bool          `json:"variant_fallback_to_slim,omitempty"`
+	ChecksumsURL          string        `json:"checksums_url,omitempty"`
+	ExpectedSHA256        string        `json:"expected_sha256,omitempty"`
 }
 
 // Clone returns a deep copy of ReleaseInfo.
@@ -180,6 +219,7 @@ type Snapshot struct {
 	CurrentVersion     string
 	CurrentVersionCode int64
 	PrimaryABI         string
+	BuildProfile       string
 	CanSelfInstall     bool
 	CanInstallPackages bool
 	AutoCheckEnabled   bool

@@ -33,10 +33,11 @@ type Options struct {
 }
 
 type persistedReleaseCache struct {
-	EndpointURL string       `json:"endpoint_url"`
-	ETag        string       `json:"etag"`
-	PrimaryABI  string       `json:"primary_abi"`
-	Release     *ReleaseInfo `json:"release"`
+	EndpointURL  string       `json:"endpoint_url"`
+	ETag         string       `json:"etag"`
+	PrimaryABI   string       `json:"primary_abi"`
+	BuildProfile string       `json:"build_profile,omitempty"`
+	Release      *ReleaseInfo `json:"release"`
 }
 
 // Manager coordinates update checks, caching, verified APK downloads,
@@ -53,35 +54,37 @@ type Manager struct {
 	savePrefs   func(config.UpdatePreferences) error
 	onChange    func(Snapshot)
 
-	prefsMu            sync.Mutex
-	mu                 sync.Mutex
-	appInfoLoaded      bool
-	checking           bool
-	installing         bool
-	opGen              uint64
-	cacheDirOverride   string
-	cacheDir           string
-	status             Status
-	currentVersion     string
-	currentVersionCode int64
-	primaryABI         string
-	supportedABIs      []string
-	canSelfInstall     bool
-	canInstallPackages bool
-	autoCheckEnabled   bool
-	skippedVersion     string
-	lastCheckedAt      time.Time
-	etag               string
-	cachedRelease      *ReleaseInfo
-	release            *ReleaseInfo
-	progress           DownloadProgress
-	downloadedAPKPath  string
-	verifiedSHA256     string
-	errorCode          ErrorCode
-	errorMessage       string
-	bannerDismissed    bool
-	autoInstallPending bool
-	downloadCancel     context.CancelFunc
+	prefsMu                sync.Mutex
+	mu                     sync.Mutex
+	appInfoLoaded          bool
+	checking               bool
+	installing             bool
+	opGen                  uint64
+	cacheDirOverride       string
+	cacheDir               string
+	status                 Status
+	currentVersion         string
+	currentVersionCode     int64
+	primaryABI             string
+	supportedABIs          []string
+	voiceNativeLibsBundled bool
+	buildProfile           string
+	canSelfInstall         bool
+	canInstallPackages     bool
+	autoCheckEnabled       bool
+	skippedVersion         string
+	lastCheckedAt          time.Time
+	etag                   string
+	cachedRelease          *ReleaseInfo
+	release                *ReleaseInfo
+	progress               DownloadProgress
+	downloadedAPKPath      string
+	verifiedSHA256         string
+	errorCode              ErrorCode
+	errorMessage           string
+	bannerDismissed        bool
+	autoInstallPending     bool
+	downloadCancel         context.CancelFunc
 }
 
 // NewManager creates an idle Manager without making network or native plugin calls.
@@ -139,6 +142,7 @@ func NewManager(opts Options) *Manager {
 		cacheDir:         strings.TrimSpace(opts.CacheDir),
 		status:           StatusIdle,
 		currentVersion:   fallbackAppVersion(),
+		buildProfile:     BuildProfileSlim,
 		canSelfInstall:   runtime.GOOS == "android",
 		autoCheckEnabled: prefs.AutoCheckEnabled(),
 		skippedVersion:   prefs.SkippedVersion,
@@ -182,6 +186,7 @@ func (m *Manager) snapshotLocked() Snapshot {
 		CurrentVersion:     m.currentVersion,
 		CurrentVersionCode: m.currentVersionCode,
 		PrimaryABI:         m.primaryABI,
+		BuildProfile:       m.buildProfile,
 		CanSelfInstall:     m.canSelfInstall,
 		CanInstallPackages: m.canInstallPackages,
 		AutoCheckEnabled:   m.autoCheckEnabled,
@@ -211,6 +216,7 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	prevVersion := m.currentVersion
 	prevVersionCode := m.currentVersionCode
 	prevABI := m.primaryABI
+	prevBuildProfile := m.buildProfile
 	prevCanSelfInstall := m.canSelfInstall
 	prevCanInstall := m.canInstallPackages
 	prevStatus := m.status
@@ -230,6 +236,12 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	} else if m.primaryABI != "" {
 		m.supportedABIs = []string{m.primaryABI}
 	}
+	m.voiceNativeLibsBundled = info.PreferOfflineFullAPK()
+	m.buildProfile = info.EffectiveBuildProfile()
+	if m.buildProfile != prevBuildProfile {
+		m.cachedRelease = nil
+		m.etag = ""
+	}
 	m.canSelfInstall = info.CanSelfInstall
 	m.canInstallPackages = info.CanInstallPackages
 	if m.cacheDirOverride != "" {
@@ -246,17 +258,20 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	changed := m.currentVersion != prevVersion ||
 		m.currentVersionCode != prevVersionCode ||
 		m.primaryABI != prevABI ||
+		m.buildProfile != prevBuildProfile ||
 		m.canSelfInstall != prevCanSelfInstall ||
 		m.canInstallPackages != prevCanInstall ||
 		m.status != prevStatus
 	outInfo := AppInfo{
-		VersionName:        m.currentVersion,
-		VersionCode:        m.currentVersionCode,
-		PrimaryABI:         m.primaryABI,
-		SupportedABIs:      slices.Clone(m.supportedABIs),
-		CacheDir:           m.cacheDir,
-		CanInstallPackages: m.canInstallPackages,
-		CanSelfInstall:     m.canSelfInstall,
+		VersionName:            m.currentVersion,
+		VersionCode:            m.currentVersionCode,
+		PrimaryABI:             m.primaryABI,
+		SupportedABIs:          slices.Clone(m.supportedABIs),
+		CacheDir:               m.cacheDir,
+		CanInstallPackages:     m.canInstallPackages,
+		CanSelfInstall:         m.canSelfInstall,
+		VoiceNativeLibsBundled: m.voiceNativeLibsBundled,
+		BuildProfile:           m.buildProfile,
 	}
 	m.mu.Unlock()
 
@@ -361,6 +376,11 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	cacheDir := m.cacheDir
 	supportedABIs := slices.Clone(m.supportedABIs)
 	primaryABI := m.primaryABI
+	buildProfile := m.buildProfile
+	if buildProfile == "" {
+		buildProfile = BuildProfileSlim
+	}
+	preferOfflineFull := m.voiceNativeLibsBundled || buildProfile == BuildProfileOfflineFull
 	canSelfInstall := m.canSelfInstall
 	m.mu.Unlock()
 
@@ -370,7 +390,7 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 
 	// Load disk-persisted release cache so cross-restart HTTP 304 responses stay self-contained.
 	if cachedRel == nil && etag != "" && cacheDir != "" {
-		if disk := loadReleaseCache(cacheDir, m.endpointURL, etag, primaryABI); disk != nil {
+		if disk := loadReleaseCache(cacheDir, m.endpointURL, etag, primaryABI, buildProfile); disk != nil {
 			cachedRel = disk
 		}
 	}
@@ -378,7 +398,7 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 		etag = ""
 	}
 
-	res, err := FetchLatestRelease(
+	res, err := FetchLatestReleaseForProfile(
 		ctx,
 		m.httpClient,
 		m.endpointURL,
@@ -387,6 +407,7 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 		cachedRel,
 		supportedABIs,
 		canSelfInstall,
+		preferOfflineFull,
 		m.allowHTTP,
 	)
 	if err != nil {
@@ -422,10 +443,11 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	}
 	if !res.NotModified && res.Release != nil && cacheDir != "" && newETag != "" {
 		saveReleaseCache(cacheDir, persistedReleaseCache{
-			EndpointURL: m.endpointURL,
-			ETag:        newETag,
-			PrimaryABI:  primaryABI,
-			Release:     res.Release,
+			EndpointURL:  m.endpointURL,
+			ETag:         newETag,
+			PrimaryABI:   primaryABI,
+			BuildProfile: buildProfile,
+			Release:      res.Release,
 		})
 	}
 	_ = m.updatePrefs(func(p *config.UpdatePreferences) {
@@ -1021,7 +1043,7 @@ func (m *Manager) updatePrefs(mutate func(*config.UpdatePreferences)) error {
 	return nil
 }
 
-func loadReleaseCache(cacheDir, endpointURL, etag, primaryABI string) *ReleaseInfo {
+func loadReleaseCache(cacheDir, endpointURL, etag, primaryABI, buildProfile string) *ReleaseInfo {
 	data, err := os.ReadFile(filepath.Join(UpdatesDir(cacheDir), releaseCacheFile))
 	if err != nil {
 		return nil
@@ -1030,7 +1052,19 @@ func loadReleaseCache(cacheDir, endpointURL, etag, primaryABI string) *ReleaseIn
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return nil
 	}
-	if cached.Release == nil || cached.EndpointURL != endpointURL || cached.ETag != etag || cached.PrimaryABI != primaryABI {
+	cachedProfile := NormalizeBuildProfile(cached.BuildProfile)
+	if cachedProfile == "" {
+		cachedProfile = BuildProfileSlim
+	}
+	wantProfile := NormalizeBuildProfile(buildProfile)
+	if wantProfile == "" {
+		wantProfile = BuildProfileSlim
+	}
+	if cached.Release == nil ||
+		cached.EndpointURL != endpointURL ||
+		cached.ETag != etag ||
+		cached.PrimaryABI != primaryABI ||
+		cachedProfile != wantProfile {
 		return nil
 	}
 	return cached.Release

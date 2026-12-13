@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.util.Base64
+import dev.oldwinter.lingerx.BuildConfig
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -24,6 +26,7 @@ class HostBridge(
     private val versionCode: Long,
     private val onEventEnvelope: (EventEnvelopeDto) -> Unit,
     private val onOpenExternalUrl: (String) -> Boolean = { false },
+    private val voiceNativeLibsBundled: Boolean = BuildConfig.VOICE_NATIVE_LIBS_BUNDLED,
 ) {
     private val appContext: Context = context.applicationContext
     private val secretStore = KeystoreSecretStore(appContext)
@@ -129,15 +132,14 @@ class HostBridge(
                 val canInstall = appContext.packageManager.canRequestPackageInstalls()
                 HostCallResponseDto(
                     ok = true,
-                    data = buildJsonObject {
-                        put("version_name", appVersion)
-                        put("version_code", versionCode)
-                        put("primary_abi", abis.firstOrNull() ?: "arm64-v8a")
-                        put("supported_abis", buildJsonArray { abis.forEach { add(JsonPrimitive(it)) } })
-                        put("can_install_packages", canInstall)
-                        put("can_self_install", true)
-                        put("cache_dir", appContext.cacheDir.absolutePath)
-                    },
+                    data = buildUpdaterAppInfoData(
+                        appVersion = appVersion,
+                        versionCode = versionCode,
+                        supportedAbis = abis,
+                        canInstallPackages = canInstall,
+                        cacheDir = appContext.cacheDir.absolutePath,
+                        voiceNativeLibsBundled = voiceNativeLibsBundled,
+                    ),
                 )
             }
 
@@ -221,6 +223,38 @@ class HostBridge(
                 ok = false,
                 code = "Unsupported",
                 message = "Host op not wired yet: ${req.op}",
+            )
+        }
+    }
+
+    companion object {
+        const val BUILD_PROFILE_SLIM: String = "slim"
+        const val BUILD_PROFILE_OFFLINE_FULL: String = "offline-full"
+
+        /**
+         * Pure payload builder for `updater.appInfo`, propagating the local
+         * `VOICE_NATIVE_LIBS_BUNDLED` flavor flag so Go corebridge stays on the
+         * `offline-full` APK track instead of silently downgrading to slim.
+         */
+        fun buildUpdaterAppInfoData(
+            appVersion: String,
+            versionCode: Long,
+            supportedAbis: List<String>,
+            canInstallPackages: Boolean,
+            cacheDir: String,
+            voiceNativeLibsBundled: Boolean,
+        ): JsonObject = buildJsonObject {
+            put("version_name", appVersion)
+            put("version_code", versionCode)
+            put("primary_abi", supportedAbis.firstOrNull() ?: "arm64-v8a")
+            put("supported_abis", buildJsonArray { supportedAbis.forEach { add(JsonPrimitive(it)) } })
+            put("can_install_packages", canInstallPackages)
+            put("can_self_install", true)
+            put("cache_dir", cacheDir)
+            put("voice_native_libs_bundled", voiceNativeLibsBundled)
+            put(
+                "build_profile",
+                if (voiceNativeLibsBundled) BUILD_PROFILE_OFFLINE_FULL else BUILD_PROFILE_SLIM,
             )
         }
     }

@@ -140,3 +140,95 @@ func TestUpdateCancellation(t *testing.T) {
 		})
 	}
 }
+
+type offlineFullHost struct {
+	*fakeHostBridge
+	bundled   bool
+	installed string
+}
+
+func (h *offlineFullHost) CallHost(raw []byte) ([]byte, error) {
+	var req HostCallRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	switch req.Op {
+	case "updater.appInfo":
+		profile := "slim"
+		if h.bundled {
+			profile = "offline-full"
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"version_name":              "0.6.0",
+			"version_code":              1000600,
+			"primary_abi":               "arm64-v8a",
+			"supported_abis":            []string{"arm64-v8a"},
+			"can_install_packages":      true,
+			"can_self_install":          true,
+			"voice_native_libs_bundled": h.bundled,
+			"build_profile":             profile,
+		})
+		return json.Marshal(HostCallResponse{OK: true, Data: payload})
+	case "updater.canInstall":
+		return json.Marshal(HostCallResponse{OK: true, Data: json.RawMessage(`{"can_install_packages":true}`)})
+	case "updater.installApk":
+		h.installed, _ = req.Args["path"].(string)
+		return json.Marshal(HostCallResponse{OK: true})
+	default:
+		return h.fakeHostBridge.CallHost(raw)
+	}
+}
+
+func TestUpdaterHostBridgePropagatesOfflineFullBuildVariant(t *testing.T) {
+	slimData := bytes.Repeat([]byte("SLIM-"), 1024)
+	fullData := bytes.Repeat([]byte("OFFLINE-FULL-"), 1024)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/latest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(
+			w,
+			`{"tag_name":"v0.6.1","assets":[{"name":"LingerX-0.6.1-android-arm64-offline-full.apk","size":%d,"browser_download_url":"http://%s/full.apk"},{"name":"LingerX-0.6.1-android-arm64.apk","size":%d,"browser_download_url":"http://%s/slim.apk"},{"name":"LingerX-0.6.1-android-arm64-voice-pack.apk","size":1024,"browser_download_url":"http://%s/vp.apk"},{"name":"SHA256SUMS.txt","size":256,"browser_download_url":"http://%s/sums"}]}`,
+			len(fullData), r.Host, len(slimData), r.Host, r.Host, r.Host,
+		)
+	})
+	mux.HandleFunc("/sums", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, "%x  LingerX-0.6.1-android-arm64-offline-full.apk\n%x  LingerX-0.6.1-android-arm64.apk\n", sha256.Sum256(fullData), sha256.Sum256(slimData))
+	})
+	mux.HandleFunc("/full.apk", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(fullData) })
+	mux.HandleFunc("/slim.apk", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(slimData) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv(updater.EnvUpdateURL, srv.URL+"/latest")
+	t.Setenv(updater.EnvAllowInsecureHTTP, "true")
+
+	cfg, _ := json.Marshal(StartConfig{CacheDir: t.TempDir(), Platform: "android", AppVersion: "0.6.0"})
+	host := &offlineFullHost{fakeHostBridge: newFakeHostBridge(), bundled: true}
+	rt, err := Start(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	if _, err := rt.Dispatch([]byte(`{"type":"updater.check"}`)); err != nil {
+		t.Fatal(err)
+	}
+	snap := rt.Store().Updater().Snapshot()
+	if snap.BuildProfile != updater.BuildProfileOfflineFull {
+		t.Fatalf("expected BuildProfile=offline-full, got %+v", snap)
+	}
+	if snap.Release == nil || snap.Release.APKAsset == nil || snap.Release.APKAsset.Name != "LingerX-0.6.1-android-arm64-offline-full.apk" {
+		t.Fatalf("expected offline-full APK selected, got %+v", snap.Release)
+	}
+	if snap.Release.VariantFallbackToSlim {
+		t.Fatalf("unexpected VariantFallbackToSlim=true when offline-full APK exists: %+v", snap.Release)
+	}
+
+	if _, err := rt.Dispatch([]byte(`{"type":"updater.download"}`)); err != nil {
+		t.Fatal(err)
+	}
+	after := rt.Store().Updater().Snapshot()
+	if after.Status != updater.StatusReadyToInstall || after.VerifiedSHA256 != fmt.Sprintf("%x", sha256.Sum256(fullData)) {
+		t.Fatalf("expected verified offline-full APK ready to install, got %+v", after)
+	}
+}

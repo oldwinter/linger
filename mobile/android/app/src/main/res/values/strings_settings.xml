@@ -70,6 +70,11 @@
     <string name="settings_update_error_signature">This release is signed differently from the installed build</string>
     <string name="settings_update_error_no_apk">No compatible download for this device</string>
     <string name="settings_update_error_generic">The update failed. Try again.</string>
+    <string name="settings_update_slim_fallback_warning">No offline-full APK was found in this release. Installing the slim APK will remove the bundled LiveKit voice libraries until you download the Voice Pack separately.</string>
+    <string name="settings_update_slim_fallback_confirm_title">Switch to slim APK?</string>
+    <string name="settings_update_slim_fallback_confirm_body">This release only offers the slim APK. Continuing will remove the bundled LiveKit WebRTC voice libraries from your offline-full build, so live voice calls will require downloading the Voice Pack online.</string>
+    <string name="settings_update_slim_fallback_confirm_download">Download slim APK</string>
+    <string name="settings_update_slim_fallback_confirm_install">Install slim APK</string>
 
     <!-- Feedback -->
     <string name="settings_toast_switched">Switched to %1$s</string>
