@@ -84,8 +84,9 @@ type ResolvedDecision struct {
 
 // PolicyEngine evaluates detected findings into allow, pseudonymize, or block.
 type PolicyEngine struct {
-	mu  sync.RWMutex
-	cfg PolicyConfig
+	mu      sync.RWMutex
+	cfg     PolicyConfig
+	orgLock *orgPolicyLock
 }
 
 // NewPolicyEngine constructs a PolicyEngine from cfg, applying defaults when empty.
@@ -123,13 +124,20 @@ func (e *PolicyEngine) UpdateConfig(cfg PolicyConfig) {
 		}
 	}
 	e.mu.Lock()
-	e.cfg = clonePolicyConfig(cfg)
+	if e.orgLock != nil {
+		e.cfg = mergePolicyConfigWithLock(e.orgLock, cfg)
+	} else {
+		e.cfg = clonePolicyConfig(cfg)
+	}
 	e.mu.Unlock()
 }
 
 // Evaluate classifies findings into allow, pseudonymize, or block.
 func (e *PolicyEngine) Evaluate(findings []Finding) PolicyDecision {
-	cfg := e.Config()
+	e.mu.RLock()
+	cfg := clonePolicyConfig(e.cfg)
+	orgLock := e.orgLock
+	e.mu.RUnlock()
 	counts := make(map[EntityCategory]int)
 
 	if cfg.Mode == PolicyModeOff || len(findings) == 0 {
@@ -167,7 +175,7 @@ func (e *PolicyEngine) Evaluate(findings []Finding) PolicyDecision {
 			highRiskCount++
 		}
 
-		if shouldBlockFinding(cfg.Mode, f, blockSet) {
+		if shouldBlockFinding(cfg.Mode, f, blockSet) || (orgLock != nil && isOrgRequiredBlock(orgLock, f.Category)) {
 			blocked = append(blocked, f)
 		}
 	}
@@ -223,6 +231,37 @@ func (e *PolicyEngine) ApplyDecision(decision PolicyDecision, choice DecisionCho
 			Action:         decision.Action,
 			FindingsToMask: decision.MaskedCandidates,
 			Reason:         decision.Reason,
+		}
+	}
+
+	if e.DisallowCloudOverride() {
+		switch choice {
+		case DecisionFallbackLocal:
+			return ResolvedDecision{
+				Action:        ActionBlock,
+				Choice:        DecisionFallbackLocal,
+				FallbackLocal: true,
+				Reason:        "owner_selected_fallback_local",
+			}
+		case DecisionAbort:
+			return ResolvedDecision{
+				Action:  ActionBlock,
+				Choice:  DecisionAbort,
+				Aborted: true,
+				Reason:  "owner_aborted_request",
+			}
+		case "":
+			return ResolvedDecision{
+				Action:  ActionBlock,
+				Aborted: true,
+				Reason:  decision.Reason,
+			}
+		default:
+			return ResolvedDecision{
+				Action:  ActionBlock,
+				Aborted: true,
+				Reason:  ReasonOrgCloudOverrideDisallowed,
+			}
 		}
 	}
 
