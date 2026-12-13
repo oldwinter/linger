@@ -6,10 +6,12 @@ components:
         - by_purpose
         - expert_panel
         - life_assistant
+        - life_wheel
       x-enum-varnames:
         - CrewTemplateByPurpose
         - CrewTemplateExpertPanel
         - CrewTemplateLifeAssistant
+        - CrewTemplateLifeWheel
       description: >-
         Built-in combinable organization lens. Clients localize labels in plain user-facing
         language without exposing internal methodology names.
@@ -20,11 +22,13 @@ components:
         - by_purpose
         - expert_panel
         - life_assistant
+        - life_wheel
         - mixed
       x-enum-varnames:
         - CrewEffectiveTemplateByPurpose
         - CrewEffectiveTemplateExpertPanel
         - CrewEffectiveTemplateLifeAssistant
+        - CrewEffectiveTemplateLifeWheel
         - CrewEffectiveTemplateMixed
       description: Template classification for a scenario, group, or suggestion, including mixed combinations.
 
@@ -35,11 +39,37 @@ components:
         - by_purpose
         - expert_panel
         - life_assistant
+        - life_wheel
       x-enum-varnames:
         - CrewTemplateLensAuto
         - CrewTemplateLensByPurpose
         - CrewTemplateLensExpertPanel
         - CrewTemplateLensLifeAssistant
+        - CrewTemplateLensLifeWheel
+
+    CrewLifeWheelArea:
+      type: string
+      enum:
+        - health
+        - career
+        - finances
+        - growth
+        - family
+        - intimacy
+        - friends
+        - leisure
+      x-enum-varnames:
+        - CrewLifeWheelAreaHealth
+        - CrewLifeWheelAreaCareer
+        - CrewLifeWheelAreaFinances
+        - CrewLifeWheelAreaGrowth
+        - CrewLifeWheelAreaFamily
+        - CrewLifeWheelAreaIntimacy
+        - CrewLifeWheelAreaFriends
+        - CrewLifeWheelAreaLeisure
+      description: >-
+        Canonical ordered focus areas for the life_wheel template. Users select only the areas
+        they care about; omitted or absent areas are never scored, judged, or auto-populated.
 
     CrewGroupPurposeSlot:
       type: string
@@ -274,6 +304,15 @@ components:
           maxLength: 128
         combinable:
           type: boolean
+        default_focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Ordered default focus areas when the template supports domain selection
+            (populated on life_wheel in canonical order).
 
     CrewPreferences:
       type: object
@@ -290,7 +329,7 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         preferred_templates:
           type: array
-          maxItems: 3
+          maxItems: 4
           items:
             $ref: "#/components/schemas/CrewTemplateKind"
         declined_matter_keys:
@@ -315,7 +354,7 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         preferred_templates:
           type: array
-          maxItems: 3
+          maxItems: 4
           items:
             $ref: "#/components/schemas/CrewTemplateKind"
         clear_declined_matter_keys:
@@ -396,6 +435,8 @@ components:
           $ref: "#/components/schemas/CrewEffectiveTemplateKind"
         purpose_slot:
           $ref: "#/components/schemas/CrewGroupPurposeSlot"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         member_actor_ids:
           type: array
           maxItems: 50
@@ -466,6 +507,8 @@ components:
           maxLength: 80
         template_kind:
           $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         group_id:
           $ref: "./common.yaml#/components/schemas/Id"
         entry_agent_actor_id:
@@ -590,6 +633,8 @@ components:
           $ref: "#/components/schemas/CrewGroupPurposeSlot"
         template_kind:
           $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         member_actor_ids:
           type: array
           maxItems: 20
@@ -776,6 +821,12 @@ components:
           $ref: "#/components/schemas/CrewTemplateLens"
         recommended_template:
           $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
         matter_key:
           type: string
           minLength: 1
@@ -1012,7 +1063,7 @@ components:
           $ref: "#/components/schemas/CrewPreferences"
         templates:
           type: array
-          maxItems: 3
+          maxItems: 4
           items:
             $ref: "#/components/schemas/CrewTemplateDefinition"
         helpers:
@@ -1051,6 +1102,16 @@ components:
       properties:
         template_lens:
           $ref: "#/components/schemas/CrewTemplateLens"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured life-domain areas selected by the user (e.g. a subset of the
+            8 life_wheel domains). When provided, diagnosis and proposed operations stay within
+            these areas and never score or speculate about unselected areas.
         focus_prompt:
           type: string
           maxLength: 400
@@ -1127,6 +1188,15 @@ components:
           type: string
           minLength: 1
           maxLength: 80
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured focus area filter for rehearsal. When omitted on a suggestion
+            dry-run, inherits the suggestion's focus_areas.
 
     CrewRouteStep:
       type: object
@@ -1165,6 +1235,8 @@ components:
         scenario_name:
           type: string
           maxLength: 80
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         summary:
           type: string
           minLength: 1
@@ -1197,6 +1269,12 @@ components:
           $ref: "#/components/schemas/CrewRoutePreview"
         after_route:
           $ref: "#/components/schemas/CrewRoutePreview"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
         single_helper_direct_preserved:
           type: boolean
         unchanged_guarantees:
@@ -1519,6 +1597,8 @@ components:
         scenario_name:
           type: string
           maxLength: 80
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         entry_agent_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
         single_helper_direct_preserved:
@@ -1546,6 +1626,8 @@ components:
           maxLength: 80
         purpose_slot:
           $ref: "#/components/schemas/CrewGroupPurposeSlot"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         member_actor_ids:
           type: array
           maxItems: 50
@@ -1576,6 +1658,8 @@ components:
           maxLength: 80
         template_kind:
           $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
         entry_agent_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
         single_helper_direct_preserved:

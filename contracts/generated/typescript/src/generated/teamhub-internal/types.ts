@@ -4179,11 +4179,25 @@ export interface components {
       | "on_demand_qa"
       | "finished_shelf"
       | "scenario_entry";
+    /**
+     * @description Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+     * @enum {string}
+     */
+    CrewLifeWheelArea:
+      | "health"
+      | "career"
+      | "finances"
+      | "growth"
+      | "family"
+      | "intimacy"
+      | "friends"
+      | "leisure";
     AgentCrewGroupRef: {
       id: components["schemas"]["Id"];
       group_key: string;
       name: string;
       purpose_slot: components["schemas"]["CrewGroupPurposeSlot"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       member_actor_ids: components["schemas"]["Id"][];
     };
     /**
@@ -4194,6 +4208,7 @@ export interface components {
       | "by_purpose"
       | "expert_panel"
       | "life_assistant"
+      | "life_wheel"
       | "mixed";
     /** @enum {string} */
     CrewRoleKind: "coordinator" | "specialist" | "reviewer" | "reference";
@@ -4213,6 +4228,7 @@ export interface components {
       scenario_key: string;
       name: string;
       template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       entry_agent_actor_id: components["schemas"]["Id"];
       single_helper_direct_preserved: boolean;
       roles: components["schemas"]["CrewScenarioRole"][];

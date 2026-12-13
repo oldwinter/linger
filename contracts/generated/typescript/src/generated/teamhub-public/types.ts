@@ -20862,7 +20862,11 @@ export interface components {
      * @description Built-in combinable organization lens. Clients localize labels in plain user-facing language without exposing internal methodology names.
      * @enum {string}
      */
-    CrewTemplateKind: "by_purpose" | "expert_panel" | "life_assistant";
+    CrewTemplateKind:
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel";
     CrewPreferences: {
       proactive_enabled: boolean;
       snoozed_until?: components["schemas"]["Timestamp"];
@@ -20870,11 +20874,26 @@ export interface components {
       declined_matter_keys: string[];
       updated_at: components["schemas"]["Timestamp"];
     };
+    /**
+     * @description Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+     * @enum {string}
+     */
+    CrewLifeWheelArea:
+      | "health"
+      | "career"
+      | "finances"
+      | "growth"
+      | "family"
+      | "intimacy"
+      | "friends"
+      | "leisure";
     CrewTemplateDefinition: {
       id: components["schemas"]["CrewTemplateKind"];
       label_key: string;
       summary_key: string;
       combinable: boolean;
+      /** @description Ordered default focus areas when the template supports domain selection (populated on life_wheel in canonical order). */
+      default_focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
     };
     CrewHelperSummary: {
       actor_id: components["schemas"]["Id"];
@@ -20895,6 +20914,7 @@ export interface components {
       | "by_purpose"
       | "expert_panel"
       | "life_assistant"
+      | "life_wheel"
       | "mixed";
     /**
      * @description Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
@@ -20912,6 +20932,7 @@ export interface components {
       name: string;
       template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
       purpose_slot: components["schemas"]["CrewGroupPurposeSlot"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       member_actor_ids: components["schemas"]["Id"][];
       /** Format: int64 */
       revision: number;
@@ -20935,6 +20956,7 @@ export interface components {
       scenario_key: string;
       name: string;
       template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       group_id?: components["schemas"]["Id"];
       entry_agent_actor_id: components["schemas"]["Id"];
       single_helper_direct_preserved: boolean;
@@ -20956,7 +20978,12 @@ export interface components {
     /** @enum {string} */
     CrewDiagnosisVerdict: "propose" | "no_change_needed" | "needs_input";
     /** @enum {string} */
-    CrewTemplateLens: "auto" | "by_purpose" | "expert_panel" | "life_assistant";
+    CrewTemplateLens:
+      | "auto"
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel";
     /** @enum {string} */
     CrewFactBasis: "observed_fact" | "inferred_pattern" | "user_stated_goal";
     CrewFact: {
@@ -20985,6 +21012,7 @@ export interface components {
       group_name?: string;
       purpose_slot?: components["schemas"]["CrewGroupPurposeSlot"];
       template_kind?: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       member_actor_ids?: components["schemas"]["Id"][];
       scenario_key?: string;
       scenario_name?: string;
@@ -21071,6 +21099,7 @@ export interface components {
       verdict: components["schemas"]["CrewDiagnosisVerdict"];
       template_lens: components["schemas"]["CrewTemplateLens"];
       recommended_template: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       matter_key: string;
       /** Format: int64 */
       base_crew_version: number;
@@ -21155,6 +21184,8 @@ export interface components {
     };
     CrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
+      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). When provided, diagnosis and proposed operations stay within these areas and never score or speculate about unselected areas. */
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       focus_prompt?: string;
       window_days?: number;
       reopen_suggestion_id?: components["schemas"]["Id"];
@@ -21179,6 +21210,8 @@ export interface components {
       selected_operation_ids?: string[];
       operation_overrides?: components["schemas"]["CrewOperationOverride"][];
       scenario_key?: string;
+      /** @description Optional structured focus area filter for rehearsal. When omitted on a suggestion dry-run, inherits the suggestion's focus_areas. */
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
     };
     CrewRouteStep: {
       actor_id?: components["schemas"]["Id"];
@@ -21192,6 +21225,7 @@ export interface components {
       mode: "single_helper" | "manual_handoff" | "crew_scenario";
       scenario_key?: string;
       scenario_name?: string;
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
       summary: string;
       steps: components["schemas"]["CrewRouteStep"][];
     };
@@ -21201,6 +21235,7 @@ export interface components {
       sample_request: string;
       before_route: components["schemas"]["CrewRoutePreview"];
       after_route: components["schemas"]["CrewRoutePreview"];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       single_helper_direct_preserved: boolean;
       unchanged_guarantees: components["schemas"]["CrewUnchangedGuarantee"][];
     };

@@ -883,6 +883,7 @@ const (
 	CrewEffectiveTemplateByPurpose     CrewEffectiveTemplateKind = "by_purpose"
 	CrewEffectiveTemplateExpertPanel   CrewEffectiveTemplateKind = "expert_panel"
 	CrewEffectiveTemplateLifeAssistant CrewEffectiveTemplateKind = "life_assistant"
+	CrewEffectiveTemplateLifeWheel     CrewEffectiveTemplateKind = "life_wheel"
 	CrewEffectiveTemplateMixed         CrewEffectiveTemplateKind = "mixed"
 )
 
@@ -894,6 +895,8 @@ func (e CrewEffectiveTemplateKind) Valid() bool {
 	case CrewEffectiveTemplateExpertPanel:
 		return true
 	case CrewEffectiveTemplateLifeAssistant:
+		return true
+	case CrewEffectiveTemplateLifeWheel:
 		return true
 	case CrewEffectiveTemplateMixed:
 		return true
@@ -944,6 +947,42 @@ func (e CrewHandoffMode) Valid() bool {
 	case CrewHandoffDirectReport:
 		return true
 	case CrewHandoffOnDemand:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewLifeWheelArea.
+const (
+	CrewLifeWheelAreaCareer   CrewLifeWheelArea = "career"
+	CrewLifeWheelAreaFamily   CrewLifeWheelArea = "family"
+	CrewLifeWheelAreaFinances CrewLifeWheelArea = "finances"
+	CrewLifeWheelAreaFriends  CrewLifeWheelArea = "friends"
+	CrewLifeWheelAreaGrowth   CrewLifeWheelArea = "growth"
+	CrewLifeWheelAreaHealth   CrewLifeWheelArea = "health"
+	CrewLifeWheelAreaIntimacy CrewLifeWheelArea = "intimacy"
+	CrewLifeWheelAreaLeisure  CrewLifeWheelArea = "leisure"
+)
+
+// Valid indicates whether the value is a known member of the CrewLifeWheelArea enum.
+func (e CrewLifeWheelArea) Valid() bool {
+	switch e {
+	case CrewLifeWheelAreaCareer:
+		return true
+	case CrewLifeWheelAreaFamily:
+		return true
+	case CrewLifeWheelAreaFinances:
+		return true
+	case CrewLifeWheelAreaFriends:
+		return true
+	case CrewLifeWheelAreaGrowth:
+		return true
+	case CrewLifeWheelAreaHealth:
+		return true
+	case CrewLifeWheelAreaIntimacy:
+		return true
+	case CrewLifeWheelAreaLeisure:
 		return true
 	default:
 		return false
@@ -3733,7 +3772,9 @@ type AgentCrewContext struct {
 
 // AgentCrewGroupRef defines model for AgentCrewGroupRef.
 type AgentCrewGroupRef struct {
-	GroupKey string `json:"group_key"`
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
+	GroupKey  string             `json:"group_key"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id             Id     `json:"id"`
@@ -3748,6 +3789,9 @@ type AgentCrewGroupRef struct {
 type AgentCrewScenarioRef struct {
 	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	EntryAgentActorId Id `json:"entry_agent_actor_id"`
+
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id                          Id                 `json:"id"`
@@ -4957,6 +5001,9 @@ type CrewGroupPurposeSlot string
 
 // CrewHandoffMode defines model for CrewHandoffMode.
 type CrewHandoffMode string
+
+// CrewLifeWheelArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+type CrewLifeWheelArea string
 
 // CrewRoleKind defines model for CrewRoleKind.
 type CrewRoleKind string

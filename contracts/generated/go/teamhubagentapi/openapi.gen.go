@@ -2140,6 +2140,7 @@ const (
 	CrewEffectiveTemplateByPurpose     CrewEffectiveTemplateKind = "by_purpose"
 	CrewEffectiveTemplateExpertPanel   CrewEffectiveTemplateKind = "expert_panel"
 	CrewEffectiveTemplateLifeAssistant CrewEffectiveTemplateKind = "life_assistant"
+	CrewEffectiveTemplateLifeWheel     CrewEffectiveTemplateKind = "life_wheel"
 	CrewEffectiveTemplateMixed         CrewEffectiveTemplateKind = "mixed"
 )
 
@@ -2151,6 +2152,8 @@ func (e CrewEffectiveTemplateKind) Valid() bool {
 	case CrewEffectiveTemplateExpertPanel:
 		return true
 	case CrewEffectiveTemplateLifeAssistant:
+		return true
+	case CrewEffectiveTemplateLifeWheel:
 		return true
 	case CrewEffectiveTemplateMixed:
 		return true
@@ -2321,6 +2324,42 @@ func (e CrewHelperSummaryStatus) Valid() bool {
 	case CrewHelperStatusActive:
 		return true
 	case CrewHelperStatusArchived:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewLifeWheelArea.
+const (
+	CrewLifeWheelAreaCareer   CrewLifeWheelArea = "career"
+	CrewLifeWheelAreaFamily   CrewLifeWheelArea = "family"
+	CrewLifeWheelAreaFinances CrewLifeWheelArea = "finances"
+	CrewLifeWheelAreaFriends  CrewLifeWheelArea = "friends"
+	CrewLifeWheelAreaGrowth   CrewLifeWheelArea = "growth"
+	CrewLifeWheelAreaHealth   CrewLifeWheelArea = "health"
+	CrewLifeWheelAreaIntimacy CrewLifeWheelArea = "intimacy"
+	CrewLifeWheelAreaLeisure  CrewLifeWheelArea = "leisure"
+)
+
+// Valid indicates whether the value is a known member of the CrewLifeWheelArea enum.
+func (e CrewLifeWheelArea) Valid() bool {
+	switch e {
+	case CrewLifeWheelAreaCareer:
+		return true
+	case CrewLifeWheelAreaFamily:
+		return true
+	case CrewLifeWheelAreaFinances:
+		return true
+	case CrewLifeWheelAreaFriends:
+		return true
+	case CrewLifeWheelAreaGrowth:
+		return true
+	case CrewLifeWheelAreaHealth:
+		return true
+	case CrewLifeWheelAreaIntimacy:
+		return true
+	case CrewLifeWheelAreaLeisure:
 		return true
 	default:
 		return false
@@ -2512,6 +2551,7 @@ const (
 	CrewTemplateByPurpose     CrewTemplateKind = "by_purpose"
 	CrewTemplateExpertPanel   CrewTemplateKind = "expert_panel"
 	CrewTemplateLifeAssistant CrewTemplateKind = "life_assistant"
+	CrewTemplateLifeWheel     CrewTemplateKind = "life_wheel"
 )
 
 // Valid indicates whether the value is a known member of the CrewTemplateKind enum.
@@ -2522,6 +2562,8 @@ func (e CrewTemplateKind) Valid() bool {
 	case CrewTemplateExpertPanel:
 		return true
 	case CrewTemplateLifeAssistant:
+		return true
+	case CrewTemplateLifeWheel:
 		return true
 	default:
 		return false
@@ -2534,6 +2576,7 @@ const (
 	CrewTemplateLensByPurpose     CrewTemplateLens = "by_purpose"
 	CrewTemplateLensExpertPanel   CrewTemplateLens = "expert_panel"
 	CrewTemplateLensLifeAssistant CrewTemplateLens = "life_assistant"
+	CrewTemplateLensLifeWheel     CrewTemplateLens = "life_wheel"
 )
 
 // Valid indicates whether the value is a known member of the CrewTemplateLens enum.
@@ -2546,6 +2589,8 @@ func (e CrewTemplateLens) Valid() bool {
 	case CrewTemplateLensExpertPanel:
 		return true
 	case CrewTemplateLensLifeAssistant:
+		return true
+	case CrewTemplateLensLifeWheel:
 		return true
 	default:
 		return false
@@ -7651,7 +7696,9 @@ type CrewBottleneck struct {
 
 // CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
 type CrewDiagnoseRequest struct {
-	FocusPrompt *string `json:"focus_prompt,omitempty"`
+	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). When provided, diagnosis and proposed operations stay within these areas and never score or speculate about unselected areas.
+	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	FocusPrompt *string              `json:"focus_prompt,omitempty"`
 
 	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
@@ -7688,6 +7735,8 @@ type CrewDryRunExampleStep struct {
 
 // CrewDryRunRequest defines model for CrewDryRunRequest.
 type CrewDryRunRequest struct {
+	// FocusAreas Optional structured focus area filter for rehearsal. When omitted on a suggestion dry-run, inherits the suggestion's focus_areas.
+	FocusAreas           *[]CrewLifeWheelArea     `json:"focus_areas,omitempty"`
 	OperationOverrides   *[]CrewOperationOverride `json:"operation_overrides,omitempty"`
 	SampleRequest        string                   `json:"sample_request"`
 	ScenarioKey          *string                  `json:"scenario_key,omitempty"`
@@ -7702,6 +7751,7 @@ type CrewDryRunResponse struct {
 	AfterRoute                  CrewRoutePreview         `json:"after_route"`
 	BeforeRoute                 CrewRoutePreview         `json:"before_route"`
 	Dispatched                  bool                     `json:"dispatched"`
+	FocusAreas                  *[]CrewLifeWheelArea     `json:"focus_areas,omitempty"`
 	SampleRequest               string                   `json:"sample_request"`
 	SingleHelperDirectPreserved bool                     `json:"single_helper_direct_preserved"`
 	UnchangedGuarantees         []CrewUnchangedGuarantee `json:"unchanged_guarantees"`
@@ -7759,7 +7809,9 @@ type CrewFollowupKind string
 
 // CrewGroup defines model for CrewGroup.
 type CrewGroup struct {
-	GroupKey string `json:"group_key"`
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
+	GroupKey  string             `json:"group_key"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id             Id     `json:"id"`
@@ -7799,6 +7851,9 @@ type CrewHelperSummary struct {
 // CrewHelperSummaryStatus defines model for CrewHelperSummary.Status.
 type CrewHelperSummaryStatus string
 
+// CrewLifeWheelArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+type CrewLifeWheelArea string
+
 // CrewOperationKind defines model for CrewOperationKind.
 type CrewOperationKind string
 
@@ -7820,10 +7875,13 @@ type CrewOperationOverride struct {
 // CrewOperationPayload defines model for CrewOperationPayload.
 type CrewOperationPayload struct {
 	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	EntryAgentActorId *Id              `json:"entry_agent_actor_id,omitempty"`
-	GroupKey          *string          `json:"group_key,omitempty"`
-	GroupName         *string          `json:"group_name,omitempty"`
-	HandoffMode       *CrewHandoffMode `json:"handoff_mode,omitempty"`
+	EntryAgentActorId *Id `json:"entry_agent_actor_id,omitempty"`
+
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea   *CrewLifeWheelArea `json:"focus_area,omitempty"`
+	GroupKey    *string            `json:"group_key,omitempty"`
+	GroupName   *string            `json:"group_name,omitempty"`
+	HandoffMode *CrewHandoffMode   `json:"handoff_mode,omitempty"`
 
 	// HandoffToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	HandoffToActorId *Id   `json:"handoff_to_actor_id,omitempty"`
@@ -7920,9 +7978,12 @@ type CrewResolveRouteResponse struct {
 	CrewStateVersion int64 `json:"crew_state_version"`
 
 	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	EntryAgentActorId *Id                               `json:"entry_agent_actor_id,omitempty"`
-	RolePlan          []CrewScenarioRole                `json:"role_plan"`
-	RouteMode         CrewResolveRouteResponseRouteMode `json:"route_mode"`
+	EntryAgentActorId *Id `json:"entry_agent_actor_id,omitempty"`
+
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea                `json:"focus_area,omitempty"`
+	RolePlan  []CrewScenarioRole                `json:"role_plan"`
+	RouteMode CrewResolveRouteResponseRouteMode `json:"route_mode"`
 
 	// ScenarioId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ScenarioId                  *Id     `json:"scenario_id,omitempty"`
@@ -7980,6 +8041,8 @@ type CrewRoleKind string
 
 // CrewRoutePreview defines model for CrewRoutePreview.
 type CrewRoutePreview struct {
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea    *CrewLifeWheelArea   `json:"focus_area,omitempty"`
 	Mode         CrewRoutePreviewMode `json:"mode"`
 	ScenarioKey  *string              `json:"scenario_key,omitempty"`
 	ScenarioName *string              `json:"scenario_name,omitempty"`
@@ -8004,6 +8067,9 @@ type CrewRouteStep struct {
 type CrewScenario struct {
 	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	EntryAgentActorId Id `json:"entry_agent_actor_id"`
+
+	// FocusArea Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+	FocusArea *CrewLifeWheelArea `json:"focus_area,omitempty"`
 
 	// GroupId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	GroupId *Id `json:"group_id,omitempty"`
@@ -8051,9 +8117,10 @@ type CrewSuggestion struct {
 	EvidenceItems []CrewEvidenceItem `json:"evidence_items"`
 
 	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ExpiresAt Timestamp  `json:"expires_at"`
-	Facts     []CrewFact `json:"facts"`
-	Headline  string     `json:"headline"`
+	ExpiresAt  Timestamp            `json:"expires_at"`
+	Facts      []CrewFact           `json:"facts"`
+	FocusAreas *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	Headline   string               `json:"headline"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id                  Id                       `json:"id"`
@@ -8089,6 +8156,9 @@ type CrewSuggestionStatus string
 // CrewTemplateDefinition defines model for CrewTemplateDefinition.
 type CrewTemplateDefinition struct {
 	Combinable bool `json:"combinable"`
+
+	// DefaultFocusAreas Ordered default focus areas when the template supports domain selection (populated on life_wheel in canonical order).
+	DefaultFocusAreas *[]CrewLifeWheelArea `json:"default_focus_areas,omitempty"`
 
 	// Id Built-in combinable organization lens. Clients localize labels in plain user-facing language without exposing internal methodology names.
 	Id         CrewTemplateKind `json:"id"`
