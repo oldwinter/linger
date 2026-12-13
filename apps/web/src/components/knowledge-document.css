@@ -1,6 +1,42 @@
 /* Shared reading typography for Memory and native Wiki; never applied in Edit.
    Unified scale matching Wiki Profile: 28px page title, 18px H2 & item tabs,
    and 14px body, subheadings, refined bullets, and metadata in unified dark ink. */
+.bn-container :is(input, textarea)::placeholder,
+.bn-container
+  .bn-block-content:has(.ProseMirror-trailingBreak:only-child)::after {
+  color: var(--app-placeholder);
+  opacity: 1;
+}
+
+:root[data-theme="dark"] .bn-container {
+  --bn-colors-editor-text: var(--app-ink);
+  --bn-colors-editor-background: transparent;
+  --bn-colors-menu-text: var(--app-ink);
+  --bn-colors-menu-background: hsl(var(--town-popover));
+  --bn-colors-tooltip-text: hsl(var(--town-primary-foreground));
+  --bn-colors-tooltip-background: hsl(var(--town-primary));
+  --bn-colors-hovered-text: var(--app-ink);
+  --bn-colors-hovered-background: hsl(var(--town-accent));
+  --bn-colors-selected-text: hsl(var(--town-primary-foreground));
+  --bn-colors-selected-background: hsl(var(--town-primary));
+  --bn-colors-disabled-text: var(--app-subtle);
+  --bn-colors-disabled-background: hsl(var(--town-muted));
+  --bn-colors-shadow: rgba(0, 0, 0, 0.55);
+  --bn-colors-border: hsl(var(--town-border));
+  --bn-colors-side-menu: var(--app-subtle);
+  color: var(--app-ink);
+}
+
+:root[data-theme="dark"] .bn-container .bn-editor {
+  background: transparent;
+  color: var(--app-ink);
+}
+
+:root[data-theme="dark"] .bn-container [data-content-type="codeBlock"] pre {
+  background: hsl(var(--town-muted));
+  border-color: hsl(var(--town-border));
+}
+
 [data-knowledge-presentation] .bn-container .bn-editor {
   color: var(--app-body);
   font-family: inherit;
