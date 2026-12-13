@@ -78,18 +78,19 @@ type OpsComputeErrorsDTO struct {
 
 // OpsComputeSnapshotDTO is returned by ops.compute.refresh.
 type OpsComputeSnapshotDTO struct {
-	Computers          []api.LocalComputer      `json:"computers"`
-	SelectedComputerID string                   `json:"selected_computer_id,omitempty"`
-	LocalModels        *api.LocalModelsView     `json:"local_models,omitempty"`
-	ModelSource        *api.ModelSourceView     `json:"model_source,omitempty"`
-	SystemTelemetry    *api.SystemTelemetryView `json:"system_telemetry,omitempty"`
-	UsageSummary       *api.TenantUsageSummary  `json:"usage_summary,omitempty"`
-	CompanionStatus    *api.CompanionStatus     `json:"companion_status,omitempty"`
-	CompanionHealth    *api.CompanionHealth     `json:"companion_health,omitempty"`
-	RTTMs              int                      `json:"rtt_ms"`
-	Errors             OpsComputeErrorsDTO      `json:"errors,omitempty"`
-	Offline            bool                     `json:"offline,omitempty"`
-	Demo               bool                     `json:"demo,omitempty"`
+	Computers          []api.LocalComputer              `json:"computers"`
+	SelectedComputerID string                           `json:"selected_computer_id,omitempty"`
+	LocalModels        *api.LocalModelsView             `json:"local_models,omitempty"`
+	ModelSource        *api.ModelSourceView             `json:"model_source,omitempty"`
+	SystemTelemetry    *api.SystemTelemetryView         `json:"system_telemetry,omitempty"`
+	LocalHealth        *api.LocalHealthOverviewResponse `json:"local_health,omitempty"`
+	UsageSummary       *api.TenantUsageSummary          `json:"usage_summary,omitempty"`
+	CompanionStatus    *api.CompanionStatus             `json:"companion_status,omitempty"`
+	CompanionHealth    *api.CompanionHealth             `json:"companion_health,omitempty"`
+	RTTMs              int                              `json:"rtt_ms"`
+	Errors             OpsComputeErrorsDTO              `json:"errors,omitempty"`
+	Offline            bool                             `json:"offline,omitempty"`
+	Demo               bool                             `json:"demo,omitempty"`
 }
 
 // OpsPermissionsDTO is returned by ops.computer.permissions.{get,act}.
@@ -741,7 +742,7 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 	requestedID := strings.TrimSpace(p.ComputerID)
 
 	if d := r.demoRef(); d != nil {
-		return opsDemoFor(d).computeSnapshot(requestedID), "", nil
+		return withDemoLocalHealth(d, opsDemoFor(d).computeSnapshot(requestedID)), "", nil
 	}
 
 	client := r.store.Client()
@@ -828,9 +829,9 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 
 	selectedID := resolveSelectedComputerID(requestedID, computers, snap.LocalModels)
 	var (
-		localModels     *api.LocalModelsView
-		modelSource     *api.ModelSourceView
-		systemTelemetry *api.SystemTelemetryView
+		localModels *api.LocalModelsView
+		modelSource *api.ModelSourceView
+		extras      optionalComputeExtras
 	)
 
 	if selectedID != "" {
@@ -867,9 +868,7 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		}()
 		go func() {
 			defer wg.Done()
-			if st := fetchOptionalSystemTelemetry(ctx, client, tenantID, selectedID); st != nil && st.ComputerID == selectedID {
-				systemTelemetry = st
-			}
+			extras = fetchOptionalComputeExtras(ctx, client, tenantID, selectedID)
 		}()
 		wg.Wait()
 	}
@@ -879,7 +878,8 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		SelectedComputerID: selectedID,
 		LocalModels:        localModels,
 		ModelSource:        modelSource,
-		SystemTelemetry:    systemTelemetry,
+		SystemTelemetry:    extras.systemTelemetry,
+		LocalHealth:        extras.localHealth,
 		UsageSummary:       usageSummary,
 		CompanionStatus:    compStatus,
 		CompanionHealth:    compHealth,
