@@ -787,16 +787,58 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 	return matches
 }
 
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// indexASCIIFold returns the byte index of the first occurrence of needle in s
+// using ASCII-only case folding on raw UTF-8 bytes. Because UTF-8 multi-byte
+// sequences never contain bytes in [0x00, 0x7f] and ASCII folding never changes
+// byte lengths, the returned offset is always safe for slicing s directly
+// (unlike strings.ToLower on expanding/shrinking runes such as Ⱥ, Ⱦ, or İ).
+func indexASCIIFold(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != asciiLowerByte(needle[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 func locateParamValueSpan(lineText string, urlStart, urlEnd int, key, rawVal string) (int, int) {
+	if urlStart < 0 || urlEnd > len(lineText) || urlStart >= urlEnd {
+		return urlStart, urlEnd
+	}
 	segment := lineText[urlStart:urlEnd]
 	needle := key + "="
 	searchFrom := 0
-	for {
-		idx := strings.Index(strings.ToLower(segment[searchFrom:]), strings.ToLower(needle))
+	for searchFrom < len(segment) {
+		idx := indexASCIIFold(segment[searchFrom:], needle)
 		if idx < 0 {
 			break
 		}
 		valPos := searchFrom + idx + len(needle)
+		if valPos > len(segment) {
+			break
+		}
 		endPos := valPos
 		for endPos < len(segment) && segment[endPos] != '&' && segment[endPos] != '#' {
 			endPos++
@@ -806,7 +848,7 @@ func locateParamValueSpan(lineText string, urlStart, urlEnd int, key, rawVal str
 		if strings.TrimSpace(candidate) == rawVal || strings.TrimSpace(unescaped) == rawVal {
 			return urlStart + valPos, urlStart + endPos
 		}
-		searchFrom = endPos
+		searchFrom = valPos
 	}
 	if idx := strings.Index(segment, rawVal); idx >= 0 {
 		return urlStart + idx, urlStart + idx + len(rawVal)

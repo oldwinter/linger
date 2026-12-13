@@ -742,3 +742,131 @@ func TestScannerWave55CPEMPDFPassphraseAndJSONRedaction(t *testing.T) {
 		}
 	})
 }
+
+func TestLocateParamValueSpanUnicodeCaseFoldSafety(t *testing.T) {
+	t.Parallel()
+
+	expandA := strings.Repeat("Ⱥ", 20)
+	expandT := strings.Repeat("Ⱦ", 20)
+
+	cases := []struct {
+		name     string
+		file     string
+		input    string
+		secret   string
+		expected string
+	}{
+		{
+			name:     "expanding_latin_A_stroke_query_param_no_panic_and_precise_redaction",
+			file:     "expand-a.md",
+			input:    "https://example.com/" + expandA + "?token=secretval99",
+			secret:   "secretval99",
+			expected: "https://example.com/" + expandA + "?token=[REDACTED:url_secret_query_param]",
+		},
+		{
+			name:     "expanding_latin_T_diagonal_stroke_encoded_mixed_case_query_param",
+			file:     "expand-t.md",
+			input:    "https://example.com/" + expandT + "?API_KEY=abc%20secretval99&keep=1",
+			secret:   "secretval99",
+			expected: "https://example.com/" + expandT + "?API_KEY=[REDACTED:url_secret_query_param]&keep=1",
+		},
+		{
+			name:     "shrinking_turkish_dotted_I_url_encoded_query_param_preserves_url",
+			file:     "turkish-short.md",
+			input:    "https://example.com/İstanbul?token=abc%20secretval99",
+			secret:   "secretval99",
+			expected: "https://example.com/İstanbul?token=[REDACTED:url_secret_query_param]",
+		},
+		{
+			name:     "multiple_turkish_dotted_I_mixed_case_key_and_trailing_param",
+			file:     "turkish-multi.md",
+			input:    "https://example.com/İİİİstanbul?TOKEN=abc%20secretval99&safe=ok",
+			secret:   "secretval99",
+			expected: "https://example.com/İİİİstanbul?TOKEN=[REDACTED:url_secret_query_param]&safe=ok",
+		},
+		{
+			name:     "expanding_A_stroke_fragment_secret_param",
+			file:     "expand-a-frag.md",
+			input:    "https://example.com/" + expandA + "/cb#access_token=frag_secret_99&token_type=bearer",
+			secret:   "frag_secret_99",
+			expected: "https://example.com/" + expandA + "/cb#access_token=[REDACTED:url_secret_query_param]&token_type=bearer",
+		},
+		{
+			name:     "expanding_T_stroke_encoded_fragment_secret_param",
+			file:     "expand-t-frag.md",
+			input:    "https://example.com/" + expandT + "/cb#ACCESS_TOKEN=abc%20frag_secret_99",
+			secret:   "frag_secret_99",
+			expected: "https://example.com/" + expandT + "/cb#ACCESS_TOKEN=[REDACTED:url_secret_query_param]",
+		},
+		{
+			name:     "shrinking_turkish_dotted_I_encoded_fragment_secret_param",
+			file:     "turkish-frag.md",
+			input:    "https://example.com/İstanbul/cb#access_token=abc%20frag_secret_99&state=ok",
+			secret:   "frag_secret_99",
+			expected: "https://example.com/İstanbul/cb#access_token=[REDACTED:url_secret_query_param]&state=ok",
+		},
+		{
+			name:     "duplicate_key_in_path_and_query_with_unicode_and_encoded_secret",
+			file:     "duplicate-key.md",
+			input:    "https://example.com/İstanbul/token=short?token=abc%20secretval99",
+			secret:   "secretval99",
+			expected: "https://example.com/İstanbul/token=short?token=[REDACTED:url_secret_query_param]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			contentFindings := ScanContent(tc.file, tc.input)
+			if len(contentFindings) == 0 {
+				t.Fatalf("ScanContent(%q) returned 0 findings, want url_secret_query_param", tc.input)
+			}
+			matchedRule := false
+			for _, f := range contentFindings {
+				if f.Rule == "url_secret_query_param" {
+					matchedRule = true
+				}
+				if strings.Contains(f.MaskedLocation, tc.secret) || strings.Contains(f.RedactedSnippet, tc.secret) {
+					t.Fatalf("ScanContent finding leaked secret %q: %+v", tc.secret, f)
+				}
+			}
+			if !matchedRule {
+				t.Fatalf("ScanContent findings missing url_secret_query_param: %+v", contentFindings)
+			}
+
+			fileFindings := ScanFiles(map[string][]byte{tc.file: []byte(tc.input)})
+			if len(fileFindings) == 0 {
+				t.Fatalf("ScanFiles(%q) returned 0 findings", tc.input)
+			}
+
+			redactedFiles, items := RedactFiles(map[string][]byte{tc.file: []byte(tc.input)})
+			if len(items) == 0 {
+				t.Fatalf("RedactFiles(%q) returned 0 redaction items", tc.input)
+			}
+			got := string(redactedFiles[tc.file])
+			if got != tc.expected {
+				t.Fatalf("RedactFiles(%q) =\n  %q\nwant:\n  %q", tc.input, got, tc.expected)
+			}
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("RedactFiles output leaked secret %q: %q", tc.secret, got)
+			}
+			if remaining := ScanFiles(redactedFiles); len(remaining) != 0 {
+				t.Fatalf("expected 0 remaining findings after redaction, got %+v", remaining)
+			}
+		})
+	}
+
+	t.Run("defensive_bounds_checks", func(t *testing.T) {
+		t.Parallel()
+		if s, e := locateParamValueSpan("abc", -1, 2, "token", "secretval99"); s != -1 || e != 2 {
+			t.Fatalf("negative urlStart = (%d, %d), want (-1, 2)", s, e)
+		}
+		if s, e := locateParamValueSpan("abc", 0, 10, "token", "secretval99"); s != 0 || e != 10 {
+			t.Fatalf("overflow urlEnd = (%d, %d), want (0, 10)", s, e)
+		}
+		if s, e := locateParamValueSpan("abc", 2, 2, "token", "secretval99"); s != 2 || e != 2 {
+			t.Fatalf("empty range = (%d, %d), want (2, 2)", s, e)
+		}
+	})
+}

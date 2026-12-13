@@ -59,8 +59,5 @@
   },
   "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
   "slim_pack_wiring_legacy_gaps": [],
-  "go_casefold_slice_legacy_sites": {
-    "apps/teamhub/internal/agentpackage/scanner.go": 1,
-    "apps/teamhub/internal/reminder/watch_pr_state.go": 1
-  }
+  "go_casefold_slice_legacy_sites": {}
 }
