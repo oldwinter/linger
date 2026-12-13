@@ -162,6 +162,7 @@ type LocalAiController struct {
 	displayName           string
 	systemTelemetry       SystemTelemetryProvider
 	p2                    *localAiControlP2
+	enterprise            *localAiControlEnterprise
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
 	meshLoopInterval      time.Duration
@@ -344,6 +345,7 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 		return
 	}
 	c.loadPersistedAirlockConfig(trimmed)
+	c.loadPersistedOrgPolicy(trimmed)
 }
 
 func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
@@ -520,7 +522,7 @@ func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionI
 		if ov.sessionID != sessionID {
 			continue
 		}
-		if !overrideCoversDecision(ov, decision) {
+		if !overrideCoversDecision(ov, decision) || c.isOverrideDisallowedLocked(ov.choice) {
 			continue
 		}
 		c.overrides = append(c.overrides[:i], c.overrides[i+1:]...)
@@ -1342,13 +1344,7 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 				return nil, errors.New("invalid update_policy payload")
 			}
 		}
-		return c.updatePolicy(
-			patch.Mode,
-			patch.BlockCategories,
-			patch.MaxHighRiskBeforeBlock,
-			patch.LocalClassifierEnabled,
-			patch.ClassifierEngine,
-		)
+		return c.updatePolicy(patch.Mode, patch.BlockCategories, patch.MaxHighRiskBeforeBlock, patch.LocalClassifierEnabled, patch.ClassifierEngine)
 	case "privacy_compare":
 		var req struct {
 			Text string `json:"text"`
@@ -1366,7 +1362,7 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 				return nil, errors.New("invalid update_glossary payload")
 			}
 		}
-		return c.updateGlossary(req.Entries), nil
+		return c.updateGlossaryEnterprise(req.Entries)
 	case "purge_vault":
 		var req struct {
 			SessionID string `json:"session_id"`
@@ -1417,7 +1413,7 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		c.mu.RUnlock()
 		return svc.RestorePayload(ctx)
 	default:
-		return c.executeP2Action(ctx, action, rawPayload)
+		return c.executeEnterpriseOrP2Action(ctx, action, rawPayload)
 	}
 }
 
@@ -1521,13 +1517,7 @@ func (c *LocalAiController) privacyCompare(ctx context.Context, text string) (ma
 		hotMeta.Detail = "No hot local LLM currently loaded in memory (cold-load disabled)"
 	}
 
-	report := privacy.CompareEngines(
-		ctx,
-		c.detector,
-		c.l2Classifier,
-		hotMeta,
-		text,
-	)
+	report := privacy.CompareEngines(ctx, c.detector, c.l2Classifier, hotMeta, text)
 
 	return map[string]any{
 		"input_chars":       report.InputChars,
@@ -1574,14 +1564,14 @@ func (c *LocalAiController) airlockStatus(_ context.Context) map[string]any {
 	}
 	c.mu.RUnlock()
 
-	return map[string]any{
+	return c.withEnterpriseAirlockStatus(map[string]any{
 		"policy":            policyCopy,
 		"glossary":          glossaryCopy,
 		"session_audit":     auditCopy,
 		"pending_decisions": decisions,
 		"recent_events":     recentCopy,
 		"classifier_status": c.classifierStatus(),
-	}
+	})
 }
 
 func (c *LocalAiController) updatePolicy(
@@ -1610,6 +1600,10 @@ func (c *LocalAiController) updatePolicy(
 	}
 
 	c.mu.Lock()
+	if err := c.validatePersonalPolicyChangeLocked(mode, blockCats); err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
 	if mode != nil {
 		c.policy.Mode = strings.TrimSpace(*mode)
 	}
@@ -1748,6 +1742,9 @@ func (c *LocalAiController) submitDecision(decisionID, choice string) (map[strin
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.validateDecisionChoiceAgainstOrgLocked(trimmedChoice); err != nil {
+		return nil, err
+	}
 	pending, exists := c.pending[trimmedID]
 	if !exists {
 		return nil, errors.New("unknown or already resolved decision_id")
@@ -1864,9 +1861,10 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 		return sendFailed("LOCAL_AI_CONTROL_UNSUPPORTED", "Local AI control is not enabled on this Computer.", false)
 	}
 
+	d.bindEnterpriseControlContext(request.Action, request.TenantID, request.OwnerActorID)
 	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
 	if err != nil {
-		code, message, retryable := classifyLocalAiControlError(err)
+		code, message, retryable := classifyLocalAiControlErrorWithEnterprise(err)
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)
 		return sendFailed(code, message, retryable)
 	}

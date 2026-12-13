@@ -300,6 +300,14 @@ const api: LingerDesktopApi = {
     revealPath: (targetPath) =>
       ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
   },
+  vaultMirror: {
+    openFolder: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenFolder, targetDir),
+    revealPath: (targetPath) =>
+      ipcRenderer.invoke(IPC.vaultMirrorRevealPath, targetPath),
+    openInObsidian: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenInObsidian, targetDir),
+  },
   artifactFolders: {
     openFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFoldersOpen, request),
@@ -416,6 +424,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.onboardingLxUpdateState, patch),
     cancelBackgroundDownload: () =>
       ipcRenderer.invoke(IPC.onboardingLxCancelBackgroundDownload),
+    startQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStart),
+    stopQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStop),
+    getQuickPhonePairingState: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneState),
   },
 };
 

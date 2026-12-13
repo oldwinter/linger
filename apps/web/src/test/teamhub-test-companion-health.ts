@@ -1,4 +1,7 @@
-import type { TeamHubTestServer } from "./teamhub-test-server";
+import {
+  teamHubErrorResponse,
+  type TeamHubTestServer,
+} from "./teamhub-test-server";
 
 export function installLocalAiTestSeedRoutes(server: TeamHubTestServer): void {
   server
@@ -218,5 +221,23 @@ export function installLocalAiTestSeedRoutes(server: TeamHubTestServer): void {
         overall: 90,
       },
       badges: ["bandwidth_maximizer"],
-    }));
+    }))
+    .on("GET", "/v0/enterprise/sso/providers", () => ({
+      enterprise_mode: false,
+      providers: [],
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/enterprise/status", () =>
+      teamHubErrorResponse(
+        404,
+        "ENTERPRISE_MODE_DISABLED",
+        "enterprise mode is not enabled on this deployment",
+      ),
+    )
+    .on("GET", "/v0/tenants/{tenantId}/enterprise/security-policy", () =>
+      teamHubErrorResponse(
+        404,
+        "ENTERPRISE_MODE_DISABLED",
+        "enterprise mode is not enabled on this deployment",
+      ),
+    );
 }

@@ -346,6 +346,75 @@ const ONBOARDING_LX_CSS = `
   color: var(--olx-accent-text);
 }
 
+.olx-pair-modal {
+  width: min(30rem, calc(100vw - 1.5rem));
+}
+
+.olx-qr-frame {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: 0 10px 28px -12px rgba(15, 23, 42, 0.28);
+}
+
+.olx-protocol-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.375rem;
+  padding: 0.25rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--olx-border);
+  background: var(--olx-surface-soft);
+}
+
+.olx-protocol-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  padding: 0.3125rem 0.625rem;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--olx-muted);
+  background: transparent;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.olx-protocol-pill:hover:not(:disabled) {
+  color: var(--olx-text);
+  background: var(--olx-card-hover);
+}
+
+.olx-protocol-pill--active {
+  color: var(--olx-text);
+  border-color: var(--olx-border);
+  background: var(--olx-card-bg);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.olx-protocol-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.olx-pin-digits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  font-variant-numeric: tabular-nums;
+  color: var(--olx-text);
+}
+
 @keyframes olxFadeIn {
   from {
     opacity: 0;

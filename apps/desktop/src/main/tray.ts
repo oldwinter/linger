@@ -131,6 +131,7 @@ const SF_SYMBOL_BY_ICON: Readonly<
   "pinned-cards": "rectangle.on.rectangle",
   reconnect: "arrow.clockwise",
   "mobile-companion": "iphone",
+  "pair-phone": "qrcode",
   about: "info.circle",
   "evolution-atlas": "map",
   onboarding: "sparkles.rectangle.stack",
@@ -809,6 +810,12 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "mobile-companion":
         this.#optional<MobileCompanionModule>("MobileCompanion")?.show();
+        break;
+      case "pair-phone":
+        ctx.bus.emit("onboarding-lx.open", {
+          mode: "revisit",
+          surface: "pair_phone",
+        });
         break;
       case "toggle-hud-island":
         this.#optional<HudIslandModule>("HudIsland")?.toggle();

@@ -55,8 +55,10 @@ type Event struct {
 }
 
 type Ledger struct {
-	mu     sync.Mutex
-	events []Event
+	mu         sync.Mutex
+	events     []Event
+	nextSinkID uint64
+	sinks      []sinkEntry
 }
 
 type key struct{}
@@ -142,24 +144,33 @@ func newEventID() string {
 
 func (l *Ledger) record(e Event) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	e.At = time.Now().UnixMilli()
+	obs := ObservedEvent{Owner: e.owner, Event: e}
+	sinks := l.snapshotSinksLocked()
 	l.prune(e.At)
 	// Coalesce stream fragments without losing the direction or time of bytes.
+	coalesced := false
 	for i := len(l.events) - 1; i >= 0 && l.events[i].At/250 == e.At/250; i-- {
 		last := l.events[i]
 		if last.ID == e.ID && last.State == e.State && last.Boundary == e.Boundary && (last.Sent > 0) == (e.Sent > 0) {
 			e.Sent += last.Sent
 			e.Received += last.Received
 			l.events[i] = e
-			return
+			coalesced = true
+			break
 		}
 	}
-	if len(l.events) >= MaxEvents {
-		l.events[0] = Event{}
-		l.events = l.events[1:]
+	if !coalesced {
+		if len(l.events) >= MaxEvents {
+			l.events[0] = Event{}
+			l.events = l.events[1:]
+		}
+		l.events = append(l.events, e)
 	}
-	l.events = append(l.events, e)
+	l.mu.Unlock()
+	if len(sinks) > 0 {
+		dispatchSinks(sinks, obs)
+	}
 }
 
 func boundary(peer net.Addr, opaque bool) string {

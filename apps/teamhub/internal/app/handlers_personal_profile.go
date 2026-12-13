@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalprofile"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -83,6 +84,7 @@ func (a *App) replacePersonalProfile(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Personal Profile input is invalid")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreProfileEdit, "", "Before updating personal profile")
 	revision, err := a.personalProfile.ReplaceRevision(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), request.BaseRevisionId, request.Markdown)
 	var markdownErr *personalprofile.MarkdownError
 	if errors.As(err, &markdownErr) {
@@ -101,6 +103,7 @@ func (a *App) replacePersonalProfile(c *gin.Context) {
 	if a.writePersonalProfileError(c, "replace Personal Profile", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.JSON(http.StatusOK, profileRevisionModel(revision))
 }
 

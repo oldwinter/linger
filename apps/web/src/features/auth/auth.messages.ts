@@ -45,4 +45,8 @@ export const authMessages = defineMessages("auth", {
   retryConnection: "Retry connection",
   saveDiagnostics: "Save diagnostics",
   saveDiagnosticsFailed: "Diagnostics could not be saved. Try again.",
+  ssoSignInWith: "Sign in with {provider}",
+  ssoDivider: "or sign in with email",
+  ssoOnlyNotice: "Your organization requires enterprise SSO sign-in.",
+  ssoStartFailed: "Unable to start enterprise SSO sign-in. Try again.",
 });

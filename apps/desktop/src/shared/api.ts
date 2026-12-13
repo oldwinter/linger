@@ -180,6 +180,8 @@ export type LocalModelsStorageActionResult =
       readonly message?: string;
     };
 
+export type VaultMirrorStorageActionResult = LocalModelsStorageActionResult;
+
 export type DesktopPermissionId =
   | "screen_recording"
   | "accessibility"
@@ -975,6 +977,13 @@ export interface LingerDesktopApi {
     openFolder(): Promise<LocalModelsStorageActionResult>;
     revealPath(targetPath: string): Promise<LocalModelsStorageActionResult>;
   };
+  // Scoped folder opener, file revealer, and Obsidian vault opener pinned to
+  // `<localHome>/data/vault-mirror`.
+  readonly vaultMirror?: {
+    openFolder(targetDir?: string): Promise<VaultMirrorStorageActionResult>;
+    revealPath(targetPath: string): Promise<VaultMirrorStorageActionResult>;
+    openInObsidian(targetDir: string): Promise<VaultMirrorStorageActionResult>;
+  };
   // Downloads (when not already cached) and reveals a published artifact_tree
   // folder inside the OS file manager (Finder / Explorer / xdg-open). All cache
   // paths are fixed inside the main process.
@@ -1324,6 +1333,9 @@ export const IPC = {
   herdrCoreOpenWorktreeInApp: "herdr-core.open-worktree-in-app",
   localModelsStorageOpenFolder: "local-models-storage.open-folder",
   localModelsStorageRevealPath: "local-models-storage.reveal-path",
+  vaultMirrorOpenFolder: "vault-mirror.open-folder",
+  vaultMirrorRevealPath: "vault-mirror.reveal-path",
+  vaultMirrorOpenInObsidian: "vault-mirror.open-in-obsidian",
   artifactFoldersOpen: "artifact-folders.open",
   artifactFoldersDownloadZip: "artifact-folders.download-zip",
   artifactFoldersRevealZip: "artifact-folders.reveal-zip",
@@ -1422,6 +1434,9 @@ export const IPC = {
   onboardingLxUpdateState: "onboarding-lx.update-state",
   onboardingLxCancelBackgroundDownload:
     "onboarding-lx.cancel-background-download",
+  onboardingLxQuickPhoneStart: "onboarding-lx.quick-phone.start",
+  onboardingLxQuickPhoneStop: "onboarding-lx.quick-phone.stop",
+  onboardingLxQuickPhoneState: "onboarding-lx.quick-phone.state",
   companionHasCachedVaultKey: "companion.has-cached-vault-key",
   companionStoreVaultKey: "companion.store-vault-key",
   companionLoadVaultKey: "companion.load-vault-key",

@@ -67,6 +67,8 @@ tags:
     description: Local-first Moments editorial editions, Ideas signal alchemy desk, and Host-Verified Autonomous Goals wired to Work Items, Proactive Rules, and Another Me.
   - name: Crew
     description: Another Me built-in helper crew diagnosis, mixable templates, preview/dry-run, human-confirmed grouping and scenario division of labor, undo, and feedback.
+  - name: Local Mirror & Recovery
+    description: Human-readable local Agent Vault Mirror with secret redaction, explicit external-edit apply-back, and reversible Local Recovery time-machine snapshots.
   - name: Enterprise
     description: On-premises Team Edition organization governance, offline Ed25519 licensing, RBAC and offboarding, SSO/OIDC/LDAP providers, security policy locks, tamper-evident audit exports, and shared inference pool.
   - name: Companion
@@ -7498,6 +7500,30 @@ paths:
     $ref: '../paths/teamhub-public-crew.yaml#/crewScenarioDispatch'
   /v0/tenants/{tenantId}/crew/observations/{observationId}/outcome:
     $ref: '../paths/teamhub-public-crew.yaml#/crewObservationOutcome'
+  /v0/tenants/{tenantId}/vault-mirror/status:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorStatus'
+  /v0/tenants/{tenantId}/vault-mirror/settings:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorSettings'
+  /v0/tenants/{tenantId}/vault-mirror/sync:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorSync'
+  /v0/tenants/{tenantId}/vault-mirror/tree:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorTree'
+  /v0/tenants/{tenantId}/vault-mirror/file:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorFile'
+  /v0/tenants/{tenantId}/vault-mirror/apply:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorApply'
+  /v0/tenants/{tenantId}/vault-mirror/discard:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorDiscard'
+  /v0/tenants/{tenantId}/vault-mirror/archive:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorArchive'
+  /v0/tenants/{tenantId}/recovery/snapshots:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshots'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotById'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotDiff'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotRestore'
   /v0/tenants/{tenantId}/companion/status:
     $ref: '../paths/teamhub-public-companion.yaml#/status'
   /v0/tenants/{tenantId}/companion/config:

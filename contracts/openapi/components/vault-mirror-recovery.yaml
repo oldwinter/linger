@@ -1,0 +1,739 @@
+components:
+  schemas:
+    VaultMirrorAssetKind:
+      type: string
+      enum:
+        - readme
+        - manifest
+        - user_profile
+        - rules
+        - agent_soul
+        - agent_memory
+        - agent_summary
+        - agent_journal
+        - agent_session
+        - agent_routines
+        - agent_look_around
+        - agent_mcps
+        - agent_connectors
+        - agent_skill_file
+      x-enum-varnames:
+        - VaultMirrorAssetKindReadme
+        - VaultMirrorAssetKindManifest
+        - VaultMirrorAssetKindUserProfile
+        - VaultMirrorAssetKindRules
+        - VaultMirrorAssetKindAgentSoul
+        - VaultMirrorAssetKindAgentMemory
+        - VaultMirrorAssetKindAgentSummary
+        - VaultMirrorAssetKindAgentJournal
+        - VaultMirrorAssetKindAgentSession
+        - VaultMirrorAssetKindAgentRoutines
+        - VaultMirrorAssetKindAgentLookAround
+        - VaultMirrorAssetKindAgentMcps
+        - VaultMirrorAssetKindAgentConnectors
+        - VaultMirrorAssetKindAgentSkillFile
+      description: Classification of a mirrored or snapshotted asset file.
+
+    VaultMirrorFileSyncStatus:
+      type: string
+      enum:
+        - synced
+        - local_modified
+        - conflict
+        - read_only_modified
+        - redacted_readonly
+        - orphaned_local_edit
+        - missing_on_disk
+      x-enum-varnames:
+        - VaultMirrorFileSyncStatusSynced
+        - VaultMirrorFileSyncStatusLocalModified
+        - VaultMirrorFileSyncStatusConflict
+        - VaultMirrorFileSyncStatusReadOnlyModified
+        - VaultMirrorFileSyncStatusRedactedReadonly
+        - VaultMirrorFileSyncStatusOrphanedLocalEdit
+        - VaultMirrorFileSyncStatusMissingOnDisk
+      description: Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+
+    RecoverySnapshotTrigger:
+      type: string
+      enum:
+        - manual
+        - pre_soul_edit
+        - pre_memory_edit
+        - pre_profile_edit
+        - pre_rules_edit
+        - pre_routines_edit
+        - pre_mcp_edit
+        - pre_look_around_edit
+        - pre_skill_change
+        - pre_agent_import
+        - pre_agent_archive
+        - pre_agent_delete
+        - pre_mirror_apply
+        - pre_rollback
+        - nightly_dreaming
+      x-enum-varnames:
+        - RecoverySnapshotTriggerManual
+        - RecoverySnapshotTriggerPreSoulEdit
+        - RecoverySnapshotTriggerPreMemoryEdit
+        - RecoverySnapshotTriggerPreProfileEdit
+        - RecoverySnapshotTriggerPreRulesEdit
+        - RecoverySnapshotTriggerPreRoutinesEdit
+        - RecoverySnapshotTriggerPreMcpEdit
+        - RecoverySnapshotTriggerPreLookAroundEdit
+        - RecoverySnapshotTriggerPreSkillChange
+        - RecoverySnapshotTriggerPreAgentImport
+        - RecoverySnapshotTriggerPreAgentArchive
+        - RecoverySnapshotTriggerPreAgentDelete
+        - RecoverySnapshotTriggerPreMirrorApply
+        - RecoverySnapshotTriggerPreRollback
+        - RecoverySnapshotTriggerNightlyDreaming
+      description: Event or user action that created a Local Recovery snapshot.
+
+    RecoverySnapshotScope:
+      type: string
+      enum: [workspace, asset]
+      x-enum-varnames:
+        - RecoverySnapshotScopeWorkspace
+        - RecoverySnapshotScopeAsset
+      description: Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+
+    VaultMirrorPolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - auto_sync
+        - debounce_ms
+        - retention_days
+        - max_snapshots
+        - max_total_bytes
+      properties:
+        auto_sync:
+          type: boolean
+        debounce_ms:
+          type: integer
+          minimum: 250
+          maximum: 15000
+        retention_days:
+          type: integer
+          minimum: 7
+          maximum: 365
+        max_snapshots:
+          type: integer
+          minimum: 20
+          maximum: 2000
+        max_total_bytes:
+          type: integer
+          format: int64
+          minimum: 10485760
+          maximum: 1073741824
+
+    VaultMirrorSettingsPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        auto_sync:
+          type: boolean
+        debounce_ms:
+          type: integer
+          minimum: 250
+          maximum: 15000
+        retention_days:
+          type: integer
+          minimum: 7
+          maximum: 365
+        max_snapshots:
+          type: integer
+          minimum: 20
+          maximum: 2000
+        max_total_bytes:
+          type: integer
+          format: int64
+          minimum: 10485760
+          maximum: 1073741824
+
+    VaultMirrorRedactionFinding:
+      type: object
+      additionalProperties: false
+      required: [file, line, column, rule, severity, masked_location]
+      description: Sanitized credential redaction finding without any secret bytes.
+      properties:
+        file:
+          type: string
+          minLength: 1
+          maxLength: 512
+        line:
+          type: integer
+          minimum: 1
+        column:
+          type: integer
+          minimum: 1
+        rule:
+          type: string
+          minLength: 1
+          maxLength: 120
+        severity:
+          type: string
+          minLength: 1
+          maxLength: 32
+        masked_location:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    VaultMirrorStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - owner_actor_id
+        - is_local_installation
+        - auto_sync
+        - file_count
+        - total_mirror_bytes
+        - pending_external_edits
+        - conflict_count
+        - redaction_count
+        - snapshot_count
+        - recovery_total_bytes
+        - policy
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        is_local_installation:
+          type: boolean
+        local_mirror_path:
+          type: string
+          maxLength: 1024
+        local_recovery_path:
+          type: string
+          maxLength: 1024
+        auto_sync:
+          type: boolean
+        last_synced_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        file_count:
+          type: integer
+          minimum: 0
+        total_mirror_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        pending_external_edits:
+          type: integer
+          minimum: 0
+        conflict_count:
+          type: integer
+          minimum: 0
+        redaction_count:
+          type: integer
+          minimum: 0
+        snapshot_count:
+          type: integer
+          minimum: 0
+        recovery_total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        policy:
+          $ref: "#/components/schemas/VaultMirrorPolicy"
+
+    VaultMirrorSyncResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - written_files
+        - unchanged_files
+        - removed_files
+        - preserved_external_edits
+        - redactions
+      properties:
+        status:
+          $ref: "#/components/schemas/VaultMirrorStatus"
+        written_files:
+          type: array
+          items:
+            type: string
+        unchanged_files:
+          type: integer
+          minimum: 0
+        removed_files:
+          type: array
+          items:
+            type: string
+        preserved_external_edits:
+          type: array
+          items:
+            type: string
+        redactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorRedactionFinding"
+
+    VaultMirrorTreeEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - relative_path
+        - asset_kind
+        - editable
+        - sync_status
+        - size_bytes
+        - redaction_count
+        - apply_back_blocked
+        - updated_at
+      properties:
+        relative_path:
+          type: string
+          minLength: 1
+          maxLength: 512
+        asset_kind:
+          $ref: "#/components/schemas/VaultMirrorAssetKind"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_name:
+          type: string
+          maxLength: 160
+        editable:
+          type: boolean
+        readonly_reason:
+          type: string
+          maxLength: 120
+        sync_status:
+          $ref: "#/components/schemas/VaultMirrorFileSyncStatus"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        base_revision:
+          type: string
+          maxLength: 120
+        synced_sha256:
+          type: string
+          maxLength: 64
+        authority_sha256:
+          type: string
+          maxLength: 64
+        disk_sha256:
+          type: string
+          maxLength: 64
+        redaction_count:
+          type: integer
+          minimum: 0
+        apply_back_blocked:
+          type: boolean
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    VaultMirrorTreeResponse:
+      type: object
+      additionalProperties: false
+      required: [status, entries]
+      properties:
+        status:
+          $ref: "#/components/schemas/VaultMirrorStatus"
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorTreeEntry"
+
+    VaultMirrorDiffLineKind:
+      type: string
+      enum: [context, added, removed]
+      x-enum-varnames:
+        - VaultMirrorDiffLineKindContext
+        - VaultMirrorDiffLineKindAdded
+        - VaultMirrorDiffLineKindRemoved
+
+    VaultMirrorDiffLine:
+      type: object
+      additionalProperties: false
+      required: [kind, text]
+      properties:
+        kind:
+          $ref: "#/components/schemas/VaultMirrorDiffLineKind"
+        old_line:
+          type: integer
+          minimum: 1
+        new_line:
+          type: integer
+          minimum: 1
+        text:
+          type: string
+
+    VaultMirrorDiffHunk:
+      type: object
+      additionalProperties: false
+      required: [old_start, old_count, new_start, new_count, lines]
+      properties:
+        old_start:
+          type: integer
+          minimum: 0
+        old_count:
+          type: integer
+          minimum: 0
+        new_start:
+          type: integer
+          minimum: 0
+        new_count:
+          type: integer
+          minimum: 0
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorDiffLine"
+
+    VaultMirrorFileDetail:
+      type: object
+      additionalProperties: false
+      required:
+        - entry
+        - authority_content
+        - diff_hunks
+        - added_lines
+        - removed_lines
+        - redactions
+      properties:
+        entry:
+          $ref: "#/components/schemas/VaultMirrorTreeEntry"
+        authority_content:
+          type: string
+        disk_content:
+          type: string
+        diff_hunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorDiffHunk"
+        added_lines:
+          type: integer
+          minimum: 0
+        removed_lines:
+          type: integer
+          minimum: 0
+        redactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorRedactionFinding"
+
+    VaultMirrorApplyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        paths:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        force:
+          type: boolean
+
+    VaultMirrorApplyConflict:
+      type: object
+      additionalProperties: false
+      required: [relative_path, reason]
+      properties:
+        relative_path:
+          type: string
+        reason:
+          type: string
+
+    VaultMirrorApplyResponse:
+      type: object
+      additionalProperties: false
+      required: [applied_paths, conflicts, blocked_secrets, status]
+      properties:
+        safety_snapshot_id:
+          type: string
+        applied_paths:
+          type: array
+          items:
+            type: string
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorApplyConflict"
+        blocked_secrets:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorRedactionFinding"
+        status:
+          $ref: "#/components/schemas/VaultMirrorStatus"
+
+    VaultMirrorDiscardRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        paths:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+
+    VaultMirrorDiscardResponse:
+      type: object
+      additionalProperties: false
+      required: [restored_paths, status]
+      properties:
+        restored_paths:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: "#/components/schemas/VaultMirrorStatus"
+
+    RecoverySnapshotEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - relative_path
+        - asset_kind
+        - content_sha256
+        - size_bytes
+        - restorable
+      properties:
+        relative_path:
+          type: string
+        asset_kind:
+          $ref: "#/components/schemas/VaultMirrorAssetKind"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_name:
+          type: string
+        base_revision:
+          type: string
+        content_sha256:
+          type: string
+        structured_sha256:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        restorable:
+          type: boolean
+        readonly_reason:
+          type: string
+
+    RecoverySnapshotSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - created_at
+        - trigger
+        - scope
+        - note
+        - pinned
+        - composite_sha256
+        - asset_count
+        - total_bytes
+        - assets_summary
+        - redaction_count
+      properties:
+        id:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        trigger:
+          $ref: "#/components/schemas/RecoverySnapshotTrigger"
+        scope:
+          $ref: "#/components/schemas/RecoverySnapshotScope"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_name:
+          type: string
+        note:
+          type: string
+        pinned:
+          type: boolean
+        restored_from_snapshot_id:
+          type: string
+        composite_sha256:
+          type: string
+        asset_count:
+          type: integer
+          minimum: 0
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        assets_summary:
+          type: array
+          items:
+            type: string
+        redaction_count:
+          type: integer
+          minimum: 0
+
+    RecoverySnapshotListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, has_more, total_count, total_bytes]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoverySnapshotSummary"
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: "./common.yaml#/components/schemas/Cursor"
+        total_count:
+          type: integer
+          minimum: 0
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+
+    RecoverySnapshotCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 280
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    RecoverySnapshotUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 280
+        pinned:
+          type: boolean
+
+    RecoverySnapshotDetail:
+      type: object
+      additionalProperties: false
+      required: [summary, entries]
+      properties:
+        summary:
+          $ref: "#/components/schemas/RecoverySnapshotSummary"
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoverySnapshotEntry"
+
+    RecoveryFileDiffStatus:
+      type: string
+      enum: [added, removed, modified, unchanged]
+      x-enum-varnames:
+        - RecoveryFileDiffStatusAdded
+        - RecoveryFileDiffStatusRemoved
+        - RecoveryFileDiffStatusModified
+        - RecoveryFileDiffStatusUnchanged
+
+    RecoveryFileDiff:
+      type: object
+      additionalProperties: false
+      required:
+        - relative_path
+        - asset_kind
+        - status
+        - added_lines
+        - removed_lines
+        - truncated
+        - hunks
+      properties:
+        relative_path:
+          type: string
+        asset_kind:
+          $ref: "#/components/schemas/VaultMirrorAssetKind"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_name:
+          type: string
+        status:
+          $ref: "#/components/schemas/RecoveryFileDiffStatus"
+        added_lines:
+          type: integer
+          minimum: 0
+        removed_lines:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+        hunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/VaultMirrorDiffHunk"
+
+    RecoverySnapshotDiffResponse:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, compare_to, files, added_total, removed_total]
+      properties:
+        snapshot_id:
+          type: string
+        compare_to:
+          type: string
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryFileDiff"
+        added_total:
+          type: integer
+          minimum: 0
+        removed_total:
+          type: integer
+          minimum: 0
+
+    RecoverySnapshotRestoreRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        paths:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    RecoveryRestoreSkippedItem:
+      type: object
+      additionalProperties: false
+      required: [relative_path, reason]
+      properties:
+        relative_path:
+          type: string
+        reason:
+          type: string
+
+    RecoverySnapshotRestoreResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - safety_snapshot_id
+        - restored_from_snapshot_id
+        - applied_paths
+        - skipped_items
+        - mirror_synced_at
+        - status
+      properties:
+        safety_snapshot_id:
+          type: string
+        restored_from_snapshot_id:
+          type: string
+        applied_paths:
+          type: array
+          items:
+            type: string
+        skipped_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryRestoreSkippedItem"
+        mirror_synced_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        status:
+          $ref: "#/components/schemas/VaultMirrorStatus"

@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -16,13 +17,6 @@ func (a *App) requireEnterpriseMode(c *gin.Context) bool {
 	}
 	a.writeError(c, http.StatusNotFound, "ENTERPRISE_MODE_DISABLED", "enterprise mode is not enabled on this deployment")
 	return false
-}
-
-func (a *App) writeEnterpriseNotImplemented(c *gin.Context, feature string) {
-	if !a.requireEnterpriseMode(c) {
-		return
-	}
-	a.writeError(c, http.StatusNotImplemented, "ENTERPRISE_NOT_IMPLEMENTED", feature+" is not yet enabled on this server")
 }
 
 func (a *App) evaluateConfiguredEnterpriseLicense() (license.Decision, error) {
@@ -108,161 +102,80 @@ func toAPILicenseDecision(d license.Decision) httpapi.EnterpriseLicenseDecision 
 	return out
 }
 
-func (a *App) listPublicEnterpriseSSOProviders(c *gin.Context) {
-	if !a.cfg.Enterprise.Mode {
-		c.JSON(http.StatusOK, httpapi.PublicEnterpriseSSOProviderListResponse{
-			EnterpriseMode: false,
-			Providers:      []httpapi.PublicEnterpriseSSOProvider{},
-		})
-		return
+func toAPIOrganization(org ent.Organization) httpapi.EnterpriseOrganization {
+	return httpapi.EnterpriseOrganization{
+		Id:                    org.ID,
+		TenantId:              org.TenantID,
+		Slug:                  org.Slug,
+		DisplayName:           org.DisplayName,
+		DeploymentFingerprint: org.DeploymentFingerprint,
+		Status:                httpapi.EnterpriseOrganizationStatus(org.Status),
+		CreatedAt:             org.CreatedAt,
+		UpdatedAt:             org.UpdatedAt,
 	}
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO provider discovery")
-}
-
-func (a *App) startEnterpriseSSOLogin(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO login")
-}
-
-func (a *App) completeEnterpriseSSOCallback(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO callback")
 }
 
 func (a *App) getEnterpriseStatus(c *gin.Context) {
 	if !a.requireEnterpriseMode(c) {
 		return
 	}
-	decision, err := a.evaluateConfiguredEnterpriseLicense()
-	if err != nil {
-		a.writeError(c, http.StatusBadRequest, "ENTERPRISE_LICENSE_INVALID", err.Error())
+	if a.enterprise == nil {
+		decision, err := a.evaluateConfiguredEnterpriseLicense()
+		if err != nil {
+			a.writeEnterpriseLicenseInvalid(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, httpapi.EnterpriseStatusResponse{
+			EnterpriseMode: true,
+			StrictAirgap:   a.cfg.Enterprise.StrictAirgap,
+			OccupiedSeats:  0,
+			License:        toAPILicenseDecision(decision),
+		})
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.EnterpriseStatusResponse{
-		EnterpriseMode: true,
-		StrictAirgap:   a.cfg.Enterprise.StrictAirgap,
-		OccupiedSeats:  0,
-		License:        toAPILicenseDecision(decision),
-	})
+	tenantID, ok := a.requireEnterpriseTenantContext(c)
+	if !ok {
+		return
+	}
+	p := currentPrincipal(c)
+	statusView, err := a.enterprise.GetStatus(c.Request.Context(), tenantID, p.OrgRole)
+	if err != nil {
+		a.writeEnterpriseError(c, "get enterprise status", err)
+		return
+	}
+	orgModel := toAPIOrganization(statusView.Organization)
+	resp := httpapi.EnterpriseStatusResponse{
+		EnterpriseMode: statusView.EnterpriseMode,
+		StrictAirgap:   statusView.StrictAirgap,
+		Organization:   &orgModel,
+		OccupiedSeats:  statusView.OccupiedSeats,
+		License:        toAPILicenseDecision(statusView.License),
+	}
+	if statusView.CallerRole != "" {
+		role := httpapi.EnterpriseRole(statusView.CallerRole)
+		resp.CallerRole = &role
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) updateEnterpriseOrganization(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise organization management")
-}
-
-func (a *App) getEnterpriseLicense(c *gin.Context) {
-	if !a.requireEnterpriseMode(c) {
+	tenantID, ok := a.requireEnterpriseTenantContext(c)
+	if !ok {
 		return
 	}
-	decision, err := a.evaluateConfiguredEnterpriseLicense()
+	var req httpapi.UpdateEnterpriseOrganizationRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "request body must contain a valid organization update")
+		return
+	}
+	updated, err := a.enterprise.UpdateOrganization(c.Request.Context(), tenantID, ent.UpdateOrganizationInput{
+		Slug:                  req.Slug,
+		DisplayName:           req.DisplayName,
+		DeploymentFingerprint: req.DeploymentFingerprint,
+	}, enterpriseActorFromContext(c))
 	if err != nil {
-		a.writeError(c, http.StatusBadRequest, "ENTERPRISE_LICENSE_INVALID", err.Error())
+		a.writeEnterpriseError(c, "update enterprise organization", err)
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.EnterpriseLicenseResponse{
-		OccupiedSeats: 0,
-		Decision:      toAPILicenseDecision(decision),
-	})
-}
-
-func (a *App) installEnterpriseLicense(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise license installation")
-}
-
-func (a *App) listEnterpriseMembers(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise RBAC memberships")
-}
-
-func (a *App) updateEnterpriseMember(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise RBAC membership update")
-}
-
-func (a *App) offboardEnterpriseMember(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise member offboarding")
-}
-
-func (a *App) listEnterpriseMemberInvitations(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise member invitations")
-}
-
-func (a *App) createEnterpriseMemberInvitation(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise member invitation creation")
-}
-
-func (a *App) revokeEnterpriseMemberInvitation(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise member invitation revocation")
-}
-
-func (a *App) listEnterpriseSSOProviders(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO provider listing")
-}
-
-func (a *App) createEnterpriseSSOProvider(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO provider creation")
-}
-
-func (a *App) updateEnterpriseSSOProvider(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO provider update")
-}
-
-func (a *App) deleteEnterpriseSSOProvider(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise SSO provider deletion")
-}
-
-func (a *App) getEnterpriseSecurityPolicy(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise security policy")
-}
-
-func (a *App) updateEnterpriseSecurityPolicy(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise security policy update")
-}
-
-func (a *App) listEnterpriseAuditEvents(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise audit log")
-}
-
-func (a *App) exportEnterpriseAuditReport(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise compliance audit export")
-}
-
-func (a *App) listEnterpriseInferenceNodes(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference nodes")
-}
-
-func (a *App) createEnterpriseInferenceNode(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference node creation")
-}
-
-func (a *App) updateEnterpriseInferenceNode(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference node update")
-}
-
-func (a *App) deleteEnterpriseInferenceNode(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference node deletion")
-}
-
-func (a *App) listEnterpriseInferenceQuotas(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference quotas")
-}
-
-func (a *App) upsertEnterpriseInferenceQuota(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference quota update")
-}
-
-func (a *App) deleteEnterpriseInferenceQuota(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference quota deletion")
-}
-
-func (a *App) listEnterpriseInferenceTokens(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference tokens")
-}
-
-func (a *App) createEnterpriseInferenceToken(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference token creation")
-}
-
-func (a *App) revokeEnterpriseInferenceToken(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference token revocation")
-}
-
-func (a *App) listEnterpriseInferenceUsage(c *gin.Context) {
-	a.writeEnterpriseNotImplemented(c, "enterprise shared inference usage")
+	c.JSON(http.StatusOK, toAPIOrganization(updated))
 }

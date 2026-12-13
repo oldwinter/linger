@@ -64,15 +64,30 @@ export function SimpleSettingsReturnBar({
         <span>{t(m.settingsBackToSimple)}</span>
       </button>
       {onboarding ? (
-        <button
-          className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-          data-testid="simple-settings-open-guide"
-          onClick={() => onboarding.openGuide({ mode: "revisit" })}
-          type="button"
-        >
-          <Icon className="text-app-success" icon={SparklesIcon} size={13} />
-          <span>{t(m.settingsEssentialGuide)}</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            data-testid="simple-settings-quick-pair-phone"
+            onClick={() => onboarding.openPhonePairing()}
+            type="button"
+          >
+            <Icon
+              className="text-app-success"
+              icon={SmartPhone01Icon}
+              size={13}
+            />
+            <span>{t(m.settingsQuickPairPhone)}</span>
+          </button>
+          <button
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            data-testid="simple-settings-open-guide"
+            onClick={() => onboarding.openGuide({ mode: "revisit" })}
+            type="button"
+          >
+            <Icon className="text-app-success" icon={SparklesIcon} size={13} />
+            <span>{t(m.settingsEssentialGuide)}</span>
+          </button>
+        </div>
       ) : null}
     </div>
   );
@@ -93,7 +108,7 @@ export function SimpleSettingsEssentialsNav({
 
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     cn(
-      "group flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full",
+      "group flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
       isActive
         ? "bg-accent font-medium text-accent-foreground"
         : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -101,7 +116,7 @@ export function SimpleSettingsEssentialsNav({
 
   return (
     <div
-      className="contents md:flex md:flex-col md:gap-1"
+      className="contents md:flex md:flex-col md:items-stretch md:gap-2"
       data-testid="simple-settings-essentials-nav"
     >
       <p className="hidden px-2 pb-1 text-[11px] font-medium text-muted-foreground md:block">
@@ -130,7 +145,7 @@ export function SimpleSettingsEssentialsNav({
       </NavLink>
       {onboarding ? (
         <button
-          className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
+          className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-testid="simple-settings-nav-guide"
           onClick={() => onboarding.openGuide({ mode: "revisit" })}
           type="button"
@@ -143,10 +158,10 @@ export function SimpleSettingsEssentialsNav({
         </button>
       ) : null}
 
-      <div className="ml-1 border-l border-border pl-1.5 md:mt-2 md:ml-0 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
+      <div className="ml-1 border-l border-border pl-1.5 md:ml-0 md:flex md:flex-col md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
         <button
           aria-expanded={expanded}
-          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:w-full"
+          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           data-testid="simple-settings-toggle-expert"
           onClick={onToggleExpanded}
           type="button"

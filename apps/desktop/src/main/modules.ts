@@ -90,6 +90,7 @@ export interface BusEvents {
     options?: {
       readonly mode?: "first_run" | "revisit";
       readonly step?: 1 | 2;
+      readonly surface?: "guide" | "pair_phone";
     },
   ];
   "quick-panel.shown": [mode: "ask" | "dispatch" | "note"];

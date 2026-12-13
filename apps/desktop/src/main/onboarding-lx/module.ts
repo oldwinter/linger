@@ -8,17 +8,23 @@ import type {
   OnboardingLxGrantedFolder,
   OnboardingLxOpenRequest,
   OnboardingLxPickFolderResult,
+  OnboardingLxQuickPhonePairingState,
   OnboardingLxRadarSnapshot,
   OnboardingLxStatePatch,
 } from "../../shared/onboarding-lx.js";
 import type { GlobalShortcutModule } from "../global-shortcut.js";
 import type { HudIslandModule } from "../hud-island.js";
 import type { LocalServerModule } from "../local-server.js";
+import type { MobileCompanionModule } from "../mobile-companion.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { QuickNoteModule } from "../quick-note.js";
 import type { SetupCommandRunner } from "../setup-sources.js";
 import type { WindowManagerModule } from "../window-manager.js";
 import type { WorkspaceGrantsModule } from "../workspace-grants.js";
+import {
+  idleQuickPhonePairingState,
+  QuickPhonePairingController,
+} from "./quick-phone-pairing.js";
 import {
   initialRadarSnapshot,
   scanLocalEnvironment,
@@ -42,6 +48,7 @@ export interface OnboardingLxModuleOptions {
     deps: RadarDependencies,
   ) => Promise<OnboardingLxRadarSnapshot>;
   readonly resumeCommandRunner?: SetupCommandRunner;
+  readonly quickPairingTimeoutMs?: number;
   readonly now?: () => number;
 }
 
@@ -62,13 +69,20 @@ export class OnboardingLxModule implements Module {
     "WindowManager",
     "WorkspaceGrants",
   ];
-  readonly startAfter = ["GlobalShortcut", "HudIsland", "QuickNote"];
+  readonly startAfter = [
+    "GlobalShortcut",
+    "HudIsland",
+    "QuickNote",
+    "MobileCompanion",
+  ];
+  readonly stopDependsOn = ["MobileCompanion"];
 
   readonly #options: OnboardingLxModuleOptions;
   readonly #store: OnboardingLxStateStore;
   readonly #now: () => number;
   #ctx: ModuleContext | undefined;
   #resume: OnboardingBackgroundResumeController | undefined;
+  #quickPhone: QuickPhonePairingController | undefined;
   #radar: OnboardingLxRadarSnapshot;
   #radarScanInFlight: Promise<void> | undefined;
   #hasScannedRadar = false;
@@ -104,6 +118,20 @@ export class OnboardingLxModule implements Module {
       now: this.#now,
     });
 
+    this.#quickPhone = new QuickPhonePairingController({
+      getCompanion: () =>
+        this.#optional<MobileCompanionModule>("MobileCompanion"),
+      isRelaySupported: () => Boolean(this.#ctx?.config.get().serverUrl),
+      onPaired: (atIso) => {
+        this.#store.markMilestone("phone_paired", atIso);
+      },
+      onChange: () => this.#push(),
+      ...(this.#options.quickPairingTimeoutMs !== undefined
+        ? { timeoutMs: this.#options.quickPairingTimeoutMs }
+        : {}),
+      now: this.#now,
+    });
+
     const push = (): void => this.#push();
     this.#unsubscribe.push(
       ctx.bus.on("local-server.changed", () => {
@@ -116,6 +144,9 @@ export class OnboardingLxModule implements Module {
       }),
       ctx.bus.on("shortcuts.changed", push),
       ctx.bus.on("hud-island.changed", push),
+      ctx.bus.on("mobile-companion.changed", () => {
+        this.#quickPhone?.onCompanionChanged();
+      }),
       ctx.bus.on("grants.changed", () => {
         const grants = ctx.get<WorkspaceGrantsModule>("WorkspaceGrants").list();
         if (grants.length > 0) {
@@ -140,6 +171,15 @@ export class OnboardingLxModule implements Module {
     );
 
     this.#started = true;
+    const existingPhones =
+      this.#optional<MobileCompanionModule>("MobileCompanion")?.state().devices
+        .length ?? 0;
+    if (existingPhones > 0) {
+      this.#store.markMilestone(
+        "phone_paired",
+        new Date(this.#now()).toISOString(),
+      );
+    }
     void this.#resume.resumeIfPending();
     void this.#refreshRadar();
   }
@@ -148,6 +188,7 @@ export class OnboardingLxModule implements Module {
     this.#stopping = true;
     this.#started = false;
     for (const off of this.#unsubscribe.splice(0)) off();
+    await this.#quickPhone?.dispose();
     await this.#resume?.stop();
   }
 
@@ -163,6 +204,7 @@ export class OnboardingLxModule implements Module {
     const request: OnboardingLxOpenRequest = {
       mode: options.mode ?? "revisit",
       ...(options.step ? { step: options.step } : {}),
+      ...(options.surface ? { surface: options.surface } : {}),
     };
     const contents = windows.webContents();
     if (contents && !contents.isDestroyed()) {
@@ -256,6 +298,31 @@ export class OnboardingLxModule implements Module {
     await this.#resume?.cancel();
     this.#push();
     return this.#buildState();
+  }
+
+  async startQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState> {
+    if (!this.#quickPhone) {
+      return idleQuickPhonePairingState(
+        Boolean(this.#ctx?.config.get().serverUrl),
+      );
+    }
+    return this.#quickPhone.start();
+  }
+
+  async stopQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState> {
+    if (!this.#quickPhone) {
+      return idleQuickPhonePairingState(
+        Boolean(this.#ctx?.config.get().serverUrl),
+      );
+    }
+    return this.#quickPhone.stop();
+  }
+
+  getQuickPhonePairingState(): OnboardingLxQuickPhonePairingState {
+    return (
+      this.#quickPhone?.getState() ??
+      idleQuickPhonePairingState(Boolean(this.#ctx?.config.get().serverUrl))
+    );
   }
 
   #optional<T extends Module>(name: string): T | undefined {
@@ -356,6 +423,7 @@ export class OnboardingLxModule implements Module {
       ...(persisted.skippedAt ? { skippedAt: persisted.skippedAt } : {}),
       checklistDismissed: persisted.checklistDismissed === true,
       milestones: persisted.milestones ?? {},
+      quickPhonePairing: this.getQuickPhonePairingState(),
     };
   }
 
