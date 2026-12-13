@@ -16,8 +16,7 @@ import (
 // Agent configuration: it needs no revision and succeeds while the Agent works.
 func (a *App) updateTenantAgentAvatar(c *gin.Context) {
 	var request httpapi.TenantAgentAvatarUpdateRequest
-	if decodeJSON(c, &request) != nil || !agentregistry.ValidAgentAvatarKey(request.AvatarKey) ||
-		(request.AvatarImage != nil && !agentregistry.ValidAgentAvatarImage(*request.AvatarImage)) {
+	if decodeJSON(c, &request) != nil || !agentregistry.ValidAgentAvatarKey(request.AvatarKey) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "avatar_key or avatar_image is invalid")
 		return
 	}
@@ -26,6 +25,8 @@ func (a *App) updateTenantAgentAvatar(c *gin.Context) {
 		c.Param("tenantId"), c.Param("agentId"), request,
 	)
 	switch {
+	case errors.Is(err, agentregistry.ErrAgentAvatarInvalid), errors.Is(err, agentregistry.ErrAgentAvatarImageTooLarge):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "avatar_key or avatar_image is invalid")
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "AGENT_NOT_FOUND", "Agent was not found")
 	case errors.Is(err, collaboration.ErrAgentSponsorRequired):

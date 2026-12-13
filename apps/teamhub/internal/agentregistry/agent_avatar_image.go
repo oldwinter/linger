@@ -13,6 +13,8 @@ import (
 	"io"
 	"math"
 	"strings"
+
+	"golang.org/x/image/webp"
 )
 
 const (
@@ -39,9 +41,10 @@ var (
 )
 
 // NormalizeUploadedAgentAvatarImage validates an uploaded JPEG, PNG, or WebP
-// base64 data URL (up to 5 MiB raw), strips metadata, center-crops and scales
-// PNG/JPEG images to fit within agentAvatarImageMaxLength (128 KiB data URL),
-// and extracts a harmonious dominant primary hex color (without '#') when decoded.
+// base64 data URL (up to 5 MiB raw), rejects polyglot/animated/oversized
+// containers, decodes pixels to strip all EXIF/metadata, center-crops and
+// re-encodes into a bounded static PNG/JPEG data URL (<= 128 KiB), and
+// extracts a harmonious dominant primary hex color (without '#').
 func NormalizeUploadedAgentAvatarImage(value string) (normalized string, dominantHex string, err error) {
 	if value == "" {
 		return "", "", nil
@@ -75,16 +78,6 @@ func NormalizeUploadedAgentAvatarImage(value string) (normalized string, dominan
 		return "", "", ErrAgentAvatarImageTooLarge
 	}
 
-	if expectedFormat == "webp" {
-		if !isValidWebPContainer(raw) {
-			return "", "", ErrAgentAvatarInvalid
-		}
-		if len(value) > agentAvatarImageMaxLength {
-			return "", "", ErrAgentAvatarImageTooLarge
-		}
-		return value, "", nil
-	}
-
 	switch expectedFormat {
 	case "png":
 		if !isSafePNGContainer(raw) {
@@ -94,10 +87,14 @@ func NormalizeUploadedAgentAvatarImage(value string) (normalized string, dominan
 		if !isSafeJPEGContainer(raw) {
 			return "", "", ErrAgentAvatarInvalid
 		}
+	case "webp":
+		if !isSafeStaticWebPContainer(raw) {
+			return "", "", ErrAgentAvatarInvalid
+		}
 	}
 
-	cfg, format, err := image.DecodeConfig(io.LimitReader(bytes.NewReader(raw), AgentAvatarUploadMaxRawBytes))
-	if err != nil || format != expectedFormat {
+	cfg, err := decodeAvatarImageConfig(raw, expectedFormat)
+	if err != nil {
 		return "", "", ErrAgentAvatarInvalid
 	}
 	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > agentAvatarMaxDimension || cfg.Height > agentAvatarMaxDimension {
@@ -107,19 +104,44 @@ func NormalizeUploadedAgentAvatarImage(value string) (normalized string, dominan
 	if pixels > agentAvatarMaxPixels || pixels*avatarColorModelBytesPerPixel(cfg.ColorModel) > agentAvatarMaxRAMBytes {
 		return "", "", ErrAgentAvatarInvalid
 	}
-	decoded, decodedFormat, err := image.Decode(io.LimitReader(bytes.NewReader(raw), AgentAvatarUploadMaxRawBytes))
-	if err != nil || decodedFormat != expectedFormat {
+	decoded, err := decodeAvatarImage(raw, expectedFormat)
+	if err != nil {
 		return "", "", ErrAgentAvatarInvalid
 	}
 
 	cropped := centerCropSquare(decoded)
 	dominantHex = ExtractDominantAvatarColorHex(cropped)
 
-	encoded, ok := encodeBoundedAvatarDataURL(cropped, expectedFormat == "png" && imageHasTransparency(cropped))
+	preserveAlpha := (expectedFormat == "png" || expectedFormat == "webp") && imageHasTransparency(cropped)
+	encoded, ok := encodeBoundedAvatarDataURL(cropped, preserveAlpha)
 	if !ok {
 		return "", "", ErrAgentAvatarImageTooLarge
 	}
 	return encoded, dominantHex, nil
+}
+
+func decodeAvatarImageConfig(raw []byte, expectedFormat string) (image.Config, error) {
+	reader := io.LimitReader(bytes.NewReader(raw), AgentAvatarUploadMaxRawBytes)
+	if expectedFormat == "webp" {
+		return webp.DecodeConfig(reader)
+	}
+	cfg, format, err := image.DecodeConfig(reader)
+	if err != nil || format != expectedFormat {
+		return image.Config{}, ErrAgentAvatarInvalid
+	}
+	return cfg, nil
+}
+
+func decodeAvatarImage(raw []byte, expectedFormat string) (image.Image, error) {
+	reader := io.LimitReader(bytes.NewReader(raw), AgentAvatarUploadMaxRawBytes)
+	if expectedFormat == "webp" {
+		return webp.Decode(reader)
+	}
+	decoded, format, err := image.Decode(reader)
+	if err != nil || format != expectedFormat {
+		return nil, ErrAgentAvatarInvalid
+	}
+	return decoded, nil
 }
 
 // ExtractDominantAvatarColorHex computes a clean, vibrant 6-digit uppercase hex
@@ -191,7 +213,7 @@ func ExtractDominantAvatarColorHex(img image.Image) string {
 	}
 	var chosenR, chosenG, chosenB float64
 	switch {
-	case best >= 0:
+	case best >= 0 && best < len(buckets):
 		chosenR = buckets[best].sumR / buckets[best].weight
 		chosenG = buckets[best].sumG / buckets[best].weight
 		chosenB = buckets[best].sumB / buckets[best].weight
@@ -353,15 +375,75 @@ func flattenAlphaOnWhite(src *image.NRGBA) *image.RGBA {
 	return dst
 }
 
-func isValidWebPContainer(raw []byte) bool {
-	if len(raw) < 12 {
+// isSafeStaticWebPContainer strictly checks RIFF/WEBP chunk boundaries,
+// rejects trailing polyglot bytes, unknown chunks, animated WebP (ANIM/ANMF or
+// VP8X animation flag), and oversized VP8X canvas declarations, and requires a
+// single VP8 or VP8L bitstream chunk.
+func isSafeStaticWebPContainer(raw []byte) bool {
+	if len(raw) < 20 {
 		return false
 	}
 	if !bytes.Equal(raw[:4], webpRIFFSignature) || !bytes.Equal(raw[8:12], webpFormatSignature) {
 		return false
 	}
 	riffLen := uint64(binary.LittleEndian.Uint32(raw[4:8]))
-	return riffLen >= 4 && riffLen+8 <= uint64(len(raw))+1
+	if riffLen < 12 || riffLen+8 != uint64(len(raw)) {
+		return false
+	}
+	pos := 12
+	chunkIdx := 0
+	seenVP8X := false
+	seenImage := false
+	for pos < len(raw) {
+		if len(raw)-pos < 8 {
+			return false
+		}
+		fourCC := string(raw[pos : pos+4])
+		chunkLen := uint64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		bodyStart := pos + 8
+		if chunkLen > uint64(len(raw)-bodyStart) {
+			return false
+		}
+		body := raw[bodyStart : bodyStart+int(chunkLen)]
+		switch fourCC {
+		case "ANIM", "ANMF":
+			return false
+		case "VP8X":
+			if chunkIdx != 0 || seenVP8X || chunkLen != 10 {
+				return false
+			}
+			seenVP8X = true
+			if body[0]&0x02 != 0 {
+				return false
+			}
+			w := uint64(uint32(body[4])|uint32(body[5])<<8|uint32(body[6])<<16) + 1
+			h := uint64(uint32(body[7])|uint32(body[8])<<8|uint32(body[9])<<16) + 1
+			if w > agentAvatarMaxDimension || h > agentAvatarMaxDimension || int64(w)*int64(h) > agentAvatarMaxPixels {
+				return false
+			}
+		case "VP8 ", "VP8L":
+			if seenImage || chunkLen == 0 {
+				return false
+			}
+			seenImage = true
+		case "ALPH", "ICCP", "EXIF", "XMP ":
+			if !seenVP8X {
+				return false
+			}
+		default:
+			return false
+		}
+		next := bodyStart + int(chunkLen)
+		if chunkLen&1 == 1 && next < len(raw) {
+			if raw[next] != 0 {
+				return false
+			}
+			next++
+		}
+		pos = next
+		chunkIdx++
+	}
+	return pos == len(raw) && seenImage
 }
 
 func isSafePNGContainer(data []byte) bool {
@@ -396,10 +478,72 @@ func isSafePNGContainer(data []byte) bool {
 }
 
 func isSafeJPEGContainer(data []byte) bool {
-	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
 		return false
 	}
-	return data[len(data)-2] == 0xFF && data[len(data)-1] == 0xD9
+	pos := 2
+	hasScan := false
+	for pos < len(data) {
+		if data[pos] != 0xFF {
+			return false
+		}
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			return false
+		}
+		tag := data[pos]
+		pos++
+		if tag == 0x00 || tag == 0xD8 {
+			return false
+		}
+		if tag == 0xD9 {
+			return hasScan && pos == len(data)
+		}
+		if tag == 0x01 || (tag >= 0xD0 && tag <= 0xD7) {
+			continue
+		}
+		if len(data)-pos < 2 {
+			return false
+		}
+		segSize := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segSize < 2 || len(data)-pos < segSize {
+			return false
+		}
+		pos += segSize
+		if tag == 0xDA {
+			hasScan = true
+			pos = scanJPEGEntropy(data, pos)
+			if pos < 0 {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func scanJPEGEntropy(data []byte, start int) int {
+	pos := start
+	for pos < len(data) {
+		if data[pos] != 0xFF {
+			pos++
+			continue
+		}
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			return -1
+		}
+		m := data[pos]
+		if m == 0x00 || (m >= 0xD0 && m <= 0xD7) {
+			pos++
+			continue
+		}
+		return pos - 1
+	}
+	return -1
 }
 
 func avatarColorModelBytesPerPixel(cm color.Model) int64 {

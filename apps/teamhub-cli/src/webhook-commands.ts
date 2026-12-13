@@ -280,7 +280,7 @@ const webhookEndpointSchema = {
 };
 
 export const WEBHOOK_SECRET_UI_ONLY_HINT =
-  "hidden — copy from the Webhook card in Linger UI";
+  "hidden — copy from the Webhook card in LingerX UI";
 
 const WEBHOOK_REDACTED_URL_KEYS = [
   "callback_url",
