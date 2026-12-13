@@ -309,4 +309,200 @@ describe("SavingsLedger", () => {
       }),
     ).rejects.toThrow(/symlink/i);
   });
+
+  it("serializes concurrent load() with setDefaultReferenceModel(), record(), and resetMonth()", async () => {
+    const dir = await makeTempDir();
+    const stateFilePath = path.join(dir, "concurrent-savings-ledger.json");
+    const monthTs = Date.UTC(2026, 0, 15, 0, 0, 0); // 2026-01
+    const silentLogger = () =>
+      createJsonLogger({ service: "test", level: "off" });
+    const reloadFromDisk = async () => {
+      const reloaded = createSavingsLedger({
+        stateFilePath,
+        now: () => monthTs,
+        logger: silentLogger(),
+      });
+      await reloaded.load();
+      return reloaded;
+    };
+
+    const ledger = createSavingsLedger({
+      stateFilePath,
+      defaultReferenceModelId: "claude-sonnet-4-5",
+      now: () => monthTs,
+      logger: silentLogger(),
+    });
+
+    // Seed initial state on disk.
+    await ledger.record({
+      taskKind: "interactive_chat",
+      executedOn: "local",
+      inputTokens: 100,
+      outputTokens: 100,
+      timestamp: monthTs,
+    });
+
+    // 1. Concurrent setDefaultReferenceModel() + load() in both invocation orders.
+    for (const targetModel of [
+      "gpt-5",
+      "claude-sonnet-4-5",
+      "gpt-5",
+      "claude-opus-4-5",
+    ]) {
+      await Promise.all([
+        ledger.setDefaultReferenceModel(targetModel),
+        ledger.load(),
+      ]);
+      const diskAfterMutationFirst = await reloadFromDisk();
+      expect(ledger.getSnapshot("2026-01").referenceModelId).toBe(targetModel);
+      expect(
+        diskAfterMutationFirst.getSnapshot("2026-01").referenceModelId,
+      ).toBe(targetModel);
+
+      const nextModel = targetModel === "gpt-5" ? "claude-sonnet-4-5" : "gpt-5";
+      await Promise.all([
+        ledger.load(),
+        ledger.setDefaultReferenceModel(nextModel),
+      ]);
+      const diskAfterLoadFirst = await reloadFromDisk();
+      expect(ledger.getSnapshot("2026-01").referenceModelId).toBe(nextModel);
+      expect(diskAfterLoadFirst.getSnapshot("2026-01").referenceModelId).toBe(
+        nextModel,
+      );
+    }
+
+    // Fresh ledger loading non-default disk model followed concurrently by setting default model.
+    const freshRefLedger = createSavingsLedger({
+      stateFilePath,
+      defaultReferenceModelId: "claude-sonnet-4-5",
+      now: () => monthTs,
+      logger: silentLogger(),
+    });
+    await Promise.all([
+      freshRefLedger.load(),
+      freshRefLedger.setDefaultReferenceModel("claude-sonnet-4-5"),
+    ]);
+    const diskAfterFreshRef = await reloadFromDisk();
+    expect(freshRefLedger.getSnapshot("2026-01").referenceModelId).toBe(
+      "claude-sonnet-4-5",
+    );
+    expect(diskAfterFreshRef.getSnapshot("2026-01").referenceModelId).toBe(
+      "claude-sonnet-4-5",
+    );
+
+    // 2. Concurrent record() + load() in both invocation orders.
+    await ledger.load();
+    let expectedCalls = 1;
+    let expectedTokens = 200;
+    for (let i = 0; i < 4; i += 1) {
+      const [snapA] = await Promise.all([
+        ledger.record({
+          taskKind: "interactive_chat",
+          executedOn: "local",
+          inputTokens: 100,
+          outputTokens: 100,
+          timestamp: monthTs,
+        }),
+        ledger.load(),
+      ]);
+      expectedCalls += 1;
+      expectedTokens += 200;
+      expect(snapA.total_local_calls).toBe(expectedCalls);
+      expect(ledger.getSnapshot("2026-01").total_local_calls).toBe(
+        expectedCalls,
+      );
+      expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(
+        expectedTokens,
+      );
+      const diskA = await reloadFromDisk();
+      expect(diskA.getSnapshot("2026-01").total_local_calls).toBe(
+        expectedCalls,
+      );
+      expect(diskA.getSnapshot("2026-01").total_saved_tokens).toBe(
+        expectedTokens,
+      );
+
+      const [, snapB] = await Promise.all([
+        ledger.load(),
+        ledger.record({
+          taskKind: "interactive_chat",
+          executedOn: "local",
+          inputTokens: 100,
+          outputTokens: 100,
+          timestamp: monthTs,
+        }),
+      ]);
+      expectedCalls += 1;
+      expectedTokens += 200;
+      expect(snapB.total_local_calls).toBe(expectedCalls);
+      expect(ledger.getSnapshot("2026-01").total_local_calls).toBe(
+        expectedCalls,
+      );
+      expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(
+        expectedTokens,
+      );
+      const diskB = await reloadFromDisk();
+      expect(diskB.getSnapshot("2026-01").total_local_calls).toBe(
+        expectedCalls,
+      );
+      expect(diskB.getSnapshot("2026-01").total_saved_tokens).toBe(
+        expectedTokens,
+      );
+    }
+
+    // Fresh ledger running load() concurrently with record() preserves disk history.
+    const freshRecordLedger = createSavingsLedger({
+      stateFilePath,
+      now: () => monthTs,
+      logger: silentLogger(),
+    });
+    const [, freshSnap] = await Promise.all([
+      freshRecordLedger.load(),
+      freshRecordLedger.record({
+        taskKind: "interactive_chat",
+        executedOn: "local",
+        inputTokens: 100,
+        outputTokens: 100,
+        timestamp: monthTs,
+      }),
+    ]);
+    expectedCalls += 1;
+    expectedTokens += 200;
+    expect(freshSnap.total_local_calls).toBe(expectedCalls);
+    expect(freshRecordLedger.getSnapshot("2026-01").total_saved_tokens).toBe(
+      expectedTokens,
+    );
+    const diskAfterFreshRecord = await reloadFromDisk();
+    expect(diskAfterFreshRecord.getSnapshot("2026-01").total_local_calls).toBe(
+      expectedCalls,
+    );
+    expect(diskAfterFreshRecord.getSnapshot("2026-01").total_saved_tokens).toBe(
+      expectedTokens,
+    );
+
+    // 3. Concurrent resetMonth() + load() in both invocation orders.
+    await ledger.load();
+    await Promise.all([ledger.resetMonth("2026-01"), ledger.load()]);
+    expect(ledger.getSnapshot("2026-01").total_local_calls).toBe(0);
+    expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(0);
+    const diskAfterResetFirst = await reloadFromDisk();
+    expect(diskAfterResetFirst.getSnapshot("2026-01").total_local_calls).toBe(
+      0,
+    );
+
+    await ledger.record({
+      taskKind: "interactive_chat",
+      executedOn: "local",
+      inputTokens: 150,
+      outputTokens: 50,
+      timestamp: monthTs,
+    });
+    await Promise.all([ledger.load(), ledger.resetMonth("2026-01")]);
+    expect(ledger.getSnapshot("2026-01").total_local_calls).toBe(0);
+    expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(0);
+    const diskAfterLoadThenReset = await reloadFromDisk();
+    expect(
+      diskAfterLoadThenReset.getSnapshot("2026-01").total_local_calls,
+    ).toBe(0);
+  });
 });
