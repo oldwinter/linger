@@ -7,6 +7,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { checkTearKnownBugCeiling } from "./run-tear-suite.mjs";
+import {
+  checkTaskWikiContextAuthIsolation,
+  checkVoiceMediaLiveKitHardening,
+  checkWindowsSpawnHideWindowParity,
+} from "./security-boundary-ratchet.mjs";
 import { checkSlimPackRuntimeParity } from "./slim-pack-contract-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
@@ -893,6 +899,10 @@ export function runAllAntiRegressionRatchets(
     checkRuntimeStatusEventDbParity(repoRoot, baseline),
     checkDaemonDarwinMallocGuard(repoRoot),
     checkSlimPackRuntimeParity(repoRoot, baseline),
+    checkTearKnownBugCeiling(repoRoot, baseline),
+    checkTaskWikiContextAuthIsolation(repoRoot),
+    checkVoiceMediaLiveKitHardening(repoRoot),
+    checkWindowsSpawnHideWindowParity(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
