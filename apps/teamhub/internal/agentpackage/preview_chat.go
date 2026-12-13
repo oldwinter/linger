@@ -153,10 +153,17 @@ func (r *PreviewChatRunner) RunForCaller(ctx context.Context, callerKey string, 
 	if err != nil {
 		return PreviewChatResult{}, err
 	}
-	parsed, err := ParseAndValidateArchive(archiveBytes, r.limits)
+	if IsEncryptedEnvelope(archiveBytes) {
+		return PreviewChatResult{}, ErrEncryptedPackageNotAllowed
+	}
+	upload, err := ParseAndValidateUpload(archiveBytes, "", r.limits)
 	if err != nil {
 		return PreviewChatResult{}, err
 	}
+	if upload.Bundle != nil || upload.Single == nil {
+		return PreviewChatResult{}, ErrBundlePreviewNotSupported
+	}
+	parsed := *upload.Single
 	if parsed.Blocked {
 		return PreviewChatResult{
 			Blocked:  true,

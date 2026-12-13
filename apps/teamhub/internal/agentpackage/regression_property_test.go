@@ -455,8 +455,8 @@ func TestPropertyZipMagicRatioLimitsAndArchiveSecurity(t *testing.T) {
 	t.Run("paths_and_portable_mcp_urls", func(t *testing.T) {
 		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
-			// Sensitive directory / extension / filename detection.
-			sensDir := rapid.SampledFrom([]string{".git", ".ssh", ".aws", ".gnupg", "credentials", "secrets", "tokens", "vault", "keychain", "mcp-tokens"}).Draw(t, "sensDir")
+			// Sensitive directory / extension / exact credential filename detection.
+			sensDir := rapid.SampledFrom([]string{".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", "keychain", "mcp-tokens"}).Draw(t, "sensDir")
 			if !isSensitiveArchivePath("skills/demo/" + randomASCIICase(t, sensDir, "sd") + "/note.md") {
 				t.Fatalf("isSensitiveArchivePath missed sensitive dir %q", sensDir)
 			}
@@ -464,9 +464,13 @@ func TestPropertyZipMagicRatioLimitsAndArchiveSecurity(t *testing.T) {
 			if !isSensitiveArchivePath("skills/demo/file" + randomASCIICase(t, sensExt, "se")) {
 				t.Fatalf("isSensitiveArchivePath missed sensitive ext %q", sensExt)
 			}
-			sensSub := rapid.SampledFrom(sensitiveArchiveNameSubstrings).Draw(t, "sensSub")
-			if !isSensitiveArchivePath("skills/demo/my_" + randomASCIICase(t, sensSub, "ss") + "_file.txt") {
-				t.Fatalf("isSensitiveArchivePath missed sensitive substring %q", sensSub)
+			sensExact := rapid.SampledFrom([]string{"auth.json", "credentials.json", "id_rsa", "id_ed25519", ".env", ".env.local"}).Draw(t, "sensExact")
+			if !isSensitiveArchivePath("skills/demo/" + randomASCIICase(t, sensExact, "ss")) {
+				t.Fatalf("isSensitiveArchivePath missed sensitive file %q", sensExact)
+			}
+			// Ordinary documentation files mentioning token/secret must not be falsely blocked by path.
+			if isSensitiveArchivePath("skills/demo/references/token-budget.md") || isSensitiveArchivePath("skills/demo/scripts/secret-check.py") {
+				t.Fatalf("isSensitiveArchivePath falsely blocked benign reference/script path")
 			}
 
 			// Disallowed paths outside package layout.

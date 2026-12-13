@@ -1609,6 +1609,17 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Agent management UI or interactive preview workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agent-packages/export-bundle
+    operation_id: exportTenantAgentBundle
+    domain: agent
+    status: mapped
+    tier: A
+    mapped_cli:
+      - agent
+      - package
+      - export
+    server_action: export_agent_package
   - method: GET
     path: /v0/tenants/{tenantId}/agent-templates
     operation_id: listTenantAgentTemplates

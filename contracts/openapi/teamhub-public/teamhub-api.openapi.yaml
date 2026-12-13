@@ -7378,6 +7378,8 @@ paths:
     $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/agentMcpServers'
   /v0/tenants/{tenantId}/agents/{agentId}/export-package:
     $ref: '../paths/teamhub-public-agent-package.yaml#/exportAgentPackage'
+  /v0/tenants/{tenantId}/agent-packages/export-bundle:
+    $ref: '../paths/teamhub-public-agent-package.yaml#/exportAgentBundle'
   /v0/tenants/{tenantId}/agents/import-package:
     $ref: '../paths/teamhub-public-agent-package.yaml#/importAgentPackage'
   /v0/tenants/{tenantId}/agents/package-preview-chat:
