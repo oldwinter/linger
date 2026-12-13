@@ -238,20 +238,40 @@ export function planBundleNativeCommand(
           GIN_MODE: "release",
         },
       };
-    case "migrate":
+    case "migrate": {
+      const legacyBinary = path.join(teamhubDir, exe("migrate"));
+      if (existsSync(legacyBinary)) {
+        return {
+          command: legacyBinary,
+          args: [],
+          cwd: teamhubDir,
+          env: {},
+        };
+      }
       return {
-        command: path.join(teamhubDir, exe("migrate")),
-        args: [],
+        command: path.join(teamhubDir, exe("teamhub")),
+        args: ["migrate"],
         cwd: teamhubDir,
         env: {},
       };
-    case "account":
+    }
+    case "account": {
+      const legacyBinary = path.join(teamhubDir, exe("account"));
+      if (existsSync(legacyBinary)) {
+        return {
+          command: legacyBinary,
+          args: [],
+          cwd: teamhubDir,
+          env: {},
+        };
+      }
       return {
-        command: path.join(teamhubDir, exe("account")),
-        args: [],
+        command: path.join(teamhubDir, exe("teamhub")),
+        args: ["account"],
         cwd: teamhubDir,
         env: {},
       };
+    }
   }
 }
 

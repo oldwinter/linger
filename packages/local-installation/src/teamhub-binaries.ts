@@ -45,6 +45,29 @@ export interface TeamhubBinaries {
   binaries: Record<TeamhubCommand, TeamhubBinary>;
 }
 
+function uniqueManifestBinaries(manifest: TeamhubBinaries): TeamhubBinary[] {
+  const unique: TeamhubBinary[] = [];
+  const byFile = new Map<string, TeamhubBinary>();
+  for (const command of TEAMHUB_COMMANDS) {
+    const binary = manifest.binaries[command];
+    const existing = byFile.get(binary.file);
+    if (existing) {
+      if (
+        existing.bytes !== binary.bytes ||
+        existing.sha256 !== binary.sha256
+      ) {
+        throw new TeamhubBinaryVerificationError(
+          `${binaryFileLabel(binary.file)} has conflicting manifest entries.`,
+        );
+      }
+      continue;
+    }
+    byFile.set(binary.file, binary);
+    unique.push(binary);
+  }
+  return unique;
+}
+
 export function parseTeamhubBinaries(value: unknown): TeamhubBinaries {
   const manifest = value as TeamhubBinaries;
   const hasV1Source =
@@ -52,6 +75,7 @@ export function parseTeamhubBinaries(value: unknown): TeamhubBinaries {
     /^[0-9a-f]{64}$/.test(manifest?.sourceArchiveSha256 ?? "");
   const hasV2Bundle =
     typeof manifest?.artifactId === "string" && manifest.artifactId.length > 0;
+  const seenFiles = new Map<string, { sha256: string; bytes: number }>();
   const valid =
     !!manifest &&
     typeof manifest === "object" &&
@@ -61,14 +85,27 @@ export function parseTeamhubBinaries(value: unknown): TeamhubBinaries {
     !!manifest.binaries &&
     TEAMHUB_COMMANDS.every((command) => {
       const binary = manifest.binaries[command];
-      return (
-        !!binary &&
-        typeof binary.file === "string" &&
-        /^[\w-]+(?:\.exe)?$/.test(binary.file) &&
-        /^[0-9a-f]{64}$/.test(binary.sha256 ?? "") &&
-        Number.isSafeInteger(binary.bytes) &&
-        binary.bytes > 0
-      );
+      if (
+        !binary ||
+        typeof binary.file !== "string" ||
+        !/^[\w-]+(?:\.exe)?$/.test(binary.file) ||
+        !/^[0-9a-f]{64}$/.test(binary.sha256 ?? "") ||
+        !Number.isSafeInteger(binary.bytes) ||
+        binary.bytes <= 0
+      ) {
+        return false;
+      }
+      const existing = seenFiles.get(binary.file);
+      if (existing) {
+        return (
+          existing.sha256 === binary.sha256 && existing.bytes === binary.bytes
+        );
+      }
+      seenFiles.set(binary.file, {
+        sha256: binary.sha256,
+        bytes: binary.bytes,
+      });
+      return true;
     });
   if (!valid) throw new Error("Invalid TeamHub binary manifest.");
   return {
@@ -153,12 +190,12 @@ export async function verifyTeamhubBinaries(
   const nowMs = Date.now();
   const nextStamps: SettledStamps = {};
   let hashed = 0;
+  const uniqueBinaries = uniqueManifestBinaries(manifest);
   // Settle every verification before rejecting so sibling read handles close
   // before callers remove the directory.
   const results = await Promise.allSettled(
-    TEAMHUB_COMMANDS.map(async (command) => {
+    uniqueBinaries.map(async (binary) => {
       signal?.throwIfAborted();
-      const binary = manifest.binaries[command];
       const file = path.join(directory, binary.file);
       const info = await stat(file).catch(() => undefined);
       signal?.throwIfAborted();
@@ -274,10 +311,10 @@ export async function installTeamhubBinaries(
   await mkdir(destination, { recursive: true });
   try {
     const stamps: SettledStamps = {};
+    const uniqueBinaries = uniqueManifestBinaries(manifest);
     // Settle every stream before cleanup so sibling write handles close before rm runs.
     const results = await Promise.allSettled(
-      TEAMHUB_COMMANDS.map(async (command) => {
-        const binary = manifest.binaries[command];
+      uniqueBinaries.map(async (binary) => {
         const stamp = await copyVerifiedBinary(
           path.join(from, binary.file),
           path.join(destination, binary.file),

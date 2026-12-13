@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/livekit/protocol/livekit"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -22,7 +21,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicetranscription"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
-	"google.golang.org/protobuf/proto"
 )
 
 type voiceDrainBenchMetric struct {
@@ -45,22 +43,22 @@ func newBenchmarkVoiceHTTPStack(
 		cfg.Voice.XaiAPIKey = "bench-xai-key"
 	}, withVoiceMedia(media))
 	recorder := newVoiceRecorderRoom(t, env.pool)
-	recorder.handle = func(path string, _ []byte) proto.Message {
+	recorder.handle = func(path string, _ []byte) any {
 		switch {
 		case strings.HasSuffix(path, "/CreateRoom"):
-			return &livekit.Room{}
+			return map[string]any{}
 		case strings.HasSuffix(path, "/ListParticipants"):
-			return &livekit.ListParticipantsResponse{}
+			return map[string]any{}
 		case strings.HasSuffix(path, "/ListDispatch"):
-			return &livekit.ListAgentDispatchResponse{}
+			return map[string]any{}
 		case strings.HasSuffix(path, "/CreateDispatch"):
-			return &livekit.AgentDispatch{}
+			return map[string]any{}
 		case strings.HasSuffix(path, "/RemoveParticipant"):
 			removedPublishers.Add(1)
-			return &livekit.RemoveParticipantResponse{}
+			return map[string]any{}
 		case strings.HasSuffix(path, "/DeleteRoom"):
 			deletedRooms.Add(1)
-			return &livekit.DeleteRoomResponse{}
+			return map[string]any{}
 		default:
 			return nil
 		}
