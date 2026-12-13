@@ -15,6 +15,12 @@ export function validatedComputerToolBundle(
 export function stageComputerToolBundle(
   bundle: string,
   target: string,
+  options?: {
+    cacheDirectory?: string;
+    profile?: "slim" | "offline-full";
+    computerUseOutput?: string;
+    includeCua?: boolean;
+  },
 ): Promise<string[]>;
 export function recordSignedComputerTools(
   bundle: string,

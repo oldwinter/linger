@@ -16,8 +16,8 @@ set -euo pipefail
 #
 # Usage:
 #   ./mobile/scripts/build-android-voice-pack.sh [--variant release|debug] [--abi arm64-v8a|x86_64]
-#       [--base-apk <path>] [--libs-dir <dir>] [--out-dir <dir>] [--uncompressed]
-#       [--gradle-init-script <path>]
+#       [--base-apk <path>] [--libs-dir <dir>] [--out-dir <dir>] [--apk-filename <name.apk>]
+#       [--uncompressed] [--gradle-init-script <path>]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -28,6 +28,7 @@ ABI="arm64-v8a"
 BASE_APK=""
 LIBS_DIR=""
 OUT_DIR=""
+APK_FILENAME_OVERRIDE=""
 UNCOMPRESSED="false"
 GRADLE_INIT_SCRIPT=""
 
@@ -51,6 +52,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --out-dir)
       OUT_DIR="$2"
+      shift 2
+      ;;
+    --apk-filename)
+      APK_FILENAME_OVERRIDE="$2"
       shift 2
       ;;
     --uncompressed)
@@ -260,7 +265,15 @@ PY
 "${ZIPALIGN}" -f -P 16 4 "${TMP_DIR}/split_unsigned.apk" "${TMP_DIR}/split_aligned.apk"
 
 mkdir -p "${OUT_DIR}"
-APK_FILENAME="lingerx-android-voice-pack-${ABI}-v${VERSION_NAME}.apk"
+if [[ -n "${APK_FILENAME_OVERRIDE}" ]]; then
+  if [[ ! "${APK_FILENAME_OVERRIDE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$ || "${APK_FILENAME_OVERRIDE}" == *".."* ]]; then
+    echo "Error: invalid --apk-filename (must be a bare .apk filename): ${APK_FILENAME_OVERRIDE}" >&2
+    exit 2
+  fi
+  APK_FILENAME="${APK_FILENAME_OVERRIDE}"
+else
+  APK_FILENAME="lingerx-android-voice-pack-${ABI}-v${VERSION_NAME}.apk"
+fi
 OUT_APK="${OUT_DIR}/${APK_FILENAME}"
 
 resolve_debug_keystore() {

@@ -1351,16 +1351,17 @@ export class DesktopIpcModule implements Module {
     const agentPackages = this.#agentPackages;
     if (agentPackages) {
       handleMainFrame(IPC.agentPackageSave, (request) => {
-        const req = request as { filename?: unknown; bytes?: unknown } | null;
+        const req = request as { bytes?: unknown; filename?: unknown } | null;
         if (
-          typeof req?.filename !== "string" ||
+          !req ||
+          typeof req !== "object" ||
+          typeof req.filename !== "string" ||
           !(req.bytes instanceof Uint8Array)
-        )
+        ) {
           return { ok: false, code: "INVALID_REQUEST" } as const;
-        return agentPackages.savePackage({
-          filename: req.filename,
-          bytes: req.bytes,
-        });
+        }
+        const { bytes, filename } = req;
+        return agentPackages.savePackage({ bytes, filename });
       });
       handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
         typeof savedPath === "string" && savedPath.trim()
