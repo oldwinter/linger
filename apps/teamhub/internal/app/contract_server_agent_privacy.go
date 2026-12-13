@@ -345,21 +345,58 @@ func (a *App) addAgentPrivacyGlossaryTerm(c *gin.Context) {
 		CaseSensitive: derefBool(req.CaseSensitive),
 		WholeWord:     derefBool(req.WholeWord),
 	}
-	updated := false
+	existingIdx := -1
 	for i := range cfg.Glossary {
 		if cfg.Glossary[i].Term == term {
-			cfg.Glossary[i] = entry
-			updated = true
+			existingIdx = i
 			break
 		}
 	}
-	if !updated {
+	candidateCfg := cfg
+	candidateGlossary := make([]localailab.GlossaryEntry, len(cfg.Glossary))
+	copy(candidateGlossary, cfg.Glossary)
+	if existingIdx >= 0 {
+		candidateGlossary[existingIdx] = entry
+	} else {
 		if len(cfg.Glossary) >= localailab.MaxGlossaryEntries {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Glossary has reached maximum capacity")
 			return
 		}
-		cfg.Glossary = append(cfg.Glossary, entry)
+		candidateGlossary = append(candidateGlossary, entry)
 	}
+	candidateCfg.Glossary = candidateGlossary
+	if _, valErr := validatePrivacyConfigCandidate(candidateCfg); valErr != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Glossary entry is invalid")
+		return
+	}
+	if existingIdx >= 0 && isPrivacyGlossaryDowngrade(cfg.Policy, cfg.Glossary[existingIdx], entry) {
+		existing := cfg.Glossary[existingIdx]
+		params, err := json.Marshal(privacyGlossaryMutateParams{
+			Mode:  "update",
+			Term:  term,
+			Entry: &entry,
+		})
+		if err != nil {
+			a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Failed to encode glossary confirmation payload")
+			return
+		}
+		a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
+			ActionCode:           cliActionCodePrivacyGlossaryMutate,
+			Domain:               "privacy",
+			RiskLevel:            "high",
+			ComputerID:           computer.ComputerID,
+			ExpectedStateVersion: privacyGlossaryFingerprint(cfg.Glossary),
+			Params:               params,
+			FrozenDiff:           buildPrivacyGlossaryDowngradeDiff(existing, entry),
+			TargetSummary:        fmt.Sprintf("Weaken protected glossary term (%s -> %s) on %s", existing.Category, entry.Category, computer.DisplayName),
+			ActionSummary:        fmt.Sprintf("Weaken protected glossary term (%s -> %s)", existing.Category, entry.Category),
+			CommandPreview:       fmt.Sprintf("teamhub privacy glossary add <term> --category %s", entry.Category),
+			RiskFlags:            []string{typedcard.CliActionRiskFlagSecurityDowngrade},
+			OperationID:          derefString(req.OperationId),
+		})
+		return
+	}
+	cfg.Glossary = candidateGlossary
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
 		if errors.Is(err, localailab.ErrInvalidInput) {
@@ -667,13 +704,82 @@ func isPrivacyPolicyDowngrade(before, after localailab.PrivacyPolicyState) bool 
 			return true
 		}
 	}
-	if before.MaxHighRiskBeforeBlock > 0 && after.MaxHighRiskBeforeBlock == 0 {
-		return true
-	}
-	if after.MaxHighRiskBeforeBlock > before.MaxHighRiskBeforeBlock {
+	// MaxHighRiskBeforeBlock == 0 disables the high-risk count threshold (+infinity).
+	// Moving 0 -> N (N > 0) tightens protection; moving N -> 0 or N -> M (M > N) weakens it.
+	if before.MaxHighRiskBeforeBlock > 0 && (after.MaxHighRiskBeforeBlock == 0 || after.MaxHighRiskBeforeBlock > before.MaxHighRiskBeforeBlock) {
 		return true
 	}
 	return false
+}
+
+// isPrivacyGlossaryDowngrade returns true when overwriting an existing glossary
+// entry narrows its match scope (CaseSensitive false->true or WholeWord
+// false->true), drops it out of policy.BlockCategories, or lowers its category
+// risk tier.
+func isPrivacyGlossaryDowngrade(policy localailab.PrivacyPolicyState, before, after localailab.GlossaryEntry) bool {
+	if !before.CaseSensitive && after.CaseSensitive {
+		return true
+	}
+	if !before.WholeWord && after.WholeWord {
+		return true
+	}
+	if privacyCategoryInList(policy.BlockCategories, before.Category) && !privacyCategoryInList(policy.BlockCategories, after.Category) {
+		return true
+	}
+	return privacyGlossaryCategoryRank(after.Category) < privacyGlossaryCategoryRank(before.Category)
+}
+
+func privacyCategoryInList(categories []string, target string) bool {
+	want := strings.ToUpper(strings.TrimSpace(target))
+	if want == "" {
+		return false
+	}
+	for _, cat := range categories {
+		if strings.ToUpper(strings.TrimSpace(cat)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func privacyGlossaryCategoryRank(category string) int {
+	switch strings.ToUpper(strings.TrimSpace(category)) {
+	case "PRIVATE_KEY", "CONTRACT", "SOURCE_CODE":
+		return 3
+	case "API_KEY", "JWT", "BEARER_TOKEN", "SECRET", "CREDIT_CARD", "SSN", "PII":
+		return 2
+	case "EMAIL", "PHONE", "INTERNAL_IP", "PERSON", "COMPANY", "PROJECT_CODE":
+		return 1
+	case "CUSTOM_TERM":
+		return 0
+	default:
+		return 1
+	}
+}
+
+func buildPrivacyGlossaryDowngradeDiff(before, after localailab.GlossaryEntry) []typedcard.CliActionDiffItem {
+	diff := []typedcard.CliActionDiffItem{
+		{Field: "action", After: "downgrade_term"},
+		{Field: "term_hint", Before: maskGlossaryTermForDisplay(before.Term), After: maskGlossaryTermForDisplay(after.Term)},
+	}
+	if !strings.EqualFold(strings.TrimSpace(before.Category), strings.TrimSpace(after.Category)) {
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "category", Before: before.Category, After: after.Category})
+	}
+	if before.CaseSensitive != after.CaseSensitive {
+		diff = append(diff, typedcard.CliActionDiffItem{
+			Field:  "case_sensitive",
+			Before: strconv.FormatBool(before.CaseSensitive),
+			After:  strconv.FormatBool(after.CaseSensitive),
+		})
+	}
+	if before.WholeWord != after.WholeWord {
+		diff = append(diff, typedcard.CliActionDiffItem{
+			Field:  "whole_word",
+			Before: strconv.FormatBool(before.WholeWord),
+			After:  strconv.FormatBool(after.WholeWord),
+		})
+	}
+	return diff
 }
 
 func validatePrivacyConfigCandidate(cfg localailab.PrivacyRouterConfig) (localailab.PrivacyRouterConfig, error) {

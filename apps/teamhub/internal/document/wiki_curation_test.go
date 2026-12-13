@@ -13,11 +13,17 @@ import (
 
 func TestNormalizeWikiPageKey(t *testing.T) {
 	valid := map[string]string{
-		"projects/lingerx":          "projects/lingerx",
-		"/projects/lingerx.md":      "projects/lingerx",
-		"projects/lingerx/index.md": "projects/lingerx",
-		"  topics/memory-graph.MD ": "topics/memory-graph",
-		"sessions/2026-10-20/s1.md": "sessions/2026-10-20/s1",
+		"projects/lingerx":           "projects/lingerx",
+		"/projects/lingerx.md":       "projects/lingerx",
+		"projects/lingerx.md/":       "projects/lingerx",
+		"projects/lingerx/index":     "projects/lingerx",
+		"projects/lingerx/index/":    "projects/lingerx",
+		"projects/lingerx/index.md":  "projects/lingerx",
+		"projects/lingerx/index.md/": "projects/lingerx",
+		"  topics/memory-graph.MD ":  "topics/memory-graph",
+		"Projects/LingerX":           "projects/lingerx",
+		"/Projects/LingerX.MD/":      "projects/lingerx",
+		"sessions/2026-10-20/s1.md":  "sessions/2026-10-20/s1",
 	}
 	for input, want := range valid {
 		got, err := NormalizeWikiPageKey(input)
@@ -29,7 +35,13 @@ func TestNormalizeWikiPageKey(t *testing.T) {
 		"",
 		"   ",
 		"/",
+		"///",
 		".md",
+		"/.md",
+		"///.md",
+		"/.md/",
+		"projects/.md",
+		"projects//lingerx",
 		"../secret",
 		"projects/../secret",
 		"projects\\lingerx",

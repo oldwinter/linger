@@ -269,6 +269,9 @@ func (s *Service) Leaderboard(ctx context.Context, filter LeaderboardFilter) (Le
 // Recommendations computes "Copy My Config" median peer settings, percentile
 // standing, and hardware badges for a given GPU model and memory tier.
 func (s *Service) Recommendations(ctx context.Context, query RecommendationQuery) (RecommendationResponse, error) {
+	if err := ValidateRecommendationQuery(query); err != nil {
+		return RecommendationResponse{}, err
+	}
 	gpuModel := cleanLabel(query.GPUModel)
 	if gpuModel == "" && query.HardwareClass == "" {
 		return RecommendationResponse{}, &ValidationError{
@@ -375,6 +378,82 @@ func (s *Service) Recommendations(ctx context.Context, query RecommendationQuery
 	return resp, nil
 }
 
+// ValidateRecommendationQuery enforces finite non-negative bounds on optional
+// user metrics and hardware parameters supplied to recommendation queries.
+func ValidateRecommendationQuery(query RecommendationQuery) error {
+	if len(strings.TrimSpace(query.GPUModel)) > 256 {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "gpu_model",
+			Message: "gpu_model exceeds maximum length",
+		}
+	}
+	if len(strings.TrimSpace(query.ModelID)) > 256 {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "model_id",
+			Message: "model_id exceeds maximum length",
+		}
+	}
+	if query.MemoryGB > 4096 {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "memory_gb",
+			Message: "memory_gb must be between 0 and 4096",
+		}
+	}
+	if query.UserDecodeTokS != nil && !isFiniteInRange(*query.UserDecodeTokS, 0, maxTokPerSecond) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "decode_tok_s",
+			Message: "decode_tok_s must be finite and within 0..100000",
+		}
+	}
+	if query.UserToksPerWatt != nil && !isFiniteInRange(*query.UserToksPerWatt, 0, maxToksPerWatt) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "tok_s_per_watt",
+			Message: "tok_s_per_watt must be finite and within 0..500",
+		}
+	}
+	if query.UserBandwidthEffPct != nil && !isFiniteInRange(*query.UserBandwidthEffPct, 0, 100) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "bandwidth_efficiency_pct",
+			Message: "bandwidth_efficiency_pct must be finite and within 0..100",
+		}
+	}
+	if query.UserStabilityScore != nil && !isFiniteInRange(*query.UserStabilityScore, 0, 100) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "stability_score",
+			Message: "stability_score must be finite and within 0..100",
+		}
+	}
+	if query.UserJSONSchemaPct != nil && !isFiniteInRange(*query.UserJSONSchemaPct, 0, 100) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "json_schema_compliance_pct",
+			Message: "json_schema_compliance_pct must be finite and within 0..100",
+		}
+	}
+	if query.UserToolFidelityPct != nil && !isFiniteInRange(*query.UserToolFidelityPct, 0, 100) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "tool_call_fidelity_pct",
+			Message: "tool_call_fidelity_pct must be finite and within 0..100",
+		}
+	}
+	if query.UserAgentCompositeScore != nil && !isFiniteInRange(*query.UserAgentCompositeScore, 0, 100) {
+		return &ValidationError{
+			Code:    ErrorCodeValidationFailed,
+			Field:   "agent_composite_score",
+			Message: "agent_composite_score must be finite and within 0..100",
+		}
+	}
+	return nil
+}
+
 // ValidateSubmissionInput enforces opt-in consent, strict PII absence, valid
 // numeric bounds, and optional digest verification.
 func ValidateSubmissionInput(input SubmissionInput) error {
@@ -401,7 +480,7 @@ func ValidateSubmissionInput(input SubmissionInput) error {
 		{"platform", input.Platform, false},
 		{"arch", input.Arch, false},
 		{"bottleneck_kind", input.BottleneckKind, false},
-		{"schema_version", input.SchemaVersion, false},
+		{"schema_version", input.SchemaVersion, true},
 	}
 
 	for _, f := range stringFields {
@@ -550,7 +629,7 @@ func ValidateSubmissionInput(input SubmissionInput) error {
 				Message: "integrity_digest must be a valid sha256 or hmac-sha256 hex digest",
 			}
 		}
-		if strings.HasPrefix(digest, "sha256:") && strings.TrimSpace(input.SchemaVersion) != "" {
+		if strings.HasPrefix(digest, "sha256:") {
 			expected := computeCanonicalSHA256Digest(input)
 			if digest != expected {
 				return &ValidationError{

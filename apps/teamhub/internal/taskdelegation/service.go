@@ -364,18 +364,30 @@ func startForAgentWithOptionsInTx(
 	if err != nil {
 		return "", nil, err
 	}
-	effectiveRequirement, mountedWikiPages, err := MountPersonalWikiContextInTx(
-		ctx,
-		queries,
-		authorization.TenantID,
-		sponsor.ID,
-		wikiContext,
-		name,
-		requirement,
-		inheritedTaint.Tainted,
-	)
-	if err != nil {
-		return "", nil, err
+	effectiveRequirement := requirement
+	var mountedWikiPages []string
+	if wikiContext != "" {
+		wikiOwnerActorID, allowWikiMount, wikiErr := resolvePersonalWikiMountAccessInTx(
+			ctx, queries, authorization, sponsor.ID, inheritedTaint.Tainted,
+		)
+		if wikiErr != nil {
+			return "", nil, wikiErr
+		}
+		if allowWikiMount {
+			effectiveRequirement, mountedWikiPages, err = MountPersonalWikiContextInTx(
+				ctx,
+				queries,
+				authorization.TenantID,
+				wikiOwnerActorID,
+				wikiContext,
+				name,
+				requirement,
+				false,
+			)
+			if err != nil {
+				return "", nil, err
+			}
+		}
 	}
 	created, err := typedcard.CreateDelegatedTaskInTx(ctx, tx, queries, typedcard.DelegatedTaskInput{
 		TenantID:                authorization.TenantID,
@@ -386,7 +398,8 @@ func startForAgentWithOptionsInTx(
 		CoordinatorManagementID: authorization.AgentID,
 		Sponsor:                 sponsor,
 		Name:                    name,
-		Requirement:             effectiveRequirement,
+		Requirement:             requirement,
+		ExecutionRequirement:    effectiveRequirement,
 		SelectedSkills:          selectedSkills,
 		ThinkingEffort:          thinkingEffort,
 		SourceKey:               sourceKey,
@@ -420,6 +433,40 @@ func startForAgentWithOptionsInTx(
 		}
 	}
 	return created.TaskID, mountedWikiPages, nil
+}
+
+func resolvePersonalWikiMountAccessInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authorization agentauth.Authorization,
+	sponsorActorID string,
+	tainted bool,
+) (string, bool, error) {
+	if authorization.Principal == nil {
+		return "", false, fmt.Errorf("%w: Personal Wiki context mounting requires a bound Human owner", ErrForbidden)
+	}
+	wikiOwnerActorID := strings.TrimSpace(authorization.UserArtifactOwnerActorID)
+	if wikiOwnerActorID == "" || wikiOwnerActorID != strings.TrimSpace(sponsorActorID) {
+		return "", false, fmt.Errorf("%w: Personal Wiki context mounting requires an Agent bound to its Sponsor's Personal Wiki", ErrForbidden)
+	}
+	if tainted {
+		return "", false, nil
+	}
+	// Never mount Sponsor Personal Wiki excerpts from a shared multi-human Room
+	// where other Humans participate and observe Task callbacks.
+	humanMembers, err := queries.ListActiveHumanRoomMemberIDs(ctx, store.ListActiveHumanRoomMemberIDsParams{
+		RoomID:   authorization.RoomID,
+		TenantID: authorization.TenantID,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	for _, memberActorID := range humanMembers {
+		if memberActorID != wikiOwnerActorID {
+			return "", false, nil
+		}
+	}
+	return wikiOwnerActorID, true, nil
 }
 
 func resolveExternalTaintInTx(
