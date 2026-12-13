@@ -22,7 +22,7 @@ export function redactSensitiveText(value: string): string {
       REDACTED,
     )
     .replace(
-      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+      /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
       REDACTED,
     )
     .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, REDACTED)
