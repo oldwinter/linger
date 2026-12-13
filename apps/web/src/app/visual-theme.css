@@ -29,7 +29,6 @@
   --town-sidebar-muted: 70 15% 92%;
   --town-sidebar-border: 72 10% 90%;
   --town-highlight: 207 95% 40%;
-  --town-button-accent: 208 54% 35%;
   --town-comment-amber: 45 93% 47%;
   --town-send: 221 97% 53%;
   --town-send-hover: 225 84% 49%;
@@ -61,7 +60,6 @@
   /* Same as the Message list row hover (muted at 70%). */
   --app-hover: hsl(var(--town-muted) / 0.7);
   --app-selected: hsl(var(--town-muted));
-  --app-selected-strong: hsl(var(--town-primary));
   --app-action: hsl(var(--town-primary));
   --app-action-hover: hsl(var(--town-primary) / 0.9);
   --app-action-active: hsl(var(--town-border-heavy));
@@ -93,7 +91,6 @@
   --app-danger-border-hover: hsl(var(--town-destructive));
   --app-overlay: hsl(var(--town-background) / 0.2);
   --app-field-surface: hsl(var(--town-card));
-  --app-field-hover: hsl(var(--town-card));
   --app-field-border: hsl(var(--town-input));
   --app-field-border-hover: hsl(var(--town-input-hover));
   --app-field-focus: hsl(var(--town-foreground));
@@ -108,7 +105,6 @@
   --app-status-success-surface: hsl(var(--town-success) / 0.1);
   --app-status-success-border: hsl(var(--town-success) / 0.3);
   --app-status-success-text: hsl(var(--town-success));
-  --app-status-busy-text: hsl(var(--town-warning));
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.08);
   --app-status-danger-border: hsl(var(--town-destructive) / 0.3);
   --app-status-danger-text: hsl(var(--town-destructive));
@@ -120,16 +116,9 @@
   --app-mention-surface: hsl(var(--town-info) / 0.12);
   --app-mention-hover: hsl(var(--town-info) / 0.2);
   --app-mention-text: hsl(var(--town-info));
-  --app-column-surface: hsl(var(--town-muted));
-  --app-column-border: hsl(var(--town-border));
   --app-progress-track: hsl(var(--town-border));
   --app-progress-fill: hsl(var(--town-primary));
-  --app-floating-shadow-color: rgba(0, 0, 0, 0.06);
-  --app-modal-shadow-color: rgba(0, 0, 0, 0.07);
-  --app-nav-selected-shadow-color: hsl(var(--town-border));
   --app-work-surface: hsl(var(--town-card));
-  --message-hover-shadow-color: rgba(0, 0, 0, 0.04);
-  --composer-line: hsl(var(--town-border));
   --composer-surface: hsl(var(--town-card));
   --composer-action-surface: hsl(var(--town-secondary));
   --composer-action-hover: hsl(var(--town-primary) / 0.09);
@@ -178,21 +167,12 @@
     transparent
   );
   --composer-attachment-universal-text: #4e9ba2;
-  --composer-shadow-color: rgba(0, 0, 0, 0.06);
-  --composer-shadow-focus-color: rgba(0, 0, 0, 0.07);
   --app-scrollbar: hsl(var(--town-muted-foreground) / 0.4);
   /* Meeting calendar heatmap steps (0 = empty, 3 = busiest below full ink). */
   --app-heat-0: #f1f0ec;
   --app-heat-1: #dedcd1;
   --app-heat-2: #b5b3a5;
   --app-heat-3: #7d7b6e;
-  /* Wiki entity avatar and badge hues. */
-  --app-wiki-hue-0: #1c509c;
-  --app-wiki-hue-1: #9c731c;
-  --app-wiki-hue-2: #4a1c9c;
-  --app-wiki-hue-3: #1c9c2f;
-  --app-wiki-hue-4: #9c2a1c;
-  --app-wiki-hue-5: #5e9c1c;
   /* System Monitor semantic telemetry roles from the Town palette. */
   --telemetry-pinned: #509578;
   --telemetry-weights: #4e9ba2;
@@ -279,7 +259,6 @@
   --town-sidebar-muted: 225 11.8% 13.33%;
   --town-sidebar-border: 226.7 10.8% 16.27%;
   --town-highlight: 212.5 100% 83.33%;
-  --town-button-accent: 214.2 100% 76.27%;
   --town-comment-amber: 36.5 87.7% 68.04%;
   --town-send: 0 100% 69.41%;
   --town-send-hover: 0 100% 75.1%;
@@ -326,12 +305,7 @@
   --app-card-feedback-border: hsl(var(--town-destructive) / 0.35);
   --app-mention-surface: hsl(var(--town-info) / 0.12);
   --app-mention-hover: hsl(var(--town-info) / 0.18);
-  --app-floating-shadow-color: rgba(0, 0, 0, 0.4);
-  --app-modal-shadow-color: rgba(0, 0, 0, 0.5);
-  --message-hover-shadow-color: rgba(0, 0, 0, 0.3);
   --composer-action-hover: hsl(var(--town-foreground) / 0.12);
-  --composer-shadow-color: rgba(0, 0, 0, 0.4);
-  --composer-shadow-focus-color: rgba(0, 0, 0, 0.5);
   --composer-attachment-pdf-surface: color-mix(
     in srgb,
     #ea764f 20%,
@@ -379,12 +353,6 @@
   --app-heat-1: #393c46;
   --app-heat-2: #636876;
   --app-heat-3: #a6aab4;
-  --app-wiki-hue-0: #699ee8;
-  --app-wiki-hue-1: #dca84c;
-  --app-wiki-hue-2: #a380ea;
-  --app-wiki-hue-3: #5ec76d;
-  --app-wiki-hue-4: #e67668;
-  --app-wiki-hue-5: #95cc58;
   --town-sun-700: #f29472;
   --town-lichen-700: #bec95f;
   --town-rain-700: #7fc9d0;

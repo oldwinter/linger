@@ -859,7 +859,7 @@ describe("Room Chat replied Run", () => {
       createdAt: "2026-07-23T09:12:00Z",
       message: raw,
     });
-    const dialog = screen.getByRole("dialog", { name: "New issue" });
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
     expect(within(dialog).getByLabelText("Title")).toHaveValue(raw);
     expect(within(dialog).getByLabelText("Description")).toHaveValue(
       description,
