@@ -69,7 +69,10 @@ var (
 	ErrOrgCloudOverrideDisallowed = errors.New("cloud override is prohibited by organization policy")
 )
 
-var zeroLengthProbes = []string{"", "a", "1", "a1 ", "\n", "a\nb"}
+var (
+	zeroLengthProbes = []string{"", "a", "1", "a1 ", "\n", "a\nb"}
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+)
 
 // OrgPolicyLockedError carries structured details when a local policy or
 // decision action violates an organization security floor.
@@ -1215,14 +1218,8 @@ func isPrivateLANAddr(addr netip.Addr) bool {
 	if addr.IsPrivate() {
 		return true
 	}
-	if addr.Is4() {
-		b := addr.As4()
-		// RFC 6598 / Tailscale CGNAT space (100.64.0.0/10).
-		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
-			return true
-		}
-	}
-	return false
+	// RFC 6598 / Tailscale CGNAT space (100.64.0.0/10).
+	return addr.Is4() && cgnatPrefix.Contains(addr)
 }
 
 type countingReadCloser struct {
