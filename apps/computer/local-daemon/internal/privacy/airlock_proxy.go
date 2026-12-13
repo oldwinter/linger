@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1052,8 +1053,10 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 		if !ok || raw == "" {
 			return
 		}
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
 		var parsed any
-		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		if err := dec.Decode(&parsed); err != nil {
 			addMapKey(m, key)
 			return
 		}
@@ -1130,6 +1133,13 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 				walkContent(m, "input")
 			}
 		}
+		if metaVal, hasMeta := m["metadata"]; hasMeta {
+			if _, ok := metaVal.(string); ok {
+				addMapKey(m, "metadata")
+			} else {
+				collectAllStrings(metaVal, &slots)
+			}
+		}
 	}
 
 	walkContentSlice = func(items []any) {
@@ -1157,6 +1167,14 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			walkContentObject(val)
 		case []any:
 			walkContentSlice(val)
+		}
+	}
+
+	if metaVal, hasMeta := doc["metadata"]; hasMeta {
+		if _, ok := metaVal.(string); ok {
+			addMapKey(doc, "metadata")
+		} else {
+			collectAllStrings(metaVal, &slots)
 		}
 	}
 
@@ -1196,6 +1214,14 @@ func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 				set:              func(v string) { m[key] = v },
 				jsonStringEscape: jsonEscape,
 			})
+		}
+	}
+
+	if metaVal, hasMeta := doc["metadata"]; hasMeta {
+		if _, ok := metaVal.(string); ok {
+			addMapKey(doc, "metadata", false)
+		} else {
+			collectAllStrings(metaVal, &slots)
 		}
 	}
 
@@ -1276,16 +1302,49 @@ func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
 func collectAllStrings(v any, slots *[]textSlot) {
 	switch typed := v.(type) {
 	case map[string]any:
-		for k, val := range typed {
-			key := k
+		keys := make([]string, 0, len(typed))
+		for k := range typed {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, origKey := range keys {
+			currentKey := origKey
+			val := typed[origKey]
 			if _, ok := val.(string); ok {
 				*slots = append(*slots, textSlot{
-					get: func() string { return typed[key].(string) },
-					set: func(nv string) { typed[key] = nv },
+					get: func() string {
+						s, _ := typed[currentKey].(string)
+						return s
+					},
+					set: func(nv string) {
+						typed[currentKey] = nv
+					},
 				})
 			} else {
 				collectAllStrings(val, slots)
 			}
+			*slots = append(*slots, textSlot{
+				get: func() string { return currentKey },
+				set: func(nv string) {
+					if nv == currentKey {
+						return
+					}
+					entryVal := typed[currentKey]
+					delete(typed, currentKey)
+					targetKey := nv
+					if _, exists := typed[targetKey]; exists {
+						for suffix := 2; ; suffix++ {
+							candidate := fmt.Sprintf("%s_%d", nv, suffix)
+							if _, taken := typed[candidate]; !taken {
+								targetKey = candidate
+								break
+							}
+						}
+					}
+					typed[targetKey] = entryVal
+					currentKey = targetKey
+				},
+			})
 		}
 	case []any:
 		for i, item := range typed {

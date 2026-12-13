@@ -349,8 +349,8 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	if ok, reason := permission.ValidateReadOnlyGit(args); !ok {
 		return errors.New(reason)
 	}
-	// Enforce WorkspaceGrant confinement on -C directories and any pathspec or
-	// path-like positional arguments.
+	// Enforce WorkspaceGrant confinement on -C directories, file-reading flags,
+	// flag-embedded paths, and any pathspec or path-like positional arguments.
 	afterDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -368,9 +368,27 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			}
 			continue
 		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if reason := permission.CheckBannedReadOnlyGitFlag(arg); reason != "" {
+				return errors.New(reason)
+			}
+			if _, eqVal, hasEq := strings.Cut(arg, "="); hasEq && looksLikeExternalPath(eqVal) {
+				if _, err := ConfinePath(resolvedRoot, eqVal); err != nil {
+					return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+				}
+			}
+			continue
+		}
 		if afterDoubleDash || looksLikeExternalPath(arg) {
 			if _, err := ConfinePath(resolvedRoot, arg); err != nil {
 				return fmt.Errorf("git path argument %q rejected: %w", arg, err)
+			}
+		}
+		if _, pathPart, ok := strings.Cut(arg, ":"); ok && pathPart != "" {
+			if looksLikeExternalPath(pathPart) || permission.IsProtectedWorkspacePath(pathPart) {
+				if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
+					return fmt.Errorf("git object path %q rejected: %w", arg, err)
+				}
 			}
 		}
 	}

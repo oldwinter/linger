@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -606,4 +607,338 @@ func TestSSERehydratorNilVaultSafetyRefusalDoneAndBufferCaps(t *testing.T) {
 			t.Fatalf("spilled response length = %d, want 2560", dst.Body.Len())
 		}
 	})
+}
+
+func TestAirlockStrictModeBlocksSecretsInJSONObjectKeysAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	pemKey := testFakePEMKey()
+	awsKey := testFakeAWSKey()
+	strictCfg := DefaultPolicyConfig()
+	strictCfg.Mode = PolicyModeStrict
+	strictCfg.BlockCategories = []EntityCategory{CategoryPrivateKey, CategoryAPIKey}
+
+	keyArgsJSON, err := json.Marshal(map[string]any{
+		pemKey: 1,
+		awsKey: true,
+	})
+	if err != nil {
+		t.Fatalf("marshal keyArgsJSON: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		endpoint string
+		body     map[string]any
+	}{
+		{
+			name:     "anthropic tool_use.input JSON object keys with non-string values",
+			endpoint: "/v1/messages",
+			body: map[string]any{
+				"model": "claude-sonnet-4-5",
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"content": []map[string]any{
+							{
+								"type": "tool_use",
+								"id":   "toolu_1",
+								"name": "probe",
+								"input": map[string]any{
+									pemKey: 1,
+									awsKey: true,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:     "anthropic top-level metadata key and value",
+			endpoint: "/v1/messages",
+			body: map[string]any{
+				"model": "claude-sonnet-4-5",
+				"metadata": map[string]any{
+					"user_id": awsKey,
+					pemKey:    "tag",
+				},
+				"messages": []map[string]any{
+					{"role": "user", "content": "Hello"},
+				},
+			},
+		},
+		{
+			name:     "openai chat legacy function_call.arguments JSON object keys",
+			endpoint: "/v1/chat/completions",
+			body: map[string]any{
+				"model": "gpt-5",
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"function_call": map[string]any{
+							"name":      "probe",
+							"arguments": string(keyArgsJSON),
+						},
+					},
+				},
+			},
+		},
+		{
+			name:     "openai chat unicode-escaped key in function_call.arguments",
+			endpoint: "/v1/chat/completions",
+			body: map[string]any{
+				"model": "gpt-5",
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"function_call": map[string]any{
+							"name":      "probe",
+							"arguments": `{"\u0041KIA0000TESTFAKE9999":1}`,
+						},
+					},
+				},
+			},
+		},
+		{
+			name:     "openai chat tool_calls[].function.arguments JSON object keys",
+			endpoint: "/v1/chat/completions",
+			body: map[string]any{
+				"model": "gpt-5",
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"tool_calls": []map[string]any{
+							{
+								"id":   "call_1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "probe",
+									"arguments": string(keyArgsJSON),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:     "openai chat top-level metadata key and value",
+			endpoint: "/v1/chat/completions",
+			body: map[string]any{
+				"model": "gpt-5",
+				"metadata": map[string]any{
+					awsKey:  "v1",
+					"trace": pemKey,
+				},
+				"messages": []map[string]any{
+					{"role": "user", "content": "Hello"},
+				},
+			},
+		},
+		{
+			name:     "openai responses input[].arguments JSON object keys",
+			endpoint: "/v1/responses",
+			body: map[string]any{
+				"model": "gpt-5",
+				"input": []map[string]any{
+					{
+						"type":      "function_call",
+						"call_id":   "call_1",
+						"name":      "probe",
+						"arguments": string(keyArgsJSON),
+					},
+				},
+			},
+		},
+		{
+			name:     "openai responses top-level metadata key and value",
+			endpoint: "/v1/responses",
+			body: map[string]any{
+				"model": "gpt-5",
+				"input": "Hello",
+				"metadata": map[string]any{
+					pemKey:  "meta",
+					"owner": awsKey,
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstreamCalls := 0
+			handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls++
+				w.WriteHeader(http.StatusOK)
+			}), AirlockConfig{
+				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:   NewPolicyEngine(strictCfg),
+				Vault:    NewVault(VaultConfig{}),
+				Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			})
+
+			raw, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.endpoint, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if upstreamCalls != 0 {
+				t.Fatalf("upstream called %d times, want 0", upstreamCalls)
+			}
+			if rec.Header().Get(HeaderAirlockAction) != string(ActionBlock) {
+				t.Fatalf("action header = %q, want block", rec.Header().Get(HeaderAirlockAction))
+			}
+		})
+	}
+}
+
+func TestAirlockStandardModePseudonymizesJSONKeysAndMetadataWithoutLeak(t *testing.T) {
+	t.Parallel()
+
+	pemKey := testFakePEMKey()
+	awsKey := testFakeAWSKey()
+
+	// Both key and value in the same JSON object entry carry secrets, testing
+	// pointer-indirected key renaming without nil-interface panics or secret resurrection.
+	dualSecretArgs, err := json.Marshal(map[string]any{
+		awsKey: pemKey,
+		"nested": map[string]any{
+			pemKey: awsKey,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal dualSecretArgs: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		endpoint string
+		body     map[string]any
+		respJSON string
+	}{
+		{
+			name:     "anthropic tool_use.input and metadata key+value pseudonymization",
+			endpoint: "/v1/messages",
+			body: map[string]any{
+				"model": "claude-sonnet-4-5",
+				"metadata": map[string]any{
+					awsKey: pemKey,
+				},
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"content": []map[string]any{
+							{
+								"type": "tool_use",
+								"id":   "toolu_1",
+								"name": "probe",
+								"input": map[string]any{
+									awsKey: pemKey,
+									pemKey: 42,
+								},
+							},
+						},
+					},
+				},
+			},
+			respJSON: `{"content":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:     "openai chat tool_calls arguments and metadata key+value pseudonymization",
+			endpoint: "/v1/chat/completions",
+			body: map[string]any{
+				"model": "gpt-5",
+				"metadata": map[string]any{
+					pemKey: awsKey,
+				},
+				"messages": []map[string]any{
+					{
+						"role": "assistant",
+						"tool_calls": []map[string]any{
+							{
+								"id":   "call_1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "probe",
+									"arguments": string(dualSecretArgs),
+								},
+							},
+						},
+					},
+				},
+			},
+			respJSON: `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`,
+		},
+		{
+			name:     "openai responses arguments and metadata key+value pseudonymization",
+			endpoint: "/v1/responses",
+			body: map[string]any{
+				"model": "gpt-5",
+				"metadata": map[string]any{
+					awsKey: pemKey,
+				},
+				"input": []map[string]any{
+					{
+						"type":      "function_call",
+						"call_id":   "call_1",
+						"name":      "probe",
+						"arguments": string(dualSecretArgs),
+					},
+				},
+			},
+			respJSON: `{"output_text":"ok"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var upstreamBody []byte
+			handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamBody, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.respJSON)
+			}), AirlockConfig{
+				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+				Vault:    NewVault(VaultConfig{}),
+				Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				DecisionResolver: func(_ context.Context, _ string, _ PolicyDecision) DecisionChoice {
+					return DecisionPseudonymizeAndSend
+				},
+			})
+
+			raw, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.endpoint, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get(HeaderAirlockAction) != string(ActionPseudonymize) {
+				t.Fatalf("action header = %q, want pseudonymize", rec.Header().Get(HeaderAirlockAction))
+			}
+			if !json.Valid(upstreamBody) {
+				t.Fatalf("forwarded body is not valid JSON: %s", string(upstreamBody))
+			}
+			fwd := string(upstreamBody)
+			if strings.Contains(fwd, awsKey) || strings.Contains(fwd, "TESTKEYMATERIAL0123456789ABCDEF") || strings.Contains(fwd, "BEGIN RSA") {
+				t.Fatalf("raw secret leaked upstream in standard mode: %s", fwd)
+			}
+		})
+	}
 }
