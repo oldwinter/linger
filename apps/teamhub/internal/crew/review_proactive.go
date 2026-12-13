@@ -221,6 +221,12 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
+	proToken, err := queries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
 	diagInput := DiagnosisInput{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
@@ -270,6 +276,10 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		reason := "CREW_SUGGESTION_STALE"
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged, ReasonCode: &reason}, nil
 	}
+	if liveOwner.LastProactiveCheckedAt.Valid && !proToken.AllocatedAt.Time.After(liveOwner.LastProactiveCheckedAt.Time) {
+		reason := "CREW_SUGGESTION_STALE"
+		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged, ReasonCode: &reason}, nil
+	}
 	liveSugs, err := listOwnerSuggestions(ctx, txQueries, tenantID, ownerActorID)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
@@ -288,7 +298,10 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}
 
 	if err := txQueries.RecordCrewProactiveCheck(ctx, store.RecordCrewProactiveCheckParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID, EvidenceFingerprint: evidence.EvidenceFingerprint,
+		TenantID:            tenantID,
+		OwnerActorID:        ownerActorID,
+		EvidenceFingerprint: evidence.EvidenceFingerprint,
+		CheckedAt:           proToken.AllocatedAt,
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}

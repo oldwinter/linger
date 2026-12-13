@@ -32,7 +32,7 @@ FOR SHARE;
 -- name: BumpCrewOwnerStateVersion :one
 UPDATE public.crew_owner_states
 SET state_version = state_version + 1,
-    updated_at = clock_timestamp()
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
@@ -45,7 +45,7 @@ SET proactive_enabled = sqlc.arg(proactive_enabled)::boolean,
     snoozed_until = sqlc.narg(snoozed_until)::timestamptz,
     preferred_templates = sqlc.arg(preferred_templates)::text[],
     declined_matter_keys = sqlc.arg(declined_matter_keys)::text[],
-    updated_at = clock_timestamp()
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
@@ -55,8 +55,8 @@ RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_u
 -- name: RecordCrewProactiveCheck :exec
 UPDATE public.crew_owner_states
 SET last_evaluated_evidence_fingerprint = sqlc.arg(evidence_fingerprint)::text,
-    last_proactive_checked_at = clock_timestamp(),
-    updated_at = clock_timestamp()
+    last_proactive_checked_at = sqlc.arg(checked_at)::timestamptz,
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
 
@@ -537,7 +537,25 @@ ORDER BY created_at DESC, id DESC
 LIMIT 20;
 
 -- name: AllocateCrewDiagnosisToken :one
-SELECT txid_current()::bigint AS token;
+UPDATE public.crew_owner_states
+SET updated_at = greatest(
+    clock_timestamp(),
+    updated_at + interval '1 microsecond',
+    coalesce(last_proactive_checked_at + interval '1 microsecond', updated_at + interval '1 microsecond')
+)
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+RETURNING updated_at AS allocated_at,
+          (extract(epoch FROM updated_at) * 1000000)::bigint AS token;
+
+-- name: ListUntokenizedManualSuggestionIDs :many
+SELECT id
+FROM public.crew_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND origin <> 'proactive'
+  AND base_crew_version = sqlc.arg(base_crew_version)::bigint
+  AND NOT (payload_json ? 'diagnosis_request_token');
 
 -- name: GetMaxCommittedManualDiagnosisToken :one
 SELECT coalesce(

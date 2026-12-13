@@ -12,20 +12,39 @@ import (
 )
 
 const allocateCrewDiagnosisToken = `-- name: AllocateCrewDiagnosisToken :one
-SELECT txid_current()::bigint AS token
+UPDATE public.crew_owner_states
+SET updated_at = greatest(
+    clock_timestamp(),
+    updated_at + interval '1 microsecond',
+    coalesce(last_proactive_checked_at + interval '1 microsecond', updated_at + interval '1 microsecond')
+)
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+RETURNING updated_at AS allocated_at,
+          (extract(epoch FROM updated_at) * 1000000)::bigint AS token
 `
 
-func (q *Queries) AllocateCrewDiagnosisToken(ctx context.Context) (int64, error) {
-	row := q.db.QueryRow(ctx, allocateCrewDiagnosisToken)
-	var token int64
-	err := row.Scan(&token)
-	return token, err
+type AllocateCrewDiagnosisTokenParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+type AllocateCrewDiagnosisTokenRow struct {
+	AllocatedAt pgtype.Timestamptz `json:"allocated_at"`
+	Token       int64              `json:"token"`
+}
+
+func (q *Queries) AllocateCrewDiagnosisToken(ctx context.Context, arg AllocateCrewDiagnosisTokenParams) (AllocateCrewDiagnosisTokenRow, error) {
+	row := q.db.QueryRow(ctx, allocateCrewDiagnosisToken, arg.TenantID, arg.OwnerActorID)
+	var i AllocateCrewDiagnosisTokenRow
+	err := row.Scan(&i.AllocatedAt, &i.Token)
+	return i, err
 }
 
 const bumpCrewOwnerStateVersion = `-- name: BumpCrewOwnerStateVersion :one
 UPDATE public.crew_owner_states
 SET state_version = state_version + 1,
-    updated_at = clock_timestamp()
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
@@ -2282,6 +2301,42 @@ func (q *Queries) ListRecentCrewFeedbackByOwner(ctx context.Context, arg ListRec
 	return items, nil
 }
 
+const listUntokenizedManualSuggestionIDs = `-- name: ListUntokenizedManualSuggestionIDs :many
+SELECT id
+FROM public.crew_suggestions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND origin <> 'proactive'
+  AND base_crew_version = $3::bigint
+  AND NOT (payload_json ? 'diagnosis_request_token')
+`
+
+type ListUntokenizedManualSuggestionIDsParams struct {
+	TenantID        string `json:"tenant_id"`
+	OwnerActorID    string `json:"owner_actor_id"`
+	BaseCrewVersion int64  `json:"base_crew_version"`
+}
+
+func (q *Queries) ListUntokenizedManualSuggestionIDs(ctx context.Context, arg ListUntokenizedManualSuggestionIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listUntokenizedManualSuggestionIDs, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockCrewOwnerState = `-- name: LockCrewOwnerState :one
 SELECT tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
        preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
@@ -2402,20 +2457,26 @@ func (q *Queries) MarkCrewRevisionUndone(ctx context.Context, arg MarkCrewRevisi
 const recordCrewProactiveCheck = `-- name: RecordCrewProactiveCheck :exec
 UPDATE public.crew_owner_states
 SET last_evaluated_evidence_fingerprint = $1::text,
-    last_proactive_checked_at = clock_timestamp(),
-    updated_at = clock_timestamp()
-WHERE tenant_id = $2::text
-  AND owner_actor_id = $3::text
+    last_proactive_checked_at = $2::timestamptz,
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE tenant_id = $3::text
+  AND owner_actor_id = $4::text
 `
 
 type RecordCrewProactiveCheckParams struct {
-	EvidenceFingerprint string `json:"evidence_fingerprint"`
-	TenantID            string `json:"tenant_id"`
-	OwnerActorID        string `json:"owner_actor_id"`
+	EvidenceFingerprint string             `json:"evidence_fingerprint"`
+	CheckedAt           pgtype.Timestamptz `json:"checked_at"`
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
 }
 
 func (q *Queries) RecordCrewProactiveCheck(ctx context.Context, arg RecordCrewProactiveCheckParams) error {
-	_, err := q.db.Exec(ctx, recordCrewProactiveCheck, arg.EvidenceFingerprint, arg.TenantID, arg.OwnerActorID)
+	_, err := q.db.Exec(ctx, recordCrewProactiveCheck,
+		arg.EvidenceFingerprint,
+		arg.CheckedAt,
+		arg.TenantID,
+		arg.OwnerActorID,
+	)
 	return err
 }
 
@@ -2542,7 +2603,7 @@ SET proactive_enabled = $1::boolean,
     snoozed_until = $2::timestamptz,
     preferred_templates = $3::text[],
     declined_matter_keys = $4::text[],
-    updated_at = clock_timestamp()
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE tenant_id = $5::text
   AND owner_actor_id = $6::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,

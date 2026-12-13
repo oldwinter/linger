@@ -246,12 +246,26 @@ func (s *Service) DiagnoseForOwner(
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	// Allocate a PostgreSQL-ordered request token before calling the model (outside any TX)
-	// so cross-instance concurrent diagnoses retain the latest initiated valid goal without
-	// relying on host wall clocks or process-local state.
-	reqToken, err := queries.AllocateCrewDiagnosisToken(ctx)
+	// Allocate a restore-safe, per-owner monotonic token on crew_owner_states before
+	// invoking the model (outside any TX) so cross-instance concurrent diagnoses retain
+	// the latest initiated valid goal across logical restores without host-clock reliance.
+	tokenRow, err := queries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
+	}
+	// Snapshot pre-existing untokenized manual suggestions so mixed-version writers
+	// committing new untokenized rows in flight are detected without blocking legacy rows.
+	baselineUntokenizedRows, err := queries.ListUntokenizedManualSuggestionIDs(ctx, store.ListUntokenizedManualSuggestionIDsParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID, BaseCrewVersion: ownerState.StateVersion,
+	})
+	if err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
+	baselineUntokenized := make(map[string]struct{}, len(baselineUntokenizedRows))
+	for _, id := range baselineUntokenizedRows {
+		baselineUntokenized[id] = struct{}{}
 	}
 	groups, scenarios, err := loadCrewState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
@@ -289,7 +303,7 @@ func (s *Service) DiagnoseForOwner(
 	now = s.clockNow()
 	sugID := idgen.New("csug")
 	expiresAt := now.Add(DefaultSuggestionTTLHours * time.Hour)
-	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items, reqToken)
+	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items, tokenRow.Token)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
@@ -310,7 +324,7 @@ func (s *Service) DiagnoseForOwner(
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}, ownerState.StateVersion, reqToken, focusAreas, draft)
+	}, ownerState.StateVersion, tokenRow.Token, baselineUntokenized, focusAreas, draft)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
@@ -408,6 +422,7 @@ func (s *Service) persistValidatedSuggestionTx(
 	params store.InsertCrewSuggestionParams,
 	baseStateVersion int64,
 	reqToken int64,
+	baselineUntokenized map[string]struct{},
 	focusAreas []httpapi.CrewLifeWheelArea,
 	draft DiagnosisDraft,
 ) (store.CrewSuggestion, map[string]HelperRecord, error) {
@@ -440,6 +455,22 @@ func (s *Service) persistValidatedSuggestionTx(
 			ErrSuggestionStale,
 			"a newer diagnosis completed while this diagnosis was running; rerun diagnosis",
 		)
+	}
+	liveUntokenized, err := txQueries.ListUntokenizedManualSuggestionIDs(ctx, store.ListUntokenizedManualSuggestionIDsParams{
+		TenantID:        params.TenantID,
+		OwnerActorID:    params.OwnerActorID,
+		BaseCrewVersion: baseStateVersion,
+	})
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	for _, id := range liveUntokenized {
+		if _, existedAtStart := baselineUntokenized[id]; !existedAtStart {
+			return store.CrewSuggestion{}, nil, wrapConflict(
+				ErrSuggestionStale,
+				"a newer diagnosis completed while this diagnosis was running; rerun diagnosis",
+			)
+		}
 	}
 	liveAllHelpers, err := revalidateDraftOperationsInTx(ctx, txQueries, params.TenantID, params.OwnerActorID, focusAreas, draft)
 	if err != nil {

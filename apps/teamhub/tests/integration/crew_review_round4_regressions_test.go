@@ -43,9 +43,10 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 		var mu sync.Mutex
 		mode := "good_group"
 		enteredPostModel := make(chan struct{}, 2)
+		releaseModel := make(chan struct{}, 2)
 
 		diag := ctxScriptedCrewDiagnoser{
-			fn: func(_ context.Context, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+			fn: func(ctx context.Context, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
 				mu.Lock()
 				cur := mode
 				mu.Unlock()
@@ -73,6 +74,11 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 					}, nil
 				case "alpha_scenario":
 					enteredPostModel <- struct{}{}
+					select {
+					case <-releaseModel:
+					case <-ctx.Done():
+						return crew.DiagnosisDraft{}, ctx.Err()
+					}
 					return crew.DiagnosisDraft{
 						Verdict:             httpapi.CrewVerdictPropose,
 						RecommendedTemplate: tpl,
@@ -126,19 +132,10 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 		var goodDiag httpapi.CrewDiagnoseResponse
 		decode(t, goodBody, &goodDiag)
 
-		// 2. Lock crew_owner_states in a barrier TX so incoming manual diagnosis pauses right before
-		//    persistValidatedSuggestionTx acquires lockOwnerState + lockAndVerifyHelpersInTx.
+		// 2. Pause manual diagnosis inside model, then lock crew_owner_states in a barrier TX so
+		//    diagnosis exits the model and pauses right before lockOwnerState + lockAndVerifyHelpersInTx.
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		gate, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin owner barrier: %v", err)
-		}
-		defer func() { _ = gate.Rollback(t.Context()) }()
-		if _, err := gate.Exec(ctx, `SELECT 1 FROM crew_owner_states WHERE tenant_id=$1 AND owner_actor_id='actor_acme_alice' FOR UPDATE`, acmeTenant); err != nil {
-			t.Fatalf("lock owner state: %v", err)
-		}
-
 		mu.Lock()
 		mode = "alpha_scenario"
 		mu.Unlock()
@@ -156,6 +153,15 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for model call")
 		}
+		gate, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin owner barrier: %v", err)
+		}
+		defer func() { _ = gate.Rollback(t.Context()) }()
+		if _, err := gate.Exec(ctx, `SELECT 1 FROM crew_owner_states WHERE tenant_id=$1 AND owner_actor_id='actor_acme_alice' FOR UPDATE`, acmeTenant); err != nil {
+			t.Fatalf("lock owner state: %v", err)
+		}
+		releaseModel <- struct{}{}
 		time.Sleep(50 * time.Millisecond)
 
 		// Archive Alpha while diagnosis is blocked before helper lock -> commits immediately.
@@ -209,15 +215,6 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 		mode = "alpha_scenario"
 		mu.Unlock()
 
-		proGate, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin pro barrier: %v", err)
-		}
-		defer func() { _ = proGate.Rollback(t.Context()) }()
-		if _, err := proGate.Exec(ctx, `SELECT 1 FROM crew_owner_states WHERE tenant_id=$1 AND owner_actor_id='actor_acme_alice' FOR UPDATE`, acmeTenant); err != nil {
-			t.Fatalf("lock owner state for proactive: %v", err)
-		}
-
 		amID, amRoom := lookupAnotherMeMgmtAndRoom(t, pool)
 		proURL := env.server.URL + "/v0/rooms/" + amRoom + "/agents/" + amID + "/proactive/crew-check"
 		proDone := make(chan resp, 1)
@@ -230,6 +227,15 @@ func TestCrewReviewR4_ArchiveDuringSaveTxLockOrdering(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for proactive model call")
 		}
+		proGate, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin pro barrier: %v", err)
+		}
+		defer func() { _ = proGate.Rollback(t.Context()) }()
+		if _, err := proGate.Exec(ctx, `SELECT 1 FROM crew_owner_states WHERE tenant_id=$1 AND owner_actor_id='actor_acme_alice' FOR UPDATE`, acmeTenant); err != nil {
+			t.Fatalf("lock owner state for proactive: %v", err)
+		}
+		releaseModel <- struct{}{}
 		time.Sleep(50 * time.Millisecond)
 
 		stArchG, _, archGBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents/"+gamma.Actor.ID+"/archive", map[string]any{
