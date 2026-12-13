@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { checkSlimPackRuntimeParity } from "./slim-pack-contract-ratchet.mjs";
+
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../..",
@@ -890,6 +892,7 @@ export function runAllAntiRegressionRatchets(
     checkAvatarValidationParity(repoRoot),
     checkRuntimeStatusEventDbParity(repoRoot, baseline),
     checkDaemonDarwinMallocGuard(repoRoot),
+    checkSlimPackRuntimeParity(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

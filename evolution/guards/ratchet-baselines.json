@@ -51,5 +51,11 @@
     "agent_runtime_status_events_metadata_check": ["usage.updated"],
     "agent_runtime_status_events_type_check": ["usage.updated"]
   },
-  "tear_model_min_count": 19
+  "tear_model_min_count": 19,
+  "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
+  "slim_pack_wiring_legacy_gaps": [
+    "daemon.optional_packs_dir_unwired",
+    "desktop.bundled_pack_detection_missing:voice",
+    "desktop.optional_packs_manifest_loader_missing"
+  ]
 }
