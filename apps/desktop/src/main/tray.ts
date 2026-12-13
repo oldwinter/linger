@@ -56,6 +56,7 @@ import {
 } from "./tray-icon.js";
 import {
   ABOUT_NAVIGATE_PATH,
+  EVOLUTION_ATLAS_NAVIGATE_PATH,
   ACTION_CENTER_NAVIGATE_PATH,
   ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
@@ -131,6 +132,7 @@ const SF_SYMBOL_BY_ICON: Readonly<
   reconnect: "arrow.clockwise",
   "mobile-companion": "iphone",
   about: "info.circle",
+  "evolution-atlas": "map",
   update: "arrow.triangle.2.circlepath",
   settings: "gearshape",
   logs: "doc.text",
@@ -832,6 +834,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "open-about":
         this.#navigateMain(ABOUT_NAVIGATE_PATH);
+        break;
+      case "open-evolution-atlas":
+        this.#navigateMain(EVOLUTION_ATLAS_NAVIGATE_PATH);
         break;
       case "open-settings":
         this.#navigateMain(SETTINGS_NAVIGATE_PATH);
