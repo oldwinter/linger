@@ -24,6 +24,9 @@ export {
   PI_EXTENSION_ASSETS,
   QUICKJS_TOOL_ASSETS,
   piRuntimeEntry,
+  stageComputerTools,
+  stageComputerUsePack,
+  validatedComputerToolAssets,
 } from "../apps/computer/scripts/bundle-computer-tools.mjs";
 export { NODE_RUNTIME_RELEASES } from "./local-computer-node-distributions.mjs";
 

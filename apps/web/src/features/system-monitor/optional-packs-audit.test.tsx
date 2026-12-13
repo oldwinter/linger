@@ -1,0 +1,259 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { browserRecords } from "@/features/teamhub/network-observation";
+import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
+import NetworkActivityPanel from "./network-activity-panel";
+import type {
+  OptionalPackPlanView,
+  OptionalPacksSnapshotView,
+} from "./optional-packs-audit-section";
+
+interface TestDesktopWindow {
+  lingerDesktop?: {
+    optionalPacks?: {
+      getSnapshot: () => Promise<OptionalPacksSnapshotView | null>;
+      previewInstall: (
+        packId: "voice" | "computer-use" | "windows-shell",
+      ) => Promise<OptionalPackPlanView | null>;
+      install: (
+        packId: "voice" | "computer-use" | "windows-shell",
+        confirmed: boolean,
+      ) => Promise<unknown>;
+      cancel: (
+        packId: "voice" | "computer-use" | "windows-shell",
+      ) => Promise<boolean>;
+    };
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  browserRecords(true);
+  delete (window as TestDesktopWindow).lingerDesktop;
+});
+
+describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
+  it("renders slim profile, pack statuses, Wave 3 install-audit.json, and pre-download transparency confirmation", async () => {
+    const voicePlan: OptionalPackPlanView = {
+      packId: "voice",
+      label: "Voice Calls & Meeting Recorder",
+      description: "LiveKit SFU, FFmpeg, and voice runtime.",
+      mode: "expert",
+      required: false,
+      version: "0.16.20",
+      target: "darwin-arm64",
+      primaryDomain: "github.com",
+      primaryUrl:
+        "https://github.com/oldwinter/linger/releases/download/v0.16.20/voice-darwin-arm64.tar.zst",
+      mirrorDomains: ["cdn.npmmirror.com"],
+      mirrorUrls: [
+        "https://cdn.npmmirror.com/linger/voice-darwin-arm64.tar.zst",
+      ],
+      sizeBytes: 29_800_000,
+      sha256: "a".repeat(64),
+      format: "tar.zst",
+      extractTo: "extensions/voice",
+      ed25519Verified: true,
+      publicKeyFingerprint: "b".repeat(64),
+      requiresCodesignVerification: false,
+    };
+
+    const snapshot: OptionalPacksSnapshotView = {
+      profile: "slim",
+      target: "darwin-arm64",
+      packs: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          description: "LiveKit SFU, FFmpeg, and voice runtime.",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          version: "0.16.20",
+          sizeBytes: 29_800_000,
+          extractTo: "extensions/voice",
+          sourceDomain: "github.com",
+          requiresCodesignVerification: false,
+        },
+        {
+          id: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          description: "CuaDriver and Playwright MCP.",
+          mode: "expert",
+          required: false,
+          state: "installed",
+          supported: true,
+          version: "0.16.20",
+          sizeBytes: 24_500_000,
+          extractTo: "extensions/computer-use",
+          sourceDomain: "github.com",
+          sha256Verified: true,
+          codesignVerified: true,
+          requiresCodesignVerification: true,
+          codesignTeamId: "YCK386LBJ7",
+        },
+      ],
+      downloadHistory: [
+        {
+          id: "dl-1",
+          at: Date.now(),
+          packId: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          version: "0.16.20",
+          url: "https://github.com/oldwinter/linger/releases/download/v0.16.20/computer-use-darwin-arm64.tar.zst",
+          domain: "github.com",
+          boundary: "internet",
+          sizeBytes: 24_500_000,
+          receivedBytes: 24_500_000,
+          resumedBytes: 0,
+          expectedSha256: "c".repeat(64),
+          actualSha256: "c".repeat(64),
+          sha256Verified: true,
+          codesignVerified: true,
+          durationMs: 1420,
+          status: "completed",
+        },
+      ],
+      installAudit: {
+        schema: "linger.web-installer-audit/v1",
+        installerVersion: "0.16.20",
+        startedAt: "2026-12-13T08:00:00Z",
+        completedAt: "2026-12-13T08:00:10Z",
+        platform: "darwin-arm64",
+        installMode: "simple",
+        mirrorMode: "cn",
+        installDir: "/Applications/LingerX.app",
+        status: "succeeded",
+        manifest: {
+          url: "https://github.com/oldwinter/linger/releases/download/channel-stable/app-manifest.json",
+          signatureUrl:
+            "https://github.com/oldwinter/linger/releases/download/channel-stable/app-manifest.json.sig",
+          domain: "github.com",
+          schema: 3,
+          version: "0.16.20",
+          channel: "stable",
+          sha256: "d".repeat(64),
+          ed25519Verified: true,
+          publicKeyFingerprint: "e".repeat(64),
+          usesBuiltInKey: true,
+        },
+        components: [
+          {
+            id: "core-shell",
+            label: "LingerX Desktop Shell (Simple Mode)",
+            mode: "simple",
+            required: true,
+            version: "0.16.20",
+            url: "https://github.com/oldwinter/linger/releases/download/v0.16.20/LingerX-darwin-arm64.tar.zst",
+            domain: "github.com",
+            sizeBytes: 98_000_000,
+            expectedSha256: "f".repeat(64),
+            actualSha256: "f".repeat(64),
+            sha256Verified: true,
+            resumedBytes: 0,
+            durationMs: 8200,
+            extractTo: ".",
+            status: "installed",
+          },
+        ],
+        networkEvents: [],
+      },
+    };
+
+    const previewInstall = vi.fn(async () => voicePlan);
+    const install = vi.fn(async () => ({
+      ...snapshot.packs[0]!,
+      state: "installed",
+      sha256Verified: true,
+    }));
+
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => snapshot),
+        previewInstall,
+        install,
+        cancel: vi.fn(async () => true),
+      },
+    };
+
+    const client = createHttpTeamHubClient({
+      baseUrl: "http://127.0.0.1",
+      fetchRequest: async () =>
+        Response.json({ events: [], pending: [], confirm: false }),
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <NetworkActivityPanel tenantId="t" client={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByTestId("optional-packs-audit");
+    expect(within(section).getByText(/Minimal \(Slim\)/)).toBeTruthy();
+    expect(within(section).getByText(/Apple Team ID YCK386LBJ7/)).toBeTruthy();
+    expect(
+      within(section).getByTestId("web-installer-audit").textContent,
+    ).toContain("LingerX Desktop Shell (Simple Mode)");
+    expect(
+      within(section).getByTestId("pack-download-history").textContent,
+    ).toContain("1420 ms");
+
+    // Clicking Review & install reveals source domain, URL, size, and SHA-256 before downloading.
+    const reviewButton = within(section).getByRole("button", {
+      name: "Review & install",
+    });
+    expect(reviewButton.getAttribute("data-voice-risk")).toBe("never");
+    fireEvent.click(reviewButton);
+
+    const preview = await screen.findByTestId("pack-install-preview");
+    expect(preview.textContent).toContain(voicePlan.primaryUrl);
+    expect(preview.textContent).toContain("Ed25519 manifest verified");
+    expect(install).not.toHaveBeenCalled();
+
+    const confirmBtn = within(preview).getByRole("button", {
+      name: "Confirm & download",
+    });
+    expect(confirmBtn.getAttribute("data-voice-risk")).toBe("never");
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(install).toHaveBeenCalledWith("voice", true));
+  });
+
+  it("does not query desktop optional packs when connected to a remote TeamHub", async () => {
+    const getSnapshot = vi.fn(async () => null);
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot,
+        previewInstall: vi.fn(async () => null),
+        install: vi.fn(async () => ({})),
+        cancel: vi.fn(async () => false),
+      },
+    };
+    const client = createHttpTeamHubClient({
+      baseUrl: "https://remote.example",
+      fetchRequest: vi.fn<typeof fetch>(),
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <NetworkActivityPanel tenantId="t" client={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText(/This browser only/);
+    expect(getSnapshot).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("optional-packs-audit")).toBeNull();
+  });
+});

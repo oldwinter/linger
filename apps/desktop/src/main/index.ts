@@ -107,6 +107,7 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
+import { createDesktopOptionalPacks } from "./optional-packs/index.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
@@ -641,6 +642,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       log,
     });
   effectiveToolsNodePathRef.current = initialDaemon.toolsNodePath;
+  const optionalPacks = createDesktopOptionalPacks(
+    app.isPackaged,
+    outboundFetch,
+  );
   const daemon = new ComputerDaemonModule({
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
@@ -1197,6 +1202,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       pinnedCards,
+      optionalPacks: optionalPacks.manager,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),
@@ -1265,8 +1271,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   ];
   const host = new ModuleHost(modules, { config, log, bus });
 
-  // Closing the main window hides to the tray when available; quitting is
-  // triggered explicitly from Setup/main close handlers or the tray menu.
+  // Closing the main window hides to tray; explicit quit tears down services.
   app.on("window-all-closed", () => {});
   const relaunchArgs = (): string[] =>
     process.argv.slice(1).filter((arg) => arg !== "--background");

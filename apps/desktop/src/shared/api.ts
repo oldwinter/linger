@@ -11,6 +11,23 @@ import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
+import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+export type {
+  DesktopOptionalPacksApi,
+  InstallAuditComponent,
+  InstallAuditManifest,
+  InstallAuditMirrorAttempt,
+  InstallAuditNetworkEvent,
+  InstallAuditRecord,
+  OptionalPackArchiveFormat,
+  OptionalPackDownloadAuditEvent,
+  OptionalPackDownloadPlan,
+  OptionalPackId,
+  OptionalPacksSnapshot,
+  OptionalPackState,
+  OptionalPackStatus,
+  PackageProfile,
+} from "./optional-packs-api.js";
 import type {
   DesktopTailscaleMeshApi,
   TailscaleMeshCommand,
@@ -747,6 +764,7 @@ export interface LingerDesktopApi {
   readonly networkActivity?: (
     clear: boolean,
   ) => Promise<{ updates: unknown[]; daemon: unknown[] | null } | null>;
+  readonly optionalPacks?: DesktopOptionalPacksApi;
   readonly localServer: {
     owned(): Promise<boolean>;
   };
@@ -1138,6 +1156,10 @@ export const IPC = {
   localAccountSyncPassword: "local-account.sync-password",
   localServerOwned: "local-server.owned",
   networkActivity: "network.activity",
+  optionalPacksSnapshot: "optional-packs.snapshot",
+  optionalPacksPreview: "optional-packs.preview",
+  optionalPacksInstall: "optional-packs.install",
+  optionalPacksCancel: "optional-packs.cancel",
   updateState: "update.state",
   updateStateEvent: "update.state.event",
   updateInstall: "update.install",
