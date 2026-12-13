@@ -20,15 +20,17 @@ const (
 
 // StopHookRequest describes a Runtime turn that is about to end.
 type StopHookRequest struct {
-	Runtime        string
-	StopHookActive bool
+	Runtime           string
+	StopHookActive    bool
+	CanDraftRoomReply bool
 }
 
 // StopHookDecision is the Agent Service verdict for a Runtime stop attempt.
 // Action is "block" (with a non-empty Reason) or "allow".
 type StopHookDecision struct {
-	Action string `json:"action"`
-	Reason string `json:"reason,omitempty"`
+	Action    string          `json:"action"`
+	Reason    string          `json:"reason,omitempty"`
+	RoomReply *piRoomQuestion `json:"room_reply,omitempty"`
 }
 
 // StopHookFunc evaluates whether a Runtime may finish its current turn.
@@ -71,6 +73,9 @@ func NewBridgeStopHook(bridge *HumanInteractionBridge, runtimeName string, logge
 			"runtime":          runtime,
 			"attempt":          attempt,
 			"stop_hook_active": request.StopHookActive,
+		}
+		if request.CanDraftRoomReply {
+			payload["can_draft_room_reply"] = true
 		}
 		outcome := "canceled"
 		if observe != nil {

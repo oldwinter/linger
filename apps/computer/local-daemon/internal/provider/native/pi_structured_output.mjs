@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-const schema = JSON.parse(
+const { schema, messages } = JSON.parse(
   readFileSync(new URL("./schema.json", import.meta.url), "utf8"),
 );
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
@@ -20,6 +20,7 @@ export default function registerStructuredOutputExtension(pi) {
     }
     return {
       ...event.payload,
+      ...(messages ? { messages } : {}),
       response_format: {
         type: "json_schema",
         json_schema: {

@@ -707,6 +707,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 ...(runtime !== undefined ? { runtime } : {}),
                 attempt,
                 stopHookActive,
+                ...(request.can_draft_room_reply === true
+                  ? { canDraftRoomReply: true as const }
+                  : {}),
               },
               signal ?? this.#closed.signal,
             )
@@ -726,7 +729,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
                   operation.operationId,
                   requestId,
                   decision.action === "block"
-                    ? { action: "block", reason: decision.reason }
+                    ? {
+                        action: "block",
+                        reason: decision.reason,
+                        ...(decision.roomReply
+                          ? { room_reply: decision.roomReply }
+                          : {}),
+                      }
                     : { action: "allow" },
                 ),
               )

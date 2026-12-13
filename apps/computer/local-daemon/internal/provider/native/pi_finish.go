@@ -79,12 +79,19 @@ func (t *piTurn) drive(prompt string) {
 			if !clean || t.runCtx.Err() != nil || !t.proc.alive() {
 				break
 			}
-			decision := t.stopHook(t.runCtx, StopHookRequest{
-				Runtime:        "pi",
-				StopHookActive: stopHookActive,
-			})
+			request := StopHookRequest{Runtime: "pi", StopHookActive: stopHookActive}
+			request.CanDraftRoomReply = !stopHookActive && t.canDraftRoomReply()
+			decision := t.stopHook(t.runCtx, request)
 			reason := strings.TrimSpace(decision.Reason)
 			if decision.Action != "block" || reason == "" || t.runCtx.Err() != nil || !t.proc.alive() {
+				break
+			}
+			if request.CanDraftRoomReply && decision.RoomReply != nil {
+				if t.intentionallySilent() {
+					t.timing("pi.room_reply_skipped", "reason", piReplySilent, "attempt", 0)
+				} else {
+					t.replyToRoom(*decision.RoomReply)
+				}
 				break
 			}
 			t.resetForContinuation()

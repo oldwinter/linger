@@ -61,6 +61,7 @@ type OperationSpec struct {
 	DefaultModel                            string
 	OfferedModels                           []string
 	LocalEngine                             string
+	IsLocalPiProxy                          func(string) bool
 	Prompt                                  string
 	ResumeSessionID                         string
 	PreviousSession                         *PreviousSession
@@ -860,6 +861,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
+		TeamHubCLIBin:       spec.TeamHubCLIBin,
+		IsLocalPiProxy:      spec.IsLocalPiProxy,
 		WindowsGitBashPath:  e.activeWindowsGitBashPath(),
 		Env:                 environment,
 		RetainProcessTemp:   retainProcessTemp,

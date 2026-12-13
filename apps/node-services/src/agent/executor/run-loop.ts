@@ -31,7 +31,7 @@ import type { ExecutionContextRef, TaskSkill } from "./context-ref.js";
 import { renderTaskSkillReminder } from "../prompt/environment-knowledge.js";
 import type { RunStopHookEvaluation } from "../agent-features/compose.js";
 import type { RunStopHookInput } from "../agent-features/contracts.js";
-import { awaitsReply, ReplyDelivery } from "./reply-delivery.js";
+import { awaitsReply, ReplyDelivery, stopHookInput } from "./reply-delivery.js";
 import {
   attemptEmptyTurnRecovery,
   createEmptyTurnState,
@@ -1607,12 +1607,12 @@ export class RunLoop {
             ? {
                 onStopHook: async (event, signal) => {
                   const evaluation = await stopHookCallback(
-                    {
-                      runId: execution.runId,
-                      attempt: event.attempt,
-                      stopHookActive: event.stopHookActive,
-                      inputs: execution.observedMessages,
-                    },
+                    stopHookInput(
+                      event,
+                      execution,
+                      this.#activeExecution,
+                      this.#runtimeType,
+                    ),
                     signal,
                   );
                   if (evaluation.decision.action === "block") {

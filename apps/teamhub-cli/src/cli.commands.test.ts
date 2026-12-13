@@ -343,6 +343,34 @@ describe("integrated CLI business requests and outcomes", () => {
       messages: [{ content: "First\n\nSecond" }, { content: "Third" }],
     });
   });
+  it("binds conditional sends to a final reply in the current Room", async () => {
+    const f = runFixture();
+    expect(
+      await runCli(
+        [...send, "--reply-to", "explicit", "--if-unanswered"],
+        f.dependencies,
+      ),
+    ).toBe(0);
+    expect(body(f.fetcher.mock.calls[0]!)).toMatchObject({
+      inbox_id: "room:room_one",
+      source_message_id: "explicit",
+      if_unanswered: true,
+    });
+    for (const extra of [
+      [],
+      ["--reply-to", "explicit", "--continuing"],
+      ["--reply-to", "explicit", "--thread", "other"],
+    ]) {
+      const invalid = runFixture();
+      expect(
+        await runCli(
+          [...send, "--if-unanswered", ...extra],
+          invalid.dependencies,
+        ),
+      ).not.toBe(0);
+      expect(invalid.fetcher).not.toHaveBeenCalled();
+    }
+  });
   it("passes an explicit --reply-to through unchanged for a Room send and sequence", async () => {
     const f = runFixture();
     expect(

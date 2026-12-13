@@ -28,6 +28,7 @@ interface Metadata {
   inbox_id: string;
   source_message_id?: string;
   continues?: true;
+  if_unanswered?: true;
   card_title?: string;
   card_kind?: "profile";
   segments: Json[];
@@ -96,6 +97,7 @@ async function prepare(
       ? { source_message_id: input.source_message_id }
       : {}),
     ...(input.continues === true ? { continues: true } : {}),
+    ...(input.if_unanswered === true ? { if_unanswered: true } : {}),
     ...(typeof input.card_title === "string"
       ? { card_title: input.card_title }
       : {}),

@@ -14,6 +14,26 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 )
 
+func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
+	p := &byokPathProxy{
+		addr: "127.0.0.1:1234", capabilityToken: strings.Repeat("a", 64),
+		creds: ByokCredentials{BaseURL: "http://127.0.0.1:5678", Protocol: "openai", Path: "/v1", Endpoint: "/chat/completions"},
+	}
+	m := &ModelSource{byokProxy: p}
+	base := p.PiBaseURL(p.creds.Protocol)
+	if !m.IsLocalPiProxy(base) || m.IsLocalPiProxy(base+"/another") {
+		t.Fatal("must match the currently bound proxy")
+	}
+	p.creds.BaseURL = "https://example.test"
+	if m.IsLocalPiProxy(base) {
+		t.Fatal("a local proxy for a remote model is not local inference")
+	}
+	m.byokProxy = nil
+	if m.IsLocalPiProxy(base) {
+		t.Fatal("retired proxy accepted")
+	}
+}
+
 func TestByokPathProxyWithAirlockReversiblyPseudonymizes(t *testing.T) {
 	var upstreamSeen string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

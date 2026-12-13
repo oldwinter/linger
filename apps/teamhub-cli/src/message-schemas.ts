@@ -102,6 +102,7 @@ export const messageSendInputSchema = {
       message_segments: segmentArray(publicMessageSegmentSchema),
       source_message_id: teamhubID,
       continues: { const: true },
+      if_unanswered: { const: true },
     },
     ["inbox_id", "message_segments"],
   ),

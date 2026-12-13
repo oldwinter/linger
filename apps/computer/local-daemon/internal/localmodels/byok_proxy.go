@@ -328,6 +328,19 @@ func (p *byokPathProxy) PiBaseURL(protocol string) string {
 	return prefix + "/v1"
 }
 
+// IsLocalPiProxy checks the actual upstream of a managed Pi proxy. The
+// Privacy Airlock can wrap local inference and remote providers alike.
+func (m *ModelSource) IsLocalPiProxy(baseURL string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.byokProxy
+	if p == nil || p.PiBaseURL(p.creds.Protocol) != baseURL {
+		return false
+	}
+	target, err := url.Parse(p.creds.RequestURL())
+	return err == nil && isLoopbackHostname(target.Hostname())
+}
+
 // Matches reports whether this proxy serves the exact same BYOK target and
 // Privacy Airlock activation state.
 func (p *byokPathProxy) Matches(creds ByokCredentials, airlockActive bool) bool {

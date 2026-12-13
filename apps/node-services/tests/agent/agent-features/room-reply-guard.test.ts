@@ -80,6 +80,79 @@ function makeRoomMessage(options: {
 }
 
 describe("room-reply-guard feature", () => {
+  it("offers only the public question once, even across racing Pi stop requests", async () => {
+    const context = makeContext();
+    const composed = composeContextFeatures({
+      context: {
+        ...context,
+        identity: { ...context.identity, agentType: "anotherme" },
+      },
+      features: [
+        createRoomReplyGuardFeature({
+          readReplyStatus: async () => ({ replied: false }),
+        }),
+      ],
+    });
+    const message = (entry: Record<string, unknown>) =>
+      ({
+        rawMessage: "private runtime input",
+        acceptedNotification: {
+          inboxId: "room:room-1",
+          messages: [
+            {
+              authorType: "user",
+              id: "msg-1",
+              mentioned: true,
+              messageKind: "conversation",
+              body: "public question",
+              ...entry,
+            },
+          ],
+        },
+      }) as unknown as Message;
+    const notice = message({
+      messageKind: "agent_runtime",
+      humanWaiting: true,
+      body: "hidden notice",
+    });
+    const input: RunStopHookInput = {
+      runId: "initial",
+      attempt: 0,
+      stopHookActive: false,
+      canDraftRoomReply: true,
+      inputs: [notice, message({})],
+    };
+    const stop = (request: RunStopHookInput) =>
+      composed.evaluateRunBeforeStop(request, context.signal);
+    const results = await Promise.all([stop(input), stop(input)]);
+    expect(results.map((r) => r.decision)).toEqual(
+      expect.arrayContaining([
+        { action: "allow" },
+        {
+          action: "block",
+          reason: ROOM_REPLY_REMINDER,
+          roomReply: { messageId: "msg-1", body: "public question" },
+        },
+      ]),
+    );
+    for (const entry of [
+      { externalTrigger: true },
+      { externalNonOwner: true },
+      { contextMessageIds: ["other"] },
+      { resourceReferences: [{}] },
+    ]) {
+      const result = await stop({
+        ...input,
+        runId: Object.keys(entry)[0]!,
+        inputs: [message(entry)],
+      });
+      expect(result.decision).not.toHaveProperty("roomReply");
+    }
+    expect(
+      (await stop({ ...input, runId: "retry", attempt: 1 })).decision,
+    ).not.toHaveProperty("roomReply");
+  });
+
   it("matches only meta (Room) Contexts and advertises hasRunStopHooks", () => {
     const feature = createRoomReplyGuardFeature({
       readReplyStatus: async () => ({ replied: true }),

@@ -539,6 +539,9 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 	if spec == nil || spec.Provider != "pi" {
 		return
 	}
+	if source, ok := d.modelSource.(interface{ IsLocalPiProxy(string) bool }); ok {
+		spec.IsLocalPiProxy = source.IsLocalPiProxy
+	}
 	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
 		if d.localModelsStateDir != "" &&
 			localmodels.IsLocalRuntimeModel(spec.DefaultModel) &&
