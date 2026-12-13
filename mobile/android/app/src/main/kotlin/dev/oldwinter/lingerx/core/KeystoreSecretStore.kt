@@ -18,10 +18,15 @@ import javax.crypto.spec.GCMParameterSpec
  * bearer tokens, and Noise_XK static keys. Replaces deprecated security-crypto alpha
  * artifacts using standard API 26+ platform crypto APIs.
  */
-class KeystoreSecretStore(context: Context) {
+class KeystoreSecretStore(
+    context: Context,
+    prefsFile: String = PREFS_FILE,
+    private val keyAlias: String = KEY_ALIAS,
+    private val syncCommit: Boolean = true,
+) {
 
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
-        PREFS_FILE,
+        prefsFile,
         Context.MODE_PRIVATE,
     )
     private val lock = Any()
@@ -57,16 +62,39 @@ class KeystoreSecretStore(context: Context) {
             .put(ciphertext)
             .array()
         val encoded = Base64.encodeToString(out, Base64.NO_WRAP)
-        check(prefs.edit().putString(storageKey(key), encoded).commit()) {
-            "Failed to persist encrypted secret"
+        val editor = prefs.edit().putString(storageKey(key), encoded)
+        if (syncCommit) {
+            check(editor.commit()) { "Failed to persist encrypted secret" }
+        } else {
+            editor.apply()
         }
     }
 
     fun delete(key: String): Boolean = synchronized(lock) {
         val k = storageKey(key)
         if (!prefs.contains(k)) return false
-        prefs.edit().remove(k).commit()
+        val editor = prefs.edit().remove(k)
+        if (syncCommit) editor.commit() else editor.apply()
         return true
+    }
+
+    fun deleteByPrefix(prefix: String): Int = synchronized(lock) {
+        val matching = prefs.all.keys.filter { encodedKey ->
+            decodeStorageKey(encodedKey)?.startsWith(prefix) == true
+        }
+        if (matching.isEmpty()) return 0
+        val editor = prefs.edit()
+        matching.forEach { editor.remove(it) }
+        if (syncCommit) editor.commit() else editor.apply()
+        return matching.size
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            if (prefs.all.isEmpty()) return
+            val editor = prefs.edit().clear()
+            if (syncCommit) editor.commit() else editor.apply()
+        }
     }
 
     private fun storageKey(raw: String): String {
@@ -77,15 +105,25 @@ class KeystoreSecretStore(context: Context) {
         return "sec_$b64"
     }
 
+    private fun decodeStorageKey(encodedKey: String): String? {
+        if (!encodedKey.startsWith("sec_")) return null
+        return runCatching {
+            String(
+                Base64.decode(encodedKey.removePrefix("sec_"), Base64.NO_WRAP or Base64.URL_SAFE),
+                StandardCharsets.UTF_8,
+            )
+        }.getOrNull()
+    }
+
     private fun getOrCreateMasterKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val existing = ks.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
             return existing.secretKey
         }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            keyAlias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -101,6 +139,8 @@ class KeystoreSecretStore(context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "dev.oldwinter.lingerx.core.secrets.v1"
         private const val PREFS_FILE = "linger_keystore_secrets_v1"
+        const val DRAFTS_KEY_ALIAS = "dev.oldwinter.lingerx.core.drafts.v1"
+        const val DRAFTS_PREFS_FILE = "linger_keystore_drafts_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val FORMAT_VERSION: Byte = 1
         private const val GCM_IV_BYTES = 12

@@ -166,4 +166,38 @@ class SettingsModelsTest {
         assertEquals("LingerX diag", dto.text)
         assertEquals(1L, dto.cacheStats.rooms)
     }
+
+    @Test
+    fun `unpair notifies host draft cleanup and signs out when last active host is removed`() {
+        val host = HostProfileDto(id = "host_1", name = "Studio Mac")
+        var state = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(activeHost = host),
+            settingsScope = SettingsScopeDto(hosts = listOf(host)),
+        )
+        val unpairedIds = mutableListOf<String>()
+        var signedOut = false
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            currentState = { state },
+            updateState = { transform -> state = transform(state) },
+            refresh = {
+                state = state.copy(
+                    core = state.core.copy(activeHost = null),
+                    settingsScope = SettingsScopeDto(hosts = emptyList()),
+                )
+            },
+            showMessage = { _, _ -> },
+            strings = { "ok" },
+            onHostSwitched = {},
+            onSignedOut = { signedOut = true },
+            onHostUnpaired = { unpairedIds += it },
+            dispatch = { _, _ -> ActionResponseDto(ok = true) },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        controller.unpair(host)
+        assertEquals(listOf("host_1"), unpairedIds)
+        assertTrue(signedOut)
+    }
 }
