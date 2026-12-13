@@ -765,6 +765,12 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 	}
 	sort.Strings(archivedIDs)
 
+	builtinTemplates := BuiltinTemplates()
+	modeIDs := make([]string, 0, len(builtinTemplates))
+	for _, tpl := range builtinTemplates {
+		modeIDs = append(modeIDs, string(tpl.Id))
+	}
+
 	payload := map[string]any{
 		"crew_state_version":       input.StateVersion,
 		"requested_template_lens":  input.TemplateLens,
@@ -778,7 +784,7 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 		"evidence_items":           input.Evidence.Items,
 		"recent_feedback":          input.Evidence.Feedback,
 		"suppressed_matters":       input.Evidence.Suppressions,
-		"builtin_combinable_modes": BuiltinTemplates(),
+		"builtin_combinable_modes": modeIDs,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -800,7 +806,7 @@ func crewDiagnosisSystemPrompt() string {
 		"Choose verdict carefully: return \"needs_input\" with ONE brief, friendly clarifying_question and empty operations when evidence_items is empty and user_focus_prompt is empty; return \"no_change_needed\" with empty operations when current helpers already work smoothly with no recurring bottleneck; return \"propose\" with concrete, applicable operations when evidence_items shows recurring friction (such as repeated manual handoffs or reassignments) or the user provided a concrete user_focus_prompt.",
 		"Use actionable operation kinds with all required fields: upsert_group (payload: group_key, group_name, template_kind, purpose_slot, optional member_actor_ids), assign_group_member (top-level target_actor_id + payload.group_key), upsert_scenario (payload: scenario_key, scenario_name, template_kind, entry_agent_actor_id, optional group_key), and set_scenario_role (top-level target_actor_id + payload: scenario_key, role_kind, responsibility, handoff_mode, optional handoff_to_actor_id). Use remove_group_member or remove_scenario_role ONLY to remove an existing entry in current_groups or current_scenarios.",
 		"Operation IDs, uniqueness, and parent dependencies: assign a distinct, short operation_id to EVERY operation (for example \"op_1\", \"op_2\", \"op_3\", \"op_4\"); NEVER reuse an operation_id across two operations. Emit AT MOST ONE upsert_group per group_key, AT MOST ONE upsert_scenario per scenario_key, AT MOST ONE member operation per (group_key, target_actor_id), and AT MOST ONE role operation per (scenario_key, target_actor_id). assign_group_member NEVER creates a group and set_scenario_role NEVER creates a scenario: whenever you target a group_key not already in current_groups, include an upsert_group with that exact group_key; whenever you target a scenario_key not already in current_scenarios, include an upsert_scenario with that exact scenario_key (a scenario may also stand alone with no group_key).",
-		"Keep proposals minimal and concise (typically 1 to 4 operations): put initial members of a new group in upsert_group.payload.member_actor_ids instead of emitting redundant assign_group_member operations for the same group and helper, and write one short sentence each for before_summary, after_summary, and impact_scope.",
+		"Keep the JSON response compact and concise: emit at most 1 to 4 brief facts, 1 to 3 bottlenecks, and only the minimum necessary operations (typically 1 to 4, at most 6). Put initial members of a new group in upsert_group.payload.member_actor_ids instead of emitting redundant assign_group_member operations. Cite only the 1 to 3 primary supporting evidence_id values per item. Keep headline short, summary to 1 to 2 brief sentences, and each before_summary, after_summary, impact_scope, and responsibility to one short sentence (under ~120 characters). Omit optional fields (warm_note, uncertainty_note, suggested_focus_prompts, out_of_scope_followups) unless specifically needed.",
 		"Write a clear, natural-language headline (a short readable sentence, never punctuation-only) and concise summary.",
 		"Crew operations may ONLY organize groups, group memberships, scenarios, and scenario-local roles. Never claim to create group chats, merge memory, change global helper prompts, alter permissions, create/enable routines, or archive helpers; put any separate archive/create/handoff ideas in out_of_scope_followups with requires_separate_confirmation=true.",
 		"Respect recent_feedback and suppressed_matters: if the user previously gave revert_preferred or dismissed a pattern, do not repeat that same rejected pattern.",
@@ -815,13 +821,6 @@ func crewDiagnosisOutputSchema(input DiagnosisInput) map[string]any {
 }
 
 func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp bool) map[string]any {
-	strArray := func(maxItems int) map[string]any {
-		return map[string]any{
-			"type":     "array",
-			"maxItems": maxItems,
-			"items":    map[string]any{"type": "string"},
-		}
-	}
 	activeIDs := make([]string, 0, len(input.Evidence.ActiveHelpers))
 	for id := range input.Evidence.ActiveHelpers {
 		activeIDs = append(activeIDs, id)
@@ -841,20 +840,28 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 		return map[string]any{"type": "string", "minLength": 1, "maxLength": 64}
 	}
 	actorArray := func(maxItems int) map[string]any {
+		limit := maxItems
+		if len(activeIDs) > 0 && len(activeIDs) < limit {
+			limit = len(activeIDs)
+		}
 		return map[string]any{
 			"type":     "array",
-			"maxItems": maxItems,
+			"maxItems": limit,
 			"items":    actorStr(),
 		}
 	}
 	evidenceArray := func(maxItems int, requireNonEmpty bool) map[string]any {
 		itemSchema := map[string]any{"type": "string", "minLength": 1, "maxLength": 128}
+		limit := maxItems
 		if len(evidenceIDs) > 0 {
 			itemSchema = map[string]any{"type": "string", "enum": evidenceIDs}
+			if len(evidenceIDs) < limit {
+				limit = len(evidenceIDs)
+			}
 		}
 		arr := map[string]any{
 			"type":     "array",
-			"maxItems": maxItems,
+			"maxItems": limit,
 			"items":    itemSchema,
 		}
 		if requireNonEmpty && len(evidenceIDs) > 0 {
@@ -882,9 +889,9 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 		"verdict", "recommended_template", "matter_key", "headline", "summary",
 		"facts", "bottlenecks", "operations",
 	}
-	factsMax, bottlenecksMax, opsMax := 12, 8, 12
+	factsMax, bottlenecksMax, opsMax := 4, 3, 6
 	if minimalSingleOp {
-		opsMax = 1
+		factsMax, bottlenecksMax, opsMax = 2, 1, 1
 	}
 	if isEmptyColdStart {
 		factsMax, bottlenecksMax, opsMax = 0, 0, 0
@@ -910,15 +917,19 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 		"additionalProperties": false,
 		"required":             topRequired,
 		"properties": map[string]any{
-			"verdict":                 map[string]any{"type": "string", "enum": verdictEnum},
-			"recommended_template":    map[string]any{"type": "string", "enum": []string{"by_purpose", "expert_panel", "life_assistant", "life_wheel", "mixed"}},
-			"matter_key":              map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
-			"headline":                map[string]any{"type": "string", "minLength": 4, "maxLength": 160},
-			"summary":                 map[string]any{"type": "string", "minLength": 8, "maxLength": 600},
-			"warm_note":               map[string]any{"type": "string", "maxLength": 200},
-			"uncertainty_note":        map[string]any{"type": "string", "maxLength": 280},
-			"clarifying_question":     map[string]any{"type": "string", "minLength": 8, "maxLength": 280},
-			"suggested_focus_prompts": strArray(5),
+			"verdict":              map[string]any{"type": "string", "enum": verdictEnum},
+			"recommended_template": map[string]any{"type": "string", "enum": []string{"by_purpose", "expert_panel", "life_assistant", "life_wheel", "mixed"}},
+			"matter_key":           map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+			"headline":             map[string]any{"type": "string", "minLength": 4, "maxLength": 120},
+			"summary":              map[string]any{"type": "string", "minLength": 8, "maxLength": 300},
+			"warm_note":            map[string]any{"type": "string", "maxLength": 120},
+			"uncertainty_note":     map[string]any{"type": "string", "maxLength": 160},
+			"clarifying_question":  map[string]any{"type": "string", "minLength": 8, "maxLength": 180},
+			"suggested_focus_prompts": map[string]any{
+				"type":     "array",
+				"maxItems": 3,
+				"items":    map[string]any{"type": "string", "minLength": 4, "maxLength": 80},
+			},
 			"facts": map[string]any{
 				"type":     "array",
 				"maxItems": factsMax,
@@ -927,9 +938,9 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 					"additionalProperties": false,
 					"required":             []string{"statement", "basis", "evidence_ids"},
 					"properties": map[string]any{
-						"statement":    map[string]any{"type": "string", "minLength": 4, "maxLength": 280},
+						"statement":    map[string]any{"type": "string", "minLength": 4, "maxLength": 180},
 						"basis":        map[string]any{"type": "string", "enum": factBasisEnum},
-						"evidence_ids": evidenceArray(20, !hasUserGoal),
+						"evidence_ids": evidenceArray(4, !hasUserGoal),
 					},
 				},
 			},
@@ -942,9 +953,9 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 					"required":             []string{"kind", "summary", "helper_actor_ids", "evidence_ids"},
 					"properties": map[string]any{
 						"kind":             map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
-						"summary":          map[string]any{"type": "string", "minLength": 4, "maxLength": 280},
-						"helper_actor_ids": actorArray(20),
-						"evidence_ids":     evidenceArray(20, hasUsageEvidence),
+						"summary":          map[string]any{"type": "string", "minLength": 4, "maxLength": 180},
+						"helper_actor_ids": actorArray(8),
+						"evidence_ids":     evidenceArray(4, hasUsageEvidence),
 					},
 				},
 			},
@@ -953,34 +964,9 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 				"maxItems": opsMax,
 				"items":    operationsItemSchema,
 			},
-			"dry_run_example": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"sample_request", "before_summary", "after_steps"},
-				"properties": map[string]any{
-					"sample_request": map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-					"before_summary": map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-					"after_steps": map[string]any{
-						"type":     "array",
-						"maxItems": 12,
-						"items": map[string]any{
-							"type":                 "object",
-							"additionalProperties": false,
-							"required":             []string{"step_label"},
-							"properties": map[string]any{
-								"operation_id": map[string]any{"type": "string", "maxLength": 64},
-								"step_label":   map[string]any{"type": "string", "minLength": 2, "maxLength": 180},
-								"actor_id":     actorStr(),
-								"role_kind":    map[string]any{"type": "string", "enum": []string{"coordinator", "specialist", "reviewer", "reference"}},
-								"handoff_mode": map[string]any{"type": "string", "enum": []string{"ask_user_first", "direct_report", "on_demand"}},
-							},
-						},
-					},
-				},
-			},
 			"out_of_scope_followups": map[string]any{
 				"type":     "array",
-				"maxItems": 8,
+				"maxItems": 3,
 				"items": map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -988,7 +974,7 @@ func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp boo
 					"properties": map[string]any{
 						"kind":                           map[string]any{"type": "string", "enum": []string{"archive_helper", "create_helper", "handoff_experience", "routine_adjustment"}},
 						"target_actor_id":                actorStr(),
-						"summary":                        map[string]any{"type": "string", "minLength": 4, "maxLength": 240},
+						"summary":                        map[string]any{"type": "string", "minLength": 4, "maxLength": 140},
 						"requires_separate_confirmation": map[string]any{"type": "boolean"},
 					},
 				},
@@ -1009,7 +995,7 @@ func crewOperationSchemaVariants(
 	templateEnum := []string{"by_purpose", "expert_panel", "life_assistant", "life_wheel", "mixed"}
 	purposeSlotEnum := []string{"one_time_goal", "ongoing_help", "on_demand_qa", "finished_shelf", "scenario_entry"}
 	roleKindEnum := []string{"coordinator", "specialist", "reviewer", "reference"}
-	nonDirectHandoffModeEnum := []string{"ask_user_first", "on_demand"}
+	handoffModeEnum := []string{"ask_user_first", "direct_report", "on_demand"}
 	keyStr := map[string]any{"type": "string", "minLength": 1, "maxLength": 80}
 	requireFocusArea := len(input.FocusAreas) > 0
 
@@ -1030,10 +1016,10 @@ func crewOperationSchemaVariants(
 			"template_lens":  map[string]any{"type": "string", "enum": templateEnum},
 			"target_kind":    map[string]any{"type": "string", "enum": targetKinds},
 			"target_label":   map[string]any{"type": "string", "minLength": 1, "maxLength": 120},
-			"before_summary": map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"after_summary":  map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"impact_scope":   map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"evidence_ids":   evidenceArray(20, hasUsageEvidence),
+			"before_summary": map[string]any{"type": "string", "minLength": 2, "maxLength": 140},
+			"after_summary":  map[string]any{"type": "string", "minLength": 2, "maxLength": 140},
+			"impact_scope":   map[string]any{"type": "string", "minLength": 2, "maxLength": 150},
+			"evidence_ids":   evidenceArray(3, hasUsageEvidence),
 			"selectable":     map[string]any{"type": "boolean"},
 		}
 		if targetActorSchema != nil {
@@ -1093,7 +1079,7 @@ func crewOperationSchemaVariants(
 				"group_name":       keyStr,
 				"template_kind":    map[string]any{"type": "string", "enum": templateEnum},
 				"purpose_slot":     map[string]any{"type": "string", "enum": purposeSlotEnum},
-				"member_actor_ids": actorArray(20),
+				"member_actor_ids": actorArray(12),
 			}),
 		}
 	}
@@ -1104,7 +1090,7 @@ func crewOperationSchemaVariants(
 			"group_name":       keyStr,
 			"template_kind":    map[string]any{"type": "string", "enum": templateEnum},
 			"purpose_slot":     map[string]any{"type": "string", "enum": purposeSlotEnum},
-			"member_actor_ids": actorArray(20),
+			"member_actor_ids": actorArray(12),
 		}),
 		makeVariant("assign_group_member", []string{"helper"}, actorStr(), []string{"group_key"}, map[string]any{
 			"group_key": keyStr,
@@ -1119,16 +1105,9 @@ func crewOperationSchemaVariants(
 		makeVariant("set_scenario_role", []string{"helper"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode"}, map[string]any{
 			"scenario_key":        keyStr,
 			"role_kind":           map[string]any{"type": "string", "enum": roleKindEnum},
-			"responsibility":      map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
+			"responsibility":      map[string]any{"type": "string", "minLength": 2, "maxLength": 140},
 			"handoff_to_actor_id": actorStr(),
-			"handoff_mode":        map[string]any{"type": "string", "enum": nonDirectHandoffModeEnum},
-		}),
-		makeVariant("set_scenario_role", []string{"helper"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode", "handoff_to_actor_id"}, map[string]any{
-			"scenario_key":        keyStr,
-			"role_kind":           map[string]any{"type": "string", "enum": roleKindEnum},
-			"responsibility":      map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"handoff_to_actor_id": actorStr(),
-			"handoff_mode":        map[string]any{"type": "string", "enum": []string{"direct_report"}},
+			"handoff_mode":        map[string]any{"type": "string", "enum": handoffModeEnum},
 		}),
 	}
 

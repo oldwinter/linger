@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	internalapi "github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -670,5 +675,247 @@ func TestCrewReviewR6_DualConcurrentProactiveChecksPreserveNewerEvidence(t *test
 				}
 			}
 		})
+	}
+}
+
+// TestCrewReviewR6_ReassignmentAggregationAndCompactPromptOnSixTaskFixture verifies on real PG17
+// that the 6-task, 2-helper family handoff fixture collapses repeated per-task reassignment items
+// into one aggregated evidence record while preserving exact 5/6 counts, source task titles,
+// compact ModelDiagnoser input/schema payloads, and end-to-end multi-op dry-run/apply/undo.
+func TestCrewReviewR6_ReassignmentAggregationAndCompactPromptOnSixTaskFixture(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	var capturedInput string
+	var capturedSchema []byte
+	var calID, planID string
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Instructions string `json:"instructions"`
+			Input        string `json:"input"`
+			Output       struct {
+				Name   string          `json:"name"`
+				Schema json.RawMessage `json:"schema"`
+			} `json:"output"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		capturedInput = req.Input
+		capturedSchema = req.Output.Schema
+
+		// Parse exact extracted evidence IDs from the wire input so the response cites real IDs.
+		start := strings.Index(req.Input, "{")
+		end := strings.LastIndex(req.Input, "}")
+		var evDoc struct {
+			EvidenceItems []struct {
+				EvidenceID string `json:"evidence_id"`
+				Kind       string `json:"kind"`
+			} `json:"evidence_items"`
+		}
+		_ = json.Unmarshal([]byte(req.Input[start:end+1]), &evDoc)
+		hoID := ""
+		for _, it := range evDoc.EvidenceItems {
+			if it.Kind == "manual_handoff_pattern" {
+				hoID = it.EvidenceID
+				break
+			}
+		}
+
+		draft := map[string]any{
+			"verdict":              "propose",
+			"recommended_template": "life_wheel",
+			"matter_key":           "family_schedule_handoff",
+			"headline":             "Organize family scheduling handoffs between Weekend planner and Family calendar.",
+			"summary":              "5 of 6 recent tasks moved manually from Weekend planner to Family calendar.",
+			"facts": []map[string]any{{
+				"basis":        "observed_fact",
+				"statement":    "5 of 6 recent tasks transferred from Weekend planner to Family calendar.",
+				"evidence_ids": []string{hoID},
+			}},
+			"bottlenecks": []map[string]any{{
+				"kind":             "manual_handoff_pattern",
+				"summary":          "Repeated manual transfer between Weekend planner and Family calendar.",
+				"helper_actor_ids": []string{planID, calID},
+				"evidence_ids":     []string{hoID},
+			}},
+			"operations": []map[string]any{
+				{
+					"operation_id":   "op_1",
+					"kind":           "upsert_group",
+					"template_lens":  "life_wheel",
+					"target_kind":    "group",
+					"target_label":   "Family scheduling",
+					"before_summary": "No shared family scheduling group.",
+					"after_summary":  "Group Weekend planner and Family calendar for family scheduling.",
+					"impact_scope":   "Organizes family scheduling membership only.",
+					"evidence_ids":   []string{hoID},
+					"selectable":     true,
+					"payload": map[string]any{
+						"focus_area":       "family",
+						"group_key":        "family_scheduling",
+						"group_name":       "Family scheduling",
+						"template_kind":    "life_wheel",
+						"purpose_slot":     "ongoing_help",
+						"member_actor_ids": []string{planID, calID},
+					},
+				},
+				{
+					"operation_id":   "op_2",
+					"kind":           "upsert_scenario",
+					"template_lens":  "life_wheel",
+					"target_kind":    "scenario",
+					"target_label":   "Family weekend plan",
+					"before_summary": "No dedicated entry helper for family weekend planning.",
+					"after_summary":  "Start family weekend planning with Weekend planner.",
+					"impact_scope":   "Applies to new family weekend planning tasks only.",
+					"evidence_ids":   []string{hoID},
+					"selectable":     true,
+					"payload": map[string]any{
+						"focus_area":           "family",
+						"scenario_key":         "family_weekend_plan",
+						"scenario_name":        "Family weekend plan",
+						"template_kind":        "life_wheel",
+						"group_key":            "family_scheduling",
+						"entry_agent_actor_id": planID,
+					},
+				},
+				{
+					"operation_id":    "op_3",
+					"kind":            "set_scenario_role",
+					"template_lens":   "life_wheel",
+					"target_kind":     "helper",
+					"target_actor_id": planID,
+					"target_label":    "Weekend planner",
+					"before_summary":  "No explicit handoff step.",
+					"after_summary":   "Ask before passing weekend options to Family calendar.",
+					"impact_scope":    "Applies to new family weekend plan tasks only.",
+					"evidence_ids":    []string{hoID},
+					"selectable":      true,
+					"payload": map[string]any{
+						"focus_area":          "family",
+						"scenario_key":        "family_weekend_plan",
+						"role_kind":           "coordinator",
+						"responsibility":      "Compare weekend outings and propose options.",
+						"handoff_mode":        "ask_user_first",
+						"handoff_to_actor_id": calID,
+					},
+				},
+				{
+					"operation_id":    "op_4",
+					"kind":            "set_scenario_role",
+					"template_lens":   "life_wheel",
+					"target_kind":     "helper",
+					"target_actor_id": calID,
+					"target_label":    "Family calendar",
+					"before_summary":  "No explicit review role.",
+					"after_summary":   "Confirm family calendar slots when requested.",
+					"impact_scope":    "Applies to new family weekend plan tasks only.",
+					"evidence_ids":    []string{hoID},
+					"selectable":      true,
+					"payload": map[string]any{
+						"focus_area":     "family",
+						"scenario_key":   "family_weekend_plan",
+						"role_kind":      "specialist",
+						"responsibility": "Check dates and confirm schedule slots.",
+						"handoff_mode":   "ask_user_first",
+					},
+				},
+			},
+		}
+		rawDraft, _ := json.Marshal(draft)
+		w.Header().Set("Content-Type", "application/json")
+		resp, _ := json.Marshal(map[string]any{"model": "stub-compact", "output": json.RawMessage(rawDraft)})
+		_, _ = w.Write(resp)
+	}))
+	t.Cleanup(stub.Close)
+
+	client, err := roomagent.NewModelCallClient(stub.URL, "isolated-test-token")
+	if err != nil {
+		t.Fatalf("NewModelCallClient: %v", err)
+	}
+	env, pool := newConnectedAnotherMeEnv(t, nil, withDeps(func(d *app.Deps) {
+		d.CrewDiagnoser = crew.NewModelDiagnoser(client, 15*time.Second)
+	}))
+	alice := env.login("alice", alicePassword)
+	calID = createTestHelper(t, env, alice, "Family calendar", "Summarize family schedules and event options", "Maintain family events.", "r6-cal").Actor.ID
+	planID = createTestHelper(t, env, alice, "Weekend planner", "Compare weekend outings for the family", "Plan weekends.", "r6-plan").Actor.ID
+	for i := 1; i <= 6; i++ {
+		to := calID
+		if i == 6 {
+			to = ""
+		}
+		seedWorkItemWithReassignment(t, pool, fmt.Sprintf("wi_r6_six_%d", i), "Family schedule", planID, to)
+	}
+
+	bundle, err := crew.ExtractEvidence(t.Context(), store.New(pool), acmeTenant, "actor_acme_alice", 28, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ExtractEvidence: %v", err)
+	}
+	if len(bundle.Items) != 4 || bundle.BaselineMetrics.ReassignmentCount != 5 || bundle.BaselineMetrics.ManualHandoffCount != 5 {
+		t.Fatalf("expected 4 aggregated evidence items with 5 reassignments / 5 handoffs, got len=%d metrics=%+v items=%+v",
+			len(bundle.Items), bundle.BaselineMetrics, bundle.Items)
+	}
+
+	status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{
+		"template_lens": "life_wheel",
+		"focus_areas":   []string{"family"},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("diagnose failed: status=%d body=%s", status, body)
+	}
+	var diagResp httpapi.CrewDiagnoseResponse
+	decode(t, body, &diagResp)
+
+	t.Logf("six-task fixture wire sizes: input=%d bytes, schema=%d bytes", len(capturedInput), len(capturedSchema))
+	if len(capturedInput) > 2900 {
+		t.Fatalf("expected compact wire input <= 2900 bytes (down from ~4678), got %d bytes", len(capturedInput))
+	}
+	if len(capturedSchema) > 10500 {
+		t.Fatalf("expected compact wire schema <= 10500 bytes (down from ~13836), got %d bytes", len(capturedSchema))
+	}
+	if !strings.Contains(capturedInput, "manual_handoff_pattern") || !strings.Contains(capturedInput, "Family schedule") {
+		t.Fatalf("wire input must retain real manual_handoff_pattern and Family schedule title: %s", capturedInput)
+	}
+	if strings.Contains(string(capturedSchema), "dry_run_example") {
+		t.Fatal("wire schema must omit unused dry_run_example")
+	}
+
+	// Verify full 4-op suggestion works end-to-end through dry-run -> apply -> replay -> undo.
+	ops := []string{"op_1", "op_2", "op_3", "op_4"}
+	status, _, dryBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/dry-run", map[string]any{
+		"suggestion_id":          diagResp.Suggestion.Id,
+		"focus_areas":            []string{"family"},
+		"selected_operation_ids": ops,
+		"sample_request":         "Plan Sunday",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("dry-run failed: status=%d body=%s", status, dryBody)
+	}
+	status, _, applyBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diagResp.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version":  diagResp.CrewStateVersion,
+		"selected_operation_ids": ops,
+	}, "r6-six-apply")
+	if status != http.StatusOK {
+		t.Fatalf("apply failed: status=%d body=%s", status, applyBody)
+	}
+	var applyResp httpapi.CrewApplyResponse
+	decode(t, applyBody, &applyResp)
+	if len(applyResp.Groups) != 1 || len(applyResp.Scenarios) != 1 || len(applyResp.Scenarios[0].Roles) != 2 {
+		t.Fatalf("expected 1 group, 1 scenario, 2 roles after apply, got groups=%d scenarios=%+v", len(applyResp.Groups), applyResp.Scenarios)
+	}
+	status, hdr, _ := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diagResp.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version":  diagResp.CrewStateVersion,
+		"selected_operation_ids": ops,
+	}, "r6-six-apply")
+	if status != http.StatusOK || hdr.Get("Idempotent-Replay") != "true" {
+		t.Fatalf("expected idempotent replay 200, got status=%d header=%q", status, hdr.Get("Idempotent-Replay"))
+	}
+	status, _, undoBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+applyResp.Revision.Id+"/undo", map[string]any{
+		"expected_crew_version": applyResp.CrewStateVersion,
+	}, "r6-six-undo")
+	if status != http.StatusOK {
+		t.Fatalf("undo failed: status=%d body=%s", status, undoBody)
 	}
 }

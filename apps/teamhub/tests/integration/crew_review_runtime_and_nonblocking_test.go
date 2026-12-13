@@ -1073,6 +1073,7 @@ func TestCrewReviewN4_UnrelatedAdjacentAndParallelTasksNotFalseHandoffs(t *testi
 	foundPairHandoff := false
 	foundExplicitRoomHandoff := false
 	reassignItems := 0
+	var reassignItem httpapi.CrewEvidenceItem
 	for _, item := range bundle2.Items {
 		switch item.Kind {
 		case httpapi.CrewEvidenceManualHandoffPattern:
@@ -1082,14 +1083,18 @@ func TestCrewReviewN4_UnrelatedAdjacentAndParallelTasksNotFalseHandoffs(t *testi
 			}
 		case httpapi.CrewEvidenceWorkItemReassignment:
 			reassignItems++
+			reassignItem = item
 		case httpapi.CrewEvidenceRoomHandoff:
 			foundExplicitRoomHandoff = true
 		}
 	}
-	if !foundPairHandoff || !foundExplicitRoomHandoff || reassignItems != 2 ||
+	if !foundPairHandoff || !foundExplicitRoomHandoff || reassignItems != 1 ||
+		reassignItem.Numerator == nil || *reassignItem.Numerator != 2 ||
+		!strings.Contains(reassignItem.Summary, "Real remove-then-add handoff") ||
+		!strings.Contains(reassignItem.Summary, "Real add-then-remove handoff") ||
 		bundle2.BaselineMetrics.ReassignmentCount != 2 || bundle2.BaselineMetrics.ManualHandoffCount != 3 {
-		t.Fatalf("unexpected evidence after 2 real reassignments + 1 explicit handoff: pair=%v room=%v reassignItems=%d metrics=%+v",
-			foundPairHandoff, foundExplicitRoomHandoff, reassignItems, bundle2.BaselineMetrics)
+		t.Fatalf("unexpected evidence after 2 real reassignments + 1 explicit handoff: pair=%v room=%v reassignItems=%d reassign=%+v metrics=%+v",
+			foundPairHandoff, foundExplicitRoomHandoff, reassignItems, reassignItem, bundle2.BaselineMetrics)
 	}
 }
 

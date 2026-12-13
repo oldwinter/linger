@@ -260,6 +260,13 @@ func appendWorkItemEvidence(
 	}
 	perHelper := make(map[string]*outcomeAgg)
 	pairHandoffs := make(map[string]int)
+	type reassignAgg struct {
+		helpers      []string
+		count        int
+		latest       time.Time
+		sampleTitles []string
+	}
+	reassignedBySet := make(map[string]*reassignAgg)
 
 	// Sort work-item assignment activities chronologically per work item so we detect ONLY
 	// genuine ordered transfers on the same work item (never unrelated adjacent tasks or
@@ -425,18 +432,53 @@ func appendWorkItemEvidence(
 		}
 		if assigned := uniqueStrings(reassignedHelpers); transfersRecorded > 0 && len(assigned) >= 2 {
 			baseline.ReassignmentCount++
-			occurred := wi.UpdatedAt.Time.UTC()
-			num := len(assigned)
-			items = append(items, httpapi.CrewEvidenceItem{
-				EvidenceId:     "ev_wi_reassign_" + wi.ID,
-				Kind:           httpapi.CrewEvidenceWorkItemReassignment,
-				WindowDays:     windowDays,
-				OccurredAt:     &occurred,
-				HelperActorIds: assigned,
-				Numerator:      &num,
-				Summary:        clipRunes(fmt.Sprintf("Task %q was reassigned across %d helpers (%s)", wi.Title, len(assigned), joinHelperNames(assigned, helperNames)), 280),
-			})
+			canonical := append([]string{}, assigned...)
+			sort.Strings(canonical)
+			setKey := strings.Join(canonical, ",")
+			agg := reassignedBySet[setKey]
+			if agg == nil {
+				agg = &reassignAgg{helpers: canonical}
+				reassignedBySet[setKey] = agg
+			}
+			agg.count++
+			if updated := wi.UpdatedAt.Time.UTC(); updated.After(agg.latest) {
+				agg.latest = updated
+			}
+			if title := clipRunes(wi.Title, 60); title != "" && len(agg.sampleTitles) < 3 {
+				dupTitle := false
+				for _, existing := range agg.sampleTitles {
+					if existing == title {
+						dupTitle = true
+						break
+					}
+				}
+				if !dupTitle {
+					agg.sampleTitles = append(agg.sampleTitles, title)
+				}
+			}
 		}
+	}
+
+	reassignKeys := make([]string, 0, len(reassignedBySet))
+	for k := range reassignedBySet {
+		reassignKeys = append(reassignKeys, k)
+	}
+	sort.Strings(reassignKeys)
+	for _, rk := range reassignKeys {
+		agg := reassignedBySet[rk]
+		occurred := agg.latest
+		count := agg.count
+		denom := max(baseline.ComparableTaskCount, count)
+		items = append(items, httpapi.CrewEvidenceItem{
+			EvidenceId:     "ev_wi_reassign_" + shortDigest(rk),
+			Kind:           httpapi.CrewEvidenceWorkItemReassignment,
+			WindowDays:     windowDays,
+			OccurredAt:     &occurred,
+			HelperActorIds: agg.helpers,
+			Numerator:      &count,
+			Denominator:    &denom,
+			Summary:        formatReassignmentSummary(count, agg.sampleTitles, agg.helpers, helperNames),
+		})
 	}
 
 	pairKeys := make([]string, 0, len(pairHandoffs))
@@ -689,6 +731,24 @@ func joinHelperNames(ids []string, names map[string]string) string {
 		out = append(out, helperLabel(id, names))
 	}
 	return strings.Join(out, ", ")
+}
+
+func formatReassignmentSummary(count int, sampleTitles, helpers []string, helperNames map[string]string) string {
+	names := joinHelperNames(helpers, helperNames)
+	if count == 1 {
+		if len(sampleTitles) > 0 {
+			return clipRunes(fmt.Sprintf("Task %q was reassigned across %d helpers (%s)", sampleTitles[0], len(helpers), names), 280)
+		}
+		return clipRunes(fmt.Sprintf("1 task was reassigned across %d helpers (%s)", len(helpers), names), 280)
+	}
+	if len(sampleTitles) > 0 {
+		quoted := make([]string, 0, len(sampleTitles))
+		for _, t := range sampleTitles {
+			quoted = append(quoted, fmt.Sprintf("%q", t))
+		}
+		return clipRunes(fmt.Sprintf("%d tasks (e.g., %s) were reassigned across %d helpers (%s)", count, strings.Join(quoted, ", "), len(helpers), names), 280)
+	}
+	return clipRunes(fmt.Sprintf("%d tasks were reassigned across %d helpers (%s)", count, len(helpers), names), 280)
 }
 
 func shortDigest(value string) string {

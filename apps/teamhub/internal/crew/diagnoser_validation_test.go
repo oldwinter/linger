@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,7 +13,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -1061,5 +1064,244 @@ func TestResolveSelectedOperations_RejectsUnsupportedOverrideFields(t *testing.T
 		{OperationId: "op_role_sib", EntryAgentActorId: &actorC},
 	}, helpers); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "conflicting explicit entry_agent_actor_id") {
 		t.Fatalf("linked target override conflicting with sibling role entry override must fail ErrInvalid, got %v", err)
+	}
+}
+
+func TestCrewEvidence_AggregatesDuplicateReassignmentsAndPreservesDistinctSets(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
+	helperNames := map[string]string{
+		"actor_plan":     "Weekend planner",
+		"actor_calendar": "Family calendar",
+		"actor_review":   "Code Reviewer",
+	}
+	makeTransfer := func(idx int, title, from, to string) (store.ListCrewEvidenceWorkItemsRow, []store.ListCrewEvidenceWorkItemActivitiesRow) {
+		wiID := fmt.Sprintf("wi_agg_%d", idx)
+		created := now.Add(-time.Duration(48-idx) * time.Hour)
+		updated := created.Add(2 * time.Hour)
+		row := store.ListCrewEvidenceWorkItemsRow{
+			ID:               wiID,
+			Title:            title,
+			State:            "open",
+			AssigneeActorIds: []string{to},
+			CreatedAt:        pgtype.Timestamptz{Time: created, Valid: true},
+			UpdatedAt:        pgtype.Timestamptz{Time: updated, Valid: true},
+		}
+		if to == "" {
+			row.AssigneeActorIds = []string{from}
+			return row, nil
+		}
+		acts := []store.ListCrewEvidenceWorkItemActivitiesRow{
+			{ID: wiID + "_rm", WorkItemID: wiID, Kind: "assignment_removed", TargetActorID: from, OccurredAt: pgtype.Timestamptz{Time: created.Add(time.Hour), Valid: true}},
+			{ID: wiID + "_add", WorkItemID: wiID, Kind: "assignment_added", TargetActorID: to, OccurredAt: pgtype.Timestamptz{Time: updated, Valid: true}},
+		}
+		return row, acts
+	}
+
+	// 1. Six-task sample: 5 identical reassigned "Family schedule" tasks + 1 single-helper task
+	//    collapse into 1 aggregated work_item_reassignment + 1 manual_handoff_pattern + 2 outcomes = 4 items.
+	var wis []store.ListCrewEvidenceWorkItemsRow
+	var acts []store.ListCrewEvidenceWorkItemActivitiesRow
+	for i := 1; i <= 6; i++ {
+		to := "actor_calendar"
+		if i == 6 {
+			to = ""
+		}
+		w, a := makeTransfer(i, "Family schedule", "actor_plan", to)
+		wis = append(wis, w)
+		acts = append(acts, a...)
+	}
+	items5, metrics5 := appendWorkItemEvidence(nil, httpapi.CrewWindowMetrics{WindowDays: 28}, wis, acts, helperNames, 28)
+	if len(items5) != 4 {
+		t.Fatalf("expected 4 compact evidence items (1 reassign + 1 handoff pair + 2 outcomes), got %d: %+v", len(items5), items5)
+	}
+	if metrics5.ReassignmentCount != 5 || metrics5.ManualHandoffCount != 5 || metrics5.ComparableTaskCount != 6 {
+		t.Fatalf("unexpected baseline metrics: %+v", metrics5)
+	}
+	var reassignEv httpapi.CrewEvidenceItem
+	for _, it := range items5 {
+		if it.Kind == httpapi.CrewEvidenceWorkItemReassignment {
+			reassignEv = it
+		}
+	}
+	if !strings.HasPrefix(reassignEv.EvidenceId, "ev_wi_reassign_") ||
+		reassignEv.Numerator == nil || *reassignEv.Numerator != 5 ||
+		reassignEv.Denominator == nil || *reassignEv.Denominator != 6 ||
+		!strings.Contains(reassignEv.Summary, "Family schedule") {
+		t.Fatalf("aggregated reassignment evidence must keep prefix, 5/6 counts, and source title: %+v", reassignEv)
+	}
+	fp5 := computeEvidenceFingerprint(items5)
+
+	// 2. Adding a 6th reassigned task changes Numerator (5->6) and EvidenceFingerprint.
+	w7, a7 := makeTransfer(7, "Family schedule", "actor_plan", "actor_calendar")
+	items6, _ := appendWorkItemEvidence(nil, httpapi.CrewWindowMetrics{WindowDays: 28}, append(wis, w7), append(acts, a7...), helperNames, 28)
+	if fp6 := computeEvidenceFingerprint(items6); fp6 == fp5 {
+		t.Fatalf("adding another reassigned task must change evidence fingerprint: %q", fp6)
+	}
+
+	// 3. A distinct helper set produces a separate work_item_reassignment entry, and 35 tasks never push out handoff/outcome items.
+	for i := 8; i <= 38; i++ {
+		w, a := makeTransfer(i, fmt.Sprintf("Schedule #%d", i), "actor_plan", "actor_calendar")
+		wis = append(wis, w)
+		acts = append(acts, a...)
+	}
+	wOther, aOther := makeTransfer(39, "Code review prep", "actor_plan", "actor_review")
+	wis = append(wis, wOther)
+	acts = append(acts, aOther...)
+	itemsMany, metricsMany := appendWorkItemEvidence(nil, httpapi.CrewWindowMetrics{WindowDays: 28}, wis, acts, helperNames, 28)
+	if len(itemsMany) > 10 {
+		t.Fatalf("35+ reassigned tasks across 2 pairs must stay bounded well below 30 items, got %d", len(itemsMany))
+	}
+	reassignCount, handoffCount, outcomeCount := 0, 0, 0
+	for _, it := range itemsMany {
+		switch it.Kind {
+		case httpapi.CrewEvidenceWorkItemReassignment:
+			reassignCount++
+		case httpapi.CrewEvidenceManualHandoffPattern:
+			handoffCount++
+		case httpapi.CrewEvidenceWorkItemOutcome:
+			outcomeCount++
+		}
+	}
+	if reassignCount != 2 || handoffCount != 2 || outcomeCount != 3 || metricsMany.ReassignmentCount != 37 {
+		t.Fatalf("expected 2 reassign sets, 2 handoff pairs, 3 outcomes, 37 total reassignments; got r=%d h=%d o=%d metrics=%+v",
+			reassignCount, handoffCount, outcomeCount, metricsMany)
+	}
+}
+
+func TestCrewDiagnosisInputAndSchema_CompactBoundsPreserveSemanticsAndMultiOp(t *testing.T) {
+	t.Parallel()
+
+	input := familyHandoffTestInput()
+	input.Evidence.ActiveHelpers["actor_review"] = HelperRecord{ActorID: "actor_review", DisplayName: "Code Reviewer", Description: "Reviews changes", Status: "active"}
+	input.Evidence.ActiveHelpers["actor_research"] = HelperRecord{ActorID: "actor_research", DisplayName: "Research Analyst", Description: "Drafts briefs", Status: "active"}
+	input.Evidence.ActiveHelpers["actor_official"] = HelperRecord{ActorID: "actor_official", DisplayName: "@official", Description: "", Status: "active"}
+	n5, d6 := 5, 6
+	evReassign := httpapi.CrewEvidenceItem{
+		EvidenceId:     "ev_wi_reassign_abc12345",
+		Kind:           httpapi.CrewEvidenceWorkItemReassignment,
+		WindowDays:     28,
+		HelperActorIds: []string{"actor_calendar", "actor_plan"},
+		Numerator:      &n5,
+		Denominator:    &d6,
+		Summary:        `5 tasks (e.g., "Family schedule") were reassigned across 2 helpers (Family calendar, Weekend planner)`,
+	}
+	input.Evidence.Items = append(input.Evidence.Items, evReassign)
+	input.Evidence.ByID[evReassign.EvidenceId] = evReassign
+
+	rendered, err := renderDiagnosisPromptInput(input)
+	if err != nil {
+		t.Fatalf("renderDiagnosisPromptInput: %v", err)
+	}
+	if strings.Contains(rendered, "crew.template.") || strings.Contains(rendered, "label_key") {
+		t.Fatalf("prompt input should omit internal template i18n keys: %s", rendered)
+	}
+	for _, want := range []string{"life_wheel", "by_purpose", "expert_panel", "life_assistant", "Family schedule", `"selected_focus_areas":["family"]`} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("prompt input missing required semantic field %q", want)
+		}
+	}
+
+	schema := crewDiagnosisOutputSchema(input)
+	props := schema["properties"].(map[string]any)
+	if _, hasDryRun := props["dry_run_example"]; hasDryRun {
+		t.Fatal("model output schema must omit unused dry_run_example")
+	}
+	if got := props["facts"].(map[string]any)["maxItems"].(int); got != 4 {
+		t.Fatalf("expected facts.maxItems=4, got %d", got)
+	}
+	if got := props["bottlenecks"].(map[string]any)["maxItems"].(int); got != 3 {
+		t.Fatalf("expected bottlenecks.maxItems=3, got %d", got)
+	}
+	opsSchema := props["operations"].(map[string]any)
+	if got := opsSchema["maxItems"].(int); got != 6 {
+		t.Fatalf("expected operations.maxItems=6, got %d", got)
+	}
+	variants := opsSchema["items"].(map[string]any)["anyOf"].([]map[string]any)
+	if len(variants) != 4 {
+		t.Fatalf("expected 4 deduplicated base operation variants (upsert_group, assign_group_member, upsert_scenario, set_scenario_role), got %d", len(variants))
+	}
+	roleVariantCount := 0
+	for _, v := range variants {
+		vProps := v["properties"].(map[string]any)
+		if got := vProps["evidence_ids"].(map[string]any)["maxItems"].(int); got != 2 {
+			t.Fatalf("expected operation evidence_ids.maxItems clamped to len(evidenceIDs)=2, got %d", got)
+		}
+		if vProps["kind"].(map[string]any)["enum"].([]string)[0] == "set_scenario_role" {
+			roleVariantCount++
+		}
+	}
+	if roleVariantCount != 1 {
+		t.Fatalf("expected single unified set_scenario_role schema variant, got %d", roleVariantCount)
+	}
+	rawSchema, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal schema: %v", err)
+	}
+	if len(rawSchema) >= 9500 {
+		t.Fatalf("expected compact schema under 9500 bytes for 5 helpers + 2 evidence items, got %d bytes", len(rawSchema))
+	}
+
+	// Legal multi-operation proposal (group + scenario + 2 roles including direct_report) must still pass strict validation,
+	// while direct_report without handoff_to_actor_id must still fail closed.
+	multiOpDraft := wrapFamilyDraft([]map[string]any{
+		makeFamilyOp("op_1", "upsert_group", "group", "", map[string]any{
+			"focus_area":       "family",
+			"group_key":        "family_sched",
+			"group_name":       "Family schedules",
+			"template_kind":    "life_wheel",
+			"purpose_slot":     "ongoing_help",
+			"member_actor_ids": []string{"actor_plan", "actor_calendar"},
+		}),
+		makeFamilyOp("op_2", "upsert_scenario", "scenario", "", map[string]any{
+			"focus_area":           "family",
+			"scenario_key":         "family_weekend",
+			"scenario_name":        "Family weekend planning",
+			"template_kind":        "life_wheel",
+			"group_key":            "family_sched",
+			"entry_agent_actor_id": "actor_plan",
+		}),
+		makeFamilyOp("op_3", "set_scenario_role", "helper", "actor_plan", map[string]any{
+			"focus_area":          "family",
+			"scenario_key":        "family_weekend",
+			"role_kind":           "coordinator",
+			"responsibility":      "Compare weekend options and send shortlist.",
+			"handoff_mode":        "direct_report",
+			"handoff_to_actor_id": "actor_calendar",
+		}),
+		makeFamilyOp("op_4", "set_scenario_role", "helper", "actor_calendar", map[string]any{
+			"focus_area":     "family",
+			"scenario_key":   "family_weekend",
+			"role_kind":      "specialist",
+			"responsibility": "Check dates and confirm schedule.",
+			"handoff_mode":   "ask_user_first",
+		}),
+	})
+	draft, err := ParseAndValidateDiagnosisDraft(multiOpDraft, input, "test-model")
+	if err != nil {
+		t.Fatalf("legal 4-op proposal with direct_report must pass validation, got %v", err)
+	}
+	if len(draft.Operations) != 4 {
+		t.Fatalf("expected 4 validated operations, got %d", len(draft.Operations))
+	}
+	missingRecipient := wrapFamilyDraft([]map[string]any{
+		makeFamilyOp("op_1", "upsert_scenario", "scenario", "", map[string]any{
+			"focus_area":           "family",
+			"scenario_key":         "family_weekend",
+			"scenario_name":        "Family weekend planning",
+			"template_kind":        "life_wheel",
+			"entry_agent_actor_id": "actor_plan",
+		}),
+		makeFamilyOp("op_2", "set_scenario_role", "helper", "actor_plan", map[string]any{
+			"focus_area":     "family",
+			"scenario_key":   "family_weekend",
+			"role_kind":      "coordinator",
+			"responsibility": "Send shortlist.",
+			"handoff_mode":   "direct_report",
+		}),
+	})
+	if _, err := ParseAndValidateDiagnosisDraft(missingRecipient, input, "test-model"); !errors.Is(err, ErrInvalidModelOutput) {
+		t.Fatalf("direct_report without handoff_to_actor_id must still fail closed with ErrInvalidModelOutput, got %v", err)
 	}
 }
