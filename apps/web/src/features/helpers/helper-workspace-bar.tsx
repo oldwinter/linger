@@ -5,9 +5,10 @@ import {
   BookOpen01Icon,
   CheckmarkCircle02Icon,
   Clock01Icon,
+  Delete02Icon,
+  Flag01Icon,
   PlusSignIcon,
   SparklesIcon,
-  Target02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMemo, useState } from "react";
 
@@ -15,9 +16,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type {
   TeamHubDocument,
+  TeamHubHelperKnowledgeSource,
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -25,28 +28,46 @@ import {
   summarizeHelperGoals,
   type HelperProfileSummary,
 } from "./helper-model";
+import { helperChatMessages as cm } from "./helper-chat.messages";
+import { helperSurfaceMessages as sm } from "./helper-surface.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface HelperMaterialEntry {
   readonly id: string;
+  readonly knowledgeSourceId?: string;
+  readonly provenance?: string;
   readonly title: string;
   readonly preview?: string;
 }
 
 /**
- * Extracts readable material headings from an Agent's real memory markdown and
- * linked Room documents so "Ask anytime" helpers surface real reference sources.
+ * Combines authoritative Helper Knowledge Sources, linked Room documents, and
+ * readable Agent memory sections so "Ask anytime" helpers surface real sources.
  */
 export function parseHelperMaterialEntries({
   documents = [],
+  knowledgeSources = [],
   memoryMarkdown = "",
 }: {
   readonly documents?: readonly TeamHubDocument[];
+  readonly knowledgeSources?: readonly TeamHubHelperKnowledgeSource[];
   readonly memoryMarkdown?: string;
 }): HelperMaterialEntry[] {
   const entries: HelperMaterialEntry[] = [];
+  const seenDocumentIds = new Set<string>();
+  for (const source of knowledgeSources) {
+    if (!source?.id || !source.title) continue;
+    if (source.document_id) seenDocumentIds.add(source.document_id);
+    entries.push({
+      id: `ks:${source.id}`,
+      knowledgeSourceId: source.id,
+      preview: source.content?.trim().slice(0, 120) || undefined,
+      provenance: source.provenance_label?.trim() || undefined,
+      title: source.title,
+    });
+  }
   for (const doc of documents) {
-    if (doc?.id && doc.title) {
+    if (doc?.id && doc.title && !seenDocumentIds.has(doc.id)) {
       entries.push({ id: `doc:${doc.id}`, title: doc.title });
     }
   }
@@ -81,11 +102,13 @@ export function HelperWorkspaceBar({
   activeRunsCount = 0,
   documents = [],
   helper,
+  knowledgeSources = [],
   memoryMarkdown = "",
   onAddGoal,
   onAddMaterial,
   onCompleteGoal,
   onConfigureReminders,
+  onDeleteKnowledgeSource,
   onInspectGoal,
   onRestore,
   onReuseExperience,
@@ -96,11 +119,13 @@ export function HelperWorkspaceBar({
   readonly activeRunsCount?: number;
   readonly documents?: readonly TeamHubDocument[];
   readonly helper: HelperProfileSummary;
+  readonly knowledgeSources?: readonly TeamHubHelperKnowledgeSource[];
   readonly memoryMarkdown?: string;
   readonly onAddGoal?: () => void;
   readonly onAddMaterial?: () => void;
   readonly onCompleteGoal?: (item: TeamHubWorkItem) => void;
   readonly onConfigureReminders?: () => void;
+  readonly onDeleteKnowledgeSource?: (sourceId: string) => void;
   readonly onInspectGoal?: (item: TeamHubWorkItem) => void;
   readonly onRestore?: () => void;
   readonly onReuseExperience?: () => void;
@@ -125,8 +150,13 @@ export function HelperWorkspaceBar({
     [routines],
   );
   const materials = useMemo(
-    () => parseHelperMaterialEntries({ documents, memoryMarkdown }),
-    [documents, memoryMarkdown],
+    () =>
+      parseHelperMaterialEntries({
+        documents,
+        knowledgeSources,
+        memoryMarkdown,
+      }),
+    [documents, knowledgeSources, memoryMarkdown],
   );
 
   // Legacy agents without an explicit helper purpose stay completely unobtrusive.
@@ -138,14 +168,14 @@ export function HelperWorkspaceBar({
   if (helper.archived) {
     return (
       <section
-        aria-label={t(m.archivedReadOnlyBadge)}
+        aria-label={t(sm.archivedReadOnlyBadge)}
         className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/45 px-3.5 py-2.5 text-xs"
         data-testid="helper-workspace-bar"
       >
         <div className="flex min-w-0 items-center gap-2 text-app-muted">
           <Icon className="shrink-0" icon={Archive02Icon} size={14} />
           <span className="truncate font-medium text-foreground">
-            {t(m.archivedReadOnlyBadge)}
+            {t(sm.archivedReadOnlyBadge)}
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -168,7 +198,7 @@ export function HelperWorkspaceBar({
               type="button"
             >
               <Icon icon={ArchiveRestoreIcon} size={13} />
-              {t(m.restoreHelperAction)}
+              {t(cm.restoreHelperAction)}
             </Button>
           ) : null}
         </div>
@@ -277,16 +307,40 @@ export function HelperWorkspaceBar({
               <ul className="space-y-1.5">
                 {materials.slice(0, 6).map((entry) => (
                   <li
-                    className="rounded-lg border border-border/70 bg-card px-2.5 py-1.5"
+                    className="flex items-start justify-between gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5"
                     key={entry.id}
                   >
-                    <p className="truncate text-xs font-medium text-foreground">
-                      {entry.title}
-                    </p>
-                    {entry.preview ? (
-                      <p className="mt-0.5 truncate text-2xs text-app-muted">
-                        {entry.preview}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-foreground">
+                        {entry.title}
                       </p>
+                      {entry.preview ? (
+                        <p className="mt-0.5 truncate text-2xs text-app-muted">
+                          {entry.preview}
+                        </p>
+                      ) : null}
+                      {entry.provenance ? (
+                        <p className="mt-0.5 truncate text-2xs text-app-subtle">
+                          {t(m.saveSnippetSourceLabel, {
+                            source: entry.provenance,
+                          })}
+                        </p>
+                      ) : null}
+                    </div>
+                    {entry.knowledgeSourceId &&
+                    helper.canWriteMaterials &&
+                    onDeleteKnowledgeSource ? (
+                      <Button
+                        aria-label={t(commonMessages.remove)}
+                        onClick={() =>
+                          onDeleteKnowledgeSource(entry.knowledgeSourceId!)
+                        }
+                        size="compactIcon"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={13} />
+                      </Button>
                     ) : null}
                   </li>
                 ))}
@@ -313,7 +367,7 @@ export function HelperWorkspaceBar({
           type="button"
         >
           <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-sun-500/15 text-sun-700">
-            <Icon icon={Target02Icon} size={13} />
+            <Icon icon={Flag01Icon} size={13} />
           </span>
           <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <span className="font-medium text-foreground tabular-nums">

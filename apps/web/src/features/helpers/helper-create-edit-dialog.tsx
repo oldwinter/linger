@@ -74,7 +74,9 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  commitReuseExperienceHandoff,
   createHelperWithPlacement,
+  previewHelperHandoff,
   updateHelperProfile,
 } from "./helper-contract";
 import {
@@ -90,7 +92,26 @@ import {
   HELPER_PURPOSE_META,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
+import { helperSurfaceMessages as sm } from "./helper-surface.messages";
 import { helpersMessages as m } from "./helpers.messages";
+
+const PURPOSE_DIALOG_COPY = {
+  goal: {
+    description: m.purposeGoalDesc,
+    followUpLabel: m.followUpGoalLabel,
+    followUpPlaceholder: m.followUpGoalPlaceholder,
+  },
+  ongoing: {
+    description: m.purposeOngoingDesc,
+    followUpLabel: m.followUpOngoingLabel,
+    followUpPlaceholder: m.followUpOngoingPlaceholder,
+  },
+  reference: {
+    description: m.purposeReferenceDesc,
+    followUpLabel: m.followUpReferenceLabel,
+    followUpPlaceholder: m.followUpReferencePlaceholder,
+  },
+} as const;
 
 const LOCAL_RUNTIME_LABELS: Record<TeamHubLocalRuntimeType, string> = {
   claude: "Claude Code",
@@ -183,14 +204,50 @@ export function HelperCreateEditDialog({
         : "",
   }));
 
+  const reusePreviewQuery = useQuery({
+    queryKey: [
+      "teamhub",
+      tenantId,
+      "agent",
+      reuseSource?.actorId ?? "",
+      "handoff-preview-new",
+    ],
+    queryFn: () =>
+      previewHelperHandoff(client, {
+        mode: "to_new_helper",
+        sourceAgentActorId: reuseSource!.actorId,
+        tenantId,
+      }),
+    enabled:
+      isReuse &&
+      Boolean(reuseSource?.actorId) &&
+      typeof client.api?.POST === "function",
+    retry: false,
+    staleTime: 30_000,
+  });
+
   // Reuse mode: explicit user-selected experience entries (none carried silently)
-  const reuseCandidates = useMemo(
-    () =>
-      (reuseSource?.experienceCandidates ?? [])
-        .map((entry) => entry.trim())
-        .filter(Boolean),
-    [reuseSource],
-  );
+  const reuseCandidates = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const raw of reuseSource?.experienceCandidates ?? []) {
+      const trimmed = raw.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        list.push(trimmed);
+      }
+    }
+    for (const candidate of reusePreviewQuery.data?.candidate_items ?? []) {
+      const label = candidate.content.trim()
+        ? `${candidate.title.trim()}: ${candidate.content.trim()}`
+        : candidate.title.trim();
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        list.push(label);
+      }
+    }
+    return list;
+  }, [reusePreviewQuery.data?.candidate_items, reuseSource]);
   const [selectedExperiences, setSelectedExperiences] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -352,12 +409,14 @@ export function HelperCreateEditDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       if (isEdit && editTarget) {
-        const shouldPauseRoutines =
-          conversionImpact?.willPauseRoutines ||
-          (editTarget.purpose === "ongoing" &&
-            purpose === "ongoing" &&
-            (editTarget.expectation ?? "").trim() !==
-              currentExpectation.trim());
+        const pausedOnPurposeChange = Boolean(
+          conversionImpact?.willPauseRoutines,
+        );
+        const shouldPauseScheduleChange =
+          !pausedOnPurposeChange &&
+          editTarget.purpose === "ongoing" &&
+          purpose === "ongoing" &&
+          (editTarget.expectation ?? "").trim() !== currentExpectation.trim();
         await updateHelperProfile(client, queryClient, {
           agentId: editTarget.actorId,
           description: intent.trim(),
@@ -365,9 +424,10 @@ export function HelperCreateEditDialog({
           expectation: currentExpectation.trim(),
           expectedConfigurationRevision: editTarget.configurationRevision,
           name: name.trim(),
-          pauseEnabledRoutines: shouldPauseRoutines
+          pauseEnabledRoutines: shouldPauseScheduleChange
             ? editTarget.enabledRoutines
             : undefined,
+          pauseRoutinesOnPurposeChange: pausedOnPurposeChange,
           purpose,
           tenantId,
         });
@@ -384,29 +444,48 @@ export function HelperCreateEditDialog({
         throw new Error(t(m.deviceSetupNeeded));
       }
 
-      const reuseDraft =
-        isReuse && reuseSource
-          ? buildReuseExperienceDraft({
-              completionCriteria: currentExpectation,
-              goalPrompt: intent,
-              selectedExperiences: confirmedReuseExperiences,
-              sourceHelperActorId: reuseSource.actorId,
-              sourceHelperName: reuseSource.name,
-            })
-          : undefined;
+      const placementInput = {
+        computerId: selectedComputer.computer_id,
+        model: selectedModel.id,
+        reasoningEffort: selectedEffort,
+        runtimeType: selectedRuntime.type,
+        workspaceGrantId: firstGrant.grant_id,
+      };
+
+      if (isReuse && reuseSource) {
+        const reuseDraft = buildReuseExperienceDraft({
+          completionCriteria: currentExpectation,
+          goalPrompt: intent,
+          selectedExperiences: confirmedReuseExperiences,
+          sourceHelperActorId: reuseSource.actorId,
+          sourceHelperName: reuseSource.name,
+        });
+        const committed = await commitReuseExperienceHandoff(
+          client,
+          queryClient,
+          {
+            description: intent.trim(),
+            expectation: currentExpectation.trim(),
+            name: name.trim(),
+            placement: placementInput,
+            purpose,
+            selectedItems: reuseDraft.confirmedExperiences.map((line) => ({
+              content: line,
+              source_kind: "custom" as const,
+              title: line.slice(0, 80),
+            })),
+            sourceAgentActorId: reuseSource.actorId,
+            tenantId,
+          },
+        );
+        return { actorId: committed.actorId, roomId: committed.roomId };
+      }
 
       return await createHelperWithPlacement(client, queryClient, {
-        confirmedExperiences: reuseDraft?.confirmedExperiences,
         description: intent.trim(),
         expectation: currentExpectation.trim(),
         name: name.trim(),
-        placement: {
-          computerId: selectedComputer.computer_id,
-          model: selectedModel.id,
-          reasoningEffort: selectedEffort,
-          runtimeType: selectedRuntime.type,
-          workspaceGrantId: firstGrant.grant_id,
-        },
+        placement: placementInput,
         purpose,
         tenantId,
       });
@@ -488,7 +567,7 @@ export function HelperCreateEditDialog({
     ? t(m.editHelperTitle)
     : isReuse
       ? t(m.reuseHelperTitle)
-      : t(m.createHelperTitle);
+      : t(sm.createHelperTitle);
 
   const modelsLink = (text: string) => (
     <Link
@@ -504,7 +583,7 @@ export function HelperCreateEditDialog({
   if (confirmConversion && isEdit && editTarget && conversionImpact) {
     const fromLabel = editTarget.purpose
       ? t(HELPER_PURPOSE_META[editTarget.purpose].label)
-      : t(m.purposeUnclassified);
+      : t(sm.purposeUnclassified);
     const toLabel = t(HELPER_PURPOSE_META[purpose].label);
     return (
       <ModalDialog
@@ -560,7 +639,7 @@ export function HelperCreateEditDialog({
     );
   }
 
-  const purposeMeta = HELPER_PURPOSE_META[purpose];
+  const purposeMeta = PURPOSE_DIALOG_COPY[purpose];
   const formattedModelLabel = selectedModel
     ? formatRuntimeModel(selectedModel, t).name
     : "";

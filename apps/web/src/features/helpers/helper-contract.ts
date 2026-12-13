@@ -1,64 +1,157 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
+import {
+  idempotencyHeader,
+  teamHubData,
+  teamHubDone,
+} from "@/features/teamhub/teamhub-api";
 import {
   createTeamHubIdempotencyKey,
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubAgentArchivePreview,
+  TeamHubAgentArchiveRequest,
+  TeamHubAgentArchiveResponse,
   TeamHubAgentReasoningEffort,
+  TeamHubAgentRestoreResponse,
+  TeamHubHelperFromConversationRequest,
+  TeamHubHelperFromConversationResponse,
+  TeamHubHelperGoalCompleteResponse,
+  TeamHubHelperHandoffCommitResponse,
+  TeamHubHelperHandoffItemInput,
+  TeamHubHelperHandoffPreview,
+  TeamHubHelperIntakePlanResponse,
+  TeamHubHelperKnowledgeSource,
+  TeamHubHelperOverview,
+  TeamHubHelperPurpose,
   TeamHubLocalRuntimeType,
-  TeamHubRoomListItem,
   TeamHubRoutine,
-  TeamHubTenantAgent,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import {
   anotherMeQueryKey,
+  roomQueriesKey,
   roomRoutinesQueryKey,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
   tenantRoomsQueryKey,
 } from "@/features/rooms/room-queries";
-import { createTenantAgent } from "@/features/rooms/members/create-tenant-agent";
 import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
-import {
-  isHelperPurpose,
-  type HelperProfileSummary,
-  type HelperPurpose,
-  type ReuseExperienceDraft,
-} from "./helper-model";
+
+import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
+export {
+  buildHelperDirectory,
+  fromWireHelperPurpose,
+  resolveHelperProfileFromAgent,
+} from "./helper-surface-lite";
 
 /**
- * Forward-compatible structured helper fields that `lx-helpers-core` will
- * surface on `TenantAgent` once the shared OpenAPI contract lands.
- * Reading them via a narrow guard lets the Web/Desktop client seamlessly
- * hydrate real backend helper metadata without fabricating a second store.
- */
-interface CoreHelperExtensionFields {
-  readonly helper_purpose?: unknown;
-  readonly helper_expectation?: unknown;
-  readonly helper_rule?: unknown;
-  readonly archived_at?: unknown;
-  readonly lifecycle_state?: unknown;
-}
-
-/**
- * Capability flags describing which dedicated `lx-helpers-core` backend
- * contracts are currently wired into `@linger/wire-contracts`.
- * Updated in one place when `lx-helpers-core` merges its OpenAPI contract.
+ * Capability flags confirming the shared `lx-helpers-core` OpenAPI contracts
+ * (`3acd90841`) are wired into `@linger/wire-contracts`.
  */
 export const HELPER_CORE_CONTRACT_STATUS = {
-  /** Dedicated structured helper_purpose / helper_expectation fields on Agent API. */
-  structuredPurposeContract: false,
-  /** Dedicated active-helper archive & restore endpoints with server-side preflight. */
-  activeHelperArchiveContract: false,
-  /** Dedicated atomic goal-completion + authorized handoff endpoint. */
-  atomicHandoffContract: false,
-  /** Dedicated structured reference note / citation contract. */
-  structuredReferenceMaterialsContract: false,
+  structuredPurposeContract: true,
+  activeHelperArchiveContract: true,
+  atomicHandoffContract: true,
+  structuredReferenceMaterialsContract: true,
 } as const;
+
+/** Maps UI purpose tokens to canonical TeamHub OpenAPI `HelperPurpose` values. */
+export function toWireHelperPurpose(
+  purpose: HelperPurpose,
+): TeamHubHelperPurpose {
+  switch (purpose) {
+    case "goal":
+      return "one_time_goal";
+    case "ongoing":
+      return "ongoing_help";
+    case "reference":
+      return "on_demand_qa";
+  }
+}
+
+export function archivedHelpersQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "agents", "archived"] as const;
+}
+
+export function helperOverviewQueryKey(tenantId: string, agentId: string) {
+  return ["teamhub", tenantId, "agent", agentId, "helper-overview"] as const;
+}
+
+export function helperArchivePreviewQueryKey(
+  tenantId: string,
+  agentId: string,
+) {
+  return ["teamhub", tenantId, "agent", agentId, "archive-preview"] as const;
+}
+
+export function helperKnowledgeSourcesQueryKey(
+  tenantId: string,
+  agentId: string,
+) {
+  return ["teamhub", tenantId, "agent", agentId, "knowledge-sources"] as const;
+}
+
+export function archivedHelpersQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+) {
+  return {
+    queryKey: archivedHelpersQueryKey(tenantId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/agents", {
+          params: {
+            path: { tenantId },
+            query: { limit: 100, status: "archived" },
+          },
+        }),
+      ),
+    staleTime: 15_000,
+  };
+}
+
+export function helperOverviewQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  agentId: string,
+) {
+  return {
+    queryKey: helperOverviewQueryKey(tenantId, agentId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+          {
+            params: { path: { agentId, tenantId } },
+          },
+        ),
+      ),
+    staleTime: 10_000,
+  };
+}
+
+export function helperArchivePreviewQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  agentId: string,
+) {
+  return {
+    queryKey: helperArchivePreviewQueryKey(tenantId, agentId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview",
+          {
+            params: { path: { agentId, tenantId } },
+          },
+        ),
+      ),
+    staleTime: 0,
+  };
+}
 
 export interface HelperPlacementInput {
   readonly computerId: string;
@@ -94,6 +187,7 @@ export interface UpdateHelperInput {
   readonly purpose?: HelperPurpose;
   readonly expectation: string;
   readonly existingInstructions: string;
+  readonly pauseRoutinesOnPurposeChange?: boolean;
   readonly pauseEnabledRoutines?: readonly TeamHubRoutine[];
 }
 
@@ -103,11 +197,14 @@ export interface SaveHelperSnippetInput {
   readonly topic: string;
   readonly content: string;
   readonly sourceLabel: string;
+  readonly sourceRoomId?: string;
+  readonly sourceMessageId?: string;
 }
 
 export interface CompleteHelperGoalInput {
   readonly tenantId: string;
   readonly roomId: string;
+  readonly agentActorId: string;
   readonly workItem: TeamHubWorkItem;
   readonly summaryNote?: string;
   readonly handoff?: {
@@ -116,81 +213,10 @@ export interface CompleteHelperGoalInput {
     readonly entries: readonly {
       readonly title: string;
       readonly content: string;
+      readonly sourceKind?: TeamHubHelperHandoffItemInput["source_kind"];
+      readonly sourceRef?: string;
     }[];
   };
-}
-
-/** Reads structured helper fields from a TeamHub TenantAgent + optional Direct Room. */
-export function resolveHelperProfileFromAgent({
-  agent,
-  currentActorId,
-  directRoom,
-}: {
-  readonly agent: TeamHubTenantAgent;
-  readonly currentActorId?: string;
-  readonly directRoom?: TeamHubRoomListItem;
-}): HelperProfileSummary {
-  const ext = agent as TeamHubTenantAgent & CoreHelperExtensionFields;
-  const purpose = isHelperPurpose(ext.helper_purpose)
-    ? ext.helper_purpose
-    : undefined;
-  const rawExpectation =
-    typeof ext.helper_expectation === "string"
-      ? ext.helper_expectation
-      : typeof ext.helper_rule === "string"
-        ? ext.helper_rule
-        : undefined;
-  const archivedAt =
-    typeof ext.archived_at === "string"
-      ? ext.archived_at
-      : directRoom?.archived_at;
-  const archived = ext.lifecycle_state === "archived" || Boolean(archivedAt);
-  const isAnotherMe = agent.agent_type === "anotherme";
-  const sponsorOwned =
-    currentActorId !== undefined && agent.created_by.id === currentActorId;
-
-  return {
-    actorId: agent.actor.id,
-    roomId: directRoom?.id,
-    name: agent.actor.display_name,
-    description: agent.description ?? "",
-    purpose,
-    expectation: rawExpectation?.trim() || undefined,
-    archived,
-    archivedAt,
-    isAnotherMe,
-    canEdit: sponsorOwned && !isAnotherMe && !archived,
-    canArchive: sponsorOwned && !isAnotherMe,
-    canWriteMaterials: sponsorOwned && !isAnotherMe && !archived,
-    configurationRevision: agent.configuration_revision,
-  };
-}
-
-/** Builds a normalized list of HelperProfileSummary values from real TeamHub queries. */
-export function buildHelperDirectory({
-  agents,
-  currentActorId,
-  rooms,
-}: {
-  readonly agents: readonly TeamHubTenantAgent[];
-  readonly currentActorId?: string;
-  readonly rooms: readonly TeamHubRoomListItem[];
-}): HelperProfileSummary[] {
-  const directRoomByActorId = new Map<string, TeamHubRoomListItem>();
-  for (const room of rooms) {
-    if (room.kind === "direct" && room.direct_peer?.id) {
-      directRoomByActorId.set(room.direct_peer.id, room);
-    }
-  }
-  return agents
-    .filter((agent) => Boolean(agent?.actor?.id))
-    .map((agent) =>
-      resolveHelperProfileFromAgent({
-        agent,
-        currentActorId,
-        directRoom: directRoomByActorId.get(agent.actor.id),
-      }),
-    );
 }
 
 /**
@@ -247,15 +273,20 @@ export async function invalidateHelperQueries(
   queryClient: QueryClient,
   tenantId: string,
   roomId?: string,
+  agentId?: string,
 ) {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: tenantActorsQueryKey(tenantId) }),
     queryClient.invalidateQueries({ queryKey: tenantAgentsQueryKey(tenantId) }),
     queryClient.invalidateQueries({
+      queryKey: archivedHelpersQueryKey(tenantId),
+    }),
+    queryClient.invalidateQueries({
       queryKey: tenantAgentAvailabilityQueryKey(tenantId),
     }),
     queryClient.invalidateQueries({ queryKey: anotherMeQueryKey(tenantId) }),
     queryClient.invalidateQueries({ queryKey: tenantRoomsQueryKey(tenantId) }),
+    queryClient.invalidateQueries({ queryKey: roomQueriesKey(tenantId) }),
     queryClient.invalidateQueries({
       queryKey: ["teamhub", tenantId, "work-items"],
     }),
@@ -266,11 +297,28 @@ export async function invalidateHelperQueries(
           }),
         ]
       : []),
+    ...(agentId
+      ? [
+          queryClient.invalidateQueries({
+            queryKey: helperOverviewQueryKey(tenantId, agentId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: helperArchivePreviewQueryKey(tenantId, agentId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: helperKnowledgeSourcesQueryKey(tenantId, agentId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: agentMemoryQueryKey(tenantId, agentId),
+          }),
+        ]
+      : []),
   ]);
 }
 
 /**
- * Creates a real TeamHub Agent + Direct Room for a new Helper.
+ * Creates a real TeamHub Helper (`POST /v0/tenants/{tenantId}/agents` with
+ * structured `helper_purpose`, `helper_rule`, and `open_direct_room: true`).
  * Reminders are NEVER auto-enabled during creation.
  */
 export async function createHelperWithPlacement(
@@ -285,40 +333,64 @@ export async function createHelperWithPlacement(
     purpose: input.purpose,
   });
 
-  const actor = await createTenantAgent(client, {
-    agentType: "general",
-    ...(input.avatarKey ? { avatarKey: input.avatarKey } : {}),
-    description: input.description.trim(),
-    instructions,
-    model: input.placement.model,
-    name: input.name.trim(),
-    placement: {
-      computerId: input.placement.computerId,
-      runtimeType: input.placement.runtimeType,
-      type: "local",
-      workspaceGrantId: input.placement.workspaceGrantId,
-    },
-    reasoningEffort: input.placement.reasoningEffort,
-    ...(input.templateId ? { templateId: input.templateId } : {}),
-    tenantId: input.tenantId,
-    visibilityScope: "sponsor",
-  });
-
-  const directRoom = await teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/direct-rooms", {
+  const created = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/agents", {
       params: { path: { tenantId: input.tenantId } },
-      body: { peer_actor_id: actor.id },
+      body: {
+        agent_type: "general",
+        ...(input.avatarKey ? { avatar_key: input.avatarKey } : {}),
+        ...(input.description.trim()
+          ? { description: input.description.trim() }
+          : {}),
+        helper_purpose: toWireHelperPurpose(input.purpose),
+        ...(input.expectation.trim()
+          ? { helper_rule: input.expectation.trim() }
+          : {}),
+        instructions,
+        name: input.name.trim(),
+        open_direct_room: true,
+        runtime: {
+          model: input.placement.model.trim(),
+          ...(input.placement.reasoningEffort
+            ? { reasoning_effort: input.placement.reasoningEffort }
+            : {}),
+          placement: {
+            computer_id: input.placement.computerId,
+            runtime_type: input.placement.runtimeType,
+            type: "local" as const,
+            workspace_grant_id: input.placement.workspaceGrantId,
+          },
+        },
+        ...(input.templateId ? { template_id: input.templateId } : {}),
+        visibility_scope: "sponsor",
+      },
     }),
   );
 
-  await invalidateHelperQueries(queryClient, input.tenantId, directRoom.id);
+  let roomId = created.direct_room_id;
+  if (!roomId) {
+    const directRoom = await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/direct-rooms", {
+        params: { path: { tenantId: input.tenantId } },
+        body: { peer_actor_id: created.actor.id },
+      }),
+    );
+    roomId = directRoom.id;
+  }
 
-  return { actorId: actor.id, roomId: directRoom.id };
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    roomId,
+    created.actor.id,
+  );
+
+  return { actorId: created.actor.id, roomId };
 }
 
 /**
- * Updates a real TeamHub Agent's profile and pauses enabled routines if the
- * user confirmed a purpose change away from `ongoing` (or cadence change).
+ * Updates a real TeamHub Helper's name, description, `helper_purpose`, and
+ * `helper_rule`, pausing routines when leaving `ongoing_help` or changing cadence.
  */
 export async function updateHelperProfile(
   client: TeamHubClient,
@@ -339,8 +411,18 @@ export async function updateHelperProfile(
       body: {
         description: input.description.trim(),
         expected_configuration_revision: input.expectedConfigurationRevision,
+        ...(input.purpose
+          ? { helper_purpose: toWireHelperPurpose(input.purpose) }
+          : {}),
+        helper_rule: input.expectation.trim(),
         instructions: nextInstructions,
         name: input.name.trim(),
+        ...(input.pauseRoutinesOnPurposeChange !== undefined
+          ? {
+              pause_routines_on_purpose_change:
+                input.pauseRoutinesOnPurposeChange,
+            }
+          : {}),
       },
     }),
   );
@@ -363,98 +445,438 @@ export async function updateHelperProfile(
     );
   }
 
-  await invalidateHelperQueries(queryClient, input.tenantId);
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    undefined,
+    input.agentId,
+  );
 }
 
 /**
- * Appends a user-authored or conversation-selected snippet to an authorized
- * helper's real Agent Memory store with optimistic concurrency (`expected_revision`).
+ * Archives a Sponsor-owned Helper reversibly through the transactional archive
+ * endpoint with explicit blocker policies (defaulting to blocking active runs).
  */
-export async function saveSnippetToHelperMemory(
+export async function archiveHelper(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: {
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly roomId?: string;
+    readonly expectedConfigurationRevision: number;
+    readonly activeRunPolicy?: TeamHubAgentArchiveRequest["active_run_policy"];
+    readonly pendingDecisionPolicy?: TeamHubAgentArchiveRequest["pending_decision_policy"];
+    readonly openWorkPolicy?: TeamHubAgentArchiveRequest["open_work_policy"];
+  },
+): Promise<TeamHubAgentArchiveResponse> {
+  const result = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/archive", {
+      params: {
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: { agentId: input.agentId, tenantId: input.tenantId },
+      },
+      body: {
+        active_run_policy: input.activeRunPolicy ?? "block",
+        expected_configuration_revision: input.expectedConfigurationRevision,
+        open_work_policy: input.openWorkPolicy ?? "keep_open",
+        pending_decision_policy: input.pendingDecisionPolicy ?? "keep_open",
+      },
+    }),
+  );
+
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    input.roomId,
+    input.agentId,
+  );
+  return result;
+}
+
+/**
+ * Restores an archived Sponsor-owned Helper to active without backfilling
+ * missed work or auto-enabling paused routines.
+ */
+export async function restoreHelper(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: {
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly roomId?: string;
+    readonly expectedConfigurationRevision: number;
+  },
+): Promise<TeamHubAgentRestoreResponse> {
+  const result = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/restore", {
+      params: {
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: { agentId: input.agentId, tenantId: input.tenantId },
+      },
+      body: {
+        expected_configuration_revision: input.expectedConfigurationRevision,
+      },
+    }),
+  );
+
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    input.roomId,
+    input.agentId,
+  );
+  return result;
+}
+
+/**
+ * Saves a user-authored material or selected chat snippet into an authorized
+ * Helper's curated knowledge sources (using `from-conversation` when backed by
+ * an explicit source message, or `knowledge-sources` for direct notes).
+ */
+export async function saveSnippetToHelperMaterials(
   client: TeamHubClient,
   queryClient: QueryClient,
   input: SaveHelperSnippetInput,
+): Promise<TeamHubHelperKnowledgeSource | undefined> {
+  if (input.sourceRoomId && input.sourceMessageId) {
+    const body: TeamHubHelperFromConversationRequest = {
+      action: "reuse_helper",
+      confirmed: true,
+      confirmed_summary: input.content.trim(),
+      note_title: input.topic.trim(),
+      reuse_mode: "add_knowledge_note",
+      source_message_ids: [input.sourceMessageId],
+      source_room_id: input.sourceRoomId,
+      target_agent_actor_id: input.targetAgentActorId,
+    };
+    const response: TeamHubHelperFromConversationResponse = await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/helpers/from-conversation", {
+        params: {
+          header: idempotencyHeader(createTeamHubIdempotencyKey()),
+          path: { tenantId: input.tenantId },
+        },
+        body,
+      }),
+    );
+    await invalidateHelperQueries(
+      queryClient,
+      input.tenantId,
+      response.direct_room_id,
+      input.targetAgentActorId,
+    );
+    return response.created_knowledge_source;
+  }
+
+  const created = await teamHubData(
+    client.api.POST(
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      {
+        params: {
+          header: idempotencyHeader(createTeamHubIdempotencyKey()),
+          path: {
+            agentId: input.targetAgentActorId,
+            tenantId: input.tenantId,
+          },
+        },
+        body: {
+          content: input.content.trim(),
+          ...(input.sourceLabel.trim()
+            ? { provenance_label: input.sourceLabel.trim() }
+            : {}),
+          source_kind: "note",
+          title: input.topic.trim(),
+        },
+      },
+    ),
+  );
+
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    undefined,
+    input.targetAgentActorId,
+  );
+  return created;
+}
+
+export async function deleteHelperKnowledgeSource(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: {
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly sourceId: string;
+  },
 ): Promise<void> {
-  const current = await teamHubData(
-    client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/memory", {
-      params: {
-        path: {
-          tenantId: input.tenantId,
-          agentId: input.targetAgentActorId,
+  await teamHubDone(
+    client.api.DELETE(
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}",
+      {
+        params: {
+          path: {
+            agentId: input.agentId,
+            sourceId: input.sourceId,
+            tenantId: input.tenantId,
+          },
         },
       },
-    }),
+    ),
   );
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    undefined,
+    input.agentId,
+  );
+}
 
-  const heading = input.topic.trim();
-  const body = input.content.trim();
-  const source = input.sourceLabel.trim();
-  const block = [`### ${heading}`, body, source ? `Source: ${source}` : ""]
-    .filter(Boolean)
-    .join("\n");
-
-  const existingMemory = current.memory.trim();
-  const nextMemory = existingMemory ? `${existingMemory}\n\n${block}` : block;
-
-  await teamHubData(
-    client.api.PUT("/v0/tenants/{tenantId}/agents/{agentId}/memory", {
-      params: {
-        path: {
-          tenantId: input.tenantId,
-          agentId: input.targetAgentActorId,
+/** Requests a server-verified preview + SHA-256 digest for selective handoff. */
+export async function previewHelperHandoff(
+  client: TeamHubClient,
+  input: {
+    readonly tenantId: string;
+    readonly sourceAgentActorId: string;
+    readonly mode: "to_existing_helper" | "to_new_helper";
+    readonly targetAgentActorId?: string;
+    readonly workItemId?: string;
+    readonly selectedItems?: readonly TeamHubHelperHandoffItemInput[];
+  },
+): Promise<TeamHubHelperHandoffPreview> {
+  return await teamHubData(
+    client.api.POST(
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview",
+      {
+        params: {
+          path: {
+            agentId: input.sourceAgentActorId,
+            tenantId: input.tenantId,
+          },
+        },
+        body: {
+          mode: input.mode,
+          ...(input.targetAgentActorId
+            ? { target_agent_actor_id: input.targetAgentActorId }
+            : {}),
+          ...(input.workItemId ? { work_item_id: input.workItemId } : {}),
+          ...(input.selectedItems
+            ? { selected_items: [...input.selectedItems] }
+            : {}),
         },
       },
-      body: {
-        expected_revision: current.revision,
-        memory: nextMemory,
-        note: `Saved material: ${heading}`,
-        summary: current.summary,
-      },
-    }),
+    ),
   );
-
-  await queryClient.invalidateQueries({
-    queryKey: agentMemoryQueryKey(input.tenantId, input.targetAgentActorId),
-  });
 }
 
 /**
- * Completes a real goal WorkItem and optionally hands off ONLY explicitly
- * user-selected entries to an authorized target helper.
+ * Completes a real goal Work Item via `completeHelperGoal` and optionally
+ * executes a preview-confirmed selective handoff (`to_existing_helper`) of
+ * ONLY user-checked entries to an authorized active Helper.
  */
 export async function completeHelperGoalWithHandoff(
   client: TeamHubClient,
   queryClient: QueryClient,
   input: CompleteHelperGoalInput,
-): Promise<void> {
-  await teamHubData(
-    client.api.POST("/v0/work-items/{workItemId}/transitions", {
+): Promise<TeamHubHelperGoalCompleteResponse> {
+  const completed = await teamHubData(
+    client.api.POST(
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
+      {
+        params: {
+          header: idempotencyHeader(createTeamHubIdempotencyKey()),
+          path: {
+            agentId: input.agentActorId,
+            tenantId: input.tenantId,
+            workItemId: input.workItem.id,
+          },
+        },
+        body: {
+          expected_version: input.workItem.version,
+          ...(input.summaryNote?.trim()
+            ? { summary: input.summaryNote.trim() }
+            : {}),
+        },
+      },
+    ),
+  );
+
+  if (input.handoff && input.handoff.entries.length > 0) {
+    const selectedItems: TeamHubHelperHandoffItemInput[] =
+      input.handoff.entries.map((entry) => ({
+        content: entry.content.trim(),
+        ...(entry.sourceKind ? { source_kind: entry.sourceKind } : {}),
+        ...(entry.sourceRef ? { source_ref: entry.sourceRef } : {}),
+        title: entry.title.trim(),
+      }));
+    const preview = await previewHelperHandoff(client, {
+      mode: "to_existing_helper",
+      selectedItems,
+      sourceAgentActorId: input.agentActorId,
+      targetAgentActorId: input.handoff.targetAgentActorId,
+      tenantId: input.tenantId,
+      workItemId: input.workItem.id,
+    });
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/handoffs", {
+        params: {
+          header: idempotencyHeader(createTeamHubIdempotencyKey()),
+          path: {
+            agentId: input.agentActorId,
+            tenantId: input.tenantId,
+          },
+        },
+        body: {
+          confirmed_items: preview.confirmed_items,
+          confirmed_payload_sha256: preview.payload_sha256,
+          mode: "to_existing_helper",
+          target_agent_actor_id: input.handoff.targetAgentActorId,
+          work_item_id: input.workItem.id,
+        },
+      }),
+    );
+    await invalidateHelperQueries(
+      queryClient,
+      input.tenantId,
+      undefined,
+      input.handoff.targetAgentActorId,
+    );
+  }
+
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    input.roomId,
+    input.agentActorId,
+  );
+  return completed;
+}
+
+/**
+ * Starts a brand-new Helper carrying ONLY explicitly confirmed experience items
+ * via the server-verified `to_new_helper` handoff protocol (never copying old
+ * chat history, permissions/credentials, or reminder schedules).
+ */
+export async function commitReuseExperienceHandoff(
+  client: TeamHubClient,
+  queryClient: QueryClient,
+  input: {
+    readonly tenantId: string;
+    readonly sourceAgentActorId: string;
+    readonly name: string;
+    readonly description: string;
+    readonly purpose: HelperPurpose;
+    readonly expectation: string;
+    readonly placement?: HelperPlacementInput;
+    readonly selectedItems: readonly TeamHubHelperHandoffItemInput[];
+  },
+): Promise<{
+  readonly actorId: string;
+  readonly roomId: string;
+  readonly response: TeamHubHelperHandoffCommitResponse;
+}> {
+  const preview = await previewHelperHandoff(client, {
+    mode: "to_new_helper",
+    selectedItems: input.selectedItems,
+    sourceAgentActorId: input.sourceAgentActorId,
+    tenantId: input.tenantId,
+  });
+
+  const instructions = composeHelperInstructions({
+    confirmedExperiences: preview.confirmed_items.map(
+      (item) => `${item.title}: ${item.content}`,
+    ),
+    description: input.description,
+    expectation: input.expectation,
+    purpose: input.purpose,
+  });
+
+  const response = await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/handoffs", {
       params: {
-        path: { workItemId: input.workItem.id },
         header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: {
+          agentId: input.sourceAgentActorId,
+          tenantId: input.tenantId,
+        },
       },
       body: {
-        expected_version: input.workItem.version,
-        resolution: "completed",
-        state: "resolved",
+        confirmed_items: preview.confirmed_items,
+        confirmed_payload_sha256: preview.payload_sha256,
+        mode: "to_new_helper",
+        new_helper: {
+          ...(input.description.trim()
+            ? { description: input.description.trim() }
+            : {}),
+          helper_purpose: toWireHelperPurpose(input.purpose),
+          ...(input.expectation.trim()
+            ? { helper_rule: input.expectation.trim() }
+            : {}),
+          instructions,
+          name: input.name.trim(),
+          open_direct_room: true,
+          ...(input.placement
+            ? {
+                runtime: {
+                  model: input.placement.model.trim(),
+                  ...(input.placement.reasoningEffort
+                    ? { reasoning_effort: input.placement.reasoningEffort }
+                    : {}),
+                  placement: {
+                    computer_id: input.placement.computerId,
+                    runtime_type: input.placement.runtimeType,
+                    type: "local" as const,
+                    workspace_grant_id: input.placement.workspaceGrantId,
+                  },
+                },
+              }
+            : {}),
+        },
       },
     }),
   );
 
-  if (input.handoff && input.handoff.entries.length > 0) {
-    const mergedContent = input.handoff.entries
-      .map((entry) => `- ${entry.title}: ${entry.content}`)
-      .join("\n");
-    await saveSnippetToHelperMemory(client, queryClient, {
-      content: mergedContent,
-      sourceLabel: input.handoff.sourceHelperName,
-      targetAgentActorId: input.handoff.targetAgentActorId,
-      tenantId: input.tenantId,
-      topic: input.workItem.title,
-    });
+  const actorId = response.target_agent.actor.id;
+  let roomId = response.direct_room_id;
+  if (!roomId) {
+    const directRoom = await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/direct-rooms", {
+        params: { path: { tenantId: input.tenantId } },
+        body: { peer_actor_id: actorId },
+      }),
+    );
+    roomId = directRoom.id;
   }
 
-  await invalidateHelperQueries(queryClient, input.tenantId, input.roomId);
+  await invalidateHelperQueries(queryClient, input.tenantId, roomId, actorId);
+  return { actorId, response, roomId };
+}
+
+/** Plans guided Helper intake on the server (similar active Helpers + extracts). */
+export async function planHelperIntake(
+  client: TeamHubClient,
+  input: {
+    readonly tenantId: string;
+    readonly intentText: string;
+    readonly preferredPurpose?: HelperPurpose;
+    readonly sourceRoomId?: string;
+    readonly sourceMessageIds?: readonly string[];
+  },
+): Promise<TeamHubHelperIntakePlanResponse> {
+  return await teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/helpers/intake-plan", {
+      params: { path: { tenantId: input.tenantId } },
+      body: {
+        intent: input.intentText.trim(),
+        ...(input.preferredPurpose
+          ? { preferred_purpose: toWireHelperPurpose(input.preferredPurpose) }
+          : {}),
+        ...(input.sourceRoomId ? { source_room_id: input.sourceRoomId } : {}),
+        ...(input.sourceMessageIds?.length
+          ? { source_message_ids: [...input.sourceMessageIds] }
+          : {}),
+      },
+    }),
+  );
 }
 
 /**
@@ -505,6 +927,13 @@ export async function createHelperGoalFromExperience(
     }),
   );
 
-  await invalidateHelperQueries(queryClient, input.tenantId, input.roomId);
+  await invalidateHelperQueries(
+    queryClient,
+    input.tenantId,
+    input.roomId,
+    input.assigneeActorId,
+  );
   return created;
 }
+
+export type { TeamHubAgentArchivePreview, TeamHubHelperOverview };

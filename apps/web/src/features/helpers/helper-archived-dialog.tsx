@@ -5,20 +5,30 @@ import {
   Search01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { roomChatPath } from "@/features/rooms/room-routes";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  archivedHelpersQueryOptions,
+  fromWireHelperPurpose,
+} from "./helper-contract";
 import type { HelperProfileSummary } from "./helper-model";
 import {
   HELPER_PURPOSE_META,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
+import { helperChatMessages as cm } from "./helper-chat.messages";
+import { helperSurfaceMessages as sm } from "./helper-surface.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface ArchivedHelperListEntry {
@@ -29,7 +39,31 @@ export interface ArchivedHelperListEntry {
   readonly expectation?: string;
   readonly purpose?: HelperProfileSummary["purpose"];
   readonly archivedAt?: string;
+  readonly configurationRevision?: number;
   readonly canRestore: boolean;
+}
+
+const EMPTY_ARCHIVED_AGENTS: readonly TeamHubTenantAgent[] = [];
+
+function ArchivedAgentsSync({
+  client,
+  onLoaded,
+  tenantId,
+}: {
+  readonly client: TeamHubClient;
+  readonly onLoaded: (agents: readonly TeamHubTenantAgent[]) => void;
+  readonly tenantId: string;
+}) {
+  const query = useQuery({
+    ...archivedHelpersQueryOptions(client, tenantId),
+    enabled: typeof client.api?.GET === "function",
+    retry: false,
+  });
+  const agents = query.data?.items ?? EMPTY_ARCHIVED_AGENTS;
+  useEffect(() => {
+    onLoaded(agents);
+  }, [agents, onLoaded]);
+  return null;
 }
 
 /**
@@ -52,34 +86,69 @@ export function HelperArchivedDialog({
 }) {
   const t = useT();
   const navigate = useNavigate();
+  const runtime = useOptionalTeamHubRuntime();
   const [query, setQuery] = useState("");
+  const [serverArchivedAgents, setServerArchivedAgents] = useState<
+    readonly TeamHubTenantAgent[]
+  >(EMPTY_ARCHIVED_AGENTS);
+
+  const mergedItems = useMemo(() => {
+    const byKey = new Map<string, ArchivedHelperListEntry>();
+    for (const item of items) {
+      byKey.set(item.actorId ?? item.roomId, item);
+    }
+    for (const agent of serverArchivedAgents) {
+      if (!agent?.actor?.id) continue;
+      const existing = byKey.get(agent.actor.id);
+      byKey.set(agent.actor.id, {
+        actorId: agent.actor.id,
+        archivedAt: agent.archived_at ?? existing?.archivedAt,
+        canRestore: true,
+        configurationRevision: agent.configuration_revision,
+        description: agent.description ?? existing?.description,
+        expectation: agent.helper_rule ?? existing?.expectation,
+        name: agent.actor.display_name,
+        purpose:
+          fromWireHelperPurpose(agent.helper_purpose) ?? existing?.purpose,
+        roomId: agent.direct_room_id ?? existing?.roomId ?? "",
+      });
+    }
+    return [...byKey.values()];
+  }, [items, serverArchivedAgents]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
-    if (!q) return items;
-    return items.filter((item) =>
+    if (!q) return mergedItems;
+    return mergedItems.filter((item) =>
       [item.name, item.description ?? "", item.expectation ?? ""].some(
         (field) => field.toLocaleLowerCase().includes(q),
       ),
     );
-  }, [items, query]);
+  }, [mergedItems, query]);
 
   return (
     <ModalDialog
       closeOnBackdrop
       onClose={onClose}
       size="md"
-      title={t(m.archivedHelpersTitle)}
+      title={t(sm.archivedHelpersTitle)}
     >
       <div
         className="space-y-3.5 px-5 py-4"
         data-testid="archived-helpers-dialog"
       >
+        {runtime ? (
+          <ArchivedAgentsSync
+            client={runtime.client}
+            onLoaded={setServerArchivedAgents}
+            tenantId={tenantId}
+          />
+        ) : null}
         <p className="text-xs leading-5 text-app-muted">
-          {t(m.archivedHelpersHint)}
+          {t(cm.archivedHelpersHint)}
         </p>
 
-        {items.length > 0 ? (
+        {mergedItems.length > 0 ? (
           <label className="relative flex items-center">
             <span className="pointer-events-none absolute left-3 text-app-muted">
               <Icon icon={Search01Icon} size={14} />
@@ -100,7 +169,7 @@ export function HelperArchivedDialog({
           <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-muted/30 px-4 py-8 text-center">
             <Icon className="text-app-muted" icon={Archive02Icon} size={20} />
             <p className="text-xs text-app-muted">
-              {items.length === 0
+              {mergedItems.length === 0
                 ? t(m.archivedHelpersEmpty)
                 : t(m.searchHelpersEmpty)}
             </p>
@@ -110,11 +179,11 @@ export function HelperArchivedDialog({
             {filtered.map((item) => {
               const purposeLabel = item.purpose
                 ? t(HELPER_PURPOSE_META[item.purpose].label)
-                : t(m.archived);
+                : t(sm.archived);
               return (
                 <li
                   className="flex flex-wrap items-center gap-3 px-3.5 py-3 transition-colors hover:bg-app-hover/60"
-                  key={item.roomId}
+                  key={item.actorId ?? item.roomId}
                 >
                   <HelperPurposeIconTile
                     archived
@@ -154,21 +223,23 @@ export function HelperArchivedDialog({
                         type="button"
                       >
                         <Icon icon={ArchiveRestoreIcon} size={13} />
-                        {t(m.restoreHelperAction)}
+                        {t(cm.restoreHelperAction)}
                       </Button>
                     ) : null}
-                    <Button
-                      onClick={() => {
-                        onClose();
-                        void navigate(roomChatPath(tenantId, item.roomId));
-                      }}
-                      size="compact"
-                      tone="ghost"
-                      type="button"
-                    >
-                      {t(m.archivedOpenAction)}
-                      <Icon icon={ArrowRight01Icon} size={13} />
-                    </Button>
+                    {item.roomId ? (
+                      <Button
+                        onClick={() => {
+                          onClose();
+                          void navigate(roomChatPath(tenantId, item.roomId));
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        {t(m.archivedOpenAction)}
+                        <Icon icon={ArrowRight01Icon} size={13} />
+                      </Button>
+                    ) : null}
                   </div>
                 </li>
               );

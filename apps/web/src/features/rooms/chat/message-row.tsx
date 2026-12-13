@@ -1,8 +1,6 @@
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import {
   AlarmClockIcon,
-  BookmarkAdd01Icon,
-  BookOpen01Icon,
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
@@ -36,8 +34,7 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
-import { extractMessageCitations } from "@/features/helpers/helper-model";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { helperChatMessages as helpersMessages } from "@/features/helpers/helper-chat.messages";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -116,6 +113,11 @@ import { MessageMarkdown } from "./message-markdown";
 const AgentMessageAirlockReceiptBadge = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .AgentMessageAirlockReceiptBadge,
+}));
+
+const LazyMessageReferenceCitations = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-citations-strip"))
+    .MessageReferenceCitations,
 }));
 
 function AgentMessageAirlockReceiptSlot({
@@ -1038,11 +1040,19 @@ function ConversationMessageRow({
                 tenantId={tenantId}
               />
             ) : null}
-            {isAgent && !card ? (
-              <MessageReferenceCitations
-                message={message}
-                onOpenMessageFile={onOpenMessageFile}
-              />
+            {isAgent &&
+            !card &&
+            ((message.attachments?.length ?? 0) > 0 ||
+              message.segments?.some(
+                (segment) =>
+                  segment.type === "document" || segment.type === "file",
+              )) ? (
+              <Suspense fallback={null}>
+                <LazyMessageReferenceCitations
+                  message={message}
+                  onOpenMessageFile={onOpenMessageFile}
+                />
+              </Suspense>
             ) : null}
           </div>
           {bubbled ? null : messageSideMeta}
@@ -1288,7 +1298,7 @@ function ConversationMessageActions({
 
   if (onSaveToHelper && !hasCardPayload && rawMessage.trim()) {
     overflowItems.push({
-      icon: <Icon icon={BookmarkAdd01Icon} size={14} />,
+      icon: <Icon icon={NoteEditIcon} size={14} />,
       label: t(helpersMessages.saveSnippetAction),
       onSelect: () => onSaveToHelper(message),
     });
@@ -1682,55 +1692,5 @@ function PendingImage({ file }: { file: File }) {
       decoding="async"
       src={image.url}
     />
-  );
-}
-
-/** Displays real document/file citations referenced by an assistant message. */
-function MessageReferenceCitations({
-  message,
-  onOpenMessageFile,
-}: {
-  readonly message: TeamHubMessage;
-  readonly onOpenMessageFile?: MessageRowProps["onOpenMessageFile"];
-}) {
-  const t = useT();
-  const citations = useMemo(() => extractMessageCitations(message), [message]);
-  if (citations.length === 0) return null;
-  return (
-    <div
-      aria-label={t(helpersMessages.workspaceCitationsLabel)}
-      className="mt-1.5 flex flex-wrap items-center gap-1.5"
-      data-testid="message-reference-citations"
-    >
-      <span className="inline-flex items-center gap-1 text-2xs text-app-muted">
-        <Icon icon={BookOpen01Icon} size={12} />
-        {t(helpersMessages.workspaceCitationsLabel)}
-      </span>
-      {citations.map((citation) =>
-        citation.documentId && onOpenMessageFile ? (
-          <button
-            className="inline-flex max-w-[220px] items-center rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 text-2xs font-medium text-app-body transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            key={citation.id}
-            onClick={() =>
-              onOpenMessageFile({
-                content: citation.title,
-                document_id: citation.documentId!,
-                type: "document",
-              })
-            }
-            type="button"
-          >
-            <span className="truncate">{citation.title}</span>
-          </button>
-        ) : (
-          <span
-            className="inline-flex max-w-[220px] items-center rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 text-2xs text-app-muted"
-            key={citation.id}
-          >
-            <span className="truncate">{citation.title}</span>
-          </span>
-        ),
-      )}
-    </div>
   );
 }

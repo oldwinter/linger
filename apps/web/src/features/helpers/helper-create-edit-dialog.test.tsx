@@ -92,17 +92,15 @@ describe("HelperCreateEditDialog", () => {
           id: "actor-new",
           tenant_id: "t-1",
           kind: "agent",
-          display_name: "Sunday Dinner",
+          display_name: "Recipe Advisor",
           created_at: "2026-12-01T00:00:00Z",
         },
         agent_management_id: "mgmt-1",
         agent_type: "general",
         configuration_revision: 1,
+        direct_room_id: "room-new",
       };
     });
-    runtime.server.on("POST", "/v0/tenants/{tenantId}/direct-rooms", () => ({
-      id: "room-new",
-    }));
 
     const onClose = vi.fn();
     render(
@@ -170,8 +168,11 @@ describe("HelperCreateEditDialog", () => {
     expect(onClose).toHaveBeenCalledOnce();
     expect(createdBodies).toHaveLength(1);
     expect(createdBodies[0]).toMatchObject({
-      name: "Recipe Advisor",
       description: "Remind me every Sunday to plan family dinners",
+      helper_purpose: "on_demand_qa",
+      helper_rule: "My recipe notes",
+      name: "Recipe Advisor",
+      open_direct_room: true,
     });
   });
 
@@ -241,10 +242,9 @@ describe("HelperCreateEditDialog", () => {
     ).toBe("Help me with apartment packing checklist");
   });
 
-  it("confirms purpose change and pauses enabled routines when leaving ongoing help", async () => {
+  it("confirms purpose change and requests server routine pause when leaving ongoing help", async () => {
     const runtime = createTestTeamHubRuntime();
     const patchedAgents: unknown[] = [];
-    const patchedRoutines: unknown[] = [];
     runtime.server.on(
       "PATCH",
       "/v0/tenants/{tenantId}/agents/{agentId}",
@@ -253,10 +253,6 @@ describe("HelperCreateEditDialog", () => {
         return { configuration_revision: 2 };
       },
     );
-    runtime.server.on("PATCH", "/v0/routines/{routineId}", ({ body }) => {
-      patchedRoutines.push(body);
-      return { id: "rt-1", enabled: false, revision: 2 };
-    });
 
     const onClose = vi.fn();
     render(
@@ -306,7 +302,10 @@ describe("HelperCreateEditDialog", () => {
       expect(onClose).toHaveBeenCalledOnce();
     });
     expect(patchedAgents).toHaveLength(1);
-    expect(patchedRoutines).toEqual([{ enabled: false, expected_revision: 1 }]);
+    expect(patchedAgents[0]).toMatchObject({
+      helper_purpose: "on_demand_qa",
+      pause_routines_on_purpose_change: true,
+    });
   });
 
   it("carries only explicitly checked experience entries in reuse mode", async () => {
@@ -314,25 +313,77 @@ describe("HelperCreateEditDialog", () => {
     runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
       makeReadyComputerResponse(),
     );
-    const createdBodies: Array<{ instructions?: string }> = [];
-    runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
-      createdBodies.push(body as { instructions?: string });
-      return {
-        actor: {
-          id: "actor-reused",
-          tenant_id: "t-1",
-          kind: "agent",
-          display_name: "Next Trip",
-          created_at: "2026-12-01T00:00:00Z",
-        },
-        agent_management_id: "mgmt-2",
-        agent_type: "general",
-        configuration_revision: 1,
+    const digest = "a".repeat(64);
+    const previewRequests: unknown[] = [];
+    const commitRequests: Array<{
+      confirmed_items?: Array<{ content: string; title: string }>;
+      confirmed_payload_sha256?: string;
+      mode?: string;
+      new_helper?: {
+        helper_purpose?: string;
+        instructions?: string;
+        name?: string;
       };
-    });
-    runtime.server.on("POST", "/v0/tenants/{tenantId}/direct-rooms", () => ({
-      id: "room-reused",
-    }));
+    }> = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview",
+      ({ body }) => {
+        previewRequests.push(body);
+        const parsed = body as {
+          selected_items?: Array<{ content: string; title: string }>;
+        };
+        return {
+          candidate_items: [],
+          confirmed_items: parsed.selected_items ?? [],
+          isolation_notice: {
+            alters_source_helper: false,
+            copies_chat_history: false,
+            copies_credentials: false,
+            copies_routines: false,
+          },
+          mode: "to_new_helper",
+          payload_sha256: digest,
+          source_agent_actor_id: "actor-old",
+          source_agent_name: "Past Trip",
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
+      ({ body }) => {
+        commitRequests.push(body as (typeof commitRequests)[number]);
+        return {
+          direct_room_id: "room-reused",
+          handoff: {
+            confirmed_payload_sha256: digest,
+            created_at: "2026-12-01T00:00:00Z",
+            created_knowledge_source_ids: [],
+            id: "hof-1",
+            items: [],
+            mode: "to_new_helper",
+            source_agent_actor_id: "actor-old",
+            source_agent_name: "Past Trip",
+            target_agent_actor_id: "actor-reused",
+            target_agent_name: "Next Trip",
+            tenant_id: "t-1",
+          },
+          target_agent: {
+            actor: {
+              id: "actor-reused",
+              tenant_id: "t-1",
+              kind: "agent",
+              display_name: "Next Trip",
+              created_at: "2026-12-01T00:00:00Z",
+            },
+            agent_management_id: "mgmt-2",
+            agent_type: "general",
+            configuration_revision: 1,
+          },
+        };
+      },
+    );
 
     render(
       <QueryClientProvider client={createAppQueryClient()}>
@@ -395,12 +446,18 @@ describe("HelperCreateEditDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create new helper" }));
 
     await waitFor(() => {
-      expect(createdBodies).toHaveLength(1);
+      expect(commitRequests).toHaveLength(1);
     });
-    expect(createdBodies[0]?.instructions).toContain(
+    expect(previewRequests.length).toBeGreaterThanOrEqual(1);
+    expect(commitRequests[0]?.mode).toBe("to_new_helper");
+    expect(commitRequests[0]?.confirmed_payload_sha256).toBe(digest);
+    expect(commitRequests[0]?.confirmed_items).toEqual([
+      expect.objectContaining({ content: "Keep one main stop per day" }),
+    ]);
+    expect(commitRequests[0]?.new_helper?.instructions).toContain(
       "Keep one main stop per day",
     );
-    expect(createdBodies[0]?.instructions).not.toContain(
+    expect(commitRequests[0]?.new_helper?.instructions).not.toContain(
       "Private note that stays unchecked",
     );
   });

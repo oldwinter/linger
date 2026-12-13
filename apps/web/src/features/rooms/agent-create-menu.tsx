@@ -8,7 +8,7 @@ import {
 import { Icon } from "@/components/ui/icon";
 
 import { ActionMenu } from "@/components/ui/action-menu";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { roomListMessages } from "./room-list.messages";

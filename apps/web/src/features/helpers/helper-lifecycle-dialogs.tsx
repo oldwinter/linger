@@ -21,6 +21,7 @@ import {
 } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubAgentArchivePreview,
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -224,6 +225,7 @@ export function HelperCompleteGoalDialog({
   const completeMutation = useMutation({
     mutationFn: () =>
       completeHelperGoalWithHandoff(client, queryClient, {
+        agentActorId: sourceHelperActorId,
         handoff:
           selectedEntries.length > 0 && selectedTarget
             ? {
@@ -412,6 +414,7 @@ export function HelperArchiveDialog({
   pendingDecisionsCount = 0,
   purpose,
   routines,
+  serverPreview,
   workItems,
 }: {
   readonly activeRunsCount?: number;
@@ -423,10 +426,11 @@ export function HelperArchiveDialog({
   readonly pendingDecisionsCount?: number;
   readonly purpose?: HelperPurpose;
   readonly routines: readonly TeamHubRoutine[];
+  readonly serverPreview?: TeamHubAgentArchivePreview;
   readonly workItems: readonly TeamHubWorkItem[];
 }) {
   const t = useT();
-  const impact = useMemo(
+  const localImpact = useMemo(
     () =>
       computeArchiveImpact({
         activeRunsCount,
@@ -445,6 +449,18 @@ export function HelperArchiveDialog({
       workItems,
     ],
   );
+  const hasRunningWork = serverPreview
+    ? serverPreview.active_runs.length > 0
+    : localImpact.hasRunningWork;
+  const unfinishedCount = serverPreview
+    ? serverPreview.open_work_items.length
+    : localImpact.unfinishedGoals.length;
+  const pendingDecisionTotal = serverPreview
+    ? serverPreview.pending_decisions.length
+    : localImpact.pendingDecisionsCount;
+  const enabledRoutinesCount = serverPreview
+    ? serverPreview.routines_to_pause.filter((item) => item.enabled).length
+    : localImpact.enabledRoutines.length;
 
   return (
     <ModalDialog
@@ -454,7 +470,7 @@ export function HelperArchiveDialog({
       size="sm"
       title={t(m.archiveDialogTitle, { name: helperName })}
       footer={
-        impact.hasRunningWork ? (
+        hasRunningWork ? (
           <Button onClick={onClose} tone="primary" type="button">
             {t(m.archiveGotIt)}
           </Button>
@@ -474,7 +490,7 @@ export function HelperArchiveDialog({
               tone="primary"
               type="button"
             >
-              {impact.enabledRoutines.length > 0
+              {enabledRoutinesCount > 0
                 ? t(m.archivePauseAndConfirm)
                 : t(m.archiveConfirm)}
             </Button>
@@ -486,7 +502,7 @@ export function HelperArchiveDialog({
         className="space-y-3.5 px-5 py-4"
         data-testid="helper-archive-dialog"
       >
-        {impact.hasRunningWork ? (
+        {hasRunningWork ? (
           <div
             className="flex items-start gap-2.5 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3.5 py-3 text-xs leading-5 text-(--app-status-warning-text)"
             role="alert"
@@ -502,28 +518,28 @@ export function HelperArchiveDialog({
           </div>
         ) : (
           <>
-            {impact.unfinishedGoals.length > 0 ||
-            impact.pendingDecisionsCount > 0 ||
-            impact.enabledRoutines.length > 0 ? (
+            {unfinishedCount > 0 ||
+            pendingDecisionTotal > 0 ||
+            enabledRoutinesCount > 0 ? (
               <div className="space-y-1.5 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3.5 py-3 text-xs leading-5 text-(--app-status-warning-text)">
-                {impact.unfinishedGoals.length > 0 ? (
+                {unfinishedCount > 0 ? (
                   <p>
                     {t(m.archiveUnfinishedNotice, {
-                      count: impact.unfinishedGoals.length,
+                      count: unfinishedCount,
                     })}
                   </p>
                 ) : null}
-                {impact.pendingDecisionsCount > 0 ? (
+                {pendingDecisionTotal > 0 ? (
                   <p>
                     {t(m.archiveDecisionsNotice, {
-                      count: impact.pendingDecisionsCount,
+                      count: pendingDecisionTotal,
                     })}
                   </p>
                 ) : null}
-                {impact.enabledRoutines.length > 0 ? (
+                {enabledRoutinesCount > 0 ? (
                   <p>
                     {t(m.archiveRoutinesNotice, {
-                      count: impact.enabledRoutines.length,
+                      count: enabledRoutinesCount,
                     })}
                   </p>
                 ) : null}

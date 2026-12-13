@@ -1,35 +1,35 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
+import { showToast } from "@/components/ui/toast-store";
 import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
 import { useRoomWorkItems } from "@/features/rooms/chat/use-room-work-items";
 import {
   roomDocumentsQueryOptions,
   roomRoutinesQueryOptions,
 } from "@/features/rooms/room-queries";
-import {
-  isArchivableRoom,
-  useRoomArchive,
-} from "@/features/rooms/use-room-archive";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubDocument,
+  TeamHubHelperKnowledgeSource,
   TeamHubRoom,
   TeamHubRoomListItem,
   TeamHubRoutine,
   TeamHubTenantAgent,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
-
-const EMPTY_DOCUMENTS: readonly TeamHubDocument[] = [];
-const EMPTY_ROUTINES: readonly TeamHubRoutine[] = [];
 import { useT } from "@/i18n/use-translation";
 
 import {
+  archiveHelper,
   buildHelperDirectory,
-  HELPER_CORE_CONTRACT_STATUS,
+  deleteHelperKnowledgeSource,
+  helperArchivePreviewQueryOptions,
+  helperOverviewQueryOptions,
   resolveHelperProfileFromAgent,
+  restoreHelper,
 } from "./helper-contract";
 import { HelperCreateEditDialog } from "./helper-create-edit-dialog";
 import {
@@ -47,15 +47,23 @@ import {
   HelperWorkspaceBar,
   parseHelperMaterialEntries,
 } from "./helper-workspace-bar";
+import { helperSurfaceMessages as sm } from "./helper-surface.messages";
 import { helpersMessages as m } from "./helpers.messages";
 
+const EMPTY_DOCUMENTS: readonly TeamHubDocument[] = [];
+const EMPTY_ROUTINES: readonly TeamHubRoutine[] = [];
+const EMPTY_KNOWLEDGE_SOURCES: readonly TeamHubHelperKnowledgeSource[] = [];
+
 /**
- * Lazy-loaded Room-level workspace coordinator for a Direct Helper Room.
- * Hydrates real Work Items, Routines, Documents, and Agent Memory only when
- * needed, and keeps unclassified legacy Agents unobtrusive.
+ * Lazy-loaded Room-level workspace coordinator for a Direct Helper Room
+ * (both active and archived Sponsor-owned Helpers).
+ * Hydrates authoritative server data from `helper-overview` and
+ * `archive-preview`, wiring real archive, restore, goal completion, handoff,
+ * and knowledge-source mutations.
  */
 export function HelperRoomWorkspace({
   accountId,
+  agentActorId,
   archiveOpen,
   currentActorId,
   directAgent,
@@ -74,9 +82,10 @@ export function HelperRoomWorkspace({
   tenantId,
 }: {
   readonly accountId: string;
+  readonly agentActorId: string;
   readonly archiveOpen: boolean;
   readonly currentActorId?: string;
-  readonly directAgent: TeamHubTenantAgent;
+  readonly directAgent?: TeamHubTenantAgent;
   readonly editOpen: boolean;
   readonly isRunning: boolean;
   readonly onCloseArchive: () => void;
@@ -92,8 +101,8 @@ export function HelperRoomWorkspace({
   readonly tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const t = useT();
-  const roomArchive = useRoomArchive(tenantId, { showErrorToast: false });
   const [newGoalOpen, setNewGoalOpen] = useState(false);
   const [completingItem, setCompletingItem] = useState<TeamHubWorkItem | null>(
     null,
@@ -102,17 +111,32 @@ export function HelperRoomWorkspace({
     null,
   );
   const [reuseOpen, setReuseOpen] = useState(false);
-  const [archiveError, setArchiveError] = useState<string>();
-  const [restoreError, setRestoreError] = useState<string>();
+
+  const overviewQuery = useQuery({
+    ...helperOverviewQueryOptions(client, tenantId, agentActorId),
+    enabled: Boolean(agentActorId) && typeof client.api?.GET === "function",
+    retry: false,
+  });
+
+  const archivePreviewQuery = useQuery({
+    ...helperArchivePreviewQueryOptions(client, tenantId, agentActorId),
+    enabled:
+      archiveOpen &&
+      Boolean(agentActorId) &&
+      typeof client.api?.GET === "function",
+    retry: false,
+  });
+
+  const resolvedAgent = overviewQuery.data?.agent ?? directAgent;
 
   const directRoomListItem = useMemo(
     () => rooms.find((item) => item.id === room.id),
     [room.id, rooms],
   );
-  const helper = useMemo(
-    () =>
-      resolveHelperProfileFromAgent({
-        agent: directAgent,
+  const helper = useMemo(() => {
+    if (resolvedAgent) {
+      return resolveHelperProfileFromAgent({
+        agent: resolvedAgent,
         currentActorId,
         directRoom: directRoomListItem ?? {
           ...room,
@@ -121,9 +145,23 @@ export function HelperRoomWorkspace({
           unread_mention_count: 0,
           unread_message_count: 0,
         },
-      }),
-    [currentActorId, directAgent, directRoomListItem, room],
-  );
+      });
+    }
+    return {
+      actorId: agentActorId,
+      archived: Boolean(room.archived_at || room.direct_peer_archived),
+      archivedAt: room.archived_at,
+      canArchive: false,
+      canEdit: false,
+      canWriteMaterials: false,
+      configurationRevision: 1,
+      description: room.description ?? "",
+      isAnotherMe: false,
+      name: room.direct_peer?.display_name ?? room.name,
+      roomId: room.id,
+    };
+  }, [agentActorId, currentActorId, directRoomListItem, resolvedAgent, room]);
+
   const allHelpers = useMemo(
     () =>
       buildHelperDirectory({
@@ -153,19 +191,19 @@ export function HelperRoomWorkspace({
   });
   const routinesQuery = useQuery({
     ...roomRoutinesQueryOptions(client, tenantId, room.id),
-    enabled: needsRoutines,
+    enabled: needsRoutines && !overviewQuery.data,
   });
   const documentsQuery = useQuery({
     ...roomDocumentsQueryOptions(client, tenantId, room.id),
     enabled: helper.purpose === "reference",
   });
   const memoryQuery = useQuery({
-    queryKey: agentMemoryQueryKey(tenantId, directAgent.actor.id),
+    queryKey: agentMemoryQueryKey(tenantId, agentActorId),
     queryFn: () =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/memory", {
           params: {
-            path: { agentId: directAgent.actor.id, tenantId },
+            path: { agentId: agentActorId, tenantId },
           },
         }),
       ),
@@ -174,13 +212,21 @@ export function HelperRoomWorkspace({
     retry: false,
   });
 
-  const routines = routinesQuery.data?.items ?? EMPTY_ROUTINES;
+  const routines =
+    overviewQuery.data?.routines ?? routinesQuery.data?.items ?? EMPTY_ROUTINES;
   const documents = documentsQuery.data?.items ?? EMPTY_DOCUMENTS;
+  const knowledgeSources =
+    overviewQuery.data?.knowledge_sources ?? EMPTY_KNOWLEDGE_SOURCES;
   const memoryMarkdown = memoryQuery.data?.memory ?? "";
 
   const materialEntries = useMemo(
-    () => parseHelperMaterialEntries({ documents, memoryMarkdown }),
-    [documents, memoryMarkdown],
+    () =>
+      parseHelperMaterialEntries({
+        documents,
+        knowledgeSources,
+        memoryMarkdown,
+      }),
+    [documents, knowledgeSources, memoryMarkdown],
   );
 
   const handoffCandidates = useMemo<HandoffCandidate[]>(() => {
@@ -223,60 +269,76 @@ export function HelperRoomWorkspace({
     return [...new Set(entries)];
   }, [materialEntries, workItems.recentlyCompleted]);
 
-  const activeRunsCount = isRunning
-    ? Math.max(
-        1,
-        workItems.all.filter(
-          (item) => item.task_execution?.status === "running",
-        ).length,
-      )
-    : workItems.all.filter((item) => item.task_execution?.status === "running")
-        .length;
+  const pendingDecisionsCount =
+    overviewQuery.data?.pending_decisions.length ?? 0;
 
-  function handleConfirmArchive() {
-    setArchiveError(undefined);
-    if (
-      !HELPER_CORE_CONTRACT_STATUS.activeHelperArchiveContract &&
-      !isArchivableRoom(room)
-    ) {
-      setArchiveError(t(m.archiveBackendPending));
-      return;
-    }
-    roomArchive.mutate(
-      { archived: true, roomId: room.id, roomName: helper.name },
-      {
-        onError: (cause) => {
-          setArchiveError(
-            cause instanceof Error && cause.message
-              ? cause.message
-              : t(m.archiveBackendPending),
-          );
-        },
-        onSuccess: () => {
-          onCloseArchive();
-        },
-      },
-    );
-  }
+  const activeRunsCount = Math.max(
+    overviewQuery.data?.active_run_count ?? 0,
+    isRunning ? 1 : 0,
+    workItems.all.filter((item) => item.task_execution?.status === "running")
+      .length,
+  );
 
-  function handleConfirmRestore() {
-    setRestoreError(undefined);
-    roomArchive.mutate(
-      { archived: false, roomId: room.id, roomName: helper.name },
-      {
-        onError: (cause) => {
-          setRestoreError(
-            cause instanceof Error && cause.message
-              ? cause.message
-              : t(m.restoreFailed),
-          );
-        },
-        onSuccess: () => {
-          onCloseRestore();
-        },
-      },
-    );
-  }
+  const archiveMutation = useMutation({
+    mutationFn: () =>
+      archiveHelper(client, queryClient, {
+        activeRunPolicy: "block",
+        agentId: agentActorId,
+        expectedConfigurationRevision:
+          archivePreviewQuery.data?.configuration_revision ??
+          helper.configurationRevision,
+        openWorkPolicy: "keep_open",
+        pendingDecisionPolicy: "keep_open",
+        roomId: room.id,
+        tenantId,
+      }),
+    onSuccess: () => {
+      showToast({
+        message: t(sm.archiveSuccess, { name: helper.name }),
+        tone: "neutral",
+      });
+      onCloseArchive();
+    },
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: () =>
+      restoreHelper(client, queryClient, {
+        agentId: agentActorId,
+        expectedConfigurationRevision: helper.configurationRevision,
+        roomId: room.id,
+        tenantId,
+      }),
+    onSuccess: () => {
+      showToast({
+        message: t(sm.restoreSuccess, { name: helper.name }),
+        tone: "success",
+      });
+      onCloseRestore();
+    },
+  });
+
+  const deleteKnowledgeMutation = useMutation({
+    mutationFn: (sourceId: string) =>
+      deleteHelperKnowledgeSource(client, queryClient, {
+        agentId: agentActorId,
+        sourceId,
+        tenantId,
+      }),
+  });
+
+  const archiveError = archiveMutation.error
+    ? archiveMutation.error instanceof TeamHubError &&
+      archiveMutation.error.message
+      ? archiveMutation.error.message
+      : t(m.archiveBackendPending)
+    : undefined;
+  const restoreError = restoreMutation.error
+    ? restoreMutation.error instanceof TeamHubError &&
+      restoreMutation.error.message
+      ? restoreMutation.error.message
+      : t(m.restoreFailed)
+    : undefined;
 
   return (
     <>
@@ -284,6 +346,7 @@ export function HelperRoomWorkspace({
         activeRunsCount={activeRunsCount}
         documents={documents}
         helper={helper}
+        knowledgeSources={knowledgeSources}
         memoryMarkdown={memoryMarkdown}
         onAddGoal={() => setNewGoalOpen(true)}
         onAddMaterial={() =>
@@ -294,25 +357,29 @@ export function HelperRoomWorkspace({
         }
         onCompleteGoal={(item) => setCompletingItem(item)}
         onConfigureReminders={onOpenRoutines}
+        onDeleteKnowledgeSource={(sourceId) =>
+          deleteKnowledgeMutation.mutate(sourceId)
+        }
         onInspectGoal={() => onOpenTaskPanel()}
         onRestore={helper.canArchive ? onOpenRestore : undefined}
         onReuseExperience={() => setReuseOpen(true)}
+        pendingDecisionsCount={pendingDecisionsCount}
         routines={routines}
         workItems={workItems.all}
       />
 
-      {editOpen ? (
+      {editOpen && resolvedAgent ? (
         <HelperCreateEditDialog
           accountId={accountId}
           editTarget={{
-            actorId: directAgent.actor.id,
-            configurationRevision: directAgent.configuration_revision,
-            description: directAgent.description ?? "",
+            actorId: resolvedAgent.actor.id,
+            configurationRevision: resolvedAgent.configuration_revision,
+            description: resolvedAgent.description ?? "",
             enabledRoutines: routines.filter((item) => item.enabled),
             expectation: helper.expectation,
-            instructions: directAgent.instructions ?? "",
+            instructions: resolvedAgent.instructions ?? "",
             isWorking: activeRunsCount > 0,
-            name: directAgent.actor.display_name,
+            name: resolvedAgent.actor.display_name,
             purpose: helper.purpose,
           }}
           mode="edit"
@@ -328,7 +395,7 @@ export function HelperRoomWorkspace({
           mode="reuse"
           onClose={() => setReuseOpen(false)}
           reuseSource={{
-            actorId: directAgent.actor.id,
+            actorId: agentActorId,
             experienceCandidates: reuseExperienceCandidates,
             name: helper.name,
           }}
@@ -338,7 +405,7 @@ export function HelperRoomWorkspace({
 
       {newGoalOpen ? (
         <HelperNewGoalDialog
-          assigneeActorId={directAgent.actor.id}
+          assigneeActorId={agentActorId}
           helperName={helper.name}
           onClose={() => setNewGoalOpen(false)}
           roomId={room.id}
@@ -352,7 +419,7 @@ export function HelperRoomWorkspace({
           helpers={allHelpers}
           onClose={() => setCompletingItem(null)}
           roomId={room.id}
-          sourceHelperActorId={directAgent.actor.id}
+          sourceHelperActorId={agentActorId}
           sourceHelperName={helper.name}
           tenantId={tenantId}
           workItem={completingItem}
@@ -361,7 +428,7 @@ export function HelperRoomWorkspace({
 
       {snippetDraft ? (
         <HelperSaveSnippetDialog
-          defaultTargetActorId={directAgent.actor.id}
+          defaultTargetActorId={agentActorId}
           draft={snippetDraft}
           helpers={allHelpers}
           onClose={() => setSnippetDraft(null)}
@@ -374,14 +441,16 @@ export function HelperRoomWorkspace({
           activeRunsCount={activeRunsCount}
           error={archiveError}
           helperName={helper.name}
-          isPending={roomArchive.isPending}
+          isPending={archiveMutation.isPending}
           onClose={() => {
-            setArchiveError(undefined);
+            archiveMutation.reset();
             onCloseArchive();
           }}
-          onConfirmArchive={handleConfirmArchive}
+          onConfirmArchive={() => archiveMutation.mutate()}
+          pendingDecisionsCount={pendingDecisionsCount}
           purpose={helper.purpose}
           routines={routines}
+          serverPreview={archivePreviewQuery.data}
           workItems={workItems.all}
         />
       ) : null}
@@ -390,12 +459,12 @@ export function HelperRoomWorkspace({
         <HelperRestoreDialog
           error={restoreError}
           helperName={helper.name}
-          isPending={roomArchive.isPending}
+          isPending={restoreMutation.isPending}
           onClose={() => {
-            setRestoreError(undefined);
+            restoreMutation.reset();
             onCloseRestore();
           }}
-          onConfirmRestore={handleConfirmRestore}
+          onConfirmRestore={() => restoreMutation.mutate()}
         />
       ) : null}
     </>

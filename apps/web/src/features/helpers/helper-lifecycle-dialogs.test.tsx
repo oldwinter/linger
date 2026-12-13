@@ -113,24 +113,31 @@ describe("helper lifecycle dialogs", () => {
     });
   });
 
-  it("keeps all handoff candidates unchecked by default and completes without writing memory when none are checked", async () => {
+  it("keeps all handoff candidates unchecked by default and completes without handoff when none are checked", async () => {
     const runtime = createTestTeamHubRuntime();
-    const transitions: unknown[] = [];
-    let memoryWrites = 0;
+    const completions: unknown[] = [];
+    let handoffCalls = 0;
     runtime.server.on(
       "POST",
-      "/v0/work-items/{workItemId}/transitions",
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
       ({ body }) => {
-        transitions.push(body);
-        return makeWorkItem({ state: "resolved", resolution: "completed" });
+        completions.push(body);
+        return {
+          agent: { actor: { id: "actor-1", display_name: "Move Helper" } },
+          suggested_handoff_targets: [],
+          work_item: makeWorkItem({
+            state: "resolved",
+            resolution: "completed",
+          }),
+        };
       },
     );
     runtime.server.on(
-      "PUT",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
       () => {
-        memoryWrites += 1;
-        return { memory: "", revision: 2 };
+        handoffCalls += 1;
+        return {};
       },
     );
     const onClose = vi.fn();
@@ -181,33 +188,76 @@ describe("helper lifecycle dialogs", () => {
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledOnce();
     });
-    expect(transitions).toEqual([
-      { expected_version: 3, resolution: "completed", state: "resolved" },
-    ]);
-    expect(memoryWrites).toBe(0);
+    expect(completions).toEqual([{ expected_version: 3 }]);
+    expect(handoffCalls).toBe(0);
   });
 
-  it("hands off only checked experience entries to an authorized active target helper", async () => {
+  it("hands off only checked experience entries via preview-confirmed handoff to an authorized active target helper", async () => {
     const runtime = createTestTeamHubRuntime();
-    const putMemoryBodies: Array<{ agentId: string; memory: string }> = [];
-    runtime.server.on("POST", "/v0/work-items/{workItemId}/transitions", () =>
-      makeWorkItem({ state: "resolved", resolution: "completed" }),
+    const digest = "b".repeat(64);
+    const handoffCommits: Array<{
+      confirmed_items: Array<{ content: string; title: string }>;
+      confirmed_payload_sha256: string;
+      mode: string;
+      target_agent_actor_id?: string;
+    }> = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
+      () => ({
+        agent: { actor: { id: "actor-1", display_name: "Move Helper" } },
+        suggested_handoff_targets: [],
+        work_item: makeWorkItem({ state: "resolved", resolution: "completed" }),
+      }),
     );
     runtime.server.on(
-      "GET",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
-      () => ({ memory: "Existing note", revision: 4, summary: "Summary" }),
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview",
+      ({ body }) => {
+        const parsed = body as {
+          selected_items?: Array<{ content: string; title: string }>;
+          target_agent_actor_id?: string;
+        };
+        return {
+          candidate_items: [],
+          confirmed_items: parsed.selected_items ?? [],
+          isolation_notice: {
+            alters_source_helper: false,
+            copies_chat_history: false,
+            copies_credentials: false,
+            copies_routines: false,
+          },
+          mode: "to_existing_helper",
+          payload_sha256: digest,
+          source_agent_actor_id: "actor-1",
+          source_agent_name: "Move Helper",
+          target_agent_actor_id: parsed.target_agent_actor_id,
+        };
+      },
     );
     runtime.server.on(
-      "PUT",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
-      ({ body, params }) => {
-        const parsed = body as { memory: string };
-        putMemoryBodies.push({
-          agentId: params.agentId ?? "",
-          memory: parsed.memory,
-        });
-        return { memory: parsed.memory, revision: 5 };
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
+      ({ body }) => {
+        handoffCommits.push(body as (typeof handoffCommits)[number]);
+        return {
+          handoff: {
+            confirmed_payload_sha256: digest,
+            created_at: "2026-12-01T00:00:00Z",
+            created_knowledge_source_ids: ["ks-1"],
+            id: "hof-2",
+            items: [],
+            mode: "to_existing_helper",
+            source_agent_actor_id: "actor-1",
+            source_agent_name: "Move Helper",
+            target_agent_actor_id: "actor-ref",
+            target_agent_name: "Home Notes",
+            tenant_id: "t-1",
+          },
+          target_agent: {
+            actor: { id: "actor-ref", display_name: "Home Notes" },
+          },
+        };
       },
     );
     const onClose = vi.fn();
@@ -269,12 +319,16 @@ describe("helper lifecycle dialogs", () => {
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledOnce();
     });
-    expect(putMemoryBodies).toHaveLength(1);
-    expect(putMemoryBodies[0]?.agentId).toBe("actor-ref");
-    expect(putMemoryBodies[0]?.memory).toContain(
-      "Label two sides of every box",
-    );
-    expect(putMemoryBodies[0]?.memory).not.toContain("Should not be copied");
+    expect(handoffCommits).toHaveLength(1);
+    expect(handoffCommits[0]?.mode).toBe("to_existing_helper");
+    expect(handoffCommits[0]?.target_agent_actor_id).toBe("actor-ref");
+    expect(handoffCommits[0]?.confirmed_payload_sha256).toBe(digest);
+    expect(handoffCommits[0]?.confirmed_items).toEqual([
+      expect.objectContaining({
+        content: "Label two sides of every box",
+        title: "Box labeling rule",
+      }),
+    ]);
   });
 
   it("blocks silent archive while work is actively running", () => {

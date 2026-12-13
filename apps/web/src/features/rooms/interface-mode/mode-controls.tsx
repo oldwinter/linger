@@ -16,7 +16,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import { activityTimestamp } from "../sidebar-organization/sidebar-organization";
 import type { useRoomActivity } from "../use-room-activity";
 import { roomListMessages } from "../room-list.messages";
@@ -48,7 +48,7 @@ export function RecentChats({
     const running = new Set(runningRoomIds);
     const failed = new Set(failedRoomIds);
     return [...rooms]
-      .filter((room) => !room.archived_at)
+      .filter((room) => !room.archived_at && !room.direct_peer_archived)
       .sort((a, b) => activityTimestamp(b) - activityTimestamp(a))
       .map((room) => ({
         label: room.direct_peer?.display_name || room.name,

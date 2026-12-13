@@ -8,9 +8,9 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-contract";
+import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
 import { HELPER_PURPOSE_META } from "@/features/helpers/helper-purpose-badge";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,

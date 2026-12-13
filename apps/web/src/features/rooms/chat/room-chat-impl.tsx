@@ -29,7 +29,7 @@ const TaskConversationDialog = lazy(async () => {
   return { default: module.TaskConversationDialog };
 });
 const LazyHelperMessageSelectionControl = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-snippet-saver"))
+  default: (await import("@/features/helpers/helper-selection-control"))
     .HelperMessageSelectionControl,
 }));
 
@@ -169,11 +169,15 @@ export function RoomChatImpl() {
           />
         ) : null}
         <MessageVoiceSelectionControl root={timeline.timelineElement} />
-        {!room.archived_at && onSaveHelperSnippet && !voiceSelectionActive ? (
+        {!room.archived_at &&
+        !room.direct_peer_archived &&
+        onSaveHelperSnippet &&
+        !voiceSelectionActive ? (
           <Suspense fallback={null}>
             <LazyHelperMessageSelectionControl
               enabled
               onSaveSelection={onSaveHelperSnippet}
+              roomId={roomId}
               root={timeline.timelineElement}
             />
           </Suspense>

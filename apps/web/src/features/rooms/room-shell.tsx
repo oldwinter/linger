@@ -3,6 +3,7 @@ import {
   openTerminal,
 } from "@/features/herdr-core/terminal-navigation";
 import {
+  useMutation,
   useQuery,
   useQueryClient,
   useSuspenseQuery,
@@ -119,6 +120,8 @@ import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
+import { showToast } from "@/components/ui/toast-store";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
@@ -537,10 +540,55 @@ function RoomShellContent({
   >(null);
   const [archivedHelpersOpen, setArchivedHelpersOpen] = useState(false);
   const [restoreHelperTarget, setRestoreHelperTarget] = useState<{
+    actorId?: string;
+    configurationRevision?: number;
+    isArchivedAgent?: boolean;
     name: string;
     roomId: string;
   } | null>(null);
   const roomArchive = useRoomArchive(tenantId, { showErrorToast: true });
+  const restoreHelperMutation = useMutation({
+    mutationFn: async (target: {
+      actorId?: string;
+      configurationRevision?: number;
+      isArchivedAgent?: boolean;
+      name: string;
+      roomId: string;
+    }) => {
+      if (target.isArchivedAgent && target.actorId) {
+        const { helperOverviewQueryOptions, restoreHelper } =
+          await import("@/features/helpers/helper-contract");
+        let revision = target.configurationRevision;
+        if (!revision) {
+          const overview = await queryClient.fetchQuery(
+            helperOverviewQueryOptions(client, tenantId, target.actorId),
+          );
+          revision = overview.agent.configuration_revision;
+        }
+        await restoreHelper(client, queryClient, {
+          agentId: target.actorId,
+          expectedConfigurationRevision: revision,
+          roomId: target.roomId || undefined,
+          tenantId,
+        });
+        return;
+      }
+      await roomArchive.mutateAsync({
+        archived: false,
+        roomId: target.roomId,
+        roomName: target.name,
+      });
+    },
+    onSuccess: (_data, target) => {
+      if (target.isArchivedAgent) {
+        showToast({
+          message: t(helpersMessages.restoreSuccess, { name: target.name }),
+          tone: "success",
+        });
+      }
+      setRestoreHelperTarget(null);
+    },
+  });
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
   // What a spoken search asked for; the shortcut opens an empty search.
@@ -910,7 +958,9 @@ function RoomShellContent({
   const archivedDirectRooms = useMemo(
     () =>
       rooms.filter(
-        (room) => room.kind === "direct" && Boolean(room.archived_at),
+        (room) =>
+          room.kind === "direct" &&
+          Boolean(room.archived_at || room.direct_peer_archived),
       ),
     [rooms],
   );
@@ -1141,18 +1191,30 @@ function RoomShellContent({
                   items={archivedDirectRooms.map((room) => ({
                     actorId: room.direct_peer?.id,
                     archivedAt: room.archived_at,
-                    canRestore: isArchivableRoom(room),
+                    canRestore:
+                      Boolean(room.direct_peer_archived) ||
+                      isArchivableRoom(room),
                     description: room.description,
                     name: room.direct_peer?.display_name || room.name,
                     roomId: room.id,
                   }))}
                   onClose={() => setArchivedHelpersOpen(false)}
-                  onRequestRestore={(entry) =>
+                  onRequestRestore={(entry) => {
+                    const matchedRoom = archivedDirectRooms.find(
+                      (candidate) => candidate.id === entry.roomId,
+                    );
                     setRestoreHelperTarget({
+                      actorId: entry.actorId,
+                      configurationRevision: entry.configurationRevision,
+                      isArchivedAgent: Boolean(
+                        entry.actorId &&
+                        (entry.configurationRevision !== undefined ||
+                          matchedRoom?.direct_peer_archived),
+                      ),
                       name: entry.name,
                       roomId: entry.roomId,
-                    })
-                  }
+                    });
+                  }}
                   onRequestReuse={(entry) =>
                     setHelperDialogMode({
                       actorId: entry.actorId ?? entry.roomId,
@@ -1167,18 +1229,19 @@ function RoomShellContent({
             {restoreHelperTarget ? (
               <Suspense fallback={null}>
                 <LazyHelperRestoreDialog
+                  error={
+                    restoreHelperMutation.error instanceof Error
+                      ? restoreHelperMutation.error.message
+                      : undefined
+                  }
                   helperName={restoreHelperTarget.name}
-                  isPending={roomArchive.isPending}
-                  onClose={() => setRestoreHelperTarget(null)}
+                  isPending={restoreHelperMutation.isPending}
+                  onClose={() => {
+                    restoreHelperMutation.reset();
+                    setRestoreHelperTarget(null);
+                  }}
                   onConfirmRestore={() => {
-                    roomArchive.mutate(
-                      {
-                        archived: false,
-                        roomId: restoreHelperTarget.roomId,
-                        roomName: restoreHelperTarget.name,
-                      },
-                      { onSuccess: () => setRestoreHelperTarget(null) },
-                    );
+                    restoreHelperMutation.mutate(restoreHelperTarget);
                   }}
                 />
               </Suspense>

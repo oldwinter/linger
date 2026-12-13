@@ -30,30 +30,39 @@ function makeHelper(
 }
 
 describe("HelperSaveSnippetDialog", () => {
-  it("saves a conversation snippet into an authorized active helper with source attribution", async () => {
+  it("saves a direct note into an authorized active helper via knowledge-sources with provenance", async () => {
     const runtime = createTestTeamHubRuntime();
-    const writes: Array<{ agentId: string; memory: string; revision: number }> =
-      [];
+    const writes: Array<{
+      agentId: string;
+      content: string;
+      provenance_label?: string;
+      source_kind: string;
+      title: string;
+    }> = [];
     runtime.server.on(
-      "GET",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
-      () => ({
-        memory: "### Soup Base\nSimmer ginger and scallions",
-        revision: 2,
-        summary: "Cooking notes",
-      }),
-    );
-    runtime.server.on(
-      "PUT",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
       ({ body, params }) => {
-        const parsed = body as { expected_revision: number; memory: string };
+        const parsed = body as {
+          content: string;
+          provenance_label?: string;
+          source_kind: string;
+          title: string;
+        };
         writes.push({
           agentId: params.agentId ?? "",
-          memory: parsed.memory,
-          revision: parsed.expected_revision,
+          ...parsed,
         });
-        return { memory: parsed.memory, revision: 3 };
+        return {
+          agent_actor_id: params.agentId ?? "",
+          content: parsed.content,
+          created_at: "2026-12-01T00:00:00Z",
+          id: "ks-1",
+          provenance_label: parsed.provenance_label,
+          source_kind: parsed.source_kind,
+          title: parsed.title,
+          updated_at: "2026-12-01T00:00:00Z",
+        };
       },
     );
     const onClose = vi.fn();
@@ -98,20 +107,73 @@ describe("HelperSaveSnippetDialog", () => {
       expect(onClose).toHaveBeenCalledOnce();
     });
     expect(writes).toHaveLength(1);
-    expect(writes[0]?.agentId).toBe("actor-ref");
-    expect(writes[0]?.revision).toBe(2);
-    expect(writes[0]?.memory).toContain("### Roast sweet potatoes");
-    expect(writes[0]?.memory).toContain(
-      "Roast sweet potatoes at 200C for 35 minutes",
+    expect(writes[0]).toMatchObject({
+      agentId: "actor-ref",
+      content: "Roast sweet potatoes at 200C for 35 minutes",
+      provenance_label: "Dinner Chat",
+      source_kind: "note",
+      title: "Roast sweet potatoes",
+    });
+  });
+
+  it("uses consent-gated from-conversation when saving a selected chat message snippet", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const requests: unknown[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/helpers/from-conversation",
+      ({ body }) => {
+        requests.push(body);
+        return {
+          action: "reuse_helper",
+          agent: { actor: { id: "actor-ref", display_name: "Recipe Advisor" } },
+          direct_room_id: "room-ref",
+        };
+      },
     );
-    expect(writes[0]?.memory).toContain("Source: Dinner Chat");
+    const onClose = vi.fn();
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperSaveSnippetDialog
+            draft={{
+              content: "Add ginger at the end for brighter aroma",
+              initialTopic: "Ginger tip",
+              sourceLabel: "Chef",
+              sourceMessageId: "msg-42",
+              sourceRoomId: "room-chat",
+            }}
+            helpers={[makeHelper({ actorId: "actor-ref" })]}
+            onClose={onClose}
+            tenantId="t-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save material" }));
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(requests[0]).toMatchObject({
+      action: "reuse_helper",
+      confirmed: true,
+      confirmed_summary: "Add ginger at the end for brighter aroma",
+      note_title: "Ginger tip",
+      reuse_mode: "add_knowledge_note",
+      source_message_ids: ["msg-42"],
+      source_room_id: "room-chat",
+      target_agent_actor_id: "actor-ref",
+    });
   });
 
   it("shows an explicit error when saving snippet fails", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
-      "GET",
-      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
       () => teamHubErrorResponse(500, "INTERNAL", "Storage unavailable"),
     );
 

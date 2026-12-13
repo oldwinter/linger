@@ -1,6 +1,6 @@
-import type { HelperPurpose } from "@/features/helpers/helper-model";
+import type { HelperPurpose } from "@/features/helpers/helper-surface-lite";
 import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import type {
   TeamHubActorRef,
   TeamHubRoomMember,

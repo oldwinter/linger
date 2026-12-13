@@ -3,7 +3,7 @@ import {
   ArrowDown01Icon,
   BookOpen01Icon,
   Clock01Icon,
-  Target02Icon,
+  Flag01Icon,
 } from "@hugeicons/core-free-icons";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -11,15 +11,12 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type { HelperPurpose } from "./helper-model";
-import { helpersMessages as m } from "./helpers.messages";
+import type { HelperPurpose } from "./helper-surface-lite";
+import { helperSurfaceMessages as m } from "./helper-surface.messages";
 
 export interface HelperPurposePresentation {
   readonly icon: IconSvgElement;
   readonly label: Message<string>;
-  readonly description: Message<string>;
-  readonly followUpLabel: Message<string>;
-  readonly followUpPlaceholder: Message<string>;
   readonly tileClassName: string;
   readonly pillClassName: string;
 }
@@ -29,29 +26,20 @@ export const HELPER_PURPOSE_META: Record<
   HelperPurposePresentation
 > = {
   goal: {
-    icon: Target02Icon,
+    icon: Flag01Icon,
     label: m.purposeGoal,
-    description: m.purposeGoalDesc,
-    followUpLabel: m.followUpGoalLabel,
-    followUpPlaceholder: m.followUpGoalPlaceholder,
     tileClassName: "bg-sun-500/15 text-sun-700",
     pillClassName: "bg-sun-500/12 text-sun-700",
   },
   ongoing: {
     icon: Clock01Icon,
     label: m.purposeOngoing,
-    description: m.purposeOngoingDesc,
-    followUpLabel: m.followUpOngoingLabel,
-    followUpPlaceholder: m.followUpOngoingPlaceholder,
     tileClassName: "bg-lake-500/15 text-lake-700",
     pillClassName: "bg-lake-500/12 text-lake-700",
   },
   reference: {
     icon: BookOpen01Icon,
     label: m.purposeReference,
-    description: m.purposeReferenceDesc,
-    followUpLabel: m.followUpReferenceLabel,
-    followUpPlaceholder: m.followUpReferencePlaceholder,
     tileClassName: "bg-lavender-500/15 text-lavender-700",
     pillClassName: "bg-lavender-500/12 text-lavender-700",
   },
@@ -72,7 +60,7 @@ export function HelperPurposeIconTile({
     ? Archive02Icon
     : purpose
       ? HELPER_PURPOSE_META[purpose].icon
-      : Target02Icon;
+      : Flag01Icon;
   const tone = archived
     ? "bg-muted text-muted-foreground"
     : purpose

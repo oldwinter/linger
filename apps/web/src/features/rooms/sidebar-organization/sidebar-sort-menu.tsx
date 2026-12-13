@@ -7,8 +7,8 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import type { HelperSidebarGrouping } from "@/features/helpers/helper-model";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import type { HelperSidebarGrouping } from "@/features/helpers/helper-surface-lite";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 

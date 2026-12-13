@@ -42,8 +42,8 @@ import {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-contract";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type { SearchTarget, SearchTargetActor } from "./global-search-recent";
 

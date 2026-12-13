@@ -49,9 +49,10 @@ import {
 import {
   buildHelperDirectory,
   resolveHelperProfileFromAgent,
-} from "@/features/helpers/helper-contract";
-import type { HelperPurpose } from "@/features/helpers/helper-model";
-import { helpersMessages } from "@/features/helpers/helpers.messages";
+  type HelperPurpose,
+} from "@/features/helpers/helper-surface-lite";
+import { helperChatMessages } from "@/features/helpers/helper-chat.messages";
+import { helperSurfaceMessages as helpersMessages } from "@/features/helpers/helper-surface.messages";
 import type { HelperSnippetDraft } from "@/features/helpers/helper-snippet-saver";
 import { RecentChats } from "./interface-mode/mode-controls";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
@@ -477,11 +478,21 @@ function RoomSurfaceContent({
         : [],
     [cachedRooms, currentActorId, snippetDraft, tenantAgentItems],
   );
+  const isHelperArchived = Boolean(
+    isMainDirectRoom &&
+    room.direct_peer_archived &&
+    room.direct_peer?.kind === "agent",
+  );
+  const directHelperActorId =
+    directAgent?.agent_type !== "anotherme"
+      ? (directAgent?.actor.id ??
+        (isHelperArchived ? room.direct_peer?.id : undefined))
+      : undefined;
   const mountHelperWorkspace = Boolean(
     isMainDirectRoom &&
-    directAgent &&
-    directAgent.agent_type !== "anotherme" &&
-    (directHelperProfile?.purpose ||
+    directHelperActorId &&
+    (isHelperArchived ||
+      directHelperProfile?.purpose ||
       directHelperProfile?.archived ||
       helperEditOpen ||
       helperArchiveOpen ||
@@ -649,6 +660,7 @@ function RoomSurfaceContent({
   const canDeleteDeletedAgentRoom =
     isMainDirectRoom &&
     room.direct_peer_active === false &&
+    !room.direct_peer_archived &&
     currentActorIsOwner;
 
   useEffect(() => {
@@ -882,7 +894,10 @@ function RoomSurfaceContent({
       ...(isMainDirectRoom && canCreateSideChat
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
-      ...(!room.archived_at
+      ...(isHelperArchived
+        ? { onRequestRestoreHelper: () => setHelperRestoreOpen(true) }
+        : {}),
+      ...(!room.archived_at && !room.direct_peer_archived
         ? { onSaveHelperSnippet: handleSaveHelperSnippet }
         : {}),
       ...(canOpenBtwCabin
@@ -903,6 +918,7 @@ function RoomSurfaceContent({
       handleForkToSideChat,
       handleSaveHelperSnippet,
       insertComposerDraft,
+      isHelperArchived,
       isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
@@ -915,6 +931,7 @@ function RoomSurfaceContent({
       registerComposerDraftInserter,
       reportMainRunSteerable,
       room.archived_at,
+      room.direct_peer_archived,
     ],
   );
 
@@ -959,7 +976,9 @@ function RoomSurfaceContent({
                 directAgent={directAgent}
                 directAgentAvailability={directAgentAvailability}
                 directAgentComputer={directAgentComputer}
-                helperCanArchive={Boolean(directHelperProfile?.canArchive)}
+                helperCanArchive={Boolean(
+                  directHelperProfile?.canArchive || isHelperArchived,
+                )}
                 helperCanEdit={Boolean(directHelperProfile?.canEdit)}
                 helperPurpose={directHelperProfile?.purpose}
                 initialRoomSeq={initialRoomSeq}
@@ -1025,10 +1044,11 @@ function RoomSurfaceContent({
                 />
               ) : null}
 
-              {mountHelperWorkspace && directAgent ? (
+              {mountHelperWorkspace && directHelperActorId ? (
                 <Suspense fallback={null}>
                   <LazyHelperRoomWorkspace
                     accountId={identity.account.id}
+                    agentActorId={directHelperActorId}
                     archiveOpen={helperArchiveOpen}
                     currentActorId={currentActorId}
                     directAgent={directAgent}
@@ -1416,8 +1436,9 @@ function RoomHeader({
           },
         ]
       : [];
-  const isArchived = Boolean(room.archived_at);
-  const canManageArchive = currentActorIsOwner && isArchivableRoom(room);
+  const isArchived = Boolean(room.archived_at || room.direct_peer_archived);
+  const canManageArchive =
+    currentActorIsOwner && isArchivableRoom(room) && !room.direct_peer_archived;
   const headerPeer =
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
@@ -1556,7 +1577,9 @@ function RoomHeader({
               onTogglePanel={onTogglePanel}
               roomName={room.name}
             />
-            {isDirectRoom && room.direct_peer_active === false ? (
+            {isDirectRoom &&
+            room.direct_peer_active === false &&
+            !room.direct_peer_archived ? (
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                 {t(roomSurfaceMessages.roomDeleted)}
               </span>
@@ -1726,7 +1749,7 @@ function RoomHeader({
                     ),
                     label: t(
                       isArchived
-                        ? helpersMessages.restoreHelperAction
+                        ? helperChatMessages.restoreHelperAction
                         : helpersMessages.archiveHelperAction,
                     ),
                     onSelect: () => {

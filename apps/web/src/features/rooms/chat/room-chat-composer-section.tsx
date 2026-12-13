@@ -39,7 +39,6 @@ import { BrandMark } from "@/components/ui/brand-mark";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
-import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
@@ -58,6 +57,10 @@ import {
 import { MidFlightSteerBar } from "./mid-flight-steer-bar";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
+
+const LazyRoomArchivedBanner = lazy(async () => ({
+  default: (await import("../room-archived-banner")).RoomArchivedBanner,
+}));
 import { QueuedMessagesBar } from "./queued-messages-bar";
 import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
@@ -159,7 +162,8 @@ export function RoomChatComposerSection({
   const t = useT();
   const mode = useInterfaceMode();
   const completed = mode?.completed;
-  const { openBtwCabin, reportMainRunSteerable } = useRoomOutletContext();
+  const { onRequestRestoreHelper, openBtwCabin, reportMainRunSteerable } =
+    useRoomOutletContext();
   const {
     client,
     draftDocumentIssues,
@@ -750,12 +754,15 @@ export function RoomChatComposerSection({
       </div>
     );
   }
-  if (room.archived_at) {
+  if (room.archived_at || room.direct_peer_archived) {
     return (
-      <RoomArchivedBanner
-        owner={isRoomOwner && !isActiveSideChat}
-        room={room}
-      />
+      <Suspense fallback={null}>
+        <LazyRoomArchivedBanner
+          onRestoreHelper={onRequestRestoreHelper}
+          owner={isRoomOwner && !isActiveSideChat}
+          room={room}
+        />
+      </Suspense>
     );
   }
   return (

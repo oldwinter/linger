@@ -128,7 +128,7 @@ export function RoomChatTimelineSection({
   const terminalNotice =
     room.participation === "left"
       ? t(chatMessages.leftRoom)
-      : actions.directPeerState.deleted
+      : actions.directPeerState.deleted && !room.direct_peer_archived
         ? t(composerMessages.agentDeleted)
         : undefined;
   const directAgentPeer =
@@ -344,6 +344,8 @@ export function RoomChatTimelineSection({
                   content: text,
                   initialTopic: text.slice(0, 36).trim(),
                   sourceLabel: author || room.name,
+                  sourceMessageId: message.id,
+                  sourceRoomId: message.room_id,
                 });
               }
             : undefined

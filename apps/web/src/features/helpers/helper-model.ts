@@ -1,42 +1,28 @@
 import type {
-  TeamHubMessage,
-  TeamHubRoomListItem,
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 
-/**
- * The three novice-facing helper purposes plus an archived lifecycle state.
- * Legacy Agents created without an explicit purpose stay unclassified until
- * the user chooses one.
- */
-export type HelperPurpose = "goal" | "ongoing" | "reference";
-
-export const HELPER_PURPOSES: readonly HelperPurpose[] = [
-  "goal",
-  "ongoing",
-  "reference",
-] as const;
-
-export const UNCLASSIFIED_HELPER_GROUP_ID = "__unclassified__";
-
-export type HelperSidebarGrouping = "default" | "purpose" | "computer";
-
-export interface HelperProfileSummary {
-  readonly actorId: string;
-  readonly roomId?: string;
-  readonly name: string;
-  readonly description: string;
-  readonly purpose?: HelperPurpose;
-  readonly expectation?: string;
-  readonly archived: boolean;
-  readonly archivedAt?: string;
-  readonly isAnotherMe: boolean;
-  readonly canEdit: boolean;
-  readonly canArchive: boolean;
-  readonly canWriteMaterials: boolean;
-  readonly configurationRevision: number;
-}
+export {
+  extractMessageCitations,
+  groupDirectRoomsByPurpose,
+  HELPER_PURPOSES,
+  isHelperPurpose,
+  readCollapsedPurposeGroups,
+  readHelperSidebarGrouping,
+  UNCLASSIFIED_HELPER_GROUP_ID,
+  writeCollapsedPurposeGroups,
+  writeHelperSidebarGrouping,
+  type HelperProfileSummary,
+  type HelperPurpose,
+  type HelperSidebarGrouping,
+  type ReferenceCitation,
+  type SidebarPurposeGroup,
+} from "./helper-surface-lite";
+import type {
+  HelperProfileSummary,
+  HelperPurpose,
+} from "./helper-surface-lite";
 
 export interface HelperPurposeRecommendation {
   readonly purpose: HelperPurpose;
@@ -47,12 +33,6 @@ export interface HelperPurposeRecommendation {
 export interface SimilarHelperMatch {
   readonly helper: HelperProfileSummary;
   readonly score: number;
-}
-
-export interface SidebarPurposeGroup {
-  readonly id: HelperPurpose | typeof UNCLASSIFIED_HELPER_GROUP_ID;
-  readonly purpose?: HelperPurpose;
-  readonly rooms: readonly TeamHubRoomListItem[];
 }
 
 export interface HelperGoalSummary {
@@ -106,14 +86,6 @@ export interface ReuseExperienceDraft {
   readonly carriesChatHistory: false;
   readonly carriesPermissions: false;
   readonly carriesOldSchedules: false;
-}
-
-export interface ReferenceCitation {
-  readonly id: string;
-  readonly title: string;
-  readonly kind: "document" | "file" | "memory" | "note";
-  readonly documentId?: string;
-  readonly excerpt?: string;
 }
 
 // Local advisory cues for creation-time purpose recommendation.
@@ -173,10 +145,6 @@ const CLAUSE_SPLIT = /[\uff0c\u3002\uff01\uff1f\u3001,.;!?\n]/u;
 const CJK_RUN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]{2,}/gu;
 const LATIN_TOKEN_RE = /[a-z0-9]{2,}/giu;
 const MAX_SUGGESTED_NAME_CHARS = 22;
-
-export function isHelperPurpose(value: unknown): value is HelperPurpose {
-  return value === "goal" || value === "ongoing" || value === "reference";
-}
 
 /** Suggests a concise default name from a one-sentence helper description. */
 export function suggestHelperName(rawInput: string): string {
@@ -280,56 +248,6 @@ export function findSimilarHelpers(
         left.helper.name.localeCompare(right.helper.name),
     )
     .slice(0, limit);
-}
-
-/**
- * Groups active helper Direct Rooms by purpose (`goal`, `ongoing`, `reference`,
- * followed by legacy helpers without an assigned purpose). Preserves each
- * Room's incoming sort order and never drops multi-computer badges.
- */
-export function groupDirectRoomsByPurpose({
-  purposeByActorId,
-  rooms,
-}: {
-  readonly purposeByActorId: ReadonlyMap<string, HelperPurpose | undefined>;
-  readonly rooms: readonly TeamHubRoomListItem[];
-}): SidebarPurposeGroup[] | null {
-  if (rooms.length === 0) return null;
-
-  const buckets: Record<
-    HelperPurpose | typeof UNCLASSIFIED_HELPER_GROUP_ID,
-    TeamHubRoomListItem[]
-  > = {
-    goal: [],
-    ongoing: [],
-    reference: [],
-    [UNCLASSIFIED_HELPER_GROUP_ID]: [],
-  };
-
-  for (const room of rooms) {
-    const actorId = room.direct_peer?.id;
-    const purpose = actorId ? purposeByActorId.get(actorId) : undefined;
-    if (purpose) {
-      buckets[purpose].push(room);
-    } else {
-      buckets[UNCLASSIFIED_HELPER_GROUP_ID].push(room);
-    }
-  }
-
-  const groups: SidebarPurposeGroup[] = [];
-  for (const purpose of HELPER_PURPOSES) {
-    if (buckets[purpose].length > 0) {
-      groups.push({ id: purpose, purpose, rooms: buckets[purpose] });
-    }
-  }
-  if (buckets[UNCLASSIFIED_HELPER_GROUP_ID].length > 0) {
-    groups.push({
-      id: UNCLASSIFIED_HELPER_GROUP_ID,
-      rooms: buckets[UNCLASSIFIED_HELPER_GROUP_ID],
-    });
-  }
-
-  return groups.length > 0 ? groups : null;
 }
 
 /** Summarizes multiple goals and parallel progress for a single helper. */
@@ -523,140 +441,4 @@ export function buildReuseExperienceDraft({
     carriesPermissions: false,
     carriesOldSchedules: false,
   };
-}
-
-/**
- * Extracts real structured source citations from a message's document/file
- * segments (plus forward-compatible citation metadata when provided by the
- * backend) for on-demand reference answers.
- */
-export function extractMessageCitations(
-  message: TeamHubMessage,
-): ReferenceCitation[] {
-  const citations: ReferenceCitation[] = [];
-  const seen = new Set<string>();
-  const segments = Array.isArray(message.segments) ? message.segments : [];
-  for (const segment of segments) {
-    if (!segment || typeof segment !== "object") continue;
-    if (segment.type === "document") {
-      const id = `doc:${segment.document_id}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const label =
-        segment.content.trim().replace(/^@/, "") || segment.document_id;
-      citations.push({
-        id,
-        kind: "document",
-        documentId: segment.document_id,
-        title: label,
-      });
-    } else if (segment.type === "file") {
-      const fileName = (segment.filename ?? segment.content).trim();
-      const id = `file:${segment.document_id}:${segment.document_version_id}`;
-      if (!fileName || seen.has(id)) continue;
-      seen.add(id);
-      citations.push({
-        id,
-        kind: "file",
-        documentId: segment.document_id,
-        title: fileName,
-      });
-    }
-  }
-  const attachments = Array.isArray(message.attachments)
-    ? message.attachments
-    : [];
-  for (const attachment of attachments) {
-    if (!attachment?.available || !attachment.filename) continue;
-    const id = `doc:${attachment.document_id}`;
-    const fileKey = `file:${attachment.document_id}:${attachment.document_version_id}`;
-    if (seen.has(id) || seen.has(fileKey)) continue;
-    seen.add(fileKey);
-    citations.push({
-      id: fileKey,
-      kind: "file",
-      documentId: attachment.document_id,
-      title: attachment.filename,
-    });
-  }
-  return citations;
-}
-
-const SIDEBAR_GROUPING_STORAGE_PREFIX = "linger:helper-sidebar-grouping:";
-const COLLAPSED_PURPOSE_STORAGE_PREFIX = "linger:helper-collapsed-purposes:";
-
-function groupingStorageKey(accountId: string | undefined, tenantId: string) {
-  return `${SIDEBAR_GROUPING_STORAGE_PREFIX}${accountId ?? "anon"}:${tenantId}`;
-}
-
-export function readHelperSidebarGrouping(
-  accountId: string | undefined,
-  tenantId: string,
-): HelperSidebarGrouping {
-  if (typeof window === "undefined") return "default";
-  try {
-    const value = window.localStorage.getItem(
-      groupingStorageKey(accountId, tenantId),
-    );
-    if (value === "purpose" || value === "computer" || value === "default") {
-      return value;
-    }
-    return "default";
-  } catch {
-    return "default";
-  }
-}
-
-export function writeHelperSidebarGrouping(
-  accountId: string | undefined,
-  tenantId: string,
-  grouping: HelperSidebarGrouping,
-): void {
-  if (typeof window === "undefined") return;
-  try {
-    const key = groupingStorageKey(accountId, tenantId);
-    if (grouping === "default") {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, grouping);
-    }
-  } catch {
-    // Grouping remains active in memory when storage is unavailable.
-  }
-}
-
-export function readCollapsedPurposeGroups(
-  tenantId: string,
-): ReadonlySet<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(
-      `${COLLAPSED_PURPOSE_STORAGE_PREFIX}${tenantId}`,
-    );
-    if (!raw) return new Set();
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(
-      parsed.filter((item): item is string => typeof item === "string"),
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-export function writeCollapsedPurposeGroups(
-  tenantId: string,
-  collapsed: ReadonlySet<string>,
-): void {
-  if (typeof window === "undefined") return;
-  try {
-    const key = `${COLLAPSED_PURPOSE_STORAGE_PREFIX}${tenantId}`;
-    if (collapsed.size === 0) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify([...collapsed]));
-    }
-  } catch {
-    // Collapsing still works in memory when storage is unavailable.
-  }
 }

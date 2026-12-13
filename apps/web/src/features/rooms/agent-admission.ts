@@ -1,4 +1,4 @@
-import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-contract";
+import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-surface-lite";
 import type {
   TeamHubActor,
   TeamHubTenantAgent,

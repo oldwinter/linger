@@ -5,13 +5,8 @@ import { defineMessages } from "@/i18n/messages";
  * Uses only the three active purposes plus Archived, with no engineering jargon.
  */
 export const helpersMessages = defineMessages("helpers", {
-  // Core 3 + 1 taxonomy
+  // Core 3 + 1 taxonomy (hot-path surface labels live in helper-surface.messages.ts)
   myHelpers: "My Helpers",
-  purposeGoal: "Get something done",
-  purposeOngoing: "Ongoing help",
-  purposeReference: "Ask anytime",
-  purposeUnclassified: "Other helpers",
-  archived: "Archived",
 
   // Purpose plain-language descriptions
   purposeGoalDesc:
@@ -32,8 +27,6 @@ export const helpersMessages = defineMessages("helpers", {
     "For example, saved notes or reference docs — you can add more anytime",
 
   // Create & Edit dialog
-  newHelper: "New helper",
-  createHelperTitle: "What would you like help with?",
   editHelperTitle: "Adjust helper",
   reuseHelperTitle: "Start fresh with experience",
   intentLabel: "What would you like this helper to do?",
@@ -74,15 +67,8 @@ export const helpersMessages = defineMessages("helpers", {
     "Finish or wait for active work before changing this helper.",
 
   // Sidebar & Search
-  groupByDefault: "Default order",
-  groupByPurpose: "By purpose",
-  groupByComputer: "By computer",
   viewGroupingLabel: "Helper view",
-  archivedHelpersTitle: "Archived helpers",
   archivedHelpersEmpty: "No archived helpers yet.",
-  archivedHelpersHint:
-    "Archived helpers stop receiving new work or reminders. History remains searchable and read-only.",
-  archivedReadOnlyBadge: "Archived · Read-only",
   archivedOpenAction: "View",
   searchHelpers: "Find helper",
   searchHelpersPlaceholder: "Search by name, purpose, or notes…",
@@ -97,7 +83,6 @@ export const helpersMessages = defineMessages("helpers", {
   },
 
   // Header & Workspace Strip
-  editPurposeAria: "Edit {name} name and purpose",
   workspaceGoalsHeading: "Goals",
   workspaceGoalsSummary: {
     one: "{count} active goal",
@@ -166,7 +151,6 @@ export const helpersMessages = defineMessages("helpers", {
   completeGoalFailed: "Could not complete this goal. Try again.",
 
   // Archive preflight & Restore
-  archiveHelperAction: "Archive helper",
   archiveDialogTitle: "Archive {name}?",
   archiveRunningBlockedBanner:
     "{name} is still working right now. Wait for active work to finish before archiving so nothing is silently interrupted.",
@@ -193,17 +177,14 @@ export const helpersMessages = defineMessages("helpers", {
   archiveConfirm: "Confirm archive",
   archivePauseAndConfirm: "Pause reminders and archive",
   archiveGotIt: "Got it",
-  archiveSuccess: "{name} archived. You can restore it anytime.",
   archiveBackendPending:
     "Helper archiving requires the latest server helper lifecycle update.",
-  restoreHelperAction: "Restore helper",
   restoreDialogTitle: "Restore {name}?",
   restoreDialogBody:
     "Original conversations, notes, and purpose remain intact.",
   restoreDialogNoBackfill:
     "Missed runs will not backfill, and reminders stay off until you confirm them again.",
   restoreConfirm: "Confirm restore",
-  restoreSuccess: "{name} restored.",
   restoreFailed: "Could not restore this helper. Try again.",
 
   // Reuse experience
@@ -216,7 +197,6 @@ export const helpersMessages = defineMessages("helpers", {
   reuseCustomEntryPlaceholder: "For example, keep daily plans light…",
 
   // Save conversation snippet
-  saveSnippetAction: "Save to helper",
   saveSnippetFloatingButton: "Save snippet",
   saveSnippetDialogTitle: "Save to helper materials",
   saveSnippetTopicLabel: "Title",
@@ -232,10 +212,7 @@ export const helpersMessages = defineMessages("helpers", {
 
   // Explicit separation of Remove from collaboration vs Archive vs Delete
   removeFromCollaboration: "Remove from collaboration",
-  removeFromCollaborationDescription:
-    "Removes {name} from this collaboration only. The helper itself is not archived or deleted.",
   deleteHelperAction: "Delete helper permanently",
-  adjustHelperAction: "Adjust helper",
 
   // Reminder explicit confirmation
   reminderDialogEnableTitle: "Confirm reminder schedule",
