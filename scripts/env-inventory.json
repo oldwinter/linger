@@ -140,6 +140,7 @@
         "LINGER_WEB_URL",
         "MSYS2_ARG_CONV_EXCL",
         "MSYS_NO_PATHCONV",
+        "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
         "ORCA_CLI_COMMAND",
         "SSH_CLIENT",
