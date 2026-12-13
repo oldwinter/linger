@@ -649,7 +649,22 @@ class Signing:
                 time.sleep(delay_seconds)
 
 
-def build_dmg(stage, workdir, output, volume_name):
+def hdiutil_available():
+    """Whether native macOS hdiutil is available on this host."""
+    return sys.platform == "darwin" and shutil.which("hdiutil") is not None
+
+
+def dmg_format_of(path):
+    """Returns the UDIF format reported by macOS hdiutil imageinfo (e.g. ULMO, UDBZ)."""
+    output = run_capture("hdiutil", "imageinfo", path)
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Format:"):
+            return stripped.split(":", 1)[1].strip()
+    raise RuntimeError(f"hdiutil imageinfo did not report Format for {path}")
+
+
+def build_dmg_dmgtool(stage, workdir, output, volume_name):
     size = sum(os.path.getsize(os.path.join(root, f)) for root, _, files in os.walk(stage)
                for f in files if not os.path.islink(os.path.join(root, f)))
     volume = os.path.join(workdir, "vol.hfs")
@@ -677,13 +692,84 @@ def build_dmg(stage, workdir, output, volume_name):
     os.remove(os.path.join(workdir, "out.dmg"))
 
 
+def build_dmg_ulmo(stage, workdir, output, volume_name):
+    """Builds an LZMA-compressed ULMO DMG natively with macOS hdiutil.
+
+    ULMO requires macOS 10.15+, well below MINIMUM_MACOS (14.0).
+    """
+    if not hdiutil_available():
+        sys.exit("hdiutil is required to build a ULMO DMG (run on macOS)")
+    run(
+        "hdiutil",
+        "create",
+        "-volname",
+        volume_name,
+        "-srcfolder",
+        stage,
+        "-fs",
+        "HFS+",
+        "-format",
+        "ULMO",
+        "-ov",
+        output,
+    )
+    actual = dmg_format_of(output)
+    if actual != "ULMO":
+        raise RuntimeError(f"Expected ULMO DMG at {output}, got {actual!r}")
+
+
+def convert_dmg_ulmo(source, output):
+    """Recompresses an existing UDIF DMG (e.g. UDBZ) to LZMA ULMO via macOS hdiutil.
+
+    Preserves the underlying HFS+ volume bytes (Finder .DS_Store, background
+    catalog IDs, symlinks, and the stapled app bundle) verbatim.
+    """
+    if not hdiutil_available():
+        sys.exit("hdiutil is required to convert a DMG to ULMO (run on macOS)")
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    run(
+        "hdiutil",
+        "convert",
+        source,
+        "-format",
+        "ULMO",
+        "-ov",
+        "-o",
+        output,
+    )
+    actual = dmg_format_of(output)
+    if actual != "ULMO":
+        raise RuntimeError(f"Expected ULMO DMG at {output}, got {actual!r}")
+
+
+def build_dmg(stage, workdir, output, volume_name, dmg_format="auto"):
+    """Builds a macOS DMG using native hdiutil ULMO on macOS, else Linux dmgtool UDBZ."""
+    if dmg_format == "ulmo" or (dmg_format == "auto" and hdiutil_available()):
+        build_dmg_ulmo(stage, workdir, output, volume_name)
+    elif dmg_format in ("auto", "udbz"):
+        build_dmg_dmgtool(stage, workdir, output, volume_name)
+    else:
+        sys.exit(f"Unsupported --dmg-format: {dmg_format}")
+
+
 def update_archive(app, output):
     """The signed bundle as Linger.app/ in a tar.gz; tar keeps its symlinks."""
     tar_gz(os.path.dirname(app), os.path.basename(app), output)
     print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
 
 
-def emit_outputs(stage, app, workdir, out_dir, version, arch, signing, include_update_archive):
+def emit_outputs(
+    stage,
+    app,
+    workdir,
+    out_dir,
+    version,
+    arch,
+    signing,
+    include_update_archive,
+    dmg_format="auto",
+    skip_dmg_signing=False,
+):
     """Produces the signed/notarized DMG and optional update archive.
 
     When --notary-key is set, notarizes and staples Linger.app before
@@ -718,9 +804,13 @@ def emit_outputs(stage, app, workdir, out_dir, version, arch, signing, include_u
     output = os.path.join(out_dir, f"{APP_NAME}-{version}-{arch}.dmg")
 
     def make_dmg():
-        build_dmg(stage, workdir, output, f"{APP_NAME} {version}")
-        signing.sign_dmg(output)
-        signing.notarize(output)
+        if dmg_format == "auto":
+            build_dmg(stage, workdir, output, f"{APP_NAME} {version}")
+        else:
+            build_dmg(stage, workdir, output, f"{APP_NAME} {version}", dmg_format=dmg_format)
+        if not skip_dmg_signing:
+            signing.sign_dmg(output)
+            signing.notarize(output)
         print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
 
     if include_update_archive:
@@ -752,6 +842,12 @@ def main():
     parser.add_argument("--notary-key", help="App Store Connect API key (JSON) for notarization")
     parser.add_argument("--self-signed-cert", help="persistent self-signed Code Signing certificate and key (.p12)")
     parser.add_argument("--self-signed-password", help="file holding the self-signed .p12 password")
+    parser.add_argument("--dmg-format", choices=["auto", "ulmo", "udbz"], default="auto",
+                        help="DMG compression format (auto uses hdiutil ULMO on macOS, dmgtool UDBZ on Linux)")
+    parser.add_argument("--convert-dmg-ulmo", metavar="INPUT_DMG",
+                        help="recompress an existing DMG to LZMA ULMO via macOS hdiutil, then sign/notarize it")
+    parser.add_argument("--output-dmg", metavar="OUTPUT_DMG",
+                        help="destination DMG path when using --convert-dmg-ulmo")
     args = parser.parse_args()
     signing = Signing(
         args.rcodesign,
@@ -761,6 +857,14 @@ def main():
         self_signed_cert=args.self_signed_cert,
         self_signed_password=args.self_signed_password,
     )
+    if args.convert_dmg_ulmo:
+        if not args.output_dmg:
+            sys.exit("--convert-dmg-ulmo requires --output-dmg")
+        convert_dmg_ulmo(args.convert_dmg_ulmo, args.output_dmg)
+        signing.sign_dmg(args.output_dmg)
+        signing.notarize(args.output_dmg)
+        print(f"{args.output_dmg} {os.path.getsize(args.output_dmg)} sha256={sha256(args.output_dmg)}", flush=True)
+        return
     with open(os.path.join(DESKTOP, "package.json")) as source:
         package = json.load(source)
     version = package["version"]
@@ -771,6 +875,7 @@ def main():
         or args.notary_key
         or os.environ.get("LINGER_MACOS_WINDOW_SHARE_BIN", "").strip()
     )
+    skip_dmg_signing = os.environ.get("LINGER_MACOS_SKIP_DMG_SIGNING", "").strip() == "1"
     for arch in arches:
         if not os.path.exists(daemon_binary(arch)):
             sys.exit(f"dist/ is missing the daemon for darwin-{arch}; run "
@@ -790,7 +895,18 @@ def main():
                 check_bundled_archives(app)
             signing.sign_app(app, f"darwin-{arch}")
             computer_tools.check(os.path.join(app, RESOURCES), f"darwin-{arch}")
-            emit_outputs(stage, app, workdir, args.out, version, arch, signing, args.update_archive)
+            emit_outputs(
+                stage,
+                app,
+                workdir,
+                args.out,
+                version,
+                arch,
+                signing,
+                args.update_archive,
+                dmg_format=args.dmg_format,
+                skip_dmg_signing=skip_dmg_signing,
+            )
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

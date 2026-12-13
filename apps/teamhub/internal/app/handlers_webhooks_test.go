@@ -1,0 +1,152 @@
+package app
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
+)
+
+func TestAgentWebhookHandleBijectionAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			ExternalApps: config.ExternalAppsConfig{
+				SecretEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			},
+		},
+	}
+	authAlice := webhook.Authority{TenantID: "tenant_a", OwnerActorID: "actor_alice"}
+	authBob := webhook.Authority{TenantID: "tenant_a", OwnerActorID: "actor_bob"}
+	authOtherTenant := webhook.Authority{TenantID: "tenant_b", OwnerActorID: "actor_alice"}
+	idPattern := regexp.MustCompile(`^wh_[a-f0-9]{16,32}$`)
+
+	for _, realID := range []string{
+		"wh_0123456789abcdef0123456789abcdef",
+		"wh_fedcba9876543210fedcba9876543210",
+		"wh_0123456789abcdef",
+		"wh_0123456789abcdef01",
+	} {
+		handle, err := a.encodeAgentWebhookID(authAlice, realID)
+		if err != nil {
+			t.Fatalf("encode(%q): %v", realID, err)
+		}
+		if !idPattern.MatchString(handle) {
+			t.Fatalf("handle %q does not match WebhookId pattern", handle)
+		}
+		if handle == realID {
+			t.Fatalf("agent handle must differ from real inbound hook ID %q", realID)
+		}
+		if len(handle) != len(realID) {
+			t.Fatalf("handle len=%d want %d", len(handle), len(realID))
+		}
+
+		decoded, err := a.decodeAgentWebhookID(authAlice, handle)
+		if err != nil {
+			t.Fatalf("decode(%q): %v", handle, err)
+		}
+		if decoded != realID {
+			t.Fatalf("round-trip decoded=%q want %q", decoded, realID)
+		}
+
+		// Cross-owner and cross-tenant isolation: same real ID produces distinct handles
+		// and decoding under another scope never recovers realID.
+		bobHandle, err := a.encodeAgentWebhookID(authBob, realID)
+		if err != nil || bobHandle == handle {
+			t.Fatalf("expected distinct handle for another owner: bob=%q alice=%q err=%v", bobHandle, handle, err)
+		}
+		otherTenantHandle, err := a.encodeAgentWebhookID(authOtherTenant, realID)
+		if err != nil || otherTenantHandle == handle {
+			t.Fatalf("expected distinct handle for another tenant: other=%q alice=%q err=%v", otherTenantHandle, handle, err)
+		}
+		wrongOwnerDecoded, err := a.decodeAgentWebhookID(authBob, handle)
+		if err != nil || wrongOwnerDecoded == realID {
+			t.Fatalf("cross-owner decode unexpectedly recovered real ID: decoded=%q err=%v", wrongOwnerDecoded, err)
+		}
+	}
+
+	// Malformed handles return ErrNotFound.
+	for _, bad := range []string{"", "not_a_hook", "wh_short", "wh_0123456789ABCDEF", "wh_0123456789abcde"} {
+		if _, err := a.decodeAgentWebhookID(authAlice, bad); !errors.Is(err, webhook.ErrNotFound) {
+			t.Fatalf("decode(%q) err=%v want ErrNotFound", bad, err)
+		}
+	}
+}
+
+func TestAgentWebhookEndpointModelRedactsIngestPathAndHidesRealID(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-handles",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human"}
+	realID := "wh_0123456789abcdef0123456789abcdef"
+	now := time.Now().UTC()
+	ep := webhook.Endpoint{
+		ID:               realID,
+		TenantID:         auth.TenantID,
+		OwnerActorID:     auth.OwnerActorID,
+		Name:             "GitHub PRs",
+		Adapter:          webhook.AdapterGitHub,
+		SecretEpoch:      1,
+		RateLimitPerHour: 200,
+		Enabled:          true,
+		CreatedByActorID: "actor_agent",
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+
+	// Human UI endpoint still exposes real ID and /hooks/v1/<id>.
+	pub := publicWebhookEndpointModel(ep)
+	if pub.Id != realID || pub.IngestPath != "/hooks/v1/"+realID {
+		t.Fatalf("public model id=%q ingest_path=%q", pub.Id, pub.IngestPath)
+	}
+
+	// Agent API endpoint must expose opaque handle and UI-only redacted ingest_path.
+	agentModel, err := a.agentWebhookEndpointModel(auth, ep)
+	if err != nil {
+		t.Fatalf("agentWebhookEndpointModel: %v", err)
+	}
+	if agentModel.Id == realID {
+		t.Fatalf("agent model leaked real webhook ID %q", realID)
+	}
+	if agentModel.IngestPath != agentWebhookUIOnlyHint || strings.Contains(agentModel.IngestPath, "/hooks/v1/") {
+		t.Fatalf("agent model ingest_path=%q want %q", agentModel.IngestPath, agentWebhookUIOnlyHint)
+	}
+	if !strings.Contains(agentWebhookUIOnlyHint, "LingerX UI") {
+		t.Fatalf("agentWebhookUIOnlyHint=%q must reference LingerX UI", agentWebhookUIOnlyHint)
+	}
+
+	// Delivery projection must also use the opaque Agent handle, never raw realID.
+	delivery := agentWebhookDeliveryModel(webhook.Delivery{
+		ID:         "whd_0123456789abcdef0123456789abcdef",
+		WebhookID:  realID,
+		Adapter:    webhook.AdapterGitHub,
+		Status:     "accepted",
+		HTTPStatus: 202,
+		ReceivedAt: now,
+	}, agentModel.Id)
+	if delivery.WebhookId != agentModel.Id || delivery.WebhookId == realID {
+		t.Fatalf("delivery webhook_id=%q want opaque handle %q (not %q)", delivery.WebhookId, agentModel.Id, realID)
+	}
+}
+
+func TestAgentWebhookHandleFailsClosedWithoutServerKey(t *testing.T) {
+	t.Parallel()
+
+	a := &App{}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human"}
+	if _, err := a.encodeAgentWebhookID(auth, "wh_0123456789abcdef0123456789abcdef"); !errors.Is(err, webhook.ErrSecretStorageUnavailable) {
+		t.Fatalf("encode without key err=%v want ErrSecretStorageUnavailable", err)
+	}
+	if _, err := a.decodeAgentWebhookID(auth, "wh_0123456789abcdef0123456789abcdef"); !errors.Is(err, webhook.ErrSecretStorageUnavailable) {
+		t.Fatalf("decode without key err=%v want ErrSecretStorageUnavailable", err)
+	}
+}

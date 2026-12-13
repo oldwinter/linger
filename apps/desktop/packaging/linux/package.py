@@ -64,6 +64,10 @@ def stage_app(version, electron_version, root, cache):
     default_app = os.path.join(resources, "default_app.asar")
     if os.path.exists(default_app):
         os.remove(default_app)
+    for name in ("LICENSES.chromium.html", "version"):
+        path = os.path.join(root, name)
+        if os.path.exists(path):
+            os.remove(path)
     locales = os.path.join(root, "locales")
     for name in os.listdir(locales):
         if name not in KEPT_LOCALES:

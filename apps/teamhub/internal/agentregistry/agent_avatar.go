@@ -28,8 +28,8 @@ func ValidAgentAvatarKey(value string) bool {
 	return agentAvatarKeyPattern.MatchString(value)
 }
 
-// ValidAgentAvatarImage accepts the empty string (remove) or a bounded JPEG,
-// PNG, or WebP base64 data URL.
+// ValidAgentAvatarImage accepts the empty string (remove) or a bounded,
+// decodable, static JPEG, PNG, or WebP base64 data URL.
 func ValidAgentAvatarImage(value string) bool {
 	if value == "" {
 		return true
@@ -37,15 +37,7 @@ func ValidAgentAvatarImage(value string) bool {
 	if len(value) > agentAvatarImageMaxLength {
 		return false
 	}
-	prefix := agentAvatarImagePrefix.FindString(value)
-	if prefix == "" {
-		return false
-	}
-	payload := value[len(prefix):]
-	if payload == "" {
-		return false
-	}
-	_, err := base64.StdEncoding.DecodeString(payload)
+	_, _, err := NormalizeUploadedAgentAvatarImage(value)
 	return err == nil
 }
 
@@ -55,6 +47,28 @@ func (s *Service) UpdateTenantAgentAvatarTx(
 	accountID, tenantID, actorID string,
 	request httpapi.TenantAgentAvatarUpdateRequest,
 ) (httpapi.TenantAgent, error) {
+	if !ValidAgentAvatarKey(request.AvatarKey) {
+		return httpapi.TenantAgent{}, ErrAgentAvatarInvalid
+	}
+	// Validate and re-encode any uploaded image before opening a DB transaction
+	// so CPU-bound decoding never holds row locks and untrusted bytes never persist.
+	var sanitizedImage *string
+	if request.AvatarImage != nil {
+		if *request.AvatarImage == "" {
+			empty := ""
+			sanitizedImage = &empty
+		} else {
+			if len(*request.AvatarImage) > agentAvatarImageMaxLength {
+				return httpapi.TenantAgent{}, ErrAgentAvatarImageTooLarge
+			}
+			normalized, _, err := NormalizeUploadedAgentAvatarImage(*request.AvatarImage)
+			if err != nil {
+				return httpapi.TenantAgent{}, err
+			}
+			sanitizedImage = &normalized
+		}
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.TenantAgent{}, err
@@ -76,17 +90,33 @@ func (s *Service) UpdateTenantAgentAvatarTx(
 	if row.CreatedByActorID != caller.ID {
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	}
+	if strings.HasPrefix(request.AvatarKey, "image:") {
+		uploadingNewImage := sanitizedImage != nil && *sanitizedImage != ""
+		clearingImage := sanitizedImage != nil && *sanitizedImage == ""
+		if clearingImage {
+			return httpapi.TenantAgent{}, ErrAgentAvatarInvalid
+		}
+		if !uploadingNewImage {
+			existingImages, err := AgentAvatarImageVersions(ctx, queries, tenantID, []string{actorID})
+			if err != nil {
+				return httpapi.TenantAgent{}, err
+			}
+			if _, hasImage := existingImages[actorID]; !hasImage {
+				return httpapi.TenantAgent{}, ErrAgentAvatarInvalid
+			}
+		}
+	}
 	if err := queries.UpdateAgentRegistrationAvatarKey(ctx, store.UpdateAgentRegistrationAvatarKeyParams{
 		AvatarKey: request.AvatarKey, ActorID: actorID, TenantID: tenantID,
 	}); err != nil {
 		return httpapi.TenantAgent{}, err
 	}
-	if request.AvatarImage != nil {
-		if *request.AvatarImage == "" {
+	if sanitizedImage != nil {
+		if *sanitizedImage == "" {
 			err = queries.DeleteAgentAvatarImage(ctx, store.DeleteAgentAvatarImageParams{ActorID: actorID, TenantID: tenantID})
 		} else {
 			err = queries.UpsertAgentAvatarImage(ctx, store.UpsertAgentAvatarImageParams{
-				ActorID: actorID, TenantID: tenantID, AvatarImage: *request.AvatarImage,
+				ActorID: actorID, TenantID: tenantID, AvatarImage: *sanitizedImage,
 			})
 		}
 		if err != nil {

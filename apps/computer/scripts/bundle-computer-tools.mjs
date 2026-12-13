@@ -221,12 +221,25 @@ async function stagePiRuntimePackages(destination, installed, versions) {
   }
 }
 
+// @playwright/mcp declares `playwright` alongside `playwright-core`, but its
+// runtime entrypoints (cli.js and index.js) import only `playwright-core`.
+// Leaving out `playwright` drops the unused test runner (e.g. babelBundle.js)
+// without affecting Playwright MCP execution.
+const PRUNED_TOOL_PACKAGES = new Set(["playwright"]);
+
+// Interactive debugging UI bundles inside playwright-core (traceViewer,
+// htmlReport, recorder, dashboard) that headless Playwright MCP never loads.
+const PRUNED_PACKAGE_SUBPATHS = {
+  "playwright-core": ["lib/vite"],
+};
+
 // Preserve upstream modules and dynamic resources. Resolution uses only this
 // worktree's frozen installation; no npx, npm install, or runtime download.
 async function stagePackages(destination) {
   const installed = new Map();
   const versions = [];
   async function copyPackage(name, from, parent, ancestors = new Map()) {
+    if (PRUNED_TOOL_PACKAGES.has(name)) return;
     const source = await packageRoot(name, from);
     if (ancestors.has(source)) return;
     const manifest = JSON.parse(
@@ -242,16 +255,27 @@ async function stagePackages(destination) {
     if (installed.has(target))
       throw new Error(`Conflicting tool dependency ${name}`);
     installed.set(target, source);
+    const prunedSubpaths = PRUNED_PACKAGE_SUBPATHS[name];
     await cp(source, target, {
       recursive: true,
       dereference: false,
       filter: (entry) => {
         const parts = path.relative(source, entry).split(path.sep);
+        const relative = parts.join("/");
+        if (
+          prunedSubpaths &&
+          relative &&
+          prunedSubpaths.some(
+            (prefix) =>
+              relative === prefix || relative.startsWith(`${prefix}/`),
+          )
+        ) {
+          return false;
+        }
         if (
           name === "quickjs-wasi" &&
           manifest.version === COMPUTER_TOOL_VERSIONS.quickjs
         ) {
-          const relative = parts.join("/");
           return (
             !relative || relative === "dist" || quickjsFiles.includes(relative)
           );

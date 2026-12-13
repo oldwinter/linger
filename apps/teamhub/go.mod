@@ -28,7 +28,7 @@ require (
 	github.com/pressly/goose/v3 v3.24.3
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/yuin/goldmark v1.8.7
-	golang.org/x/sys v0.46.0
+	golang.org/x/sys v0.48.0
 	golang.org/x/text v0.42.0
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -42,6 +42,7 @@ require (
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.49.0
 	github.com/riverqueue/river/rivertype v0.49.0
 	github.com/vektah/gqlparser/v2 v2.5.64
+	golang.org/x/image v0.46.0
 	pgregory.net/rapid v1.3.0
 )
 
