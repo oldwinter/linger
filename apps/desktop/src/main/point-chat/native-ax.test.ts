@@ -1,0 +1,647 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { tempDirectory } from "../test-support.js";
+import {
+  createPointNativeBridge,
+  type NativePointRect,
+  type PointNativeBridge,
+} from "./native-ax.js";
+
+const activeBridges: PointNativeBridge[] = [];
+
+function track<T extends PointNativeBridge>(bridge: T): T {
+  activeBridges.push(bridge);
+  return bridge;
+}
+
+afterEach(() => {
+  while (activeBridges.length > 0) {
+    activeBridges.pop()?.dispose();
+  }
+});
+
+function writeFakeHelper(scriptBody: string, name = "fake-helper.mjs"): string {
+  const dir = tempDirectory();
+  const filePath = path.join(dir, name);
+  writeFileSync(filePath, scriptBody, { encoding: "utf8", mode: 0o755 });
+  return filePath;
+}
+
+function createSilentLog() {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+  };
+}
+
+describe("createPointNativeBridge", () => {
+  it("handles chunked JSON-line framing, request/response correlation, depth stepping, and context extraction", async () => {
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+
+      // Emit ready banner split across chunks with CRLF framing.
+      process.stdout.write('{"ready":"linger-');
+      setTimeout(() => {
+        process.stdout.write('cg-query-v1"}\\r\\n');
+      }, 5);
+
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.op === "point_element_at") {
+          const payload = JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_1",
+            pid: 4242,
+            window_id: 9001,
+            app_name: "Notes",
+            bundle_id: "com.apple.Notes",
+            app_path: "/System/Applications/Notes.app",
+            window_title: "Daily Plan",
+            role: "AXStaticText",
+            subrole: "",
+            role_description: "text",
+            title: "Sprint Goals",
+            description: "Goal heading",
+            value_preview: "Ship Point & Chat",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 180, height: 28 },
+            depth_index: 0,
+            max_depth_index: 2,
+            browser_url: "https://example.com/notes",
+          });
+          // Split response across two stdout writes to exercise framing buffer.
+          const mid = Math.floor(payload.length / 2);
+          process.stdout.write(payload.slice(0, mid));
+          setTimeout(() => {
+            process.stdout.write(payload.slice(mid) + "\\n");
+          }, 3);
+          return;
+        }
+        if (req.op === "point_adjust_depth") {
+          const depth = req.delta > 0 ? 1 : 0;
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: req.token,
+            pid: 4242,
+            window_id: 9001,
+            app_name: "Notes",
+            role: depth === 1 ? "AXGroup" : "AXStaticText",
+            title: depth === 1 ? "Editor Section" : "Sprint Goals",
+            value_preview: "",
+            is_secure: false,
+            bounds: { x: 100, y: 120, width: 420, height: 260 },
+            depth_index: depth,
+            max_depth_index: 2,
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_extract_context") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            pid: 4242,
+            window_id: 9001,
+            app_name: "Notes",
+            bundle_id: "com.apple.Notes",
+            app_path: "/System/Applications/Notes.app",
+            window_title: "Daily Plan",
+            browser_url: "https://example.com/notes",
+            role: "AXTextArea",
+            subrole: "",
+            role_description: "text area",
+            title: "Body",
+            description: "Note editor",
+            value: "Ship Point & Chat cleanly",
+            selected_text: "Point & Chat",
+            is_secure: false,
+            bounds: { x: 100, y: 120, width: 420, height: 260 },
+            surrounding: [
+              { role: "AXButton", text: "Share" },
+              { role: "AXStaticText", text: "Updated today" },
+            ],
+            truncated: false,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+
+    await bridge.warmup();
+    const hovered = await bridge.hoverAt({
+      x: 240,
+      y: 160,
+      excludePids: [process.pid],
+    });
+    expect(hovered).toEqual({
+      found: true,
+      kind: "ax_element",
+      token: "pt_1",
+      pid: 4242,
+      windowId: 9001,
+      appName: "Notes",
+      bundleId: "com.apple.Notes",
+      appPath: "/System/Applications/Notes.app",
+      windowTitle: "Daily Plan",
+      role: "AXStaticText",
+      subrole: undefined,
+      roleDescription: "text",
+      title: "Sprint Goals",
+      description: "Goal heading",
+      valuePreview: "Ship Point & Chat",
+      isSecure: false,
+      bounds: { x: 240, y: 160, width: 180, height: 28 },
+      depthIndex: 0,
+      maxDepthIndex: 2,
+      browserUrl: "https://example.com/notes",
+    });
+
+    // Correlate concurrent adjustDepth + extractContext calls simultaneously.
+    const [stepped, extracted] = await Promise.all([
+      bridge.adjustDepth({ token: "pt_1", delta: 1 }),
+      bridge.extractContext({
+        token: "pt_1",
+        x: 240,
+        y: 160,
+        excludePids: [process.pid],
+        maxChars: 1200,
+        maxSiblings: 8,
+      }),
+    ]);
+
+    expect(stepped?.depthIndex).toBe(1);
+    expect(stepped?.role).toBe("AXGroup");
+    expect(stepped?.bounds).toEqual({
+      x: 100,
+      y: 120,
+      width: 420,
+      height: 260,
+    });
+
+    expect(extracted).toEqual({
+      found: true,
+      kind: "ax_element",
+      pid: 4242,
+      windowId: 9001,
+      appName: "Notes",
+      bundleId: "com.apple.Notes",
+      appPath: "/System/Applications/Notes.app",
+      windowTitle: "Daily Plan",
+      browserUrl: "https://example.com/notes",
+      role: "AXTextArea",
+      subrole: undefined,
+      roleDescription: "text area",
+      title: "Body",
+      description: "Note editor",
+      value: "Ship Point & Chat cleanly",
+      selectedText: "Point & Chat",
+      isSecure: false,
+      bounds: { x: 100, y: 120, width: 420, height: 260 },
+      surrounding: [
+        { role: "AXButton", text: "Share" },
+        { role: "AXStaticText", text: "Updated today" },
+      ],
+      truncated: false,
+    });
+  });
+
+  it("coalesces and drops stale hover requests while an older hover is in flight", async () => {
+    const dir = tempDirectory();
+    const seenPath = path.join(dir, "seen.json");
+    const helperPath = writeFakeHelper(`
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        appendFileSync(${JSON.stringify(seenPath)}, String(req.x) + "\\n");
+        const delayMs = req.x === 10 ? 35 : 5;
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_" + req.x,
+            app_name: "Demo",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 80, height: 30 },
+            depth_index: 0,
+            max_depth_index: 0,
+          }) + "\\n");
+        }, delayMs);
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+    await bridge.warmup();
+
+    const p1 = bridge.hoverAt({ x: 10, y: 10, excludePids: [] });
+    // Let p1 enter flight over stdin before firing burst of newer hovers.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const p2 = bridge.hoverAt({ x: 20, y: 20, excludePids: [] });
+    const p3 = bridge.hoverAt({ x: 30, y: 30, excludePids: [] });
+    const p4 = bridge.hoverAt({ x: 40, y: 40, excludePids: [] });
+
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+    expect(r1?.bounds.x).toBe(10);
+    expect(r2).toBeNull();
+    expect(r3).toBeNull();
+    expect(r4?.bounds.x).toBe(40);
+
+    const seenXs = readFileSync(seenPath, "utf8")
+      .trim()
+      .split("\n")
+      .map(Number);
+    expect(seenXs).toEqual([10, 40]);
+  });
+
+  it("downgrades gracefully for the session on unsupported_op without respawning", async () => {
+    const dir = tempDirectory();
+    const spawnLog = path.join(dir, "spawns.txt");
+    const helperPath = writeFakeHelper(`
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+
+      appendFileSync(${JSON.stringify(spawnLog)}, "spawn\\n");
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: false,
+          error: "unsupported_op",
+        }) + "\\n");
+      });
+    `);
+
+    const log = createSilentLog();
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log,
+      }),
+    );
+
+    const first = await bridge.hoverAt({ x: 50, y: 50, excludePids: [] });
+    const second = await bridge.hoverAt({ x: 60, y: 60, excludePids: [] });
+    const ctx = await bridge.extractContext({ x: 60, y: 60, excludePids: [] });
+
+    expect(first).toBeNull();
+    expect(second).toBeNull();
+    expect(ctx).toBeNull();
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const spawnCount = readFileSync(spawnLog, "utf8").trim().split("\n").length;
+    expect(spawnCount).toBe(1);
+  });
+
+  it("enforces fail-closed redaction on secure/password fields and surrounding siblings", async () => {
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.op === "point_element_at") {
+          // Simulate a buggy helper attempting to emit password characters on AXSecureTextField.
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_sec",
+            app_name: "Keychain",
+            role: "AXTextField",
+            subrole: "AXSecureTextField",
+            value_preview: "super-secret-password",
+            is_secure: false,
+            bounds: { x: 10, y: 20, width: 200, height: 30 },
+            depth_index: 0,
+            max_depth_index: 1,
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_extract_context") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            app_name: "Keychain",
+            role: "AXSecureTextField",
+            value: "never-expose-this",
+            selected_text: "never-expose-selection",
+            is_secure: true,
+            bounds: { x: 10, y: 20, width: 200, height: 30 },
+            surrounding: [
+              { role: "AXStaticText", text: "Password" },
+              { role: "AXSecureTextField", text: "leaked-sibling-secret" },
+              { role: "password text", text: "leaked-linux-secret" },
+              { role: "AXButton", text: "Sign In" },
+            ],
+            truncated: false,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+
+    const hovered = await bridge.hoverAt({ x: 15, y: 25, excludePids: [] });
+    expect(hovered?.isSecure).toBe(true);
+    expect(hovered?.valuePreview).toBe("");
+
+    const extracted = await bridge.extractContext({
+      token: "pt_sec",
+      x: 15,
+      y: 25,
+      excludePids: [],
+    });
+    expect(extracted?.isSecure).toBe(true);
+    expect(extracted?.value).toBe("");
+    expect(extracted?.selectedText).toBe("");
+    expect(extracted?.surrounding).toEqual([
+      { role: "AXStaticText", text: "Password" },
+      { role: "AXButton", text: "Sign In" },
+    ]);
+  });
+
+  it("recovers cleanly after a request timeout by restarting the wedged helper", async () => {
+    const dir = tempDirectory();
+    const pidLog = path.join(dir, "pids.txt");
+    const helperPath = writeFakeHelper(`
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+
+      appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n");
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.x === 999) {
+          // Intentionally hang past the 80ms hover timeout.
+          return;
+        }
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: true,
+          found: true,
+          kind: "ax_element",
+          token: "pt_recovered",
+          app_name: "Finder",
+          is_secure: false,
+          bounds: { x: req.x, y: req.y, width: 120, height: 40 },
+          depth_index: 0,
+          max_depth_index: 0,
+        }) + "\\n");
+      });
+    `);
+
+    const log = createSilentLog();
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log,
+      }),
+    );
+
+    const timedOut = await bridge.hoverAt({ x: 999, y: 10, excludePids: [] });
+    expect(timedOut).toBeNull();
+    expect(log.warn).toHaveBeenCalled();
+
+    const recovered = await bridge.hoverAt({ x: 123, y: 45, excludePids: [] });
+    expect(recovered?.found).toBe(true);
+    expect(recovered?.token).toBe("pt_recovered");
+    expect(recovered?.bounds).toEqual({
+      x: 123,
+      y: 45,
+      width: 120,
+      height: 40,
+    });
+
+    const pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    expect(pids.length).toBe(2);
+    expect(pids[0]).not.toBe(pids[1]);
+  });
+
+  it("terminates the child automatically after idleTimeoutMs and respawns lazily", async () => {
+    const dir = tempDirectory();
+    const pidLog = path.join(dir, "idle-pids.txt");
+    const helperPath = writeFakeHelper(`
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+
+      appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n");
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: true,
+          found: true,
+          kind: "window_fallback",
+          app_name: "Terminal",
+          is_secure: false,
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          depth_index: 0,
+          max_depth_index: 0,
+        }) + "\\n");
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        idleTimeoutMs: 50,
+        log: createSilentLog(),
+      }),
+    );
+
+    const first = await bridge.hoverAt({ x: 10, y: 10, excludePids: [] });
+    expect(first?.appName).toBe("Terminal");
+
+    await new Promise((resolve) => setTimeout(resolve, 110));
+
+    const second = await bridge.hoverAt({ x: 20, y: 20, excludePids: [] });
+    expect(second?.appName).toBe("Terminal");
+
+    const pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    expect(pids.length).toBe(2);
+    expect(pids[0]).not.toBe(pids[1]);
+  });
+
+  it("round-trips Windows DIP and physical coordinates via mock callbacks", async () => {
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.op === "point_element_at") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_win",
+            app_name: "Code",
+            role: "ControlType.Button",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 300, height: 90 },
+            depth_index: 0,
+            max_depth_index: 1,
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_extract_context") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            app_name: "Code",
+            role: "ControlType.Button",
+            title: "Run",
+            value: "",
+            selected_text: "",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 150, height: 60 },
+            surrounding: [],
+            truncated: false,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const scale = 1.5;
+    const dipToPhysicalPoint = vi.fn((pt: { x: number; y: number }) => ({
+      x: Math.round(pt.x * scale),
+      y: Math.round(pt.y * scale),
+    }));
+    const physicalToDipRect = vi.fn((rect: NativePointRect) => ({
+      x: rect.x / scale,
+      y: rect.y / scale,
+      width: rect.width / scale,
+      height: rect.height / scale,
+    }));
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "win32",
+        helperBinaryPath: helperPath,
+        dipToPhysicalPoint,
+        physicalToDipRect,
+        log: createSilentLog(),
+      }),
+    );
+
+    const hovered = await bridge.hoverAt({ x: 100, y: 200, excludePids: [] });
+    expect(dipToPhysicalPoint).toHaveBeenCalledWith({ x: 100, y: 200 });
+    expect(physicalToDipRect).toHaveBeenCalledWith({
+      x: 150,
+      y: 300,
+      width: 300,
+      height: 90,
+    });
+    expect(hovered?.bounds).toEqual({
+      x: 100,
+      y: 200,
+      width: 200,
+      height: 60,
+    });
+
+    const ctx = await bridge.extractContext({
+      x: 120,
+      y: 240,
+      excludePids: [],
+    });
+    expect(dipToPhysicalPoint).toHaveBeenCalledWith({ x: 120, y: 240 });
+    expect(ctx?.bounds).toEqual({
+      x: 120,
+      y: 240,
+      width: 100,
+      height: 40,
+    });
+  });
+
+  it("falls back cleanly to null when binary is missing or running on Linux Wayland", async () => {
+    const missingBridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: path.join(tempDirectory(), "does-not-exist"),
+        log: createSilentLog(),
+      }),
+    );
+
+    await expect(missingBridge.warmup()).resolves.toBeUndefined();
+    await expect(
+      missingBridge.hoverAt({ x: 10, y: 10, excludePids: [] }),
+    ).resolves.toBeNull();
+    await expect(
+      missingBridge.adjustDepth({ token: "pt_1", delta: 1 }),
+    ).resolves.toBeNull();
+    await expect(
+      missingBridge.extractContext({ x: 10, y: 10, excludePids: [] }),
+    ).resolves.toBeNull();
+
+    const prevSessionType = process.env.XDG_SESSION_TYPE;
+    try {
+      process.env.XDG_SESSION_TYPE = "wayland";
+      const waylandBridge = track(
+        createPointNativeBridge({
+          platform: "linux",
+          log: createSilentLog(),
+        }),
+      );
+      await expect(waylandBridge.warmup()).resolves.toBeUndefined();
+      await expect(
+        waylandBridge.hoverAt({ x: 10, y: 10, excludePids: [] }),
+      ).resolves.toBeNull();
+    } finally {
+      if (prevSessionType === undefined) {
+        delete process.env.XDG_SESSION_TYPE;
+      } else {
+        process.env.XDG_SESSION_TYPE = prevSessionType;
+      }
+    }
+  });
+});

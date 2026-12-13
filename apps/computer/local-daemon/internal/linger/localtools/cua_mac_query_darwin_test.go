@@ -616,24 +616,16 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 		saveAndRestoreMacQueryHooks(t)
 		root := t.TempDir()
 		targetDir := filepath.Join(t.TempDir(), "target")
-		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(targetDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(targetDir, filepath.Join(root, "linger")); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(targetDir, 0o755))
+		mustNoErr(t, os.Chmod(targetDir, 0o755))
+		mustNoErr(t, os.Symlink(targetDir, filepath.Join(root, "linger")))
 		macQueryDiscoverBundledHelper = func() string { return "" }
 		macQueryCacheRoot = func() (string, error) { return root, nil }
 		if _, err := defaultMacCGQueryClient.ensureCompiledHelper(t.Context()); err == nil {
 			t.Fatal("expected symlinked cache directory to be rejected")
 		}
 		info, err := os.Stat(targetDir)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		if info.Mode().Perm() != 0o755 {
 			t.Fatalf("symlink target permissions mutated to %o, want 0755", info.Mode().Perm())
 		}
@@ -641,28 +633,18 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 		// Verify validOwnedExecutableFile requires exact 0700 mode and Nlink == 1.
 		binDir := t.TempDir()
 		exe := filepath.Join(binDir, "helper")
-		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(exe, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700))
+		mustNoErr(t, os.Chmod(exe, 0o700))
 		if !validOwnedExecutableFile(exe) {
 			t.Fatal("expected 0700 single-link regular file to pass validOwnedExecutableFile")
 		}
-		if err := os.Chmod(exe, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.Chmod(exe, 0o755))
 		if validOwnedExecutableFile(exe) {
 			t.Fatal("0755 executable must be rejected by validOwnedExecutableFile")
 		}
-		if err := os.Chmod(exe, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.Chmod(exe, 0o700))
 		hardLink := filepath.Join(binDir, "helper-link")
-		if err := os.Link(exe, hardLink); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.Link(exe, hardLink))
 		if validOwnedExecutableFile(exe) {
 			t.Fatal("hard-linked executable (Nlink > 1) must be rejected by validOwnedExecutableFile")
 		}
@@ -673,17 +655,13 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 		dir := t.TempDir()
 		legacyBin := filepath.Join(dir, "linger-window-share")
 		machoBytes := append([]byte{0xcf, 0xfa, 0xed, 0xfe}, make([]byte, 64)...)
-		if err := os.WriteFile(legacyBin, machoBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.WriteFile(legacyBin, machoBytes, 0o755))
 		if binarySupportsQueryDaemon(legacyBin) {
 			t.Fatal("legacy Mach-O binary without protocol marker must be rejected")
 		}
 		withMarker := append(append([]byte{}, machoBytes...), []byte(macCGQueryProtocol)...)
 		modernBin := filepath.Join(dir, "linger-window-share-modern")
-		if err := os.WriteFile(modernBin, withMarker, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.WriteFile(modernBin, withMarker, 0o755))
 		if !binarySupportsQueryDaemon(modernBin) {
 			t.Fatal("Mach-O binary with protocol marker must be accepted")
 		}
@@ -694,29 +672,21 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 		incompleteDevDir := t.TempDir()
 		// Create swiftc without MacOSX.sdk -> must fail closed.
 		fakeBinDir := filepath.Join(incompleteDevDir, "usr", "bin")
-		if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(fakeBinDir, 0o755))
 		fakeToolchainSwiftc := filepath.Join(fakeBinDir, "swiftc")
 		invokedArgsFile := filepath.Join(t.TempDir(), "swiftc-args.json")
 		generatedHelperBody := "#!/usr/bin/env python3\nimport json, sys\nsys.stdout.write(json.dumps({'ready': " + fmt.Sprintf("%q", macCGQueryProtocol) + "}) + '\\n')\nsys.stdout.flush()\nfor line in sys.stdin:\n    r = json.loads(line)\n    sys.stdout.write(json.dumps({'id': r['id'], 'ok': True, 'result': []}) + '\\n')\n    sys.stdout.flush()\n"
 		compilerScript := fmt.Sprintf("#!/usr/bin/env python3\nimport json, os, stat, sys\njson.dump(sys.argv, open(%q, 'w', encoding='utf-8'))\nout_path = sys.argv[sys.argv.index('-o') + 1]\nopen(out_path, 'w', encoding='utf-8').write(%q)\nos.chmod(out_path, stat.S_IRWXU)\n", invokedArgsFile, generatedHelperBody)
-		if err := os.WriteFile(fakeToolchainSwiftc, []byte(compilerScript), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.WriteFile(fakeToolchainSwiftc, []byte(compilerScript), 0o755))
 		if _, ok := resolveToolchainPathsInDevDir(incompleteDevDir); ok {
 			t.Fatal("devDir missing MacOSX.sdk must be rejected")
 		}
 
 		// Now add SDKs/MacOSX.sdk and verify /usr/bin/swiftc resolves directly to fakeToolchainSwiftc with -sdk.
 		fakeSDK := filepath.Join(incompleteDevDir, "SDKs", "MacOSX.sdk")
-		if err := os.MkdirAll(fakeSDK, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(fakeSDK, 0o755))
 		fakeXcodeSelect := filepath.Join(t.TempDir(), "fake-xcode-select.sh")
-		if err := os.WriteFile(fakeXcodeSelect, []byte("#!/bin/sh\necho "+incompleteDevDir+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.WriteFile(fakeXcodeSelect, []byte("#!/bin/sh\necho "+incompleteDevDir+"\n"), 0o700))
 
 		macQueryDiscoverBundledHelper = func() string { return "" }
 		macQueryCacheRoot = func() (string, error) { return t.TempDir(), nil }
@@ -732,9 +702,7 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 			t.Fatalf("expected direct toolchain swiftc to be invoked instead of /usr/bin/swiftc: %v", err)
 		}
 		var argv []string
-		if err := json.Unmarshal(rawArgs, &argv); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, json.Unmarshal(rawArgs, &argv))
 		if len(argv) < 3 || argv[0] != fakeToolchainSwiftc || argv[1] != "-sdk" || argv[2] != fakeSDK {
 			t.Fatalf("unexpected direct toolchain swiftc argv = %v", argv)
 		}
@@ -1243,6 +1211,13 @@ for line in sys.stdin:
 	})
 }
 
+func mustNoErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMacQuerySecurityHardening(t *testing.T) {
 	saveAndRestoreMacQueryHooks(t)
 
@@ -1260,9 +1235,7 @@ func TestMacQuerySecurityHardening(t *testing.T) {
 	// 2. Bundled helper validation rejects symlinks, hardlinks, group/world-writable binaries, and writable parent dirs.
 	dir := t.TempDir()
 	goodBin := filepath.Join(dir, "linger-window-share")
-	if err := os.WriteFile(goodBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.WriteFile(goodBin, []byte("#!/bin/sh\n"), 0o755))
 	if _, ok := bundledCandidateKey(goodBin); !ok {
 		t.Fatal("expected 0755 single-link regular bundled binary to be accepted")
 	}
@@ -1272,9 +1245,7 @@ func TestMacQuerySecurityHardening(t *testing.T) {
 
 	symDir := t.TempDir()
 	symBin := filepath.Join(symDir, "linger-window-share")
-	if err := os.Symlink(goodBin, symBin); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.Symlink(goodBin, symBin))
 	if _, ok := bundledCandidateKey(symBin); ok {
 		t.Fatal("symlinked bundled helper must be rejected")
 	}
@@ -1287,12 +1258,8 @@ func TestMacQuerySecurityHardening(t *testing.T) {
 
 	// World-writable helper must be rejected.
 	writableBin := filepath.Join(dir, "writable-helper")
-	if err := os.WriteFile(writableBin, []byte("#!/bin/sh\n"), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(writableBin, 0o777); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.WriteFile(writableBin, []byte("#!/bin/sh\n"), 0o777))
+	mustNoErr(t, os.Chmod(writableBin, 0o777))
 	if _, ok := bundledCandidateKey(writableBin); ok {
 		t.Fatal("world-writable bundled helper must be rejected")
 	}
@@ -1300,25 +1267,17 @@ func TestMacQuerySecurityHardening(t *testing.T) {
 	// Hard-linked helper (Nlink > 1) must be rejected.
 	hlDir := t.TempDir()
 	hlBin := filepath.Join(hlDir, "linger-window-share")
-	if err := os.WriteFile(hlBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(hlBin, filepath.Join(hlDir, "linger-window-share-extra")); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.WriteFile(hlBin, []byte("#!/bin/sh\n"), 0o755))
+	mustNoErr(t, os.Link(hlBin, filepath.Join(hlDir, "linger-window-share-extra")))
 	if _, ok := bundledCandidateKey(hlBin); ok {
 		t.Fatal("hard-linked bundled helper must be rejected")
 	}
 
 	// Helper inside world-writable parent dir must be rejected.
 	wwDir := t.TempDir()
-	if err := os.Chmod(wwDir, 0o777); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.Chmod(wwDir, 0o777))
 	wwBin := filepath.Join(wwDir, "linger-window-share")
-	if err := os.WriteFile(wwBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.WriteFile(wwBin, []byte("#!/bin/sh\n"), 0o755))
 	if _, ok := bundledCandidateKey(wwBin); ok {
 		t.Fatal("bundled helper in world-writable parent dir must be rejected")
 	}
@@ -1328,26 +1287,16 @@ func TestMacQuerySecurityHardening(t *testing.T) {
 		t.Fatal("devDir with .. traversal must be rejected")
 	}
 	devDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(devDir, "usr", "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(devDir, "SDKs", "MacOSX.sdk"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.MkdirAll(filepath.Join(devDir, "usr", "bin"), 0o755))
+	mustNoErr(t, os.MkdirAll(filepath.Join(devDir, "SDKs", "MacOSX.sdk"), 0o755))
 	frontend := filepath.Join(devDir, "usr", "bin", "swift-frontend")
-	if err := os.WriteFile(frontend, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.WriteFile(frontend, []byte("#!/bin/sh\n"), 0o755))
 	swiftcLink := filepath.Join(devDir, "usr", "bin", "swiftc")
-	if err := os.Symlink("swift-frontend", swiftcLink); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.Symlink("swift-frontend", swiftcLink))
 	if _, ok := resolveToolchainPathsInDevDir(devDir); !ok {
 		t.Fatal("trusted symlinked swiftc -> swift-frontend (Xcode layout) must be accepted")
 	}
-	if err := os.Chmod(frontend, 0o777); err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, os.Chmod(frontend, 0o777))
 	if _, ok := resolveToolchainPathsInDevDir(devDir); ok {
 		t.Fatal("world-writable swift-frontend target must be rejected")
 	}
@@ -1478,5 +1427,71 @@ Thread.sleep(forTimeInterval: 30.0)
 	}
 	if !macQueryHelperActive() {
 		t.Fatal("persistent Swift helper must remain alive after hung target AX timeout")
+	}
+}
+
+func TestMacCGQueryPointOpsProtocolAndMirror(t *testing.T) {
+	saveAndRestoreMacQueryHooks(t)
+	windowSharePath := filepath.Join("..", "..", "..", "..", "..", "desktop", "packaging", "mac", "linger-window-share.swift")
+	wsRaw, err := os.ReadFile(windowSharePath)
+	mustNoErr(t, err)
+	wsBlock := extractSharedMacQueryBlock(t, string(wsRaw), "linger-window-share.swift")
+	embBlock := extractSharedMacQueryBlock(t, macCGQuerySwiftSource, "mac_cg_query_darwin.swift")
+	if wsBlock != embBlock {
+		t.Fatal("point-chat shared query block drifted between mirrored Swift sources")
+	}
+	for _, want := range []string{`"point_element_at"`, `"point_adjust_depth"`, `"point_extract_context"`, `"AXSecureTextField"`, `"AXProtected"`} {
+		if !strings.Contains(embBlock, want) {
+			t.Fatalf("shared Swift block missing required point-chat token %s", want)
+		}
+	}
+	for _, forbidden := range []string{"CGWindowListCreateImage", "osascript", "NSAppleScript"} {
+		if strings.Contains(embBlock, forbidden) {
+			t.Fatalf("shared Swift block must not reference %q", forbidden)
+		}
+	}
+
+	tc, ok := defaultMacCGQueryClient.resolveDeveloperToolchain(t.Context())
+	if !ok {
+		t.Skip("Xcode / Command Line Tools swiftc + MacOSX.sdk unavailable on this Darwin host")
+	}
+	binPath := filepath.Join(t.TempDir(), "mac-cg-query-point-test")
+	if out, err := exec.Command(tc.swiftcPath, "-sdk", tc.sdkPath, "-O", "mac_cg_query_darwin.swift", "-o", binPath).CombinedOutput(); err != nil {
+		t.Fatalf("compile mac_cg_query_darwin.swift: %v (%s)", err, out)
+	}
+	cmd := exec.Command(binPath, "--query-daemon")
+	stdin, err := cmd.StdinPipe()
+	mustNoErr(t, err)
+	stdout, err := cmd.StdoutPipe()
+	mustNoErr(t, err)
+	mustNoErr(t, cmd.Start())
+	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	sc := bufio.NewScanner(stdout)
+	if !sc.Scan() || !strings.Contains(sc.Text(), macCGQueryProtocol) {
+		t.Fatalf("unexpected ready banner: %q", sc.Text())
+	}
+	sendReq := func(req map[string]any) map[string]any {
+		raw, err := json.Marshal(req)
+		mustNoErr(t, err)
+		_, err = stdin.Write(append(raw, '\n'))
+		mustNoErr(t, err)
+		if !sc.Scan() {
+			t.Fatalf("helper closed before replying to %v", req["op"])
+		}
+		var out map[string]any
+		mustNoErr(t, json.Unmarshal(sc.Bytes(), &out))
+		return out
+	}
+	miss := sendReq(map[string]any{"id": "pt-miss", "op": "point_element_at", "x": -999999, "y": -999999, "exclude_pids": []int{os.Getpid()}})
+	if miss["id"] != "pt-miss" || miss["ok"] != true || miss["found"] != false {
+		t.Fatalf("unexpected point_element_at miss reply: %#v", miss)
+	}
+	depthMiss := sendReq(map[string]any{"id": "pt-depth", "op": "point_adjust_depth", "token": "pt_missing", "delta": 1})
+	if depthMiss["id"] != "pt-depth" || depthMiss["ok"] != true || depthMiss["found"] != false {
+		t.Fatalf("unexpected point_adjust_depth miss reply: %#v", depthMiss)
+	}
+	ctxMiss := sendReq(map[string]any{"id": "pt-ctx", "op": "point_extract_context", "x": -999999, "y": -999999, "exclude_pids": []int{os.Getpid()}})
+	if ctxMiss["id"] != "pt-ctx" || ctxMiss["ok"] != true || ctxMiss["found"] != false {
+		t.Fatalf("unexpected point_extract_context miss reply: %#v", ctxMiss)
 	}
 }
