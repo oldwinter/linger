@@ -1,6 +1,6 @@
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -52,6 +52,7 @@ export function CrewMyRulesSection({
     crewOverviewQueryOptions(adapter, tenantId, accountId),
   );
   const [savedNotice, setSavedNotice] = useState<"on" | "off" | null>(null);
+  const submittingRef = useRef(false);
 
   const toggleMutation = useMutation({
     mutationFn: (proactiveEnabled: boolean) =>
@@ -67,11 +68,29 @@ export function CrewMyRulesSection({
         crewOverviewQueryKey(tenantId, accountId),
         (current) => (current ? { ...current, preferences } : current),
       );
-      setSavedNotice(preferences.proactive_enabled ? "on" : "off");
+      setSavedNotice(preferences?.proactive_enabled ? "on" : "off");
     },
   });
 
-  const enabled = overviewQuery.data?.preferences.proactive_enabled ?? true;
+  const enabled = overviewQuery.data?.preferences?.proactive_enabled ?? true;
+
+  async function handleToggleProactive() {
+    if (
+      overviewQuery.isPending ||
+      toggleMutation.isPending ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    submittingRef.current = true;
+    try {
+      await toggleMutation.mutateAsync(!enabled);
+    } catch {
+      // Failure feedback is surfaced via toggleMutation.isError.
+    } finally {
+      submittingRef.current = false;
+    }
+  }
 
   return (
     <section
@@ -99,7 +118,7 @@ export function CrewMyRulesSection({
             data-testid="my-rules-crew-toggle"
             disabled={overviewQuery.isPending || toggleMutation.isPending}
             loading={toggleMutation.isPending}
-            onClick={() => toggleMutation.mutate(!enabled)}
+            onClick={() => void handleToggleProactive()}
             size="compact"
             tone="secondary"
           >

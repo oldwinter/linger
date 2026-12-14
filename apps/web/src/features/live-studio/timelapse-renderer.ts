@@ -71,7 +71,7 @@ export function getTimelapseEventDisplayText(
   event: Pick<LiveStudioTimelapseEvent, "label" | "redacted_label">,
   redact: boolean,
 ): string {
-  return redact ? event.redacted_label : event.label;
+  return (redact ? event?.redacted_label : event?.label) ?? "";
 }
 
 export interface SampleTimelapseCopy {
@@ -336,7 +336,7 @@ export function truncateTextToWidth(
   maxWidth: number,
   fontPx: number,
 ): string {
-  const clean = text.trim();
+  const clean = (text ?? "").trim();
   if (!clean) return "";
   if (measureCanvasTextWidth(ctx, clean, fontPx) <= maxWidth) return clean;
   const chars = Array.from(clean);
@@ -365,7 +365,7 @@ export function wrapTextToLines(
   maxLines: number,
   fontPx: number,
 ): string[] {
-  const clean = text.trim().replace(/\s+/gu, " ");
+  const clean = (text ?? "").trim().replace(/\s+/gu, " ");
   if (!clean || maxLines <= 0) return [];
   if (maxLines === 1) {
     return [truncateTextToWidth(ctx, clean, maxWidth, fontPx)];
@@ -505,9 +505,9 @@ export function countTimelapseOverflowActors(
   events: readonly LiveStudioTimelapseEvent[],
 ): number {
   const seen = new Set<string>();
-  for (const event of events) {
-    if (event.actor_id) seen.add(event.actor_id);
-    if (event.target_actor_id) seen.add(event.target_actor_id);
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.actor_id) seen.add(event.actor_id);
+    if (event?.target_actor_id) seen.add(event.target_actor_id);
   }
   return Math.max(0, seen.size - MAX_SEATED_DESKS);
 }
@@ -533,28 +533,39 @@ export function collectDeskAnchors(
     }
   >();
 
+  const safeEvents = Array.isArray(events) ? events : [];
+
   // Pass 1: register primary event.actor_id entries first with true display_name & avatar_key
-  events.forEach((event, idx) => {
-    if (!event.actor_id) return;
+  safeEvents.forEach((event, idx) => {
+    if (!event?.actor_id) return;
     counts.set(event.actor_id, (counts.get(event.actor_id) ?? 0) + 1);
-    if (!info.has(event.actor_id)) {
+    const safeDisplayName =
+      typeof event.display_name === "string" ? event.display_name.trim() : "";
+    const existing = info.get(event.actor_id);
+    if (!existing) {
       info.set(event.actor_id, {
-        avatarKey: event.avatar_key,
-        displayName: event.display_name,
+        avatarKey: event.avatar_key ?? undefined,
+        displayName: safeDisplayName,
         firstIndex: idx,
+      });
+    } else if (!existing.displayName && safeDisplayName) {
+      info.set(event.actor_id, {
+        ...existing,
+        avatarKey: existing.avatarKey ?? event.avatar_key ?? undefined,
+        displayName: safeDisplayName,
       });
     }
   });
 
   // Pass 2: include target_actor_id-only actors cleanly without clobbering Pass 1 entries
-  events.forEach((event, idx) => {
-    const targetId = event.target_actor_id;
+  safeEvents.forEach((event, idx) => {
+    const targetId = event?.target_actor_id;
     if (!targetId) return;
     counts.set(targetId, (counts.get(targetId) ?? 0) + 1);
     if (!info.has(targetId)) {
       info.set(targetId, {
         displayName: targetId.slice(0, 12),
-        firstIndex: events.length + idx,
+        firstIndex: safeEvents.length + idx,
       });
     }
   });
@@ -692,6 +703,8 @@ function stateAccentColor(
       return palette.danger;
     case "done":
       return palette.success;
+    default:
+      return palette.info;
   }
 }
 
@@ -1305,7 +1318,11 @@ function drawCharacterStandee(
     ctx.font = `700 ${Math.round(15 * s)}px ${palette.fontSans}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(anchor.displayName.slice(0, 1).toUpperCase(), ox, oy + 1);
+    const trimmedName = (anchor?.displayName ?? "").trim();
+    const avatarInitial = trimmedName
+      ? (Array.from(trimmedName)[0] ?? "?").toUpperCase()
+      : "?";
+    ctx.fillText(avatarInitial, ox, oy + 1);
   }
 
   // Warm porcelain rim highlight (amber ring if spotlighted)
@@ -1414,7 +1431,7 @@ function drawCharacterStandee(
   ctx.fillText(
     truncateTextToWidth(
       ctx,
-      anchor.displayName,
+      (anchor?.displayName ?? "").trim() || "?",
       plateW - Math.round(12 * s),
       nameFontPx,
     ),
@@ -1945,10 +1962,17 @@ export function renderTimelapseFrame(
     ctx.textBaseline = "top";
     ctx.font = `600 ${headerFontPx}px ${palette.fontSans}`;
     ctx.fillStyle = stateAccentColor(activeEvent.event_kind, palette);
+    const activeActorLabel =
+      (activeEvent.display_name ?? "").trim() ||
+      (
+        anchors.find((anchor) => anchor.actorId === activeEvent.actor_id)
+          ?.displayName ?? ""
+      ).trim() ||
+      "?";
     ctx.fillText(
       truncateTextToWidth(
         ctx,
-        `${activeEvent.display_name} · ${clockLabel}`,
+        `${activeActorLabel} · ${clockLabel}`,
         footerInnerW,
         headerFontPx,
       ),

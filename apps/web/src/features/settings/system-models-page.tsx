@@ -60,6 +60,34 @@ interface DraftRoute {
   runtimeType: TeamHubLocalRuntimeType;
 }
 
+function formatFallbackWorkloadTitle(workloadKind: string): string {
+  const words = workloadKind.trim().split(/[_-]+/u).filter(Boolean);
+  if (words.length === 0) return workloadKind;
+  return words
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+function resolveWorkloadCopy(
+  workloadKind: TeamHubSystemWorkloadKind,
+  t: ReturnType<typeof useT>,
+): { readonly description: string; readonly title: string } {
+  const key = typeof workloadKind === "string" ? workloadKind : "";
+  const copy = Object.prototype.hasOwnProperty.call(WORKLOAD_COPY, key)
+    ? WORKLOAD_COPY[key as keyof typeof WORKLOAD_COPY]
+    : undefined;
+  if (copy) {
+    return {
+      description: t(copy.description),
+      title: t(copy.title),
+    };
+  }
+  return {
+    description: "",
+    title: formatFallbackWorkloadTitle(key),
+  };
+}
+
 function initialDraft(
   item: TeamHubSystemModelRouteItem,
   computers: readonly LocalComputer[],
@@ -75,12 +103,14 @@ function initialDraft(
     computers.find(
       (computer) => computer.computer_id === preferredComputerId,
     ) ?? fallbackComputer;
+  const selectedRuntimes = Array.isArray(selectedComputer?.runtimes)
+    ? selectedComputer.runtimes
+    : [];
   const preferredRuntime =
     item.configured?.local_runtime_type ??
     item.effective?.local_runtime_type ??
-    selectedComputer?.runtimes.find((runtime) => runtime.status === "ready")
-      ?.type ??
-    selectedComputer?.runtimes[0]?.type ??
+    selectedRuntimes.find((runtime) => runtime.status === "ready")?.type ??
+    selectedRuntimes[0]?.type ??
     "codex";
   return {
     computerId: selectedComputer?.computer_id ?? preferredComputerId,
@@ -162,7 +192,7 @@ export function SystemModelsPage() {
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
   ): Promise<boolean> {
-    const workloadTitle = t(WORKLOAD_COPY[workloadKind].title);
+    const { title: workloadTitle } = resolveWorkloadCopy(workloadKind, t);
     setFeedbackByWorkload((previous) => ({
       ...previous,
       [workloadKind]: undefined,
@@ -322,7 +352,7 @@ export function SystemModelsPage() {
               {t(m.workloadsHeading)}
             </h2>
             <div className="divide-y divide-border/60 overflow-hidden rounded-2xl bg-card shadow-outline">
-              {(routes.data?.items ?? []).map((item) => (
+              {workloadItems.map((item) => (
                 <WorkloadRouteCard
                   computers={computers}
                   feedback={feedbackByWorkload[item.workload_kind]}
@@ -398,8 +428,8 @@ function WorkloadRouteCard({
       return { draft: updater(base), signature: serverSignature };
     });
   };
-  const copy = WORKLOAD_COPY[item.workload_kind];
-  const workloadTitle = t(copy.title);
+  const { description: workloadDescription, title: workloadTitle } =
+    resolveWorkloadCopy(item.workload_kind, t);
 
   const fallbackComputer =
     computers.find((computer) => computer.status === "online") ?? computers[0];
@@ -550,7 +580,11 @@ function WorkloadRouteCard({
               <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
             ) : null}
           </div>
-          <p className="text-xs text-muted-foreground">{t(copy.description)}</p>
+          {workloadDescription ? (
+            <p className="text-xs text-muted-foreground">
+              {workloadDescription}
+            </p>
+          ) : null}
         </div>
 
         <div className="w-full sm:w-56">

@@ -296,4 +296,86 @@ describe("Review new rules", () => {
       await screen.findByRole("heading", { name: "No new rules to review." }),
     ).toBeVisible();
   });
+
+  it("blocks rapid double-click Promote and Delete so only 1 request fires and rule #2 is never skipped (#1215)", async () => {
+    const thirdId = "pr_0000000000000000000000000000000d";
+    const initial = book([
+      rule(firstId, "Shadow Sentinel Rule #1", "shadow"),
+      rule(secondId, "Shadow Sentinel Rule #2", "shadow"),
+      rule(thirdId, "Shadow Sentinel Rule #3", "shadow"),
+    ]);
+    const runtime = renderReview(initial);
+
+    let resolvePromote!: (value: TeamHubProactiveRuleBook) => void;
+    const promote = vi.fn(
+      ({ params }: { params: { ruleId?: string } }) =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          expect(params.ruleId).toBe(firstId);
+          resolvePromote = resolve;
+        }),
+    );
+    let resolveDelete!: (value: TeamHubProactiveRuleBook) => void;
+    const remove = vi.fn(
+      ({ params }: { params: { ruleId?: string } }) =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          expect(params.ruleId).toBe(secondId);
+          resolveDelete = resolve;
+        }),
+    );
+    runtime.server.on("POST", promotionPath, promote);
+    runtime.server.on("DELETE", rulePath, remove);
+
+    expect(
+      await screen.findByRole("heading", { name: "Shadow Sentinel Rule #1" }),
+    ).toBeVisible();
+    expect(screen.getByText("1 of 3")).toBeVisible();
+
+    const promoteButton = screen.getByRole("button", { name: "Promote" });
+    // Rapid synchronous double-click before React re-renders disabled state.
+    fireEvent.click(promoteButton);
+    fireEvent.click(promoteButton);
+    await waitFor(() => expect(promote).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolvePromote(
+        book([
+          rule(firstId, "Shadow Sentinel Rule #1", "active"),
+          rule(secondId, "Shadow Sentinel Rule #2", "shadow"),
+          rule(thirdId, "Shadow Sentinel Rule #3", "shadow"),
+        ]),
+      );
+    });
+
+    // Must advance strictly to 2 of 3 (Rule #2), never skipping to 3 of 3.
+    expect(
+      await screen.findByRole("heading", { name: "Shadow Sentinel Rule #2" }),
+    ).toBeVisible();
+    expect(screen.getByText("2 of 3")).toBeVisible();
+    expect(promote).toHaveBeenCalledTimes(1);
+
+    // Rapid synchronous double-click on confirm Delete for Rule #2.
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete rule?" });
+    const confirmDelete = within(dialog).getByRole("button", {
+      name: "Delete rule",
+    });
+    fireEvent.click(confirmDelete);
+    fireEvent.click(confirmDelete);
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolveDelete(
+        book([
+          rule(firstId, "Shadow Sentinel Rule #1", "active"),
+          rule(thirdId, "Shadow Sentinel Rule #3", "shadow"),
+        ]),
+      );
+    });
+
+    expect(
+      await screen.findByRole("heading", { name: "Shadow Sentinel Rule #3" }),
+    ).toBeVisible();
+    expect(screen.getByText("3 of 3")).toBeVisible();
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
 });

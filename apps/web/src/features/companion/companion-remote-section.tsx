@@ -114,7 +114,9 @@ export function CompanionRemoteSection({
   });
 
   const relayTraffic = useMemo(() => {
-    const events = relayTrafficQuery.data?.events ?? [];
+    const events = Array.isArray(relayTrafficQuery.data?.events)
+      ? relayTrafficQuery.data.events
+      : [];
     let sent = 0;
     let received = 0;
     for (const event of events) {
@@ -155,14 +157,14 @@ export function CompanionRemoteSection({
     },
   });
 
-  const relay = status.relay;
-  const lanAddresses = Array.isArray(relay.lan_addresses)
+  const relay = status.relay ?? null;
+  const lanAddresses = Array.isArray(relay?.lan_addresses)
     ? relay.lan_addresses
     : [];
-  const tailscaleAddresses = Array.isArray(relay.tailscale_addresses)
+  const tailscaleAddresses = Array.isArray(relay?.tailscale_addresses)
     ? relay.tailscale_addresses
     : [];
-  const spkiPins = Array.isArray(relay.spki_pins) ? relay.spki_pins : [];
+  const spkiPins = Array.isArray(relay?.spki_pins) ? relay.spki_pins : [];
   const phones = Array.isArray(phonesQuery.data?.items)
     ? phonesQuery.data.items
     : [];
@@ -172,7 +174,7 @@ export function CompanionRemoteSection({
     status.mode === "local_only" ||
     toggleRelayMutation.isPending;
 
-  const relayEnabledEffective = relay.enabled && !status.air_gapped;
+  const relayEnabledEffective = Boolean(relay?.enabled) && !status.air_gapped;
 
   return (
     <CompanionSection
@@ -223,12 +225,12 @@ export function CompanionRemoteSection({
               title={t(m.remoteTierTailscaleTitle)}
             />
             <RoutingTierCard
-              address={relay.relay_url || t(m.remoteTierOffBadge)}
+              address={relay?.relay_url || t(m.remoteTierOffBadge)}
               badge={
                 status.air_gapped
                   ? t(m.remoteTierBlockedBadge)
                   : relayEnabledEffective
-                    ? relay.connected
+                    ? relay?.connected
                       ? t(m.remoteTierConnectedBadge)
                       : t(m.remoteTierStandbyBadge)
                     : t(m.remoteTierOffBadge)
@@ -236,12 +238,14 @@ export function CompanionRemoteSection({
               badgeTone={
                 status.air_gapped
                   ? "warning"
-                  : relayEnabledEffective && relay.connected
+                  : relayEnabledEffective && relay?.connected
                     ? "success"
                     : "neutral"
               }
               dotTone={
-                relayEnabledEffective && relay.connected ? "success" : "neutral"
+                relayEnabledEffective && relay?.connected
+                  ? "success"
+                  : "neutral"
               }
               hint={t(m.remoteTierRelayHint)}
               title={t(m.remoteTierRelayTitle)}
@@ -255,9 +259,9 @@ export function CompanionRemoteSection({
           disabled={relaySwitchDisabled}
           footer={
             <>
-              {relay.static_public_key || (expert && spkiPins.length > 0) ? (
+              {relay?.static_public_key || (expert && spkiPins.length > 0) ? (
                 <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  {relay.static_public_key ? (
+                  {relay?.static_public_key ? (
                     <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
                       {t(m.remoteRelayKeyPinLabel, {
                         digest: shortKeyDigest(relay.static_public_key),

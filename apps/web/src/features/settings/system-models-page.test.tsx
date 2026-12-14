@@ -949,4 +949,76 @@ describe("SystemModelsPage", () => {
     setThemePreference("light");
     expect(document.documentElement.dataset.theme).toBe("light");
   });
+
+  it("renders and saves an unknown forward-enum workload_kind without crashing (#1214)", async () => {
+    const unknownKind =
+      "future_quantum_workload" as unknown as TeamHubSystemWorkloadKind;
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
+        configured:
+          body.mode === "custom"
+            ? {
+                computer_id: body.computer_id!,
+                local_runtime_type: body.local_runtime_type!,
+              }
+            : undefined,
+        effective: {
+          computer_id: "comp_studio",
+          computer_name: "Mac Studio",
+          local_runtime_type: body.local_runtime_type ?? "antigravity",
+          source: body.mode === "custom" ? "custom" : "another_me",
+        },
+        mode: body.mode,
+        updated_at: "2026-12-14T10:00:00Z",
+        workload_kind: workloadKind,
+      }),
+    );
+
+    const baseRoutes = routesFixture();
+    renderSystemModelsPage(putSpy, {
+      routes: {
+        ...baseRoutes,
+        items: [
+          ...baseRoutes.items,
+          {
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "antigravity",
+              runtime_model: "gemini-4-neon",
+              source: "another_me",
+            },
+            mode: "follow_another_me",
+            workload_kind: unknownKind,
+          },
+        ],
+      },
+    });
+
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    const unknownHeading = within(workloadsRegion).getByRole("heading", {
+      level: 3,
+      name: "Future Quantum Workload",
+    });
+    expect(unknownHeading).toBeVisible();
+
+    const unknownCard = unknownHeading.closest("article") as HTMLElement;
+    await selectOption(
+      "Routing mode for Future Quantum Workload",
+      "Custom Runtime & model",
+    );
+    fireEvent.click(within(unknownCard).getByRole("button", { name: "Save" }));
+
+    expect(
+      await within(unknownCard).findByText(
+        "Saved route for Future Quantum Workload.",
+      ),
+    ).toBeVisible();
+    expect(putSpy).toHaveBeenCalledWith(
+      "future_quantum_workload",
+      expect.objectContaining({ mode: "custom" }),
+    );
+  });
 });

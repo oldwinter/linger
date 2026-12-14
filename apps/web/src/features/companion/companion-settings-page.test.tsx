@@ -840,4 +840,33 @@ describe("CompanionSettingsPage", () => {
       screen.getByRole("dialog", { name: "Resolve lossless sync conflict" }),
     ).toBeVisible();
   });
+
+  it("renders Remote and Plan sections safely when status returns null relay and null entitlement (#1214)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({
+        entitlement: null as unknown as CompanionStatus["entitlement"],
+        relay: null as unknown as CompanionStatus["relay"],
+      }),
+    });
+
+    renderCompanionPage(runtime, { simple: false });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: "Remote Access & Routing",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        level: 2,
+        name: "Plan, Quotas & Self-Hosted",
+      }),
+    ).toBeVisible();
+    expect(screen.getByTestId("companion-routing-topology")).toBeVisible();
+    expect(
+      screen.getByText("Offline LGRENT1 entitlement inspector"),
+    ).toBeVisible();
+  });
 });

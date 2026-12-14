@@ -74,6 +74,8 @@ export function ShadowRuleReviewPage() {
   const [draft, setDraft] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const started = useRef(false);
+  const submittingRef = useRef(false);
+  const handledRuleIdsRef = useRef(new Set<string>());
   const rulesPath = `/t/${encodeURIComponent(tenantId)}/settings/my-rules`;
   const pendingKind = command.isPending ? command.variables?.kind : null;
 
@@ -83,43 +85,70 @@ export function ShadowRuleReviewPage() {
     setVisit(shadowRuleIds(rules.data));
   }, [rules.data]);
 
+  function advancePastRule(ruleId: string) {
+    setIndex((current) =>
+      visit?.[current] === ruleId ? current + 1 : current,
+    );
+  }
+
   async function promote(ruleId: string) {
-    try {
-      await command.mutateAsync({ kind: "promote", ruleId });
-    } catch {
-      // Stay on this rule so the person can try the promotion again.
+    if (
+      submittingRef.current ||
+      command.isPending ||
+      handledRuleIdsRef.current.has(ruleId)
+    ) {
       return;
     }
-    setDraft(null);
-    setDeleteConfirmOpen(false);
-    setPromoted((ids) => [...ids, ruleId]);
-    setIndex((current) => current + 1);
+    submittingRef.current = true;
+    try {
+      await command.mutateAsync({ kind: "promote", ruleId });
+      handledRuleIdsRef.current.add(ruleId);
+      setDraft(null);
+      setDeleteConfirmOpen(false);
+      setPromoted((ids) => (ids.includes(ruleId) ? ids : [...ids, ruleId]));
+      advancePastRule(ruleId);
+    } catch {
+      // Stay on this rule so the person can try the promotion again.
+    } finally {
+      submittingRef.current = false;
+    }
   }
 
   async function saveEdit(ruleId: string) {
     const text = draft?.trim() ?? "";
-    if (!text || command.isPending) return;
+    if (!text || submittingRef.current || command.isPending) return;
+    submittingRef.current = true;
     try {
       await command.mutateAsync({ kind: "edit", ruleId, text });
+      setDraft(null);
     } catch {
       // Keep the draft open so the person can fix or retry saving it.
-      return;
+    } finally {
+      submittingRef.current = false;
     }
-    setDraft(null);
   }
 
   async function removeRule(ruleId: string) {
-    if (command.isPending) return;
-    try {
-      await command.mutateAsync({ kind: "delete", ruleId });
-    } catch {
-      setDeleteConfirmOpen(false);
+    if (
+      submittingRef.current ||
+      command.isPending ||
+      handledRuleIdsRef.current.has(ruleId)
+    ) {
       return;
     }
-    setDeleteConfirmOpen(false);
-    setDraft(null);
-    setDeleted((ids) => [...ids, ruleId]);
-    setIndex((current) => current + 1);
+    submittingRef.current = true;
+    try {
+      await command.mutateAsync({ kind: "delete", ruleId });
+      handledRuleIdsRef.current.add(ruleId);
+      setDeleteConfirmOpen(false);
+      setDraft(null);
+      setDeleted((ids) => (ids.includes(ruleId) ? ids : [...ids, ruleId]));
+      advancePastRule(ruleId);
+    } catch {
+      setDeleteConfirmOpen(false);
+    } finally {
+      submittingRef.current = false;
+    }
   }
 
   const ruleList = Array.isArray(rules.data?.rules) ? rules.data.rules : [];
@@ -281,7 +310,8 @@ export function ShadowRuleReviewPage() {
                 <Button
                   disabled={command.isPending || !current}
                   onClick={() => {
-                    if (!current) return;
+                    if (!current || submittingRef.current || command.isPending)
+                      return;
                     command.reset();
                     setDeleteConfirmOpen(false);
                     setDraft(current.text);
@@ -295,9 +325,18 @@ export function ShadowRuleReviewPage() {
                   data-voice-risk="never"
                   disabled={command.isPending}
                   onClick={() => {
+                    if (
+                      !currentId ||
+                      submittingRef.current ||
+                      command.isPending ||
+                      handledRuleIdsRef.current.has(currentId)
+                    ) {
+                      return;
+                    }
+                    handledRuleIdsRef.current.add(currentId);
                     command.reset();
                     setDeleteConfirmOpen(false);
-                    setIndex((value) => value + 1);
+                    advancePastRule(currentId);
                   }}
                   size="compact"
                   tone="ghost"
@@ -308,6 +347,7 @@ export function ShadowRuleReviewPage() {
                   data-voice-risk="never"
                   disabled={command.isPending || !current}
                   onClick={() => {
+                    if (submittingRef.current || command.isPending) return;
                     command.reset();
                     setDeleteConfirmOpen(true);
                   }}
@@ -351,7 +391,9 @@ export function ShadowRuleReviewPage() {
                 </>
               }
               onClose={() => {
-                if (!command.isPending) setDeleteConfirmOpen(false);
+                if (!command.isPending && !submittingRef.current) {
+                  setDeleteConfirmOpen(false);
+                }
               }}
               size="sm"
               title={t(m.deleteRuleQuestion)}

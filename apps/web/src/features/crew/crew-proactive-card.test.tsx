@@ -850,4 +850,58 @@ describe("CrewProactiveCard & CrewMyRulesSection", () => {
       "Open to review before/after metrics, feedback, and the original record.",
     );
   });
+
+  it("renders CrewMyRulesSection safely when overview returns null preferences/suggestions and blocks rapid double-click toggles (#1214, #1215)", async () => {
+    let resolveUpdate!: (value: CrewOverview["preferences"]) => void;
+    const updatePreferences = vi.fn(
+      () =>
+        new Promise<CrewOverview["preferences"]>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+    const adapter = createMockAdapter({
+      getOverview: vi.fn().mockResolvedValue({
+        preferences: null,
+        suggestions: null,
+      }),
+      updatePreferences,
+    });
+
+    renderWithProviders(
+      <CrewMyRulesSection
+        accountId="acct-1"
+        adapter={adapter}
+        onOpenOrganizer={vi.fn()}
+        tenantId="tenant-1"
+      />,
+    );
+
+    const toggle = await screen.findByTestId("my-rules-crew-toggle");
+    await waitFor(() => {
+      expect(toggle).toBeEnabled();
+      expect(toggle).toHaveTextContent("Pause suggestions");
+    });
+
+    // Rapid synchronous double-click before React flushes disabled state must only fire once.
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(updatePreferences).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      resolveUpdate({
+        declined_matter_keys: [],
+        preferred_templates: [],
+        proactive_enabled: false,
+        updated_at: "2026-12-14T08:00:00Z",
+      });
+    });
+
+    await waitFor(() => {
+      expect(toggle).toHaveTextContent("Turn on suggestions");
+      expect(toggle).toBeEnabled();
+    });
+    expect(updatePreferences).toHaveBeenCalledTimes(1);
+  });
 });

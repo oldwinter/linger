@@ -4,7 +4,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -116,6 +116,8 @@ export function StudioApprovalDrawer({
 
   const [submitting, setSubmitting] = useState<"approve" | "deny" | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const resolvedDecisionIdsRef = useRef(new Set<string>());
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -195,10 +197,19 @@ export function StudioApprovalDrawer({
     : null;
 
   const submitDecision = async (decision: "approve" | "deny") => {
-    if (!runtime || !matchedDecision || submitting) return;
+    if (
+      !runtime ||
+      !matchedDecision ||
+      submitting ||
+      submittingRef.current ||
+      resolvedDecisionIdsRef.current.has(matchedDecision.decision_id)
+    ) {
+      return;
+    }
     if (decision === "approve" && !allowDrawerApprove) return;
     if (decision === "deny" && !allowDrawerDeny) return;
 
+    submittingRef.current = true;
     setSubmitting(decision);
     setSubmitError(null);
     try {
@@ -211,6 +222,7 @@ export function StudioApprovalDrawer({
           params: { path: { decisionId: matchedDecision.decision_id } },
         }),
       );
+      resolvedDecisionIdsRef.current.add(matchedDecision.decision_id);
 
       // Update Live Studio snapshot immediately so the Agent returns to
       // working/idle in place without waiting for the next poll cycle.
@@ -220,16 +232,18 @@ export function StudioApprovalDrawer({
           if (!current) return current;
           return {
             ...current,
-            agents: current.agents.map((entry) =>
-              entry.actor_id === agent.actor_id
-                ? {
-                    ...entry,
-                    decision_id: undefined,
-                    state: decision === "approve" ? "working" : "idle",
-                    updated_at: new Date().toISOString(),
-                  }
-                : entry,
-            ),
+            agents: Array.isArray(current.agents)
+              ? current.agents.map((entry) =>
+                  entry.actor_id === agent.actor_id
+                    ? {
+                        ...entry,
+                        decision_id: undefined,
+                        state: decision === "approve" ? "working" : "idle",
+                        updated_at: new Date().toISOString(),
+                      }
+                    : entry,
+                )
+              : [],
           };
         },
       );
@@ -249,6 +263,7 @@ export function StudioApprovalDrawer({
     } catch {
       setSubmitError(t(m.drawerDecisionFailed));
     } finally {
+      submittingRef.current = false;
       setSubmitting(null);
     }
   };

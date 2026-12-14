@@ -102,12 +102,13 @@ export function SkillsSettingsPage() {
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
   const manifestsQuery = useQuery(skillManifestsQueryOptions(client, tenantId));
 
-  const currentActorId = identityQuery.data?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
+  const currentActorId = (
+    Array.isArray(identityQuery.data?.actors) ? identityQuery.data.actors : []
+  ).find((actor) => actor.tenant_id === tenantId)?.id;
 
   const allAgents = useMemo(
-    () => agentsQuery.data?.items ?? [],
+    () =>
+      Array.isArray(agentsQuery.data?.items) ? agentsQuery.data.items : [],
     [agentsQuery.data?.items],
   );
   const ownedAgents = useMemo(
@@ -141,7 +142,7 @@ export function SkillsSettingsPage() {
       if (data) {
         map.set(agent.actor.id, {
           bindingVersion: data.binding_version,
-          items: data.items,
+          items: Array.isArray(data.items) ? data.items : [],
         });
       }
     });
@@ -173,7 +174,10 @@ export function SkillsSettingsPage() {
       }
     >();
 
-    for (const manifest of manifestsQuery.data ?? []) {
+    const manifests = Array.isArray(manifestsQuery.data)
+      ? manifestsQuery.data
+      : [];
+    for (const manifest of manifests) {
       let group = groups.get(manifest.skill_id);
       if (!group) {
         group = {
@@ -201,13 +205,17 @@ export function SkillsSettingsPage() {
     // Include built-in default Skills and count active bindings from agents.
     for (const agent of allAgents) {
       const explicitList = bindingsByAgentId.get(agent.actor.id)?.items;
-      if (explicitList) {
+      if (Array.isArray(explicitList)) {
         for (const binding of explicitList) {
-          const group = groups.get(binding.skill.skill_id);
+          const group = binding?.skill?.skill_id
+            ? groups.get(binding.skill.skill_id)
+            : undefined;
           if (group) group.boundAgentIds.add(agent.actor.id);
         }
       }
-      for (const skill of agent.skill_bindings ?? []) {
+      for (const skill of Array.isArray(agent.skill_bindings)
+        ? agent.skill_bindings
+        : []) {
         if (!skill) continue;
         let group = groups.get(skill.skill_id);
         if (!group) {
@@ -248,7 +256,7 @@ export function SkillsSettingsPage() {
       );
       const latest = versions[0];
       if (!latest) continue;
-      const latestManifest = (manifestsQuery.data ?? []).find(
+      const latestManifest = manifests.find(
         (item: TeamHubSkillManifest) =>
           item.skill_id === group.skillId &&
           item.manifest_version === latest.manifestVersion,
@@ -317,8 +325,9 @@ export function SkillsSettingsPage() {
     for (const agent of ownedAgents) {
       const record = bindingsByAgentId.get(agent.actor.id);
       if (
-        record?.items.some(
-          (item) => item.skill.skill_id === activeSkill.skillId,
+        Array.isArray(record?.items) &&
+        record.items.some(
+          (item) => item?.skill?.skill_id === activeSkill.skillId,
         )
       ) {
         return agent.actor.id;
@@ -337,8 +346,9 @@ export function SkillsSettingsPage() {
       const current = await queryClient.fetchQuery(
         agentSkillBindingsQueryOptions(client, tenantId, input.agent.actor.id),
       );
-      const existing = current.items.find(
-        (item) => item.skill.skill_id === input.skillId,
+      const currentItems = Array.isArray(current?.items) ? current.items : [];
+      const existing = currentItems.find(
+        (item) => item?.skill?.skill_id === input.skillId,
       );
       if (input.action === "unbind") {
         await deleteAgentSkillBinding(
@@ -687,12 +697,15 @@ export function SkillsSettingsPage() {
                             const record = bindingsByAgentId.get(
                               agent.actor.id,
                             );
-                            const binding = record?.items.find(
-                              (item) =>
-                                item.skill.skill_id === activeSkill.skillId,
-                            );
+                            const binding = Array.isArray(record?.items)
+                              ? record.items.find(
+                                  (item) =>
+                                    item?.skill?.skill_id ===
+                                    activeSkill.skillId,
+                                )
+                              : undefined;
                             const runtimeType =
-                              agent.runtime.placement?.runtime_type;
+                              agent.runtime?.placement?.runtime_type;
                             return (
                               <li
                                 className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
@@ -840,7 +853,7 @@ export function SkillsSettingsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 {allAgents.map((agent) => {
                   const selected = effectiveAgentId === agent.actor.id;
-                  const runtimeType = agent.runtime.placement?.runtime_type;
+                  const runtimeType = agent.runtime?.placement?.runtime_type;
                   return (
                     <button
                       aria-pressed={selected}

@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -160,5 +166,62 @@ describe("RuleNextPage", () => {
     expect(
       await screen.findByRole("button", { name: "Let this rule decide" }),
     ).toBeVisible();
+  });
+
+  it("blocks rapid double-click on Let this rule decide via synchronous ref lock (#1215)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/proactive-rules", () =>
+      book("shadow"),
+    );
+    let resolvePromote!: (value: TeamHubProactiveRuleBook) => void;
+    const promote = vi.fn<TestRouteHandler>(
+      () =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          resolvePromote = resolve;
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/promotion",
+      promote,
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <RuleNextPage />,
+          path: "/t/:tenantId/settings/rule-changes/:ruleId",
+        },
+      ],
+      {
+        initialEntries: [
+          `/t/tenant-northstar/settings/rule-changes/${shadowId}`,
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const button = await screen.findByRole("button", {
+      name: "Let this rule decide",
+    });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(promote).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolvePromote(book("active"));
+    });
+
+    expect(await screen.findByText("This rule already decides.")).toBeVisible();
+    expect(promote).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -31,6 +31,8 @@ export function RuleNextPage() {
   const rules = useQuery(myRulesQueryOptions(client, tenantId));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const promotedRuleIdsRef = useRef(new Set<string>());
   const book = rules.data;
   const rule = book ? ruleFromBook(book, ruleId) : undefined;
   const changes = (
@@ -39,7 +41,16 @@ export function RuleNextPage() {
   const rulesPath = `/t/${encodeURIComponent(tenantId)}/settings/my-rules`;
 
   const decide = async () => {
-    if (!rule || rule.status !== "shadow" || pending) return;
+    if (
+      !rule ||
+      rule.status !== "shadow" ||
+      pending ||
+      submittingRef.current ||
+      promotedRuleIdsRef.current.has(rule.id)
+    ) {
+      return;
+    }
+    submittingRef.current = true;
     setPending(true);
     setError(null);
     try {
@@ -47,12 +58,14 @@ export function RuleNextPage() {
         kind: "promote",
         ruleId: rule.id,
       });
+      promotedRuleIdsRef.current.add(rule.id);
       queryClient.setQueryData(myRulesQueryKey(tenantId), next);
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : t(m.ruleNextCouldNotDecide),
       );
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   };

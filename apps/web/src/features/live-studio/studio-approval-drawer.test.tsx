@@ -1,0 +1,192 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
+
+import { liveStudioSnapshotQueryKey } from "./queries";
+import { StudioApprovalDrawer } from "./studio-approval-drawer";
+import type { LiveStudioAgentEntry } from "./types";
+
+const TENANT_ID = "tenant-northstar";
+
+function createNeedsYouAgent(): LiveStudioAgentEntry {
+  return {
+    activity_label: "Needs approval",
+    actor_id: "actor-studio-lock",
+    avatar_key: "figure:band_04:698470",
+    compacting: false,
+    decision_id: "dec-studio-1",
+    display_name: "StudioLockAgent",
+    error_streak: 0,
+    role: "Builder",
+    room_id: "room-studio-1",
+    state: "needs_you",
+  };
+}
+
+function renderDrawer(
+  runtime = createTestTeamHubRuntime(),
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  }),
+) {
+  const onClose = vi.fn();
+  const onDecisionResolved = vi.fn();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <StudioApprovalDrawer
+            agent={createNeedsYouAgent()}
+            onClose={onClose}
+            onDecisionResolved={onDecisionResolved}
+            tenantId={TENANT_ID}
+          />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  return { onClose, onDecisionResolved, queryClient, runtime };
+}
+
+describe("StudioApprovalDrawer", () => {
+  it("blocks rapid double-click Approve via synchronous ref lock and guards null snapshot.agents (#1216)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveDecision!: () => void;
+    const postDecision = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDecision = () => resolve({ ok: true });
+        }),
+    );
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            card: {
+              id: "dec-studio-1",
+              kind: "room_creation",
+              requester: {
+                display_name: "StudioLockAgent",
+                id: "actor-studio-lock",
+                kind: "agent",
+              },
+              room_creation: {
+                brief: "Approve single room creation",
+                name: "Studio Room",
+              },
+              status: "pending",
+              title: "Create Studio Room",
+              version: 1,
+            },
+            decision_id: "dec-studio-1",
+            message_id: "msg-studio-1",
+            room_id: "room-studio-1",
+            room_name: "Studio Ops",
+          },
+        ],
+        waiting_work_items: [],
+      }))
+      .on("POST", "/v0/decisions/{decisionId}", postDecision);
+
+    const { onClose, onDecisionResolved, queryClient } = renderDrawer(runtime);
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    const approveButton = await within(drawer).findByRole("button", {
+      name: "Approve",
+    });
+
+    // Simulate Go null agents in cached snapshot to verify Array.isArray guard at L223.
+    queryClient.setQueryData(liveStudioSnapshotQueryKey(TENANT_ID), {
+      agents: null,
+      generated_at: "2026-12-14T07:00:00Z",
+      handoff_edges: [],
+      studio_lighting: "day",
+    });
+
+    // Rapid synchronous double-click before React re-renders disabled state.
+    fireEvent.click(approveButton);
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(postDecision).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolveDecision();
+    });
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(onDecisionResolved).toHaveBeenCalledWith("StudioLockAgent");
+    expect(postDecision).toHaveBeenCalledTimes(1);
+    expect(
+      queryClient.getQueryData<{ agents: unknown }>(
+        liveStudioSnapshotQueryKey(TENANT_ID),
+      )?.agents,
+    ).toEqual([]);
+  });
+
+  it("releases the synchronous lock on failure so the user can retry Approve (#1216)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let attempts = 0;
+    const postDecision = vi.fn(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return teamHubErrorResponse(500, "DECISION_FAILED", "Temporary error");
+      }
+      return { ok: true };
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            card: {
+              id: "dec-studio-1",
+              kind: "room_creation",
+              requester: {
+                display_name: "StudioLockAgent",
+                id: "actor-studio-lock",
+                kind: "agent",
+              },
+              room_creation: {
+                brief: "Retry approval check",
+                name: "Studio Room",
+              },
+              status: "pending",
+              title: "Create Studio Room",
+              version: 1,
+            },
+            decision_id: "dec-studio-1",
+            message_id: "msg-studio-1",
+            room_id: "room-studio-1",
+            room_name: "Studio Ops",
+          },
+        ],
+        waiting_work_items: [],
+      }))
+      .on("POST", "/v0/decisions/{decisionId}", postDecision);
+
+    const { onClose } = renderDrawer(runtime);
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    const approveButton = await within(drawer).findByRole("button", {
+      name: "Approve",
+    });
+
+    fireEvent.click(approveButton);
+    expect(await within(drawer).findByRole("alert")).toBeVisible();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(postDecision).toHaveBeenCalledTimes(2);
+  });
+});

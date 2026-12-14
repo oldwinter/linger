@@ -1,10 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubRoomMember,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -12,6 +23,7 @@ import {
   recordRecentSkillKey,
 } from "./skill-recent-storage";
 
+import { useRoomLocalSkillOptions } from "./skills-queries";
 import { SkillsSettingsPage } from "./skills-settings-page";
 
 function renderSkillsPage(
@@ -291,6 +303,147 @@ describe("SkillsSettingsPage", () => {
     // Preview SKILL.md excerpt on the scanned Antigravity skill.
     fireEvent.click(screen.getByRole("button", { name: "Preview SKILL.md" }));
     expect(screen.getByText(/name: architect/)).toBeVisible();
+  });
+
+  it("renders Skills Hub and binds safely when skill-bindings returns Go null items (#1214)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.skillManifests = [
+      {
+        access_scope: "owner",
+        availability: "active",
+        config_schema: {},
+        created_at: "2026-12-01T00:00:00Z",
+        created_by_actor_id: "actor-jenny",
+        description: "Review pull requests carefully.",
+        file_count: 1,
+        manifest_version: "1.0.0",
+        name: "review-changes",
+        owner_actor_id: "actor-jenny",
+        package_name: "review-changes",
+        package_sha256: "a".repeat(64),
+        size_bytes: 256,
+        skill_id: "skill-review-changes",
+        tenant_id: "tenant-northstar",
+        updated_at: "2026-12-01T00:00:00Z",
+        updated_by_actor_id: "actor-jenny",
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 1,
+        items: null as unknown as [],
+      }),
+    );
+    const putSpy = vi.fn(({ params }) => ({
+      agent_actor_id: params.agentId,
+      binding_version: 2,
+      config: {},
+      enabled: true,
+      id: "binding-1",
+      skill: {
+        manifest_version: "1.0.0",
+        skill_id: "skill-review-changes",
+      },
+      tenant_id: "tenant-northstar",
+      updated_at: "2026-12-02T00:00:00Z",
+      updated_by_actor_id: "actor-jenny",
+    }));
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}",
+      putSpy,
+    );
+
+    renderSkillsPage(runtime);
+
+    expect(
+      await screen.findByRole("button", { name: /\/review-changes/i }),
+    ).toBeVisible();
+    const bindButtons = await screen.findAllByRole("button", { name: "Bind" });
+    expect(bindButtons.length).toBeGreaterThan(0);
+    fireEvent.click(bindButtons[0]!);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledOnce());
+  });
+
+  it("handles Go null items from local computer skill-scans without crashing Room Chat (#1214)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const scanSpy = vi.fn(({ params }) => ({
+      computer_id: params.computerId,
+      expires_at: "2026-12-10T00:00:00Z",
+      items: null as unknown as [],
+      runtime_type: "codex" as const,
+      scan_id: "scan-null",
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      scanSpy,
+    );
+
+    const agents: readonly TeamHubTenantAgent[] = [
+      {
+        actor: {
+          display_name: "Codex Helper",
+          id: "actor-local-1",
+          kind: "agent",
+        },
+        runtime: {
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+          },
+        },
+        skill_bindings: null as unknown as [],
+      } as unknown as TeamHubTenantAgent,
+    ];
+    const computers: readonly TeamHubLocalComputerPage["items"][number][] = [
+      {
+        active_operations: 0,
+        computer_id: "comp-1",
+        display_name: "Studio Mac",
+        runtimes: [],
+        status: "online",
+        upgrade_required: false,
+        workspace_grants: [],
+      },
+    ];
+    const members: readonly TeamHubRoomMember[] = [
+      {
+        actor: {
+          display_name: "Codex Helper",
+          id: "actor-local-1",
+          kind: "agent",
+        },
+      } as unknown as TeamHubRoomMember,
+    ];
+
+    function Probe() {
+      const options = useRoomLocalSkillOptions({
+        agents,
+        client: runtime.client,
+        computers,
+        members,
+        tenantId: "tenant-northstar",
+      });
+      return <output data-testid="local-skill-count">{options.length}</output>;
+    }
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <Probe />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(scanSpy).toHaveBeenCalledOnce());
+    expect(screen.getByTestId("local-skill-count")).toHaveTextContent("0");
   });
 });
 
