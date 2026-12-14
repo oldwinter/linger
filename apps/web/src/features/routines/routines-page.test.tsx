@@ -29,6 +29,11 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { RoutinesPage } from "./routines-page";
 
 const TENANT_ID = "tenant-1";
+const HOUR_MS = 60 * 60 * 1000;
+
+function futureIso(offsetMs: number): string {
+  return new Date(Date.now() + offsetMs).toISOString();
+}
 
 function sampleRooms(): TeamHubRoomListItem[] {
   return [
@@ -115,7 +120,7 @@ function sampleRoutines(): TeamHubRoutine[] {
       last_fire_status: "fired",
       last_fire_at: "2026-12-13T09:00:00Z",
       enabled: true,
-      next_run_at: "2026-12-14T09:00:00Z",
+      next_run_at: futureIso(12 * HOUR_MS),
       revision: 3,
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-13T09:00:00Z",
@@ -132,7 +137,7 @@ function sampleRoutines(): TeamHubRoutine[] {
         timezone: "UTC",
         wait_event_source: "github",
         wait_event_key: "oldwinter/linger#928",
-        run_at: "2026-12-14T18:00:00Z",
+        run_at: futureIso(24 * HOUR_MS),
       },
       watch_pr: {
         pr_subject: "oldwinter/linger#928",
@@ -141,7 +146,7 @@ function sampleRoutines(): TeamHubRoutine[] {
         awaiting_push: false,
       },
       enabled: true,
-      next_run_at: "2026-12-14T18:00:00Z",
+      next_run_at: futureIso(24 * HOUR_MS),
       revision: 1,
       created_at: "2026-12-12T00:00:00Z",
       updated_at: "2026-12-12T00:00:00Z",
@@ -341,7 +346,7 @@ function renderRoutinesPage({
         instruction: req.instruction,
         cadence: req.cadence,
         enabled: true,
-        next_run_at: "2026-12-14T09:00:00Z",
+        next_run_at: futureIso(12 * HOUR_MS),
         revision: 1,
         created_at: "2026-12-13T10:10:00Z",
         updated_at: "2026-12-13T10:10:00Z",
