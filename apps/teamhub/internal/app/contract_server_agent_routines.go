@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -775,24 +774,10 @@ func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
 		finished := run.FinishedAt.UTC()
 		model.FinishedAt = &finished
 	}
-	if run.Summary != "" {
-		summary := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes)
-		if summary != "" {
-			model.Summary = &summary
-		}
-	}
-	if run.ErrorMessage != "" {
-		errMsg := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes)
-		if errMsg != "" {
-			model.ErrorMessage = &errMsg
-		}
-	}
-	if run.TriggerPayloadSummary != "" {
-		triggerSummary := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary)
-		if triggerSummary != "" {
-			model.TriggerPayloadSummary = &triggerSummary
-		}
-	}
+	fields := sanitizeRoutineRunModelFields(run)
+	model.Summary = fields.Summary
+	model.ErrorMessage = fields.ErrorMessage
+	model.TriggerPayloadSummary = fields.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
 	return model

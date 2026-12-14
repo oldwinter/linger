@@ -121,31 +121,38 @@ func redactRunTextSecrets(raw string, extraSecretTokens ...string) string {
 }
 
 func replaceCaseInsensitive(haystack, needle, replacement string) string {
-	if needle == "" || haystack == "" {
+	if needle == "" || haystack == "" || len(needle) > len(haystack) {
 		return haystack
 	}
-	lowerNeedle := strings.ToLower(needle)
-	// Fast path using UTF-8-safe rune scanning when case folding might change byte length.
-	lowerHay := strings.ToLower(haystack)
-	if len(lowerHay) != len(haystack) {
-		if strings.Contains(lowerHay, lowerNeedle) {
-			return replacement
-		}
-		return haystack
+	lowerNeedle := make([]byte, len(needle))
+	for i := range len(needle) {
+		lowerNeedle[i] = asciiLowerByte(needle[i])
 	}
 	var b strings.Builder
 	b.Grow(len(haystack))
 	pos := 0
-	for {
-		idx := strings.Index(lowerHay[pos:], lowerNeedle)
-		if idx < 0 {
-			b.WriteString(haystack[pos:])
-			break
+	limit := len(haystack) - len(lowerNeedle)
+	for i := 0; i <= limit; {
+		matched := true
+		for j := range len(lowerNeedle) {
+			if asciiLowerByte(haystack[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
 		}
-		b.WriteString(haystack[pos : pos+idx])
-		b.WriteString(replacement)
-		pos += idx + len(lowerNeedle)
+		if matched {
+			b.WriteString(haystack[pos:i])
+			b.WriteString(replacement)
+			i += len(lowerNeedle)
+			pos = i
+			continue
+		}
+		i++
 	}
+	if pos == 0 {
+		return haystack
+	}
+	b.WriteString(haystack[pos:])
 	return b.String()
 }
 
@@ -178,18 +185,29 @@ func isSensitiveRunPayloadKey(key string) bool {
 			}
 			if i+1 < len(words) {
 				next := words[i+1]
-				if (w == "api" || w == "private" || w == "access" || w == "signing" || w == "encryption") && next == "key" {
-					return true
-				}
-				if (w == "ingest" && (next == "path" || next == "url")) ||
-					((w == "callback" || w == "webhook") && (next == "url" || next == "id")) ||
-					(w == "hook" && next == "id") {
+				if isSensitiveRunKeyPair(w, next) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+func isSensitiveRunKeyPair(first, second string) bool {
+	if second == "key" {
+		switch first {
+		case "api", "private", "access", "signing", "encryption":
+			return true
+		}
+	}
+	if first == "ingest" && (second == "path" || second == "url") {
+		return true
+	}
+	if (first == "callback" || first == "webhook") && (second == "url" || second == "id") {
+		return true
+	}
+	return first == "hook" && second == "id"
 }
 
 func splitRunPayloadIdentifierWords(s string) []string {
@@ -207,12 +225,8 @@ func splitRunPayloadIdentifierWords(s string) []string {
 			flush()
 			continue
 		}
-		if len(cur) > 0 && unicode.IsUpper(r) {
-			prev := runes[i-1]
-			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-				flush()
-			}
+		if len(cur) > 0 && unicode.IsUpper(r) && isRunWordSplitBoundary(runes, i) {
+			flush()
 		}
 		cur = append(cur, r)
 	}
@@ -220,11 +234,19 @@ func splitRunPayloadIdentifierWords(s string) []string {
 	return words
 }
 
+func isRunWordSplitBoundary(runes []rune, idx int) bool {
+	prev := runes[idx-1]
+	if unicode.IsLower(prev) || unicode.IsDigit(prev) {
+		return true
+	}
+	return unicode.IsUpper(prev) && idx+1 < len(runes) && unicode.IsLower(runes[idx+1])
+}
+
 func sanitizeRunSubject(raw, webhookEndpointID string) string {
 	cleaned := sanitizeOnceWaitHeaderField(raw)
 	if webhookEndpointID != "" {
 		prefix := strings.ToLower(strings.TrimSpace(webhookEndpointID)) + ":"
-		if strings.HasPrefix(strings.ToLower(cleaned), prefix) {
+		if hasASCIIPrefixFold(cleaned, prefix) {
 			cleaned = cleaned[len(prefix):]
 		}
 	}
@@ -247,8 +269,9 @@ func projectOnceWaitTriggerPayloadSummary(event OnceWaitEvent) string {
 	if subject := sanitizeRunSubject(event.Key, event.WebhookEndpointID); subject != "" {
 		projected["subject"] = subject
 	}
-	if conclusion := NormalizeWorkflowConclusion(event.Conclusion); conclusion != "" {
-		projected["conclusion"] = conclusion
+	normalizedConclusion := NormalizeWorkflowConclusion(event.Conclusion)
+	if normalizedConclusion != "" {
+		projected["conclusion"] = normalizedConclusion
 	}
 	redacted := RedactTriggerPayloadMap(projected, event.WebhookEndpointID)
 	encoded, err := json.Marshal(redacted)

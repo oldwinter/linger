@@ -455,6 +455,32 @@ func writeReminderResult(c *gin.Context, result reminder.Result) {
 	c.JSON(result.Status, reminderModel(result.Value))
 }
 
+type sanitizedRoutineRunFields struct {
+	Summary               *string
+	ErrorMessage          *string
+	TriggerPayloadSummary *string
+}
+
+func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunFields {
+	var fields sanitizedRoutineRunFields
+	if run.Summary != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+			fields.Summary = &clamped
+		}
+	}
+	if run.ErrorMessage != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+			fields.ErrorMessage = &clamped
+		}
+	}
+	if run.TriggerPayloadSummary != "" {
+		if sanitized := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary); sanitized != "" {
+			fields.TriggerPayloadSummary = &sanitized
+		}
+	}
+	return fields
+}
+
 func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 	model := httpapi.RoutineRun{
 		Id:          run.ID,
@@ -471,24 +497,10 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 		finished := run.FinishedAt.UTC()
 		model.FinishedAt = &finished
 	}
-	if run.Summary != "" {
-		summary := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes)
-		if summary != "" {
-			model.Summary = &summary
-		}
-	}
-	if run.ErrorMessage != "" {
-		errMsg := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes)
-		if errMsg != "" {
-			model.ErrorMessage = &errMsg
-		}
-	}
-	if run.TriggerPayloadSummary != "" {
-		triggerSummary := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary)
-		if triggerSummary != "" {
-			model.TriggerPayloadSummary = &triggerSummary
-		}
-	}
+	sanitized := sanitizeRoutineRunModelFields(run)
+	model.Summary = sanitized.Summary
+	model.ErrorMessage = sanitized.ErrorMessage
+	model.TriggerPayloadSummary = sanitized.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
 	return model

@@ -569,20 +569,11 @@ func withdrawPreLocalRunRoutineMessageTx(
 				return fmt.Errorf("%w: routine message is already executing", ErrConflict)
 			}
 			if inp.InputStatus == "handled" {
-				changed, err := queries.MarkQueuedInboxInputCanceled(ctx, store.MarkQueuedInboxInputCanceledParams{
-					ContextKey: ctxRow.ContextKey,
-					InputID:    inp.InputID,
-				})
+				changed, err := cancelHandledRoutineInputTx(ctx, queries, ctxRow.ContextKey, inp.InputID)
 				if err != nil {
 					return err
 				}
 				if changed > 0 {
-					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
-						ContextKey: ctxRow.ContextKey,
-						InputID:    inp.InputID,
-					}); err != nil {
-						return err
-					}
 					withdrawn += changed
 					contextChanged = true
 				}
@@ -616,6 +607,23 @@ func withdrawPreLocalRunRoutineMessageTx(
 	return nil
 }
 
+func cancelHandledRoutineInputTx(ctx context.Context, queries *store.Queries, contextKey, inputID string) (int64, error) {
+	markParams := store.MarkQueuedInboxInputCanceledParams{
+		ContextKey: contextKey,
+		InputID:    inputID,
+	}
+	changed, err := queries.MarkQueuedInboxInputCanceled(ctx, markParams)
+	if err != nil || changed == 0 {
+		return changed, err
+	}
+	deleteParams := store.DeleteAgentLocalRunInputByMessageParams{
+		ContextKey: contextKey,
+		InputID:    inputID,
+	}
+	_, err = queries.DeleteAgentLocalRunInputByMessage(ctx, deleteParams)
+	return changed, err
+}
+
 func cancelQueuedLocalRunForRoutineTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -642,22 +650,11 @@ func cancelQueuedLocalRunForRoutineTx(
 				return fmt.Errorf("%w: routine run already transitioned to running", ErrConflict)
 			}
 			if inp.InputStatus == "handled" && (inp.LinkedRunID == "" || inp.LinkedRunStatus == "queued") {
-				changed, err := queries.MarkQueuedInboxInputCanceled(ctx, store.MarkQueuedInboxInputCanceledParams{
-					ContextKey: localRun.ContextKey,
-					InputID:    inp.InputID,
-				})
+				changed, err := cancelHandledRoutineInputTx(ctx, queries, localRun.ContextKey, inp.InputID)
 				if err != nil {
 					return err
 				}
-				if changed > 0 {
-					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
-						ContextKey: localRun.ContextKey,
-						InputID:    inp.InputID,
-					}); err != nil {
-						return err
-					}
-					withdrawnInputs += changed
-				}
+				withdrawnInputs += changed
 			}
 		}
 		if _, err := queries.CancelRoutineMessageForRoomAgents(ctx, store.CancelRoutineMessageForRoomAgentsParams{

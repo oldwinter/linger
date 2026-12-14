@@ -86,11 +86,7 @@ func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string)
 	if err != nil {
 		return Item{}, err
 	}
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, viewerIDForHuman(ctx, queries, accountID, record.TenantID))
-	if err != nil {
-		return Item{}, err
-	}
-	return items[0], nil
+	return loadItemForViewer(ctx, queries, record, viewerIDForHuman(ctx, queries, accountID, record.TenantID))
 }
 
 func viewerIDForHuman(ctx context.Context, queries *store.Queries, accountID, tenantID string) string {
@@ -180,11 +176,11 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err := createActivity(ctx, queries, record.ID, tenantID, "created", actor.ID, "", "", ""); err != nil {
 		return Result[Item]{}, err
 	}
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
+	item, err := loadItemForViewer(ctx, queries, record, actor.ID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	result := Result[Item]{Value: items[0]}
+	result := Result[Item]{Value: item}
 	if err := appendChangedEvents(ctx, queries, result.Value, actor.ID); err != nil {
 		return Result[Item]{}, err
 	}
@@ -245,14 +241,14 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if err := createActivity(ctx, queries, record.ID, tenantID, "created", actor.ID, "", "", ""); err != nil {
 		return Item{}, err
 	}
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
+	item, err := loadItemForViewer(ctx, queries, record, actor.ID)
 	if err != nil {
 		return Item{}, err
 	}
-	if err := appendChangedEvents(ctx, queries, items[0], actor.ID); err != nil {
+	if err := appendChangedEvents(ctx, queries, item, actor.ID); err != nil {
 		return Item{}, err
 	}
-	return items[0], nil
+	return item, nil
 }
 
 func insertWorkItemInTx(

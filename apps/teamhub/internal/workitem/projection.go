@@ -12,6 +12,14 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 	return loadItemsForViewer(ctx, queries, records, "")
 }
 
+func loadItemForViewer(ctx context.Context, queries *store.Queries, record store.WorkItem, viewerActorID string) (Item, error) {
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, viewerActorID)
+	if err != nil {
+		return Item{}, err
+	}
+	return items[0], nil
+}
+
 func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID string) ([]Item, error) {
 	if len(records) == 0 {
 		return []Item{}, nil

@@ -68,11 +68,7 @@ func (s *Service) GetForAgent(ctx context.Context, agentManagementID, workItemID
 	if err != nil {
 		return Item{}, err
 	}
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
-	if err != nil {
-		return Item{}, err
-	}
-	return items[0], nil
+	return loadItemForViewer(ctx, queries, record, actor.ID)
 }
 
 func (s *Service) CreateForAgent(ctx context.Context, agentManagementID, key string, input CreateInput) (Result[Item], error) {
@@ -178,11 +174,11 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 			return Result[Item]{}, err
 		}
 	}
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
+	item, err := loadItemForViewer(ctx, queries, record, actor.ID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	result := Result[Item]{Value: items[0]}
+	result := Result[Item]{Value: item}
 	if result.Value.OriginRoomID != nil {
 		if err := appendChangedEvents(ctx, queries, result.Value, actor.ID); err != nil {
 			return Result[Item]{}, err
