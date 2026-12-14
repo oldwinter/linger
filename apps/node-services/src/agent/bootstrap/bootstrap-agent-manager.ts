@@ -246,6 +246,13 @@ export const bootstrapAgentManager = async (
   const server = createAgentManagerHttpServer({
     api: httpApi,
     ...(options.modelCall ? { modelCall: options.modelCall } : {}),
+    ...(application.tidyAgentMemory
+      ? {
+          memoryTidy: {
+            tidy: (agentId) => application.tidyAgentMemory!(agentId),
+          },
+        }
+      : {}),
     proactiveEvents: {
       judge: async (request) => ({
         instructions: eventDecideInstructions(request, new Date()),

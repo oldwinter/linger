@@ -190,6 +190,8 @@ describe("command manifest", () => {
     const mustBeAllowed = [
       ["automation", "list"],
       ["automation", "show"],
+      ["automation", "runs"],
+      ["automation", "cancel-run"],
       ["automation", "trigger-options"],
       ["automation", "create"],
       ["automation", "update"],
@@ -200,6 +202,8 @@ describe("command manifest", () => {
       ["automation", "watch-pr", "stop"],
       ["routine", "list"],
       ["routine", "show"],
+      ["routine", "runs"],
+      ["routine", "cancel-run"],
       ["routine", "trigger-options"],
       ["routine", "create"],
       ["routine", "update"],
@@ -216,6 +220,7 @@ describe("command manifest", () => {
       ["agent", "look-around", "list"],
       ["agent", "look-around", "set"],
       ["agent", "look-around", "run"],
+      ["memory", "tidy"],
     ];
     for (const cmd of mustBeAllowed) {
       expect(

@@ -2154,13 +2154,42 @@ ORDER BY run.context_key, run.created_at, run.run_id;
 -- name: ListMessagesRoutineModelOverrides :many
 SELECT m.id AS message_id,
        coalesce(m.fired_routine_id, '')::text AS fired_routine_id,
-       coalesce(rr.model_override, '')::text AS model_override
+       coalesce(rr.model_override, '')::text AS model_override,
+       coalesce(rr.reasoning_effort_override, '')::text AS reasoning_effort_override,
+       coalesce(rr.runs_in_mode, 'room')::text AS runs_in_mode,
+       coalesce(rr.results_to_mode, 'room')::text AS results_to_mode
 FROM messages m
 LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
  AND rr.tenant_id = m.tenant_id
 WHERE m.tenant_id = sqlc.arg(tenant_id)::text
   AND m.id = ANY(sqlc.arg(message_ids)::text[]);
+
+-- name: LinkRoutineRunsToLocalRun :exec
+UPDATE routine_runs
+SET run_session_id = sqlc.arg(run_session_id)::text,
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+  AND message_id = ANY(sqlc.arg(message_ids)::text[])
+  AND (run_session_id IS NULL OR run_session_id = sqlc.arg(run_session_id)::text);
+
+-- name: CompleteRoutineRunsForLocalRun :exec
+UPDATE routine_runs
+SET status = sqlc.arg(status)::text,
+    finished_at = clock_timestamp(),
+    summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    error_message = CASE WHEN sqlc.arg(error_message)::text <> '' THEN sqlc.arg(error_message)::text ELSE error_message END,
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+  AND (
+    run_session_id = sqlc.arg(run_session_id)::text
+    OR (
+      cardinality(sqlc.arg(message_ids)::text[]) > 0
+      AND message_id = ANY(sqlc.arg(message_ids)::text[])
+    )
+  );
 
 -- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs :many
 -- Latest usage.updated presentation event payload per Run ID so context

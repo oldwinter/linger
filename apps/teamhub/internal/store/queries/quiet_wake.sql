@@ -141,3 +141,10 @@ DELETE FROM proactive_pending_wakes
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND agent_actor_id=sqlc.arg(agent_actor_id)::text
   AND delivered_at IS NULL;
+
+-- name: DeleteUndeliveredWakesForRoutine :execrows
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND fired_routine_id=sqlc.arg(routine_id)::text
+  AND delivered_at IS NULL;

@@ -248,6 +248,7 @@ const (
 	AgentApiErrorCodeProviderKeyRequired        AgentApiErrorCode = "provider_key_required"
 	AgentApiErrorCodeProviderRateLimited        AgentApiErrorCode = "provider_rate_limited"
 	AgentApiErrorCodeProviderUnavailable        AgentApiErrorCode = "provider_unavailable"
+	AgentApiErrorCodeRateLimited                AgentApiErrorCode = "rate_limited"
 	AgentApiErrorCodeSearchKeyRequested         AgentApiErrorCode = "search_key_requested"
 	AgentApiErrorCodeSearchQuotaExhausted       AgentApiErrorCode = "search_quota_exhausted"
 	AgentApiErrorCodeSensitiveVerdictBlocked    AgentApiErrorCode = "sensitive_verdict_blocked"
@@ -331,6 +332,8 @@ func (e AgentApiErrorCode) Valid() bool {
 	case AgentApiErrorCodeProviderRateLimited:
 		return true
 	case AgentApiErrorCodeProviderUnavailable:
+		return true
+	case AgentApiErrorCodeRateLimited:
 		return true
 	case AgentApiErrorCodeSearchKeyRequested:
 		return true
@@ -1750,13 +1753,14 @@ func (e AgentRoomKind) Valid() bool {
 
 // Defines values for AgentRoutineLastFireStatus.
 const (
-	DeadlineTriggered AgentRoutineLastFireStatus = "deadline_triggered"
-	EventTriggered    AgentRoutineLastFireStatus = "event_triggered"
-	Fired             AgentRoutineLastFireStatus = "fired"
-	SkippedClosed     AgentRoutineLastFireStatus = "skipped_closed"
-	SkippedInactive   AgentRoutineLastFireStatus = "skipped_inactive"
-	SkippedOverlap    AgentRoutineLastFireStatus = "skipped_overlap"
-	SkippedPrecheck   AgentRoutineLastFireStatus = "skipped_precheck"
+	DeadlineTriggered  AgentRoutineLastFireStatus = "deadline_triggered"
+	EventTriggered     AgentRoutineLastFireStatus = "event_triggered"
+	Fired              AgentRoutineLastFireStatus = "fired"
+	SkippedClosed      AgentRoutineLastFireStatus = "skipped_closed"
+	SkippedInactive    AgentRoutineLastFireStatus = "skipped_inactive"
+	SkippedMissedGrace AgentRoutineLastFireStatus = "skipped_missed_grace"
+	SkippedOverlap     AgentRoutineLastFireStatus = "skipped_overlap"
+	SkippedPrecheck    AgentRoutineLastFireStatus = "skipped_precheck"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineLastFireStatus enum.
@@ -1771,6 +1775,8 @@ func (e AgentRoutineLastFireStatus) Valid() bool {
 	case SkippedClosed:
 		return true
 	case SkippedInactive:
+		return true
+	case SkippedMissedGrace:
 		return true
 	case SkippedOverlap:
 		return true
@@ -2411,6 +2417,30 @@ func (e AgentTemplateCategory) Valid() bool {
 	}
 }
 
+// Defines values for AgentTidyMemoryStatus.
+const (
+	AgentTidyMemoryStatusAlreadyRunning AgentTidyMemoryStatus = "already_running"
+	AgentTidyMemoryStatusNoop           AgentTidyMemoryStatus = "noop"
+	AgentTidyMemoryStatusRateLimited    AgentTidyMemoryStatus = "rate_limited"
+	AgentTidyMemoryStatusStarted        AgentTidyMemoryStatus = "started"
+)
+
+// Valid indicates whether the value is a known member of the AgentTidyMemoryStatus enum.
+func (e AgentTidyMemoryStatus) Valid() bool {
+	switch e {
+	case AgentTidyMemoryStatusAlreadyRunning:
+		return true
+	case AgentTidyMemoryStatusNoop:
+		return true
+	case AgentTidyMemoryStatusRateLimited:
+		return true
+	case AgentTidyMemoryStatusStarted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentUpdateAgentAvatarResponseStatus.
 const (
 	AgentAvatarUpdateApplied AgentUpdateAgentAvatarResponseStatus = "applied"
@@ -2420,6 +2450,30 @@ const (
 func (e AgentUpdateAgentAvatarResponseStatus) Valid() bool {
 	switch e {
 	case AgentAvatarUpdateApplied:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentUpdateRoutineRequestReasoningEffortOverride.
+const (
+	AgentUpdateRoutineRequestReasoningEffortOverrideHigh   AgentUpdateRoutineRequestReasoningEffortOverride = "high"
+	AgentUpdateRoutineRequestReasoningEffortOverrideLow    AgentUpdateRoutineRequestReasoningEffortOverride = "low"
+	AgentUpdateRoutineRequestReasoningEffortOverrideMedium AgentUpdateRoutineRequestReasoningEffortOverride = "medium"
+	AgentUpdateRoutineRequestReasoningEffortOverrideXHigh  AgentUpdateRoutineRequestReasoningEffortOverride = "xhigh"
+)
+
+// Valid indicates whether the value is a known member of the AgentUpdateRoutineRequestReasoningEffortOverride enum.
+func (e AgentUpdateRoutineRequestReasoningEffortOverride) Valid() bool {
+	switch e {
+	case AgentUpdateRoutineRequestReasoningEffortOverrideHigh:
+		return true
+	case AgentUpdateRoutineRequestReasoningEffortOverrideLow:
+		return true
+	case AgentUpdateRoutineRequestReasoningEffortOverrideMedium:
+		return true
+	case AgentUpdateRoutineRequestReasoningEffortOverrideXHigh:
 		return true
 	default:
 		return false
@@ -4214,6 +4268,138 @@ func (e RoomJuryVerdictFormat) Valid() bool {
 	}
 }
 
+// Defines values for RoutineReasoningEffort.
+const (
+	RoutineReasoningEffortHigh   RoutineReasoningEffort = "high"
+	RoutineReasoningEffortLow    RoutineReasoningEffort = "low"
+	RoutineReasoningEffortMedium RoutineReasoningEffort = "medium"
+	RoutineReasoningEffortXHigh  RoutineReasoningEffort = "xhigh"
+)
+
+// Valid indicates whether the value is a known member of the RoutineReasoningEffort enum.
+func (e RoutineReasoningEffort) Valid() bool {
+	switch e {
+	case RoutineReasoningEffortHigh:
+		return true
+	case RoutineReasoningEffortLow:
+		return true
+	case RoutineReasoningEffortMedium:
+		return true
+	case RoutineReasoningEffortXHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineResultsToMode.
+const (
+	RoutineResultsToModeNone   RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
+	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+)
+
+// Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
+func (e RoutineResultsToMode) Valid() bool {
+	switch e {
+	case RoutineResultsToModeNone:
+		return true
+	case RoutineResultsToModeRoom:
+		return true
+	case RoutineResultsToModeThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineRunStatus.
+const (
+	RoutineRunStatusCanceled           RoutineRunStatus = "canceled"
+	RoutineRunStatusFailed             RoutineRunStatus = "failed"
+	RoutineRunStatusRunning            RoutineRunStatus = "running"
+	RoutineRunStatusSkippedClosed      RoutineRunStatus = "skipped_closed"
+	RoutineRunStatusSkippedMissedGrace RoutineRunStatus = "skipped_missed_grace"
+	RoutineRunStatusSkippedOverlap     RoutineRunStatus = "skipped_overlap"
+	RoutineRunStatusSkippedPrecheck    RoutineRunStatus = "skipped_precheck"
+	RoutineRunStatusSucceeded          RoutineRunStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the RoutineRunStatus enum.
+func (e RoutineRunStatus) Valid() bool {
+	switch e {
+	case RoutineRunStatusCanceled:
+		return true
+	case RoutineRunStatusFailed:
+		return true
+	case RoutineRunStatusRunning:
+		return true
+	case RoutineRunStatusSkippedClosed:
+		return true
+	case RoutineRunStatusSkippedMissedGrace:
+		return true
+	case RoutineRunStatusSkippedOverlap:
+		return true
+	case RoutineRunStatusSkippedPrecheck:
+		return true
+	case RoutineRunStatusSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineRunTriggerKind.
+const (
+	RoutineRunTriggerKindAppListener RoutineRunTriggerKind = "app_listener"
+	RoutineRunTriggerKindManual      RoutineRunTriggerKind = "manual"
+	RoutineRunTriggerKindOnceWait    RoutineRunTriggerKind = "once_wait"
+	RoutineRunTriggerKindScheduled   RoutineRunTriggerKind = "scheduled"
+	RoutineRunTriggerKindWatchPr     RoutineRunTriggerKind = "watch_pr"
+	RoutineRunTriggerKindWebhook     RoutineRunTriggerKind = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineRunTriggerKind enum.
+func (e RoutineRunTriggerKind) Valid() bool {
+	switch e {
+	case RoutineRunTriggerKindAppListener:
+		return true
+	case RoutineRunTriggerKindManual:
+		return true
+	case RoutineRunTriggerKindOnceWait:
+		return true
+	case RoutineRunTriggerKindScheduled:
+		return true
+	case RoutineRunTriggerKindWatchPr:
+		return true
+	case RoutineRunTriggerKindWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineRunsInMode.
+const (
+	RoutineRunsInModeFreshSession RoutineRunsInMode = "fresh_session"
+	RoutineRunsInModeNewThread    RoutineRunsInMode = "new_thread"
+	RoutineRunsInModeRoom         RoutineRunsInMode = "room"
+)
+
+// Valid indicates whether the value is a known member of the RoutineRunsInMode enum.
+func (e RoutineRunsInMode) Valid() bool {
+	switch e {
+	case RoutineRunsInModeFreshSession:
+		return true
+	case RoutineRunsInModeNewThread:
+		return true
+	case RoutineRunsInModeRoom:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskSubscriptionDroppedByKind.
 const (
 	TaskSubscriptionDroppedByAnotherMe TaskSubscriptionDroppedByKind = "another_me"
@@ -4868,6 +5054,75 @@ func (e WikiSyncPullOutcomeStatus) Valid() bool {
 	case WikiSyncPullOutcomeStatusRejected:
 		return true
 	case WikiSyncPullOutcomeStatusUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemActiveAutomationCadenceKind.
+const (
+	WorkItemActiveAutomationCadenceKindCron          WorkItemActiveAutomationCadenceKind = "cron"
+	WorkItemActiveAutomationCadenceKindDaily         WorkItemActiveAutomationCadenceKind = "daily"
+	WorkItemActiveAutomationCadenceKindEveryNHours   WorkItemActiveAutomationCadenceKind = "every_n_hours"
+	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
+	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
+	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemActiveAutomationCadenceKind enum.
+func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
+	switch e {
+	case WorkItemActiveAutomationCadenceKindCron:
+		return true
+	case WorkItemActiveAutomationCadenceKindDaily:
+		return true
+	case WorkItemActiveAutomationCadenceKindEveryNHours:
+		return true
+	case WorkItemActiveAutomationCadenceKindEveryNMinutes:
+		return true
+	case WorkItemActiveAutomationCadenceKindOnce:
+		return true
+	case WorkItemActiveAutomationCadenceKindOnceWait:
+		return true
+	case WorkItemActiveAutomationCadenceKindWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemActiveAutomationLastFireStatus.
+const (
+	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
+	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
+	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
+	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
+	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
+	WorkItemActiveAutomationLastFireStatusSkippedOverlap     WorkItemActiveAutomationLastFireStatus = "skipped_overlap"
+	WorkItemActiveAutomationLastFireStatusSkippedPrecheck    WorkItemActiveAutomationLastFireStatus = "skipped_precheck"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemActiveAutomationLastFireStatus enum.
+func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
+	switch e {
+	case WorkItemActiveAutomationLastFireStatusDeadlineTriggered:
+		return true
+	case WorkItemActiveAutomationLastFireStatusEventTriggered:
+		return true
+	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedInactive:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedMissedGrace:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedOverlap:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedPrecheck:
 		return true
 	default:
 		return false
@@ -5627,6 +5882,26 @@ type AgentCLIFile struct {
 // AgentCLIFileRole defines model for AgentCLIFile.Role.
 type AgentCLIFileRole string
 
+// AgentCancelRoutineRunRequest defines model for AgentCancelRoutineRunRequest.
+type AgentCancelRoutineRunRequest struct {
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId Id `json:"routine_id"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId Id `json:"run_id"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
+
+// AgentCancelRoutineRunResponse defines model for AgentCancelRoutineRunResponse.
+type AgentCancelRoutineRunResponse struct {
+	Run RoutineRun `json:"run"`
+}
+
 // AgentCapabilityResult The domain receipt. Knowledge keeps the original evidence schema.
 type AgentCapabilityResult map[string]interface{}
 
@@ -5813,12 +6088,18 @@ type AgentCreateRoutineRequest struct {
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id `json:"mention_actor_id,omitempty"`
 
+	// MissedRunGraceMinutes Optional overdue grace window in minutes before a missed scheduled run is skipped.
+	MissedRunGraceMinutes *int `json:"missed_run_grace_minutes,omitempty"`
+
 	// ModelOverride Optional model or tier override requested when this Routine fires.
 	ModelOverride *string `json:"model_override,omitempty"`
 	Name          string  `json:"name"`
 
 	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent.
-	PrecheckCommand *string `json:"precheck_command,omitempty"`
+	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
+	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
+	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
 
 	// Schedule Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
 	Schedule AgentRoutineScheduleInput `json:"schedule"`
@@ -5831,6 +6112,9 @@ type AgentCreateRoutineRequest struct {
 
 	// TrackingPurpose What this Routine checks or reminds for its Tracking Item. Required with tracking_item_id.
 	TrackingPurpose *string `json:"tracking_purpose,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
 // AgentCreateTaskRequest One delegated Task created and started immediately for the calling Agent's own AlterEgo, or for an active General Agent owned by the same Sponsor when agent_id is set. The origin Room is the caller's Room Context; no Human approval is requested.
@@ -6487,6 +6771,25 @@ type AgentListConnectedAppsResponse struct {
 	Connections []AgentConnectedApp `json:"connections"`
 }
 
+// AgentListRoutineRunsRequest defines model for AgentListRoutineRunsRequest.
+type AgentListRoutineRunsRequest struct {
+	Cursor *string `json:"cursor,omitempty"`
+	Limit  *int    `json:"limit,omitempty"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId Id `json:"routine_id"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
+
+// AgentListRoutineRunsResponse defines model for AgentListRoutineRunsResponse.
+type AgentListRoutineRunsResponse struct {
+	HasMore    bool         `json:"has_more"`
+	NextCursor *string      `json:"next_cursor,omitempty"`
+	Runs       []RoutineRun `json:"runs"`
+}
+
 // AgentListRoutinesResponse defines model for AgentListRoutinesResponse.
 type AgentListRoutinesResponse struct {
 	Routines []AgentRoutine `json:"routines"`
@@ -6590,9 +6893,12 @@ type AgentLookAroundConfig struct {
 	CreatedAt                *time.Time              `json:"created_at,omitempty"`
 	Enabled                  bool                    `json:"enabled"`
 	FeaturedSuggestionsLimit int                     `json:"featured_suggestions_limit"`
-	IntervalHours            int                     `json:"interval_hours"`
-	LastError                *string                 `json:"last_error,omitempty"`
-	LastRunAt                *time.Time              `json:"last_run_at,omitempty"`
+
+	// FocusPrompt Optional owner focus guidance injected inside an explicit untrusted <owner_focus> fence during read-only sweeps.
+	FocusPrompt   *string    `json:"focus_prompt,omitempty"`
+	IntervalHours int        `json:"interval_hours"`
+	LastError     *string    `json:"last_error,omitempty"`
+	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
 
 	// LastStatus Outcome state of the latest Look Around sweep execution.
 	LastStatus           LookAroundLastStatus            `json:"last_status"`
@@ -6616,16 +6922,22 @@ type AgentLookAroundConfigUpdateRequest struct {
 	ActiveHoursStart *int `json:"active_hours_start,omitempty"`
 
 	// CadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
-	CadencePreset            *LookAroundCadencePreset `json:"cadence_preset,omitempty"`
-	Enabled                  *bool                    `json:"enabled,omitempty"`
-	FeaturedSuggestionsLimit *int                     `json:"featured_suggestions_limit,omitempty"`
-	IntervalHours            *int                     `json:"interval_hours,omitempty"`
-	MaxActiveSuggestions     *int                     `json:"max_active_suggestions,omitempty"`
-	MaxDurationSec           *int                     `json:"max_duration_sec,omitempty"`
-	ScopeChannels            *[]string                `json:"scope_channels,omitempty"`
-	ScopeRepos               *[]string                `json:"scope_repos,omitempty"`
-	Timezone                 *string                  `json:"timezone,omitempty"`
-	WeekdaysOnly             *bool                    `json:"weekdays_only,omitempty"`
+	CadencePreset *LookAroundCadencePreset `json:"cadence_preset,omitempty"`
+
+	// ClearFocusPrompt When true, clears the persisted focus_prompt.
+	ClearFocusPrompt         *bool `json:"clear_focus_prompt,omitempty"`
+	Enabled                  *bool `json:"enabled,omitempty"`
+	FeaturedSuggestionsLimit *int  `json:"featured_suggestions_limit,omitempty"`
+
+	// FocusPrompt Optional owner focus guidance for read-only sweeps (max 1000 characters; pass empty string or set clear_focus_prompt=true to clear).
+	FocusPrompt          *string   `json:"focus_prompt,omitempty"`
+	IntervalHours        *int      `json:"interval_hours,omitempty"`
+	MaxActiveSuggestions *int      `json:"max_active_suggestions,omitempty"`
+	MaxDurationSec       *int      `json:"max_duration_sec,omitempty"`
+	ScopeChannels        *[]string `json:"scope_channels,omitempty"`
+	ScopeRepos           *[]string `json:"scope_repos,omitempty"`
+	Timezone             *string   `json:"timezone,omitempty"`
+	WeekdaysOnly         *bool     `json:"weekdays_only,omitempty"`
 }
 
 // AgentLookAroundRunResponse Dispatch receipt for an on-demand read-only Look Around sweep.
@@ -8263,6 +8575,9 @@ type AgentRoutine struct {
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id `json:"mention_actor_id,omitempty"`
 
+	// MissedRunGraceMinutes Optional overdue grace window in minutes before a missed scheduled run is skipped.
+	MissedRunGraceMinutes *int `json:"missed_run_grace_minutes,omitempty"`
+
 	// ModelOverride Optional model or tier override requested when this Routine runs.
 	ModelOverride *string `json:"model_override,omitempty"`
 	Name          string  `json:"name"`
@@ -8271,18 +8586,24 @@ type AgentRoutine struct {
 	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
 
 	// PrecheckCommand Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent.
-	PrecheckCommand *string `json:"precheck_command,omitempty"`
+	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
+	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 
 	// Revision Monotonic revision, sent back as expected_revision to update.
 	Revision int64 `json:"revision"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoomId   *Id                   `json:"room_id,omitempty"`
-	Schedule *AgentRoutineSchedule `json:"schedule,omitempty"`
+	RoomId     *Id                   `json:"room_id,omitempty"`
+	RunsInMode *RoutineRunsInMode    `json:"runs_in_mode,omitempty"`
+	Schedule   *AgentRoutineSchedule `json:"schedule,omitempty"`
 
 	// TrackingItemId Tracking Item this Routine serves, when it serves one.
 	TrackingItemId *string            `json:"tracking_item_id,omitempty"`
 	WatchPr        *AgentWatchPrState `json:"watch_pr,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
 // AgentRoutineLastFireStatus defines model for AgentRoutine.LastFireStatus.
@@ -9105,6 +9426,24 @@ type AgentTextMessageSegment struct {
 	Type string `json:"type"`
 }
 
+// AgentTidyMemoryRequest defines model for AgentTidyMemoryRequest.
+type AgentTidyMemoryRequest struct {
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
+
+// AgentTidyMemoryResponse defines model for AgentTidyMemoryResponse.
+type AgentTidyMemoryResponse struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId      Id                    `json:"agent_actor_id"`
+	Message           string                `json:"message"`
+	RetryAfterSeconds *int                  `json:"retry_after_seconds,omitempty"`
+	Status            AgentTidyMemoryStatus `json:"status"`
+}
+
+// AgentTidyMemoryStatus defines model for AgentTidyMemoryStatus.
+type AgentTidyMemoryStatus string
+
 // AgentUpdateAgentAvatarRequest Replaces the avatar or primary brand color of the caller or any active Sponsor-owned Agent (Another Me or General). Server center-crops and optimizes uploaded PNG/JPEG images to fit the storage bound while keeping a deterministic mascot fallback.
 type AgentUpdateAgentAvatarRequest struct {
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -9177,6 +9516,9 @@ type AgentUpdateRoutineRequest struct {
 	// MentionActorId Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it.
 	MentionActorId *string `json:"mention_actor_id,omitempty"`
 
+	// MissedRunGraceMinutes Omit to keep, set overdue grace window in minutes, or null to clear.
+	MissedRunGraceMinutes *int `json:"missed_run_grace_minutes,omitempty"`
+
 	// ModelOverride Omit to keep, set to override the model/tier, or null to clear.
 	ModelOverride *string `json:"model_override,omitempty"`
 	Name          *string `json:"name,omitempty"`
@@ -9184,15 +9526,26 @@ type AgentUpdateRoutineRequest struct {
 	// PrecheckCommand Omit to keep, set a precheck command, or null to clear.
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
 
+	// ReasoningEffortOverride Omit to keep, set to override reasoning effort, or null to clear.
+	ReasoningEffortOverride *AgentUpdateRoutineRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
+	ResultsToMode           *RoutineResultsToMode                             `json:"results_to_mode,omitempty"`
+
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoutineId Id `json:"routine_id"`
+	RoutineId  Id                 `json:"routine_id"`
+	RunsInMode *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// Schedule Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
 	Schedule *AgentRoutineScheduleInput `json:"schedule,omitempty"`
 
 	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+
+	// WorkItemId Omit to keep, set to link a same-Tenant Work Item, or null to clear.
+	WorkItemId *string `json:"work_item_id,omitempty"`
 }
+
+// AgentUpdateRoutineRequestReasoningEffortOverride Omit to keep, set to override reasoning effort, or null to clear.
+type AgentUpdateRoutineRequestReasoningEffortOverride string
 
 // AgentUpdateTaskRequest Update a delegated Task's waiting state metadata or structured external links.
 type AgentUpdateTaskRequest struct {
@@ -9255,7 +9608,8 @@ type AgentWatchPrRoutineRequest struct {
 	Name           *string `json:"name,omitempty"`
 
 	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
-	Pr string `json:"pr"`
+	Pr                      string                  `json:"pr"`
+	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetAgentId *Id `json:"target_agent_id,omitempty"`
@@ -9314,6 +9668,9 @@ type AgentWebhookCheckRequest struct {
 
 	// Payload Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
 	Payload *map[string]interface{} `json:"payload,omitempty"`
+
+	// SampleHeaders Optional sample HTTP headers for headers.* predicate evaluation (sensitive headers are stripped before evaluation).
+	SampleHeaders *map[string]string `json:"sample_headers,omitempty"`
 
 	// WebhookId Stable inbound webhook endpoint identifier.
 	WebhookId WebhookId `json:"webhook_id"`
@@ -9765,6 +10122,8 @@ type AgentWikiState string
 
 // AgentWorkItem defines model for AgentWorkItem.
 type AgentWorkItem struct {
+	ActiveAutomations *[]WorkItemActiveAutomation `json:"active_automations,omitempty"`
+
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt     *Timestamp                `json:"archived_at,omitempty"`
 	Assignees      []AgentWorkItemAssignment `json:"assignees"`
@@ -11195,6 +11554,57 @@ type ReferenceSegmentTargetType string
 // RoomJuryVerdictFormat Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
 type RoomJuryVerdictFormat string
 
+// RoutineReasoningEffort defines model for RoutineReasoningEffort.
+type RoutineReasoningEffort string
+
+// RoutineResultsToMode defines model for RoutineResultsToMode.
+type RoutineResultsToMode string
+
+// RoutineRun defines model for RoutineRun.
+type RoutineRun struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp `json:"created_at"`
+	ErrorMessage *string   `json:"error_message,omitempty"`
+
+	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	FinishedAt *Timestamp `json:"finished_at,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId *Id `json:"message_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId    Id      `json:"routine_id"`
+	RunSessionId *string `json:"run_session_id,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt Timestamp        `json:"started_at"`
+	Status    RoutineRunStatus `json:"status"`
+	Summary   *string          `json:"summary,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId              Id                    `json:"tenant_id"`
+	TriggerKind           RoutineRunTriggerKind `json:"trigger_kind"`
+	TriggerPayloadSummary *string               `json:"trigger_payload_summary,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// RoutineRunStatus defines model for RoutineRunStatus.
+type RoutineRunStatus string
+
+// RoutineRunTriggerKind defines model for RoutineRunTriggerKind.
+type RoutineRunTriggerKind string
+
+// RoutineRunsInMode defines model for RoutineRunsInMode.
+type RoutineRunsInMode string
+
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
 
@@ -11577,9 +11987,12 @@ type WebhookDelivery struct {
 	PayloadSummary map[string]interface{} `json:"payload_summary"`
 
 	// ReceivedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ReceivedAt Timestamp             `json:"received_at"`
-	Status     WebhookDeliveryStatus `json:"status"`
-	SubjectKey *string               `json:"subject_key,omitempty"`
+	ReceivedAt Timestamp `json:"received_at"`
+
+	// SanitizedHeaders Non-sensitive lowercase HTTP request headers retained for replay and headers.* filtering.
+	SanitizedHeaders *map[string]string    `json:"sanitized_headers,omitempty"`
+	Status           WebhookDeliveryStatus `json:"status"`
+	SubjectKey       *string               `json:"subject_key,omitempty"`
 
 	// WebhookId Stable inbound webhook endpoint identifier.
 	WebhookId WebhookId `json:"webhook_id"`
@@ -11651,6 +12064,9 @@ type WebhookEndpointWithSecret struct {
 
 // WebhookFilters defines model for WebhookFilters.
 type WebhookFilters struct {
+	// Contains Optional case-insensitive substring matched against the serialized webhook payload text.
+	Contains *string `json:"contains,omitempty"`
+
 	// Pick Optional dot-separated JSON paths retained in the delivery summary and fenced payload.
 	Pick *[]string `json:"pick,omitempty"`
 
@@ -11834,6 +12250,29 @@ type WikiSyncPullResultItem struct {
 	RemoteVersionId      *string                   `json:"remote_version_id,omitempty"`
 	Status               WikiSyncPullOutcomeStatus `json:"status"`
 }
+
+// WorkItemActiveAutomation defines model for WorkItemActiveAutomation.
+type WorkItemActiveAutomation struct {
+	CadenceKind *WorkItemActiveAutomationCadenceKind `json:"cadence_kind,omitempty"`
+	Enabled     bool                                 `json:"enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id                                      `json:"id"`
+	LastFireStatus *WorkItemActiveAutomationLastFireStatus `json:"last_fire_status,omitempty"`
+	Name           string                                  `json:"name"`
+
+	// NextRunAt UTC timestamp in RFC 3339 format with an explicit offset.
+	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+}
+
+// WorkItemActiveAutomationCadenceKind defines model for WorkItemActiveAutomation.CadenceKind.
+type WorkItemActiveAutomationCadenceKind string
+
+// WorkItemActiveAutomationLastFireStatus defines model for WorkItemActiveAutomation.LastFireStatus.
+type WorkItemActiveAutomationLastFireStatus string
 
 // WorkItemDeliverable defines model for WorkItemDeliverable.
 type WorkItemDeliverable struct {
@@ -12367,6 +12806,9 @@ type CreateAgentCliLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggesti
 // ForgetAgentMemoryJSONRequestBody defines body for ForgetAgentMemory for application/json ContentType.
 type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest
 
+// TidyAgentMemoryJSONRequestBody defines body for TidyAgentMemory for application/json ContentType.
+type TidyAgentMemoryJSONRequestBody = AgentTidyMemoryRequest
+
 // CommitAgentMessageMultipartRequestBody defines body for CommitAgentMessage for multipart/form-data ContentType.
 type CommitAgentMessageMultipartRequestBody = AgentMessageCommitMultipart
 
@@ -12516,6 +12958,12 @@ type ListAgentRoutinesJSONRequestBody = AgentRoutineCommandRequest
 
 // RunAgentRoutineJSONRequestBody defines body for RunAgentRoutine for application/json ContentType.
 type RunAgentRoutineJSONRequestBody = AgentRoutineIdRequest
+
+// CancelAgentRoutineRunJSONRequestBody defines body for CancelAgentRoutineRun for application/json ContentType.
+type CancelAgentRoutineRunJSONRequestBody = AgentCancelRoutineRunRequest
+
+// ListAgentRoutineRunsJSONRequestBody defines body for ListAgentRoutineRuns for application/json ContentType.
+type ListAgentRoutineRunsJSONRequestBody = AgentListRoutineRunsRequest
 
 // UpdateAgentRoutineJSONRequestBody defines body for UpdateAgentRoutine for application/json ContentType.
 type UpdateAgentRoutineJSONRequestBody = AgentUpdateRoutineRequest

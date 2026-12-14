@@ -17,18 +17,19 @@ import (
 // WatchPRUpsertInput configures creating or replacing a composite watch-pr
 // once_wait Routine in a Room.
 type WatchPRUpsertInput struct {
-	PR             string
-	Name           string
-	Instruction    string
-	MentionActorID *string
-	ModelOverride  *string
-	ForDuration    string
-	By             *time.Time
-	Timezone       string
-	MaxAttempts    *int
-	WorkItemID     string
-	TaskID         string
-	HeadSHA        string
+	PR                      string
+	Name                    string
+	Instruction             string
+	MentionActorID          *string
+	ModelOverride           *string
+	ReasoningEffortOverride *string
+	ForDuration             string
+	By                      *time.Time
+	Timezone                string
+	MaxAttempts             *int
+	WorkItemID              string
+	TaskID                  string
+	HeadSHA                 string
 }
 
 // WatchPRStopInput identifies an active composite watch-pr Routine to stop.
@@ -56,12 +57,14 @@ type OnceWaitDispatchResult struct {
 }
 
 type normalizedWatchPRUpsert struct {
-	name          string
-	instruction   string
-	mentionID     *string
-	modelOverride *string
-	cadence       Cadence
-	state         WatchPRState
+	name                    string
+	instruction             string
+	mentionID               *string
+	modelOverride           *string
+	reasoningEffortOverride *string
+	workItemID              *string
+	cadence                 Cadence
+	state                   WatchPRState
 }
 
 func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normalizedWatchPRUpsert, error) {
@@ -105,6 +108,15 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 	modelOverride, err := normalizeModelOverride(input.ModelOverride)
 	if err != nil {
 		return normalizedWatchPRUpsert{}, err
+	}
+	reasoningEffortOverride, err := normalizeReasoningEffortOverride(input.ReasoningEffortOverride)
+	if err != nil {
+		return normalizedWatchPRUpsert{}, err
+	}
+	var workItemPtr *string
+	if workItemID != "" {
+		wi := workItemID
+		workItemPtr = &wi
 	}
 	timezone := strings.TrimSpace(input.Timezone)
 	if timezone == "" {
@@ -154,12 +166,14 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 		}
 	}
 	return normalizedWatchPRUpsert{
-		name:          name,
-		instruction:   instruction,
-		mentionID:     mention,
-		modelOverride: modelOverride,
-		cadence:       cadence,
-		state:         state,
+		name:                    name,
+		instruction:             instruction,
+		mentionID:               mention,
+		modelOverride:           modelOverride,
+		reasoningEffortOverride: reasoningEffortOverride,
+		workItemID:              workItemPtr,
+		cadence:                 cadence,
+		state:                   state,
 	}, nil
 }
 
@@ -203,6 +217,9 @@ func (s *Service) upsertWatchPRTx(
 	if err := lockMention(ctx, queries, authority.RoomID, normalized.mentionID); err != nil {
 		return Result{}, err
 	}
+	if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, normalized.workItemID); err != nil {
+		return Result{}, err
+	}
 	next, err := upcomingRun(normalized.cadence, true, s.currentTime())
 	if err != nil {
 		return Result{}, err
@@ -219,17 +236,19 @@ func (s *Service) upsertWatchPRTx(
 	if len(matching) > 0 {
 		primary := matching[0]
 		updated, err := queries.ReplaceWatchPRReminder(ctx, store.ReplaceWatchPRReminderParams{
-			Name:           normalized.name,
-			Instruction:    normalized.instruction,
-			MentionActorID: optionalText(normalized.mentionID),
-			Timezone:       routineTimezone(normalized.cadence),
-			RunAt:          requiredTimestamptz(*normalized.cadence.RunAt),
-			NextRunAt:      requiredTimestamptz(*next),
-			ModelOverride:  optionalText(normalized.modelOverride),
-			WaitEventKinds: normalized.cadence.WaitEventKinds,
-			ID:             primary.ID,
-			TenantID:       authority.TenantID,
-			RoomID:         authority.RoomID,
+			Name:                    normalized.name,
+			Instruction:             normalized.instruction,
+			MentionActorID:          optionalText(normalized.mentionID),
+			Timezone:                routineTimezone(normalized.cadence),
+			RunAt:                   requiredTimestamptz(*normalized.cadence.RunAt),
+			NextRunAt:               requiredTimestamptz(*next),
+			ModelOverride:           optionalText(normalized.modelOverride),
+			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
+			WorkItemID:              optionalText(normalized.workItemID),
+			WaitEventKinds:          normalized.cadence.WaitEventKinds,
+			ID:                      primary.ID,
+			TenantID:                authority.TenantID,
+			RoomID:                  authority.RoomID,
 		})
 		if err != nil {
 			return Result{}, err
@@ -249,22 +268,26 @@ func (s *Service) upsertWatchPRTx(
 		return Result{}, err
 	}
 	record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
-		ID:               ids.New("routine"),
-		TenantID:         authority.TenantID,
-		RoomID:           authority.RoomID,
-		CreatedByActorID: authority.ActorID,
-		Name:             normalized.name,
-		Instruction:      normalized.instruction,
-		MentionActorID:   optionalText(normalized.mentionID),
-		CadenceKind:      optionalText(&normalized.cadence.Kind),
-		Timezone:         routineTimezone(normalized.cadence),
-		RunAt:            optionalTimestamptz(normalized.cadence.RunAt),
-		ModelOverride:    optionalText(normalized.modelOverride),
-		WaitEventSource:  optionalNonEmptyText(normalized.cadence.WaitEventSource),
-		WaitEventKey:     optionalNonEmptyText(normalized.cadence.WaitEventKey),
-		WaitEventKinds:   normalized.cadence.WaitEventKinds,
-		Enabled:          true,
-		NextRunAt:        optionalTimestamptz(next),
+		ID:                      ids.New("routine"),
+		TenantID:                authority.TenantID,
+		RoomID:                  authority.RoomID,
+		CreatedByActorID:        authority.ActorID,
+		Name:                    normalized.name,
+		Instruction:             normalized.instruction,
+		MentionActorID:          optionalText(normalized.mentionID),
+		CadenceKind:             optionalText(&normalized.cadence.Kind),
+		Timezone:                routineTimezone(normalized.cadence),
+		RunAt:                   optionalTimestamptz(normalized.cadence.RunAt),
+		ModelOverride:           optionalText(normalized.modelOverride),
+		ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
+		WorkItemID:              optionalText(normalized.workItemID),
+		RunsInMode:              RunsInRoom,
+		ResultsToMode:           ResultsToRoom,
+		WaitEventSource:         optionalNonEmptyText(normalized.cadence.WaitEventSource),
+		WaitEventKey:            optionalNonEmptyText(normalized.cadence.WaitEventKey),
+		WaitEventKinds:          normalized.cadence.WaitEventKinds,
+		Enabled:                 true,
+		NextRunAt:               optionalTimestamptz(next),
 	})
 	if err != nil {
 		return Result{}, err
@@ -558,11 +581,39 @@ func (s *Service) fireWatchPRByEvent(
 		seq       int64
 		messageID string
 	)
+	runStatus := RunStatusSkippedClosed
+	finishedAt := &now
+	runSummary := formatFireDetail(transition.Reason)
 	if transition.WakeAgent {
 		extra := FormatWatchPRWakeContext(watchEv, transition, now)
-		seq, messageID, _, err = deliverReminderWithExtra(ctx, tx, queries, updated, true, extra, true, watchEv.WebhookEndpoint)
-		if err != nil {
-			return OnceWaitTriggerResult{}, false, false, err
+		delivery, delErr := deliverReminderDetailed(ctx, tx, queries, updated, true, extra, true, watchEv.WebhookEndpoint)
+		if delErr != nil {
+			return OnceWaitTriggerResult{}, false, false, delErr
+		}
+		seq = delivery.RoomSeq
+		messageID = delivery.MessageID
+		if delivery.WokeAgent {
+			runStatus = RunStatusRunning
+			finishedAt = nil
+		} else {
+			runStatus = RunStatusSucceeded
+		}
+		if delivery.FallbackNote != "" {
+			runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
+		}
+	}
+	if transition.WakeAgent || !transition.KeepWatching {
+		if _, runErr := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:                updated,
+			TriggerKind:           RunTriggerWatchPR,
+			Status:                runStatus,
+			StartedAt:             now,
+			FinishedAt:            finishedAt,
+			Summary:               runSummary,
+			TriggerPayloadSummary: truncateRunText(watchEv.Summary, maxRunPayloadSummaryRunes),
+			MessageID:             messageID,
+		}); runErr != nil {
+			return OnceWaitTriggerResult{}, false, false, runErr
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

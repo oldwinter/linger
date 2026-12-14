@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -32,6 +33,17 @@ func routeListenerEventsTx(ctx context.Context, tx pgx.Tx, queries *store.Querie
 		}); err != nil {
 			return err
 		}
+	}
+	now := time.Now().UTC()
+	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:      record,
+		TriggerKind: RunTriggerAppListener,
+		Status:      RunStatusSucceeded,
+		StartedAt:   now,
+		FinishedAt:  &now,
+		Summary:     fmt.Sprintf("routed %d app listener event(s)", len(events)),
+	}); err != nil {
+		return err
 	}
 	return nil
 }

@@ -374,6 +374,15 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 	if err != nil {
 		return err
 	}
+	if wake.FiredRoutineID.Valid && strings.TrimSpace(wake.FiredRoutineID.String) != "" {
+		if err := queries.AttachRoutineRunMessageID(ctx, store.AttachRoutineRunMessageIDParams{
+			MessageID: created.Message.ID,
+			RoutineID: wake.FiredRoutineID.String,
+			TenantID:  wake.TenantID,
+		}); err != nil {
+			return err
+		}
+	}
 	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID})
 }
 

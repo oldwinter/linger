@@ -75,6 +75,16 @@
       "查历史",
       "历史记录"
     ],
+    "memory": [
+      "记忆",
+      "工作记忆",
+      "遗忘",
+      "忘记",
+      "整理记忆",
+      "记忆整理",
+      "清理记忆",
+      "压缩记忆"
+    ],
     "wiki": [
       "维基",
       "个人维基",
@@ -339,6 +349,13 @@
     ],
     "automation list": ["查自动化", "列出自动化", "查定时任务", "列出提醒"],
     "automation show": ["查看自动化详情", "看定时任务配置", "查自动化状态"],
+    "automation runs": [
+      "查看执行历史",
+      "自动化运行记录",
+      "定时任务历史",
+      "执行记录"
+    ],
+    "automation cancel-run": ["取消执行", "中止自动化运行", "停止当前执行"],
     "automation update": [
       "修改自动化",
       "改定时时间",
@@ -361,6 +378,8 @@
     "routine create": ["建定时任务", "设提醒", "定闹钟", "设周期巡检"],
     "routine list": ["查定时任务", "列出提醒"],
     "routine show": ["查看定时任务详情"],
+    "routine runs": ["查看定时任务执行历史", "定时任务运行记录"],
+    "routine cancel-run": ["取消定时任务执行", "中止当前执行"],
     "routine update": ["修改定时任务", "改定时时间"],
     "routine pause": ["暂停定时任务"],
     "routine enable": ["恢复定时任务", "开启定时任务"],
@@ -375,7 +394,12 @@
     "agent dispatch": ["唤醒助手", "派单给专职助手"],
     "agent templates": ["助手模板", "预置角色模板"],
     "agent look-around get": ["查看巡检配置", "自动巡查设置"],
-    "agent look-around set": ["修改巡检配置", "开启自动巡查"],
+    "agent look-around set": [
+      "修改巡检配置",
+      "开启自动巡查",
+      "设置巡检关注方向",
+      "巡检焦点"
+    ],
     "agent look-around run": ["立即巡检", "手动触发巡查"],
     "agent suggest": ["提交巡检建议", "主动建议"],
     "agent package export": ["导出助手包", "备份机器人"],
@@ -396,6 +420,8 @@
     "agent avatar reset": ["重置助手头像", "恢复默认头像"],
     "knowledge search": ["搜知识库", "查个人记忆", "检索历史"],
     "knowledge read": ["读知识库原文", "看证据分段"],
+    "memory forget": ["忘记事实", "遗忘记忆", "删除记忆", "移除记住的内容"],
+    "memory tidy": ["整理记忆", "记忆整理", "压缩工作记忆", "清理冗余记忆"],
     "tracking-items list": ["查待办清单", "看跟踪事项"],
     "tracking-items add": ["加待办", "记跟踪事项"],
     "tracking-items update": ["更新待办", "改截止时间"],
@@ -431,7 +457,9 @@
       "测试入站钩子",
       "干跑回调规则",
       "回放推送",
-      "检查过滤规则"
+      "检查过滤规则",
+      "测试请求头过滤",
+      "测试全文匹配"
     ],
     "webhook rotate-secret": ["轮换钩子密钥"],
     "webhook delete": ["删除入站钩子"],

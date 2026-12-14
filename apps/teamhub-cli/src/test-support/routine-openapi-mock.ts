@@ -135,6 +135,43 @@ export function maybeRespondRoutineEndpoint(endpoint: string): Response | null {
       },
     });
   }
+  if (endpoint.endsWith("/routines/runs/query")) {
+    return Response.json({
+      runs: [
+        {
+          id: "rrun_0123456789abcdef0123456789abcdef",
+          tenant_id: "tenant_one",
+          room_id: "room_one",
+          routine_id: "routine_one",
+          trigger_kind: "scheduled",
+          status: "succeeded",
+          started_at: "2026-12-14T00:00:00Z",
+          finished_at: "2026-12-14T00:00:05Z",
+          summary: "Posted morning review.",
+          created_at: "2026-12-14T00:00:00Z",
+          updated_at: "2026-12-14T00:00:05Z",
+        },
+      ],
+      has_more: false,
+    });
+  }
+  if (endpoint.endsWith("/routines/runs/cancel")) {
+    return Response.json({
+      run: {
+        id: "rrun_0123456789abcdef0123456789abcdef",
+        tenant_id: "tenant_one",
+        room_id: "room_one",
+        routine_id: "routine_one",
+        trigger_kind: "scheduled",
+        status: "canceled",
+        started_at: "2026-12-14T00:00:00Z",
+        finished_at: "2026-12-14T00:00:03Z",
+        summary: "Canceled by agent",
+        created_at: "2026-12-14T00:00:00Z",
+        updated_at: "2026-12-14T00:00:03Z",
+      },
+    });
+  }
   if (endpoint.includes("/routines")) {
     const routine = {
       id: "routine_one",

@@ -85,6 +85,28 @@ export interface ProactiveEventJudgePort {
   ): Promise<AgentManagementSchemas["schemas"]["ProactiveEventJudgement"]>;
 }
 
+export interface AgentMemoryTidyPort {
+  tidy(agentId: string):
+    | {
+        readonly status:
+          | "started"
+          | "already_running"
+          | "rate_limited"
+          | "noop";
+        readonly message: string;
+        readonly retryAfterSeconds?: number;
+      }
+    | Promise<{
+        readonly status:
+          | "started"
+          | "already_running"
+          | "rate_limited"
+          | "noop";
+        readonly message: string;
+        readonly retryAfterSeconds?: number;
+      }>;
+}
+
 export interface AgentManagerHttpServerOptions<TRuntimeSettings> {
   api: AgentManagerApi<TRuntimeSettings> & Partial<AgentDebugInspectionApi>;
   beforeReady?(
@@ -102,6 +124,8 @@ export interface AgentManagerHttpServerOptions<TRuntimeSettings> {
   proactiveEvents?: ProactiveEventJudgePort;
   /** Answers TeamHub's stateless model calls; absent without the gateway. */
   modelCall?: ModelCall;
+  /** Manually triggers Agent working-memory consolidation passes. */
+  memoryTidy?: AgentMemoryTidyPort;
   serviceToken: string;
   /**
    * The process listener shared with the other roles. Without it
@@ -212,6 +236,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
     options.proactiveEvents,
     options.modelCall,
     options.runnerGateway,
+    options.memoryTidy,
   );
   const readiness = async (): Promise<RoleReadiness> => {
     if (draining) return { ready: false, reason: "draining" };
@@ -403,6 +428,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   proactiveEvents?: ProactiveEventJudgePort,
   modelCall?: ModelCall,
   computerTools?: Pick<RunnerGateway, "callComputerTool" | "callHerdrCore">,
+  memoryTidy?: AgentMemoryTidyPort,
 ): Hono => {
   const app = new Hono();
   const admissionGuard = async (
@@ -848,6 +874,37 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
       methodNotAllowed(context, allow),
   };
   AgentManagementRoutes.registerAgentManagementRoutes(app, handlers);
+  const memoryTidyPath = "/v1/agents/:agentId/memory:tidy";
+  app.post(memoryTidyPath, async (context: Context) => {
+    const agentId = pathId(context, "agentId");
+    if (!memoryTidy) {
+      return writeProtocolError(
+        context,
+        503,
+        "memory_tidy_unavailable",
+        "Agent memory tidy is unavailable",
+      );
+    }
+    const result = await memoryTidy.tidy(agentId);
+    const body = {
+      status: result.status,
+      message: result.message,
+      ...(result.retryAfterSeconds !== undefined && result.retryAfterSeconds > 0
+        ? { retry_after_seconds: result.retryAfterSeconds }
+        : {}),
+    };
+    if (result.status === "rate_limited") {
+      if (
+        result.retryAfterSeconds !== undefined &&
+        result.retryAfterSeconds > 0
+      ) {
+        context.header("retry-after", String(result.retryAfterSeconds));
+      }
+      return writeJson(context, 429, body);
+    }
+    return writeJson(context, 200, body);
+  });
+  app.all(memoryTidyPath, (context) => methodNotAllowed(context, "POST"));
   app.post("/v1/local-computer-tools:call", handlers.callLocalComputerTool);
   const herdrCorePath =
     "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/herdr-core:call";

@@ -887,6 +887,14 @@ components:
             Optional per-Run model or tier override from a fired Routine, read
             atomically when this Local Run was claimed. Omitted when using the
             Agent's configured model.
+        fresh_session:
+          type: boolean
+          description: >-
+            When true, this Run originated from a Routine configured with
+            runs_in_mode=fresh_session and must start a clean session without
+            loading or overwriting the Room's saved session checkpoint.
+        results_to_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
         recovery_context:
           $ref: "#/components/schemas/AgentLocalRunRecoveryContext"
     AgentLocalRunRecoveryContext:

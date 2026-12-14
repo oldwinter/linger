@@ -88,6 +88,28 @@ func (q *Queries) DeleteRoomUndeliveredWakes(ctx context.Context, roomID string)
 	return err
 }
 
+const deleteUndeliveredWakesForRoutine = `-- name: DeleteUndeliveredWakesForRoutine :execrows
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND fired_routine_id=$3::text
+  AND delivered_at IS NULL
+`
+
+type DeleteUndeliveredWakesForRoutineParams struct {
+	TenantID  string `json:"tenant_id"`
+	RoomID    string `json:"room_id"`
+	RoutineID string `json:"routine_id"`
+}
+
+func (q *Queries) DeleteUndeliveredWakesForRoutine(ctx context.Context, arg DeleteUndeliveredWakesForRoutineParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUndeliveredWakesForRoutine, arg.TenantID, arg.RoomID, arg.RoutineID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAnotherMeDirectRoomAgent = `-- name: GetAnotherMeDirectRoomAgent :one
 SELECT direct.direct_agent_actor_id::text AS agent_actor_id, direct.direct_human_actor_id::text AS human_actor_id
 FROM rooms direct

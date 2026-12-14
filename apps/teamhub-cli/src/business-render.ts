@@ -524,7 +524,15 @@ export function renderBusinessResult(command: string, result: Json): string {
           ]
         : []),
       ...optionalLine("Mention Actor ID", routine.mention_actor_id),
+      ...optionalLine("Work Item ID", routine.work_item_id),
       ...optionalLine("Model override", routine.model_override),
+      ...optionalLine("Reasoning effort", routine.reasoning_effort_override),
+      ...optionalLine(
+        "Missed-run grace (min)",
+        routine.missed_run_grace_minutes,
+      ),
+      ...optionalLine("Runs in", routine.runs_in_mode),
+      ...optionalLine("Results to", routine.results_to_mode),
       ...optionalLine("Precheck command", routine.precheck_command),
       ...optionalLine("Tracking Item ID", routine.tracking_item_id),
       ...optionalLine("Last fire status", routine.last_fire_status),

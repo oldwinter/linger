@@ -2909,6 +2909,15 @@ paths:
     parameters:
       - $ref: '#/components/parameters/RoutineId'
     $ref: '../paths/teamhub-public-routines.yaml#/routineRun'
+  /v0/routines/{routineId}/runs:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineRuns'
+  /v0/routines/{routineId}/runs/{runId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+      - $ref: '#/components/parameters/RoutineRunId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineRunCancel'
   /v0/rooms/{roomId}/team-md:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -7988,6 +7997,12 @@ components:
         $ref: '../components/common.yaml#/components/schemas/Id'
     RoutineId:
       name: routineId
+      in: path
+      required: true
+      schema:
+        $ref: '../components/common.yaml#/components/schemas/Id'
+    RoutineRunId:
+      name: runId
       in: path
       required: true
       schema:

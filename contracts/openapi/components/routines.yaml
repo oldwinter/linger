@@ -14,9 +14,121 @@ components:
         - skipped_precheck
         - skipped_overlap
         - skipped_inactive
+        - skipped_missed_grace
         - skipped_closed
         - event_triggered
         - deadline_triggered
+    RoutineReasoningEffort:
+      type: string
+      enum: [low, medium, high, xhigh]
+      x-enum-varnames:
+        - RoutineReasoningEffortLow
+        - RoutineReasoningEffortMedium
+        - RoutineReasoningEffortHigh
+        - RoutineReasoningEffortXHigh
+    RoutineRunsInMode:
+      type: string
+      enum: [room, new_thread, fresh_session]
+      x-enum-varnames:
+        - RoutineRunsInModeRoom
+        - RoutineRunsInModeNewThread
+        - RoutineRunsInModeFreshSession
+    RoutineResultsToMode:
+      type: string
+      enum: [room, thread, none]
+      x-enum-varnames:
+        - RoutineResultsToModeRoom
+        - RoutineResultsToModeThread
+        - RoutineResultsToModeNone
+    RoutineRunTriggerKind:
+      type: string
+      enum: [scheduled, manual, once_wait, watch_pr, webhook, app_listener]
+      x-enum-varnames:
+        - RoutineRunTriggerKindScheduled
+        - RoutineRunTriggerKindManual
+        - RoutineRunTriggerKindOnceWait
+        - RoutineRunTriggerKindWatchPr
+        - RoutineRunTriggerKindWebhook
+        - RoutineRunTriggerKindAppListener
+    RoutineRunStatus:
+      type: string
+      enum:
+        - running
+        - succeeded
+        - failed
+        - skipped_precheck
+        - skipped_overlap
+        - skipped_missed_grace
+        - skipped_closed
+        - canceled
+      x-enum-varnames:
+        - RoutineRunStatusRunning
+        - RoutineRunStatusSucceeded
+        - RoutineRunStatusFailed
+        - RoutineRunStatusSkippedPrecheck
+        - RoutineRunStatusSkippedOverlap
+        - RoutineRunStatusSkippedMissedGrace
+        - RoutineRunStatusSkippedClosed
+        - RoutineRunStatusCanceled
+    RoutineRun:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - room_id
+        - routine_id
+        - trigger_kind
+        - status
+        - started_at
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        trigger_kind:
+          $ref: "#/components/schemas/RoutineRunTriggerKind"
+        status:
+          $ref: "#/components/schemas/RoutineRunStatus"
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        finished_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        summary:
+          type: string
+          maxLength: 500
+        error_message:
+          type: string
+          maxLength: 500
+        trigger_payload_summary:
+          type: string
+          maxLength: 500
+        run_session_id:
+          type: string
+          maxLength: 128
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    RoutineRunPage:
+      type: object
+      additionalProperties: false
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RoutineRun"
+        page:
+          $ref: "./common.yaml#/components/schemas/PageMeta"
     RoutineWeekday:
       type: string
       enum: [monday, tuesday, wednesday, thursday, friday, saturday, sunday]
@@ -146,6 +258,20 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional model or tier override requested when this Routine fires.
+        reasoning_effort_override:
+          $ref: "#/components/schemas/RoutineReasoningEffort"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant Work Item linked to this Routine.
+        missed_run_grace_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Optional overdue grace window in minutes before a missed scheduled run is skipped.
+        runs_in_mode:
+          $ref: "#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           minLength: 1
@@ -205,6 +331,20 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional model or tier override requested when this Routine fires.
+        reasoning_effort_override:
+          $ref: "#/components/schemas/RoutineReasoningEffort"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant Work Item linked to this Routine.
+        missed_run_grace_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Optional overdue grace window in minutes before a missed scheduled run is skipped.
+        runs_in_mode:
+          $ref: "#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           minLength: 1
@@ -245,6 +385,33 @@ components:
           minLength: 1
           maxLength: 128
           description: Set a model or tier override, or null to clear it.
+        reasoning_effort_override:
+          type: string
+          nullable: true
+          enum: [low, medium, high, xhigh]
+          x-enum-varnames:
+            - RoutineUpdateRequestReasoningEffortOverrideLow
+            - RoutineUpdateRequestReasoningEffortOverrideMedium
+            - RoutineUpdateRequestReasoningEffortOverrideHigh
+            - RoutineUpdateRequestReasoningEffortOverrideXHigh
+          description: Set a reasoning effort override, or null to clear it.
+        work_item_id:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          description: Set a linked same-Tenant Work Item ID, or null to clear it.
+        missed_run_grace_minutes:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 10080
+          description: Set overdue grace window in minutes, or null to clear it.
+        runs_in_mode:
+          $ref: "#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           nullable: true
@@ -335,6 +502,8 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        reasoning_effort_override:
+          $ref: "#/components/schemas/RoutineReasoningEffort"
         for_duration:
           type: string
           minLength: 2

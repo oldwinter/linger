@@ -271,6 +271,7 @@ type AgentLookAroundConfig struct {
 	CreatedAt                pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
 	LastFingerprint          string             `json:"last_fingerprint"`
+	FocusPrompt              pgtype.Text        `json:"focus_prompt"`
 }
 
 type AgentMcpServer struct {
@@ -2801,39 +2802,44 @@ type RoomMemberState struct {
 }
 
 type RoomReminder struct {
-	ID                   string             `json:"id"`
-	TenantID             string             `json:"tenant_id"`
-	RoomID               string             `json:"room_id"`
-	CreatedByActorID     string             `json:"created_by_actor_id"`
-	Instruction          string             `json:"instruction"`
-	MentionActorID       pgtype.Text        `json:"mention_actor_id"`
-	CadenceKind          pgtype.Text        `json:"cadence_kind"`
-	Timezone             string             `json:"timezone"`
-	Hour                 pgtype.Int4        `json:"hour"`
-	Minute               pgtype.Int4        `json:"minute"`
-	Enabled              bool               `json:"enabled"`
-	NextRunAt            pgtype.Timestamptz `json:"next_run_at"`
-	Revision             int64              `json:"revision"`
-	CreatedAt            pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
-	Name                 string             `json:"name"`
-	Weekdays             []string           `json:"weekdays"`
-	TemplateAgentActorID pgtype.Text        `json:"template_agent_actor_id"`
-	TemplateRoutineKey   pgtype.Text        `json:"template_routine_key"`
-	Trigger              []byte             `json:"trigger"`
-	RunAt                pgtype.Timestamptz `json:"run_at"`
-	TrackingItemID       pgtype.Text        `json:"tracking_item_id"`
-	TrackingPurpose      pgtype.Text        `json:"tracking_purpose"`
-	IntervalMinutes      pgtype.Int4        `json:"interval_minutes"`
-	CronExpression       pgtype.Text        `json:"cron_expression"`
-	ModelOverride        pgtype.Text        `json:"model_override"`
-	PrecheckCommand      pgtype.Text        `json:"precheck_command"`
-	WaitEventSource      pgtype.Text        `json:"wait_event_source"`
-	WaitEventKey         pgtype.Text        `json:"wait_event_key"`
-	WaitEventKinds       []string           `json:"wait_event_kinds"`
-	LastFireStatus       pgtype.Text        `json:"last_fire_status"`
-	LastFireAt           pgtype.Timestamptz `json:"last_fire_at"`
-	LastFireDetail       string             `json:"last_fire_detail"`
+	ID                      string             `json:"id"`
+	TenantID                string             `json:"tenant_id"`
+	RoomID                  string             `json:"room_id"`
+	CreatedByActorID        string             `json:"created_by_actor_id"`
+	Instruction             string             `json:"instruction"`
+	MentionActorID          pgtype.Text        `json:"mention_actor_id"`
+	CadenceKind             pgtype.Text        `json:"cadence_kind"`
+	Timezone                string             `json:"timezone"`
+	Hour                    pgtype.Int4        `json:"hour"`
+	Minute                  pgtype.Int4        `json:"minute"`
+	Enabled                 bool               `json:"enabled"`
+	NextRunAt               pgtype.Timestamptz `json:"next_run_at"`
+	Revision                int64              `json:"revision"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+	Name                    string             `json:"name"`
+	Weekdays                []string           `json:"weekdays"`
+	TemplateAgentActorID    pgtype.Text        `json:"template_agent_actor_id"`
+	TemplateRoutineKey      pgtype.Text        `json:"template_routine_key"`
+	Trigger                 []byte             `json:"trigger"`
+	RunAt                   pgtype.Timestamptz `json:"run_at"`
+	TrackingItemID          pgtype.Text        `json:"tracking_item_id"`
+	TrackingPurpose         pgtype.Text        `json:"tracking_purpose"`
+	IntervalMinutes         pgtype.Int4        `json:"interval_minutes"`
+	CronExpression          pgtype.Text        `json:"cron_expression"`
+	ModelOverride           pgtype.Text        `json:"model_override"`
+	PrecheckCommand         pgtype.Text        `json:"precheck_command"`
+	WaitEventSource         pgtype.Text        `json:"wait_event_source"`
+	WaitEventKey            pgtype.Text        `json:"wait_event_key"`
+	WaitEventKinds          []string           `json:"wait_event_kinds"`
+	LastFireStatus          pgtype.Text        `json:"last_fire_status"`
+	LastFireAt              pgtype.Timestamptz `json:"last_fire_at"`
+	LastFireDetail          string             `json:"last_fire_detail"`
+	WorkItemID              pgtype.Text        `json:"work_item_id"`
+	ReasoningEffortOverride pgtype.Text        `json:"reasoning_effort_override"`
+	MissedRunGraceMinutes   pgtype.Int4        `json:"missed_run_grace_minutes"`
+	RunsInMode              string             `json:"runs_in_mode"`
+	ResultsToMode           string             `json:"results_to_mode"`
 }
 
 type RoomRoutineListener struct {
@@ -2863,6 +2869,24 @@ type RoutineEventDelivery struct {
 	Source          string             `json:"source"`
 	UpstreamEventID string             `json:"upstream_event_id"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+}
+
+type RoutineRun struct {
+	ID                    string             `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	RoomID                string             `json:"room_id"`
+	RoutineID             string             `json:"routine_id"`
+	TriggerKind           string             `json:"trigger_kind"`
+	Status                string             `json:"status"`
+	StartedAt             pgtype.Timestamptz `json:"started_at"`
+	FinishedAt            pgtype.Timestamptz `json:"finished_at"`
+	Summary               string             `json:"summary"`
+	ErrorMessage          string             `json:"error_message"`
+	TriggerPayloadSummary string             `json:"trigger_payload_summary"`
+	RunSessionID          pgtype.Text        `json:"run_session_id"`
+	MessageID             pgtype.Text        `json:"message_id"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 }
 
 type RuntimeLocalComputer struct {
@@ -3333,19 +3357,20 @@ type WebSearchSetting struct {
 }
 
 type WebhookDelivery struct {
-	ID             string             `json:"id"`
-	WebhookID      string             `json:"webhook_id"`
-	TenantID       string             `json:"tenant_id"`
-	OwnerActorID   string             `json:"owner_actor_id"`
-	Adapter        string             `json:"adapter"`
-	EventType      string             `json:"event_type"`
-	SubjectKey     string             `json:"subject_key"`
-	DedupeKey      string             `json:"dedupe_key"`
-	Status         string             `json:"status"`
-	HttpStatus     int32              `json:"http_status"`
-	PayloadSummary []byte             `json:"payload_summary"`
-	ErrorCode      string             `json:"error_code"`
-	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+	ID               string             `json:"id"`
+	WebhookID        string             `json:"webhook_id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	Adapter          string             `json:"adapter"`
+	EventType        string             `json:"event_type"`
+	SubjectKey       string             `json:"subject_key"`
+	DedupeKey        string             `json:"dedupe_key"`
+	Status           string             `json:"status"`
+	HttpStatus       int32              `json:"http_status"`
+	PayloadSummary   []byte             `json:"payload_summary"`
+	ErrorCode        string             `json:"error_code"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+	SanitizedHeaders []byte             `json:"sanitized_headers"`
 }
 
 type WebhookEndpoint struct {

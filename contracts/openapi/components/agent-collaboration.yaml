@@ -2136,6 +2136,20 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional model or tier override requested when this Routine runs.
+        reasoning_effort_override:
+          $ref: "./routines.yaml#/components/schemas/RoutineReasoningEffort"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant Work Item linked to this Routine.
+        missed_run_grace_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Optional overdue grace window in minutes before a missed scheduled run is skipped.
+        runs_in_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           minLength: 1
@@ -2148,6 +2162,7 @@ components:
             - skipped_precheck
             - skipped_overlap
             - skipped_inactive
+            - skipped_missed_grace
             - skipped_closed
             - event_triggered
             - deadline_triggered
@@ -2216,6 +2231,20 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional model or tier override requested when this Routine fires.
+        reasoning_effort_override:
+          $ref: "./routines.yaml#/components/schemas/RoutineReasoningEffort"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant Work Item linked to this Routine.
+        missed_run_grace_minutes:
+          type: integer
+          minimum: 1
+          maximum: 10080
+          description: Optional overdue grace window in minutes before a missed scheduled run is skipped.
+        runs_in_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           minLength: 1
@@ -2275,6 +2304,33 @@ components:
           minLength: 1
           maxLength: 128
           description: Omit to keep, set to override the model/tier, or null to clear.
+        reasoning_effort_override:
+          type: string
+          nullable: true
+          enum: [low, medium, high, xhigh]
+          x-enum-varnames:
+            - AgentUpdateRoutineRequestReasoningEffortOverrideLow
+            - AgentUpdateRoutineRequestReasoningEffortOverrideMedium
+            - AgentUpdateRoutineRequestReasoningEffortOverrideHigh
+            - AgentUpdateRoutineRequestReasoningEffortOverrideXHigh
+          description: Omit to keep, set to override reasoning effort, or null to clear.
+        work_item_id:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          description: Omit to keep, set to link a same-Tenant Work Item, or null to clear.
+        missed_run_grace_minutes:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 10080
+          description: Omit to keep, set overdue grace window in minutes, or null to clear.
+        runs_in_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
+        results_to_mode:
+          $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
         precheck_command:
           type: string
           nullable: true
@@ -2397,6 +2453,8 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        reasoning_effort_override:
+          $ref: "./routines.yaml#/components/schemas/RoutineReasoningEffort"
         for_duration:
           type: string
           minLength: 2
@@ -2474,6 +2532,69 @@ components:
           description: >-
             Optional active General Agent actor ID owned by the same Sponsor. When set (and different
             from the calling Agent), reads the Routine from that Specialist Agent's Direct Room with the Sponsor.
+    AgentListRoutineRunsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - routine_id
+      properties:
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), lists runs for a Routine in that Specialist Agent's Direct Room with the Sponsor.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        cursor:
+          type: string
+          minLength: 1
+          maxLength: 512
+    AgentListRoutineRunsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - runs
+        - has_more
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "./routines.yaml#/components/schemas/RoutineRun"
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+    AgentCancelRoutineRunRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - invocation_id
+        - routine_id
+        - run_id
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), cancels a running execution in that Specialist Agent's Direct Room with the Sponsor.
+    AgentCancelRoutineRunResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - run
+      properties:
+        run:
+          $ref: "./routines.yaml#/components/schemas/RoutineRun"
     AgentRoutineCadenceOption:
       type: object
       additionalProperties: false

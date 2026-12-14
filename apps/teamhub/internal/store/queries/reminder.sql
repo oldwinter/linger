@@ -28,7 +28,9 @@ INSERT INTO room_reminders (
     cron_expression, model_override, precheck_command,
     wait_event_source, wait_event_key, wait_event_kinds,
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
-    tracking_item_id, tracking_purpose
+    tracking_item_id, tracking_purpose,
+    work_item_id, reasoning_effort_override, missed_run_grace_minutes,
+    runs_in_mode, results_to_mode
 ) VALUES (
     sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(created_by_actor_id),
     sqlc.arg(name), sqlc.arg(instruction), sqlc.narg(mention_actor_id), sqlc.narg(cadence_kind), sqlc.arg(timezone),
@@ -37,7 +39,10 @@ INSERT INTO room_reminders (
     sqlc.narg(wait_event_source), sqlc.narg(wait_event_key), sqlc.narg(wait_event_kinds)::text[],
     sqlc.arg(enabled), sqlc.narg(next_run_at), sqlc.narg(template_agent_actor_id),
     sqlc.narg(template_routine_key), sqlc.narg(trigger_spec)::jsonb,
-    sqlc.narg(tracking_item_id), sqlc.narg(tracking_purpose)
+    sqlc.narg(tracking_item_id), sqlc.narg(tracking_purpose),
+    sqlc.narg(work_item_id), sqlc.narg(reasoning_effort_override), sqlc.narg(missed_run_grace_minutes),
+    coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
+    coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room')
 )
 RETURNING *;
 
@@ -150,6 +155,11 @@ SET name=sqlc.arg(name),
     wait_event_source=sqlc.narg(wait_event_source),
     wait_event_key=sqlc.narg(wait_event_key),
     wait_event_kinds=sqlc.narg(wait_event_kinds)::text[],
+    work_item_id=sqlc.narg(work_item_id),
+    reasoning_effort_override=sqlc.narg(reasoning_effort_override),
+    missed_run_grace_minutes=sqlc.narg(missed_run_grace_minutes),
+    runs_in_mode=coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
+    results_to_mode=coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
     enabled=sqlc.arg(enabled),
     next_run_at=sqlc.narg(next_run_at),
     revision=revision+1,
@@ -369,7 +379,15 @@ WITH latest_wake AS (
 latest_message AS (
     SELECT m.id, m.created_at, m.mentioned_actor_ids
     FROM messages m
-    WHERE m.room_id=sqlc.arg(room_id)::text
+    WHERE (
+        m.room_id=sqlc.arg(room_id)::text
+        OR EXISTS (
+            SELECT 1
+            FROM rooms thread_room
+            WHERE thread_room.id=m.room_id
+              AND thread_room.parent_room_id=sqlc.arg(room_id)::text
+        )
+    )
       AND m.fired_routine_id=sqlc.arg(routine_id)::text
     ORDER BY m.created_at DESC, m.id DESC
     LIMIT 1
@@ -638,6 +656,8 @@ SET name = sqlc.arg(name)::text,
     run_at = sqlc.arg(run_at)::timestamptz,
     next_run_at = sqlc.arg(next_run_at)::timestamptz,
     model_override = sqlc.narg(model_override)::text,
+    reasoning_effort_override = sqlc.narg(reasoning_effort_override)::text,
+    work_item_id = sqlc.narg(work_item_id)::text,
     wait_event_kinds = sqlc.arg(wait_event_kinds)::text[],
     enabled = true,
     revision = revision + 1,
@@ -747,3 +767,210 @@ WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
   AND owner_actor.kind = 'human'
   AND lower(conn.provider) = 'github'
   AND conn.status = 'active';
+
+-- name: FinishMatchingOnceWaitReminder :one
+-- Atomically finishes an active once_wait Routine only when its tenant,
+-- cadence_kind, normalized wait_event_source, normalized wait_event_key,
+-- active Room, and owner membership predicates all still hold.
+UPDATE room_reminders
+SET enabled = false,
+    next_run_at = NULL,
+    last_fire_status = sqlc.arg(last_fire_status)::text,
+    last_fire_at = sqlc.arg(last_fire_at)::timestamptz,
+    last_fire_detail = sqlc.arg(last_fire_detail)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+  AND lower(wait_event_source) = sqlc.arg(wait_event_source)::text
+  AND lower(wait_event_key) = sqlc.arg(wait_event_key)::text
+  AND EXISTS (
+      SELECT 1
+      FROM rooms room
+      WHERE room.id = room_reminders.room_id
+        AND room.tenant_id = room_reminders.tenant_id
+        AND room.deleted_at IS NULL
+        AND room.archived_at IS NULL
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = room_reminders.room_id
+        AND member.tenant_id = room_reminders.tenant_id
+        AND member.actor_id = sqlc.arg(owner_actor_id)::text
+  )
+RETURNING *;
+
+-- name: ValidateReminderWorkItemInTenant :one
+-- Verifies a Work Item exists in tenant_id, is unarchived, and is accessible
+-- by caller_actor_id (same Tenant for Humans; same Work Item visibility rules
+-- as GetWorkItemForAgent for Agents) before linking a Routine to it.
+SELECT wi.id
+FROM work_items wi
+JOIN actors caller
+  ON caller.tenant_id = wi.tenant_id
+ AND caller.id = sqlc.arg(caller_actor_id)::text
+WHERE wi.id = sqlc.arg(work_item_id)::text
+  AND wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.archived_at IS NULL
+  AND (
+      caller.kind = 'human'
+      OR (
+          caller.kind = 'agent'
+          AND (
+              wi.created_by_actor_id = caller.id
+              OR EXISTS (
+                  SELECT 1 FROM work_item_assignments assignment
+                  WHERE assignment.work_item_id = wi.id
+                    AND assignment.actor_id = caller.id
+              )
+              OR EXISTS (
+                  SELECT 1 FROM work_item_description_references reference
+                  WHERE reference.work_item_id = wi.id
+                    AND reference.actor_id = caller.id
+              )
+              OR EXISTS (
+                  SELECT 1 FROM work_item_comment_references reference
+                  WHERE reference.work_item_id = wi.id
+                    AND reference.actor_id = caller.id
+              )
+              OR EXISTS (
+                  SELECT 1 FROM work_item_access_grants access_grant
+                  WHERE access_grant.work_item_id = wi.id
+                    AND access_grant.actor_id = caller.id
+              )
+          )
+      )
+  )
+FOR KEY SHARE OF wi;
+
+-- name: InsertRoutineRun :one
+INSERT INTO routine_runs (
+    id, tenant_id, room_id, routine_id, trigger_kind, status,
+    started_at, finished_at, summary, error_message,
+    trigger_payload_summary, run_session_id, message_id
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(room_id)::text,
+    sqlc.arg(routine_id)::text,
+    sqlc.arg(trigger_kind)::text,
+    sqlc.arg(status)::text,
+    sqlc.arg(started_at)::timestamptz,
+    sqlc.narg(finished_at)::timestamptz,
+    sqlc.arg(summary)::text,
+    sqlc.arg(error_message)::text,
+    sqlc.arg(trigger_payload_summary)::text,
+    sqlc.narg(run_session_id)::text,
+    sqlc.narg(message_id)::text
+)
+RETURNING *;
+
+-- name: ListRoutineRuns :many
+SELECT *
+FROM routine_runs
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND (
+    sqlc.narg(cursor_started_at)::timestamptz IS NULL
+    OR (started_at, id) < (sqlc.narg(cursor_started_at)::timestamptz, sqlc.narg(cursor_id)::text)
+  )
+ORDER BY started_at DESC, id DESC
+LIMIT sqlc.arg(list_limit)::int;
+
+-- name: GetRoutineRun :one
+SELECT *
+FROM routine_runs
+WHERE id = sqlc.arg(id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text;
+
+-- name: LockRoutineRunForUpdate :one
+SELECT *
+FROM routine_runs
+WHERE id = sqlc.arg(id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+FOR UPDATE;
+
+-- name: UpdateRoutineRunTerminal :one
+UPDATE routine_runs
+SET status = sqlc.arg(status)::text,
+    finished_at = sqlc.arg(finished_at)::timestamptz,
+    summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    error_message = CASE WHEN sqlc.arg(error_message)::text <> '' THEN sqlc.arg(error_message)::text ELSE error_message END,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+RETURNING *;
+
+-- name: AttachRoutineRunMessageID :exec
+UPDATE routine_runs
+SET message_id = sqlc.arg(message_id)::text,
+    updated_at = clock_timestamp()
+WHERE id = (
+    SELECT id
+    FROM routine_runs
+    WHERE routine_id = sqlc.arg(routine_id)::text
+      AND tenant_id = sqlc.arg(tenant_id)::text
+      AND status = 'running'
+      AND message_id IS NULL
+    ORDER BY started_at DESC, id DESC
+    LIMIT 1
+);
+
+-- name: GetRoutineRunActiveLocalRun :one
+-- Finds the underlying agent_local_runs record (if any) associated with a
+-- running routine_runs row via run_session_id or message_id.
+SELECT run.run_id,
+       run.context_key,
+       run.status,
+       ctx.agent_management_id,
+       coalesce(ctx.room_id, '')::text AS context_room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx
+  ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+  AND (
+    (sqlc.narg(run_session_id)::text IS NOT NULL AND run.run_id = sqlc.narg(run_session_id)::text)
+    OR (
+      sqlc.narg(message_id)::text IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM agent_local_run_inputs rel
+        JOIN agent_runtime_inputs inp
+          ON inp.context_key = rel.context_key
+         AND inp.input_id = rel.input_id
+        WHERE rel.run_id = run.run_id
+          AND (
+            inp.source_message_id = sqlc.narg(message_id)::text
+            OR (
+              jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+              AND (inp.payload->'invocationMessageIds') ? sqlc.narg(message_id)::text
+            )
+          )
+      )
+    )
+  )
+ORDER BY run.created_at DESC, run.run_id DESC
+LIMIT 1;
+
+-- name: ListActiveAutomationsForWorkItems :many
+SELECT rr.id, rr.work_item_id, rr.room_id, rr.name, rr.cadence_kind,
+       rr.enabled, rr.next_run_at, rr.last_fire_status
+FROM room_reminders rr
+JOIN rooms room
+  ON room.id = rr.room_id
+ AND room.tenant_id = rr.tenant_id
+ AND room.deleted_at IS NULL
+WHERE rr.tenant_id = sqlc.arg(tenant_id)::text
+  AND rr.enabled = true
+  AND rr.work_item_id = ANY(sqlc.arg(work_item_ids)::text[])
+ORDER BY rr.created_at DESC, rr.id DESC;

@@ -229,6 +229,30 @@ const modelOverrideSchema = z
   .regex(/^\S+$/u, "model_override must not contain whitespace.")
   .describe("Optional model or tier override used when this Routine fires.");
 
+const reasoningEffortSchema = z
+  .enum(["low", "medium", "high", "xhigh"])
+  .describe("Optional reasoning effort override used when this Routine fires.");
+
+const missedRunGraceMinutesSchema = z
+  .number()
+  .int()
+  .min(1, "missed_run_grace_minutes must be at least 1 minute.")
+  .max(
+    10_080,
+    "missed_run_grace_minutes must be at most 10080 minutes (7 days).",
+  )
+  .describe(
+    "Optional overdue grace window in minutes before a missed scheduled run is skipped.",
+  );
+
+const runsInModeSchema = z
+  .enum(["room", "new_thread", "fresh_session"])
+  .describe("Execution context mode for this Routine.");
+
+const resultsToModeSchema = z
+  .enum(["room", "thread", "none"])
+  .describe("Result delivery mode for this Routine.");
+
 const precheckCommandSchema = z
   .string()
   .min(1)
@@ -247,6 +271,7 @@ const lastFireStatusSchema = z
     "skipped_precheck",
     "skipped_overlap",
     "skipped_inactive",
+    "skipped_missed_grace",
     "skipped_closed",
     "event_triggered",
     "deadline_triggered",
@@ -350,6 +375,13 @@ export const routineSchema = z
         "Present instead of schedule on an app listener. It can only be paused and enabled, and goes away when the Human revokes your access to the app.",
       ),
     model_override: modelOverrideSchema.optional(),
+    reasoning_effort_override: reasoningEffortSchema.optional(),
+    work_item_id: teamHubIdSchema
+      .optional()
+      .describe("Optional same-Tenant Work Item linked to this Routine."),
+    missed_run_grace_minutes: missedRunGraceMinutesSchema.optional(),
+    runs_in_mode: runsInModeSchema.optional(),
+    results_to_mode: resultsToModeSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
     last_fire_status: lastFireStatusSchema.optional(),
     last_fire_at: z
@@ -404,6 +436,13 @@ export const createRoutineInputSchema = z
         "Optional active General Agent Actor ID owned by your Sponsor; provisions the Routine in that Agent's Direct Room mentioning it.",
       ),
     model_override: modelOverrideSchema.optional(),
+    reasoning_effort_override: reasoningEffortSchema.optional(),
+    work_item_id: teamHubIdSchema
+      .optional()
+      .describe("Optional same-Tenant Work Item linked to this Routine."),
+    missed_run_grace_minutes: missedRunGraceMinutesSchema.optional(),
+    runs_in_mode: runsInModeSchema.optional(),
+    results_to_mode: resultsToModeSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
     tracking_item_id: z
       .string()
@@ -473,6 +512,33 @@ export const updateRoutineInputSchema = z
       .describe(
         "Omit to keep, set to override the model/tier, or null to clear.",
       ),
+    reasoning_effort_override: z
+      .union([
+        reasoningEffortSchema,
+        z.null().describe("Clear the reasoning effort override."),
+      ])
+      .optional()
+      .describe(
+        "Omit to keep, set to override reasoning effort, or null to clear.",
+      ),
+    work_item_id: z
+      .union([
+        teamHubIdSchema,
+        z.null().describe("Clear the linked Work Item."),
+      ])
+      .optional()
+      .describe("Omit to keep, set to link a Work Item, or null to clear."),
+    missed_run_grace_minutes: z
+      .union([
+        missedRunGraceMinutesSchema,
+        z.null().describe("Clear the missed-run grace window."),
+      ])
+      .optional()
+      .describe(
+        "Omit to keep, set overdue grace minutes (1-10080), or null to clear.",
+      ),
+    runs_in_mode: runsInModeSchema.optional(),
+    results_to_mode: resultsToModeSchema.optional(),
     precheck_command: z
       .union([
         precheckCommandSchema,
@@ -494,6 +560,11 @@ export const updateRoutineInputSchema = z
         input.mention_actor_id,
         input.schedule,
         input.model_override,
+        input.reasoning_effort_override,
+        input.work_item_id,
+        input.missed_run_grace_minutes,
+        input.runs_in_mode,
+        input.results_to_mode,
         input.precheck_command,
         input.enabled,
       ].some((value) => value !== undefined),

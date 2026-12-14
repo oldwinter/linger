@@ -573,6 +573,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/agents/{agentId}/memory:tidy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an immediate working-memory Ops-Diff consolidation pass for one Agent */
+    post: operations["tidyAgentMemoryInternal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/agent-runs/{runId}/cancel": {
     parameters: {
       query?: never;
@@ -2065,6 +2084,12 @@ export interface components {
       gh_digest_included?: boolean;
       detail?: string;
       duration_ms: number;
+    };
+    AgentMemoryTidyResponse: {
+      /** @enum {string} */
+      status: "started" | "already_running" | "rate_limited" | "noop";
+      message: string;
+      retry_after_seconds?: number;
     };
     /**
      * @description Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -5150,6 +5175,40 @@ export interface operations {
         content?: never;
       };
       401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  tidyAgentMemoryInternal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Consolidation trigger outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryTidyResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Consolidation cooldown is active for this Agent. */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryTidyResponse"];
+        };
+      };
       503: components["responses"]["ServiceUnavailable"];
     };
   };

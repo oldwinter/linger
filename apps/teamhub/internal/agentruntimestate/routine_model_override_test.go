@@ -102,3 +102,68 @@ func TestSelectUnanimousRoutineModelOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectUnanimousRoutineOverrides(t *testing.T) {
+	t.Parallel()
+
+	t.Run("propagates_effort_fresh_session_and_silent_mode", func(t *testing.T) {
+		t.Parallel()
+		got := selectUnanimousRoutineOverrides(
+			[]string{"msg_1"},
+			[]store.ListMessagesRoutineModelOverridesRow{
+				{
+					MessageID:               "msg_1",
+					FiredRoutineID:          "rem_1",
+					ModelOverride:           "gpt-5.4-mini",
+					ReasoningEffortOverride: "high",
+					RunsInMode:              "fresh_session",
+					ResultsToMode:           "none",
+				},
+			},
+		)
+		if got.ModelOverride != "gpt-5.4-mini" {
+			t.Fatalf("ModelOverride = %q, want gpt-5.4-mini", got.ModelOverride)
+		}
+		if got.ReasoningEffortOverride != "high" {
+			t.Fatalf("ReasoningEffortOverride = %q, want high", got.ReasoningEffortOverride)
+		}
+		if !got.FreshSession {
+			t.Fatalf("FreshSession = false, want true")
+		}
+		if got.ResultsToMode != "none" {
+			t.Fatalf("ResultsToMode = %q, want none", got.ResultsToMode)
+		}
+	})
+
+	t.Run("conflicting_effort_or_modes_fall_back_safely", func(t *testing.T) {
+		t.Parallel()
+		got := selectUnanimousRoutineOverrides(
+			[]string{"msg_1", "msg_2"},
+			[]store.ListMessagesRoutineModelOverridesRow{
+				{
+					MessageID:               "msg_1",
+					FiredRoutineID:          "rem_1",
+					ReasoningEffortOverride: "high",
+					RunsInMode:              "fresh_session",
+					ResultsToMode:           "none",
+				},
+				{
+					MessageID:               "msg_2",
+					FiredRoutineID:          "rem_2",
+					ReasoningEffortOverride: "low",
+					RunsInMode:              "room",
+					ResultsToMode:           "room",
+				},
+			},
+		)
+		if got.ReasoningEffortOverride != "" {
+			t.Fatalf("conflicting effort should clear, got %q", got.ReasoningEffortOverride)
+		}
+		if got.FreshSession {
+			t.Fatalf("mixed runs_in_mode must not set FreshSession")
+		}
+		if got.ResultsToMode != "" {
+			t.Fatalf("conflicting results_to_mode should fall back to default, got %q", got.ResultsToMode)
+		}
+	})
+}

@@ -53,6 +53,8 @@ paths:
     $ref: "../paths/agent-cli-capabilities.yaml#/knowledgeRead"
   /api/agent/v1/memory/forget:
     $ref: "../paths/agent-memory-forget.yaml#/forget"
+  /api/agent/v1/memory/tidy:
+    $ref: "../paths/agent-memory-forget.yaml#/tidy"
   /api/agent/v1/personal-profile/query:
     $ref: "../paths/agent-personal-profile.yaml#/personalProfileQuery"
   /api/agent/v1/personal-profile/builds:
@@ -940,6 +942,74 @@ paths:
             application/json:
               schema:
                 $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentRoutineResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/routines/runs/query:
+    post:
+      tags: [Agent Business API]
+      operationId: listAgentRoutineRuns
+      summary: List execution history runs for a Routine in the current room or a target Agent's Direct Room
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentListRoutineRunsRequest"
+      responses:
+        "200":
+          description: Routine execution runs, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentListRoutineRunsResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/routines/runs/cancel:
+    post:
+      tags: [Agent Business API]
+      operationId: cancelAgentRoutineRun
+      summary: Cancel an in-progress execution run of a Routine
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentCancelRoutineRunRequest"
+      responses:
+        "200":
+          description: The canceled Routine run.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentCancelRoutineRunResponse"
         "400":
           $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
         "401":

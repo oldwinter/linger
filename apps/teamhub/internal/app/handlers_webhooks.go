@@ -445,6 +445,9 @@ func (a *App) checkAgentWebhookWithRunner(c *gin.Context, auth webhook.Authority
 	checkInput := webhook.CheckInput{
 		Limit: request.Limit,
 	}
+	if request.SampleHeaders != nil {
+		checkInput.SampleHeaders = *request.SampleHeaders
+	}
 	if request.Filters != nil {
 		filters := agentWebhookFiltersToDomain(*request.Filters)
 		checkInput.Filters = &filters
@@ -673,6 +676,9 @@ func publicWebhookFiltersToDomain(filters httpapi.WebhookFilters) webhook.Filter
 	if filters.SubjectFrom != nil {
 		out.SubjectFrom = *filters.SubjectFrom
 	}
+	if filters.Contains != nil {
+		out.Contains = *filters.Contains
+	}
 	if filters.Pick != nil {
 		out.Pick = append([]string(nil), (*filters.Pick)...)
 	}
@@ -697,6 +703,9 @@ func agentWebhookFiltersToDomain(filters teamhubapi.WebhookFilters) webhook.Filt
 	out := webhook.FilterConfig{}
 	if filters.SubjectFrom != nil {
 		out.SubjectFrom = *filters.SubjectFrom
+	}
+	if filters.Contains != nil {
+		out.Contains = *filters.Contains
 	}
 	if filters.Pick != nil {
 		out.Pick = append([]string(nil), (*filters.Pick)...)
@@ -881,6 +890,10 @@ func publicWebhookFiltersModel(filters webhook.FilterConfig) httpapi.WebhookFilt
 		subject := filters.SubjectFrom
 		out.SubjectFrom = &subject
 	}
+	if filters.Contains != "" {
+		contains := filters.Contains
+		out.Contains = &contains
+	}
 	if len(filters.Pick) > 0 {
 		pick := append([]string(nil), filters.Pick...)
 		out.Pick = &pick
@@ -909,6 +922,10 @@ func agentWebhookFiltersModel(filters webhook.FilterConfig) teamhubapi.WebhookFi
 	if filters.SubjectFrom != "" {
 		subject := filters.SubjectFrom
 		out.SubjectFrom = &subject
+	}
+	if filters.Contains != "" {
+		contains := filters.Contains
+		out.Contains = &contains
 	}
 	if len(filters.Pick) > 0 {
 		pick := append([]string(nil), filters.Pick...)
@@ -959,6 +976,12 @@ func publicWebhookDeliveryModel(d webhook.Delivery) httpapi.WebhookDelivery {
 		errorCode := d.ErrorCode
 		model.ErrorCode = &errorCode
 	}
+	if len(d.SanitizedHeaders) > 0 {
+		headers := webhook.SanitizeWebhookHeaderMap(d.SanitizedHeaders)
+		if len(headers) > 0 {
+			model.SanitizedHeaders = &headers
+		}
+	}
 	return model
 }
 
@@ -976,6 +999,16 @@ func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string, subjec
 		HttpStatus:     d.HTTPStatus,
 		PayloadSummary: summary,
 		ReceivedAt:     d.ReceivedAt,
+	}
+	if len(d.SanitizedHeaders) > 0 {
+		headers := webhook.SanitizeWebhookHeaderMap(d.SanitizedHeaders)
+		redactedHeaders := make(map[string]string, len(headers))
+		for k, v := range headers {
+			redactedHeaders[k] = webhook.RedactSensitiveToken(v, realHookID)
+		}
+		if len(redactedHeaders) > 0 {
+			model.SanitizedHeaders = &redactedHeaders
+		}
 	}
 	if d.EventType != "" {
 		eventType := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.EventType), realHookID)

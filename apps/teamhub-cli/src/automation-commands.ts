@@ -1,4 +1,5 @@
-import { teamHubData } from "./http-client.js";
+import { agentOperationInvocationId } from "./business-routes.js";
+import { operationHeaders, teamHubData } from "./http-client.js";
 import type {
   CommandArguments,
   CommandDefinition,
@@ -69,13 +70,68 @@ const scheduleFlags = [
   "--in",
   "--cron",
   "--wait-source",
+  "--wait-run",
   "--timezone",
   "--weekday",
   "--wait-key",
   "--wait-kind",
+  "--wait-conclusion",
   "--by",
   "--for",
 ];
+
+const REASONING_EFFORT_VALUES = ["low", "medium", "high", "xhigh"] as const;
+const RUNS_IN_MODE_VALUES = ["room", "new_thread", "fresh_session"] as const;
+const RESULTS_TO_MODE_VALUES = ["room", "thread", "none"] as const;
+const WORKFLOW_CONCLUSION_VALUES = [
+  "failure",
+  "success",
+  "cancelled",
+  "timed_out",
+] as const;
+
+export function normalizeGitHubWorkflowRunKey(
+  raw: string,
+  flagName = "--wait-run",
+): string {
+  const trimmed = raw.trim();
+  const urlMatch =
+    /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})\/actions\/runs\/([1-9]\d*)(?:[/?#].*)?$/iu.exec(
+      trimmed,
+    );
+  if (urlMatch) {
+    return `${urlMatch[1]!.toLowerCase()}/${urlMatch[2]!.toLowerCase()}#run:${urlMatch[3]!}`;
+  }
+  const shortMatch =
+    /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})#run:([1-9]\d*)$/iu.exec(
+      trimmed,
+    );
+  if (shortMatch) {
+    return `${shortMatch[1]!.toLowerCase()}/${shortMatch[2]!.toLowerCase()}#run:${shortMatch[3]!}`;
+  }
+  throw invalidFlag(
+    flagName,
+    "invalid_format",
+    `expected https://github.com/<owner>/<repo>/actions/runs/<runId> or <owner>/<repo>#run:<runId>; got ${echo(raw)}.`,
+  );
+}
+
+function parseEnumFlag<T extends string>(
+  raw: string | undefined,
+  flagName: string,
+  allowed: readonly T[],
+): T | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!(allowed as readonly string[]).includes(normalized)) {
+    throw invalidFlag(
+      flagName,
+      "invalid_value",
+      `expected one of ${allowed.join(", ")}; got ${echo(raw)}.`,
+    );
+  }
+  return normalized as T;
+}
 
 const triggerOptionsOutputSchema = {
   type: "object",
@@ -263,12 +319,15 @@ export function createAutomationCommandDefinitions(
       inDuration = option(args, "--in"),
       cron = option(args, "--cron"),
       waitSource = option(args, "--wait-source"),
+      waitRun = option(args, "--wait-run"),
       waitKey = option(args, "--wait-key"),
       waitKinds = values(args, "--wait-kind"),
+      waitConclusion = option(args, "--wait-conclusion"),
       by = option(args, "--by"),
       forDuration = option(args, "--for"),
       timezone = option(args, "--timezone"),
       weekdays = values(args, "--weekday");
+    const primaryWait = waitSource !== undefined || waitRun !== undefined;
     const simple = [
       daily,
       weekly,
@@ -277,7 +336,7 @@ export function createAutomationCommandDefinitions(
       at,
       inDuration,
       cron,
-      waitSource,
+      primaryWait ? "wait" : undefined,
     ].filter((value) => value !== undefined).length;
     if (jsonProvided) {
       if (
@@ -286,6 +345,7 @@ export function createAutomationCommandDefinitions(
         weekdays.length ||
         waitKey !== undefined ||
         waitKinds.length ||
+        waitConclusion !== undefined ||
         by !== undefined ||
         forDuration !== undefined
       )
@@ -301,30 +361,63 @@ export function createAutomationCommandDefinitions(
       return jsonSource(args, reader, "--schedule", "--schedule-file");
     }
     if (!simple)
-      throw missingFlag([...scheduleFlags.slice(0, 8), "--schedule"]);
+      throw missingFlag([...scheduleFlags.slice(0, 9), "--schedule"]);
     if (simple > 1)
       throw conflictingFlags(
         scheduleFlags
-          .slice(0, 8)
+          .slice(0, 9)
           .filter((name) => option(args, name) !== undefined),
       );
     const hasWaitExtras =
       waitKey !== undefined ||
       waitKinds.length > 0 ||
+      waitConclusion !== undefined ||
       by !== undefined ||
       forDuration !== undefined;
-    if (waitSource !== undefined) {
+    if (primaryWait) {
       if (weekdays.length)
-        throw conflictingFlags(["--wait-source", "--weekday"]);
-      const source = waitSource.trim().toLowerCase();
+        throw conflictingFlags([
+          waitRun !== undefined ? "--wait-run" : "--wait-source",
+          "--weekday",
+        ]);
+      const source =
+        waitSource !== undefined ? waitSource.trim().toLowerCase() : "github";
       if (!["github", "linear", "webhook"].includes(source))
         throw invalidFlag(
           "--wait-source",
           "invalid_value",
           `expected github, linear, or webhook; got ${echo(waitSource)}.`,
         );
-      const key = waitKey?.trim();
-      if (!key) throw missingFlag(["--wait-key"]);
+      if (waitRun !== undefined && source !== "github") {
+        throw conflictingFlags(["--wait-source", "--wait-run"]);
+      }
+      if (waitRun !== undefined && waitKey !== undefined) {
+        throw conflictingFlags(["--wait-run", "--wait-key"]);
+      }
+      const key =
+        waitRun !== undefined
+          ? normalizeGitHubWorkflowRunKey(waitRun, "--wait-run")
+          : waitKey?.trim();
+      if (!key) throw missingFlag(["--wait-key", "--wait-run"]);
+      const normalizedKey =
+        source === "github" &&
+        /github\.com\/.+\/actions\/runs\/|#run:/iu.test(key)
+          ? normalizeGitHubWorkflowRunKey(key, "--wait-key")
+          : key;
+      const conclusion = parseEnumFlag(
+        waitConclusion,
+        "--wait-conclusion",
+        WORKFLOW_CONCLUSION_VALUES,
+      );
+      if (conclusion !== undefined && source !== "github") {
+        throw conflictingFlags(["--wait-source", "--wait-conclusion"]);
+      }
+      const kinds = [...waitKinds];
+      if (conclusion !== undefined) {
+        kinds.push(`workflow_finished:${conclusion}`);
+      } else if (waitRun !== undefined && kinds.length === 0) {
+        kinds.push("workflow_finished");
+      }
       if (by !== undefined && forDuration !== undefined)
         throw conflictingFlags(["--by", "--for"]);
       let runAt: string | undefined;
@@ -342,8 +435,8 @@ export function createAutomationCommandDefinitions(
       return {
         kind: "once_wait",
         wait_event_source: source,
-        wait_event_key: key,
-        ...(waitKinds.length ? { wait_event_kinds: [...waitKinds] } : {}),
+        wait_event_key: normalizedKey,
+        ...(kinds.length ? { wait_event_kinds: kinds } : {}),
         ...optional("run_at", runAt),
         ...optional("timezone", timezone),
       };
@@ -438,7 +531,9 @@ export function createAutomationCommandDefinitions(
         "--in",
         "--cron",
         "--wait-source",
+        "--wait-run",
         "--wait-key",
+        "--wait-conclusion",
         "--by",
         "--for",
         "--timezone",
@@ -770,11 +865,17 @@ export function createAutomationCommandDefinitions(
                   "External event source for once_wait: github, linear, or webhook.",
                 ),
                 "--wait-key": flag(
-                  "Normalized subject key for once_wait (for example owner/repo#42 or eng-123).",
+                  "Normalized subject key for once_wait (for example owner/repo#42, owner/repo#run:<id>, or eng-123).",
+                ),
+                "--wait-run": flag(
+                  "GitHub Actions run URL (https://github.com/owner/repo/actions/runs/<id>) or owner/repo#run:<id>; implies --wait-source github and workflow_finished.",
                 ),
                 "--wait-kind": flag(
                   "Event kind filter for once_wait; repeat for multiple kinds.",
                   true,
+                ),
+                "--wait-conclusion": flag(
+                  "Optional GitHub Actions workflow_finished conclusion filter: failure, success, cancelled, or timed_out.",
                 ),
                 "--by": flag(
                   "Optional deadline in RFC 3339 with offset for once_wait (mutually exclusive with --for; omit both for the backend default 30d TTL).",
@@ -782,8 +883,23 @@ export function createAutomationCommandDefinitions(
                 "--for": flag(
                   "Optional relative fallback deadline for once_wait (e.g. 2h, 7d; mutually exclusive with --by; omit both for the backend default 30d TTL).",
                 ),
+                "--work-item": flag(
+                  `Optional same-Tenant Work Item ID linked to this ${noun} (first-class FK).`,
+                ),
                 "--model": flag(
                   `Optional model or tier override when this ${noun} fires.`,
+                ),
+                "--effort": flag(
+                  `Optional reasoning effort override when this ${noun} fires (low, medium, high, or xhigh).`,
+                ),
+                "--missed-run-grace": flag(
+                  "Optional overdue grace window in minutes (1-10080); older missed runs are skipped instead of caught up.",
+                ),
+                "--runs-in": flag(
+                  "Execution context mode: room (default), new_thread, or fresh_session.",
+                ),
+                "--results-to": flag(
+                  "Result delivery mode: room (default), thread, or none (silent).",
                 ),
                 "--precheck": flag(
                   "Optional single-line precheck command; non-zero exit skips waking an Agent (requires permission review).",
@@ -820,7 +936,41 @@ export function createAutomationCommandDefinitions(
                     "target_agent_id",
                     option(args, "--target-agent-id"),
                   ),
+                  ...optional("work_item_id", option(args, "--work-item")),
                   ...optional("model_override", option(args, "--model")),
+                  ...optional(
+                    "reasoning_effort_override",
+                    parseEnumFlag(
+                      option(args, "--effort"),
+                      "--effort",
+                      REASONING_EFFORT_VALUES,
+                    ),
+                  ),
+                  ...optional(
+                    "missed_run_grace_minutes",
+                    integer(
+                      option(args, "--missed-run-grace"),
+                      "--missed-run-grace",
+                      1,
+                      10_080,
+                    ),
+                  ),
+                  ...optional(
+                    "runs_in_mode",
+                    parseEnumFlag(
+                      option(args, "--runs-in"),
+                      "--runs-in",
+                      RUNS_IN_MODE_VALUES,
+                    ),
+                  ),
+                  ...optional(
+                    "results_to_mode",
+                    parseEnumFlag(
+                      option(args, "--results-to"),
+                      "--results-to",
+                      RESULTS_TO_MODE_VALUES,
+                    ),
+                  ),
                   ...optional("precheck_command", option(args, "--precheck")),
                   ...optional(
                     "tracking_item_id",
@@ -930,9 +1080,15 @@ export function createAutomationCommandDefinitions(
           "External event source for once_wait: github, linear, or webhook.",
         ),
         "--wait-key": flag("Normalized subject key for once_wait."),
+        "--wait-run": flag(
+          "GitHub Actions run URL or owner/repo#run:<id>; implies --wait-source github and workflow_finished.",
+        ),
         "--wait-kind": flag(
           "Event kind filter for once_wait; repeat for multiple kinds.",
           true,
+        ),
+        "--wait-conclusion": flag(
+          "Optional GitHub Actions workflow_finished conclusion filter: failure, success, cancelled, or timed_out.",
         ),
         "--by": flag(
           "Optional deadline in RFC 3339 with offset for once_wait (mutually exclusive with --for; omit both for the backend default 30d TTL).",
@@ -940,11 +1096,36 @@ export function createAutomationCommandDefinitions(
         "--for": flag(
           "Optional relative fallback deadline for once_wait (e.g. 2h, 7d; mutually exclusive with --by).",
         ),
+        "--work-item": flag(`Link this ${noun} to a same-Tenant Work Item ID.`),
+        "--no-work-item": {
+          description: "Clear the linked Work Item.",
+          boolean: true,
+        },
         "--model": flag(`Set model or tier override for this ${noun}.`),
         "--no-model": {
           description: "Clear the model override.",
           boolean: true,
         },
+        "--effort": flag(
+          `Set reasoning effort override for this ${noun} (low, medium, high, or xhigh).`,
+        ),
+        "--no-effort": {
+          description: "Clear the reasoning effort override.",
+          boolean: true,
+        },
+        "--missed-run-grace": flag(
+          "Set overdue grace window in minutes (1-10080).",
+        ),
+        "--no-missed-run-grace": {
+          description: "Clear the missed-run grace window.",
+          boolean: true,
+        },
+        "--runs-in": flag(
+          "Set execution context mode: room, new_thread, or fresh_session.",
+        ),
+        "--results-to": flag(
+          "Set result delivery mode: room, thread, or none.",
+        ),
         "--precheck": flag(
           `Set single-line precheck command for this ${noun} (requires permission review).`,
         ),
@@ -986,6 +1167,40 @@ export function createAutomationCommandDefinitions(
           clearModel = option(args, "--no-model") !== undefined;
         if (model !== undefined && clearModel)
           throw conflictingFlags(["--model", "--no-model"]);
+        const workItem = option(args, "--work-item"),
+          clearWorkItem = option(args, "--no-work-item") !== undefined;
+        if (workItem !== undefined && clearWorkItem)
+          throw conflictingFlags(["--work-item", "--no-work-item"]);
+        const effort = parseEnumFlag(
+            option(args, "--effort"),
+            "--effort",
+            REASONING_EFFORT_VALUES,
+          ),
+          clearEffort = option(args, "--no-effort") !== undefined;
+        if (effort !== undefined && clearEffort)
+          throw conflictingFlags(["--effort", "--no-effort"]);
+        const graceMinutes = integer(
+            option(args, "--missed-run-grace"),
+            "--missed-run-grace",
+            1,
+            10_080,
+          ),
+          clearGrace = option(args, "--no-missed-run-grace") !== undefined;
+        if (graceMinutes !== undefined && clearGrace)
+          throw conflictingFlags([
+            "--missed-run-grace",
+            "--no-missed-run-grace",
+          ]);
+        const runsInMode = parseEnumFlag(
+          option(args, "--runs-in"),
+          "--runs-in",
+          RUNS_IN_MODE_VALUES,
+        );
+        const resultsToMode = parseEnumFlag(
+          option(args, "--results-to"),
+          "--results-to",
+          RESULTS_TO_MODE_VALUES,
+        );
         const precheck = option(args, "--precheck"),
           clearPrecheck = option(args, "--no-precheck") !== undefined;
         if (precheck !== undefined && clearPrecheck)
@@ -1000,9 +1215,20 @@ export function createAutomationCommandDefinitions(
           ...(clearMention
             ? { mention_actor_id: null }
             : optional("mention_actor_id", mention)),
+          ...(clearWorkItem
+            ? { work_item_id: null }
+            : optional("work_item_id", workItem)),
           ...(clearModel
             ? { model_override: null }
             : optional("model_override", model)),
+          ...(clearEffort
+            ? { reasoning_effort_override: null }
+            : optional("reasoning_effort_override", effort)),
+          ...(clearGrace
+            ? { missed_run_grace_minutes: null }
+            : optional("missed_run_grace_minutes", graceMinutes)),
+          ...optional("runs_in_mode", runsInMode),
+          ...optional("results_to_mode", resultsToMode),
           ...(clearPrecheck
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),
@@ -1010,7 +1236,7 @@ export function createAutomationCommandDefinitions(
         };
         if (Object.keys(patch).length === 0)
           throw invalidInput(
-            "Provide --name, --content, a schedule flag, a mention flag, --model, --precheck, --on or --off.",
+            "Provide --name, --content, a schedule flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --on or --off.",
             [
               inputIssue(
                 "input",
@@ -1074,7 +1300,222 @@ export function createAutomationCommandDefinitions(
       },
     );
 
-    return [triggerOptionsCmd, ...basicActions, showCmd, updateCmd];
+    const runsCmd: CommandDefinition = {
+      command: [group, "runs"],
+      toolName: "list_routine_runs",
+      tier: "A",
+      readOnly: true,
+      schema: true,
+      operationId: false,
+      compatibilityAlias: isAlias,
+      discoveryTags: isAlias
+        ? ["routine", "runs", "history"]
+        : [
+            "automation",
+            "runs",
+            "history",
+            "executions",
+            "logs",
+            "status",
+            "routine",
+          ],
+      discoveryAliases: isAlias
+        ? ["routine runs", "routine history"]
+        : ["automation runs", "automation history", "execution history"],
+      description: `${aliasPrefix}List execution history runs for one ${noun}, newest first.`,
+      usage: [
+        `teamhub ${group} runs <${group}-id> [--limit 1-100] [--cursor <cursor>] [--target-agent-id <actor-id>]`,
+      ],
+      arguments: [`<${group}-id>  ${noun} ID from teamhub ${group} list.`],
+      options: {
+        "--limit": flag("Maximum runs to return (1-100, default 25)."),
+        "--cursor": flag("Pagination cursor from a previous runs query."),
+        "--target-agent-id": flag(
+          `Optional active General Agent Actor ID owned by your Sponsor; reads runs from that Agent's Direct Room.`,
+        ),
+      },
+      defaultTarget: "room-or-task",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["routine_id"],
+        properties: {
+          routine_id: { type: "string", minLength: 1, maxLength: 64 },
+          limit: { type: "integer", minimum: 1, maximum: 100 },
+          cursor: { type: "string", minLength: 1, maxLength: 512 },
+          target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+        },
+      },
+      outputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["runs", "has_more"],
+        properties: {
+          runs: { type: "array", items: { type: "object" } },
+          has_more: { type: "boolean" },
+          next_cursor: { type: "string" },
+        },
+      },
+      normalize: async (args) => {
+        assertPositionals(args, 1);
+        const routineId = args.positionals[0]!.trim();
+        if (!routineId) {
+          throw invalidFlag(
+            `<${group}-id>`,
+            "invalid_value",
+            "must not be empty.",
+          );
+        }
+        return {
+          input: {
+            routine_id: routineId,
+            ...optional(
+              "limit",
+              integer(option(args, "--limit"), "--limit", 1, 100),
+            ),
+            ...optional("cursor", option(args, "--cursor")),
+            ...optional("target_agent_id", option(args, "--target-agent-id")),
+          },
+        };
+      },
+      execute: async (input, context) =>
+        await teamHubData(
+          context.client.api.POST("/api/agent/v1/routines/runs/query", {
+            body: input as never,
+          }),
+        ),
+      render: (result) => {
+        const runs = (result.runs as Json[] | undefined) ?? [];
+        if (!runs.length) return `No execution runs recorded.`;
+        const lines = [
+          `${runs.length} run${runs.length === 1 ? "" : "s"}`,
+          "",
+          "RUN ID  STATUS  TRIGGER  STARTED AT  DETAIL",
+          ...runs.map((run) => {
+            const detail =
+              typeof run.error_message === "string" && run.error_message
+                ? `error: ${singleLineText(run.error_message)}`
+                : typeof run.summary === "string" && run.summary
+                  ? singleLineText(run.summary)
+                  : typeof run.trigger_payload_summary === "string" &&
+                      run.trigger_payload_summary
+                    ? singleLineText(run.trigger_payload_summary)
+                    : "—";
+            return [
+              singleLineText(run.id),
+              singleLineText(run.status),
+              singleLineText(run.trigger_kind),
+              singleLineText(run.started_at),
+              detail,
+            ].join("  ");
+          }),
+        ];
+        if (result.has_more && typeof result.next_cursor === "string") {
+          lines.push("", `Next cursor: ${result.next_cursor}`);
+        }
+        return lines.join("\n");
+      },
+    };
+
+    const cancelRunCmd: CommandDefinition = {
+      command: [group, "cancel-run"],
+      toolName: "cancel_routine_run",
+      tier: "B",
+      readOnly: false,
+      schema: true,
+      operationId: true,
+      compatibilityAlias: isAlias,
+      unavailableInTask: `${group} cancel-run is unavailable inside a Task context; ask the coordinator Room Meta instead.`,
+      discoveryTags: isAlias
+        ? ["routine", "cancel-run", "cancel", "stop"]
+        : [
+            "automation",
+            "cancel-run",
+            "cancel",
+            "stop",
+            "abort",
+            "run",
+            "routine",
+          ],
+      discoveryAliases: isAlias
+        ? ["cancel routine run"]
+        : ["cancel automation run", "stop automation run"],
+      description: `${aliasPrefix}Cancel a currently running execution of one ${noun}.`,
+      usage: [
+        `teamhub ${group} cancel-run <${group}-id> --run <run-id> [--target-agent-id <actor-id>]`,
+      ],
+      arguments: [`<${group}-id>  ${noun} ID from teamhub ${group} list.`],
+      options: {
+        "--run": flag("Running execution ID (rrun_...) from runs."),
+        "--target-agent-id": flag(
+          `Optional active General Agent Actor ID owned by your Sponsor; targets runs in that Agent's Direct Room.`,
+        ),
+      },
+      defaultTarget: "room",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["routine_id", "run_id"],
+        properties: {
+          routine_id: { type: "string", minLength: 1, maxLength: 64 },
+          run_id: { type: "string", minLength: 1, maxLength: 64 },
+          target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+        },
+      },
+      outputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["run"],
+        properties: {
+          run: { type: "object" },
+        },
+      },
+      normalize: async (args) => {
+        assertPositionals(args, 1);
+        const routineId = args.positionals[0]!.trim();
+        if (!routineId) {
+          throw invalidFlag(
+            `<${group}-id>`,
+            "invalid_value",
+            "must not be empty.",
+          );
+        }
+        const runId = requiredOption(args, "--run").trim();
+        if (!runId) {
+          throw invalidFlag("--run", "invalid_value", "must not be empty.");
+        }
+        return {
+          input: {
+            routine_id: routineId,
+            run_id: runId,
+            ...optional("target_agent_id", option(args, "--target-agent-id")),
+          },
+        };
+      },
+      execute: async (input, context) =>
+        await teamHubData(
+          context.client.api.POST("/api/agent/v1/routines/runs/cancel", {
+            body: {
+              ...input,
+              invocation_id: agentOperationInvocationId(context.operationId!),
+            } as never,
+            headers: operationHeaders(context.operationId),
+          }),
+        ),
+      render: (result) => {
+        const run = (result.run ?? {}) as Json;
+        return `Canceled ${noun.toLowerCase()} run ${singleLineText(run.id)} (status=${singleLineText(run.status)})`;
+      },
+    };
+
+    return [
+      triggerOptionsCmd,
+      ...basicActions,
+      showCmd,
+      runsCmd,
+      cancelRunCmd,
+      updateCmd,
+    ];
   }
 
   return {

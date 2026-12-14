@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -46,7 +49,8 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
-	if peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" {
+	if peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" &&
+		!isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
 		precheckRan = true
 		precheckCmd = peek.PrecheckCommand.String
 		precheckRunner := s.getPrecheck()
@@ -97,6 +101,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
+	triggerKind := scheduledTriggerKind(record)
 	// No active Agent speaks for this copy: skip the occurrence, keep the schedule.
 	if status != "active" {
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
@@ -105,6 +110,32 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			return ScheduleResult{}, false, err
 		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
+	}
+	// If the occurrence is past missed_run_grace_minutes, skip instead of backfilling.
+	if isMissedRunGraceExceeded(record, dueAt, now) {
+		detail := formatFireDetail(fmt.Sprintf(
+			"missed run grace window of %d minute(s) exceeded (due %s)",
+			record.MissedRunGraceMinutes.Int32, dueAt.UTC().Format(time.RFC3339),
+		))
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: RunStatusSkippedMissedGrace, LastFireAt: requiredTimestamptz(now), LastFireDetail: detail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: triggerKind,
+			Status:      RunStatusSkippedMissedGrace,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     detail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{
+			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+			RoomID: record.RoomID, FireStatus: RunStatusSkippedMissedGrace,
+		}, false, tx.Commit(ctx)
 	}
 	// The matter this Routine serves is finished: move on without waking anyone.
 	if record.TrackingItemID.Valid {
@@ -115,6 +146,16 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		if closed {
 			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 				ID: record.ID, LastFireStatus: "skipped_closed", LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+				Record:      record,
+				TriggerKind: triggerKind,
+				Status:      RunStatusSkippedClosed,
+				StartedAt:   now,
+				FinishedAt:  &now,
+				Summary:     "tracking item is closed",
 			}); err != nil {
 				return ScheduleResult{}, false, err
 			}
@@ -134,6 +175,16 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		}); err != nil {
 			return ScheduleResult{}, false, err
 		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: triggerKind,
+			Status:      RunStatusSkippedOverlap,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     "previous occurrence still unfinished",
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
 	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
@@ -144,6 +195,16 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			}
 			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 				ID: record.ID, LastFireStatus: "skipped_precheck", LastFireAt: requiredTimestamptz(now), LastFireDetail: detail,
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+				Record:      record,
+				TriggerKind: triggerKind,
+				Status:      RunStatusSkippedPrecheck,
+				StartedAt:   now,
+				FinishedAt:  &now,
+				Summary:     detail,
 			}); err != nil {
 				return ScheduleResult{}, false, err
 			}
@@ -164,12 +225,24 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		}
 		fireStatus := "skipped_closed"
 		fireDetail := "task is no longer waiting for quota reset"
+		runStatus := RunStatusSkippedClosed
 		if resumed {
 			fireStatus = "deadline_triggered"
 			fireDetail = "resumed quota-waiting task automatically"
+			runStatus = RunStatusSucceeded
 		}
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 			ID: record.ID, LastFireStatus: fireStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: RunTriggerOnceWait,
+			Status:      runStatus,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     fireDetail,
 		}); err != nil {
 			return ScheduleResult{}, false, err
 		}
@@ -207,23 +280,68 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if precheckOutput != "" {
 		extraContext += formatPrecheckOutputContext(precheckOutput)
 	}
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, true, extraContext, false, "")
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	if delivery.FallbackNote != "" {
+		if fireDetail != "" {
+			fireDetail = formatFireDetail(fireDetail + "; " + delivery.FallbackNote)
+		} else {
+			fireDetail = formatFireDetail(delivery.FallbackNote)
+		}
+	}
 	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 		ID: record.ID, LastFireStatus: fireStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
 	}); err != nil {
 		return ScheduleResult{}, false, err
 	}
-	seq, messageID, dropped, err := deliverReminderWithExtra(ctx, tx, queries, record, true, extraContext, false, "")
-	if err != nil {
+	runStatus := RunStatusRunning
+	var finishedAt *time.Time
+	if !delivery.WokeAgent {
+		runStatus = RunStatusSucceeded
+		finishedAt = &now
+	}
+	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:      record,
+		TriggerKind: triggerKind,
+		Status:      runStatus,
+		StartedAt:   now,
+		FinishedAt:  finishedAt,
+		Summary:     fireDetail,
+		MessageID:   delivery.MessageID,
+	}); err != nil {
 		return ScheduleResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ScheduleResult{}, false, err
 	}
 	return ScheduleResult{
-		ReminderID: record.ID, MessageID: messageID, ScheduledFor: dueAt,
-		NextRunAt: nextRunAtTime, RoomID: record.RoomID, RoomSeq: seq, MentionDropped: dropped,
+		ReminderID: record.ID, MessageID: delivery.MessageID, ScheduledFor: dueAt,
+		NextRunAt: nextRunAtTime, RoomID: record.RoomID, RoomSeq: delivery.RoomSeq, MentionDropped: delivery.MentionDropped,
 		ModelOverride: record.ModelOverride.String, FireStatus: fireStatus,
 	}, true, nil
+}
+
+// isMissedRunGraceExceeded reports whether a scheduled occurrence has passed
+// its configured missed_run_grace_minutes window and should be skipped instead
+// of backfilled.
+func isMissedRunGraceExceeded(record store.RoomReminder, dueAt, now time.Time) bool {
+	if !record.MissedRunGraceMinutes.Valid || record.MissedRunGraceMinutes.Int32 <= 0 {
+		return false
+	}
+	grace := time.Duration(record.MissedRunGraceMinutes.Int32) * time.Minute
+	return now.UTC().Sub(dueAt.UTC()) > grace
+}
+
+func scheduledTriggerKind(record store.RoomReminder) string {
+	if record.CadenceKind.String == "once_wait" {
+		if _, ok := ParseWatchPRState(record.Instruction); ok {
+			return RunTriggerWatchPR
+		}
+		return RunTriggerOnceWait
+	}
+	return RunTriggerScheduled
 }
 
 // isPreviousOccurrenceUnfinished reports whether the Routine still has an
@@ -349,39 +467,78 @@ func requireTemplateAgentActive(ctx context.Context, queries *store.Queries, rec
 	return nil
 }
 
-// deliverReminder posts one fire; the caller has checked the template Agent. A
-// scheduled fire for the AnotherMe of a Human's direct Room joins the quiet-wake
-// queue instead (queue), so it never interrupts a conversation; a manual run
-// goes out at once.
-func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool) (int64, string, bool, error) {
-	return deliverReminderWithExtra(ctx, tx, queries, record, queue, "", false, "")
-}
-
 func loadReminderCreator(ctx context.Context, queries *store.Queries, record store.RoomReminder) (store.Actor, error) {
 	return queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
 }
 
-func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID string) (int64, string, bool, error) {
+type deliveryResult struct {
+	RoomSeq        int64
+	MessageID      string
+	MentionDropped bool
+	WokeAgent      bool
+	FallbackNote   string
+}
+
+func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID string) (deliveryResult, error) {
 	creator, err := loadReminderCreator(ctx, queries, record)
 	if err != nil {
-		return 0, "", false, err
+		return deliveryResult{}, err
 	}
 	mention, dropped := resolveFireMention(ctx, queries, record)
 	author, err := routineMessageAuthor(ctx, queries, record, creator, mention)
 	if err != nil {
-		return 0, "", dropped, err
+		return deliveryResult{MentionDropped: dropped}, err
 	}
-	bodyInstruction := extraContext + wakeInstruction(record)
+
+	targetRoomID := record.RoomID
+	inThread := false
+	var fallbackNotes []string
+
+	runsInMode := record.RunsInMode
+	if runsInMode == "" {
+		runsInMode = RunsInRoom
+	}
+	resultsToMode := record.ResultsToMode
+	if resultsToMode == "" {
+		resultsToMode = ResultsToRoom
+	}
+
+	if runsInMode == RunsInNewThread {
+		threadRoomID, spawned, spawnErr := spawnRoutineThreadRoomTx(ctx, queries, record, author)
+		if spawnErr != nil {
+			return deliveryResult{MentionDropped: dropped}, spawnErr
+		}
+		if spawned {
+			targetRoomID = threadRoomID
+			inThread = true
+		} else {
+			fallbackNotes = append(fallbackNotes, "runs_in_mode=new_thread fell back to room")
+		}
+	} else if resultsToMode == ResultsToThread {
+		isThread, threadErr := queries.IsThreadRoom(ctx, record.RoomID)
+		if threadErr != nil {
+			return deliveryResult{MentionDropped: dropped}, threadErr
+		}
+		inThread = isThread
+	}
+
+	modeDirective, modeFallback := resultsToDirective(resultsToMode, inThread)
+	if modeFallback != "" {
+		fallbackNotes = append(fallbackNotes, modeFallback)
+	}
+	fallbackNote := strings.Join(fallbackNotes, "; ")
+
+	bodyInstruction := modeDirective + extraContext + wakeInstruction(record)
 	origin := firedRoutineOrigin(record)
 	seq := func() (int64, error) {
 		return appendChangedWithName(ctx, queries, Authority{
 			TenantID: record.TenantID, RoomID: record.RoomID, ActorID: record.CreatedByActorID,
 		}, record.ID, "fired", record.Revision, record.Name)
 	}
-	if queue && mention != nil {
+	if queue && mention != nil && targetRoomID == record.RoomID {
 		room, ok, err := AnotherMeRoom(ctx, queries, record.TenantID, record.RoomID)
 		if err != nil {
-			return 0, "", dropped, err
+			return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 		}
 		if ok && room.AgentActorID == mention.ID {
 			source := SourceScheduled
@@ -394,18 +551,23 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 				WebhookEndpointID: webhookEndpointID, ExternalTrigger: externalTrigger,
 				FiredRoutine: origin,
 			}); err != nil {
-				return 0, "", dropped, err
+				return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 			}
 			value, err := seq()
-			return value, "", dropped, err
+			return deliveryResult{
+				RoomSeq:        value,
+				MentionDropped: dropped,
+				WokeAgent:      true,
+				FallbackNote:   fallbackNote,
+			}, err
 		}
 	}
 	content, err := fireContent(scheduleLabel(record.Name), bodyInstruction, mention)
 	if err != nil {
-		return 0, "", dropped, err
+		return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 	}
 	draft := messagecreation.Draft{
-		TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Content: content, Kind: "conversation",
+		TenantID: record.TenantID, RoomID: targetRoomID, Author: author, Content: content, Kind: "conversation",
 		ExternalTrigger: externalTrigger,
 	}
 	if mention != nil {
@@ -413,13 +575,140 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 	}
 	created, err := messagecreation.Create(ctx, queries, draft)
 	if err != nil {
-		return 0, "", dropped, err
+		return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 	}
 	value, err := seq()
 	if err != nil {
-		return 0, "", dropped, err
+		return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 	}
-	return value, created.Message.ID, dropped, nil
+	return deliveryResult{
+		RoomSeq:        value,
+		MessageID:      created.Message.ID,
+		MentionDropped: dropped,
+		WokeAgent:      mention != nil,
+		FallbackNote:   fallbackNote,
+	}, nil
+}
+
+func resultsToDirective(resultsToMode string, inThread bool) (directive, fallbackNote string) {
+	switch resultsToMode {
+	case ResultsToThread:
+		if inThread {
+			return "[Delivery mode: thread — post your results inside this Thread Room.]\n", ""
+		}
+		return "[Delivery mode: thread requested, but no Thread context exists for this Room; falling back to Room delivery.]\n",
+			"results_to_mode=thread fell back to room (no thread context)"
+	case ResultsToNone:
+		return "[Delivery mode: none (silent) — execute silently without posting routine status updates to the Room unless an error occurs or user action is required.]\n", ""
+	default:
+		return "", ""
+	}
+}
+
+func spawnRoutineThreadRoomTx(
+	ctx context.Context,
+	queries *store.Queries,
+	record store.RoomReminder,
+	author store.Actor,
+) (string, bool, error) {
+	parent, err := queries.GetRoomByID(ctx, record.RoomID)
+	if err != nil {
+		return "", false, err
+	}
+	if parent.ChannelKind.Valid || parent.DeletedAt.Valid || parent.ArchivedAt.Valid {
+		return "", false, nil
+	}
+	isThread, err := queries.IsThreadRoom(ctx, parent.ID)
+	if err != nil {
+		return "", false, err
+	}
+	if isThread {
+		return "", false, nil
+	}
+	rootContent, err := messagecreation.Normalize([]messagecreation.Segment{
+		{Type: "text", Content: fmt.Sprintf("Routine %q run started", record.Name)},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	rootMsg, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
+		TenantID:               record.TenantID,
+		RoomID:                 parent.ID,
+		Author:                 author,
+		Content:                rootContent,
+		Kind:                   "conversation",
+		SuppressMentionSignals: true,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	threadRoom, err := queries.CreateRoom(ctx, store.CreateRoomParams{
+		ID:               ids.New("room"),
+		TenantID:         parent.TenantID,
+		Name:             routineThreadRoomName(parent.Name, record.Name),
+		CreatedByActorID: author.ID,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	// room.created must precede SetThreadRoomParent so thread creation stays out
+	// of Room lists while subsequent thread events fan out to parent Room members.
+	if _, err := roomevent.Append(ctx, queries, roomevent.Input{
+		TenantID:   threadRoom.TenantID,
+		RoomID:     threadRoom.ID,
+		EventType:  "room.created",
+		ActorID:    author.ID,
+		ResourceID: threadRoom.ID,
+		Payload: map[string]any{
+			"kind": "room.created",
+			"room": map[string]any{
+				"id":              threadRoom.ID,
+				"tenant_id":       threadRoom.TenantID,
+				"name":            threadRoom.Name,
+				"kind":            "thread",
+				"parent_room_id":  parent.ID,
+				"root_message_id": rootMsg.Message.ID,
+				"created_by": map[string]any{
+					"id":           author.ID,
+					"kind":         author.Kind,
+					"display_name": author.DisplayName,
+				},
+				"created_at": threadRoom.CreatedAt.Time.UTC().Format(time.RFC3339Nano),
+				"updated_at": threadRoom.UpdatedAt.Time.UTC().Format(time.RFC3339Nano),
+			},
+		},
+	}); err != nil {
+		return "", false, err
+	}
+	if _, err := queries.SetThreadRoomParent(ctx, store.SetThreadRoomParentParams{
+		RoomID:        threadRoom.ID,
+		TenantID:      threadRoom.TenantID,
+		ParentRoomID:  parent.ID,
+		RootMessageID: rootMsg.Message.ID,
+	}); err != nil {
+		return "", false, err
+	}
+	if err := queries.MarkThreadOpened(ctx, store.MarkThreadOpenedParams{
+		RoomID:  threadRoom.ID,
+		ActorID: author.ID,
+	}); err != nil {
+		return "", false, err
+	}
+	return threadRoom.ID, true, nil
+}
+
+func routineThreadRoomName(parentName, routineName string) string {
+	base := strings.TrimSpace(routineName)
+	if base == "" {
+		base = strings.TrimSpace(parentName)
+	}
+	const suffix = " Thread"
+	if utf8.RuneCountInString(base)+utf8.RuneCountInString(suffix) <= 120 {
+		return base + suffix
+	}
+	runes := []rune(base)
+	limit := 120 - utf8.RuneCountInString(suffix)
+	return string(runes[:limit]) + suffix
 }
 
 // firedRoutineOrigin builds the trusted FiredRoutine origin metadata from the

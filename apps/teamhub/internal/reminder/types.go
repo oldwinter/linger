@@ -42,6 +42,16 @@ var (
 	ErrModelOverrideInvalid = fmt.Errorf("%w: model_override", ErrInvalid)
 	// ErrPrecheckInvalid is an invalid precheck_command specification.
 	ErrPrecheckInvalid = fmt.Errorf("%w: precheck_command", ErrInvalid)
+	// ErrWorkItemNotFound reports that a linked work_item_id does not exist or is
+	// not accessible to the caller within the same Tenant.
+	ErrWorkItemNotFound = fmt.Errorf("%w: work_item_id", ErrNotFound)
+	// ErrReasoningEffortInvalid reports a reasoning_effort_override outside low|medium|high|xhigh.
+	ErrReasoningEffortInvalid = fmt.Errorf("%w: reasoning_effort_override", ErrInvalid)
+	// ErrMissedRunGraceInvalid reports a missed_run_grace_minutes value outside 1..10080.
+	ErrMissedRunGraceInvalid = fmt.Errorf("%w: missed_run_grace_minutes", ErrInvalid)
+	// ErrOrchestrationModeInvalid reports an invalid runs_in_mode, results_to_mode,
+	// or unsupported combination of orchestration modes and target Room.
+	ErrOrchestrationModeInvalid = fmt.Errorf("%w: orchestration mode", ErrInvalid)
 	// ErrWebhookRevoked reports that the webhook endpoint behind queued data is
 	// deleted, disabled, or no longer owned by the Human.
 	ErrWebhookRevoked = errors.New("webhook endpoint is no longer authorized")
@@ -113,30 +123,127 @@ type PrecheckResult struct {
 // Agent.
 type PrecheckRunner func(ctx context.Context, routine Reminder) (PrecheckResult, error)
 
+// Supported Routine reasoning effort overrides.
+const (
+	ReasoningEffortLow    = "low"
+	ReasoningEffortMedium = "medium"
+	ReasoningEffortHigh   = "high"
+	ReasoningEffortXHigh  = "xhigh"
+)
+
+// Supported Routine execution context modes (runs_in_mode).
+const (
+	RunsInRoom         = "room"
+	RunsInNewThread    = "new_thread"
+	RunsInFreshSession = "fresh_session"
+)
+
+// Supported Routine result delivery modes (results_to_mode).
+const (
+	ResultsToRoom   = "room"
+	ResultsToThread = "thread"
+	ResultsToNone   = "none"
+)
+
+// Supported Routine execution history trigger kinds.
+const (
+	RunTriggerScheduled   = "scheduled"
+	RunTriggerManual      = "manual"
+	RunTriggerOnceWait    = "once_wait"
+	RunTriggerWatchPR     = "watch_pr"
+	RunTriggerWebhook     = "webhook"
+	RunTriggerAppListener = "app_listener"
+)
+
+// Supported Routine execution history statuses.
+const (
+	RunStatusRunning            = "running"
+	RunStatusSucceeded          = "succeeded"
+	RunStatusFailed             = "failed"
+	RunStatusSkippedPrecheck    = "skipped_precheck"
+	RunStatusSkippedOverlap     = "skipped_overlap"
+	RunStatusSkippedMissedGrace = "skipped_missed_grace"
+	RunStatusSkippedClosed      = "skipped_closed"
+	RunStatusCanceled           = "canceled"
+)
+
+// RunCancelRequest identifies a live Agent Local Run associated with a running
+// Routine execution to interrupt.
+type RunCancelRequest struct {
+	RunID      string
+	ContextKey string
+	AgentID    string
+	RoomID     string
+}
+
+// RunCanceler requests live cancellation of an active Agent Local Run.
+// Returned status values follow Agent Service cancel-run semantics
+// ("canceled", "cancel_requested", "already_terminal", "not_found").
+type RunCanceler func(ctx context.Context, req RunCancelRequest) (string, error)
+
+// RoutineRun records one scheduled, manual, event, webhook, or app-listener
+// execution attempt of a Routine.
+type RoutineRun struct {
+	ID                    string     `json:"id"`
+	TenantID              string     `json:"-"`
+	RoomID                string     `json:"room_id"`
+	RoutineID             string     `json:"routine_id"`
+	TriggerKind           string     `json:"trigger_kind"`
+	Status                string     `json:"status"`
+	StartedAt             time.Time  `json:"started_at"`
+	FinishedAt            *time.Time `json:"finished_at,omitempty"`
+	Summary               string     `json:"summary,omitempty"`
+	ErrorMessage          string     `json:"error_message,omitempty"`
+	TriggerPayloadSummary string     `json:"trigger_payload_summary,omitempty"`
+	RunSessionID          *string    `json:"run_session_id,omitempty"`
+	MessageID             *string    `json:"message_id,omitempty"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+}
+
+// RoutineRunPage is one cursor-paginated slice of RoutineRun records.
+type RoutineRunPage struct {
+	Items      []RoutineRun
+	HasMore    bool
+	NextCursor string
+}
+
+// CancelRunResult reports the outcome of canceling a running Routine execution.
+type CancelRunResult struct {
+	Run    RoutineRun
+	Status int
+	Replay bool
+}
+
 // Reminder is a Routine: it runs on Cadence, or, as an app listener, it has
 // Listener instead.
 type Reminder struct {
-	ID               string        `json:"id"`
-	TenantID         string        `json:"-"`
-	RoomID           string        `json:"room_id"`
-	CreatedByActorID string        `json:"created_by_actor_id"`
-	Name             string        `json:"name"`
-	Instruction      string        `json:"instruction"`
-	MentionActorID   *string       `json:"mention_actor_id,omitempty"`
-	Cadence          Cadence       `json:"cadence"`
-	Listener         *Listener     `json:"listener,omitempty"`
-	ModelOverride    *string       `json:"model_override,omitempty"`
-	PrecheckCommand  *string       `json:"precheck_command,omitempty"`
-	LastFireStatus   *string       `json:"last_fire_status,omitempty"`
-	LastFireAt       *time.Time    `json:"last_fire_at,omitempty"`
-	LastFireDetail   string        `json:"last_fire_detail,omitempty"`
-	Enabled          bool          `json:"enabled"`
-	NextRunAt        *time.Time    `json:"next_run_at,omitempty"`
-	TrackingItemID   *string       `json:"tracking_item_id,omitempty"`
-	WatchPR          *WatchPRState `json:"watch_pr,omitempty"`
-	Revision         int64         `json:"revision"`
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
+	ID                      string        `json:"id"`
+	TenantID                string        `json:"-"`
+	RoomID                  string        `json:"room_id"`
+	CreatedByActorID        string        `json:"created_by_actor_id"`
+	Name                    string        `json:"name"`
+	Instruction             string        `json:"instruction"`
+	MentionActorID          *string       `json:"mention_actor_id,omitempty"`
+	Cadence                 Cadence       `json:"cadence"`
+	Listener                *Listener     `json:"listener,omitempty"`
+	ModelOverride           *string       `json:"model_override,omitempty"`
+	ReasoningEffortOverride *string       `json:"reasoning_effort_override,omitempty"`
+	PrecheckCommand         *string       `json:"precheck_command,omitempty"`
+	WorkItemID              *string       `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes   *int          `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode              string        `json:"runs_in_mode"`
+	ResultsToMode           string        `json:"results_to_mode"`
+	LastFireStatus          *string       `json:"last_fire_status,omitempty"`
+	LastFireAt              *time.Time    `json:"last_fire_at,omitempty"`
+	LastFireDetail          string        `json:"last_fire_detail,omitempty"`
+	Enabled                 bool          `json:"enabled"`
+	NextRunAt               *time.Time    `json:"next_run_at,omitempty"`
+	TrackingItemID          *string       `json:"tracking_item_id,omitempty"`
+	WatchPR                 *WatchPRState `json:"watch_pr,omitempty"`
+	Revision                int64         `json:"revision"`
+	CreatedAt               time.Time     `json:"created_at"`
+	UpdatedAt               time.Time     `json:"updated_at"`
 }
 
 // Listener names the connected app an app listener Routine listens to.
@@ -146,13 +253,18 @@ type Listener struct {
 }
 
 type CreateInput struct {
-	Name            string
-	Instruction     string
-	MentionActorID  *string
-	Cadence         Cadence
-	ModelOverride   *string
-	PrecheckCommand *string
-	Enabled         *bool
+	Name                    string
+	Instruction             string
+	MentionActorID          *string
+	Cadence                 Cadence
+	ModelOverride           *string
+	ReasoningEffortOverride *string
+	PrecheckCommand         *string
+	WorkItemID              *string
+	MissedRunGraceMinutes   *int
+	RunsInMode              *string
+	ResultsToMode           *string
+	Enabled                 *bool
 	// TrackingItemID ties an Agent Routine to a Tracking Item of the Human it
 	// represents; Purpose says what the Routine does for that item.
 	TrackingItemID  string
@@ -161,14 +273,19 @@ type CreateInput struct {
 
 type UpdateInput struct {
 	// ExpectedRevision 0 takes the current revision.
-	ExpectedRevision int64
-	Name             *string
-	Instruction      *string
-	MentionActorID   **string
-	Cadence          *Cadence
-	ModelOverride    **string
-	PrecheckCommand  **string
-	Enabled          *bool
+	ExpectedRevision        int64
+	Name                    *string
+	Instruction             *string
+	MentionActorID          **string
+	Cadence                 *Cadence
+	ModelOverride           **string
+	ReasoningEffortOverride **string
+	PrecheckCommand         **string
+	WorkItemID              **string
+	MissedRunGraceMinutes   **int
+	RunsInMode              *string
+	ResultsToMode           *string
+	Enabled                 *bool
 }
 
 type Page struct {

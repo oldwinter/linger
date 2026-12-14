@@ -73,6 +73,11 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional dot-separated JSON path used to extract a stable folding key.
+        contains:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Optional case-insensitive substring matched against the serialized webhook payload text.
     WebhookDeliveryStatus:
       type: string
       enum:
@@ -248,6 +253,11 @@ components:
         payload_summary:
           type: object
           additionalProperties: true
+        sanitized_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Non-sensitive lowercase HTTP request headers retained for replay and headers.* filtering.
         error_code:
           type: string
           maxLength: 128
@@ -368,6 +378,11 @@ components:
           type: object
           additionalProperties: true
           description: Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
+        sample_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Optional sample HTTP headers for headers.* predicate evaluation (sensitive headers are stripped before evaluation).
         filters:
           $ref: "#/components/schemas/WebhookFilters"
           description: Optional filter rules override to dry-run; defaults to the endpoint's saved filters.

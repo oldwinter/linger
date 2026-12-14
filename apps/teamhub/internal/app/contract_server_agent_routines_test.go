@@ -231,12 +231,23 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 			t.Fatalf("trigger-options must not expose internal quota_reset source")
 		}
 	}
-	if !resp.OnceWaitSources[0].WatchPrSupported || len(resp.OnceWaitSources[0].EventKinds) != 9 {
-		t.Fatalf("expected 9 plain once_wait github event kinds, got %+v", resp.OnceWaitSources[0])
+	if !resp.OnceWaitSources[0].WatchPrSupported || len(resp.OnceWaitSources[0].EventKinds) != 21 {
+		t.Fatalf("expected 21 plain once_wait github event kinds (11 canonical + 10 raw), got %d: %+v", len(resp.OnceWaitSources[0].EventKinds), resp.OnceWaitSources[0])
 	}
+	ghKinds := map[string]bool{}
 	for _, k := range resp.OnceWaitSources[0].EventKinds {
+		ghKinds[k.Kind] = true
 		if k.Kind == "ci_failed" || k.Kind == "ci_passed" || k.Kind == "pr_merged" {
 			t.Fatalf("plain github once_wait must not list watch-pr normalized kind %q", k.Kind)
+		}
+	}
+	for _, required := range []string{
+		"issue_opened", "issue_closed", "pr_opened", "pr_ready", "labeled",
+		"mentioned", "review_requested", "assigned", "deploy_finished",
+		"security_alert", "workflow_finished", "workflow_run", "deployment_status",
+	} {
+		if !ghKinds[required] {
+			t.Fatalf("plain github once_wait missing expected event kind %q", required)
 		}
 	}
 	if len(resp.WatchPrEventKinds) != 10 {

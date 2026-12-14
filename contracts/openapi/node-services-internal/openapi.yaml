@@ -1085,6 +1085,33 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /v1/agents/{agentId}/memory:tidy:
+    parameters:
+      - $ref: "#/components/parameters/ManagedAgentId"
+    post:
+      summary: Trigger an immediate working-memory Ops-Diff consolidation pass for one Agent
+      operationId: tidyAgentMemoryInternal
+      responses:
+        "200":
+          description: Consolidation trigger outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentMemoryTidyResponse"
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "429":
+          description: Consolidation cooldown is active for this Agent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentMemoryTidyResponse"
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+      security:
+        - agentManagementBearer: []
   /v1/agent-runs/{runId}/cancel:
     parameters:
       - $ref: "#/components/parameters/RunId"
@@ -4242,6 +4269,25 @@ components:
           type: string
           maxLength: 512
         duration_ms:
+          type: integer
+          minimum: 0
+    AgentMemoryTidyResponse:
+      type: object
+      additionalProperties: false
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [started, already_running, rate_limited, noop]
+          x-enum-varnames:
+            - AgentMemoryTidyResponseStatusStarted
+            - AgentMemoryTidyResponseStatusAlreadyRunning
+            - AgentMemoryTidyResponseStatusRateLimited
+            - AgentMemoryTidyResponseStatusNoop
+        message:
+          type: string
+          maxLength: 500
+        retry_after_seconds:
           type: integer
           minimum: 0
   responses:

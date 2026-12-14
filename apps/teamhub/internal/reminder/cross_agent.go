@@ -242,6 +242,12 @@ func (s *Service) CreateForTargetAgent(
 	if err := lockMention(ctx, queries, direct.Room.ID, input.MentionActorID); err != nil {
 		return Result{}, err
 	}
+	if err := validateRunsInRoomTx(ctx, queries, direct.Room.ID, normalized.runsInMode); err != nil {
+		return Result{}, err
+	}
+	if err := validateReminderWorkItemTx(ctx, queries, auth.TenantID, auth.AgentActorID, normalized.workItemID); err != nil {
+		return Result{}, err
+	}
 	if err := checkLimits(ctx, queries, targetAuthority, nil, normalized.cadence.Kind, normalized.enabled); err != nil {
 		return Result{}, err
 	}
@@ -276,6 +282,11 @@ func (s *Service) CreateForTargetAgent(
 		Enabled:         normalized.enabled,
 		NextRunAt:       optionalTimestamptz(next),
 		TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
+		WorkItemID:              optionalText(normalized.workItemID),
+		ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
+		MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
+		RunsInMode:              normalized.runsInMode,
+		ResultsToMode:           normalized.resultsToMode,
 	})
 	if err != nil {
 		return Result{}, err

@@ -14,9 +14,19 @@ func FromRecord(record store.RoomReminder) Reminder {
 }
 
 func reminderFromRecord(record store.RoomReminder) Reminder {
+	runsInMode := record.RunsInMode
+	if runsInMode == "" {
+		runsInMode = RunsInRoom
+	}
+	resultsToMode := record.ResultsToMode
+	if resultsToMode == "" {
+		resultsToMode = ResultsToRoom
+	}
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
 		Name: record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
+		RunsInMode:     runsInMode,
+		ResultsToMode:  resultsToMode,
 		LastFireDetail: record.LastFireDetail,
 		Revision:       record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
 	}
@@ -28,9 +38,21 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 		model := record.ModelOverride.String
 		value.ModelOverride = &model
 	}
+	if record.ReasoningEffortOverride.Valid {
+		effort := record.ReasoningEffortOverride.String
+		value.ReasoningEffortOverride = &effort
+	}
 	if record.PrecheckCommand.Valid {
 		cmd := record.PrecheckCommand.String
 		value.PrecheckCommand = &cmd
+	}
+	if record.WorkItemID.Valid {
+		wi := record.WorkItemID.String
+		value.WorkItemID = &wi
+	}
+	if record.MissedRunGraceMinutes.Valid {
+		grace := int(record.MissedRunGraceMinutes.Int32)
+		value.MissedRunGraceMinutes = &grace
 	}
 	if record.LastFireStatus.Valid {
 		status := record.LastFireStatus.String
@@ -91,6 +113,37 @@ func cadenceFromRecord(record store.RoomReminder) Cadence {
 		cadence.WaitEventKey = record.WaitEventKey.String
 	}
 	return cadence
+}
+
+// routineRunFromRecord projects a stored RoutineRun row into the domain value.
+func routineRunFromRecord(record store.RoutineRun) RoutineRun {
+	run := RoutineRun{
+		ID:                    record.ID,
+		TenantID:              record.TenantID,
+		RoomID:                record.RoomID,
+		RoutineID:             record.RoutineID,
+		TriggerKind:           record.TriggerKind,
+		Status:                record.Status,
+		StartedAt:             record.StartedAt.Time.UTC(),
+		Summary:               record.Summary,
+		ErrorMessage:          record.ErrorMessage,
+		TriggerPayloadSummary: record.TriggerPayloadSummary,
+		CreatedAt:             record.CreatedAt.Time.UTC(),
+		UpdatedAt:             record.UpdatedAt.Time.UTC(),
+	}
+	if record.FinishedAt.Valid {
+		finished := record.FinishedAt.Time.UTC()
+		run.FinishedAt = &finished
+	}
+	if record.RunSessionID.Valid {
+		sessionID := record.RunSessionID.String
+		run.RunSessionID = &sessionID
+	}
+	if record.MessageID.Valid {
+		msgID := record.MessageID.String
+		run.MessageID = &msgID
+	}
+	return run
 }
 
 func optionalText(value *string) pgtype.Text {

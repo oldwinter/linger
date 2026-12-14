@@ -66,6 +66,7 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 		http.MethodPost + " /api/agent/v1/room-members/query",
 		http.MethodPost + " /api/agent/v1/team-md/query",
 		http.MethodPost + " /api/agent/v1/routines/query",
+		http.MethodPost + " /api/agent/v1/routines/runs/query",
 		http.MethodPost + " /api/agent/v1/agents/get",
 		http.MethodPost + " /api/agent/v1/agents/templates",
 		http.MethodPost + " /api/agent/v1/available-agents",

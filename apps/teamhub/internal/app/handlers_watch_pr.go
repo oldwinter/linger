@@ -17,19 +17,25 @@ func (a *App) upsertRoomWatchPrRoutine(c *gin.Context) {
 		return
 	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	var effortOverride *string
+	if request.ReasoningEffortOverride != nil {
+		effort := string(*request.ReasoningEffortOverride)
+		effortOverride = &effort
+	}
 	result, err := a.reminders.UpsertWatchPR(c, caller, c.Param("roomId"), "", nil, reminder.WatchPRUpsertInput{
-		PR:             request.Pr,
-		Name:           valueOrEmpty(request.Name),
-		Instruction:    valueOrEmpty(request.Instruction),
-		MentionActorID: request.MentionActorId,
-		ModelOverride:  request.ModelOverride,
-		ForDuration:    valueOrEmpty(request.ForDuration),
-		By:             request.By,
-		Timezone:       valueOrEmpty(request.Timezone),
-		MaxAttempts:    request.MaxAttempts,
-		WorkItemID:     valueOrEmpty(request.WorkItemId),
-		TaskID:         valueOrEmpty(request.TaskId),
-		HeadSHA:        valueOrEmpty(request.HeadSha),
+		PR:                      request.Pr,
+		Name:                    valueOrEmpty(request.Name),
+		Instruction:             valueOrEmpty(request.Instruction),
+		MentionActorID:          request.MentionActorId,
+		ModelOverride:           request.ModelOverride,
+		ReasoningEffortOverride: effortOverride,
+		ForDuration:             valueOrEmpty(request.ForDuration),
+		By:                      request.By,
+		Timezone:                valueOrEmpty(request.Timezone),
+		MaxAttempts:             request.MaxAttempts,
+		WorkItemID:              valueOrEmpty(request.WorkItemId),
+		TaskID:                  valueOrEmpty(request.TaskId),
+		HeadSHA:                 valueOrEmpty(request.HeadSha),
 	})
 	if a.writeReminderError(c, "upsert watch-pr Routine", err) {
 		return
@@ -75,6 +81,11 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
+	var effortOverride *string
+	if request.ReasoningEffortOverride != nil {
+		effort := string(*request.ReasoningEffortOverride)
+		effortOverride = &effort
+	}
 	targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
 	if crossAgent {
 		result, err := a.reminders.UpsertWatchPRForTargetAgent(
@@ -84,18 +95,19 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 			agentauth.IdempotencyKey("watch_pr_routine", request.InvocationId),
 			hashRoutineBody(raw),
 			reminder.WatchPRUpsertInput{
-				PR:             request.Pr,
-				Name:           valueOrEmpty(request.Name),
-				Instruction:    valueOrEmpty(request.Instruction),
-				MentionActorID: request.MentionActorId,
-				ModelOverride:  request.ModelOverride,
-				ForDuration:    valueOrEmpty(request.ForDuration),
-				By:             request.By,
-				Timezone:       valueOrEmpty(request.Timezone),
-				MaxAttempts:    request.MaxAttempts,
-				WorkItemID:     valueOrEmpty(request.WorkItemId),
-				TaskID:         valueOrEmpty(request.TaskId),
-				HeadSHA:        valueOrEmpty(request.HeadSha),
+				PR:                      request.Pr,
+				Name:                    valueOrEmpty(request.Name),
+				Instruction:             valueOrEmpty(request.Instruction),
+				MentionActorID:          request.MentionActorId,
+				ModelOverride:           request.ModelOverride,
+				ReasoningEffortOverride: effortOverride,
+				ForDuration:             valueOrEmpty(request.ForDuration),
+				By:                      request.By,
+				Timezone:                valueOrEmpty(request.Timezone),
+				MaxAttempts:             request.MaxAttempts,
+				WorkItemID:              valueOrEmpty(request.WorkItemId),
+				TaskID:                  valueOrEmpty(request.TaskId),
+				HeadSHA:                 valueOrEmpty(request.HeadSha),
 			},
 		)
 		if a.writeAgentRoutineError(c, err) {
@@ -120,18 +132,19 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 		agentauth.IdempotencyKey("watch_pr_routine", request.InvocationId),
 		hashRoutineBody(raw),
 		reminder.WatchPRUpsertInput{
-			PR:             request.Pr,
-			Name:           valueOrEmpty(request.Name),
-			Instruction:    valueOrEmpty(request.Instruction),
-			MentionActorID: mention,
-			ModelOverride:  request.ModelOverride,
-			ForDuration:    valueOrEmpty(request.ForDuration),
-			By:             request.By,
-			Timezone:       valueOrEmpty(request.Timezone),
-			MaxAttempts:    request.MaxAttempts,
-			WorkItemID:     valueOrEmpty(request.WorkItemId),
-			TaskID:         valueOrEmpty(request.TaskId),
-			HeadSHA:        valueOrEmpty(request.HeadSha),
+			PR:                      request.Pr,
+			Name:                    valueOrEmpty(request.Name),
+			Instruction:             valueOrEmpty(request.Instruction),
+			MentionActorID:          mention,
+			ModelOverride:           request.ModelOverride,
+			ReasoningEffortOverride: effortOverride,
+			ForDuration:             valueOrEmpty(request.ForDuration),
+			By:                      request.By,
+			Timezone:                valueOrEmpty(request.Timezone),
+			MaxAttempts:             request.MaxAttempts,
+			WorkItemID:              valueOrEmpty(request.WorkItemId),
+			TaskID:                  valueOrEmpty(request.TaskId),
+			HeadSHA:                 valueOrEmpty(request.HeadSha),
 		},
 	)
 	if a.writeAgentRoutineError(c, err) {

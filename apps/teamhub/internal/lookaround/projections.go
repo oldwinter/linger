@@ -81,6 +81,10 @@ func projectPublicConfig(row store.AgentLookAroundConfig) httpapi.AgentLookAroun
 		reason := row.AutoDisabledReason
 		out.AutoDisabledReason = &reason
 	}
+	if row.FocusPrompt.Valid && strings.TrimSpace(row.FocusPrompt.String) != "" {
+		focus := row.FocusPrompt.String
+		out.FocusPrompt = &focus
+	}
 	if row.NextRunAt.Valid {
 		ts := row.NextRunAt.Time.UTC()
 		out.NextRunAt = &ts
@@ -151,6 +155,7 @@ func projectAgentConfigFromPublic(cfg httpapi.AgentLookAroundConfig) api.AgentLo
 		AutoDisabledReason:       cfg.AutoDisabledReason,
 		ScopeRepos:               cfg.ScopeRepos,
 		ScopeChannels:            cfg.ScopeChannels,
+		FocusPrompt:              cfg.FocusPrompt,
 		PolicyMode:               api.AgentLookAroundConfigPolicyMode(cfg.PolicyMode),
 		NextRunAt:                cfg.NextRunAt,
 		LastRunAt:                cfg.LastRunAt,
@@ -212,6 +217,8 @@ func convertAgentConfigUpdateRequest(req api.AgentLookAroundConfigUpdateRequest)
 		FeaturedSuggestionsLimit: req.FeaturedSuggestionsLimit,
 		ScopeRepos:               req.ScopeRepos,
 		ScopeChannels:            req.ScopeChannels,
+		FocusPrompt:              req.FocusPrompt,
+		ClearFocusPrompt:         req.ClearFocusPrompt,
 	}
 }
 

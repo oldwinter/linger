@@ -239,6 +239,9 @@ interface LocalRunExecution {
   readonly profileUpdate: ProfileUpdate | undefined;
   readonly reasoningEffortOverride: string | undefined;
   readonly modelOverride: string | undefined;
+  readonly freshSession: boolean;
+  readonly resultsToMode: "room" | "thread" | "none" | undefined;
+  readonly ephemeralSession?: RuntimeSession;
   readonly recoveryContext: RunRecoveryContext | undefined;
   readonly startedFreshSession: boolean;
   readonly priorAttemptInterrupted: boolean;
@@ -1047,6 +1050,8 @@ export class RunLoop {
                 claimed.reasoningEffortOverride,
                 claimed.modelOverride,
                 claimed.recoveryContext,
+                claimed.freshSession,
+                claimed.resultsToMode,
               );
             } catch (error) {
               this.#executionFailure = { error };
@@ -1118,6 +1123,8 @@ export class RunLoop {
     reasoningEffortOverride?: string,
     modelOverride?: string,
     recoveryContext?: RunRecoveryContext,
+    freshSession?: boolean,
+    resultsToMode?: "room" | "thread" | "none",
   ): Promise<void> {
     const { controller } = intent;
     let execution: LocalRunExecution | undefined;
@@ -1152,6 +1159,10 @@ export class RunLoop {
         sourceInboxIds: Object.freeze([...provenance.sourceInboxIds]),
       });
       this.#reportActiveRunContext(toolRunContext(runId, provenance));
+      const isFreshSession = freshSession === true;
+      const ephemeralSession = isFreshSession
+        ? buildFreshEphemeralSession(this.#runtimeSession)
+        : undefined;
       execution = {
         runId,
         attemptCount,
@@ -1164,22 +1175,25 @@ export class RunLoop {
         kind,
         resumesAttempt,
         runContext,
-        initializesRuntimeSession: runtimeSessionAwaitsFirstRun(
-          this.#runtimeSession,
-        ),
+        initializesRuntimeSession:
+          !isFreshSession && runtimeSessionAwaitsFirstRun(this.#runtimeSession),
         preparationFailure,
         acceptedAtMonotonicMs,
         inputReceivedAtMs,
         claimMs,
         cancellationLookupMs,
-        continuesContext,
-        recentMessages,
+        continuesContext: isFreshSession ? false : continuesContext,
+        recentMessages: isFreshSession ? undefined : recentMessages,
         profileUpdate,
         reasoningEffortOverride,
         modelOverride,
+        freshSession: isFreshSession,
+        resultsToMode,
+        ephemeralSession,
         recoveryContext,
-        startedFreshSession: this.#firstSessionRun,
+        startedFreshSession: isFreshSession || this.#firstSessionRun,
         priorAttemptInterrupted:
+          !isFreshSession &&
           this.#firstSessionRun &&
           Boolean(this.#consumePartialWorkRecovery?.(runId)),
         hadPriorProgress: false,
@@ -1307,9 +1321,11 @@ export class RunLoop {
         await this.#settleRuntimeStatusEvents(execution);
         controller.signal.throwIfAborted();
         // The claim stays running while the next Operation waits behind chat.
-        await this.#commitDurably(() =>
-          this.#state.setRuntimeSession(this.#runtimeSession),
-        );
+        if (!execution.freshSession) {
+          await this.#commitDurably(() =>
+            this.#state.setRuntimeSession(this.#runtimeSession),
+          );
+        }
         input = { type: "text", text: "Continue on this task." };
         this.#logger.log("info", "local_run.yielded", { runId });
       }
@@ -1335,13 +1351,17 @@ export class RunLoop {
             return session;
           }));
 
-    const sessionBeforeStart = runtimeSessionIdentity(this.#runtimeSession);
+    const activeSession = execution.freshSession
+      ? execution.ephemeralSession
+      : this.#runtimeSession;
+    const sessionBeforeStart = runtimeSessionIdentity(activeSession);
     const providerStartAt = performance.now();
     const run = await this.#startProviderRun(execution, input);
     execution.run = run;
     const providerReadyAt = performance.now();
     this.#logProviderReady(execution, run, providerStartAt, providerReadyAt);
     const sessionReplaced =
+      !execution.freshSession &&
       sessionBeforeStart !== "" &&
       runtimeSessionIdentity(this.#runtimeSession) !== sessionBeforeStart;
     logRecoverySessionReplacement(
@@ -1365,8 +1385,10 @@ export class RunLoop {
         : undefined;
     if (startupCompactionId) delete execution.startupActivity;
     else this.#finishStartupActivity(execution, "succeeded");
-    this.#firstSessionRun = false;
-    this.#previousSession = undefined;
+    if (!execution.freshSession) {
+      this.#firstSessionRun = false;
+      this.#previousSession = undefined;
+    }
 
     const readyStatus = this.#readyRuntimeStatus(execution, openStatusPromise);
 
@@ -1397,49 +1419,56 @@ export class RunLoop {
     await this.#settleProviderSteers(active);
     controller.signal.throwIfAborted();
     execution.worktreeSummary = result.worktreeSummary;
-    const finalTurn = await attemptEmptyTurnRecovery({
-      runId,
-      contextRef: this.#executionContextRef,
-      runKind: execution.kind,
-      finalResponse: result.finalResponse,
-      completedAt: providerCompletedAt,
-      state: execution.emptyTurn,
-      signal: controller.signal,
-      replyDelivery,
-      observedMessages: execution.observedMessages,
-      stopHook: execution.stopHook,
-      settleStatusEvents: () => this.#settleRuntimeStatusEvents(execution),
-      hasRepliedInTeamHub: () =>
-        this.#state.hasLocalRunReplied(
-          runId,
-          this.#terminalRecoveryStop.signal,
-        ),
-      runRecoveryTurn: async (recoveryInput) => {
-        const recoveryRun = await this.#startProviderRun(
-          execution,
-          recoveryInput,
-          true,
-        );
-        execution.run = recoveryRun;
-        execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
-          runId,
-          recoveryRun.events,
-          this.#readyRuntimeStatus(execution, openStatusPromise),
-          (error) => this.#reconcileRevocation(execution, error),
-          new RunTimeline(this.#logger, runId, attemptCount),
-          replyDelivery,
-          undefined,
-        );
-        void execution.runtimeStatusEvents.catch(() => undefined);
-        const r = await recoveryRun.wait();
-        execution.worktreeSummary = mergeRunWorktreeSummary(
-          execution.worktreeSummary,
-          r.worktreeSummary,
-        );
-        return r.finalResponse;
-      },
-      logger: this.#logger,
-    });
+    const finalTurn =
+      execution.resultsToMode === "none"
+        ? {
+            finalResponse: result.finalResponse,
+            completedAt: providerCompletedAt,
+          }
+        : await attemptEmptyTurnRecovery({
+            runId,
+            contextRef: this.#executionContextRef,
+            runKind: execution.kind,
+            finalResponse: result.finalResponse,
+            completedAt: providerCompletedAt,
+            state: execution.emptyTurn,
+            signal: controller.signal,
+            replyDelivery,
+            observedMessages: execution.observedMessages,
+            stopHook: execution.stopHook,
+            settleStatusEvents: () =>
+              this.#settleRuntimeStatusEvents(execution),
+            hasRepliedInTeamHub: () =>
+              this.#state.hasLocalRunReplied(
+                runId,
+                this.#terminalRecoveryStop.signal,
+              ),
+            runRecoveryTurn: async (recoveryInput) => {
+              const recoveryRun = await this.#startProviderRun(
+                execution,
+                recoveryInput,
+                true,
+              );
+              execution.run = recoveryRun;
+              execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
+                runId,
+                recoveryRun.events,
+                this.#readyRuntimeStatus(execution, openStatusPromise),
+                (error) => this.#reconcileRevocation(execution, error),
+                new RunTimeline(this.#logger, runId, attemptCount),
+                replyDelivery,
+                undefined,
+              );
+              void execution.runtimeStatusEvents.catch(() => undefined);
+              const r = await recoveryRun.wait();
+              execution.worktreeSummary = mergeRunWorktreeSummary(
+                execution.worktreeSummary,
+                r.worktreeSummary,
+              );
+              return r.finalResponse;
+            },
+            logger: this.#logger,
+          });
     execution.providerSucceeded = true;
     await this.#finishSucceededExecution(
       execution,
@@ -1565,10 +1594,10 @@ export class RunLoop {
     toolFreeContinuation = false,
   ): Promise<AgentRun> {
     const { controller } = execution;
-    const stopHookCallback = selectStopHook(
-      toolFreeContinuation,
-      this.#onRunBeforeStop,
-    );
+    const stopHookCallback =
+      execution.resultsToMode === "none"
+        ? undefined
+        : selectStopHook(toolFreeContinuation, this.#onRunBeforeStop);
     const admissionWaitStartedAt = Date.now();
     for (;;) {
       execution.intent.preemption.signal.throwIfAborted();
@@ -1582,11 +1611,16 @@ export class RunLoop {
             }),
           );
       try {
-        const run = await this.#provider.startRun(this.#runtimeSession, input, {
+        const targetSession = execution.freshSession
+          ? execution.ephemeralSession
+          : this.#runtimeSession;
+        const run = await this.#provider.startRun(targetSession, input, {
           signal: controller.signal,
           runContext: execution.runContext,
           acceptedAtMonotonicMs: execution.acceptedAtMonotonicMs,
-          ...(this.#firstSessionRun && this.#previousSession
+          ...(!execution.freshSession &&
+          this.#firstSessionRun &&
+          this.#previousSession
             ? { previousSession: this.#previousSession }
             : {}),
           runKind: execution.kind,
@@ -1603,6 +1637,7 @@ export class RunLoop {
           ...(execution.modelOverride
             ? { modelOverride: execution.modelOverride }
             : {}),
+          ...(execution.freshSession ? { freshSession: true } : {}),
           ...emptyTurnStartSpec(toolFreeContinuation),
           ...(stopHookCallback
             ? {
@@ -1771,7 +1806,10 @@ export class RunLoop {
       run.cancel();
       controller.abort(new LocalRunCancellationRequestedError());
     }
-    if (execution.initializesRuntimeSession || sessionReplaced) {
+    if (
+      !execution.freshSession &&
+      (execution.initializesRuntimeSession || sessionReplaced)
+    ) {
       try {
         if (execution.initializesRuntimeSession) {
           requireRuntimeSessionThreadId(this.#runtimeSession);
@@ -1853,7 +1891,7 @@ export class RunLoop {
       this.#state.finishLocalRun(
         runId,
         terminal,
-        this.#runtimeSession,
+        execution.freshSession ? undefined : this.#runtimeSession,
         this.#terminalRecoveryStop.signal,
       ),
     );
@@ -2053,7 +2091,8 @@ export class RunLoop {
         this.#state.finishLocalRun(
           runId,
           terminal,
-          runtimeSessionAwaitsFirstRun(this.#runtimeSession)
+          execution.freshSession ||
+            runtimeSessionAwaitsFirstRun(this.#runtimeSession)
             ? undefined
             : this.#runtimeSession,
           this.#terminalRecoveryStop.signal,
@@ -2479,10 +2518,12 @@ export class RunLoop {
     replyDelivery: ReplyDelivery,
   ): Promise<LocalRunTerminal> {
     const { runId, stopHook, worktreeSummary } = execution;
-    const roomRun = requiresMetaReplyDeliveryCheck(
-      this.#executionContextRef,
-      execution.emptyTurn.intentionalSilence,
-    );
+    const roomRun =
+      execution.resultsToMode !== "none" &&
+      requiresMetaReplyDeliveryCheck(
+        this.#executionContextRef,
+        execution.emptyTurn.intentionalSilence,
+      );
     const suspectedUndelivered =
       roomRun && !stopHook.replyConfirmed && replyDelivery.replyUndelivered;
     const suspectedNotSent =
@@ -3079,6 +3120,33 @@ class LocalRunLoopRetryableError extends Error {
     this.name = "LocalRunLoopRetryableError";
   }
 }
+
+const buildFreshEphemeralSession = (
+  baseSession: RuntimeSession,
+): RuntimeSession => {
+  if (typeof baseSession === "object" && baseSession !== null) {
+    const candidate = baseSession as {
+      readonly provider?: unknown;
+      readonly sessionId?: unknown;
+      readonly threadId?: unknown;
+    };
+    if (
+      typeof candidate.provider === "string" &&
+      candidate.provider.trim().length > 0 &&
+      typeof candidate.sessionId === "string"
+    ) {
+      return {
+        provider: candidate.provider,
+        sessionId: randomUUID(),
+        lingerMaterialized: false,
+      };
+    }
+    if (typeof candidate.threadId === "string") {
+      return { threadId: "" };
+    }
+  }
+  return { threadId: "" };
+};
 
 const runtimeSessionIdentity = (session: RuntimeSession): string => {
   if (typeof session !== "object" || session === null) return "";

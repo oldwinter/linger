@@ -70,24 +70,37 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		{Path: []string{"routine", "create"}},
 		{Path: []string{"routine", "update"}},
 		{Path: []string{"automation", "pause"}},
+		{Path: []string{"automation", "runs"}},
+		{Path: []string{"automation", "cancel-run"}},
+		{Path: []string{"routine", "runs"}},
+		{Path: []string{"routine", "cancel-run"}},
 		{Path: []string{"automation", "watch-pr"}},
 		{Path: []string{"automation", "watch-pr", "stop"}},
 		{Path: []string{"agent", "look-around", "set"}},
 		{Path: []string{"agent", "look-around", "run"}},
+		{Path: []string{"memory", "tidy"}},
 	}
 
 	allowedCases := []string{
 		`teamhub automation create --name "Standup" --daily 09:00 --timezone UTC --content "Summarize"`,
+		`teamhub automation create --name "Deploy wait" --content "Check" --work-item wi_1 --effort high --missed-run-grace 30 --runs-in fresh_session --results-to none --wait-run https://github.com/oldwinter/linger/actions/runs/123 --wait-conclusion failure`,
 		`teamhub routine create --name "Standup" --in 30m --content "Ping team"`,
-		`teamhub automation update routine_1 --name "New" --no-precheck`,
+		`teamhub automation update routine_1 --name "New" --no-precheck --no-work-item --no-effort`,
 		`teamhub routine update routine_1 --in 2h --no-precheck`,
 		`teamhub automation create --name "Note" --in 10m --content "remember to discuss --precheck policy"`,
 		`teamhub automation pause routine_1`,
-		`teamhub automation watch-pr "oldwinter/linger#42" --for 2h`,
+		`teamhub automation runs routine_1 --limit 10`,
+		`teamhub automation cancel-run routine_1 --run rrun_1`,
+		`teamhub routine runs routine_1 --limit 10`,
+		`teamhub routine cancel-run routine_1 --run rrun_1`,
+		`teamhub automation watch-pr "oldwinter/linger#42" --for 2h --work-item wi_1 --effort high`,
 		`teamhub automation watch-pr https://github.com/oldwinter/linger/pull/42 --for 2h`,
 		`teamhub automation watch-pr stop "oldwinter/linger#42"`,
-		`teamhub agent look-around set --on --preset daily`,
+		`teamhub agent look-around set --on --preset daily --focus "Prioritize release blockers"`,
+		`teamhub agent look-around set --no-focus`,
 		`teamhub agent look-around run`,
+		`teamhub memory tidy`,
+		`teamhub memory tidy --target-agent-id actor_specialist`,
 	}
 	for _, cmd := range allowedCases {
 		if decision, _ := Shell(cmd, "/ws", "/ws", commands); decision != ShellAllow {
@@ -115,6 +128,10 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		`teamhub automation update routine_1 --name "X" --precheck="ls -la"`,
 		`teamhub routine update routine_1 --precheck "whoami"`,
 		`teamhub routine update --precheck="id" routine_1`,
+		`teamhub automation create --name "Check" --work-item wi_1 --effort high --runs-in fresh_session --results-to none --in 10m --content "Go" --precheck "git status"`,
+		`teamhub automation update routine_1 --effort xhigh --precheck="git status"`,
+		`teamhub webhook create --name "Release" --adapter github --where "headers.x-github-event eq release" --contains v1`,
+		`teamhub webhook update wh_0123456789abcdef0123456789abcdef --contains v2`,
 	}
 	for _, cmd := range judgedCases {
 		if decision, _ := Shell(cmd, "/ws", "/ws", commands); decision != ShellReview {
@@ -142,8 +159,11 @@ func TestRuntimePrefixAllowRulesExcludeConditionalJudgeFlagCommands(t *testing.T
 		{Path: []string{"routine", "update"}},
 		{Path: []string{"automation", "list"}},
 		{Path: []string{"automation", "pause"}},
+		{Path: []string{"automation", "runs"}},
+		{Path: []string{"automation", "cancel-run"}},
 		{Path: []string{"automation", "watch-pr"}},
 		{Path: []string{"agent", "look-around", "set"}},
+		{Path: []string{"memory", "tidy"}},
 	}
 
 	claudeRules := ClaudeAllowRules(commands)
@@ -175,8 +195,20 @@ func TestRuntimePrefixAllowRulesExcludeConditionalJudgeFlagCommands(t *testing.T
 	if !slices.Contains(claudeRules, "Bash(teamhub automation pause:*)") {
 		t.Errorf("expected unconditional allow rule for automation pause, got %v", claudeRules)
 	}
+	if !slices.Contains(claudeRules, "Bash(teamhub automation runs:*)") {
+		t.Errorf("expected unconditional allow rule for automation runs, got %v", claudeRules)
+	}
+	if !slices.Contains(claudeRules, "Bash(teamhub automation cancel-run:*)") {
+		t.Errorf("expected unconditional allow rule for automation cancel-run, got %v", claudeRules)
+	}
+	if !slices.Contains(claudeRules, "Bash(teamhub memory tidy:*)") {
+		t.Errorf("expected unconditional allow rule for memory tidy, got %v", claudeRules)
+	}
 	if !strings.Contains(codexRules, `["teamhub","automation","watch-pr"]`) {
 		t.Errorf("expected unconditional Codex rule for automation watch-pr, got:\n%s", codexRules)
+	}
+	if !strings.Contains(codexRules, `["teamhub","memory","tidy"]`) {
+		t.Errorf("expected unconditional Codex rule for memory tidy, got:\n%s", codexRules)
 	}
 }
 
@@ -247,28 +279,41 @@ func TestBuiltTeamHubManifestPrecheckParity(t *testing.T) {
 	for _, safeCmd := range []string{
 		`teamhub automation trigger-options`,
 		`teamhub automation show routine_1`,
-		`teamhub automation create --name "Standup" --in 30m --content "Ping"`,
-		`teamhub routine update routine_1 --in 2h`,
+		`teamhub automation runs routine_1 --limit 10`,
+		`teamhub automation cancel-run routine_1 --run rrun_1`,
+		`teamhub routine runs routine_1`,
+		`teamhub routine cancel-run routine_1 --run rrun_1`,
+		`teamhub automation create --name "Standup" --in 30m --content "Ping" --work-item wi_1 --effort high --runs-in fresh_session --results-to none`,
+		`teamhub routine update routine_1 --in 2h --no-effort`,
 		`teamhub webhook check wh_0123456789abcdef0123456789abcdef --limit 20`,
-		`teamhub agent look-around set --on`,
+		`teamhub agent look-around set --on --focus "Prioritize blockers"`,
 		`teamhub agent look-around run`,
+		`teamhub memory tidy`,
 	} {
 		if decision, _ := Shell(safeCmd, "/ws", "/ws", commands); decision != ShellAllow {
 			t.Errorf("Shell(%q) against built manifest = %v, want ShellAllow", safeCmd, decision)
 		}
+		if decision, _ := ShellPowerShell(safeCmd, "/ws", "/ws", commands); decision != ShellAllow {
+			t.Errorf("ShellPowerShell(%q) against built manifest = %v, want ShellAllow", safeCmd, decision)
+		}
 	}
 	for _, judgedCmd := range []string{
 		`teamhub automation create --name "Check" --in 30m --content "Go" --precheck "git status"`,
+		`teamhub automation create --name "Check" --work-item wi_1 --effort high --in 30m --content "Go" --precheck="git status"`,
 		`teamhub automation update routine_1 --precheck="git status"`,
 		`teamhub routine create --name "Check" --in 30m --content "Go" --precheck "id"`,
 		`teamhub routine update routine_1 --precheck="id"`,
 		`teamhub automation run routine_1`,
 		`teamhub routine run routine_1`,
-		`teamhub webhook create --name "Hook" --adapter github`,
+		`teamhub webhook create --name "Hook" --adapter github --contains v1 --where "headers.x-github-event eq release"`,
+		`teamhub webhook update wh_0123456789abcdef0123456789abcdef --contains v2`,
 		`teamhub webhook delete wh_0123456789abcdef0123456789abcdef`,
 	} {
 		if decision, _ := Shell(judgedCmd, "/ws", "/ws", commands); decision != ShellReview {
 			t.Errorf("Shell(%q) against built manifest = %v, want ShellReview", judgedCmd, decision)
+		}
+		if decision, _ := ShellPowerShell(judgedCmd, "/ws", "/ws", commands); decision != ShellReview {
+			t.Errorf("ShellPowerShell(%q) against built manifest = %v, want ShellReview", judgedCmd, decision)
 		}
 	}
 }

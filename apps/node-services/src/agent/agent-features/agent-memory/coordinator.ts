@@ -46,6 +46,20 @@ const MAX_STAGE_ATTEMPTS = 3;
 // Extraction shares the model with the conversation it reads, so it waits
 // for this many succeeded Meta Runs instead of following every one.
 const RUNS_PER_EXTRACTION = 5;
+// Minimum interval between manual `teamhub memory tidy` calls for the same Agent.
+const MANUAL_TIDY_COOLDOWN_MS = 60_000;
+
+export type MemoryTidyStatus =
+  | "started"
+  | "already_running"
+  | "rate_limited"
+  | "noop";
+
+export interface MemoryTidyResult {
+  readonly status: MemoryTidyStatus;
+  readonly message: string;
+  readonly retryAfterSeconds?: number;
+}
 // Consolidation sends the whole memory to the model. As in Codex, it waits until the
 // Agent has had no succeeded Run for this long. Every consolidation needs a
 // later Run to become due again, so this also spaces consolidations apart.
@@ -457,6 +471,8 @@ export class AgentMemoryCoordinator {
   readonly #runs = new Map<string, number>();
   // When an Agent with unconsolidated work last finished a succeeded Run.
   readonly #lastRunAt = new Map<string, number>();
+  // When manual tidy was last triggered for each Agent (rate-limit cooldown).
+  readonly #lastManualTidyAt = new Map<string, number>();
   readonly #timer: ReturnType<typeof setInterval>;
   constructor(
     private readonly options: {
@@ -539,6 +555,54 @@ export class AgentMemoryCoordinator {
   /** Extracts and consolidates now, without waiting for Runs or idleness. */
   wake(agentId: string): Promise<void> {
     return this.#wake(agentId, undefined, true);
+  }
+
+  /**
+   * Manually triggers one Ops-Diff memory consolidation pass for agentId with
+   * single-flight deduplication and a per-Agent cooldown guard.
+   */
+  tidy(agentId: string): MemoryTidyResult {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return { status: "noop", message: "Agent ID is empty" };
+    }
+    if (this.#stop.signal.aborted) {
+      return {
+        status: "noop",
+        message: "Agent memory maintenance is shutting down",
+      };
+    }
+    const running = this.#running.get(trimmed);
+    if (running) {
+      return {
+        status: "already_running",
+        message: "Memory consolidation is already running for this Agent",
+      };
+    }
+    const now = this.#now();
+    const lastManual = this.#lastManualTidyAt.get(trimmed);
+    if (
+      lastManual !== undefined &&
+      now - lastManual < MANUAL_TIDY_COOLDOWN_MS
+    ) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((MANUAL_TIDY_COOLDOWN_MS - (now - lastManual)) / 1000),
+      );
+      return {
+        status: "rate_limited",
+        message: "Memory tidy was triggered recently; retry after cooldown",
+        retryAfterSeconds,
+      };
+    }
+    this.#backoff.delete(trimmed);
+    this.#settled.delete(trimmed);
+    this.#lastManualTidyAt.set(trimmed, now);
+    void this.#wake(trimmed, undefined, true);
+    return {
+      status: "started",
+      message: "Memory consolidation pass started",
+    };
   }
 
   #extractionDue(agentId: string): boolean {

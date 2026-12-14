@@ -367,6 +367,7 @@ const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
 const RETRYABLE_REMOTE_CODES = new Set([
   "service_upgrading",
   "provider_rate_limited",
+  "rate_limited",
   "provider_unavailable",
   "dependency_unavailable",
   "latest_not_ready",

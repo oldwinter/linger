@@ -137,7 +137,7 @@ WHERE webhook_id = sqlc.arg(webhook_id)::text
 INSERT INTO webhook_deliveries (
     id, webhook_id, tenant_id, owner_actor_id, adapter, event_type,
     subject_key, dedupe_key, status, http_status, payload_summary,
-    error_code, received_at
+    sanitized_headers, error_code, received_at
 ) VALUES (
     sqlc.arg(id)::text,
     sqlc.arg(webhook_id)::text,
@@ -150,6 +150,7 @@ INSERT INTO webhook_deliveries (
     sqlc.arg(status)::text,
     sqlc.arg(http_status)::integer,
     sqlc.arg(payload_summary)::jsonb,
+    sqlc.arg(sanitized_headers)::jsonb,
     sqlc.arg(error_code)::text,
     sqlc.arg(received_at)::timestamptz
 )

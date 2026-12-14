@@ -21,6 +21,11 @@ const BOOLEAN_FLAGS = new Set([
   "--no-mention",
   "--no-model",
   "--no-precheck",
+  "--no-work-item",
+  "--no-effort",
+  "--no-missed-run-grace",
+  "--no-focus",
+  "--no-contains",
 ]);
 
 const PROSE_STOP_WORDS = new Set([
@@ -86,7 +91,7 @@ function extractPromptTeamHubCommands(
   const skippedInventories: string[] = [];
 
   const headerPattern =
-    /\bteamhub\s+(automation|routine|webhook|capabilities)\b/gu;
+    /\bteamhub\s+(automation|routine|webhook|capabilities|memory)\b/gu;
 
   for (const match of promptText.matchAll(headerPattern)) {
     const start = match.index;
@@ -266,6 +271,7 @@ function tokenizePromptCommand(commandLine: string): string[] {
       .replace(/<key>/gu, "oldwinter/linger#42")
       .replace(/<k>/gu, "oldwinter/linger#42")
       .replace(/<id>/gu, "routine_1")
+      .replace(/<run-id>/gu, "rrun_1")
       .replace(/<actor-id>/gu, "actor_specialist")
       .replace(/<hook-id>/gu, "wh_0123456789abcdef0123456789abcdef");
   };
@@ -421,6 +427,15 @@ describe("agent prompt CLI command examples", () => {
         (c) => c === "teamhub automation watch-pr owner/repo#n --for 2h",
       ),
     ).toBe(true);
+    expect(fullCommands.some((c) => c === "teamhub automation runs <id>")).toBe(
+      true,
+    );
+    expect(
+      fullCommands.some(
+        (c) => c === "teamhub automation cancel-run <id> --run <run-id>",
+      ),
+    ).toBe(true);
+    expect(fullCommands.some((c) => c === "teamhub memory tidy")).toBe(true);
 
     const compactCommands = [
       ...(validatedByTier.get("compact-meta-instructions") ?? []),
@@ -433,6 +448,23 @@ describe("agent prompt CLI command examples", () => {
     expect(
       compactCommands.some((c) => c === "teamhub automation trigger-options"),
     ).toBe(true);
+    expect(compactCommands.some((c) => c === "teamhub memory tidy")).toBe(true);
+
+    // Explicitly validate new P1 orchestration, webhook, look-around focus, and memory tidy commands.
+    for (const p1Cmd of [
+      'teamhub automation create --name "Deploy wait" --content "Check CI" --work-item wi_1 --effort high --missed-run-grace 30 --runs-in fresh_session --results-to none --wait-run https://github.com/oldwinter/linger/actions/runs/123 --wait-conclusion failure --for 4h',
+      "teamhub automation update routine_1 --no-work-item --no-effort --no-missed-run-grace --runs-in new_thread --results-to thread",
+      "teamhub automation runs routine_1 --limit 10",
+      "teamhub automation cancel-run routine_1 --run rrun_1",
+      "teamhub automation watch-pr oldwinter/linger#42 --for 2h --work-item wi_1 --effort xhigh",
+      'teamhub webhook create --name "Releases" --adapter github --where "headers.x-github-event eq release" --contains v1',
+      'teamhub webhook check wh_0123456789abcdef0123456789abcdef --payload \'{"action":"published"}\' --sample-headers \'{"X-GitHub-Event":"release"}\' --where "headers.x-github-event eq release" --contains published',
+      'teamhub agent look-around set --focus "Prioritize P0 blockers"',
+      "teamhub agent look-around set --no-focus",
+      "teamhub memory tidy",
+    ]) {
+      await assertValidTeamHubCommand(p1Cmd, "p1-cli-example");
+    }
 
     const minimalCommands = [
       ...(validatedByTier.get("minimal-meta-instructions") ?? []),

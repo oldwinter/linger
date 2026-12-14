@@ -48,21 +48,26 @@ type SubscriptionKey struct {
 	DisplayLabel  string                 `json:"display_label,omitempty"`
 }
 
-// GitHubRef identifies one GitHub issue or pull request carried on a proactive
-// Event.
+// GitHubRef identifies one GitHub issue, pull request, workflow run, or
+// repository-scoped event carried on a proactive Event.
 type GitHubRef struct {
-	Owner          string `json:"owner"`
-	Repo           string `json:"repo"`
-	Number         int64  `json:"number"`
-	EventType      string `json:"event_type,omitempty"`
-	Action         string `json:"action,omitempty"`
-	CommentID      string `json:"comment_id,omitempty"`
-	HeadSHA        string `json:"head_sha,omitempty"`
-	Conclusion     string `json:"conclusion,omitempty"`
-	ReviewState    string `json:"review_state,omitempty"`
-	Merged         bool   `json:"merged,omitempty"`
-	MergeableState string `json:"mergeable_state,omitempty"`
-	CommentBody    string `json:"comment_body,omitempty"`
+	Owner           string `json:"owner"`
+	Repo            string `json:"repo"`
+	Number          int64  `json:"number,omitempty"`
+	WorkflowRunID   int64  `json:"workflow_run_id,omitempty"`
+	EventType       string `json:"event_type,omitempty"`
+	Action          string `json:"action,omitempty"`
+	CommentID       string `json:"comment_id,omitempty"`
+	HeadSHA         string `json:"head_sha,omitempty"`
+	Conclusion      string `json:"conclusion,omitempty"`
+	ReviewState     string `json:"review_state,omitempty"`
+	Merged          bool   `json:"merged,omitempty"`
+	MergeableState  string `json:"mergeable_state,omitempty"`
+	CommentBody     string `json:"comment_body,omitempty"`
+	DeploymentState string `json:"deployment_state,omitempty"`
+	DeploymentEnv   string `json:"deployment_env,omitempty"`
+	LabelName       string `json:"label_name,omitempty"`
+	HasMention      bool   `json:"has_mention,omitempty"`
 }
 
 // LinearRef identifies one Linear issue carried on a proactive Event.
@@ -198,7 +203,15 @@ func SubscriptionKeyFromEvent(event Event) (SubscriptionKey, bool, error) {
 		return key, true, err
 	case SubscriptionSourceGitHub:
 		if event.GitHub != nil {
-			key, err := NormalizeGitHubIssueKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.Number)
+			if event.GitHub.Number > 0 {
+				key, err := NormalizeGitHubIssueKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.Number)
+				return key, true, err
+			}
+			if event.GitHub.WorkflowRunID > 0 {
+				key, err := NormalizeGitHubWorkflowRunKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.WorkflowRunID)
+				return key, true, err
+			}
+			key, err := NormalizeGitHubRepoKey(event.GitHub.Owner, event.GitHub.Repo)
 			return key, true, err
 		}
 		key, err := NormalizeGitHubSubscriptionKey(event.ExternalID)
@@ -360,14 +373,53 @@ func NormalizeGitHubIssueKey(owner, repo string, number int64) (SubscriptionKey,
 	}, nil
 }
 
-// NormalizeGitHubSubscriptionKey parses and normalizes a GitHub issue or pull
-// request reference ("owner/repo#42", "owner/repo/issues/42",
-// "owner/repo/pull/42", or a github.com issue/PR URL) into canonical
-// lowercase "owner/repo#42".
+// NormalizeGitHubWorkflowRunKey validates and normalizes an explicit GitHub
+// owner, repository, and workflow run ID into "owner/repo#run:<runId>".
+func NormalizeGitHubWorkflowRunKey(owner, repo string, runID int64) (SubscriptionKey, error) {
+	normOwner := strings.ToLower(strings.TrimSpace(owner))
+	normRepo := strings.ToLower(strings.TrimSpace(repo))
+	if !reminder.IsValidGitHubOwner(normOwner) || !reminder.IsValidGitHubRepo(normRepo) || runID < 1 {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	normalized := normOwner + "/" + normRepo + "#run:" + strconv.FormatInt(runID, 10)
+	return SubscriptionKey{
+		SourceType:    SubscriptionSourceGitHub,
+		NormalizedKey: normalized,
+		DisplayLabel:  normalized,
+	}, nil
+}
+
+// NormalizeGitHubRepoKey validates and normalizes a GitHub repository into
+// canonical lowercase "owner/repo".
+func NormalizeGitHubRepoKey(owner, repo string) (SubscriptionKey, error) {
+	normOwner := strings.ToLower(strings.TrimSpace(owner))
+	normRepo := strings.ToLower(strings.TrimSpace(repo))
+	if !reminder.IsValidGitHubOwner(normOwner) || !reminder.IsValidGitHubRepo(normRepo) {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	normalized := normOwner + "/" + normRepo
+	return SubscriptionKey{
+		SourceType:    SubscriptionSourceGitHub,
+		NormalizedKey: normalized,
+		DisplayLabel:  normalized,
+	}, nil
+}
+
+// NormalizeGitHubSubscriptionKey parses and normalizes a GitHub issue, pull
+// request, or workflow run reference ("owner/repo#42", "owner/repo#run:123",
+// "owner/repo/issues/42", "owner/repo/pull/42", or a github.com URL) into
+// canonical lowercase form.
 func NormalizeGitHubSubscriptionKey(raw string) (SubscriptionKey, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || hasControlOrSpace(trimmed) {
 		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	if runKey, ok := reminder.NormalizeGitHubWorkflowRunKey(trimmed); ok {
+		return SubscriptionKey{
+			SourceType:    SubscriptionSourceGitHub,
+			NormalizedKey: runKey,
+			DisplayLabel:  runKey,
+		}, nil
 	}
 	if pathPart, isURL, ok := reminder.ParseGitHubURLPath(trimmed); isURL {
 		if !ok {
@@ -588,7 +640,7 @@ func normalizeWebhookFromParts(webhookID, externalID string) (SubscriptionKey, e
 	return NormalizeWebhookSubscriptionKey("", ext)
 }
 
-// GitHubEventInput builds a structured GitHub issue/PR proactive Event.
+// GitHubEventInput builds a structured GitHub issue/PR/workflow/repo proactive Event.
 type GitHubEventInput struct {
 	Grant             *reminder.GrantReference
 	WebhookEndpointID string
@@ -597,6 +649,7 @@ type GitHubEventInput struct {
 	Owner             string
 	Repo              string
 	Number            int64
+	WorkflowRunID     int64
 	EventType         string
 	Action            string
 	CommentID         string
@@ -606,16 +659,32 @@ type GitHubEventInput struct {
 	Merged            bool
 	MergeableState    string
 	CommentBody       string
+	DeploymentState   string
+	DeploymentEnv     string
+	LabelName         string
+	HasMention        bool
 	State             string
 	Summary           string
 	Urgent            bool
 	Actor             *EventActor
 }
 
-// GitHubEvent constructs a proactive Event for a GitHub issue or pull request
-// activity with normalized ExternalID and structured GitHubRef + Actor.
+// GitHubEvent constructs a proactive Event for a GitHub issue, pull request,
+// workflow run, or repository activity with normalized ExternalID and
+// structured GitHubRef + Actor.
 func GitHubEvent(input GitHubEventInput) (Event, error) {
-	key, err := NormalizeGitHubIssueKey(input.Owner, input.Repo, input.Number)
+	var (
+		key SubscriptionKey
+		err error
+	)
+	switch {
+	case input.Number > 0:
+		key, err = NormalizeGitHubIssueKey(input.Owner, input.Repo, input.Number)
+	case input.WorkflowRunID > 0:
+		key, err = NormalizeGitHubWorkflowRunKey(input.Owner, input.Repo, input.WorkflowRunID)
+	default:
+		key, err = NormalizeGitHubRepoKey(input.Owner, input.Repo)
+	}
 	if err != nil {
 		return Event{}, err
 	}
@@ -640,18 +709,23 @@ func GitHubEvent(input GitHubEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		GitHub: &GitHubRef{
-			Owner:          strings.ToLower(strings.TrimSpace(input.Owner)),
-			Repo:           strings.ToLower(strings.TrimSpace(input.Repo)),
-			Number:         input.Number,
-			EventType:      kind,
-			Action:         strings.ToLower(strings.TrimSpace(input.Action)),
-			CommentID:      strings.TrimSpace(input.CommentID),
-			HeadSHA:        strings.ToLower(strings.TrimSpace(input.HeadSHA)),
-			Conclusion:     strings.ToLower(strings.TrimSpace(input.Conclusion)),
-			ReviewState:    strings.ToLower(strings.TrimSpace(input.ReviewState)),
-			Merged:         input.Merged,
-			MergeableState: strings.ToLower(strings.TrimSpace(input.MergeableState)),
-			CommentBody:    strings.TrimSpace(input.CommentBody),
+			Owner:           strings.ToLower(strings.TrimSpace(input.Owner)),
+			Repo:            strings.ToLower(strings.TrimSpace(input.Repo)),
+			Number:          input.Number,
+			WorkflowRunID:   input.WorkflowRunID,
+			EventType:       kind,
+			Action:          strings.ToLower(strings.TrimSpace(input.Action)),
+			CommentID:       strings.TrimSpace(input.CommentID),
+			HeadSHA:         strings.ToLower(strings.TrimSpace(input.HeadSHA)),
+			Conclusion:      strings.ToLower(strings.TrimSpace(input.Conclusion)),
+			ReviewState:     strings.ToLower(strings.TrimSpace(input.ReviewState)),
+			Merged:          input.Merged,
+			MergeableState:  strings.ToLower(strings.TrimSpace(input.MergeableState)),
+			CommentBody:     strings.TrimSpace(input.CommentBody),
+			DeploymentState: strings.ToLower(strings.TrimSpace(input.DeploymentState)),
+			DeploymentEnv:   strings.TrimSpace(input.DeploymentEnv),
+			LabelName:       strings.TrimSpace(input.LabelName),
+			HasMention:      input.HasMention,
 		},
 	}, nil
 }

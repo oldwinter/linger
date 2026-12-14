@@ -149,6 +149,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/memory/tidy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Trigger working memory consolidation (tidy) for the calling Agent or a same-Sponsor Specialist Agent.
+     * @description Triggers the Ops-Diff memory consolidation pipeline for the calling Agent or an optional same-Sponsor target Agent. Enforces single-flight idempotency and per-Agent rate limiting. Disallowed in Task Contexts and External Non-Owner rooms.
+     */
+    post: operations["tidyAgentMemory"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -823,6 +843,40 @@ export interface paths {
     put?: never;
     /** Post a Routine message now without moving its next run */
     post: operations["runAgentRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/routines/runs/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List execution history runs for a Routine in the current room or a target Agent's Direct Room */
+    post: operations["listAgentRoutineRuns"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/routines/runs/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel an in-progress execution run of a Routine */
+    post: operations["cancelAgentRoutineRun"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3952,6 +4006,7 @@ export interface components {
       | "invalid_tool_arguments"
       | "provider_auth_failed"
       | "provider_rate_limited"
+      | "rate_limited"
       | "provider_unavailable"
       | "tool_execution_failed"
       | "incomplete_response"
@@ -4074,6 +4129,22 @@ export interface components {
       agent_memory: components["schemas"]["ForgetAgentMemorySummary"];
       knowledge: components["schemas"]["ForgetKnowledgeMemorySummary"];
       total_affected: number;
+    };
+    AgentTidyMemoryRequest: {
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When omitted, tidies the calling Agent's working memory. */
+      target_agent_id?: components["schemas"]["Id"];
+    };
+    /** @enum {string} */
+    AgentTidyMemoryStatus:
+      | "started"
+      | "already_running"
+      | "rate_limited"
+      | "noop";
+    AgentTidyMemoryResponse: {
+      agent_actor_id: components["schemas"]["Id"];
+      status: components["schemas"]["AgentTidyMemoryStatus"];
+      message: string;
+      retry_after_seconds?: number;
     };
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
@@ -5061,6 +5132,12 @@ export interface components {
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
       wait_event_kinds?: string[];
     };
+    /** @enum {string} */
+    RoutineReasoningEffort: "low" | "medium" | "high" | "xhigh";
+    /** @enum {string} */
+    RoutineRunsInMode: "room" | "new_thread" | "fresh_session";
+    /** @enum {string} */
+    RoutineResultsToMode: "room" | "thread" | "none";
     AgentCreateRoutineRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       name: string;
@@ -5072,6 +5149,13 @@ export interface components {
       schedule: components["schemas"]["AgentRoutineScheduleInput"];
       /** @description Optional model or tier override requested when this Routine fires. */
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
+      /** @description Optional same-Tenant Work Item linked to this Routine. */
+      work_item_id?: components["schemas"]["Id"];
+      /** @description Optional overdue grace window in minutes before a missed scheduled run is skipped. */
+      missed_run_grace_minutes?: number;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. */
       precheck_command?: string;
       /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
@@ -5161,6 +5245,13 @@ export interface components {
       listener?: components["schemas"]["AgentRoutineListener"];
       /** @description Optional model or tier override requested when this Routine runs. */
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
+      /** @description Optional same-Tenant Work Item linked to this Routine. */
+      work_item_id?: components["schemas"]["Id"];
+      /** @description Optional overdue grace window in minutes before a missed scheduled run is skipped. */
+      missed_run_grace_minutes?: number;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. */
       precheck_command?: string;
       /** @enum {string} */
@@ -5169,6 +5260,7 @@ export interface components {
         | "skipped_precheck"
         | "skipped_overlap"
         | "skipped_inactive"
+        | "skipped_missed_grace"
         | "skipped_closed"
         | "event_triggered"
         | "deadline_triggered";
@@ -5205,6 +5297,17 @@ export interface components {
       schedule?: components["schemas"]["AgentRoutineScheduleInput"];
       /** @description Omit to keep, set to override the model/tier, or null to clear. */
       model_override?: string | null;
+      /**
+       * @description Omit to keep, set to override reasoning effort, or null to clear.
+       * @enum {string|null}
+       */
+      reasoning_effort_override?: "low" | "medium" | "high" | "xhigh" | null;
+      /** @description Omit to keep, set to link a same-Tenant Work Item, or null to clear. */
+      work_item_id?: string | null;
+      /** @description Omit to keep, set overdue grace window in minutes, or null to clear. */
+      missed_run_grace_minutes?: number | null;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Omit to keep, set a precheck command, or null to clear. */
       precheck_command?: string | null;
       enabled?: boolean;
@@ -5223,6 +5326,63 @@ export interface components {
       /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), targets the Routine in that Specialist Agent's Direct Room with the Sponsor. */
       target_agent_id?: components["schemas"]["Id"];
     };
+    AgentListRoutineRunsRequest: {
+      routine_id: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), lists runs for a Routine in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
+      limit?: number;
+      cursor?: string;
+    };
+    /** @enum {string} */
+    RoutineRunTriggerKind:
+      | "scheduled"
+      | "manual"
+      | "once_wait"
+      | "watch_pr"
+      | "webhook"
+      | "app_listener";
+    /** @enum {string} */
+    RoutineRunStatus:
+      | "running"
+      | "succeeded"
+      | "failed"
+      | "skipped_precheck"
+      | "skipped_overlap"
+      | "skipped_missed_grace"
+      | "skipped_closed"
+      | "canceled";
+    RoutineRun: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      routine_id: components["schemas"]["Id"];
+      trigger_kind: components["schemas"]["RoutineRunTriggerKind"];
+      status: components["schemas"]["RoutineRunStatus"];
+      started_at: components["schemas"]["Timestamp"];
+      finished_at?: components["schemas"]["Timestamp"];
+      summary?: string;
+      error_message?: string;
+      trigger_payload_summary?: string;
+      run_session_id?: string;
+      message_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentListRoutineRunsResponse: {
+      runs: components["schemas"]["RoutineRun"][];
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    AgentCancelRoutineRunRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      routine_id: components["schemas"]["Id"];
+      run_id: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), cancels a running execution in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
+    };
+    AgentCancelRoutineRunResponse: {
+      run: components["schemas"]["RoutineRun"];
+    };
     AgentDeleteRoutineResponse: {
       /** @constant */
       deleted: true;
@@ -5239,6 +5399,7 @@ export interface components {
       /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), TeamHub provisions the PR watch in that Specialist Agent's Direct Room with the Sponsor and wakes that Specialist Agent. */
       target_agent_id?: components["schemas"]["Id"];
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
       /** @description Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by. */
       for_duration?: string;
       /**
@@ -5869,6 +6030,8 @@ export interface components {
       pick?: string[];
       /** @description Optional dot-separated JSON path used to extract a stable folding key. */
       subject_from?: string;
+      /** @description Optional case-insensitive substring matched against the serialized webhook payload text. */
+      contains?: string;
     };
     WebhookCreateRequest: {
       name: string;
@@ -5959,6 +6122,10 @@ export interface components {
       payload_summary: {
         [key: string]: unknown;
       };
+      /** @description Non-sensitive lowercase HTTP request headers retained for replay and headers.* filtering. */
+      sanitized_headers?: {
+        [key: string]: string;
+      };
       error_code?: string;
       received_at: components["schemas"]["Timestamp"];
     };
@@ -5972,6 +6139,10 @@ export interface components {
       /** @description Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries. */
       payload?: {
         [key: string]: unknown;
+      };
+      /** @description Optional sample HTTP headers for headers.* predicate evaluation (sensitive headers are stripped before evaluation). */
+      sample_headers?: {
+        [key: string]: string;
       };
       /** @description Optional filter rules override to dry-run; defaults to the endpoint's saved filters. */
       filters?: components["schemas"]["WebhookFilters"];
@@ -6290,6 +6461,8 @@ export interface components {
       auto_disabled_reason?: string;
       scope_repos: string[];
       scope_channels: string[];
+      /** @description Optional owner focus guidance injected inside an explicit untrusted <owner_focus> fence during read-only sweeps. */
+      focus_prompt?: string;
       /** @enum {string} */
       policy_mode: "read_only_sweep";
       /** Format: date-time */
@@ -6317,6 +6490,10 @@ export interface components {
       featured_suggestions_limit?: number;
       scope_repos?: string[];
       scope_channels?: string[];
+      /** @description Optional owner focus guidance for read-only sweeps (max 1000 characters; pass empty string or set clear_focus_prompt=true to clear). */
+      focus_prompt?: string;
+      /** @description When true, clears the persisted focus_prompt. */
+      clear_focus_prompt?: boolean;
     };
     /** @description Dispatch receipt for an on-demand read-only Look Around sweep. */
     AgentLookAroundRunResponse: {
@@ -7605,6 +7782,32 @@ export interface components {
       state: components["schemas"]["WorkItemState"];
       resolution?: components["schemas"]["WorkItemResolution"];
     };
+    WorkItemActiveAutomation: {
+      id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      name: string;
+      /** @enum {string} */
+      cadence_kind?:
+        | "daily"
+        | "weekly"
+        | "every_n_hours"
+        | "every_n_minutes"
+        | "once"
+        | "cron"
+        | "once_wait";
+      enabled: boolean;
+      next_run_at?: components["schemas"]["Timestamp"];
+      /** @enum {string} */
+      last_fire_status?:
+        | "fired"
+        | "skipped_precheck"
+        | "skipped_overlap"
+        | "skipped_inactive"
+        | "skipped_missed_grace"
+        | "skipped_closed"
+        | "event_triggered"
+        | "deadline_triggered";
+    };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];
       assigned_by: components["schemas"]["AgentActorRef"];
@@ -7634,6 +7837,7 @@ export interface components {
       child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
       deliverables?: components["schemas"]["WorkItemDeliverable"][];
       waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
+      active_automations?: components["schemas"]["WorkItemActiveAutomation"][];
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
       version: number;
@@ -9037,8 +9241,8 @@ export interface components {
         "application/json": components["schemas"]["AgentApiErrorEnvelope"];
       };
     };
-    /** @description The request payload exceeds the operation limit. */
-    PayloadTooLarge: {
+    /** @description A connected application Provider rejected a pre-dispatch request due to rate limiting. */
+    TooManyRequests: {
       headers: {
         [name: string]: unknown;
       };
@@ -9055,8 +9259,8 @@ export interface components {
         "application/json": components["schemas"]["AgentApiErrorEnvelope"];
       };
     };
-    /** @description A connected application Provider rejected a pre-dispatch request due to rate limiting. */
-    TooManyRequests: {
+    /** @description The request payload exceeds the operation limit. */
+    PayloadTooLarge: {
       headers: {
         [name: string]: unknown;
       };
@@ -9461,6 +9665,37 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  tidyAgentMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentTidyMemoryRequest"];
+      };
+    };
+    responses: {
+      /** @description Tidy trigger status (started, already_running, or noop). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentTidyMemoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };
   };
@@ -10500,6 +10735,67 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentRoutineResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentRoutineRuns: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentListRoutineRunsRequest"];
+      };
+    };
+    responses: {
+      /** @description Routine execution runs, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentListRoutineRunsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  cancelAgentRoutineRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCancelRoutineRunRequest"];
+      };
+    };
+    responses: {
+      /** @description The canceled Routine run. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCancelRoutineRunResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

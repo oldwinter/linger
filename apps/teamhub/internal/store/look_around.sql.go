@@ -187,7 +187,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at, last_fingerprint
+       created_at, updated_at, last_fingerprint, focus_prompt
 FROM agent_look_around_configs
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -227,6 +227,7 @@ func (q *Queries) GetAgentLookAroundConfig(ctx context.Context, arg GetAgentLook
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastFingerprint,
+		&i.FocusPrompt,
 	)
 	return i, err
 }
@@ -237,7 +238,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at, last_fingerprint
+       created_at, updated_at, last_fingerprint, focus_prompt
 FROM agent_look_around_configs
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -278,6 +279,7 @@ func (q *Queries) GetAgentLookAroundConfigForUpdate(ctx context.Context, arg Get
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastFingerprint,
+		&i.FocusPrompt,
 	)
 	return i, err
 }
@@ -837,7 +839,7 @@ SELECT c.agent_actor_id, c.tenant_id, c.enabled, c.cadence_preset, c.interval_ho
        c.max_active_suggestions, c.featured_suggestions_limit, c.consecutive_failures,
        c.auto_disabled_at, c.auto_disabled_reason, c.scope_repos_json, c.scope_channels_json,
        c.next_run_at, c.last_run_at, c.last_status, c.last_error, c.updated_by_actor_id,
-       c.created_at, c.updated_at, c.last_fingerprint
+       c.created_at, c.updated_at, c.last_fingerprint, c.focus_prompt
 FROM agent_look_around_configs c
 JOIN agent_registrations r
   ON r.actor_id = c.agent_actor_id
@@ -892,6 +894,7 @@ func (q *Queries) ListDueAgentLookAroundConfigs(ctx context.Context, arg ListDue
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.LastFingerprint,
+			&i.FocusPrompt,
 		); err != nil {
 			return nil, err
 		}
@@ -1289,7 +1292,8 @@ INSERT INTO agent_look_around_configs (
     active_hours_start, active_hours_end, timezone, max_duration_sec,
     max_active_suggestions, featured_suggestions_limit, consecutive_failures,
     auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
-    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id, last_fingerprint
+    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id, last_fingerprint,
+    focus_prompt
 )
 VALUES (
     $1::text,
@@ -1314,7 +1318,8 @@ VALUES (
     $20::text,
     $21::text,
     $22::text,
-    $23::text
+    $23::text,
+    $24::text
 )
 ON CONFLICT (agent_actor_id) DO UPDATE SET
     enabled = EXCLUDED.enabled,
@@ -1338,13 +1343,14 @@ ON CONFLICT (agent_actor_id) DO UPDATE SET
     last_error = EXCLUDED.last_error,
     updated_by_actor_id = EXCLUDED.updated_by_actor_id,
     last_fingerprint = EXCLUDED.last_fingerprint,
+    focus_prompt = EXCLUDED.focus_prompt,
     updated_at = clock_timestamp()
 RETURNING agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
           active_hours_start, active_hours_end, timezone, max_duration_sec,
           max_active_suggestions, featured_suggestions_limit, consecutive_failures,
           auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
           next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-          created_at, updated_at, last_fingerprint
+          created_at, updated_at, last_fingerprint, focus_prompt
 `
 
 type UpsertAgentLookAroundConfigParams struct {
@@ -1371,6 +1377,7 @@ type UpsertAgentLookAroundConfigParams struct {
 	LastError                string             `json:"last_error"`
 	UpdatedByActorID         pgtype.Text        `json:"updated_by_actor_id"`
 	LastFingerprint          string             `json:"last_fingerprint"`
+	FocusPrompt              pgtype.Text        `json:"focus_prompt"`
 }
 
 func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAgentLookAroundConfigParams) (AgentLookAroundConfig, error) {
@@ -1398,6 +1405,7 @@ func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAge
 		arg.LastError,
 		arg.UpdatedByActorID,
 		arg.LastFingerprint,
+		arg.FocusPrompt,
 	)
 	var i AgentLookAroundConfig
 	err := row.Scan(
@@ -1426,6 +1434,7 @@ func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAge
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastFingerprint,
+		&i.FocusPrompt,
 	)
 	return i, err
 }

@@ -337,6 +337,28 @@ func agentAPIWorkItemModel(item workitem.Item) api.AgentWorkItem {
 	}
 	model.Deliverables = &deliverables
 	model.WaitingWatchdogNotifiedAt = item.WaitingWatchdogNotifiedAt
+	if len(item.ActiveAutomations) > 0 {
+		automations := make([]api.WorkItemActiveAutomation, 0, len(item.ActiveAutomations))
+		for _, auto := range item.ActiveAutomations {
+			entry := api.WorkItemActiveAutomation{
+				Id:        auto.ID,
+				RoomId:    auto.RoomID,
+				Name:      auto.Name,
+				Enabled:   auto.Enabled,
+				NextRunAt: auto.NextRunAt,
+			}
+			if auto.CadenceKind != "" {
+				kind := api.WorkItemActiveAutomationCadenceKind(auto.CadenceKind)
+				entry.CadenceKind = &kind
+			}
+			if auto.LastFireStatus != nil {
+				status := api.WorkItemActiveAutomationLastFireStatus(*auto.LastFireStatus)
+				entry.LastFireStatus = &status
+			}
+			automations = append(automations, entry)
+		}
+		model.ActiveAutomations = &automations
+	}
 	model.OriginRoomId = item.OriginRoomID
 	model.OriginMessageId = item.OriginMessageID
 	model.WorkRoomId = item.WorkRoomID
