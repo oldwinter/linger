@@ -37,14 +37,16 @@ import {
   CompanionSection,
 } from "./companion-ui";
 
-function entitlementBadge(entitlement: CompanionEntitlement) {
-  if (entitlement.state === "grace_period") {
+function entitlementBadge(
+  entitlement: CompanionEntitlement | null | undefined,
+) {
+  if (entitlement?.state === "grace_period") {
     return { text: m.planBadgeGracePeriod, tone: "warning" as const };
   }
-  if (entitlement.state === "expired") {
+  if (entitlement?.state === "expired") {
     return { text: m.planBadgeExpired, tone: "danger" as const };
   }
-  switch (entitlement.plan) {
+  switch (entitlement?.plan) {
     case "self_hosted":
       return { text: m.planBadgeSelfHosted, tone: "success" as const };
     case "companion_pro":
@@ -84,11 +86,15 @@ export function CompanionPlanSection({
     (garden) => garden.status === "published",
   ).length;
 
-  const [modeDraft, setModeDraft] = useState<CompanionMode>(status.mode);
-  const [endpointDraft, setEndpointDraft] = useState(status.endpoint_url);
-  const [deviceNameDraft, setDeviceNameDraft] = useState(status.device_name);
+  const [modeDraft, setModeDraft] = useState<CompanionMode>(
+    status.mode ?? "local_only",
+  );
+  const [endpointDraft, setEndpointDraft] = useState(status.endpoint_url ?? "");
+  const [deviceNameDraft, setDeviceNameDraft] = useState(
+    status.device_name ?? "",
+  );
   const [pubKeyDraft, setPubKeyDraft] = useState(
-    status.custom_entitlement_public_key,
+    status.custom_entitlement_public_key ?? "",
   );
   const [voucherCode, setVoucherCode] = useState("");
   const [offlineToken, setOfflineToken] = useState("");
@@ -96,10 +102,10 @@ export function CompanionPlanSection({
   const [redeemNotice, setRedeemNotice] = useState(false);
 
   useEffect(() => {
-    setModeDraft(status.mode);
-    setEndpointDraft(status.endpoint_url);
-    setDeviceNameDraft(status.device_name);
-    setPubKeyDraft(status.custom_entitlement_public_key);
+    setModeDraft(status.mode ?? "local_only");
+    setEndpointDraft(status.endpoint_url ?? "");
+    setDeviceNameDraft(status.device_name ?? "");
+    setPubKeyDraft(status.custom_entitlement_public_key ?? "");
   }, [
     status.custom_entitlement_public_key,
     status.device_name,
@@ -137,12 +143,17 @@ export function CompanionPlanSection({
     },
   });
 
-  const entitlement = status.entitlement;
+  const entitlement = status.entitlement ?? null;
   const entitlementFeatures = Array.isArray(entitlement?.features)
     ? entitlement.features
     : [];
   const badge = entitlementBadge(entitlement);
-  const quotas = entitlement.quotas;
+  const quotas = {
+    max_devices: entitlement?.quotas?.max_devices ?? 0,
+    max_gardens: entitlement?.quotas?.max_gardens ?? 0,
+    snapshot_retention_days: entitlement?.quotas?.snapshot_retention_days ?? 0,
+    sync_storage_bytes: entitlement?.quotas?.sync_storage_bytes ?? 0,
+  };
   const storageUsedBytesRaw = (
     status as CompanionStatus & { readonly sync_storage_used_bytes?: unknown }
   ).sync_storage_used_bytes;
@@ -194,7 +205,7 @@ export function CompanionPlanSection({
                   ? storageUsedBytes !== null
                     ? `${formatCompanionBytes(storageUsedBytes)} / ${formatCompanionBytes(quotas.sync_storage_bytes)}`
                     : formatCompanionBytes(quotas.sync_storage_bytes)
-                  : entitlement.plan === "self_hosted"
+                  : entitlement?.plan === "self_hosted"
                     ? t(m.planQuotaUnlimited)
                     : "0 B"}
               </span>
@@ -242,7 +253,7 @@ export function CompanionPlanSection({
                       limit: quotas.max_gardens,
                       used: activeGardenCount,
                     })
-                  : entitlement.plan === "self_hosted"
+                  : entitlement?.plan === "self_hosted"
                     ? t(m.planQuotaUnlimited)
                     : "0"}
               </span>
@@ -396,12 +407,12 @@ export function CompanionPlanSection({
 
             <CompanionMetaRow>
               <StatusPill tone={badge.tone}>{t(badge.text)}</StatusPill>
-              {entitlement.key_id ? (
+              {entitlement?.key_id ? (
                 <span className="font-mono">
                   {t(m.planEntitlementKeyId, { keyId: entitlement.key_id })}
                 </span>
               ) : null}
-              {entitlement.expires_at ? (
+              {entitlement?.expires_at ? (
                 <span>
                   {t(m.planEntitlementExpires, {
                     time: formatDateTime(
@@ -412,7 +423,7 @@ export function CompanionPlanSection({
                   })}
                 </span>
               ) : null}
-              {entitlement.grace_until ? (
+              {entitlement?.grace_until ? (
                 <span>
                   {t(m.planEntitlementGraceUntil, {
                     time: formatDateTime(

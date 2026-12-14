@@ -16,10 +16,12 @@ export async function loadAllManifestPages<T>(
 
   do {
     const current = await loadPage({ cursor, limit: 100 });
-    items.push(...current.items);
-    if (!current.page.has_more) return items;
+    if (Array.isArray(current?.items)) {
+      items.push(...current.items);
+    }
+    if (!current?.page?.has_more) return items;
 
-    const nextCursor = current.page.next_cursor;
+    const nextCursor = current.page?.next_cursor;
     if (!nextCursor || seenCursors.has(nextCursor)) {
       throw new Error("TeamHub returned an invalid catalog cursor.");
     }

@@ -215,7 +215,9 @@ export function SettingsLayout() {
     retry: false,
   });
 
-  const phoneCount = phones.data?.items.length;
+  const phoneCount = Array.isArray(phones.data?.items)
+    ? phones.data.items.length
+    : undefined;
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 

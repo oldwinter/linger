@@ -354,4 +354,63 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
     expect(localized.events[0]?.display_name).toBe("\u67b6\u6784\u5b98");
     expect(localized.events[2]?.display_name).toBe("\u8bc4\u5ba1\u5b98");
   });
+
+  it("renders timelapse frames cleanly with '?' fallback when display_name is Go null (#1214)", () => {
+    const { ctx, ops } = createMeasuringCanvasMock();
+    const base = createSampleTimelapseData();
+    const withNullDisplayName = {
+      ...base,
+      events: [
+        {
+          ...base.events[0]!,
+          actor_id: "actor-deleted-1",
+          display_name: null as unknown as string,
+          label: null as unknown as string,
+          redacted_label: null as unknown as string,
+        },
+      ],
+    };
+
+    const anchors = collectDeskAnchors(
+      withNullDisplayName.events,
+      960,
+      540,
+      "16:9",
+    );
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.displayName).toBe("");
+
+    expect(() =>
+      renderTimelapseFrame(ctx, {
+        aspectRatio: "16:9",
+        data: withNullDisplayName,
+        height: 540,
+        labels: {
+          activeWindow: "1h 0m active",
+          brandMark: "LingerX",
+          dawnTitle: "Morning handoff ready",
+          idleReplayNote: "Team standing by overnight",
+          metrics: [],
+          redactedBadge: "Redacted",
+          titleNight: "While you slept",
+        },
+        palette: readTimelapseThemePalette(null),
+        progress: 0.4,
+        redact: false,
+        width: 960,
+      }),
+    ).not.toThrow();
+
+    expect(ops.some((op) => op.kind === "fillText" && op.value === "?")).toBe(
+      true,
+    );
+    expect(
+      ops.some(
+        (op) =>
+          op.kind === "fillText" &&
+          typeof op.value === "string" &&
+          op.value.startsWith("? · "),
+      ),
+    ).toBe(true);
+  });
 });

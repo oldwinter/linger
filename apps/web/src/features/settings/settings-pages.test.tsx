@@ -1048,6 +1048,24 @@ describe("Account API keys", () => {
     expect(blackRadio).toHaveAttribute("aria-checked", "true");
     expect(blackRadio).toHaveFocus();
   });
+
+  it("renders SettingsLayout safely when GET /v0/me/phones returns Go null items (#1214)", async () => {
+    const runtime = await testRuntime();
+    runtime.server.on("GET", "/v0/me/phones", () => ({
+      items: null as unknown as [],
+    }));
+    renderSettings(runtime, "/t/tenant-northstar/settings/general");
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "General" }),
+    ).toBeVisible();
+    const settingsNav = screen.getByRole("complementary", {
+      name: "Settings navigation",
+    });
+    expect(
+      within(settingsNav).getByRole("link", { name: "Phones" }),
+    ).toBeVisible();
+  });
 });
 
 async function testRuntime() {
