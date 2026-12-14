@@ -52,9 +52,10 @@ describe("evolution/guards Wave 2 live repository security ratchets", () => {
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
-  test("Guard 23: readonly-git-flag-and-precheck-confinement passes (#1233)", () => {
+  test("Guard 23: readonly-git-flag-and-precheck-confinement passes (#1233 / #1273)", () => {
     const res = checkReadOnlyGitAndPrecheckConfinement(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.ok(Array.isArray(res.measured.gitDiffNonValueFlagsPresent));
   });
 
   test("Guard 24: desktop-workspace-path-and-tun-fakeip-boundary passes (#1253 / #1259)", () => {
@@ -265,6 +266,93 @@ describe("evolution/guards Wave 2 synthetic regression proofs", () => {
       );
       assert.ok(res.violations.some((v) => v.includes('"$ENV"')));
     });
+  });
+
+  test("Guard 23 catches attached-only/boolean git diff flags in isGitDiffNonPathValueFlag and emits ratchet-down when legacy -U is fixed (#1273)", () => {
+    const validPrecheck = [
+      "package precheck",
+      'var jqBlockedFilterTokens = []string{"$ENV", "env", "input_filename", "debug"}',
+      "func validatePrecheckGit(args []string, resolvedRoot string) error {",
+      "  _ = permission.ValidateReadOnlyGitInWorkspace(args, resolvedRoot)",
+      '  _ = permission.CheckBannedReadOnlyGitSubcommandFlag("diff", "")',
+      "  _ = confineGitLineRangeSpec(args, resolvedRoot)",
+      "  _ = confineGitColonPaths(args, resolvedRoot)",
+      "  _, _ = ConfinePath(resolvedRoot, resolvedRoot)",
+      "  return nil",
+      "}",
+      "func ConfinePath(grantRoot, rawPath string) (string, error) {",
+      "  _ = permission.IsProtectedWorkspacePath(rawPath)",
+      "  res, _ := evalSymlinksWithMissingTail(rawPath)",
+      "  _ = permission.IsProtectedWorkspacePath(res)",
+      "  return res, nil",
+      "}",
+    ].join("\n");
+
+    const baseSweep = [
+      "package permission",
+      "func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (ReadOnlyGitInvocation, bool, string) {",
+      '  _ = checkBannedGitArgForSubcommand("diff", "")',
+      '  _ = checkGitProtectedOperand("", workspace)',
+      "  _, _ = validateReadOnlyGitDiff(args, workspace)",
+      '  return ReadOnlyGitInvocation{}, true, ""',
+      "}",
+      "func checkBannedGitArgForSubcommand(subcommand, arg string) string {",
+      '  bannedPrefixes := []string{"--config", "--contents", "--exec-path", "--ext-diff", "--textconv", "--output", "--orderfile", "--exclude-from", "--exclude-per-directory", "--ignore-revs-file", "--pathspec-from-file", "--no-index"}',
+      '  _ = bannedPrefixes; _ = len("--con"); _ = len("--ignore-revs"); _ = len("--pathspec-fr")',
+      "  switch sub {",
+      '  case "blame", "annotate":',
+      "    _ = hasBundledGitShortFlag(arg, 'S', \"\")",
+      '  case "ls-files":',
+      "    _ = hasBundledGitShortFlag(arg, 'X', \"\")",
+      '  case "diff", "log", "show":',
+      "    _ = hasBundledGitShortFlag(arg, 'O', \"\")",
+      "  }",
+      '  return ""',
+      "}",
+    ].join("\n");
+
+    const regressedDiffFlags = `${baseSweep}\nfunc isGitDiffNonPathValueFlag(flag string) bool {\n  switch flag {\n  case "-S", "-U", "--unified", "-M":\n    return true\n  default:\n    return false\n  }\n}\n`;
+    withMockTree(
+      {
+        "apps/computer/local-daemon/internal/permission/read_only_sweep.go":
+          regressedDiffFlags,
+        "apps/computer/local-daemon/internal/precheck/validator.go":
+          validPrecheck,
+      },
+      (root) => {
+        const res = checkReadOnlyGitAndPrecheckConfinement(root, {
+          readonly_git_diff_non_value_flag_legacy_sites: ["-U"],
+        });
+        assert.equal(res.ok, false);
+        assert.ok(res.violations.some((v) => v.includes('"--unified"')));
+        assert.ok(res.violations.some((v) => v.includes('"-M"')));
+        assert.ok(!res.violations.some((v) => v.includes('"-U"')));
+
+        const zeroDebt = checkReadOnlyGitAndPrecheckConfinement(root, {
+          readonly_git_diff_non_value_flag_legacy_sites: [],
+        });
+        assert.equal(zeroDebt.ok, false);
+        assert.ok(zeroDebt.violations.some((v) => v.includes('"-U"')));
+      },
+    );
+
+    const fixedDiffFlags = `${baseSweep}\nfunc isGitDiffNonPathValueFlag(flag string) bool {\n  switch flag {\n  case "-S", "-G", "-I":\n    return true\n  default:\n    return false\n  }\n}\n`;
+    withMockTree(
+      {
+        "apps/computer/local-daemon/internal/permission/read_only_sweep.go":
+          fixedDiffFlags,
+        "apps/computer/local-daemon/internal/precheck/validator.go":
+          validPrecheck,
+      },
+      (root) => {
+        const res = checkReadOnlyGitAndPrecheckConfinement(root, {
+          readonly_git_diff_non_value_flag_legacy_sites: ["-U"],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.equal(res.ratchetDownCandidates.length, 1);
+        assert.equal(res.ratchetDownCandidates[0].flag, "-U");
+      },
+    );
   });
 
   test("Guard 24 catches TUN Fake-IP over-broadening and Win32 device-namespace path bypasses (#1253 / #1259)", () => {

@@ -26,6 +26,10 @@ import {
   checkWorldRadioCspAirgapBoundary,
 } from "./v060-hardening-ratchet.mjs";
 import {
+  checkAutomationPrecheckAndRunSanitizationBoundary,
+  checkPrivacyAirlockOrgRegexSyncAndTelemetry,
+} from "./wave2-automation-privacy-ratchet.mjs";
+import {
   checkChromeExtensionCdpTakeoverBoundary,
   checkDesktopWorkspacePathAndTunFakeIpBoundary,
   checkPrivacyAirlockStrictJsonBoundary,
@@ -931,8 +935,10 @@ export function runAllAntiRegressionRatchets(
     checkChromeExtensionCdpTakeoverBoundary(repoRoot),
     checkVoiceMeetingCoachIsolationBoundary(repoRoot),
     checkPrivacyAirlockStrictJsonBoundary(repoRoot),
-    checkReadOnlyGitAndPrecheckConfinement(repoRoot),
+    checkReadOnlyGitAndPrecheckConfinement(repoRoot, baseline),
     checkDesktopWorkspacePathAndTunFakeIpBoundary(repoRoot),
+    checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
+    checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
