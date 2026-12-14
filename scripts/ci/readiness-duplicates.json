@@ -3519,6 +3519,10 @@
       "apps/teamhub/internal/app/handlers_local_speech.go",
       "apps/teamhub/internal/app/handlers_local_tts.go"
     ],
+    "if request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID) {": [
+      "apps/computer/local-daemon/internal/daemon/download_source.go",
+      "apps/computer/local-daemon/internal/daemon/local_models_kit.go"
+    ],
     "if resolved, evalErr := filepath.EvalSymlinks(hooksDir); evalErr == nil && resolved != \"\" {": [
       "apps/computer/local-daemon/internal/provider/native/antigravity_model_invoke.go",
       "apps/computer/local-daemon/internal/provider/native/antigravity_model_session.go"
