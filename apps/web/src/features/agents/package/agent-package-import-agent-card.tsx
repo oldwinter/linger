@@ -55,7 +55,7 @@ export function AgentPackageImportAgentCard({
   useGlobalRuntimeOverride: boolean;
 }) {
   const t = useT();
-  const resolution = item.runtime_resolution;
+  const resolution = item.runtime_resolution ?? undefined;
   const activeRuntimeSummary = draft.useCustomRuntime
     ? formatRuntimeSummary({
         computerName: availableComputers.find(
@@ -75,12 +75,12 @@ export function AgentPackageImportAgentCard({
           effort: effortDisplayLabel(globalRuntimeOverride.reasoningEffort, t),
         })
       : formatRuntimeSummary({
-          computerName: resolution.computer_display_name,
-          runtimeType: resolution.runtime_type,
-          model: resolution.model,
-          effort: effortDisplayLabel(resolution.reasoning_effort, t),
+          computerName: resolution?.computer_display_name,
+          runtimeType: resolution?.runtime_type,
+          model: resolution?.model,
+          effort: effortDisplayLabel(resolution?.reasoning_effort, t),
         });
-  const suggestedSummary = resolution.suggested
+  const suggestedSummary = resolution?.suggested
     ? formatRuntimeSummary({
         runtimeType: resolution.suggested.runtime_type,
         model: resolution.suggested.model,
@@ -90,7 +90,7 @@ export function AgentPackageImportAgentCard({
   const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
     draft.useCustomRuntime || useGlobalRuntimeOverride
       ? "explicit"
-      : resolution.match_kind;
+      : (resolution?.match_kind ?? "needs_setup");
 
   const conflictOptions: readonly (readonly [
     AgentPackageConflictPolicy,
@@ -235,7 +235,7 @@ export function AgentPackageImportAgentCard({
         ) : null}
         {!draft.useCustomRuntime &&
         !useGlobalRuntimeOverride &&
-        resolution.reason ? (
+        resolution?.reason ? (
           <p className="text-muted-foreground [overflow-wrap:anywhere]">
             {resolution.reason}
           </p>
@@ -325,19 +325,17 @@ export function AgentPackageImportAgentCard({
                       : resolveDraftForComputer(availableComputers, {
                           computerId:
                             current.runtime.computerId ||
-                            item.runtime_resolution.computer_id,
+                            resolution?.computer_id,
                           workspaceGrantId:
                             current.runtime.workspaceGrantId ||
-                            item.runtime_resolution.workspace_grant_id,
+                            resolution?.workspace_grant_id,
                           runtimeType:
                             current.runtime.runtimeType ||
-                            item.runtime_resolution.runtime_type,
-                          model:
-                            current.runtime.model ||
-                            item.runtime_resolution.model,
+                            resolution?.runtime_type,
+                          model: current.runtime.model || resolution?.model,
                           reasoningEffort:
                             current.runtime.reasoningEffort ||
-                            item.runtime_resolution.reasoning_effort,
+                            resolution?.reasoning_effort,
                         })
                     : current.runtime,
                 }));

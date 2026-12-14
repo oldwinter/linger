@@ -15,6 +15,7 @@ import {
   RoomChatLoading,
   RoomHeaderLoading,
 } from "./room-chat-loading";
+import { roomChatLoadingMessages } from "./room-chat-loading.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 
@@ -57,17 +58,22 @@ export function AuthenticatedRouteLoading({
   const t = useT();
   const route = classifyRoute(pathname, rooms, t);
 
+  const ariaLabel = route.directChat
+    ? t(roomChatLoadingMessages.loadingConversation)
+    : t(roomSurfaceMessages.loadingRoute, { name: route.label });
+  const statusText = route.directChat
+    ? t(roomChatLoadingMessages.loadingConversationStatus)
+    : t(roomSurfaceMessages.loadingRouteStatus, { name: route.label });
+
   return (
     <div
       aria-busy="true"
-      aria-label={t(roomSurfaceMessages.loadingRoute, { name: route.label })}
+      aria-label={ariaLabel}
       className="route-loading-surface flex min-h-0 flex-1 overflow-hidden bg-app-surface"
       data-loading-route={route.kind}
       role="status"
     >
-      <span className="sr-only">
-        {t(roomSurfaceMessages.loadingRouteStatus, { name: route.label })}
-      </span>
+      <span className="sr-only">{statusText}</span>
       {route.kind === "room" ? (
         <RoomLoading />
       ) : route.kind === "dashboard" ? (
@@ -84,11 +90,11 @@ export function AuthenticatedRouteLoading({
 }
 
 type LoadingRoute =
-  | { kind: "dashboard"; label: string }
-  | { kind: "document"; label: string }
-  | { kind: "library"; label: string }
-  | { kind: "page"; label: string }
-  | { kind: "room"; label: string };
+  | { directChat?: false; kind: "dashboard"; label: string }
+  | { directChat?: false; kind: "document"; label: string }
+  | { directChat?: false; kind: "library"; label: string }
+  | { directChat?: false; kind: "page"; label: string }
+  | { directChat?: boolean; kind: "room"; label: string };
 
 function classifyRoute(
   pathname: string,
@@ -107,6 +113,13 @@ function classifyRoute(
   if (roomsIndex >= 0 && segments[roomsIndex + 1]) {
     const roomId = safeDecodeURIComponent(segments[roomsIndex + 1]!);
     const room = rooms.find((candidate) => candidate.id === roomId);
+    if (room?.kind === "direct") {
+      return {
+        directChat: true,
+        kind: "room",
+        label: t(roomSurfaceMessages.routeRoom),
+      };
+    }
     return {
       kind: "room",
       label: room?.name ?? t(roomSurfaceMessages.routeRoom),

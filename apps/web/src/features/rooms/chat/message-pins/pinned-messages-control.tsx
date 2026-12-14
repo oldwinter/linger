@@ -62,8 +62,12 @@ export function PinnedMessagesControl({
   // The toggle rereads the Pinned list in its finally, so a success removes the
   // entry and the header's list follows without a reload, while a failure
   // leaves the authoritative pin in place.
+  const unpinningIdsRef = useRef<Set<string>>(new Set());
   const unpin = useMutation({
     mutationFn: (pin: MessagePin) => togglePin(pin.message, true),
+    onSettled: (_data, _error, pin) => {
+      unpinningIdsRef.current.delete(pin.message.id);
+    },
   });
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -342,7 +346,7 @@ export function PinnedMessagesControl({
                                 text={pin.message.author?.display_name ?? ""}
                               />
                             </p>
-                            <p className="line-clamp-2 text-xs text-app-ink">
+                            <p className="line-clamp-2 text-xs text-app-ink [overflow-wrap:anywhere]">
                               <HighlightedText
                                 query={query}
                                 text={
@@ -367,7 +371,16 @@ export function PinnedMessagesControl({
                               </Button>
                               <Button
                                 disabled={unpinning}
-                                onClick={() => unpin.mutate(pin)}
+                                onClick={() => {
+                                  if (
+                                    unpinning ||
+                                    unpinningIdsRef.current.has(pin.message.id)
+                                  ) {
+                                    return;
+                                  }
+                                  unpinningIdsRef.current.add(pin.message.id);
+                                  unpin.mutate(pin);
+                                }}
                                 size="compact"
                                 tone="ghost"
                               >

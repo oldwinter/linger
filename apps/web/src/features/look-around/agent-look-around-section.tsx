@@ -21,212 +21,32 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
-import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { agentLookAroundMessages as m } from "./agent-look-around.messages";
-
-type LookAroundConfig = components["schemas"]["AgentLookAroundConfig"];
-type LookAroundCadencePreset = components["schemas"]["LookAroundCadencePreset"];
-type LookAroundLastStatus = components["schemas"]["LookAroundLastStatus"];
-type LookAroundSuggestion = components["schemas"]["AgentLookAroundSuggestion"];
-type LookAroundSuggestionCategory =
-  components["schemas"]["LookAroundSuggestionCategory"];
-type LookAroundSuggestionPriority =
-  components["schemas"]["LookAroundSuggestionPriority"];
-type LookAroundSuggestionStatus =
-  components["schemas"]["LookAroundSuggestionStatus"];
-type SuggestionStatusFilter =
-  | "open"
-  | "snoozed"
-  | "promoted"
-  | "dismissed"
-  | "all";
-
-interface ConfigDraft {
-  cadencePreset: LookAroundCadencePreset;
-  intervalHours: string;
-  weekdaysOnly: boolean;
-  activeHoursStart: string;
-  activeHoursEnd: string;
-  timezone: string;
-  maxDurationSec: string;
-  scopeReposText: string;
-  scopeChannelsText: string;
-  focusPrompt: string;
-}
-
-const STATUS_FILTERS: readonly (readonly [
-  SuggestionStatusFilter,
-  Message<string>,
-])[] = [
-  ["open", m.filterOpen],
-  ["snoozed", m.filterSnoozed],
-  ["promoted", m.filterPromoted],
-  ["dismissed", m.filterDismissed],
-  ["all", m.filterAll],
-];
-
-const LAST_STATUS_LABELS: Record<LookAroundLastStatus, Message<string>> = {
-  idle: m.statusIdle,
-  queued: m.statusQueued,
-  running: m.statusRunning,
-  succeeded: m.statusSucceeded,
-  skipped_unchanged: m.statusSkippedUnchanged,
-  skipped_asleep: m.statusSkippedAsleep,
-  failed: m.statusFailed,
-  auto_disabled: m.statusAutoDisabled,
-};
-
-const PRIORITY_LABELS: Record<LookAroundSuggestionPriority, Message<string>> = {
-  low: m.priorityLow,
-  medium: m.priorityMedium,
-  high: m.priorityHigh,
-  urgent: m.priorityUrgent,
-};
-
-const CATEGORY_LABELS: Record<LookAroundSuggestionCategory, Message<string>> = {
-  pr_review: m.categoryPrReview,
-  ci_failure: m.categoryCiFailure,
-  issue_triage: m.categoryIssueTriage,
-  stale_branch: m.categoryStaleBranch,
-  code_health: m.categoryCodeHealth,
-  channel_followup: m.categoryChannelFollowup,
-  general: m.categoryGeneral,
-};
-
-const SUGGESTION_STATUS_LABELS: Record<
-  LookAroundSuggestionStatus,
-  Message<string>
-> = {
-  open: m.suggestionStatusOpen,
-  snoozed: m.suggestionStatusSnoozed,
-  promoted: m.suggestionStatusPromoted,
-  dismissed: m.suggestionStatusDismissed,
-};
-
-export function agentLookAroundConfigQueryKey(
-  tenantId: string,
-  agentId: string,
-) {
-  return ["agent-look-around-config", tenantId, agentId] as const;
-}
-
-export function agentLookAroundSuggestionsQueryKey(
-  tenantId: string,
-  agentId: string,
-  status: SuggestionStatusFilter,
-) {
-  return ["agent-look-around-suggestions", tenantId, agentId, status] as const;
-}
-
-interface ConfigFieldErrors {
-  intervalHours?: string;
-  maxDurationSec?: string;
-  activeHoursStart?: string;
-  activeHoursEnd?: string;
-  focusPrompt?: string;
-}
-
-const FOCUS_PROMPT_MAX_LENGTH = 1000;
-
-const DISMISS_UNDO_SECONDS = 5;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasOwnMessage(
-  table: Record<string, Message<string>>,
-  key: string,
-): boolean {
-  return Object.prototype.hasOwnProperty.call(table, key);
-}
-
-function resolveEnumLabel(
-  table: Record<string, Message<string>>,
-  value: unknown,
-  t: (message: Message<string>) => string,
-  fallback: Message<string>,
-): string {
-  if (typeof value === "string" && value.trim().length > 0) {
-    return hasOwnMessage(table, value) ? t(table[value]!) : value;
-  }
-  return t(fallback);
-}
-
-function formatFiniteNumberInput(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? String(value)
-    : "";
-}
-
-function parseStrictIntegerInRange(
-  raw: string,
-  min: number,
-  max: number,
-): number | null {
-  const trimmed = raw.trim();
-  if (!/^-?\d+$/u.test(trimmed)) return null;
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
-    return null;
-  }
-  return parsed;
-}
-
-function draftFromConfig(config: LookAroundConfig): ConfigDraft {
-  const cadencePreset: LookAroundCadencePreset =
-    typeof config.cadence_preset === "string" && config.cadence_preset
-      ? config.cadence_preset
-      : "weekdays_4h";
-  return {
-    cadencePreset,
-    intervalHours: formatFiniteNumberInput(config.interval_hours),
-    weekdaysOnly:
-      cadencePreset === "weekdays_4h"
-        ? true
-        : typeof config.weekdays_only === "boolean"
-          ? config.weekdays_only
-          : false,
-    activeHoursStart: formatFiniteNumberInput(config.active_hours_start),
-    activeHoursEnd: formatFiniteNumberInput(config.active_hours_end),
-    timezone: typeof config.timezone === "string" ? config.timezone : "UTC",
-    maxDurationSec: formatFiniteNumberInput(config.max_duration_sec),
-    scopeReposText: Array.isArray(config.scope_repos)
-      ? config.scope_repos.join(", ")
-      : "",
-    scopeChannelsText: Array.isArray(config.scope_channels)
-      ? config.scope_channels.join(", ")
-      : "",
-    focusPrompt:
-      typeof config.focus_prompt === "string" ? config.focus_prompt : "",
-  };
-}
-
-function splitCommaList(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function isSafeExternalUrl(raw?: string): raw is string {
-  if (!raw) return false;
-  return raw.startsWith("https://") || raw.startsWith("http://");
-}
-
-function formatShortTimestamp(iso?: string, locale?: string): string {
-  if (!iso) return "";
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString(locale, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+import {
+  CATEGORY_LABELS,
+  DISMISS_UNDO_SECONDS,
+  draftFromConfig,
+  FOCUS_PROMPT_MAX_LENGTH,
+  formatShortTimestamp,
+  isRecord,
+  isSafeExternalUrl,
+  LAST_STATUS_LABELS,
+  parseStrictIntegerInRange,
+  PRIORITY_LABELS,
+  resolveEnumLabel,
+  splitCommaList,
+  STATUS_FILTERS,
+  SUGGESTION_STATUS_LABELS,
+  type ConfigDraft,
+  type ConfigFieldErrors,
+  type LookAroundCadencePreset,
+  type LookAroundLastStatus,
+  type LookAroundSuggestion,
+  type LookAroundSuggestionPriority,
+  type SuggestionStatusFilter,
+} from "./agent-look-around-utils";
 
 function lastStatusToneClass(status: LookAroundLastStatus): string {
   switch (status) {
@@ -254,6 +74,21 @@ function priorityToneClass(priority: LookAroundSuggestionPriority): string {
     default:
       return "bg-sidebar-muted text-muted-foreground";
   }
+}
+
+export function agentLookAroundConfigQueryKey(
+  tenantId: string,
+  agentId: string,
+) {
+  return ["agent-look-around-config", tenantId, agentId] as const;
+}
+
+export function agentLookAroundSuggestionsQueryKey(
+  tenantId: string,
+  agentId: string,
+  status: SuggestionStatusFilter,
+) {
+  return ["agent-look-around-suggestions", tenantId, agentId, status] as const;
 }
 
 export function AgentLookAroundSection({
@@ -284,6 +119,9 @@ export function AgentLookAroundSection({
   const [promotedNumbers, setPromotedNumbers] = useState<
     Record<string, number>
   >({});
+  const updateConfigLockRef = useRef(false);
+  const triggerRunLockRef = useRef(false);
+  const inFlightSuggestionIdsRef = useRef<Set<string>>(new Set());
 
   const configKey = agentLookAroundConfigQueryKey(tenantId, agentId);
   const suggestionsKey = agentLookAroundSuggestionsQueryKey(
@@ -356,6 +194,9 @@ export function AgentLookAroundSection({
           : t(m.saveError),
       );
     },
+    onSettled: () => {
+      updateConfigLockRef.current = false;
+    },
   });
 
   const triggerRunMutation = useMutation({
@@ -395,6 +236,9 @@ export function AgentLookAroundSection({
           : t(m.runFailed),
       );
     },
+    onSettled: () => {
+      triggerRunLockRef.current = false;
+    },
   });
 
   const promoteMutation = useMutation({
@@ -422,6 +266,9 @@ export function AgentLookAroundSection({
           : t(m.actionFailed),
       );
     },
+    onSettled: (_data, _error, suggestionId) => {
+      inFlightSuggestionIdsRef.current.delete(suggestionId);
+    },
   });
 
   const snoozeMutation = useMutation({
@@ -445,6 +292,9 @@ export function AgentLookAroundSection({
           ? err.message
           : t(m.actionFailed),
       );
+    },
+    onSettled: (_data, _error, suggestionId) => {
+      inFlightSuggestionIdsRef.current.delete(suggestionId);
     },
   });
 
@@ -472,11 +322,19 @@ export function AgentLookAroundSection({
           : t(m.actionFailed),
       );
     },
+    onSettled: (_data, _error, suggestionId) => {
+      inFlightSuggestionIdsRef.current.delete(suggestionId);
+    },
   });
 
-  const commitDismiss = dismissMutation.mutate;
+  const dismissMutate = dismissMutation.mutate;
+  const commitDismissRef = useRef<(suggestionId: string) => void>(() => {});
+  const commitDismiss = (suggestionId: string) => {
+    if (inFlightSuggestionIdsRef.current.has(suggestionId)) return;
+    inFlightSuggestionIdsRef.current.add(suggestionId);
+    dismissMutate(suggestionId);
+  };
   const pendingDismissRef = useRef(pendingDismiss);
-  const commitDismissRef = useRef(commitDismiss);
 
   useEffect(() => {
     pendingDismissRef.current = pendingDismiss;
@@ -509,13 +367,13 @@ export function AgentLookAroundSection({
       const targetId = pendingDismiss.item.id;
       pendingDismissRef.current = null;
       setPendingDismiss(null);
-      commitDismiss(targetId);
+      commitDismissRef.current(targetId);
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [commitDismiss, pendingDismiss]);
+  }, [pendingDismiss]);
 
   function queueDismiss(item: LookAroundSuggestion) {
-    if (!canEdit) return;
+    if (!canEdit || inFlightSuggestionIdsRef.current.has(item.id)) return;
     setActionError(null);
     if (pendingDismiss && pendingDismiss.item.id !== item.id) {
       commitDismiss(pendingDismiss.item.id);
@@ -523,6 +381,32 @@ export function AgentLookAroundSection({
     const nextPending = { item, secondsLeft: DISMISS_UNDO_SECONDS };
     pendingDismissRef.current = nextPending;
     setPendingDismiss(nextPending);
+  }
+
+  function handleTriggerRun() {
+    if (
+      !canEdit ||
+      triggerRunLockRef.current ||
+      triggerRunMutation.isPending ||
+      configQuery.isLoading ||
+      config?.last_status === "running"
+    ) {
+      return;
+    }
+    triggerRunLockRef.current = true;
+    triggerRunMutation.mutate();
+  }
+
+  function handlePromoteSuggestion(suggestionId: string) {
+    if (!canEdit || inFlightSuggestionIdsRef.current.has(suggestionId)) return;
+    inFlightSuggestionIdsRef.current.add(suggestionId);
+    promoteMutation.mutate(suggestionId);
+  }
+
+  function handleSnoozeSuggestion(suggestionId: string) {
+    if (!canEdit || inFlightSuggestionIdsRef.current.has(suggestionId)) return;
+    inFlightSuggestionIdsRef.current.add(suggestionId);
+    snoozeMutation.mutate(suggestionId);
   }
 
   function handleFilterChange(nextFilter: SuggestionStatusFilter) {
@@ -561,7 +445,14 @@ export function AgentLookAroundSection({
 
   function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || !canEdit) return;
+    if (
+      !draft ||
+      !canEdit ||
+      updateConfigLockRef.current ||
+      updateConfigMutation.isPending
+    ) {
+      return;
+    }
     const nextErrors: ConfigFieldErrors = {};
     const requiresInterval = draft.cadencePreset === "custom_hours";
     const intervalHours = requiresInterval
@@ -627,6 +518,7 @@ export function AgentLookAroundSection({
       : prevFocus
         ? { clear_focus_prompt: true }
         : {};
+    updateConfigLockRef.current = true;
     updateConfigMutation.mutate({
       cadence_preset: draft.cadencePreset,
       ...(requiresInterval && intervalHours !== null
@@ -705,10 +597,7 @@ export function AgentLookAroundSection({
             configQuery.isLoading ||
             config?.last_status === "running"
           }
-          onClick={() => {
-            if (!canEdit) return;
-            triggerRunMutation.mutate();
-          }}
+          onClick={handleTriggerRun}
           size="compact"
           tone="secondary"
           type="button"
@@ -786,7 +675,14 @@ export function AgentLookAroundSection({
                 className="group relative inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
                 disabled={formDisabled}
                 onClick={() => {
-                  if (!canEdit) return;
+                  if (
+                    !canEdit ||
+                    updateConfigLockRef.current ||
+                    updateConfigMutation.isPending
+                  ) {
+                    return;
+                  }
+                  updateConfigLockRef.current = true;
                   updateConfigMutation.mutate({ enabled: !config.enabled });
                 }}
                 role="switch"
@@ -1427,7 +1323,7 @@ export function AgentLookAroundSection({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           disabled={busy}
-                          onClick={() => promoteMutation.mutate(item.id)}
+                          onClick={() => handlePromoteSuggestion(item.id)}
                           size="compact"
                           tone="primary"
                           type="button"
@@ -1442,7 +1338,7 @@ export function AgentLookAroundSection({
                         </Button>
                         <Button
                           disabled={busy}
-                          onClick={() => snoozeMutation.mutate(item.id)}
+                          onClick={() => handleSnoozeSuggestion(item.id)}
                           size="compact"
                           tone="secondary"
                           type="button"

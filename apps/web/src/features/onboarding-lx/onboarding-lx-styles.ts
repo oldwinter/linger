@@ -5,6 +5,28 @@
 const STYLE_ELEMENT_ID = "lingerx-onboarding-lx-styles";
 
 const ONBOARDING_LX_CSS = `
+.app-dialog.olx-modal-dialog {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+.app-dialog.olx-modal-dialog::backdrop {
+  background: rgba(10, 12, 18, 0.42);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  animation: olxFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="dark"] .app-dialog.olx-modal-dialog::backdrop {
+  background: rgba(5, 6, 10, 0.74);
+}
+
 .olx-backdrop {
   position: fixed;
   inset: 0;

@@ -242,6 +242,10 @@ export function HerdrCoreWorkbench({
   const targetEpochRef = useRef(0);
   const prevComputerIdRef = useRef(computerId);
   const prevSelectionKeyRef = useRef({ computerId, initialAddress });
+  const launchingRef = useRef(false);
+  const startingLocalCoreRef = useRef(false);
+  const quickKeyLockRef = useRef(false);
+  const syncingLockRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -262,6 +266,10 @@ export function HerdrCoreWorkbench({
     prevComputerIdRef.current = computerId;
     targetEpochRef.current += 1;
     if (switched) {
+      launchingRef.current = false;
+      startingLocalCoreRef.current = false;
+      quickKeyLockRef.current = false;
+      syncingLockRef.current = false;
       setStartingLocalCore(false);
       setLaunchOpen(false);
       setLaunching(false);
@@ -470,7 +478,8 @@ export function HerdrCoreWorkbench({
   }
 
   async function handleStartLocalCore() {
-    if (!desktopApi) return;
+    if (!desktopApi || startingLocalCoreRef.current) return;
+    startingLocalCoreRef.current = true;
     const epoch = targetEpochRef.current;
     setStartingLocalCore(true);
     setStartError(null);
@@ -490,6 +499,7 @@ export function HerdrCoreWorkbench({
       }
     } finally {
       if (isEpochCurrent(epoch)) {
+        startingLocalCoreRef.current = false;
         setStartingLocalCore(false);
       }
     }
@@ -499,6 +509,8 @@ export function HerdrCoreWorkbench({
     request: HerdrCoreLaunchRequest,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
   ) {
+    if (launchingRef.current) return;
+    launchingRef.current = true;
     const epoch = targetEpochRef.current;
     setLaunching(true);
     setLaunchError(null);
@@ -549,6 +561,7 @@ export function HerdrCoreWorkbench({
       }
     } finally {
       if (isEpochCurrent(epoch)) {
+        launchingRef.current = false;
         setLaunching(false);
       }
     }
@@ -561,9 +574,11 @@ export function HerdrCoreWorkbench({
     if (
       !canWrite ||
       terminal !== selectedTerminal ||
+      quickKeyLockRef.current ||
       quickKeyBusyAddress !== null
     )
       return;
+    quickKeyLockRef.current = true;
     const epoch = targetEpochRef.current;
     setQuickKeyBusyAddress(terminal.address);
     setActionError(null);
@@ -577,6 +592,7 @@ export function HerdrCoreWorkbench({
       }
     } finally {
       if (isEpochCurrent(epoch)) {
+        quickKeyLockRef.current = false;
         setQuickKeyBusyAddress(null);
       }
     }
@@ -586,6 +602,8 @@ export function HerdrCoreWorkbench({
     terminal: HerdrCoreTerminal,
     spaceName: string,
   ) {
+    if (syncingLockRef.current) return;
+    syncingLockRef.current = true;
     const epoch = targetEpochRef.current;
     setSyncingAddress(terminal.address);
     setActionError(null);
@@ -612,6 +630,7 @@ export function HerdrCoreWorkbench({
       }
     } finally {
       if (isEpochCurrent(epoch)) {
+        syncingLockRef.current = false;
         setSyncingAddress(null);
       }
     }

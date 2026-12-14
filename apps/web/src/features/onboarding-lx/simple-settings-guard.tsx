@@ -78,15 +78,6 @@ export function SimpleSettingsReturnBar({
             />
             <span>{t(m.settingsQuickPairPhone)}</span>
           </button>
-          <button
-            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-            data-testid="simple-settings-open-guide"
-            onClick={() => onboarding.openGuide({ mode: "revisit" })}
-            type="button"
-          >
-            <Icon className="text-app-success" icon={SparklesIcon} size={13} />
-            <span>{t(m.settingsEssentialGuide)}</span>
-          </button>
         </div>
       ) : null}
     </div>
@@ -147,7 +138,7 @@ export function SimpleSettingsEssentialsNav({
         <button
           className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-testid="simple-settings-nav-guide"
-          onClick={() => onboarding.openGuide({ mode: "revisit" })}
+          onClick={() => onboarding.setChecklistOpen(true)}
           type="button"
         >
           <Icon className="text-app-success" icon={SparklesIcon} size={14} />

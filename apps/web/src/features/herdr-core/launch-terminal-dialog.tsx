@@ -117,6 +117,8 @@ export function LaunchTerminalDialog({
   const t = useT();
   const formRef = useRef<HTMLFormElement>(null);
   const workItemPickerRef = useRef<HTMLDivElement>(null);
+  const submittingRef = useRef(false);
+  const pickingFolderRef = useRef(false);
   const formId = useId();
   const machineFieldId = useId();
   const nameFieldId = useId();
@@ -267,7 +269,8 @@ export function LaunchTerminalDialog({
 
   async function handleBrowseFolder() {
     const pick = getDesktopWorkspaceBridge()?.pick;
-    if (!pick || pickingFolder || pending) return;
+    if (!pick || pickingFolderRef.current || pickingFolder || pending) return;
+    pickingFolderRef.current = true;
     setPickingFolder(true);
     try {
       const granted = await pick();
@@ -275,12 +278,14 @@ export function LaunchTerminalDialog({
         setCwd(granted.path);
       }
     } finally {
+      pickingFolderRef.current = false;
       setPickingFolder(false);
     }
   }
 
   function submitLaunch() {
-    if (launchDisabled) return;
+    if (launchDisabled || submittingRef.current) return;
+    submittingRef.current = true;
 
     const labels: Record<string, string> = {};
     if (bindRoom && defaultRoomId) {
@@ -326,7 +331,9 @@ export function LaunchTerminalDialog({
         : {}),
     };
 
-    void onLaunch(request);
+    void Promise.resolve(onLaunch(request)).finally(() => {
+      submittingRef.current = false;
+    });
   }
 
   useEffect(() => {

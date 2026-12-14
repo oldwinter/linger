@@ -126,7 +126,7 @@ function resolveDefaultGlobalRuntime(
   }
   const agents = response ? normalizePreviewAgents(response) : [];
   const firstResolved = agents.find(
-    (item) => item.runtime_resolution.status === "resolved",
+    (item) => item.runtime_resolution?.status === "resolved",
   )?.runtime_resolution;
   return resolveDraftForComputer(computers, {
     computerId: current?.computerId || firstResolved?.computer_id,
@@ -241,17 +241,18 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       : [];
     const nextDrafts: Record<string, PerAgentImportDraft> = {};
     for (const item of agents) {
+      const resolution = item.runtime_resolution;
       nextDrafts[item.slug] = {
         include: true,
         name: "",
         conflictPolicy: item.effective_conflict_policy,
         useCustomRuntime: false,
         runtime: resolveDraftForComputer(computers, {
-          computerId: item.runtime_resolution.computer_id,
-          workspaceGrantId: item.runtime_resolution.workspace_grant_id,
-          runtimeType: item.runtime_resolution.runtime_type,
-          model: item.runtime_resolution.model,
-          reasoningEffort: item.runtime_resolution.reasoning_effort,
+          computerId: resolution?.computer_id,
+          workspaceGrantId: resolution?.workspace_grant_id,
+          runtimeType: resolution?.runtime_type,
+          model: resolution?.model,
+          reasoningEffort: resolution?.reasoning_effort,
         }),
       };
     }
@@ -269,12 +270,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       const nextDrafts: Record<string, PerAgentImportDraft> = {};
       for (const item of agents) {
         const existing = prev[item.slug];
+        const resolution = item.runtime_resolution;
         const resolutionSeed: TargetRuntimeDraft = {
-          computerId: item.runtime_resolution.computer_id,
-          workspaceGrantId: item.runtime_resolution.workspace_grant_id,
-          runtimeType: item.runtime_resolution.runtime_type,
-          model: item.runtime_resolution.model,
-          reasoningEffort: item.runtime_resolution.reasoning_effort,
+          computerId: resolution?.computer_id,
+          workspaceGrantId: resolution?.workspace_grant_id,
+          runtimeType: resolution?.runtime_type,
+          model: resolution?.model,
+          reasoningEffort: resolution?.reasoning_effort,
         };
         if (!existing) {
           nextDrafts[item.slug] = {
@@ -429,7 +431,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     ) {
       return false;
     }
-    return item.runtime_resolution.status !== "resolved";
+    return item.runtime_resolution?.status !== "resolved";
   });
 
   const anyWorkspaceSelected =

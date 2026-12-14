@@ -11,10 +11,18 @@ import {
   SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -30,6 +38,15 @@ import {
 import { StarterCards } from "./starter-cards";
 import { formatBytesCompact } from "./store";
 
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
 export function OnboardingLxModal({
   initialStep,
   mode,
@@ -40,6 +57,7 @@ export function OnboardingLxModal({
   ensureOnboardingLxStyles();
   const onboarding = useOnboardingLx();
   const t = useT();
+  const modalRef = useRef<HTMLDivElement>(null);
   const { isDesktop, desktopState } = onboarding;
   const totalSteps = isDesktop ? 2 : 1;
   const [step, setStep] = useState<1 | 2>(isDesktop ? initialStep : 2);
@@ -93,6 +111,65 @@ export function OnboardingLxModal({
     [onboarding, t],
   );
 
+  useLayoutEffect(() => {
+    const modalEl = modalRef.current;
+    if (!modalEl) return;
+
+    const dialogEl = modalEl.closest("dialog");
+    const isolatedNodes: Array<{
+      readonly el: HTMLElement;
+      readonly prevAriaHidden: string | null;
+      readonly prevInertAttr: string | null;
+      readonly prevInertProp: boolean;
+    }> = [];
+    for (const child of Array.from(document.body.children)) {
+      if (
+        !(child instanceof HTMLElement) ||
+        child === dialogEl ||
+        child.contains(modalEl)
+      ) {
+        continue;
+      }
+      isolatedNodes.push({
+        el: child,
+        prevAriaHidden: child.getAttribute("aria-hidden"),
+        prevInertAttr: child.getAttribute("inert"),
+        prevInertProp: Boolean(child.inert),
+      });
+      child.setAttribute("aria-hidden", "true");
+      child.setAttribute("inert", "");
+      child.inert = true;
+    }
+
+    if (!modalEl.contains(document.activeElement)) {
+      modalEl.focus({ preventScroll: true });
+    }
+
+    return () => {
+      for (const record of isolatedNodes) {
+        if (record.prevAriaHidden === null) {
+          record.el.removeAttribute("aria-hidden");
+        } else {
+          record.el.setAttribute("aria-hidden", record.prevAriaHidden);
+        }
+        if (record.prevInertAttr === null) {
+          record.el.removeAttribute("inert");
+        } else {
+          record.el.setAttribute("inert", record.prevInertAttr);
+        }
+        record.el.inert = record.prevInertProp;
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const modalEl = modalRef.current;
+    if (!modalEl) return;
+    if (!modalEl.contains(document.activeElement)) {
+      modalEl.focus({ preventScroll: true });
+    }
+  }, [step]);
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.isComposing || event.keyCode === 229) return;
@@ -107,6 +184,41 @@ export function OnboardingLxModal({
         if (captured) {
           setRecording(false);
           void onboarding.setQuickPanelShortcut(captured);
+        }
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const modalEl = modalRef.current;
+        if (!modalEl) return;
+        const focusables = Array.from(
+          modalEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter(
+          (el) =>
+            !el.closest("[inert]") && el.getAttribute("aria-hidden") !== "true",
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          modalEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !modalEl.contains(active) || active === modalEl) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+          return;
         }
         return;
       }
@@ -218,14 +330,25 @@ export function OnboardingLxModal({
       : 0;
 
   return (
-    <div
-      aria-labelledby="olx-modal-title"
-      aria-modal="true"
-      className="olx-backdrop backdrop-blur-sm"
-      data-testid="onboarding-lx-modal"
-      role="dialog"
+    <ModalDialog
+      ariaLabel={step === 1 && isDesktop ? t(m.card1Title) : t(m.card2Title)}
+      className="olx-modal-dialog"
+      onCancel={() => {
+        if (recording) {
+          setRecording(false);
+          return;
+        }
+        onboarding.closeGuide({ skipped: mode === "first_run" });
+      }}
+      onClose={() => onboarding.closeGuide({ skipped: mode === "first_run" })}
     >
-      <div className="olx-modal">
+      <div
+        aria-labelledby="olx-modal-title"
+        className="olx-modal focus:outline-none"
+        data-testid="onboarding-lx-modal"
+        ref={modalRef}
+        tabIndex={-1}
+      >
         {/* Top segmented progress & controls */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-6 pt-4 pb-3">
           <div className="flex items-center gap-3">
@@ -744,7 +867,7 @@ export function OnboardingLxModal({
           </div>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }
 

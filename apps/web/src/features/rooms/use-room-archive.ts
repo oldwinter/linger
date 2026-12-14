@@ -64,28 +64,30 @@ export async function applyRoomArchiveResult(
       current
         ? {
             ...current,
-            items: current.items.map((candidate) => {
-              if (candidate.id === updated.id) {
-                return {
-                  ...candidate,
-                  ...updated,
-                  archived_at: updated.archived_at,
-                  ...(updated.archived_at
-                    ? { unread_mention_count: 0, unread_message_count: 0 }
-                    : {}),
-                };
-              }
-              if (candidate.parent_room_id === updated.id) {
-                return {
-                  ...candidate,
-                  archived_at: updated.archived_at,
-                  ...(updated.archived_at
-                    ? { unread_mention_count: 0, unread_message_count: 0 }
-                    : {}),
-                };
-              }
-              return candidate;
-            }),
+            items: Array.isArray(current.items)
+              ? current.items.map((candidate) => {
+                  if (candidate.id === updated.id) {
+                    return {
+                      ...candidate,
+                      ...updated,
+                      archived_at: updated.archived_at,
+                      ...(updated.archived_at
+                        ? { unread_mention_count: 0, unread_message_count: 0 }
+                        : {}),
+                    };
+                  }
+                  if (candidate.parent_room_id === updated.id) {
+                    return {
+                      ...candidate,
+                      archived_at: updated.archived_at,
+                      ...(updated.archived_at
+                        ? { unread_mention_count: 0, unread_message_count: 0 }
+                        : {}),
+                    };
+                  }
+                  return candidate;
+                })
+              : [],
           }
         : current,
   );
@@ -138,6 +140,7 @@ export function useRoomArchive(
       requestRoomArchive(client, queryClient, tenantId, roomId, archived),
     onSuccess: (_updated, variables) => {
       if (variables.archived) {
+        let undoInFlight = false;
         showToast({
           message: translate(roomSurfaceMessages.archivedRoomToast, {
             name: variables.roomName,
@@ -146,6 +149,8 @@ export function useRoomArchive(
           action: {
             label: translate(roomSurfaceMessages.archiveRoomUndo),
             onClick: () => {
+              if (undoInFlight) return;
+              undoInFlight = true;
               void requestRoomArchive(
                 client,
                 queryClient,
@@ -168,6 +173,9 @@ export function useRoomArchive(
                         : translate(roomSurfaceMessages.archiveRoomFailed),
                     tone: "danger",
                   });
+                })
+                .finally(() => {
+                  undoInFlight = false;
                 });
             },
           },
