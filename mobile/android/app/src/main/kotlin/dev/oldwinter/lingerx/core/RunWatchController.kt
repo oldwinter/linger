@@ -17,8 +17,29 @@ import kotlinx.serialization.json.put
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.util.UUID
 
 enum class RunTone { INFO, SUCCESS, WARNING, DANGER }
+
+enum class RunRecoveryBadgeKind { NONE, AUTO_RESUMED, MANUAL_RESUMED }
+
+enum class RunResumePromptKind { NONE, INTERRUPTED, PAUSED_ON_QUIT, CAP_EXHAUSTED }
+
+enum class RunRecoveryCauseKind { NONE, PROCESS_INTERRUPTED, UPDATE_INSTALL, HOST_RESTART, MANUAL_QUIT }
+
+/** Structured L2 restart-resume presentation summary derived strictly from Run metadata codes. */
+data class RunRecoverySummary(
+    val badgeKind: RunRecoveryBadgeKind = RunRecoveryBadgeKind.NONE,
+    val attemptNumber: Int = 1,
+    val maxAttempts: Int = 2,
+    val causeKind: RunRecoveryCauseKind = RunRecoveryCauseKind.NONE,
+    val resumedFromRunId: String = "",
+    val resumePrompt: RunResumePromptKind = RunResumePromptKind.NONE,
+) {
+    val showAttemptFraction: Boolean get() = badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED && attemptNumber > 1
+    val canManualResume: Boolean get() = resumePrompt != RunResumePromptKind.NONE
+    val isCapExhausted: Boolean get() = resumePrompt == RunResumePromptKind.CAP_EXHAUSTED
+}
 
 data class RunActivity(
     val id: String,
@@ -89,6 +110,7 @@ data class RunWatchModel(
     val unconfirmedCount: Int = 0,
     val isLive: Boolean = true,
     val turnTelemetry: TurnTelemetrySummary? = null,
+    val recovery: RunRecoverySummary = RunRecoverySummary(),
 )
 
 object RunPresentationFold {
@@ -183,6 +205,7 @@ object RunPresentationFold {
         }
         val isLive = meta?.isActive ?: !stopped
         val turnTelemetry = buildTurnTelemetry(latestUsage, meta, activities)
+        val recovery = recoverySummary(meta)
 
         return RunWatchModel(
             statusKey = statusKey,
@@ -196,6 +219,41 @@ object RunPresentationFold {
             unconfirmedCount = unconfirmed,
             isLive = isLive,
             turnTelemetry = turnTelemetry,
+            recovery = recovery,
+        )
+    }
+
+    /** Classifies L2 restart-resume badge, interruption cause, and manual Resume prompt from structured fields. */
+    fun recoverySummary(meta: RoomRunStatusDto?): RunRecoverySummary {
+        if (meta == null) return RunRecoverySummary()
+        val badgeKind = when (meta.recoveryOrigin) {
+            RunRecoveryOrigin.AUTO_RESTART -> RunRecoveryBadgeKind.AUTO_RESUMED
+            RunRecoveryOrigin.MANUAL_RESUME -> RunRecoveryBadgeKind.MANUAL_RESUMED
+            else -> RunRecoveryBadgeKind.NONE
+        }
+        val attempt = (meta.recoveryAttemptNumber ?: 1).coerceAtLeast(1)
+        val maxAttempts = maxOf(attempt, (meta.recoveryMaxAttempts ?: 2).coerceAtLeast(1))
+        val causeKind = when (meta.recoveryInterruptedCause) {
+            "update_install", "clean_restart_update", "force_switch_update" -> RunRecoveryCauseKind.UPDATE_INSTALL
+            "host_restart", "computer_unavailable", "computer_disconnected" -> RunRecoveryCauseKind.HOST_RESTART
+            "manual_quit" -> RunRecoveryCauseKind.MANUAL_QUIT
+            "process_interrupted" -> RunRecoveryCauseKind.PROCESS_INTERRUPTED
+            else -> if (badgeKind != RunRecoveryBadgeKind.NONE) RunRecoveryCauseKind.PROCESS_INTERRUPTED else RunRecoveryCauseKind.NONE
+        }
+        val resumePrompt = when {
+            !meta.canManualResume -> RunResumePromptKind.NONE
+            meta.isCapExhausted -> RunResumePromptKind.CAP_EXHAUSTED
+            meta.recoverySuppressionReason == RunRecoverySuppression.MANUAL_QUIT ||
+                meta.recoveryInterruptedCause == RunRecoverySuppression.MANUAL_QUIT -> RunResumePromptKind.PAUSED_ON_QUIT
+            else -> RunResumePromptKind.INTERRUPTED
+        }
+        return RunRecoverySummary(
+            badgeKind = badgeKind,
+            attemptNumber = attempt,
+            maxAttempts = maxAttempts,
+            causeKind = causeKind,
+            resumedFromRunId = meta.resumedFromRunId.orEmpty().trim(),
+            resumePrompt = resumePrompt,
         )
     }
 
@@ -418,19 +476,39 @@ data class RunWatchState(
     val syncing: Boolean = false,
     val stopping: Boolean = false,
     val redelivering: Boolean = false,
+    val resuming: Boolean = false,
     val lastRev: Long = 0L,
 )
+
+/** Dispatches an idempotent manual resume command to Go corebridge (`runs.resume`). */
+fun dispatchManualResumeRun(
+    gateway: RunCoreGateway,
+    roomId: String,
+    runId: String,
+    requestId: String,
+): ActionResponseDto {
+    if (!gateway.isActive) {
+        return ActionResponseDto(ok = false, code = "NATIVE_UNAVAILABLE")
+    }
+    val payload = buildJsonObject {
+        put("room_id", roomId)
+        put("run_id", runId)
+        put("request_id", requestId)
+    }
+    return gateway.dispatch("runs.resume", payload)
+}
 
 /**
  * Screen-scoped state holder for Live Run Watch: syncs presentation events on
  * open, reloads the `run:<id>` snapshot scope when the core marks it dirty,
- * and dispatches Stop Run / Redeliver.
+ * and dispatches Stop Run / Redeliver / Resume.
  */
 class RunWatchController(
     private val scope: CoroutineScope,
     val roomId: String,
     val runId: String,
     private val gateway: RunCoreGateway = NativeRunCoreGateway,
+    private val resumeRequestId: String = "android:${UUID.randomUUID()}",
 ) {
     private val _state = MutableStateFlow(RunWatchState())
     val state: StateFlow<RunWatchState> = _state.asStateFlow()
@@ -473,6 +551,16 @@ class RunWatchController(
         mark = { s, busy -> s.copy(redelivering = busy) },
         onResult = onResult,
     )
+
+    fun resumeRun(onResult: (ActionResponseDto) -> Unit) {
+        if (!gateway.isActive || _state.value.resuming) return
+        _state.update { it.copy(resuming = true) }
+        scope.launch(Dispatchers.IO) {
+            val resp = dispatchManualResumeRun(gateway, roomId, runId, resumeRequestId)
+            _state.update { it.copy(resuming = false) }
+            withContext(Dispatchers.Main) { onResult(resp) }
+        }
+    }
 
     private fun runAction(
         type: String,

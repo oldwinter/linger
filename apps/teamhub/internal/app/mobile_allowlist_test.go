@@ -99,6 +99,9 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"PATCH /v0/tenants/:/local-computers/:/local-health/policy",
 		"GET /v0/rooms/:/context-telemetry",
 		"GET /v0/tenants/:/usage-summary",
+		"POST /v1/rooms/:/runs/:/resume",
+		"GET /v1/tenants/:/restart-resume-settings",
+		"PUT /v1/tenants/:/restart-resume-settings",
 	}
 	for _, required := range requiredMobileRoutes {
 		if !allowlisted[required] {
@@ -128,6 +131,7 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"GET /v1/voice-companion/meeting-coach/state",
 		"POST /v1/voice-companion/meeting-coach/mode",
 		"POST /v1/voice-companion/meeting-coach/cards/:/pin",
+		"POST /v1/tenants/:/restart-resume-shutdown-hint",
 	}
 	for _, excluded := range excludedDesktopOrWebRoutes {
 		if allowlisted[excluded] {

@@ -601,7 +601,7 @@ fun RoomChatScreen(
                     onOpenParentRoom = { onOpenParentRoom(effectiveParentId) },
                 )
             }
-            RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
+            RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch, nativeCoreActive = nativeCoreActive, onShowToast = { onShowToast(it, null, null) })
 
             if (replay != null && (!simple || replay.active)) ReplayEntry(replay, detail, currentActorId)
 

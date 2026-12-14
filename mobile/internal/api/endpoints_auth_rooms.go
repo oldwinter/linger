@@ -464,6 +464,19 @@ func (c *Client) RedeliverRoomRunUnconfirmedInputs(ctx context.Context, roomID, 
 	return c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/runs/%s/redeliver-unconfirmed-inputs", url.PathEscape(roomID), url.PathEscape(runID)), struct{}{}, nil)
 }
 
+// ResumeRoomRun manually resumes an interrupted Room Run via POST /v1/rooms/:roomId/runs/:runId/resume.
+func (c *Client) ResumeRoomRun(ctx context.Context, roomID, runID, requestID string) (RoomRunResumeResult, error) {
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		reqID = fmt.Sprintf("resume_%s_%d", runID, time.Now().UnixNano())
+	}
+	var out RoomRunResumeResult
+	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/rooms/%s/runs/%s/resume", url.PathEscape(roomID), url.PathEscape(runID)), map[string]string{
+		"request_id": reqID,
+	}, &out)
+	return out, err
+}
+
 // ListRoomBackgroundTasks fetches GET /v0/rooms/:roomId/background-tasks.
 func (c *Client) ListRoomBackgroundTasks(ctx context.Context, roomID string) ([]RoomBackgroundTask, error) {
 	var out RoomBackgroundTaskList

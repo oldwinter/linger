@@ -58,6 +58,7 @@ import { BrowserPreferencesSettings } from "./browser-preferences-settings";
 import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
+import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
 import {
   SettingRow,
@@ -257,6 +258,8 @@ export function AccountSettingsPage() {
       ) : null}
 
       <GeneralPreferencesSection accountId={accountId} />
+
+      <RestartRecoverySettings tenantId={tenantId} />
 
       <BrowserPreferencesSettings />
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (

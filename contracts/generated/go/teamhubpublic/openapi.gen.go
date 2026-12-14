@@ -26672,6 +26672,15 @@ type RoomRunStatus struct {
 	// Queued True while the active Run is still queued and has not started running yet; omitted once running or terminal.
 	Queued *bool `json:"queued,omitempty"`
 
+	// RecoveryAttemptNumber Automatic restart-resume attempt number (1..N) when spawned by L2 auto_restart recovery.
+	RecoveryAttemptNumber *int32 `json:"recovery_attempt_number,omitempty"`
+
+	// RecoveryInterruptedCause Structured interruption cause code recorded for this interrupted or recovery Run.
+	RecoveryInterruptedCause *string `json:"recovery_interrupted_cause,omitempty"`
+
+	// RecoveryMaxAttempts Configured automatic restart-resume retry cap when spawned by L2 auto_restart recovery.
+	RecoveryMaxAttempts *int32 `json:"recovery_max_attempts,omitempty"`
+
 	// RecoveryOrigin Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
 	RecoveryOrigin *RoomRunRecoveryOrigin `json:"recovery_origin,omitempty"`
 

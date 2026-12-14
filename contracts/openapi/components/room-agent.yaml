@@ -226,6 +226,21 @@ components:
           minLength: 1
           maxLength: 64
           description: Structured suppression reason when automatic recovery did not run for this interrupted Run.
+        recovery_interrupted_cause:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Structured interruption cause code recorded for this interrupted or recovery Run.
+        recovery_attempt_number:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Automatic restart-resume attempt number (1..N) when spawned by L2 auto_restart recovery.
+        recovery_max_attempts:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Configured automatic restart-resume retry cap when spawned by L2 auto_restart recovery.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:

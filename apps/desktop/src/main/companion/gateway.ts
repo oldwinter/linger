@@ -374,8 +374,7 @@ export function resolveUpstreamHeaderTimeoutMs(
 
 export function isAllowedV0Route(method: string, pathname: string): boolean {
   if (
-    (!pathname.startsWith("/v0/") &&
-      !pathname.startsWith("/v1/voice-companion/")) ||
+    (!pathname.startsWith("/v0/") && !pathname.startsWith("/v1/")) ||
     FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
     FORBIDDEN_DECODED_PATH_CHARS.test(pathname)
   ) {
@@ -1490,12 +1489,11 @@ export class CompanionGateway {
       return;
     }
 
-    // TeamHub reverse proxy: only strictly allowlisted /v0/* and /v1/voice-companion/* mobile routes are exposed.
+    // TeamHub reverse proxy: only strictly allowlisted /v0/* and /v1/* mobile routes are exposed.
     const isV0Path = pathname === "/v0" || pathname.startsWith("/v0/");
-    const isAllowedVoiceCompanionV1Path =
-      pathname.startsWith("/v1/voice-companion/") &&
-      isAllowedV0Route(method, pathname);
-    if (isV0Path || isAllowedVoiceCompanionV1Path) {
+    const isAllowedTeamHubV1Path =
+      pathname.startsWith("/v1/") && isAllowedV0Route(method, pathname);
+    if (isV0Path || isAllowedTeamHubV1Path) {
       if (isV0Path && !isAllowedV0Route(method, pathname)) {
         writeError(
           res,

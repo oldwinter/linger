@@ -113,6 +113,18 @@ func (s *Service) enrichRoomRunRecoveryMetadata(ctx context.Context, items []htt
 			reason := proj.RecoverySuppressionReason
 			items[i].RecoverySuppressionReason = &reason
 		}
+		if proj.RecoveryInterruptedCause != "" {
+			cause := proj.RecoveryInterruptedCause
+			items[i].RecoveryInterruptedCause = &cause
+		}
+		if proj.RecoveryAttemptNumber > 0 {
+			attempt := proj.RecoveryAttemptNumber
+			items[i].RecoveryAttemptNumber = &attempt
+		}
+		if proj.RecoveryMaxAttempts > 0 {
+			maxAttempts := proj.RecoveryMaxAttempts
+			items[i].RecoveryMaxAttempts = &maxAttempts
+		}
 	}
 	return nil
 }

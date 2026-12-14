@@ -311,6 +311,7 @@ export function RoomChatTimelineSection({
         voiceLiveDraft={voiceLiveDraft ?? undefined}
         voiceLiveReplies={voiceLiveReplies}
         redeliverRoomRun={dock.redeliverRoomRun}
+        resumeRoomRun={dock.resumeRoomRun}
         runStatuses={conversation.streamingRunStatuses}
         runtimePresentationEventsByRunStatusId={
           agentStreaming.runtimePresentationEventsByRunStatusId

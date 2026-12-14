@@ -89,14 +89,40 @@ data class RoomRunStatusDto(
     @SerialName("finished_at") val finishedAt: String? = null,
     val failure: AgentRuntimeExecutionFailureDto? = null,
     val usage: RoomRunUsageSummaryDto? = null,
+    @SerialName("recovery_origin") val recoveryOrigin: String? = null,
+    @SerialName("resumed_from_run_id") val resumedFromRunId: String? = null,
+    @SerialName("resume_available") val resumeAvailable: Boolean? = null,
+    @SerialName("recovery_suppression_reason") val recoverySuppressionReason: String? = null,
+    @SerialName("recovery_interrupted_cause") val recoveryInterruptedCause: String? = null,
+    @SerialName("recovery_attempt_number") val recoveryAttemptNumber: Int? = null,
+    @SerialName("recovery_max_attempts") val recoveryMaxAttempts: Int? = null,
 ) {
     val isActive: Boolean get() = status == RunStatus.ACTIVE
+    val isAutoResumed: Boolean get() = recoveryOrigin == RunRecoveryOrigin.AUTO_RESTART
+    val isManualResumed: Boolean get() = recoveryOrigin == RunRecoveryOrigin.MANUAL_RESUME
+    val canManualResume: Boolean get() = resumeAvailable == true && !isActive
+    val isCapExhausted: Boolean
+        get() = recoverySuppressionReason == RunRecoverySuppression.ATTEMPT_CAP_REACHED ||
+            recoverySuppressionReason == RunRecoverySuppression.FAST_CRASH
 }
 
 object RunStatus {
     const val ACTIVE: String = "active"
     const val COMPLETED: String = "completed"
     const val ABORTED: String = "aborted"
+}
+
+object RunRecoveryOrigin {
+    const val AUTO_RESTART: String = "auto_restart"
+    const val MANUAL_RESUME: String = "manual_resume"
+}
+
+object RunRecoverySuppression {
+    const val MANUAL_QUIT: String = "manual_quit"
+    const val STALE: String = "stale"
+    const val DISABLED: String = "disabled"
+    const val ATTEMPT_CAP_REACHED: String = "attempt_cap_reached"
+    const val FAST_CRASH: String = "fast_crash"
 }
 
 /** Mirrors api.TenantRunningTask (a background Task running or waiting for approval). */

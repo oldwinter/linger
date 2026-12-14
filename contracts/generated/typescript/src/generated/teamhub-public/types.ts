@@ -16846,6 +16846,18 @@ export interface components {
       resume_available?: boolean;
       /** @description Structured suppression reason when automatic recovery did not run for this interrupted Run. */
       recovery_suppression_reason?: string;
+      /** @description Structured interruption cause code recorded for this interrupted or recovery Run. */
+      recovery_interrupted_cause?: string;
+      /**
+       * Format: int32
+       * @description Automatic restart-resume attempt number (1..N) when spawned by L2 auto_restart recovery.
+       */
+      recovery_attempt_number?: number;
+      /**
+       * Format: int32
+       * @description Configured automatic restart-resume retry cap when spawned by L2 auto_restart recovery.
+       */
+      recovery_max_attempts?: number;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };

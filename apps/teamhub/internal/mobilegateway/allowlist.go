@@ -300,6 +300,10 @@ var mobileRoutes = []struct {
 	{"POST", "/v0/tenants/:/local-computers/:/local-health/rollback"},
 	{"POST", "/v0/tenants/:/local-computers/:/local-health/dismiss"},
 	{"PATCH", "/v0/tenants/:/local-computers/:/local-health/policy"},
+	// L2 Restart-Resume Recovery: manual Run resume and synced per-Tenant recovery settings (shutdown-hint stays Desktop-only).
+	{"POST", "/v1/rooms/:/runs/:/resume"},
+	{"GET", "/v1/tenants/:/restart-resume-settings"},
+	{"PUT", "/v1/tenants/:/restart-resume-settings"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {
