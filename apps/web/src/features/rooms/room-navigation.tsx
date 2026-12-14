@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -123,22 +124,21 @@ import {
   TerminalRailButton,
 } from "./primary-navigation/terminal-rail-button";
 import { navigationMessages } from "./room-navigation.messages";
+import { usePrefetchPanelAfterPaint } from "./chat/use-prefetch-panel-after-paint";
+import { preloadRoomChat } from "./room-chat-loader";
+import {
+  InlineLiveCenterPanel,
+  InlineRoomSecondaryNavigation,
+  loadLiveCenterPanel,
+  useSecondarySidebarTransition,
+} from "./room-navigation-secondary";
+import { preloadRoomSurface } from "./room-surface-loader";
 import { useRoomActivity } from "./use-room-activity";
 import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
-
-const RoomSecondaryNavigation = lazy(async () => ({
-  default: (await import("./room-secondary-navigation"))
-    .RoomSecondaryNavigation,
-}));
 
 const ActionCenterDrawer = lazy(async () => ({
   default: (await import("./action-center/action-center-drawer"))
     .ActionCenterDrawer,
-}));
-
-const loadLiveCenterPanel = () => import("./action-center/live-center-panel");
-const LiveCenterPanel = lazy(async () => ({
-  default: (await loadLiveCenterPanel()).LiveCenterPanel,
 }));
 
 const PrimaryNavCustomizerDialog = lazy(async () => ({
@@ -148,7 +148,6 @@ const PrimaryNavCustomizerDialog = lazy(async () => ({
 
 /** Matches --app-emphasized-duration in globals.css. */
 const RAIL_TOGGLE_MS = 200;
-const SECONDARY_NAV_TRANSITION_MS = 200;
 const RAIL_DRAG_MIME = "application/x-linger-primary-nav-id";
 
 interface RailDropTarget {
@@ -304,9 +303,23 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/rooms`) ||
     effectivePathname.startsWith(`${encodedTenantPrefix}/rooms`);
   const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
+  // When hosted inside RoomShell in Expert mode, off-room Live Center opens
+  // navigate back to /rooms/* and render inline in the secondary sidebar rather
+  // than flashing the full-screen overlay drawer while the route transitions.
+  const usesInlineActionCenterOnRooms =
+    !simpleChat && Boolean(onOpenActionCenter);
   const inlineActionCenter =
     actionCenterOpen && roomNavigationVisible && !simpleChat;
-  const overlayActionCenter = actionCenterOpen && !inlineActionCenter;
+  const overlayActionCenter =
+    actionCenterOpen && !inlineActionCenter && !usesInlineActionCenterOnRooms;
+  const prefetchLiveCenter = useCallback(() => {
+    void loadLiveCenterPanel().catch(() => {});
+    if (!roomNavigationVisible) {
+      void preloadRoomSurface();
+      void preloadRoomChat();
+    }
+  }, [roomNavigationVisible]);
+  usePrefetchPanelAfterPaint(!inert, prefetchLiveCenter);
   const expandLeftSidebar = useCallback(() => {
     if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
     onExpandAutoCollapsedList?.();
@@ -355,9 +368,9 @@ export function RoomNavigation({
   }, [onOpenActionCenter, openActionCenter]);
   // Ensure opening Live Center inline (from rail click, Cmd+., Desktop
   // /__action-center, or returning from another full-page view) always reveals
-  // the left sidebar if it had been collapsed.
+  // the left sidebar before paint if it had been collapsed.
   const prevInlineActionCenterRef = useRef(inlineActionCenter);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wasInline = prevInlineActionCenterRef.current;
     prevInlineActionCenterRef.current = inlineActionCenter;
     if (!wasInline && inlineActionCenter) {
@@ -368,65 +381,11 @@ export function RoomNavigation({
     (canCollapseRoomList && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
     roomNavigationVisible && !effectiveListCollapsed;
-  const [secondaryMounted, setSecondaryMounted] = useState(
-    secondaryNavigationVisible,
-  );
-  const [secondaryExpanded, setSecondaryExpanded] = useState(
-    secondaryNavigationVisible,
-  );
-  const prevRouteHasRoomsRef = useRef(roomNavigationVisible);
-  useEffect(() => {
-    const stayedInRooms = prevRouteHasRoomsRef.current && roomNavigationVisible;
-    prevRouteHasRoomsRef.current = roomNavigationVisible;
-    const reduceMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-    if (!roomNavigationVisible) {
-      setSecondaryExpanded(false);
-      setSecondaryMounted(false);
-      return;
-    }
-
-    if (secondaryNavigationVisible) {
-      if (!secondaryMounted) {
-        setSecondaryMounted(true);
-        if (!stayedInRooms || reduceMotion) {
-          setSecondaryExpanded(true);
-        } else {
-          setSecondaryExpanded(false);
-        }
-        return;
-      }
-      if (secondaryExpanded) return;
-      if (!stayedInRooms || reduceMotion) {
-        setSecondaryExpanded(true);
-        return;
-      }
-      const frame = window.requestAnimationFrame(() => {
-        setSecondaryExpanded(true);
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
-
-    setSecondaryExpanded(false);
-    if (!secondaryMounted) return;
-    if (reduceMotion) {
-      setSecondaryMounted(false);
-      return;
-    }
-    const timer = window.setTimeout(
-      () => setSecondaryMounted(false),
-      SECONDARY_NAV_TRANSITION_MS + 80,
-    );
-    return () => window.clearTimeout(timer);
-  }, [
-    roomNavigationVisible,
-    secondaryExpanded,
-    secondaryMounted,
-    secondaryNavigationVisible,
-  ]);
+  const { finishCollapseTransition, secondaryExpanded, secondaryMounted } =
+    useSecondarySidebarTransition({
+      roomNavigationVisible,
+      secondaryNavigationVisible,
+    });
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
@@ -908,7 +867,9 @@ export function RoomNavigation({
             expandLeftSidebar();
             return;
           }
-          if (actionCenterOpen) closeActionCenter();
+          if (actionCenterOpen && !(inlineActionCenter && onOpenActionCenter)) {
+            closeActionCenter();
+          }
           onCloseMobile();
           if (target) void navigate(target);
         },
@@ -939,6 +900,7 @@ export function RoomNavigation({
     navZones.hiddenItems,
     navigate,
     onCloseMobile,
+    onOpenActionCenter,
     roomNavigationVisible,
     routeTargetFor,
     runningTasks.length,
@@ -1049,7 +1011,7 @@ export function RoomNavigation({
     if (id === "action-center") {
       return (
         <RailActionCenterButton
-          active={actionCenterOpen}
+          active={inlineActionCenter || overlayActionCenter}
           dragging={isDragging}
           dropPosition={dropPosition}
           expanded={railExpanded}
@@ -1061,7 +1023,7 @@ export function RoomNavigation({
           onDragOver={(event) => handleItemDragOver(event, id, zone)}
           onDragStart={(event) => handleItemDragStart(event, id)}
           onDrop={(event) => handleItemDrop(event, id, zone)}
-          onPrefetch={() => void loadLiveCenterPanel()}
+          onPrefetch={prefetchLiveCenter}
           ref={actionCenterButtonRef}
           runningCount={actionCenterSummary.runningCount}
         />
@@ -1110,7 +1072,9 @@ export function RoomNavigation({
             if (!wasInLiveCenter) onCloseMobile();
             return;
           }
-          if (actionCenterOpen) closeActionCenter();
+          if (actionCenterOpen && !(inlineActionCenter && onOpenActionCenter)) {
+            closeActionCenter();
+          }
           onCloseMobile();
         }}
         temporary={options.temporary}
@@ -1677,7 +1641,7 @@ export function RoomNavigation({
                 event.propertyName === "margin-left" &&
                 !secondaryNavigationVisible
               ) {
-                setSecondaryMounted(false);
+                finishCollapseTransition();
               }
             }}
           >
@@ -1693,7 +1657,7 @@ export function RoomNavigation({
                   desktopHeader={desktopShell}
                   resetKey={`${tenant.id}:${effectiveActionCenterTabRequest?.seq ?? 0}`}
                 >
-                  <LiveCenterPanel
+                  <InlineLiveCenterPanel
                     accountId={accountId}
                     activeRoomId={effectiveRoomId}
                     currentActorId={actorId}
@@ -1715,7 +1679,7 @@ export function RoomNavigation({
                   />
                 </LiveCenterErrorBoundary>
               ) : (
-                <RoomSecondaryNavigation
+                <InlineRoomSecondaryNavigation
                   accountId={accountId}
                   activeRoomId={effectiveRoomId}
                   activityHealthy={activityHealthy}

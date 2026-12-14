@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -248,6 +249,364 @@ describe("RoomShell Live Center state preservation", () => {
         expect(sidebar!.className).toContain("visible");
         expect(sidebar!.className).toContain("translate-x-0");
       });
+    } finally {
+      localStorage.removeItem(modeStorageKey);
+    }
+  });
+
+  it("never flashes the overlay ActionCenterDrawer, double-active rail icons, or a missing secondary sidebar when switching Library/Wiki/Automations/Settings -> Live Center", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountId = runtime.seed.identity.account.id;
+    const tenant = runtime.seed.tenant;
+    const modeStorageKey = modeKey(accountId);
+    localStorage.setItem(
+      modeStorageKey,
+      JSON.stringify({
+        actions: {},
+        days: [],
+        explored: true,
+        mode: "expert",
+        quiet: true,
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      runtime.seed.identity,
+    );
+    queryClient.setQueryData(
+      teamHubTenantQueryOptions(runtime.client, tenant.id).queryKey,
+      tenant,
+    );
+
+    let releaseRoomLoader: (() => void) | null = null;
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [
+            {
+              path: "rooms/:roomId/chat",
+              loader: () =>
+                new Promise<null>((resolve) => {
+                  releaseRoomLoader = () => resolve(null);
+                }),
+              element: <div data-testid="room-chat-fixture">Room chat</div>,
+            },
+            {
+              path: "library",
+              element: <div data-testid="library-fixture">Library page</div>,
+            },
+            {
+              path: "library/wiki",
+              element: <div data-testid="wiki-fixture">Wiki page</div>,
+            },
+            {
+              path: "automations",
+              element: (
+                <div data-testid="automations-fixture">Automations page</div>
+              ),
+            },
+            {
+              path: "settings/general",
+              element: <div data-testid="settings-fixture">Settings page</div>,
+            },
+          ],
+        },
+      ],
+      { initialEntries: [`/t/${tenant.id}/library`] },
+    );
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByTestId("library-fixture");
+
+      const observedOverlayFlash: string[] = [];
+      const observedDoubleActive: string[] = [];
+      const observer = new MutationObserver(() => {
+        if (
+          document.querySelector('[data-testid="action-center-drawer"]') ||
+          document.querySelector('[data-testid="action-center-backdrop"]')
+        ) {
+          observedOverlayFlash.push(router.state.location.pathname);
+        }
+        const activeRailItems = document.querySelectorAll(
+          '.app-primary-navigation [aria-current="page"], .app-primary-navigation [data-active="true"]',
+        );
+        if (activeRailItems.length > 1) {
+          observedDoubleActive.push(
+            Array.from(activeRailItems)
+              .map((el) => el.getAttribute("data-rail-item"))
+              .join(","),
+          );
+        }
+      });
+      observer.observe(document.documentElement, {
+        attributes: true,
+        childList: true,
+        subtree: true,
+      });
+
+      const primary = screen.getByRole("navigation", {
+        name: "Primary navigation",
+      });
+
+      try {
+        for (const source of [
+          {
+            path: `/t/${tenant.id}/library`,
+            testId: "library-fixture",
+          },
+          {
+            path: `/t/${tenant.id}/library/wiki`,
+            testId: "wiki-fixture",
+          },
+          {
+            path: `/t/${tenant.id}/automations`,
+            testId: "automations-fixture",
+          },
+          {
+            path: `/t/${tenant.id}/settings/general`,
+            testId: "settings-fixture",
+          },
+        ]) {
+          await act(async () => {
+            await router.navigate(source.path);
+          });
+          await screen.findByTestId(source.testId);
+          expect(
+            document.querySelector(".secondary-navigation-viewport"),
+          ).toBeNull();
+
+          const actionCenterBtn = within(primary).getByRole("button", {
+            name: /^Action Center/,
+          });
+          fireEvent.click(actionCenterBtn);
+
+          // While /rooms/:roomId/chat is still loading, overlay drawer must never
+          // mount and the inline secondary sidebar viewport must mount immediately
+          // in its open state (no one-frame missing-sidebar collapse gap).
+          await waitFor(() => {
+            const viewport = document.querySelector<HTMLElement>(
+              ".secondary-navigation-viewport",
+            );
+            expect(viewport).not.toBeNull();
+            expect(viewport?.getAttribute("data-open")).toBe("true");
+          });
+          expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+          expect(screen.queryByTestId("action-center-backdrop")).toBeNull();
+
+          await act(async () => {
+            releaseRoomLoader?.();
+            releaseRoomLoader = null;
+          });
+
+          await screen.findByTestId("room-chat-fixture");
+          expect(await screen.findByTestId("live-center-panel")).toBeVisible();
+          expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+          expect(screen.queryByTestId("action-center-backdrop")).toBeNull();
+        }
+      } finally {
+        observer.disconnect();
+      }
+
+      expect(observedOverlayFlash).toEqual([]);
+      expect(observedDoubleActive).toEqual([]);
+    } finally {
+      localStorage.removeItem(modeStorageKey);
+    }
+  });
+
+  it("never flashes the Room list when leaving inline Live Center for Library and unmounts the secondary sidebar atomically", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountId = runtime.seed.identity.account.id;
+    const tenant = runtime.seed.tenant;
+    const modeStorageKey = modeKey(accountId);
+    localStorage.setItem(
+      modeStorageKey,
+      JSON.stringify({
+        actions: {},
+        days: [],
+        explored: true,
+        mode: "expert",
+        quiet: true,
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      runtime.seed.identity,
+    );
+    queryClient.setQueryData(
+      teamHubTenantQueryOptions(runtime.client, tenant.id).queryKey,
+      tenant,
+    );
+
+    let releaseLibraryLoader: (() => void) | null = null;
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [
+            {
+              path: "rooms/:roomId/chat",
+              element: <div data-testid="room-chat-fixture">Room chat</div>,
+            },
+            {
+              path: "library",
+              loader: () =>
+                new Promise<null>((resolve) => {
+                  releaseLibraryLoader = () => resolve(null);
+                }),
+              element: <div data-testid="library-fixture">Library page</div>,
+            },
+          ],
+        },
+      ],
+      { initialEntries: [`/t/${tenant.id}/rooms/room-all/chat`] },
+    );
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByTestId("room-chat-fixture");
+      const primary = screen.getByRole("navigation", {
+        name: "Primary navigation",
+      });
+      fireEvent.click(
+        within(primary).getByRole("button", { name: /^Action Center/ }),
+      );
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
+
+      let sawRoomListFlash = false;
+      let sawOverlayFlash = false;
+      const observer = new MutationObserver(() => {
+        if (document.querySelector(".room-secondary-navigation-list")) {
+          sawRoomListFlash = true;
+        }
+        if (document.querySelector('[data-testid="action-center-drawer"]')) {
+          sawOverlayFlash = true;
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+
+      try {
+        fireEvent.click(within(primary).getByRole("link", { name: "Library" }));
+
+        await waitFor(() =>
+          expect(
+            document.querySelector(".secondary-navigation-viewport"),
+          ).toBeNull(),
+        );
+        expect(
+          document.querySelector(".room-secondary-navigation-list"),
+        ).toBeNull();
+        expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+
+        await act(async () => {
+          releaseLibraryLoader?.();
+          releaseLibraryLoader = null;
+        });
+
+        await screen.findByTestId("library-fixture");
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toBeNull();
+        expect(
+          within(primary).getByRole("button", { name: /^Action Center/ }),
+        ).toHaveAttribute("aria-pressed", "false");
+      } finally {
+        observer.disconnect();
+      }
+
+      expect(sawRoomListFlash).toBe(false);
+      expect(sawOverlayFlash).toBe(false);
+    } finally {
+      localStorage.removeItem(modeStorageKey);
+    }
+  });
+
+  it("still opens the overlay ActionCenterDrawer in Simple mode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountId = runtime.seed.identity.account.id;
+    const tenant = runtime.seed.tenant;
+    const modeStorageKey = modeKey(accountId);
+    localStorage.setItem(
+      modeStorageKey,
+      JSON.stringify({
+        actions: {},
+        days: [],
+        explored: false,
+        mode: "simple",
+        quiet: true,
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      runtime.seed.identity,
+    );
+    queryClient.setQueryData(
+      teamHubTenantQueryOptions(runtime.client, tenant.id).queryKey,
+      tenant,
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [{ path: "*", element: <div>Simple route</div> }],
+        },
+      ],
+      { initialEntries: [`/t/${tenant.id}/library`] },
+    );
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Simple route");
+      window.dispatchEvent(new CustomEvent("linger:open-action-center"));
+      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
     } finally {
       localStorage.removeItem(modeStorageKey);
     }

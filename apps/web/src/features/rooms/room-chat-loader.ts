@@ -1,19 +1,33 @@
-import { lazy } from "react";
+import { createElement, lazy, useState, type ComponentType } from "react";
 
 const pendingRoomChatLoads = new Set<Promise<void>>();
+let loadedRoomChat: ComponentType | undefined;
+let roomChatModule: Promise<typeof import("./chat/room-chat")> | undefined;
 
 function loadRoomChatModule() {
-  const load = import("./chat/room-chat");
-  const settled = load
-    .then(
-      () => undefined,
-      () => undefined,
-    )
-    .finally(() => {
-      pendingRoomChatLoads.delete(settled);
-    });
-  pendingRoomChatLoads.add(settled);
-  return load;
+  if (!roomChatModule) {
+    const load = import("./chat/room-chat").then(
+      (module) => {
+        loadedRoomChat = module.RoomChat;
+        return module;
+      },
+      (error: unknown) => {
+        roomChatModule = undefined;
+        throw error;
+      },
+    );
+    roomChatModule = load;
+    const settled = load
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        pendingRoomChatLoads.delete(settled);
+      });
+    pendingRoomChatLoads.add(settled);
+  }
+  return roomChatModule;
 }
 
 /** Preloads the Room chat chunk without surfacing rejections to route loaders. */
@@ -28,6 +42,17 @@ export async function waitForPendingRoomChatPreloads(): Promise<void> {
   }
 }
 
-export const LazyRoomChat = lazy(async () => ({
+const LazyRoomChatFallback = lazy(async () => ({
   default: (await loadRoomChatModule()).RoomChat,
 }));
+
+/**
+ * Renders the warmed RoomChat export directly when preloaded, avoiding
+ * React.lazy's first-mount Suspense tick while keeping the chunk lazy.
+ */
+export function LazyRoomChat() {
+  const [Component] = useState<ComponentType>(
+    () => loadedRoomChat ?? LazyRoomChatFallback,
+  );
+  return createElement(Component);
+}
