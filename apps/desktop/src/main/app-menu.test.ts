@@ -167,6 +167,76 @@ describe("buildMacAppMenuTemplate", () => {
       viewSubmenu.find((item) => item.label === zhCN.appMenu.actionCenter),
     ).toBeDefined();
   });
+
+  it("uses Check for Updates Again for phase: 'check' failures and Try Updating Again for download/install failures", () => {
+    const actions = {
+      checkForUpdates: vi.fn(),
+      installUpdate: vi.fn(),
+      openAbout: vi.fn(),
+      openEvolutionAtlas: vi.fn(),
+      openSettings: vi.fn(),
+      openActionCenter: vi.fn(),
+      showMainWindow: vi.fn(),
+      newNote: vi.fn(),
+      mobileCompanion: vi.fn(),
+      showLogs: vi.fn(),
+      saveDiagnostics: vi.fn(),
+      quit: vi.fn(),
+    };
+
+    const enCheckTemplate = buildMacAppMenuTemplate({
+      update: {
+        kind: "failed",
+        phase: "check",
+        error:
+          "Error: Refusing direct update connection to restricted IP address",
+      },
+      actions,
+      t: translator("en"),
+    });
+    const enCheckItem = submenuOf(enCheckTemplate, 0).find(
+      (item) => item.label === "Check for Updates Again",
+    );
+    expect(enCheckItem).toBeDefined();
+    expect(
+      submenuOf(enCheckTemplate, 0).find(
+        (item) => item.label === "Try Updating Again",
+      ),
+    ).toBeUndefined();
+    enCheckItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.checkForUpdates).toHaveBeenCalledOnce();
+
+    const zhCheckTemplate = buildMacAppMenuTemplate({
+      update: {
+        kind: "failed",
+        phase: "check",
+        error: "network error",
+      },
+      actions,
+      t: translator("zh-CN"),
+    });
+    expect(
+      submenuOf(zhCheckTemplate, 0).find(
+        (item) => item.label === zhCN.tray.checkForUpdatesAgain,
+      ),
+    ).toBeDefined();
+
+    const downloadFailedTemplate = buildMacAppMenuTemplate({
+      update: {
+        kind: "failed",
+        phase: "download",
+        version: "0.8.0",
+        error: "checksum mismatch",
+      },
+      actions,
+      t: translator("en"),
+    });
+    expect(
+      submenuOf(downloadFailedTemplate, 0).find(
+        (item) => item.label === "Try Updating Again",
+      ),
+    ).toBeDefined();
+  });
 });
 
 describe("AppMenuModule", () => {

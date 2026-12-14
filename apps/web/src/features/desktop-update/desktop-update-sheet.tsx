@@ -21,6 +21,7 @@ export type ResolvedSheetKind =
   | "waiting"
   | "installing"
   | "rollback"
+  | "check-failed"
   | "failed"
   | "checking"
   | "idle";
@@ -131,8 +132,10 @@ export function resolveSheetKind(
 ): ResolvedSheetKind {
   // Active updater states always supersede an older unacknowledged rollback notice.
   if (state) {
+    if (state.kind === "failed") {
+      return state.phase === "check" ? "check-failed" : "failed";
+    }
     if (
-      state.kind === "failed" ||
       state.kind === "installing" ||
       state.kind === "ready" ||
       state.kind === "waiting" ||
@@ -276,6 +279,8 @@ export function DesktopUpdateSheet({
         return t(m.subRollback, {
           version: rollbackNotice?.toVersion || currentVersion,
         });
+      case "check-failed":
+        return t(m.subCheckFailed, { version: currentVersion });
       case "failed":
         return t(m.subFailed, { version: currentVersion });
       case "checking":
@@ -318,8 +323,12 @@ export function DesktopUpdateSheet({
     ? notesBlock.headline || (hasBullets ? t(m.notesLeadDefault) : "")
     : "";
 
-  const displayTitle = t(m.titleVersion, { version: targetVersion });
-  const isErrorState = kind === "rollback" || kind === "failed";
+  const displayTitle =
+    kind === "check-failed"
+      ? t(m.titleCheckFailed)
+      : t(m.titleVersion, { version: targetVersion });
+  const isErrorState =
+    kind === "rollback" || kind === "failed" || kind === "check-failed";
   const isServiceUpdate =
     state !== undefined &&
     "scope" in state &&
@@ -406,7 +415,9 @@ export function DesktopUpdateSheet({
           ) : null}
 
           <div className="linger-upd-notes-body workspace-scrollbar">
-            {changelogLoading && !notesBlock ? (
+            {kind === "check-failed" ? (
+              <p className="linger-upd-notes-lead">{t(m.notesCheckFailed)}</p>
+            ) : changelogLoading && !notesBlock ? (
               <p className="linger-upd-notes-lead">{t(m.notesLoading)}</p>
             ) : notesBlock ? (
               <>
@@ -450,14 +461,20 @@ export function DesktopUpdateSheet({
           </div>
         ) : null}
 
-        {kind === "failed" && state?.kind === "failed" ? (
+        {(kind === "failed" || kind === "check-failed") &&
+        state?.kind === "failed" ? (
           <div
             className="linger-upd-err-footnote"
             role="alert"
             title={failedError || undefined}
           >
             <span aria-hidden="true" className="linger-upd-err-dot" />
-            <span>{t(m.failedBanner, { error: failedError })}</span>
+            <span>
+              {t(
+                kind === "check-failed" ? m.checkFailedBanner : m.failedBanner,
+                { error: failedError },
+              )}
+            </span>
           </div>
         ) : null}
 
@@ -560,6 +577,25 @@ export function DesktopUpdateSheet({
                   type="button"
                 >
                   {t(m.tryAgain)}
+                </button>
+              </>
+            ) : kind === "check-failed" ? (
+              <>
+                <button
+                  className="linger-upd-btn linger-upd-btn-white"
+                  data-voice-close
+                  onClick={onClose}
+                  type="button"
+                >
+                  {t(m.close)}
+                </button>
+                <button
+                  className="linger-upd-btn linger-upd-btn-primary"
+                  data-autofocus-target
+                  onClick={onCheck}
+                  type="button"
+                >
+                  {t(m.checkAgain)}
                 </button>
               </>
             ) : kind === "failed" ? (

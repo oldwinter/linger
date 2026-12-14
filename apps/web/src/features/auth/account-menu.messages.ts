@@ -20,5 +20,6 @@ export const accountMenuMessages = defineMessages("accountMenu", {
   serviceWaiting: "Will update services when tasks finish",
   serviceInstalling: "Updating services…",
   available: "LingerX {version} is available",
+  checkFailed: "Update check failed: {error}",
   failed: "Update failed: {error}",
 });

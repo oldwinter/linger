@@ -22,6 +22,12 @@ import type {
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
 export type * from "./local-vaults-api.js";
+export type * from "./update-state-types.js";
+import type {
+  DeferredBackgroundUpgradeState,
+  DesktopUpdateState,
+  UpdateScope,
+} from "./update-state-types.js";
 export type {
   DesktopOptionalPacksApi,
   InstallAuditComponent,
@@ -270,12 +276,6 @@ export type UpdateChannel = "stable" | "beta" | "canary";
 export type DesktopReleaseChannel = "stable" | "daily" | "latest";
 export type ConfiguredUpdateChannel = DesktopReleaseChannel | UpdateChannel;
 export type UpdateCheckIntervalMinutes = 60 | 360 | 720 | 1440;
-export type UpdateScope = "shell" | "backend" | "web";
-export type UpdateActionKind =
-  | "reload-page"
-  | "restart-services"
-  | "restart-app"
-  | "download-shell";
 
 export type DesktopChangelogIcon =
   | "sparkles"
@@ -507,62 +507,6 @@ export interface DesktopUpdatePreferencesPatch {
   readonly updateFeedUrl?: string | null;
   readonly updateMirrorUrl?: string | null;
 }
-
-export type DesktopUpdateWaitingReason =
-  | "active_tasks"
-  | "voice_active"
-  | "breaking_update"
-  | "unsafe_runtime_path"
-  | "platform_unsupported"
-  | "incompatible_protocol"
-  | "incompatible_backend"
-  | "daemon_not_detachable";
-
-export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
-
-export type DeferredBackgroundUpgradePhase =
-  | "idle"
-  | "pending"
-  | "switching"
-  | "failed";
-
-export interface DeferredBackgroundUpgradeState {
-  readonly phase: DeferredBackgroundUpgradePhase;
-  readonly mode: DeferredBackgroundUpgradeMode;
-  readonly runningVersion?: string;
-  readonly targetVersion?: string;
-  readonly activeOperations: number;
-  readonly activeModelInvokes: number;
-  readonly pendingComponents: readonly ("backend" | "daemon" | "seed")[];
-  readonly debounceEndsAt?: string;
-  readonly error?: string;
-}
-
-// The updater's progress as the page sees it; the same states the tray shows.
-export type DesktopUpdateState =
-  | { readonly kind: "idle" }
-  | { readonly kind: "checking" }
-  | {
-      readonly kind:
-        | "downloading"
-        | "ready"
-        | "waiting"
-        | "installing"
-        | "available";
-      readonly version: string;
-      readonly scope?: UpdateScope;
-      readonly action?: UpdateActionKind;
-      readonly waitingReason?: DesktopUpdateWaitingReason;
-      readonly downloadPending?: boolean;
-      readonly packageSize?: number;
-      readonly progress?: {
-        readonly bytesDownloaded: number;
-        readonly bytesTotal: number;
-        readonly bytesPerSecond?: number;
-        readonly changedModules?: readonly string[];
-      };
-    }
-  | { readonly kind: "failed"; readonly error: string };
 
 // A rectangle in the page's CSS pixels, relative to its viewport.
 export interface PreviewBounds {

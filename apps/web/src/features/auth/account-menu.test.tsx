@@ -22,6 +22,8 @@ import { registerOpenDocumentSession } from "@/features/rooms/documents/room-doc
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 const identity = {
   account: { id: "account-1", email: "owner@linger.local" },
@@ -78,9 +80,10 @@ async function openMenu() {
   return screen.getByRole("menu", { name: "Account menu" });
 }
 
-afterEach(() => {
+afterEach(async () => {
   delete desktop.lingerDesktop;
   vi.restoreAllMocks();
+  await setLanguage("en");
 });
 
 describe("AccountMenu v4 popover", () => {
@@ -546,5 +549,49 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     expect(
       within(menu).queryByRole("menuitem", { name: "Log out" }),
     ).toBeNull();
+  });
+
+  it("shows check-failed copy without an avatar update dot when update check fails, in EN and zh-CN", async () => {
+    const err =
+      "Error: Refusing direct update connection to restricted IP address";
+    const { push } = installDesktop({
+      kind: "failed",
+      phase: "check",
+      error: err,
+    });
+
+    renderMenu();
+    // Wait for initial state fetch; check failure must not light up the avatar update dot.
+    await waitFor(() => {
+      expect(screen.queryByTestId("account-update-dot")).toBeNull();
+    });
+
+    const menu = await openMenu();
+    expect(within(menu).getByText(`Update check failed: ${err}`)).toBeVisible();
+    expect(within(menu).queryByTestId("account-menu-update-dot")).toBeNull();
+
+    // Download failure still uses the update-failed wording.
+    push({
+      kind: "failed",
+      phase: "download",
+      version: "0.8.0",
+      error: "HTTP 503",
+    });
+    expect(within(menu).getByText("Update failed: HTTP 503")).toBeVisible();
+
+    // Switch to zh-CN and back to phase: 'check' to verify localized wording.
+    push({
+      kind: "failed",
+      phase: "check",
+      error: err,
+    });
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(
+      within(menu).getByText(
+        zhCN.accountMenu.checkFailed.replace("{error}", err),
+      ),
+    ).toBeVisible();
   });
 });

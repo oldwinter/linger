@@ -148,6 +148,8 @@ export const trayMessages = defineMessages("tray", {
   serviceAutoWaiting: "Waiting for Idle to Auto-Update Services",
   stopTasksAndUpdateServicesNow: "Stop Tasks & Update Services Now",
   serviceInstalling: "Updating Services…",
+  updateCheckFailed: "Update Check Failed: {reason}",
+  checkForUpdatesAgain: "Check for Updates Again",
   updateFailed: "Update Failed: {reason}",
   tryUpdatingAgain: "Try Updating Again",
   availableTitle: "Update available",

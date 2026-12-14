@@ -338,4 +338,76 @@ describe("AboutSettingsPage", () => {
     expect(getGuardReport).toHaveBeenCalledOnce();
     expect(screen.getByTestId("desktop-updates-rollback-btn")).toBeEnabled();
   });
+
+  it("distinguishes check failures from download/install failures in About status and troubleshooting summary", async () => {
+    const info = sampleAboutInfo({
+      shellVersion: "0.7.0",
+      appVersion: "0.7.0",
+      channel: "latest",
+    });
+    const checkFailedState: DesktopUpdateState = {
+      kind: "failed",
+      phase: "check",
+      error:
+        "Error: Refusing direct update connection to restricted IP address",
+    };
+    const downloadFailedState: DesktopUpdateState = {
+      kind: "failed",
+      phase: "download",
+      version: "0.8.0",
+      error: "HTTP 503",
+    };
+
+    const checkSummary = buildTroubleshootingSummary({
+      aboutInfo: info,
+      updateState: checkFailedState,
+      language: "en",
+    });
+    expect(checkSummary).toContain(
+      "Update state: check_failed (Error: Refusing direct update connection to restricted IP address)",
+    );
+
+    const downloadSummary = buildTroubleshootingSummary({
+      aboutInfo: info,
+      updateState: downloadFailedState,
+      language: "en",
+    });
+    expect(downloadSummary).toContain(
+      "Update state: failed (0.8.0) (HTTP 503)",
+    );
+
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    (window as unknown as Record<string, unknown>).lingerDesktop = {
+      version: "0.7.0",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn().mockResolvedValue(info),
+        revealPath: vi.fn().mockResolvedValue(undefined),
+        openExternal: vi.fn().mockResolvedValue(undefined),
+        restartApp: vi.fn().mockResolvedValue(undefined),
+      },
+      update: {
+        getState: vi.fn().mockResolvedValue(checkFailedState),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {};
+        },
+        check: vi.fn().mockResolvedValue(undefined),
+        install: vi.fn().mockResolvedValue(undefined),
+        setPreferences: vi.fn().mockResolvedValue(info),
+      },
+    };
+
+    renderAboutPage();
+    expect(
+      await screen.findByText(
+        "Update check failed: Error: Refusing direct update connection to restricted IP address",
+      ),
+    ).toBeVisible();
+
+    act(() => {
+      pushState?.(downloadFailedState);
+    });
+    expect(await screen.findByText("Update failed: HTTP 503")).toBeVisible();
+  });
 });

@@ -1319,13 +1319,21 @@ const updateItems = (
         update.error.length > REASON_LENGTH
           ? `${update.error.slice(0, REASON_LENGTH - 1)}…`
           : update.error;
+      const isCheckFailure = update.phase === "check";
       return [
-        { kind: "label", label: t(m.updateFailed, { reason }) },
+        {
+          kind: "label",
+          label: t(isCheckFailure ? m.updateCheckFailed : m.updateFailed, {
+            reason,
+          }),
+        },
         {
           kind: "action",
           action: "check-update",
           icon: "update",
-          label: t(m.tryUpdatingAgain),
+          label: t(
+            isCheckFailure ? m.checkForUpdatesAgain : m.tryUpdatingAgain,
+          ),
         },
       ];
     }
