@@ -1,11 +1,4 @@
-import {
-  assert,
-  choice,
-  host,
-  knownBug,
-  test,
-  type Choice,
-} from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import type { RelayChannel } from "./channel.js";
 import { ChromeListeners } from "./chrome-listeners.js";
@@ -639,9 +632,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     const attached = new Set(snap.attachedTabIds);
     const owned = new Set(snap.ownedTabIds);
 
-    if (snap.unhandledTransferError !== undefined) {
-      knownBug("transfer-handles-concurrent-takeover");
-    }
+    assert(
+      snap.unhandledTransferError === undefined,
+      "transfer-handles-concurrent-takeover",
+      `TabRegistry.transfer() threw during concurrent takeover: ${snap.unhandledTransferError ?? "unknown"}`,
+    );
 
     for (const tabId of snap.restrictedTabIds) {
       assert(
