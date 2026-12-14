@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -34,18 +35,23 @@ func antigravityTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
 	return process.WaitEmpty(cmd, budget)
 }
 
-// acpProcess is one `agy acp` child and its ACP connection. Stderr is
-// discarded: a signed-out Antigravity prints its OAuth URL there.
+// acpProcess is one `agy acp` child and its ACP connection. Stderr is captured
+// into a bounded ring buffer and always passes through sanitizeAntigravityStderr
+// so OAuth login URLs, tokens, and loopback hook URLs are never exposed.
 type acpProcess struct {
 	res        residency
 	cmd        *exec.Cmd
 	pid        int
 	stdin      *os.File
 	stdout     *os.File
+	stderrRead *os.File
+	stderr     *errorTail
+	stderrDone chan struct{}
 	pipeReader *acpPipeReader
 	conn       *acpConn
 	exited     chan struct{}
 	waitErr    error
+	signaled   atomic.Bool
 	// cancel ends the process context, which outlives every caller.
 	cancel      context.CancelFunc
 	caps        acpCapabilities
@@ -89,19 +95,29 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		_ = stdinWrite.Close()
 		return nil, err
 	}
+	stderrRead, stderrWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		return nil, err
+	}
 	procCtx, cancel := context.WithCancel(context.Background())
 	args := append([]string{"acp"}, extraArgs...)
 	cmd := ownedCommand(procCtx, inv, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = antigravityPipeDrain
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, nil
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, stderrWrite
 	startErr := process.Start(cmd)
 	_ = stdinRead.Close()
 	_ = stdoutWrite.Close()
+	_ = stderrWrite.Close()
 	if startErr != nil {
 		cancel()
 		_ = stdinWrite.Close()
 		_ = stdoutRead.Close()
+		_ = stderrRead.Close()
 		return nil, fmt.Errorf("Antigravity could not be started: %w", ExplainExecError(startErr))
 	}
 	if logger != nil {
@@ -112,6 +128,9 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		pid:         cmd.Process.Pid,
 		stdin:       stdinWrite,
 		stdout:      stdoutRead,
+		stderrRead:  stderrRead,
+		stderr:      newErrorTail(nil, defaultStderrTail),
+		stderrDone:  make(chan struct{}),
 		pipeReader:  newACPPipeReader(stdoutRead),
 		exited:      make(chan struct{}),
 		cancel:      cancel,
@@ -126,7 +145,25 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		p.conn.serve(p.pipeReader)
 		p.pipeReader.markClosed()
 	}()
+	go func() {
+		defer close(p.stderrDone)
+		_, _ = io.Copy(p.stderr, p.stderrRead)
+		_ = p.stderrRead.Close()
+	}()
 	return p, nil
+}
+
+func (p *acpProcess) sanitizedStderr() string {
+	if p == nil || p.stderr == nil {
+		return ""
+	}
+	return sanitizeAntigravityStderr(p.stderr.Tail())
+}
+
+func (p *acpProcess) resetStderr() {
+	if p != nil && p.stderr != nil {
+		p.stderr.Reset()
+	}
 }
 
 func (p *acpProcess) drainStdout(ctx context.Context) {
@@ -215,6 +252,7 @@ func (p *acpProcess) stop() bool {
 func (p *acpProcess) stopTree() bool {
 	go func() { _ = p.stdin.Close() }()
 	if !acpWait(p.exited, antigravityExitWait) {
+		p.signaled.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGTERM)
 		if !acpWait(p.exited, antigravityTermWait) {
 			_ = process.Signal(p.cmd, syscall.SIGKILL)
@@ -223,11 +261,15 @@ func (p *acpProcess) stopTree() bool {
 		}
 	}
 	if !antigravityTreeGone(p.cmd, 100*time.Millisecond) {
+		p.signaled.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGKILL)
 	}
 	confirmed := antigravityTreeGone(p.cmd, antigravityGroupWait)
 	if !acpWait(p.conn.closed, antigravityPipeDrain) {
 		go func() { _ = p.stdout.Close() }()
+	}
+	if p.stderrDone != nil && !acpWait(p.stderrDone, antigravityPipeDrain) {
+		go func() { _ = p.stderrRead.Close() }()
 	}
 	if !confirmed {
 		p.front.Close()

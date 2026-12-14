@@ -35,7 +35,10 @@ const (
 	defaultACPLabel = "Antigravity"
 )
 
-var errACPClosed = errors.New("Antigravity ACP stream closed")
+var (
+	errACPClosed               = errors.New("Antigravity ACP stream closed")
+	errACPProtocolIncompatible = errors.New("ACP protocol version is unsupported")
+)
 
 type acpClosedError struct {
 	label string
@@ -326,7 +329,7 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 		} `json:"agentCapabilities"`
 	}
 	if json.Unmarshal(raw, &result) != nil || result.ProtocolVersion != acpProtocolVersion {
-		return acpCapabilities{}, fmt.Errorf("%s ACP protocol version is unsupported", conn.providerLabel())
+		return acpCapabilities{}, fmt.Errorf("%s %w", conn.providerLabel(), errACPProtocolIncompatible)
 	}
 	var caps acpCapabilities
 	if result.AgentCapabilities != nil {
