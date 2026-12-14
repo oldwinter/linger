@@ -138,5 +138,32 @@ describe("folder publication filtering", () => {
       expect(packed.fileCount).toBe(3);
       expect(packed.packageSha256).toBe(clean.packageSha256);
     });
+
+    it("excludes protected workspace dotfiles and NTFS trailing dot/space variants", async () => {
+      const { root, write } = await fixture();
+      const pack = () =>
+        packContextSkillFolder({
+          playgroundRootPath: root,
+          folderPath: "skill",
+          signal: AbortSignal.timeout(5_000),
+        });
+      const clean = await pack();
+      for (const name of [
+        ".mcp.json",
+        ".MCP.json",
+        ".npmrc",
+        ".gitconfig",
+        ".gitmodules",
+        ".envrc",
+        ".bashrc",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+      ])
+        await write(name, "protected config\n");
+      const packed = await pack();
+      expect(packed.fileCount).toBe(3);
+      expect(packed.packageSha256).toBe(clean.packageSha256);
+    });
   });
 });

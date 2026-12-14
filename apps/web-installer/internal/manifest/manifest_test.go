@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -588,5 +589,101 @@ func TestSafePathsAndURLs(t *testing.T) {
 	}
 	if _, err := ResolveArtifactURL("https://cdn.example.com/", "https://user:pass@cdn.example.com/a.tar.zst", false); err == nil {
 		t.Error("expected URL with credentials to be rejected")
+	}
+}
+
+func TestIsRestrictedAddrAndHostIPv6AndMetadataParity(t *testing.T) {
+	restrictedAddrs := []string{
+		"127.0.0.1",
+		"0.0.0.1",
+		"10.0.0.1",
+		"100.64.0.1",
+		"100.100.100.200",
+		"169.254.169.254",
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.18.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"::1",
+		"::ffff:127.0.0.1",
+		"::ffff:0:127.0.0.1",
+		"::127.0.0.1",
+		"64:ff9b::7f00:1",
+		"64:ff9b::a9fe:a9fe",
+		"64:ff9b:1::1",
+		"2001::1",
+		"2001:db8::1",
+		"2002:7f00:1::",
+		"2002:a9fe:a9fe::",
+		"fec0::1",
+		"fd00:ec2::254",
+		"fe80::1%en0",
+		"2606:4700:4700::1111%en0",
+	}
+	for _, raw := range restrictedAddrs {
+		addr := netip.MustParseAddr(raw)
+		if !IsRestrictedAddr(addr) {
+			t.Errorf("IsRestrictedAddr(%q) = false, want true", raw)
+		}
+		if !IsRestrictedNetworkHost(raw) {
+			t.Errorf("IsRestrictedNetworkHost(%q) = false, want true", raw)
+		}
+	}
+	if !IsRestrictedAddr(netip.Addr{}) {
+		t.Error("IsRestrictedAddr(invalid zero Addr) = false, want true")
+	}
+
+	restrictedHosts := []string{
+		"",
+		"localhost",
+		"sub.localhost",
+		"service.local",
+		"internal.internal",
+		"router.home.arpa",
+		"metadata",
+		"metadata.google.internal",
+		"metadata.goog",
+		"metadata.google.internal.",
+		"instance-data",
+		"instance-data.ec2.internal",
+		"metadata.azure.internal",
+		"metadata.aws.internal",
+		"[64:ff9b::7f00:1]",
+		"[2002:7f00:1::]",
+		"[fec0::1]",
+		"[::ffff:0:127.0.0.1]",
+		"[fe80::1%25en0]",
+		"2130706433",
+		"0x7f000001",
+		"0177.0.0.1",
+		"127.1",
+	}
+	for _, host := range restrictedHosts {
+		if !IsRestrictedNetworkHost(host) {
+			t.Errorf("IsRestrictedNetworkHost(%q) = false, want true", host)
+		}
+	}
+
+	publicAddrs := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"140.82.121.4",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
+	}
+	for _, raw := range publicAddrs {
+		addr := netip.MustParseAddr(raw)
+		if IsRestrictedAddr(addr) {
+			t.Errorf("IsRestrictedAddr(%q) = true, want false", raw)
+		}
+		if IsRestrictedNetworkHost(raw) {
+			t.Errorf("IsRestrictedNetworkHost(%q) = true, want false", raw)
+		}
+	}
+	for _, host := range []string{"github.com", "objects.githubusercontent.com", "releases.lingerx.dev"} {
+		if IsRestrictedNetworkHost(host) {
+			t.Errorf("IsRestrictedNetworkHost(%q) = true, want false", host)
+		}
 	}
 }

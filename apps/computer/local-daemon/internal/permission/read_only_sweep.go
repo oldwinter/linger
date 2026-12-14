@@ -639,7 +639,7 @@ func validateReadOnlyGitDiff(subArgs []string, workspace string) (bool, string) 
 
 func isGitDiffNonPathValueFlag(flag string) bool {
 	switch flag {
-	case "-S", "-G", "-I", "-U", "-l",
+	case "-S", "-G", "-I", "-l",
 		"--diff-algorithm", "--diff-filter", "--anchored", "--word-diff-regex",
 		"--ws-error-highlight", "--src-prefix", "--dst-prefix", "--line-prefix",
 		"--inter-hunk-context", "--output-indicator-new", "--output-indicator-old",

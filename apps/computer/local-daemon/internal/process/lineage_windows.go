@@ -6,7 +6,15 @@ package process
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (see job_windows.go). Cross-PGID POSIX
 // lineage reaping is a safe no-op on Windows.
 
-func reapOperationLineagePlatform(string) ReapReport {
+func setLineageRegistryDirPlatform(string) {}
+
+func trackLineageProcessPlatform(int, LineageTags) {}
+
+func snapshotLineageDescendantsPlatform(int, LineageTags) {}
+
+func snapshotOperationLineagePlatform(string) {}
+
+func reapOperationLineagePlatform(string, string) ReapReport {
 	return ReapReport{}
 }
 

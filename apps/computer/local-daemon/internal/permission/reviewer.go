@@ -209,6 +209,14 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		}
 		request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
 	case "PowerShell":
+		herdrDelegations, herdrUnread := HerdrPowerShellDelegations(request.Action.Command)
+		hcDelegations, hcUnread := HerdrCorePowerShellDelegations(request.Action.Command)
+		delegations := slices.Concat(herdrDelegations, hcDelegations)
+		if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(delegations, func(delegation Delegation) bool {
+			return SystemPrivacyUI(delegation.Text)
+		}) {
+			return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
+		}
 		cwd := r.Environment.Workspace
 		if request.Action.Runtime == "codex" {
 			cwd = ""
@@ -219,6 +227,7 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		case ShellRunAlone:
 			return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
 		}
+		request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
 	}
 	reuseKey, reusable := GUIReuseKey(request.Action.Tool, request.Action.Input)
 	if !perAppComputerGate && reusable && r.reused(reuseKey) {

@@ -18,10 +18,11 @@ const (
 
 type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int)
 
-func reapOperationLineagePlatform(opID string) ReapReport {
+func reapOperationLineagePlatform(opID, worktreePath string) ReapReport {
 	selfPID := os.Getpid()
 	currentInstance := CurrentDaemonInstanceID()
-	return runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
+	reapedKeys := make(map[string]bool)
+	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
 		matched := make(map[int]lineageProcessInfo)
 		skipped := 0
 		for _, p := range snapshot {
@@ -42,15 +43,71 @@ func reapOperationLineagePlatform(opID string) ReapReport {
 			}
 			matched[p.PID] = p
 		}
+		// Match tracked PID+StartToken entries for opID (catches macOS SIP
+		// system binaries such as /bin/sh, /bin/zsh, /bin/sleep whose envp is
+		// stripped by KERN_PROCARGS2).
+		for _, entry := range lineageRegistry.snapshotEntries() {
+			if entry.OperationID != opID {
+				continue
+			}
+			p, ok := byPID[entry.PID]
+			if !ok || p.StartToken != entry.StartToken {
+				continue
+			}
+			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
+				continue
+			}
+			if entry.DaemonInstance != "" && entry.DaemonInstance != currentInstance && entry.DaemonPID > 1 && entry.DaemonPID != selfPID {
+				if isProcessAliveInHost(entry.DaemonPID, byPID) {
+					skipped++
+					continue
+				}
+			}
+			matched[p.PID] = p
+			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+		}
+		// Fallback for processes anchored inside an isolated workitem_*/wt
+		// worktree (works on macOS via PROC_PIDVNODEPATHINFO even when SIP
+		// strips envp and the parent has already exited).
+		if isIsolatedWorkitemWorktreePath(worktreePath) {
+			for _, p := range snapshot {
+				if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
+					continue
+				}
+				if _, already := matched[p.PID]; already {
+					continue
+				}
+				if p.isManaged() {
+					if otherOp := p.envValue(EnvOperationID); otherOp != "" && otherOp != opID {
+						continue
+					}
+					ownerInst := p.envValue(EnvDaemonInstance)
+					ownerPID, _ := strconv.Atoi(p.envValue(EnvDaemonPID))
+					if ownerInst != "" && ownerInst != currentInstance && ownerPID > 1 && ownerPID != selfPID && isProcessAliveInHost(ownerPID, byPID) {
+						skipped++
+						continue
+					}
+				}
+				if processTargetsExactWorktree(p, worktreePath) {
+					matched[p.PID] = p
+				}
+			}
+		}
 		expandDescendants(snapshot, matched, selfPID, ancestors)
+		for _, p := range matched {
+			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+		}
 		return matched, skipped
 	})
+	pruneAfterReap(reapedKeys)
+	return report
 }
 
 func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport {
 	selfPID := os.Getpid()
 	wantPID := strconv.Itoa(daemonPID)
-	return runLineageReap(func(snapshot []lineageProcessInfo, _ map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
+	reapedKeys := make(map[string]bool)
+	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
 		matched := make(map[int]lineageProcessInfo)
 		for _, p := range snapshot {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
@@ -67,14 +124,37 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 			}
 			matched[p.PID] = p
 		}
+		for _, entry := range lineageRegistry.snapshotEntries() {
+			if entry.DaemonInstance != daemonInstance {
+				continue
+			}
+			if entry.DaemonPID > 1 && entry.DaemonPID != daemonPID {
+				continue
+			}
+			p, ok := byPID[entry.PID]
+			if !ok || p.StartToken != entry.StartToken {
+				continue
+			}
+			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
+				continue
+			}
+			matched[p.PID] = p
+			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+		}
 		expandDescendants(snapshot, matched, selfPID, ancestors)
+		for _, p := range matched {
+			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+		}
 		return matched, 0
 	})
+	pruneAfterReap(reapedKeys)
+	return report
 }
 
 func reapStaleOrphansPlatform(currentInstance string, currentPID int, taskWorkspacesRoot string) ReapReport {
 	selfPID := os.Getpid()
-	return runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
+	reapedKeys := make(map[string]bool)
+	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]lineageProcessInfo, int) {
 		otherLiveDaemons := make(map[int]bool)
 		for _, p := range snapshot {
 			if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID {
@@ -129,9 +209,72 @@ func reapStaleOrphansPlatform(currentInstance string, currentPID int, taskWorksp
 				matched[p.PID] = p
 			}
 		}
+		// Match persisted PID+StartToken registry entries left behind by dead
+		// daemon instances (survives macOS SIP envp stripping across restarts).
+		for _, entry := range lineageRegistry.snapshotEntries() {
+			p, ok := byPID[entry.PID]
+			if !ok || p.StartToken != entry.StartToken {
+				continue
+			}
+			if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || ancestors[p.PID] || p.isDaemonBinary() {
+				continue
+			}
+			if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance == currentInstance && entry.DaemonPID == currentPID {
+				skipped++
+				continue
+			}
+			if entry.DaemonPID > 1 {
+				if entry.DaemonPID == selfPID || entry.DaemonPID == currentPID || isProcessAliveInHost(entry.DaemonPID, byPID) {
+					skipped++
+					continue
+				}
+				matched[p.PID] = p
+				reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+				continue
+			}
+			if p.PPID == 1 && len(otherLiveDaemons) == 0 {
+				matched[p.PID] = p
+				reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+			} else {
+				skipped++
+			}
+		}
 		expandDescendants(snapshot, matched, selfPID, ancestors)
+		for _, p := range matched {
+			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
+		}
 		return matched, skipped
 	})
+	pruneAfterReap(reapedKeys)
+	return report
+}
+
+func pruneAfterReap(reapedKeys map[string]bool) {
+	snapshot, err := snapshotLineageProcesses()
+	var liveByPID map[int]lineageProcessInfo
+	if err == nil {
+		liveByPID = make(map[int]lineageProcessInfo, len(snapshot))
+		for _, p := range snapshot {
+			liveByPID[p.PID] = p
+		}
+	}
+	// Only remove reaped keys that are actually no longer alive with that StartToken.
+	remove := make(map[string]bool, len(reapedKeys))
+	for key := range reapedKeys {
+		remove[key] = true
+	}
+	for _, entry := range lineageRegistry.snapshotEntries() {
+		key := lineageEntryKey(entry.PID, entry.StartToken)
+		if !remove[key] {
+			continue
+		}
+		if liveByPID != nil {
+			if p, alive := liveByPID[entry.PID]; alive && p.StartToken == entry.StartToken {
+				delete(remove, key)
+			}
+		}
+	}
+	lineageRegistry.pruneDead(liveByPID, remove)
 }
 
 func isProcessAliveInHost(pid int, byPID map[int]lineageProcessInfo) bool {

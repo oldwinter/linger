@@ -10,6 +10,7 @@ import type {
 import { assertPositionals, oneOf, option } from "./command-input.js";
 import { CliError } from "./errors.js";
 import { displayText } from "./display-text.js";
+import { isExcludedPublicationEntry } from "./files/publication-filter.js";
 
 // Images and files in a Native Document: upload a local image and place it
 // after a block or in place of an image block, save an image block's
@@ -226,13 +227,28 @@ async function saveAsset(
   const named = path.basename(
     Buffer.from(encoded, "base64url").toString("utf8"),
   );
+  if (
+    typeof requestedPath !== "string" &&
+    named &&
+    named !== "." &&
+    isExcludedPublicationEntry(named)
+  ) {
+    throw inputError(
+      `Refusing to write protected filename ${named}; choose another path with -o.`,
+    );
+  }
   const output =
     typeof requestedPath === "string"
       ? requestedPath
       : path.resolve(
           context.cwd,
-          named && named !== "." ? named : fallbackFilename,
+          named && named !== "." && named !== ".." ? named : fallbackFilename,
         );
+  if (path.resolve(output).split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw inputError(
+      `Refusing to write protected path ${output}; choose another path with -o.`,
+    );
+  }
   // Never overwrite a local file.
   await writeFile(output, bytes, { flag: "wx" }).catch(
     (error: NodeJS.ErrnoException) => {

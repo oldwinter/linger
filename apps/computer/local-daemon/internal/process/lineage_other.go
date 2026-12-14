@@ -2,7 +2,15 @@
 
 package process
 
-func reapOperationLineagePlatform(string) ReapReport {
+func setLineageRegistryDirPlatform(string) {}
+
+func trackLineageProcessPlatform(int, LineageTags) {}
+
+func snapshotLineageDescendantsPlatform(int, LineageTags) {}
+
+func snapshotOperationLineagePlatform(string) {}
+
+func reapOperationLineagePlatform(string, string) ReapReport {
 	return ReapReport{}
 }
 

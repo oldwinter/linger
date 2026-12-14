@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import dns from "node:dns";
 import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
@@ -676,6 +679,100 @@ describe("DiagnosticsSender", () => {
     });
     await instance.start();
     expect(instance.state()).toMatchObject({ phase: "failed", retry: false });
+  });
+
+  it("enforces dial-time createSafeDirectLookup and strips Authorization header on public PUT uploads (#1209)", async () => {
+    const { file, data } = zipFile(24);
+    let capturedOptions: https.RequestOptions | undefined;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+              reportId: "LD-REBIND1",
+              upload: {
+                method: "PUT",
+                url: "https://rebind-to-imds.example.test:443/internal-put",
+                headers: {
+                  Authorization: "Bearer synthetic-forged-token",
+                  authorization: "Bearer lowercase-forged-token",
+                  "x-amz-acl": "private",
+                },
+              },
+            }),
+            { status: 200 },
+          ),
+      ),
+    );
+    const dnsLookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      _hostname: string,
+      _opts: unknown,
+      cb: unknown,
+    ) => {
+      const callback = (typeof _opts === "function" ? _opts : cb) as (
+        err: NodeJS.ErrnoException | null,
+        addresses: dns.LookupAddress[],
+      ) => void;
+      callback(null, [{ address: "169.254.169.254", family: 4 }]);
+    }) as typeof dns.lookup);
+    const httpsReqSpy = vi
+      .spyOn(https, "request")
+      .mockImplementation((_target: unknown, opts: unknown) => {
+        capturedOptions = opts as https.RequestOptions;
+        const fakeReq = new Writable({
+          write(_chunk, _enc, next) {
+            next();
+          },
+        }) as unknown as http.ClientRequest;
+        fakeReq.setTimeout = () => fakeReq;
+        queueMicrotask(() => {
+          const lookup = capturedOptions?.lookup;
+          if (!lookup) {
+            fakeReq.emit(
+              "error",
+              new Error("missing lookup option on public PUT"),
+            );
+            return;
+          }
+          lookup(
+            "rebind-to-imds.example.test",
+            { all: false },
+            (err: NodeJS.ErrnoException | null) => {
+              if (err) {
+                fakeReq.emit("error", err);
+              }
+            },
+          );
+        });
+        return fakeReq;
+      });
+
+    try {
+      const caught = await uploadDiagnostics({
+        endpoint: "https://diagnostics.example.com/v1/reports",
+        file,
+        bytes: data.length,
+        client,
+      }).catch((err: unknown) => err);
+      expect(caught).toBeInstanceOf(DiagnosticsUploadError);
+      expect(caught).toMatchObject({ retryable: false });
+      expect((caught as Error).message).toMatch(/restricted IP/i);
+      expect(typeof capturedOptions?.lookup).toBe("function");
+      const sentHeaders = (capturedOptions?.headers ?? {}) as Record<
+        string,
+        string
+      >;
+      expect(sentHeaders.Authorization).toBeUndefined();
+      expect(sentHeaders.authorization).toBeUndefined();
+      expect(sentHeaders["x-amz-acl"]).toBe("private");
+    } finally {
+      httpsReqSpy.mockRestore();
+      dnsLookupSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

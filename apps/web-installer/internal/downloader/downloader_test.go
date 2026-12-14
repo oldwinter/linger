@@ -203,4 +203,24 @@ func TestValidateRedirectGuards(t *testing.T) {
 	if err := validateRedirect(httpsPublic, httpsCDN, false); err != nil {
 		t.Errorf("expected public HTTPS->CDN HTTPS redirect to pass, got %v", err)
 	}
+	for _, raw := range []string{
+		"https://[64:ff9b::7f00:1]/secret",
+		"https://[64:ff9b:1::1]/secret",
+		"https://[2002:7f00:1::]/secret",
+		"https://[2001::1]/secret",
+		"https://[fec0::1]/secret",
+		"https://[::ffff:0:127.0.0.1]/secret",
+		"https://255.255.255.255/secret",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://metadata.goog/computeMetadata/v1/",
+		"https://instance-data/latest/meta-data/",
+	} {
+		target, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if err := validateRedirect(httpsPublic, target, false); err == nil {
+			t.Errorf("expected redirect to %q to be rejected", raw)
+		}
+	}
 }

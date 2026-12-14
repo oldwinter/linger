@@ -174,4 +174,64 @@ func TestAntigravityTransientModelSelectionAndEmptyCatalog(t *testing.T) {
 			t.Fatalf("FormatAntigravityModelNotOffered dropped remaining models: %q", formatted)
 		}
 	})
+
+	t.Run("session_resume_empty_catalog_does_not_reject_or_contradict", func(t *testing.T) {
+		shortenForTest(t, &antigravityConfigOptionWait, 40*time.Millisecond)
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeCapabilitiesEnv: "full",
+			agyFakeNoDefaultsEnv:   "1",
+			agyFakeFailModelEnv:    "gemini-4-neon",
+		})
+		run, err := h.runtime.Start(t.Context(), "resume turn", RunSpec{
+			Dir:           h.dir,
+			ResumeID:      "conv-resume-empty-1224",
+			Model:         "gemini-4-neon",
+			OfferedModels: []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" || outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v, want failed model_service_error with ModelRejected=false and ExitConfirmed", outcome)
+		}
+		if got := len(h.requests(t)["session/resume"]); got != 1 {
+			t.Fatalf("session/resume count = %d, want 1", got)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+				t.Fatalf("leaked raw ACP -32602: %q", field)
+			}
+			if strings.Contains(field, "Available models:") || strings.Contains(field, "not available for this account") {
+				t.Fatalf("contradictory or false unavailable message: %q", field)
+			}
+		}
+	})
+
+	t.Run("session_resume_advertised_model_transient_32602_does_not_reject", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeCapabilitiesEnv: "full",
+			agyFakeFailModelEnv:    "gemini-flash",
+		})
+		run, err := h.runtime.Start(t.Context(), "resume turn", RunSpec{
+			Dir:      h.dir,
+			ResumeID: "conv-resume-offered-1224",
+			Model:    "gemini-flash",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" || outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v, want failed model_service_error with ModelRejected=false and ExitConfirmed", outcome)
+		}
+		if got := len(h.requests(t)["session/resume"]); got != 1 {
+			t.Fatalf("session/resume count = %d, want 1", got)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "Available models:") || strings.Contains(field, "not available for this account") {
+				t.Fatalf("contradictory message when advertised model failed resume selection: %q", field)
+			}
+		}
+	})
 }

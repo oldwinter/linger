@@ -12,6 +12,7 @@ import (
 func setupDaemonOrphanHygiene(stateDirectory string) func() {
 	daemonInstanceID := daemonproc.CurrentDaemonInstanceID()
 	daemonPID := os.Getpid()
+	daemonproc.SetLineageRegistryDir(stateDirectory)
 	taskWorkspacesRoot := filepath.Join(stateDirectory, "task-workspaces")
 	if report := daemonproc.ReapStaleOrphans(daemonInstanceID, daemonPID, taskWorkspacesRoot); report.Matched > 0 || report.Skipped > 0 {
 		slog.Info("daemon.startup_orphan_reap",

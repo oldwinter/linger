@@ -48,6 +48,7 @@ describe("evolution/guards live cross-layer security & parity ratchets", () => {
       "teamhub-urlpreview",
       "daemon-mcpproxy",
       "daemon-worldradio",
+      "web-installer",
     ]) {
       assert.deepEqual(res.measured.perTarget[cleanTarget].missing, []);
     }

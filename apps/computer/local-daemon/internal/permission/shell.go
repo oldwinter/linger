@@ -687,6 +687,8 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 		slices.Equal(allowed.Path, []string{"gdrive", "upload"})
 	writesDefaultCwdAsset := slices.Equal(allowed.Path, []string{"docs", "image", "get"}) ||
 		slices.Equal(allowed.Path, []string{"docs", "file", "get"})
+	writesDefaultCwdDoc := slices.Equal(allowed.Path, []string{"docs", "get"})
+	var docPositionals []string
 	allowPosixDevNull := !p.powershell && runtime.GOOS != "windows" && !isWindowsDriveAbsPath(p.workspace)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -726,8 +728,15 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 						inputs = append(inputs, rel)
 					}
 				}
+			case writesDefaultCwdDoc && (lowerFlag == "--format" || lowerFlag == "--operation-id"):
+				if !hasEq && i+1 < len(args) {
+					i++
+				}
 			}
 			continue
+		}
+		if writesDefaultCwdDoc {
+			docPositionals = append(docPositionals, arg)
 		}
 		if isPositionalInputCmd {
 			if rel, valid := p.resolveCurrentWorkspaceRelative(arg); valid {
@@ -741,6 +750,25 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 		// workspace directory.
 		if _, valid := p.writableInside("teamhub-asset-output"); !valid {
 			return nil, nil, false
+		}
+	}
+	if writesDefaultCwdDoc && !sawOutputFlag {
+		// docs get writes the downloaded document into cwd under its
+		// <name-or-id> positional argument when -o/--output is omitted, so cwd
+		// must be a known workspace directory and the target filename must not
+		// escape the workspace or touch protected dotfiles.
+		if _, valid := p.writableInside("teamhub-doc-output"); !valid {
+			return nil, nil, false
+		}
+		if len(docPositionals) == 0 {
+			return nil, nil, false
+		}
+		for _, pos := range docPositionals {
+			rel, valid := p.writableInside(pos)
+			if !valid {
+				return nil, nil, false
+			}
+			outputs = append(outputs, rel)
 		}
 	}
 	return inputs, outputs, true

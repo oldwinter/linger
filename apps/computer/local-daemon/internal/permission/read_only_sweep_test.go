@@ -500,12 +500,29 @@ func TestEvaluateReadOnlySweepBlocksGitBlameShortSWithTempOutsideFile(t *testing
 		"git blame -nS" + outside + " README.md",
 		"git --no-pager blame -S" + outside + " README.md",
 		"git diff /dev/null " + outside,
+		"git diff -U " + outside + " README.md",
+		"git diff -U5 " + outside + " README.md",
+		"git diff -U ../outside_secret.txt README.md",
 	} {
 		verdict := EvaluateReadOnlySweep(Request{
 			Action: Action{Tool: "Bash", Command: cmd},
 		}, workspace)
 		if verdict.Decision != Deny {
 			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Deny", cmd, verdict)
+		}
+	}
+
+	// Attached -U<digits> and bare -U with workspace-only operands stay allowed.
+	for _, cmd := range []string{
+		"git diff -U5 README.md",
+		"git diff -U README.md",
+		"git diff --unified=5 README.md",
+	} {
+		verdict := EvaluateReadOnlySweep(Request{
+			Action: Action{Tool: "Bash", Command: cmd},
+		}, workspace)
+		if verdict.Decision != Allow {
+			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Allow", cmd, verdict)
 		}
 	}
 }

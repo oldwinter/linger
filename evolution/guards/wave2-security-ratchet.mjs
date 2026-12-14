@@ -991,6 +991,25 @@ export function checkDesktopWorkspacePathAndTunFakeIpBoundary(
     );
   }
 
+  const validateGrantFn = readTsMethodBody(
+    loaded.workspaceGrants,
+    "validateWorkspaceGrantPath",
+  );
+  if (
+    !validateGrantFn ||
+    !validateGrantFn.includes("isDisallowedWindowsWorkspaceRoot(") ||
+    !/isWithinWorkspaceGrant\s*\(\s*normalized\s*,\s*normalizedHome\b/.test(
+      validateGrantFn,
+    ) ||
+    !/isWithinWorkspaceGrant\s*\(\s*normalized\s*,\s*canonicalBlocked\b/.test(
+      validateGrantFn,
+    )
+  ) {
+    violations.push(
+      `[${guardId}] validateWorkspaceGrantPath in ${rels.workspaceGrants} must enforce isDisallowedWindowsWorkspaceRoot() and reject ancestor paths enclosing normalizedHome or canonicalBlocked (#1277).`,
+    );
+  }
+
   const wsIdFn = readTsMethodBody(
     loaded.workspaceInspector,
     "workspaceIdForRealPath",

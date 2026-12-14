@@ -415,6 +415,93 @@ describe("WorkspaceGrantsModule", () => {
     ).not.toThrow();
   });
 
+  it("blocks ancestor paths enclosing homeDir, sensitive subtrees, system roots, Windows Users, and custom protectedPaths (#1277)", () => {
+    const darwinOpts = {
+      platform: "darwin" as const,
+      homeDir: "/Users/alice",
+      env: { LINGER_HOME: "/Users/alice/.custom-linger" },
+      protectedPaths: ["/opt/company/secrets"],
+      tempDir: "/var/folders/xx/tmp",
+    };
+    for (const ancestor of [
+      "/Users",
+      "/users",
+      "/Users/alice/.config",
+      "/Users/alice/.local",
+      "/Users/alice/.local/share",
+      "/private",
+      "/private/var",
+      "/var",
+      "/opt/company",
+      "/opt",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(ancestor, darwinOpts),
+        ancestor,
+      ).toThrow(/Refusing to grant/i);
+    }
+    expect(() =>
+      validateWorkspaceGrantPath("/opt/company-public/repo", darwinOpts),
+    ).not.toThrow();
+    expect(() =>
+      validateWorkspaceGrantPath("/Users/alice/Projects/demo", darwinOpts),
+    ).not.toThrow();
+
+    const linuxOpts = {
+      platform: "linux" as const,
+      homeDir: "/home/alice",
+      env: {},
+      protectedPaths: ["/srv/vault/keys"],
+      tempDir: "/tmp",
+    };
+    for (const ancestor of [
+      "/home",
+      "/home/alice/.config",
+      "/home/alice/.local",
+      "/home/alice/.local/share",
+      "/var",
+      "/srv/vault",
+      "/srv",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(ancestor, linuxOpts),
+        ancestor,
+      ).toThrow(/Refusing to grant/i);
+    }
+    expect(() =>
+      validateWorkspaceGrantPath("/home/alice/Projects/demo", linuxOpts),
+    ).not.toThrow();
+
+    const winOpts = {
+      platform: "win32" as const,
+      homeDir: "C:\\Users\\alice",
+      env: {
+        SystemRoot: "C:\\Windows",
+        SystemDrive: "C:",
+        APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+      },
+      protectedPaths: ["D:\\Corp\\Secrets"],
+      tempDir: "C:\\Users\\alice\\AppData\\Local\\Temp",
+    };
+    for (const ancestor of [
+      "C:\\Users",
+      "c:\\users",
+      "\\\\?\\C:\\Users",
+      "C:\\Users\\alice\\AppData",
+      "C:\\Users\\alice\\.config",
+      "D:\\Corp",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(ancestor, winOpts),
+        ancestor,
+      ).toThrow(/Refusing to grant/i);
+    }
+    expect(() =>
+      validateWorkspaceGrantPath("D:\\Corp-Workspace\\app", winOpts),
+    ).not.toThrow();
+  });
+
   it.skipIf(process.platform === "win32")(
     "blocks symlinked paths into sensitive credential folders, deduplicates trailing slashes, and serializes concurrent add()",
     async () => {

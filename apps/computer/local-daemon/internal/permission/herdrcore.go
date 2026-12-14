@@ -2,7 +2,6 @@ package permission
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -185,7 +184,26 @@ func HerdrCoreDelegations(command string) (delegations []Delegation, unread bool
 	if !ok {
 		return nil, herdrCoreMutatingPattern.MatchString(command) || teamHubHerdrCoreMutatingPattern.MatchString(command)
 	}
+	return herdrCoreDelegationsFromSteps(steps), false
+}
+
+// HerdrCorePowerShellDelegations returns structured Delegation entries for each
+// mutating or delegating hc / herdr-core (or `teamhub computer hc`) step in a
+// PowerShell command, matching HerdrCoreDelegations for Bash.
+func HerdrCorePowerShellDelegations(command string) (delegations []Delegation, unread bool) {
+	steps, ok := parsePowerShellSteps(command)
+	if !ok {
+		return nil, herdrCoreMutatingPattern.MatchString(command) || teamHubHerdrCoreMutatingPattern.MatchString(command)
+	}
+	return herdrCoreDelegationsFromSteps(steps), false
+}
+
+func herdrCoreDelegationsFromSteps(steps []shellStep) []Delegation {
+	var delegations []Delegation
 	for _, step := range steps {
+		if len(step.words) == 0 {
+			continue
+		}
 		if isHerdrCoreBinary(step.words[0]) {
 			if delegation, matched := herdrCoreDelegation(step.words[1:]); matched {
 				delegations = append(delegations, delegation)
@@ -198,17 +216,26 @@ func HerdrCoreDelegations(command string) (delegations []Delegation, unread bool
 			}
 		}
 	}
-	return delegations, false
+	return delegations
+}
+
+func baseCommandName(word string) string {
+	if idx := strings.LastIndexAny(word, `/\`); idx >= 0 {
+		word = word[idx+1:]
+	}
+	base := strings.ToLower(word)
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".cmd")
+	return base
 }
 
 func isHerdrCoreBinary(word string) bool {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(word)), ".exe")
+	base := baseCommandName(word)
 	return base == "hc" || base == "herdr-core"
 }
 
 func isTeamHubBinary(word string) bool {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(word)), ".exe")
-	return base == "teamhub"
+	return baseCommandName(word) == "teamhub"
 }
 
 // teamHubHerdrCoreArgs extracts the subcommand arguments after

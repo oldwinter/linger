@@ -216,16 +216,13 @@ describe("evolution/guards live Wave 2 parity, redaction, and lineage ratchets",
     ]);
   });
 
-  test("Guard 30: Local-Daemon cross-PGID lineage reaper safety invariants pass with monotonic #1302 baseline", () => {
+  test("Guard 30: Local-Daemon cross-PGID lineage reaper safety invariants pass with zero #1302 debt", () => {
     const res = checkDaemonLineageReaperSafetyInvariants(
       REPO_ROOT,
       LIVE_BASELINE,
     );
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.deepEqual(res.measured.observedGaps, [
-      "daemon-comm-truncation",
-      "darwin-lineage-cwd",
-    ]);
+    assert.deepEqual(res.measured.observedGaps, []);
   });
 
   test("standalone CLI exits 0 with 3 checks on live repo", () => {

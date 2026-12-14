@@ -296,10 +296,30 @@ func TestAllTwelveOutputCommandsGuardProtectedAndOutsidePathsInPOSIXAndPowerShel
 		}
 	}
 
-	// Read-only calls without -o/--output stay allowed even with empty cwd.
-	for _, readOnlyCmd := range []string{
+	// Default-cwd downloads without -o/--output must go to review when cwd is
+	// unknown (empty, e.g. Codex) or workspace is unknown.
+	for _, cmd := range []string{
 		"teamhub docs get doc_1",
 		"teamhub docs get doc_1 --json",
+		"teamhub docs image get doc_1 b_1",
+		"teamhub docs file get doc_1 b_1",
+	} {
+		if decision, _ := Shell(cmd, "", workspace, commands); decision != ShellReview {
+			t.Errorf("POSIX Shell(empty cwd, %q) = %v, want ShellReview", cmd, decision)
+		}
+		if decision, _ := ShellPowerShell(cmd, "", workspace, commands); decision != ShellReview {
+			t.Errorf("ShellPowerShell(empty cwd, %q) = %v, want ShellReview", cmd, decision)
+		}
+		if decision, _ := Shell(cmd, workspace, "", commands); decision != ShellReview {
+			t.Errorf("POSIX Shell(empty workspace, %q) = %v, want ShellReview", cmd, decision)
+		}
+		if decision, _ := ShellPowerShell(cmd, workspace, "", commands); decision != ShellReview {
+			t.Errorf("ShellPowerShell(empty workspace, %q) = %v, want ShellReview", cmd, decision)
+		}
+	}
+
+	// Truly read-only calls without local file writes stay allowed even with empty cwd.
+	for _, readOnlyCmd := range []string{
 		"teamhub web open https://example.com",
 	} {
 		if decision, _ := Shell(readOnlyCmd, "", workspace, commands); decision != ShellAllow {
@@ -310,9 +330,36 @@ func TestAllTwelveOutputCommandsGuardProtectedAndOutsidePathsInPOSIXAndPowerShel
 		}
 	}
 
-	// Default-cwd asset downloads stay allowed when cwd is the workspace, and
-	// escalate to review after leaving workspace or entering a protected dir.
+	// docs get without -o/--output writes <name-or-id> into cwd and must
+	// escalate when the document name targets a protected dotfile or escapes cwd.
+	for _, protectedDocCmd := range []string{
+		"teamhub docs get .mcp.json",
+		"teamhub docs get .npmrc",
+		"teamhub docs get .gitconfig",
+		"teamhub docs get .env",
+		"teamhub docs get .envrc",
+		"teamhub docs get .bashrc",
+		"teamhub docs get .profile",
+		"teamhub docs get .zshrc",
+		"teamhub docs get .MCP.json",
+		"teamhub docs get .mcp.json.",
+		"teamhub docs get -- .mcp.json",
+		"teamhub docs get ../escape.md",
+	} {
+		if decision, _ := Shell(protectedDocCmd, workspace, workspace, commands); decision != ShellReview {
+			t.Errorf("POSIX Shell(protected docs get, %q) = %v, want ShellReview", protectedDocCmd, decision)
+		}
+		if decision, _ := ShellPowerShell(protectedDocCmd, workspace, workspace, commands); decision != ShellReview {
+			t.Errorf("ShellPowerShell(protected docs get, %q) = %v, want ShellReview", protectedDocCmd, decision)
+		}
+	}
+
+	// Default-cwd document & asset downloads stay allowed when cwd is the
+	// workspace and target filename is non-protected, and escalate after leaving
+	// workspace or entering a protected dir.
 	for _, cmd := range []string{
+		"teamhub docs get doc_1",
+		"teamhub docs get doc_1 --format markdown --raw",
 		"teamhub docs image get doc_1 b_1",
 		"teamhub docs file get doc_1 b_1",
 	} {
@@ -324,6 +371,8 @@ func TestAllTwelveOutputCommandsGuardProtectedAndOutsidePathsInPOSIXAndPowerShel
 		}
 	}
 	for _, cmd := range []string{
+		"cd /tmp && teamhub docs get doc_1",
+		"cd .git && teamhub docs get doc_1",
 		"cd /tmp && teamhub docs file get doc_1 b_1",
 		"cd .git && teamhub docs image get doc_1 b_1",
 	} {
@@ -370,12 +419,15 @@ func TestReviewerOutputGuardAcrossRuntimesAndShells(t *testing.T) {
 
 	// Claude Bash
 	runCase(t, "claude", "Bash", "teamhub docs get doc_1", true)
+	runCase(t, "claude", "Bash", "teamhub docs get .mcp.json", false)
+	runCase(t, "claude", "Bash", "teamhub docs get .npmrc", false)
+	runCase(t, "claude", "Bash", "teamhub docs get .env", false)
 	runCase(t, "claude", "Bash", "teamhub docs get doc_1 -o notes/ok.md", true)
 	runCase(t, "claude", "Bash", "teamhub docs file get doc_1 b_1 -o .git/hooks/pre-commit", false)
 	runCase(t, "claude", "Bash", "teamhub docs file get doc_1 b_1 --output /tmp/outside_r22a_target", false)
 
-	// Codex Bash (hook does not report cwd, so relative outputs must go to review)
-	runCase(t, "codex", "Bash", "teamhub docs get doc_1", true)
+	// Codex Bash (hook does not report cwd, so default-cwd docs get and relative outputs must go to review)
+	runCase(t, "codex", "Bash", "teamhub docs get doc_1", false)
 	runCase(t, "codex", "Bash", "teamhub docs get doc_1 -o '"+absSafe+"'", true)
 	runCase(t, "codex", "Bash", "teamhub docs get doc_1 -o notes/ok.md", false)
 	runCase(t, "codex", "Bash", "teamhub docs file get doc_1 b_1", false)
@@ -383,15 +435,113 @@ func TestReviewerOutputGuardAcrossRuntimesAndShells(t *testing.T) {
 
 	// Pi PowerShell
 	runCase(t, "pi", "PowerShell", "teamhub docs get doc_1", true)
+	runCase(t, "pi", "PowerShell", "teamhub docs get .mcp.json", false)
+	runCase(t, "pi", "PowerShell", "teamhub docs get .npmrc", false)
+	runCase(t, "pi", "PowerShell", "teamhub docs get .env", false)
 	runCase(t, "pi", "PowerShell", `teamhub docs get doc_1 -o .\notes\ok.md`, true)
 	runCase(t, "pi", "PowerShell", `teamhub docs file get doc_1 b_1 -o .git\hooks\pre-commit`, false)
 	runCase(t, "pi", "PowerShell", `teamhub docs file get doc_1 b_1 --output /tmp/outside_r22a_target`, false)
 	runCase(t, "pi", "PowerShell", `teamhub docs image get doc_1 b_1 -o .env`, false)
 	runCase(t, "pi", "PowerShell", `teamhub gmail download msg_1 --output .MCP.json`, false)
 
-	// Codex PowerShell (unknown cwd)
-	runCase(t, "codex", "PowerShell", "teamhub docs get doc_1", true)
+	// Codex PowerShell (unknown cwd: default-cwd docs get must go to review)
+	runCase(t, "codex", "PowerShell", "teamhub docs get doc_1", false)
+	runCase(t, "codex", "PowerShell", `teamhub docs get doc_1 -o '`+absSafe+`'`, true)
 	runCase(t, "codex", "PowerShell", `teamhub docs get doc_1 -o .\notes\ok.md`, false)
+}
+
+type capturingPermissionRequester struct {
+	calls   int
+	payload map[string]any
+}
+
+func (r *capturingPermissionRequester) Request(_ string, payload map[string]any, respond func(json.RawMessage) error) error {
+	r.calls++
+	r.payload = payload
+	return respond(json.RawMessage(`{"decision":"deny","message":"reviewed"}`))
+}
+
+func (r *capturingPermissionRequester) Forget(string) {}
+
+func TestReviewerPowerShellDelegationEvidence(t *testing.T) {
+	t.Parallel()
+
+	workspace, _ := shellWorkspace(t)
+
+	reviewPowerShell := func(t *testing.T, cmd string) (Verdict, *capturingPermissionRequester) {
+		t.Helper()
+		req := &capturingPermissionRequester{}
+		reviewer := &Reviewer{
+			Requester:   req,
+			Environment: Environment{Workspace: workspace},
+		}
+		verdict := reviewer.Review(context.Background(), Request{
+			Action: Action{
+				Runtime: "pi",
+				Surface: "shell",
+				Tool:    "PowerShell",
+				Command: cmd,
+			},
+		})
+		return verdict, req
+	}
+
+	t.Run("hc_exec_attaches_structured_delegation", func(t *testing.T) {
+		_, req := reviewPowerShell(t, `hc.exe exec --on build-box -- 'echo hello && whoami'`)
+		if req.calls != 1 {
+			t.Fatalf("expected 1 review request, got %d", req.calls)
+		}
+		evidence, _ := req.payload["evidence"].(map[string]any)
+		delegations, _ := evidence["delegations"].([]any)
+		if len(delegations) != 1 {
+			t.Fatalf("expected 1 hc delegation, got evidence=%#v", evidence)
+		}
+		first, _ := delegations[0].(map[string]any)
+		if first["kind"] != DelegationShellCommand || first["target"] != "build-box" || first["text"] != "echo hello && whoami" {
+			t.Fatalf("unexpected hc delegation: %#v", first)
+		}
+	})
+
+	t.Run("herdr_pane_run_attaches_structured_delegation", func(t *testing.T) {
+		_, req := reviewPowerShell(t, `herdr pane run w1:p2 'ls -la'`)
+		if req.calls != 1 {
+			t.Fatalf("expected 1 review request, got %d", req.calls)
+		}
+		evidence, _ := req.payload["evidence"].(map[string]any)
+		delegations, _ := evidence["delegations"].([]any)
+		if len(delegations) != 1 {
+			t.Fatalf("expected 1 herdr delegation, got evidence=%#v", evidence)
+		}
+		first, _ := delegations[0].(map[string]any)
+		if first["kind"] != DelegationShellCommand || first["target"] != "w1:p2" || first["text"] != "ls -la" {
+			t.Fatalf("unexpected herdr delegation: %#v", first)
+		}
+	})
+
+	t.Run("unreadable_powershell_hc_sets_missing_warning", func(t *testing.T) {
+		_, req := reviewPowerShell(t, `hc exec --on build-box -- "$dynamicCmd"`)
+		if req.calls != 1 {
+			t.Fatalf("expected 1 review request, got %d", req.calls)
+		}
+		evidence, _ := req.payload["evidence"].(map[string]any)
+		missing, _ := evidence["missing"].([]any)
+		found := false
+		for _, item := range missing {
+			if item == HerdrCoreUnreadMissing {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected HerdrCoreUnreadMissing in evidence.missing, got %#v", evidence)
+		}
+	})
+
+	t.Run("system_privacy_ui_in_powershell_delegation_is_denied_locally", func(t *testing.T) {
+		verdict, req := reviewPowerShell(t, `hc exec --on mac-1 -- 'tccutil reset Accessibility'`)
+		if verdict.Decision != Deny || verdict.Message != SystemPrivacyUIMessage || req.calls != 0 {
+			t.Fatalf("expected immediate local Deny for SystemPrivacyUI delegation, got verdict=%+v calls=%d", verdict, req.calls)
+		}
+	})
 }
 
 func TestBuiltTeamHubManifestOutputGuardParity(t *testing.T) {

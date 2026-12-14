@@ -55,7 +55,7 @@ describe("evolution/guards Wave 2 live repository security ratchets", () => {
   test("Guard 23: readonly-git-flag-and-precheck-confinement passes (#1233 / #1273)", () => {
     const res = checkReadOnlyGitAndPrecheckConfinement(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.ok(Array.isArray(res.measured.gitDiffNonValueFlagsPresent));
+    assert.deepEqual(res.measured.gitDiffNonValueFlagsPresent, []);
   });
 
   test("Guard 24: desktop-workspace-path-and-tun-fakeip-boundary passes (#1253 / #1259)", () => {
@@ -371,6 +371,7 @@ describe("evolution/guards Wave 2 synthetic regression proofs", () => {
       ].join("\n"),
       "apps/desktop/src/main/workspace-grants.ts": [
         "export function isDisallowedWindowsWorkspaceRoot() { return false; }",
+        "export function validateWorkspaceGrantPath() {}",
       ].join("\n"),
       "apps/desktop/src/main/companion/workspace-inspector.ts": [
         "export function workspaceIdForRealPath(p: string) { return p; }",
@@ -404,6 +405,9 @@ describe("evolution/guards Wave 2 synthetic regression proofs", () => {
         res.violations.some((v) =>
           v.includes("isDisallowedWindowsWorkspaceRoot"),
         ),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("validateWorkspaceGrantPath")),
       );
       assert.ok(
         res.violations.some((v) => v.includes("workspaceIdForRealPath")),
