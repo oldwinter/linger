@@ -505,4 +505,56 @@ describe("VaultRecoveryPage", () => {
     await screen.findByText("Safety snapshot before restoring snap_v1");
     await screen.findByText("1 asset");
   });
+
+  it("renders inline alert and Retry action when mirrored file fetch fails (#1196)", async () => {
+    const client = makeFakeClient();
+    const okGetFile = client.getFile;
+    let calls = 0;
+    client.getFile = vi.fn(async (tenantId, relativePath) => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("Mirror file HTTP 500");
+      }
+      return okGetFile(tenantId, relativePath);
+    });
+
+    renderPage({ client, isExpertOverride: true });
+
+    const alert = await screen.findByTestId("vault-mirror-file-error");
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert.textContent).toContain("Could not load mirrored file.");
+    expect(alert.textContent).toContain("Mirror file HTTP 500");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("External edits detected on disk");
+    expect(client.getFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders inline alert and Retry action when snapshot diff fetch fails (#1196)", async () => {
+    const client = makeFakeClient();
+    const okDiff = client.diffSnapshot;
+    let calls = 0;
+    client.diffSnapshot = vi.fn(async (tenantId, snapshotId) => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("Snapshot diff HTTP 500");
+      }
+      return okDiff(tenantId, snapshotId);
+    });
+
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    const alert = await screen.findByTestId("recovery-diff-error");
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert.textContent).toContain("Could not load snapshot diff.");
+    expect(alert.textContent).toContain("Snapshot diff HTTP 500");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("1 file differs from current state");
+    expect(client.diffSnapshot).toHaveBeenCalledTimes(2);
+  });
 });

@@ -56,6 +56,7 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
     "No mirrored files yet. Click Sync Now to write your readable mirror.",
   mirrorSelectPrompt:
     "Choose a file on the left to inspect its contents or review local changes.",
+  mirrorFileLoadFailed: "Could not load mirrored file.",
   statusSynced: "Synced",
   statusLocalModified: "Edited locally",
   statusConflict: "Conflict",
@@ -168,6 +169,7 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
     other: "{count} assets",
   },
   snapshotDiffLoading: "Computing line-level diff...",
+  snapshotDiffLoadFailed: "Could not load snapshot diff.",
   snapshotDiffFilesChanged: {
     one: "{count} file differs from current state",
     other: "{count} files differ from current state",

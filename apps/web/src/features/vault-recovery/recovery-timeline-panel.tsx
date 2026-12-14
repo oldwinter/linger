@@ -1,8 +1,10 @@
 import {
+  Alert02Icon,
   ArrowTurnBackwardIcon,
   Clock01Icon,
   Delete02Icon,
   PinIcon,
+  RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
@@ -17,6 +19,7 @@ import type {
   RecoverySnapshotTrigger,
   VaultMirrorClient,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
+import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation, type useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -213,6 +216,9 @@ export function RecoveryTimelinePanel({
 
   const selectedSnapshot = snapshots.find((s) => s.id === effectiveId);
   const diffQuery = useRecoverySnapshotDiff(client, tenantId, effectiveId);
+  const diffFiles = Array.isArray(diffQuery.data?.files)
+    ? diffQuery.data.files
+    : [];
 
   return (
     <>
@@ -403,8 +409,43 @@ export function RecoveryTimelinePanel({
                     </p>
                     <Skeleton className="h-32 w-full" />
                   </div>
+                ) : diffQuery.isError ? (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-4 py-3 text-xs text-app-danger"
+                    data-testid="recovery-diff-error"
+                    role="alert"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <Icon
+                        className="mt-0.5 shrink-0"
+                        icon={Alert02Icon}
+                        size={15}
+                      />
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-medium">
+                          {t(m.snapshotDiffLoadFailed)}
+                        </p>
+                        {diffQuery.error instanceof Error &&
+                        diffQuery.error.message ? (
+                          <p className="break-words opacity-90">
+                            {diffQuery.error.message}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                    <Button
+                      loading={diffQuery.isFetching}
+                      onClick={() => void diffQuery.refetch()}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={RefreshIcon} size={13} />
+                      <span>{t(commonMessages.retry)}</span>
+                    </Button>
+                  </div>
                 ) : diffQuery.data ? (
-                  diffQuery.data.files.length === 0 ? (
+                  diffFiles.length === 0 ? (
                     <div className="rounded-lg border border-app-border bg-app-surface-soft px-4 py-6 text-center text-xs text-app-muted">
                       {t(m.snapshotIdenticalToCurrent)}
                     </div>
@@ -412,10 +453,10 @@ export function RecoveryTimelinePanel({
                     <div className="space-y-3">
                       <p className="text-xs text-app-muted">
                         {t(m.snapshotDiffFilesChanged, {
-                          count: diffQuery.data.files.length,
+                          count: diffFiles.length,
                         })}
                       </p>
-                      {diffQuery.data.files.map((fileDiff) => (
+                      {diffFiles.map((fileDiff) => (
                         <DiffViewer
                           addedLines={fileDiff.added_lines}
                           afterLabel={t(m.diffLabelSnapshot)}

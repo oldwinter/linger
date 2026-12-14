@@ -482,6 +482,32 @@ export function TerminalLightView({
             <Skeleton className="h-3.5 w-5/6 rounded" />
             <Skeleton className="h-3.5 w-2/3 rounded" />
           </div>
+        ) : readQuery.isError ? (
+          <div
+            className="m-2.5 flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-center text-xs text-[var(--app-status-danger-text)]"
+            data-testid="herdr-transcript-error"
+            role="alert"
+          >
+            <div className="flex items-center gap-1.5 font-medium">
+              <Icon className="shrink-0" icon={Alert01Icon} size={14} />
+              <span>{t(m.ptyErrorStatus)}</span>
+            </div>
+            <p className="max-w-sm break-words opacity-90">
+              {readQuery.error instanceof Error && readQuery.error.message
+                ? readQuery.error.message
+                : t(m.unreachablePane)}
+            </p>
+            <Button
+              loading={readQuery.isFetching}
+              onClick={() => void readQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={RefreshIcon} size={12} />
+              <span>{t(commonMessages.retry)}</span>
+            </Button>
+          </div>
         ) : (
           <div
             aria-label={t(m.transcriptTitle)}
@@ -498,7 +524,7 @@ export function TerminalLightView({
           </div>
         )}
 
-        {showJumpToLatest ? (
+        {showJumpToLatest && !readQuery.isError ? (
           <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
             <button
               className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

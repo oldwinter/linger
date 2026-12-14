@@ -15096,6 +15096,7 @@
     "mirrorSearchPlaceholder": "筛选文件…",
     "mirrorEmpty": "暂无镜像文件，点击“立即同步”生成本地可读镜像。",
     "mirrorSelectPrompt": "在左侧选择一个文件以预览内容或查看外部修改差异。",
+    "mirrorFileLoadFailed": "无法加载镜像文件。",
     "statusSynced": "已同步",
     "statusLocalModified": "本地已修改",
     "statusConflict": "存在冲突",
@@ -15189,6 +15190,7 @@
       "other": "{count} 项资产"
     },
     "snapshotDiffLoading": "正在计算行级 Diff…",
+    "snapshotDiffLoadFailed": "无法加载快照差异。",
     "snapshotDiffFilesChanged": {
       "other": "共 {count} 个文件与当前状态不同"
     },
@@ -15400,6 +15402,12 @@
     "mountDesktopHint": "请在 LingerX 桌面端选择本机目录，或在终端运行 linger vault mount ~/Obsidian/Vault。",
     "emptyTitle": "尚未挂载本地笔记库",
     "emptyDescription": "直接指向磁盘上的 Obsidian Vault 或 Markdown 文件夹。索引仅保存在 LingerX 私有缓存目录，绝不向原库写入任何隐藏文件。",
+    "loadFailedTitle": "无法加载本地笔记库",
+    "loadFailedDescription": "读取已挂载笔记库失败，请检查网络连接后重试。",
+    "offlineTitle": "本地电脑当前离线",
+    "offlineDescription": "请连接或唤醒本地电脑，以查看并检索已挂载的知识库。",
+    "unsupportedTitle": "此电脑暂不支持本地笔记库",
+    "unsupportedDescription": "请更新本地电脑上的 LingerX，以挂载并检索 Obsidian 笔记库或 Markdown 目录。",
     "obsidianBadge": "Obsidian 笔记库",
     "markdownBadge": "Markdown 目录",
     "readOnlyBadge": "只读",

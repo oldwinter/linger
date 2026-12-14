@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { InferenceLedgerPanel } from "./inference-ledger-panel";
 import { MagpieCockpit } from "./magpie-cockpit";
+import { SiliconInspectorPanel } from "./silicon-inspector-panel";
 import type {
   SystemTelemetryInference,
   SystemTelemetrySnapshot,
@@ -167,5 +168,35 @@ describe("system-monitor chaos resilience (#593)", () => {
 
     expect(screen.getByText("evicting")).toBeVisible();
     expect(screen.getByText("pcie_bound")).toBeVisible();
+  });
+
+  it("renders SiliconInspectorPanel safely in verbose mode when cpu clusters, load_avg, and loaded_models are null (#1196)", () => {
+    const snapshot = makeSnapshot(
+      makeInference({
+        loaded_models: null as never,
+      }),
+      "idle",
+    );
+    const hardwareWithNullClusters = {
+      ...snapshot.hardware,
+      cpu: {
+        ...snapshot.hardware.cpu,
+        clusters: null as never,
+        load_avg: null as never,
+      },
+    };
+
+    render(
+      <SiliconInspectorPanel
+        hardware={hardwareWithNullClusters}
+        inference={snapshot.inference}
+        verbose
+      />,
+    );
+
+    expect(screen.getByText(/Apple M6/i)).toBeVisible();
+    expect(
+      screen.getByText(/No local models are currently loaded/i),
+    ).toBeVisible();
   });
 });

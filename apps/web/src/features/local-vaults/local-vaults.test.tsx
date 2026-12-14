@@ -436,4 +436,132 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     expect(zhCN.localVaults.cliInstallButton).not.toContain("`");
     expect(zhCN.localVaults.cliPathHint).not.toContain("`");
   });
+
+  it("shows loading, error alert with retry, offline, and unsupported states instead of masking them as empty (#1196)", async () => {
+    const renderPanelWithGet = (getImpl: ReturnType<typeof vi.fn>) => {
+      const fakeApi = {
+        GET: getImpl,
+        POST: vi.fn(),
+        PATCH: vi.fn(),
+        DELETE: vi.fn(),
+      };
+      return {
+        fakeApi,
+        ...render(
+          <QueryClientProvider
+            client={
+              new QueryClient({
+                defaultOptions: { queries: { retry: false } },
+              })
+            }
+          >
+            <TeamHubRuntimeProvider
+              runtime={
+                {
+                  client: { api: fakeApi },
+                  events: { subscribe: vi.fn(() => () => undefined) },
+                  runStatuses: { subscribe: vi.fn(() => () => undefined) },
+                } as never
+              }
+            >
+              <LocalVaultsPanel computerId="comp_1" tenantId="ten_1" />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        ),
+      };
+    };
+
+    // 1. Loading state while request is in flight (never flashes empty mount state).
+    let resolvePending!: (value: unknown) => void;
+    const pendingView = renderPanelWithGet(
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolvePending = resolve;
+          }),
+      ),
+    );
+    expect(
+      document.querySelector('[data-local-vaults-loading="true"]'),
+    ).toBeTruthy();
+    expect(
+      document.querySelector('[data-local-vaults-empty="true"]'),
+    ).toBeNull();
+    resolvePending({
+      data: { online: true, supported: true, items: [] },
+      response: new Response(null, { status: 200 }),
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-local-vaults-empty="true"]'),
+      ).toBeTruthy();
+    });
+    pendingView.unmount();
+
+    // 2. HTTP 500 error shows role="alert" + Retry button and recovers when retried.
+    let attempt = 0;
+    const errorView = renderPanelWithGet(
+      vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error("Vault daemon HTTP 500");
+        }
+        return {
+          data: { online: true, supported: true, items: [SAMPLE_VAULT] },
+          response: new Response(null, { status: 200 }),
+        };
+      }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not load local vaults");
+    expect(alert.textContent).toContain("Vault daemon HTTP 500");
+    expect(
+      document.querySelector('[data-local-vaults-empty="true"]'),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByText("Research Vault")).toBeTruthy();
+    });
+    expect(errorView.fakeApi.GET).toHaveBeenCalledTimes(2);
+    errorView.unmount();
+
+    // 3. Offline response shows offline banner, never empty mount state.
+    const offlineView = renderPanelWithGet(
+      vi.fn(async () => ({
+        data: { online: false, supported: true, items: [] },
+        response: new Response(null, { status: 200 }),
+      })),
+    );
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-local-vaults-offline="true"]'),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText("Local Computer is offline")).toBeTruthy();
+    expect(
+      document.querySelector('[data-local-vaults-empty="true"]'),
+    ).toBeNull();
+    offlineView.unmount();
+
+    // 4. Unsupported response shows unsupported banner, never empty mount state.
+    renderPanelWithGet(
+      vi.fn(async () => ({
+        data: { online: true, supported: false, items: [] },
+        response: new Response(null, { status: 200 }),
+      })),
+    );
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-local-vaults-unsupported="true"]'),
+      ).toBeTruthy();
+    });
+    expect(
+      screen.getByText("Local vaults are not supported on this Computer"),
+    ).toBeTruthy();
+    expect(
+      document.querySelector('[data-local-vaults-empty="true"]'),
+    ).toBeNull();
+  });
 });
