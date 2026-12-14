@@ -253,14 +253,39 @@ export class TabGroupManager {
       if (sole && !sole.closed && !sole.pausedForTakeover) {
         // User dragged an existing tab into the Linger group; mark it as
         // user-created so revoking access detaches/ungroups without closing it.
-        await this.#registry.transfer(latest, sole, {
+        const transferred = await this.#registry.transfer(latest, sole, {
           announce: true,
           createdByExtension: false,
         });
+        if (!transferred) {
+          await this.#ungroupIfUnownedInGroup(tabId, groupId);
+        }
+      } else if (sole && (sole.closed || sole.pausedForTakeover)) {
+        await this.#ungroupIfUnownedInGroup(tabId, groupId);
       }
     } else if (owner && this.#sessions.has(owner)) {
       await this.#registry.release(tabId);
     }
+  }
+
+  async #ungroupIfUnownedInGroup(
+    tabId: number,
+    expectedGroupId: number,
+  ): Promise<void> {
+    if (this.#registry.ownerOf(tabId) !== undefined) return;
+    await this.#changeGroups(async () => {
+      if (this.#registry.ownerOf(tabId) !== undefined) return;
+      const current = await this.#api.tabs.get(tabId).catch(() => undefined);
+      if (!current) return;
+      const stillInGroup =
+        current.groupId === expectedGroupId ||
+        (current.groupId !== undefined &&
+          this.#knownGroupIds.has(current.groupId));
+      if (!stillInGroup || this.#registry.ownerOf(tabId) !== undefined) {
+        return;
+      }
+      await this.#api.tabs.ungroup(tabId);
+    }).catch(() => {});
   }
 
   async #syncGroupAppearance(

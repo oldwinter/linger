@@ -52,11 +52,7 @@
     "agent_runtime_status_events_type_check": []
   },
   "tear_model_min_count": 19,
-  "tear_known_bug_sites": {
-    "apps/chrome-extension/src/connection-broker.tear.ts": [
-      "transfer-handles-concurrent-takeover"
-    ]
-  },
+  "tear_known_bug_sites": {},
   "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
   "slim_pack_wiring_legacy_gaps": [],
   "go_casefold_slice_legacy_sites": {},

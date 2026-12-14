@@ -242,10 +242,7 @@ process.stdout.write(JSON.stringify(payload));
   test("enforces monotonic ceiling on Tear knownBug() masks on live repo and synthetic fixtures", () => {
     const live = checkTearKnownBugCeiling(REPO_ROOT);
     assert.equal(live.ok, true, live.violations.join("\n"));
-    assert.deepEqual(
-      live.measured["apps/chrome-extension/src/connection-broker.tear.ts"],
-      ["transfer-handles-concurrent-takeover"],
-    );
+    assert.deepEqual(live.measured, {});
 
     withTempDir(
       {

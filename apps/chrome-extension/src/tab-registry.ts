@@ -202,21 +202,32 @@ export class TabRegistry {
     tab: ChromeTab,
     to: OwnedTabSession,
     options: ClaimTabOptions = { createdByExtension: false },
-  ): Promise<void> {
-    if (tab.id === undefined || to.closed || !isDebuggableTab(tab)) return;
+  ): Promise<boolean> {
+    if (
+      tab.id === undefined ||
+      to.closed ||
+      to.pausedForTakeover ||
+      !isDebuggableTab(tab)
+    ) {
+      return false;
+    }
     await this.release(tab.id);
-    if (to.closed) return;
+    if (to.closed || to.pausedForTakeover) return false;
     const latest = await this.#api.tabs.get(tab.id).catch(() => undefined);
     if (
       !latest ||
+      latest.id === undefined ||
+      latest.id !== tab.id ||
       to.closed ||
+      to.pausedForTakeover ||
       !isDebuggableTab(latest) ||
       this.#reservedTabIds.has(tab.id) ||
       (this.ownerOf(tab.id) !== undefined && this.ownerOf(tab.id) !== to)
     ) {
-      return;
+      return false;
     }
     this.claim(latest, to, options);
+    return true;
   }
 
   async releaseAll(session: OwnedTabSession): Promise<void> {
