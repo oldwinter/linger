@@ -104,6 +104,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly teamHubApi?: TeamHubApi;
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly projectKey?: string;
+  readonly dialogOpen?: boolean;
   readonly directOpen?: boolean;
   readonly onOpenWorkItem?: (id: string) => void;
   readonly onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
@@ -125,6 +126,7 @@ export function HerdrCoreWorkbench({
   onSendToRoomChat,
   className,
   projectKey,
+  dialogOpen = true,
   directOpen = false,
   onOpenWorkItem,
   onRegisterCancelHandler,
@@ -320,6 +322,9 @@ export function HerdrCoreWorkbench({
       !desktopReportsNotInstalled &&
       !isHerdrCoreNotInstalledError(query.state.error),
     refetchInterval: (query) => {
+      if (!dialogOpen) {
+        return false;
+      }
       if (
         desktopReportsNotInstalled ||
         isHerdrCoreNotInstalledError(query.state.error)
@@ -352,7 +357,7 @@ export function HerdrCoreWorkbench({
     enabled: isAvailable,
     refetchOnMount: "always",
     retry: false,
-    refetchInterval: 5_000,
+    refetchInterval: dialogOpen ? 5_000 : false,
   });
 
   const templatesQuery = useQuery({
@@ -454,6 +459,15 @@ export function HerdrCoreWorkbench({
       queryKey: ["herdr-core", "terminals", computerId],
     });
   }, [computerId, queryClient]);
+
+  const prevDialogOpenRef = useRef(dialogOpen);
+  useEffect(() => {
+    const wasOpen = prevDialogOpenRef.current;
+    prevDialogOpenRef.current = dialogOpen;
+    if (!wasOpen && dialogOpen) {
+      refreshAll();
+    }
+  }, [dialogOpen, refreshAll]);
 
   async function recheck() {
     const epoch = targetEpochRef.current;
@@ -770,6 +784,7 @@ export function HerdrCoreWorkbench({
         coreId={coreId}
         client={client}
         desktopApi={desktopApi}
+        dialogOpen={dialogOpen}
         initialTarget={
           initialAddress || defaultWorkItemId
             ? {

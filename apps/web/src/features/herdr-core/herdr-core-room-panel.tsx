@@ -32,6 +32,7 @@ export interface HerdrCoreRoomPanelProps {
   readonly onDismiss?: () => void;
   readonly onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   readonly hidden?: boolean;
+  readonly dialogOpen?: boolean;
 }
 
 /**
@@ -48,6 +49,7 @@ export function HerdrCoreRoomPanel({
   onRegisterCancelHandler,
   roomId,
   hidden = false,
+  dialogOpen = true,
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
   const navigate = useNavigate();
@@ -152,6 +154,7 @@ export function HerdrCoreRoomPanel({
           preferredComputer.computer_id === desktopComputerId
         }
         key={JSON.stringify([scope, preferredComputer.computer_id])}
+        dialogOpen={dialogOpen}
         directOpen={directOpen}
         initialAddress={target?.address}
         defaultWorkItemId={target?.workItemId}
@@ -211,6 +214,7 @@ export function ProjectTerminalDialog({
       <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3 pb-3">
         <HerdrCoreRoomPanel
           {...props}
+          dialogOpen={open}
           directOpen
           onDismiss={onClose}
           onRegisterCancelHandler={registerCancelHandler}

@@ -82,6 +82,7 @@ interface Props {
     readonly workItemId?: string;
   };
   desktopApi?: DesktopHerdrCoreApi | null;
+  dialogOpen?: boolean;
   isDesktopLocalComputer?: boolean;
   onSendToRoomChat?: (text: string) => boolean;
   roomFiltered?: boolean;
@@ -104,6 +105,8 @@ function position({ x, y, w, h }: Box) {
   return { left: x + "%", top: y + "%", width: w + "%", height: h + "%" };
 }
 
+const MAX_WARM_INACTIVE_PANES = 8;
+
 export function TerminalWorkspace({
   client,
   storageKey,
@@ -113,6 +116,7 @@ export function TerminalWorkspace({
   roomId,
   initialTarget,
   desktopApi = null,
+  dialogOpen = true,
   isDesktopLocalComputer = false,
   onSendToRoomChat,
   roomFiltered = false,
@@ -149,6 +153,11 @@ export function TerminalWorkspace({
   const [paneWriteGrants, setPaneWriteGrants] = useState<
     Record<string, boolean>
   >({});
+  const [warmPaneIds, setWarmPaneIds] = useState<string[]>([]);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const draggingSplitRef = useRef(false);
+  const latestLayoutRef = useRef(layout);
+  latestLayoutRef.current = layout;
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
@@ -160,9 +169,72 @@ export function TerminalWorkspace({
   const active = shape.leaves.find((l) => l.pane.id === tab?.active)?.pane;
   const current = active && visibleById.get(active.id);
   const zoom = tab?.zoom || narrow;
+  const activeTabPaneKey = shape.leaves.map((l) => l.pane.id).join("\0");
+  const allLayoutPanes = new Map<string, Pane>();
+  for (const proj of layout.projects) {
+    for (const projTab of proj.tabs) {
+      for (const pane of panes(projTab.tree)) {
+        allLayoutPanes.set(pane.id, pane);
+      }
+    }
+  }
+  const activeTabPaneIds = new Set(shape.leaves.map((l) => l.pane.id));
+  useEffect(() => {
+    const currentIds = activeTabPaneKey ? activeTabPaneKey.split("\0") : [];
+    setWarmPaneIds((prev) => {
+      const next: string[] = [];
+      const seen = new Set<string>();
+      for (const id of currentIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          next.push(id);
+        }
+      }
+      let inactiveKept = 0;
+      for (const id of prev) {
+        if (seen.has(id)) continue;
+        if (!allLayoutPanes.has(id)) continue;
+        if (inactiveKept >= MAX_WARM_INACTIVE_PANES) continue;
+        seen.add(id);
+        next.push(id);
+        inactiveKept += 1;
+      }
+      if (
+        next.length === prev.length &&
+        next.every((id, index) => prev[index] === id)
+      ) {
+        return prev;
+      }
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTabPaneKey, layout.projects]);
+  const warmInactivePanes: Pane[] = [];
+  for (const id of warmPaneIds) {
+    if (activeTabPaneIds.has(id)) continue;
+    const warmPane = allLayoutPanes.get(id);
+    if (warmPane) warmInactivePanes.push(warmPane);
+  }
   useLayoutEffect(() => {
-    writePreference(key, JSON.stringify(layout));
+    if (!draggingSplitRef.current) {
+      writePreference(key, JSON.stringify(layout));
+    }
   }, [key, layout]);
+  const endSplitDrag = useCallback(() => {
+    if (!draggingSplitRef.current) return;
+    draggingSplitRef.current = false;
+    setDraggingSplit(false);
+    writePreference(key, JSON.stringify(latestLayoutRef.current));
+  }, [key]);
+  useEffect(
+    () => () => {
+      if (draggingSplitRef.current) {
+        draggingSplitRef.current = false;
+        writePreference(key, JSON.stringify(latestLayoutRef.current));
+      }
+    },
+    [key],
+  );
   useEffect(() => {
     const el = root.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -249,20 +321,44 @@ export function TerminalWorkspace({
 
   useLayoutEffect(() => {
     setConfirm(null);
+    if (!dialogOpen || list || launchOpen) return;
     const activeEl =
       typeof document !== "undefined" ? document.activeElement : null;
     if (
-      !list &&
-      !launchOpen &&
-      !(activeEl instanceof Element && activeEl.closest("[data-pane-toolbar]"))
+      activeEl instanceof Element &&
+      activeEl.closest("[data-pane-toolbar]")
     ) {
+      return;
+    }
+    const focusActiveTerminal = () => {
       root.current
         ?.querySelector<HTMLTextAreaElement>(
           '[data-active="true"] .xterm-helper-textarea',
         )
         ?.focus();
-    }
-  }, [active?.id, list, launchOpen]);
+    };
+    focusActiveTerminal();
+    // ModalDialog's showModal() focus settle may claim a toolbar button when
+    // reopening a keep-alive dialog; re-focus the active terminal on the next frame.
+    const rafId =
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(() => {
+            const currentEl =
+              typeof document !== "undefined" ? document.activeElement : null;
+            if (
+              currentEl instanceof Element &&
+              currentEl.closest("[data-pane-toolbar]")
+            ) {
+              return;
+            }
+            focusActiveTerminal();
+          })
+        : null;
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [active?.id, dialogOpen, list, launchOpen]);
 
   function selectPane(id: string) {
     setLayout((prev) => editTab(prev, (item) => ({ ...item, active: id })));
@@ -270,7 +366,13 @@ export function TerminalWorkspace({
   function attach(term: HerdrCoreTerminal, own = false) {
     setList(false);
     onLaunchOpen(false);
-    setLayout((prev) => addPane(prev, paneFor(coreId, term, own)));
+    const pane = paneFor(coreId, term, own);
+    if (own && pane.owned) {
+      setPaneWriteGrants((prev) =>
+        prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+      );
+    }
+    setLayout((prev) => addPane(prev, pane));
   }
   function setPaneWrite(id: string, writable: boolean) {
     setPaneWriteGrants((prev) =>
@@ -344,6 +446,11 @@ export function TerminalWorkspace({
     );
     if (!created) return;
     const pane = paneFor(coreId, created.terminal, true);
+    if (pane.owned) {
+      setPaneWriteGrants((prev) =>
+        prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+      );
+    }
     setLayout((prev) => {
       const target = prev.projects[prev.index];
       const stillInOriginProject = pathsEqual(target?.cwd, originCwd);
@@ -614,6 +721,7 @@ export function TerminalWorkspace({
           className={cn(
             "relative min-h-0 flex-1 overflow-hidden",
             list && "hidden",
+            draggingSplit && "select-none",
           )}
           data-testid="terminal-grid"
         >
@@ -661,292 +769,328 @@ export function TerminalWorkspace({
                 : null}
             </div>
           ) : null}
-          {shape.leaves.map(({ pane, box }) => {
-            const term = visibleById.get(pane.id);
-            const known = terminals.find(
-              (item) => terminalIdentity(coreId, item) === pane.id,
-            );
-            const workItem = term?.labels?.["linger.work_item"];
-            const focused = active === pane;
-            const hidden = zoom && !focused;
-            const isLive = term?.state === "live";
-            const isFinished = term?.state === "finished";
-            const canInspectTerm = Boolean((isLive || isFinished) && !error);
-            const requestedPaneMode =
-              paneViews[pane.id] ?? (isFinished ? "transcript" : "terminal");
-            const paneMode: PaneViewMode =
-              isFinished && requestedPaneMode === "terminal"
-                ? "transcript"
-                : requestedPaneMode;
-            const paneCanWrite = Boolean(
-              term &&
-              (paneWriteGrants[pane.id] ??
-                (isLive ? pane.owned && canResumeShell(term) : pane.owned)),
-            );
-            const setPaneMode = (nextMode: PaneViewMode) =>
-              setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
-            const focusPaneToolbar = () => {
-              const buttons = root.current?.querySelectorAll<HTMLButtonElement>(
-                "[data-pane-toolbar-focus]",
+          {[
+            ...shape.leaves.map(({ pane, box }) => ({
+              pane,
+              box,
+              isActiveTab: true,
+            })),
+            ...warmInactivePanes.map((pane) => ({
+              pane,
+              box: fullBox,
+              isActiveTab: false,
+            })),
+          ]
+            .sort((a, b) => a.pane.id.localeCompare(b.pane.id))
+            .map(({ pane, box, isActiveTab }) => {
+              const term = visibleById.get(pane.id);
+              const known = terminals.find(
+                (item) => terminalIdentity(coreId, item) === pane.id,
               );
-              if (!buttons) return;
-              for (const btn of buttons) {
-                if (btn.dataset.paneToolbarFocus === pane.id) {
-                  btn.focus();
-                  return;
-                }
+              const workItem = term?.labels?.["linger.work_item"];
+              const focused = isActiveTab && active === pane;
+              const hidden = !isActiveTab || (zoom && !focused);
+              const isLive = term?.state === "live";
+              const isFinished = term?.state === "finished";
+              const canInspectTerm = Boolean((isLive || isFinished) && !error);
+              if (!isActiveTab && (!canInspectTerm || !isLive || !term)) {
+                return null;
               }
-            };
-            const toolbarLeading = () => (
-              <div className="flex h-7 min-w-0 flex-1 items-center gap-1 text-xs">
-                <button
-                  className="min-w-0 flex-1 truncate text-left font-mono"
-                  data-pane-toolbar-focus={pane.id}
-                  type="button"
-                  onClick={() => selectPane(pane.id)}
-                  title={pane.cwd}
-                >
-                  {term ? terminalDisplayName(term) : pane.address}
-                </button>
-                {workItem && onOpenWorkItem ? (
+              const requestedPaneMode =
+                paneViews[pane.id] ?? (isFinished ? "transcript" : "terminal");
+              const paneMode: PaneViewMode =
+                isFinished && requestedPaneMode === "terminal"
+                  ? "transcript"
+                  : requestedPaneMode;
+              const paneCanWrite = Boolean(
+                term &&
+                (paneWriteGrants[pane.id] ??
+                  (isLive ? pane.owned && canResumeShell(term) : pane.owned)),
+              );
+              const setPaneMode = (nextMode: PaneViewMode) =>
+                setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
+              const focusPaneToolbar = () => {
+                const buttons =
+                  root.current?.querySelectorAll<HTMLButtonElement>(
+                    "[data-pane-toolbar-focus]",
+                  );
+                if (!buttons) return;
+                for (const btn of buttons) {
+                  if (btn.dataset.paneToolbarFocus === pane.id) {
+                    btn.focus();
+                    return;
+                  }
+                }
+              };
+              const toolbarLeading = () => (
+                <div className="flex h-7 min-w-0 flex-1 items-center gap-1 text-xs">
                   <button
-                    className="max-w-24 truncate text-xs hover:underline"
+                    className="min-w-0 flex-1 truncate text-left font-mono"
+                    data-pane-toolbar-focus={pane.id}
                     type="button"
-                    title={t(m.workItemBadge, { id: workItem })}
-                    onClick={() => onOpenWorkItem(workItem)}
+                    onClick={() => selectPane(pane.id)}
+                    title={pane.cwd}
                   >
-                    {workItem}
+                    {term ? terminalDisplayName(term) : pane.address}
                   </button>
-                ) : null}
-                {term ? <HerdrCoreStatusPill terminal={term} compact /> : null}
-                {canInspectTerm ? (
-                  <div
-                    aria-label={t(m.viewModeLabel)}
-                    className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
-                    role="group"
-                  >
-                    {isLive ? (
+                  {workItem && onOpenWorkItem ? (
+                    <button
+                      className="max-w-24 truncate text-xs hover:underline"
+                      type="button"
+                      title={t(m.workItemBadge, { id: workItem })}
+                      onClick={() => onOpenWorkItem(workItem)}
+                    >
+                      {workItem}
+                    </button>
+                  ) : null}
+                  {term ? (
+                    <HerdrCoreStatusPill terminal={term} compact />
+                  ) : null}
+                  {canInspectTerm ? (
+                    <div
+                      aria-label={t(m.viewModeLabel)}
+                      className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
+                      role="group"
+                    >
+                      {isLive ? (
+                        <button
+                          aria-pressed={paneMode === "terminal"}
+                          className={cn(
+                            "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                            paneMode === "terminal"
+                              ? "bg-card text-foreground shadow-outline"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                          onClick={() => setPaneMode("terminal")}
+                          type="button"
+                        >
+                          {t(m.paneViewTerminal)}
+                        </button>
+                      ) : null}
                       <button
-                        aria-pressed={paneMode === "terminal"}
+                        aria-pressed={paneMode === "changes"}
                         className={cn(
-                          "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                          paneMode === "terminal"
+                          "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                          paneMode === "changes"
                             ? "bg-card text-foreground shadow-outline"
                             : "text-muted-foreground hover:text-foreground",
                         )}
-                        onClick={() => setPaneMode("terminal")}
+                        data-testid="herdr-mode-changes"
+                        onClick={() => setPaneMode("changes")}
                         type="button"
                       >
-                        {t(m.paneViewTerminal)}
+                        <Icon icon={GitBranchIcon} size={10} />
+                        <span>{t(m.paneViewChanges)}</span>
                       </button>
-                    ) : null}
-                    <button
-                      aria-pressed={paneMode === "changes"}
-                      className={cn(
-                        "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                        paneMode === "changes"
-                          ? "bg-card text-foreground shadow-outline"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      data-testid="herdr-mode-changes"
-                      onClick={() => setPaneMode("changes")}
-                      type="button"
-                    >
-                      <Icon icon={GitBranchIcon} size={10} />
-                      <span>{t(m.paneViewChanges)}</span>
-                    </button>
-                    <button
-                      aria-pressed={paneMode === "transcript"}
-                      className={cn(
-                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                        paneMode === "transcript"
-                          ? "bg-card text-foreground shadow-outline"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => setPaneMode("transcript")}
-                      type="button"
-                    >
-                      {t(m.paneViewTranscript)}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            );
-            const toolbarTrailing = (writable: boolean) => (
-              <div
-                className="flex shrink-0 items-center gap-0.5"
-                data-testid="pane-trailing-actions"
-              >
-                {writable && term?.state === "live" && !error ? (
-                  <Button
-                    tone={confirm === pane.id ? "danger" : "ghost"}
-                    size="compact"
-                    data-voice-risk="never"
-                    aria-label={t(
-                      confirm === pane.id ? m.confirmKillAction : m.killAction,
-                    )}
-                    title={t(m.killAction)}
-                    onClick={() => terminate(pane)}
-                  >
-                    {confirm === pane.id ? (
-                      t(m.confirmKillAction)
-                    ) : (
-                      <Icon icon={Delete02Icon} size={13} />
-                    )}
-                  </Button>
-                ) : null}
-                {tool(Cancel01Icon, t(m.detach), () =>
-                  detachPaneWithCleanup(pane.id),
-                )}
-              </div>
-            );
-            return (
-              <section
-                key={pane.id}
-                data-pane={pane.address}
-                data-active={focused}
-                onPointerDownCapture={() => {
-                  if (!focused) selectPane(pane.id);
-                }}
-                onFocusCapture={() => {
-                  if (!focused) selectPane(pane.id);
-                }}
-                style={position(zoom ? fullBox : box)}
-                className={cn(
-                  "absolute min-h-0 min-w-0 flex-col overflow-hidden rounded-md border p-1",
-                  focused ? "border-foreground/70" : "border-border",
-                  hidden ? "hidden" : "flex",
-                )}
-              >
-                {canInspectTerm && term ? (
-                  <>
-                    {isLive ? (
-                      <div
+                      <button
+                        aria-pressed={paneMode === "transcript"}
                         className={cn(
-                          "min-h-0 flex-1 flex-col",
-                          paneMode === "terminal" ? "flex" : "hidden",
+                          "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                          paneMode === "transcript"
+                            ? "bg-card text-foreground shadow-outline"
+                            : "text-muted-foreground hover:text-foreground",
                         )}
+                        onClick={() => setPaneMode("transcript")}
+                        type="button"
                       >
-                        <Suspense fallback={<span>{t(m.connectingPty)}</span>}>
-                          <Xterm
-                            key={pane.id}
-                            address={term.address}
-                            client={client}
-                            initialCols={term.cols}
-                            initialRows={term.rows}
-                            history={5000}
-                            compact
-                            onEscapeFocus={focusPaneToolbar}
-                            onModeChange={(writable) =>
-                              setPaneWrite(pane.id, writable)
-                            }
-                            toolbar={toolbarLeading}
-                            toolbarTrailing={toolbarTrailing}
-                            focused={
-                              focused && !list && paneMode === "terminal"
-                            }
-                            interactive={paneCanWrite}
-                            scrollKey={
-                              storageKey && storageKey + ".scroll." + pane.id
-                            }
-                            onStatusMessage={(msg) => {
-                              if (
-                                msg.type === "status" ||
-                                msg.type === "closed"
-                              )
-                                refresh();
-                            }}
-                          />
-                        </Suspense>
-                      </div>
-                    ) : null}
-                    {!isLive || paneMode !== "terminal" ? (
-                      <div className="flex min-h-0 flex-1 flex-col gap-1">
+                        {t(m.paneViewTranscript)}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+              const toolbarTrailing = (writable: boolean) => (
+                <div
+                  className="flex shrink-0 items-center gap-0.5"
+                  data-testid="pane-trailing-actions"
+                >
+                  {writable && term?.state === "live" && !error ? (
+                    <Button
+                      tone={confirm === pane.id ? "danger" : "ghost"}
+                      size="compact"
+                      data-voice-risk="never"
+                      aria-label={t(
+                        confirm === pane.id
+                          ? m.confirmKillAction
+                          : m.killAction,
+                      )}
+                      title={t(m.killAction)}
+                      onClick={() => terminate(pane)}
+                    >
+                      {confirm === pane.id ? (
+                        t(m.confirmKillAction)
+                      ) : (
+                        <Icon icon={Delete02Icon} size={13} />
+                      )}
+                    </Button>
+                  ) : null}
+                  {tool(Cancel01Icon, t(m.detach), () =>
+                    detachPaneWithCleanup(pane.id),
+                  )}
+                </div>
+              );
+              return (
+                <section
+                  aria-hidden={!isActiveTab || undefined}
+                  key={pane.id}
+                  data-pane={pane.address}
+                  data-active={focused}
+                  data-tab-hidden={!isActiveTab || undefined}
+                  onPointerDownCapture={() => {
+                    if (isActiveTab && !focused) selectPane(pane.id);
+                  }}
+                  onFocusCapture={() => {
+                    if (isActiveTab && !focused) selectPane(pane.id);
+                  }}
+                  style={position(zoom ? fullBox : box)}
+                  className={cn(
+                    "absolute min-h-0 min-w-0 flex-col overflow-hidden rounded-md border p-1",
+                    focused ? "border-foreground/70" : "border-border",
+                    hidden ? "hidden" : "flex",
+                  )}
+                >
+                  {canInspectTerm && term ? (
+                    <>
+                      {isLive ? (
                         <div
-                          className="flex items-center justify-between gap-1 overflow-x-auto"
-                          data-pane-toolbar
+                          className={cn(
+                            "min-h-0 flex-1 flex-col",
+                            paneMode === "terminal" ? "flex" : "hidden",
+                          )}
                         >
-                          {toolbarLeading()}
-                          {toolbarTrailing(false)}
-                        </div>
-                        {paneMode === "changes" ? (
-                          <WorktreeDiffStepInView
-                            client={client}
-                            desktopApi={desktopApi ?? undefined}
-                            isDesktopLocalComputer={isDesktopLocalComputer}
-                            key={term.address}
-                            onRefreshWorkbench={refresh}
-                            onSendToRoomChat={onSendToRoomChat}
-                            onTakeOver={
-                              isLive
-                                ? () => {
-                                    setPaneWrite(pane.id, true);
-                                    setPaneMode("terminal");
-                                  }
-                                : undefined
-                            }
-                            terminal={term}
-                          />
-                        ) : (
-                          <TerminalLightView
-                            canWrite={paneCanWrite}
-                            client={client}
-                            key={pane.id}
-                            onRefreshList={refresh}
-                            onToggleWrite={() => {
-                              const nextWrite = !paneCanWrite;
-                              setPaneWrite(pane.id, nextWrite);
-                              if (nextWrite && isLive) {
-                                setPaneMode("terminal");
+                          <Suspense
+                            fallback={<span>{t(m.connectingPty)}</span>}
+                          >
+                            <Xterm
+                              key={pane.id}
+                              address={term.address}
+                              client={client}
+                              initialCols={term.cols}
+                              initialRows={term.rows}
+                              history={5000}
+                              compact
+                              onEscapeFocus={focusPaneToolbar}
+                              onModeChange={(writable) =>
+                                setPaneWrite(pane.id, writable)
                               }
-                            }}
-                            terminal={term}
-                          />
-                        )}
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <div
-                      className="flex items-center justify-between gap-1 overflow-x-auto"
-                      data-pane-toolbar
-                    >
-                      {toolbarLeading()}
-                      {toolbarTrailing(false)}
-                    </div>
-                    <div
-                      className="m-auto flex flex-col items-center gap-2 text-center text-xs text-muted-foreground"
-                      role="status"
-                    >
-                      <span>
-                        {t(
-                          known && known.state !== "live"
-                            ? m.statusFinished
-                            : known
-                              ? m.filteredPane
-                              : m.unreachablePane,
-                        )}
-                      </span>
-                      {known &&
-                      known.state === "live" &&
-                      roomFiltered &&
-                      onShowAllRooms ? (
-                        <Button
-                          onClick={onShowAllRooms}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
-                        >
-                          {t(m.showAllRoomsAction)}
-                        </Button>
+                              toolbar={toolbarLeading}
+                              toolbarTrailing={toolbarTrailing}
+                              focused={
+                                dialogOpen &&
+                                isActiveTab &&
+                                focused &&
+                                !list &&
+                                paneMode === "terminal"
+                              }
+                              visible={
+                                dialogOpen &&
+                                isActiveTab &&
+                                !hidden &&
+                                !list &&
+                                paneMode === "terminal"
+                              }
+                              interactive={paneCanWrite}
+                              scrollKey={
+                                storageKey && storageKey + ".scroll." + pane.id
+                              }
+                              onStatusMessage={(msg) => {
+                                if (
+                                  msg.type === "status" ||
+                                  msg.type === "closed"
+                                )
+                                  refresh();
+                              }}
+                            />
+                          </Suspense>
+                        </div>
                       ) : null}
-                    </div>
-                  </>
-                )}
-              </section>
-            );
-          })}
+                      {isActiveTab && (!isLive || paneMode !== "terminal") ? (
+                        <div className="flex min-h-0 flex-1 flex-col gap-1">
+                          <div
+                            className="flex items-center justify-between gap-1 overflow-x-auto"
+                            data-pane-toolbar
+                          >
+                            {toolbarLeading()}
+                            {toolbarTrailing(false)}
+                          </div>
+                          {paneMode === "changes" ? (
+                            <WorktreeDiffStepInView
+                              client={client}
+                              desktopApi={desktopApi ?? undefined}
+                              isDesktopLocalComputer={isDesktopLocalComputer}
+                              key={term.address}
+                              onRefreshWorkbench={refresh}
+                              onSendToRoomChat={onSendToRoomChat}
+                              onTakeOver={
+                                isLive
+                                  ? () => {
+                                      setPaneWrite(pane.id, true);
+                                      setPaneMode("terminal");
+                                    }
+                                  : undefined
+                              }
+                              terminal={term}
+                            />
+                          ) : (
+                            <TerminalLightView
+                              canWrite={paneCanWrite}
+                              client={client}
+                              key={pane.id}
+                              onRefreshList={refresh}
+                              onToggleWrite={() => {
+                                const nextWrite = !paneCanWrite;
+                                setPaneWrite(pane.id, nextWrite);
+                                if (nextWrite && isLive) {
+                                  setPaneMode("terminal");
+                                }
+                              }}
+                              terminal={term}
+                            />
+                          )}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        className="flex items-center justify-between gap-1 overflow-x-auto"
+                        data-pane-toolbar
+                      >
+                        {toolbarLeading()}
+                        {toolbarTrailing(false)}
+                      </div>
+                      <div
+                        className="m-auto flex flex-col items-center gap-2 text-center text-xs text-muted-foreground"
+                        role="status"
+                      >
+                        <span>
+                          {t(
+                            known && known.state !== "live"
+                              ? m.statusFinished
+                              : known
+                                ? m.filteredPane
+                                : m.unreachablePane,
+                          )}
+                        </span>
+                        {known &&
+                        known.state === "live" &&
+                        roomFiltered &&
+                        onShowAllRooms ? (
+                          <Button
+                            onClick={onShowAllRooms}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            {t(m.showAllRoomsAction)}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </>
+                  )}
+                </section>
+              );
+            })}
           {!zoom &&
             shape.handles.map(({ node, box, path }) => {
               const vertical = node.axis === "horizontal";
@@ -983,6 +1127,8 @@ export function TerminalWorkspace({
                   }
                   onPointerDown={(e) => {
                     e.preventDefault();
+                    draggingSplitRef.current = true;
+                    setDraggingSplit(true);
                     e.currentTarget.setPointerCapture(e.pointerId);
                   }}
                   onPointerMove={(e) => {
@@ -1000,6 +1146,14 @@ export function TerminalWorkspace({
                             box.h,
                     );
                   }}
+                  onPointerUp={(e) => {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    endSplitDrag();
+                  }}
+                  onPointerCancel={endSplitDrag}
+                  onLostPointerCapture={endSplitDrag}
                   onKeyDown={(e) => {
                     if (
                       [

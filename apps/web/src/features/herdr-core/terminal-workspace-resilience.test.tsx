@@ -798,4 +798,242 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
       await within(dialog).findByRole("radio", { name: /reviewer/i }),
     ).toBeVisible();
   });
+
+  it("keeps visited tabs mounted without WebSocket reconnects and restores focus on dialog reopen", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const tab1 = sampleTerminal({
+      address: "t-tab-1",
+      cwd: "/workspace/linger",
+      name: "tab-one",
+      pid: 101,
+    });
+    const tab2 = sampleTerminal({
+      address: "t-tab-2",
+      cwd: "/workspace/linger",
+      name: "tab-two",
+      pid: 102,
+    });
+    const storageKey = "test.keepalive.tabs";
+    let layout = addPane(emptyLayout, paneFor("core-1", tab1, true));
+    layout = addPane(layout, paneFor("core-1", tab2, true));
+    // Start on tab 1 (index 0).
+    layout = {
+      ...layout,
+      projects: layout.projects.map((p) => ({ ...p, index: 0 })),
+    };
+    localStorage.setItem(storageKey + ".layout", JSON.stringify(layout));
+
+    const client = createMockClient();
+    const { rerender } = renderWithQuery(
+      <TerminalWorkspace
+        client={client}
+        coreId="core-1"
+        dialogOpen
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={storageKey}
+        terminals={[tab1, tab2]}
+        visible={[tab1, tab2]}
+      />,
+    );
+
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.instances[0]!.emitOpen();
+
+    const tabStrip = screen.getByTestId("terminal-workspace-tabs");
+
+    // Switch to tab 2: mounts tab 2 (total 2 WS), keeps tab 1 warm.
+    fireEvent.click(within(tabStrip).getByRole("button", { name: "tab-two" }));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    FakeWebSocket.instances[1]!.emitOpen();
+    const mountsAfterBoth = mockXtermMountCount;
+
+    // Switch back to tab 1 and again to tab 2: zero new WebSockets and zero xterm remounts.
+    fireEvent.click(within(tabStrip).getByRole("button", { name: "tab-one" }));
+    fireEvent.click(within(tabStrip).getByRole("button", { name: "tab-two" }));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(mockXtermMountCount).toBe(mountsAfterBoth);
+
+    // Hide then reopen dialog: focus returns to the active xterm textarea.
+    const blurTarget = within(tabStrip).getByRole("button", {
+      name: "tab-two",
+    });
+    blurTarget.focus();
+    expect(document.activeElement).toBe(blurTarget);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TerminalWorkspace
+          client={client}
+          coreId="core-1"
+          dialogOpen={false}
+          error={false}
+          launchOpen={false}
+          onLaunchOpen={vi.fn()}
+          refresh={vi.fn()}
+          renderLaunch={() => null}
+          renderList={() => null}
+          storageKey={storageKey}
+          terminals={[tab1, tab2]}
+          visible={[tab1, tab2]}
+        />
+      </QueryClientProvider>,
+    );
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TerminalWorkspace
+          client={client}
+          coreId="core-1"
+          dialogOpen
+          error={false}
+          launchOpen={false}
+          onLaunchOpen={vi.fn()}
+          refresh={vi.fn()}
+          renderLaunch={() => null}
+          renderList={() => null}
+          storageKey={storageKey}
+          terminals={[tab1, tab2]}
+          visible={[tab1, tab2]}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(document.activeElement).toHaveClass("xterm-helper-textarea"),
+    );
+  });
+
+  it("defers layout persistence during split-pane drag until pointer release and retains write grant on self-launched OSC 7501 shells", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const left = sampleTerminal({
+      address: "t-left",
+      cwd: "/workspace/linger",
+      name: "left-pane",
+      pid: 201,
+    });
+    const right = sampleTerminal({
+      address: "t-right",
+      cwd: "/workspace/linger",
+      name: "right-pane",
+      pid: 202,
+    });
+    const storageKey = "test.split.drag";
+    const client = createMockClient({
+      launchTerminal: vi.fn(async () => ({ terminal: right })),
+    });
+    localStorage.setItem(
+      storageKey + ".layout",
+      JSON.stringify(addPane(emptyLayout, paneFor("core-1", left, true))),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TerminalWorkspace
+          client={client}
+          coreId="core-1"
+          error={false}
+          launchOpen={false}
+          onLaunchOpen={vi.fn()}
+          refresh={vi.fn()}
+          renderLaunch={() => null}
+          renderList={() => null}
+          storageKey={storageKey}
+          terminals={[left, right]}
+          visible={[left, right]}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Split left and right: new shell receives an explicit write grant.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Split left and right (Ctrl+B, %)" }),
+    );
+    const slider = await screen.findByRole("slider");
+
+    // Simulate pointer drag across 5 moves: localStorage writes must wait until pointerup.
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    setItemSpy.mockClear();
+
+    const captured = new Set<number>();
+    slider.setPointerCapture = (id: number) => {
+      captured.add(id);
+    };
+    slider.hasPointerCapture = (id: number) => captured.has(id);
+    slider.releasePointerCapture = (id: number) => {
+      captured.delete(id);
+    };
+    vi.spyOn(slider.parentElement!, "getBoundingClientRect").mockReturnValue({
+      bottom: 600,
+      height: 600,
+      left: 0,
+      right: 1000,
+      top: 0,
+      width: 1000,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(slider, { clientX: 500, pointerId: 1 });
+    for (let step = 1; step <= 5; step += 1) {
+      fireEvent.pointerMove(slider, { clientX: 500 + step * 20, pointerId: 1 });
+    }
+    expect(
+      setItemSpy.mock.calls.filter(([k]) => k === storageKey + ".layout"),
+    ).toHaveLength(0);
+
+    fireEvent.pointerUp(slider, { clientX: 600, pointerId: 1 });
+    expect(
+      setItemSpy.mock.calls.filter(([k]) => k === storageKey + ".layout"),
+    ).toHaveLength(1);
+    setItemSpy.mockRestore();
+
+    // Emitting OSC 7501 (`reported: true`) inside the self-launched right shell keeps write control.
+    const reportedRight = {
+      ...right,
+      reported: true,
+      status: { app: "Codex", state: "working" as const },
+    };
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TerminalWorkspace
+          client={client}
+          coreId="core-1"
+          error={false}
+          launchOpen={false}
+          onLaunchOpen={vi.fn()}
+          refresh={vi.fn()}
+          renderLaunch={() => null}
+          renderList={() => null}
+          storageKey={storageKey}
+          terminals={[left, reportedRight]}
+          visible={[left, reportedRight]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rightSection = document.querySelector('[data-pane="t-right"]');
+    expect(rightSection).not.toBeNull();
+    expect(
+      within(rightSection as HTMLElement).getByTestId("herdr-take-over-toggle"),
+    ).toHaveTextContent("Release control");
+  });
 });
