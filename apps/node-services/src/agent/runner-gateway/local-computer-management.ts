@@ -602,8 +602,8 @@ export class LocalComputerOfflineError extends LocalComputerPlacementError {
 
 /** A new-runtime admission diagnostic, not proof that an active Turn stopped. */
 export class LocalRuntimeAdmissionUnavailableError extends LocalComputerOfflineError {
-  constructor() {
-    super("Local Computer runtime is unavailable");
+  constructor(message = "Local Computer runtime is unavailable") {
+    super(message);
     this.name = "LocalRuntimeAdmissionUnavailableError";
   }
 }

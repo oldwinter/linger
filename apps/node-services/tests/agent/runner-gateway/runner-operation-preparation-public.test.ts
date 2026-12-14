@@ -12,9 +12,15 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 import { parseDaemonToAgentEnvelope } from "@linger/wire-contracts/runner-gateway/validator";
 import { LocalMcpRelay } from "../../../src/agent/runner-gateway/local-mcp-relay.js";
+import {
+  LocalComputerModelError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 
 import {
+  acknowledgeEnsuredAgent,
   contextHello,
   RecordingPeer,
   defaultAgentPlacement,
@@ -1308,5 +1314,231 @@ describe("RunnerGateway", () => {
       session: { threadId: "" },
       run_context: { permission_review: true },
     });
+  });
+
+  it("throws LocalComputerModelError when the requested model is missing from the Computer catalog", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: [
+          {
+            type: "pi",
+            status: "ready",
+            protocol: "rpc",
+            checked_at: "2026-12-14T00:00:00Z",
+            models: [
+              {
+                id: "local/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "pi", model: "local/qwen4" },
+      }),
+    );
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const missingModelTarget = {
+      ...base,
+      request: {
+        ...base.request,
+        runtime: { type: "pi" as const, model: "local/removed-model" },
+      },
+    };
+    await expect(gateway.startOperation(missingModelTarget)).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(LocalComputerModelError);
+        expect((error as LocalComputerModelError).failure).toMatchObject({
+          code: "model_not_offered",
+          runtime_type: "pi",
+          detail:
+            'Runner model "local/removed-model" is unavailable for Runtime "pi"',
+        });
+        return true;
+      },
+    );
+  });
+
+  it("throws LocalRuntimeAdmissionUnavailableError with structured diagnostic detail when the Runtime is not ready", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: [
+          {
+            type: "pi",
+            status: "ready",
+            protocol: "rpc",
+            checked_at: "2026-12-14T00:00:00Z",
+            models: [
+              {
+                id: "local/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "pi", model: "local/qwen4" },
+      }),
+    );
+
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "runner-local",
+      revision: 2,
+      sent_at: "2026-12-14T00:00:01Z",
+      runtime_diagnostics: [
+        {
+          type: "pi",
+          status: "error",
+          protocol: "rpc",
+          checked_at: "2026-12-14T00:00:01Z",
+          models: [],
+          error: {
+            code: "RUNTIME_DIAGNOSTIC_FAILED",
+            message: "probe failed",
+          },
+        },
+      ],
+    });
+
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const target = {
+      ...base,
+      request: {
+        ...base.request,
+        runtime: { type: "pi" as const, model: "local/qwen4" },
+      },
+    };
+    await expect(gateway.startOperation(target)).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
+        expect((error as Error).message).toBe(
+          'Local Computer runtime "pi" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+        );
+        return true;
+      },
+    );
+  });
+
+  it("detects desired-state drift after runtime diagnostics refresh and recovers once re-ensured", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: [
+          {
+            type: "pi",
+            status: "ready",
+            protocol: "rpc",
+            checked_at: "2026-12-14T00:00:00Z",
+            models: [
+              {
+                id: "local/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "pi", model: "local/qwen4" },
+      }),
+    );
+
+    const context = localContextViewIdentity();
+    const placement = {
+      type: "local" as const,
+      tenantId: context.tenantId,
+      ownerActorId: "actor-alice",
+      computerId: context.computerId,
+      runtimeType: "pi" as const,
+      workspaceGrantId: context.workspaceGrantId,
+      assignmentRevision: 1,
+    };
+    const runnerOptions = {
+      placement,
+      modelId: "local/qwen4",
+      agentId: context.agentId,
+    };
+    expect(gateway.readReadyLocalAgentRunnerRevision(runnerOptions)).toBe(1);
+
+    // Daemon pushes updated diagnostics adding dynamic reasoning efforts,
+    // causing refreshComputerPlacements to send a new agent_runner.ensure and
+    // transition observedMode to "unknown" until agent_runner.state ready arrives.
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: context.computerId,
+      revision: 2,
+      sent_at: "2026-12-14T00:00:01Z",
+      runtime_diagnostics: [
+        {
+          type: "pi",
+          status: "ready",
+          protocol: "rpc",
+          checked_at: "2026-12-14T00:00:01Z",
+          models: [
+            {
+              id: "local/qwen4",
+              label: "Qwen4",
+              allowed_reasoning_effort: ["low", "medium"],
+              default_reasoning_effort: "medium",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(() =>
+      gateway.readReadyLocalAgentRunnerRevision(runnerOptions),
+    ).toThrow(AgentRunnerDesiredStateError);
+
+    const ensureCommand = [...peer.sent]
+      .reverse()
+      .find((frame) => frame.type === "agent_runner.ensure");
+    if (!ensureCommand || ensureCommand.type !== "agent_runner.ensure") {
+      throw new Error("Expected agent_runner.ensure after diagnostics refresh");
+    }
+
+    const waitingReady = gateway.ensureReadyLocalAgentRunner(runnerOptions);
+    await acknowledgeEnsuredAgent(connection, peer);
+    await expect(waitingReady).resolves.toBe(ensureCommand.runner_revision);
+    expect(gateway.readReadyLocalAgentRunnerRevision(runnerOptions)).toBe(
+      ensureCommand.runner_revision,
+    );
   });
 });

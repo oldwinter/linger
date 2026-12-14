@@ -12,6 +12,8 @@ import {
   FIRST_STOP_HOOK_COMPUTER_VERSION,
   findRuntimeModel,
   isComputerVersionAtLeast,
+  LocalComputerModelError,
+  LocalRuntimeAdmissionUnavailableError,
   LocalRuntimeAuthenticationRequiredError,
   resolveRuntimeModel,
   runtimeModelCatalogForComputer,
@@ -158,7 +160,8 @@ export class RunnerOperationPreparation {
       selectedModel,
     );
     if (!model) {
-      throw new RunnerGatewayError(
+      throw new LocalComputerModelError(
+        runtimeType,
         `Runner model "${selectedModel}" is unavailable for Runtime "${runtimeType}"`,
       );
     }
@@ -180,13 +183,17 @@ export class RunnerOperationPreparation {
       throw new LocalRuntimeAuthenticationRequiredError(runtimeType);
     }
     if (runtimeDiagnostic?.status !== "ready") {
-      throw new RunnerGatewayError(
-        `Runner Runtime "${runtimeType}" is unavailable`,
+      const status = runtimeDiagnostic?.status ?? "missing";
+      const reason = runtimeDiagnostic?.error?.code
+        ? `, ${runtimeDiagnostic.error.code}`
+        : "";
+      throw new LocalRuntimeAdmissionUnavailableError(
+        `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
       );
     }
     if (!connection.hello.runtimes.includes(runtimeType)) {
-      throw new RunnerGatewayError(
-        `Runner does not support Runtime "${runtimeType}"`,
+      throw new LocalRuntimeAdmissionUnavailableError(
+        `Local Computer does not support runtime "${runtimeType}"`,
       );
     }
     return connection;

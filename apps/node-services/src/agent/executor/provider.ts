@@ -425,10 +425,13 @@ export class ProviderRunStartError extends Error {
 export class ProviderRunAdmissionUnavailableError extends ProviderRunStartError {
   override readonly name = "ProviderRunAdmissionUnavailableError";
 
-  constructor(options?: ErrorOptions) {
+  constructor(options?: ErrorOptions, message?: string) {
     super(
       "definitely_not_started",
-      "Local Runtime admission diagnostic is unavailable",
+      message ??
+        (options?.cause instanceof Error && options.cause.message
+          ? options.cause.message
+          : "Local Runtime admission diagnostic is unavailable"),
       options,
     );
   }

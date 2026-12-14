@@ -17,6 +17,7 @@ import {
   RuntimeExecutionError,
   STREAMING_AGENT_RUN_MAX_RESPONSE_CODE_POINTS,
   StreamingAgentRunLimitError,
+  ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,
   ProviderRunInterruptedError,
   ProviderRunStartError,
@@ -32,8 +33,12 @@ import {
   RemoteCodexProvider,
   type RemoteRuntimeDispatcher,
 } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
+import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
-import { LocalComputerOfflineError } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
   RunnerOperation,
   RunnerOperationInput,
@@ -1709,7 +1714,14 @@ describe("RemoteCodexProvider", () => {
           effect: "definitely_not_started",
         });
       } else {
-        await expect(started).rejects.toBeInstanceOf(RunnerOperationError);
+        await expect(started).rejects.toMatchObject({
+          name: "RuntimeExecutionError",
+          failure: {
+            code: "execution_failed",
+            runtime_type: "codex",
+            detail: `${code}: a source file changed after the View snapshot`,
+          },
+        });
       }
     },
   );
@@ -1799,6 +1811,165 @@ describe("RemoteCodexProvider", () => {
     expect(
       dispatcher.requests.filter(({ request }) => request.kind === "run.start"),
     ).toHaveLength(1);
+  });
+
+  it("maps pre-admission and protocol RunnerOperationError codes to structured RuntimeExecutionError with redacted detail", async () => {
+    for (const scenario of [
+      {
+        code: "RUNTIME_EXECUTION_FAILED",
+        message:
+          "write /Users/alice/.teamhub/cli/token failed Bearer sk-secret1234567890abcdefghij",
+        wantCode: "execution_failed",
+        wantDetail: "write ~/.teamhub/cli/token failed Bearer [Redacted]",
+      },
+      {
+        code: "CONTEXT_RECOVERY_REQUIRED",
+        message: "projection recovery metadata is missing",
+        wantCode: "execution_failed",
+        wantDetail:
+          "CONTEXT_RECOVERY_REQUIRED: projection recovery metadata is missing",
+      },
+      {
+        code: "runner_event_invalid",
+        message:
+          "The Computer sent an Operation event that breaks the Runner protocol",
+        wantCode: "protocol_incompatible",
+        wantDetail:
+          "runner_event_invalid: The Computer sent an Operation event that breaks the Runner protocol",
+      },
+    ] as const) {
+      const dispatcher = new ScriptedDispatcher({
+        runStartError: new RunnerOperationError(
+          scenario.code,
+          scenario.message,
+          false,
+        ),
+      });
+      const provider = createProvider(dispatcher, "pi");
+      const session = await provider.createSession(sessionOptions());
+      await expect(
+        provider.startRun(session, { type: "text", text: "Turn 2" }, runSpec),
+      ).rejects.toMatchObject({
+        name: "RuntimeExecutionError",
+        failure: {
+          code: scenario.wantCode,
+          runtime_type: "pi",
+          detail: scenario.wantDetail,
+        },
+      });
+    }
+  });
+
+  it("maps mid-run runner_event_invalid to protocol_incompatible with runtime_type", async () => {
+    const dispatcher = new ScriptedDispatcher({
+      runError: new RunnerOperationError(
+        "runner_event_invalid",
+        "The Computer sent an Operation event that breaks the Runner protocol",
+        false,
+      ),
+    });
+    const provider = createProvider(dispatcher, "pi");
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "Turn 2" },
+      runSpec,
+    );
+    await expect(run.wait()).rejects.toMatchObject({
+      name: "RuntimeExecutionError",
+      failure: {
+        code: "protocol_incompatible",
+        runtime_type: "pi",
+        detail:
+          "runner_event_invalid: The Computer sent an Operation event that breaks the Runner protocol",
+      },
+    });
+  });
+
+  it("classifies completion without run.started as protocol_incompatible instead of raw unclassified Error", async () => {
+    const dispatcher: RunnerOperationDispatcher = {
+      async startOperation(): Promise<RunnerOperation> {
+        return {
+          operationId: "op-no-start",
+          events: iterate<WireRunEvent>([]),
+          result: Promise.resolve({
+            type: "run",
+            final_response: "unexpected",
+            session: { provider: "pi", sessionId: "sess-1" },
+          }),
+          async input() {
+            throw new Error("unused");
+          },
+          async cancel() {},
+        };
+      },
+    };
+    const provider = createProvider(dispatcher, "pi");
+    const session = await provider.createSession(sessionOptions());
+    await expect(
+      provider.startRun(session, { type: "text", text: "Turn 2" }, runSpec),
+    ).rejects.toMatchObject({
+      name: "RuntimeExecutionError",
+      failure: {
+        code: "protocol_incompatible",
+        runtime_type: "pi",
+        detail: "Local Runtime did not start a steerable run",
+      },
+    });
+  });
+
+  it("wraps AgentRunnerDesiredStateError and LocalRuntimeAdmissionUnavailableError thrown by startOperation", async () => {
+    const desiredError = new AgentRunnerDesiredStateError(
+      "Agent Runner desired state is not ready",
+    );
+    const provider = createProvider(
+      {
+        async startOperation() {
+          throw desiredError;
+        },
+      },
+      "pi",
+    );
+    const session = await provider.createSession(sessionOptions());
+    await expect(
+      provider.startRun(session, { type: "text", text: "Turn 2" }, runSpec),
+    ).rejects.toMatchObject({
+      name: "ProviderRunStartError",
+      effect: "definitely_not_started",
+      message: "Agent Runner desired state is not ready",
+      cause: desiredError,
+    });
+
+    const admissionError = new LocalRuntimeAdmissionUnavailableError(
+      'Local Computer runtime "pi" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+    );
+    const admissionProvider = createProvider(
+      {
+        async startOperation() {
+          throw admissionError;
+        },
+      },
+      "pi",
+    );
+    const admissionSession =
+      await admissionProvider.createSession(sessionOptions());
+    await expect(
+      admissionProvider.startRun(
+        admissionSession,
+        { type: "text", text: "Turn 2" },
+        runSpec,
+      ),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(ProviderRunAdmissionUnavailableError);
+      expect(error).toMatchObject({
+        name: "ProviderRunAdmissionUnavailableError",
+        effect: "definitely_not_started",
+        message:
+          'Local Computer runtime "pi" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+        cause: admissionError,
+      });
+      return true;
+    });
   });
 
   it("persists a self-healed Antigravity session ID from run.started even when the run is cancelled or yielded (#700)", async () => {

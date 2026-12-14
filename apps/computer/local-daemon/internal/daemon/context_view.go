@@ -19,6 +19,8 @@ import (
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 // skillPackageClient fetches Skill packages from TeamHub. A package is at most
@@ -83,15 +85,84 @@ func contextViewFailure(err error) map[string]any {
 }
 
 func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.Stream, command protocol.Command, cause error) error {
+	payload := contextViewFailure(cause)
+	if retryable, _ := payload["retryable"].(bool); !retryable {
+		code, _ := payload["code"].(string)
+		message, _ := payload["message"].(string)
+		if failure, ok := d.preAdmissionFailure(command.RuntimeType, code, message); ok {
+			payload["failure"] = failure
+		}
+	}
 	event := withOperationIdentity(protocol.Event{
 		Type: protocol.EventOperationFailed, Stage: "operation_admission", SentAt: time.Now().UTC(),
-		Payload: mustJSON(contextViewFailure(cause)),
+		Payload: mustJSON(payload),
 	}, command)
 	persisted, err := d.ledger.Complete(ctx, operationIdentity(command), event)
 	if err != nil {
 		return err
 	}
 	return stream.Send(ctx, persisted)
+}
+
+func isSupportedWireRuntimeType(runtimeType string) bool {
+	switch runtimeType {
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *Daemon) reportedRuntimeVersion(runtimeType string) string {
+	if d == nil || runtimeType == "" {
+		return ""
+	}
+	d.inventoryMu.RLock()
+	raw := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	d.inventoryMu.RUnlock()
+	if len(raw) == 0 {
+		return ""
+	}
+	var diagnostics []struct {
+		Type    string `json:"type"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &diagnostics) != nil {
+		return ""
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == runtimeType {
+			return diagnostic.Version
+		}
+	}
+	return ""
+}
+
+// preAdmissionFailure builds a schema-valid RuntimeExecutionFailure for a
+// non-retryable operation.failed emitted before operation.accepted when the
+// connected Agent Service opted into runtime_failure_detail.
+func (d *Daemon) preAdmissionFailure(runtimeType, code, message string) (provider.RuntimeExecutionFailure, bool) {
+	if d == nil || !d.runtimeFailureDetail.Load() || !isSupportedWireRuntimeType(runtimeType) {
+		return provider.RuntimeExecutionFailure{}, false
+	}
+	raw := strings.TrimSpace(message)
+	if raw == "" {
+		raw = code
+	} else if code != "" && code != operationCodeExecutionFailed && !strings.Contains(raw, code) {
+		raw = code + ": " + raw
+	}
+	failure := provider.ClassifyExecutionFailure(
+		runtimeType,
+		d.reportedRuntimeVersion(runtimeType),
+		"failed",
+		"execution_failed",
+		native.RuntimeFailureDiagnostics{},
+	)
+	failure.Detail = provider.FormatFailureDetail(raw, native.RuntimeFailureDiagnostics{})
+	if failure.Detail == "" && code != "" {
+		failure.Detail = provider.FormatFailureDetail(code, native.RuntimeFailureDiagnostics{})
+	}
+	return failure, true
 }
 
 // contextHasActiveOperation reports whether an Operation of the Context runs

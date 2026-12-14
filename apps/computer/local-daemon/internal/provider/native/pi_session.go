@@ -180,7 +180,19 @@ func piSessionHeaderMatches(path, id, resolvedDir string) bool {
 		return false
 	}
 	cwd, err := filepath.EvalSymlinks(header.Cwd)
-	return err == nil && cwd == resolvedDir
+	return err == nil && piSessionCwdMatchesForOS(runtime.GOOS, cwd, resolvedDir)
+}
+
+func piSessionCwdMatchesForOS(goos, cwd, resolvedDir string) bool {
+	if cwd == "" || resolvedDir == "" {
+		return false
+	}
+	left := filepath.Clean(cwd)
+	right := filepath.Clean(resolvedDir)
+	if goos == "windows" {
+		return strings.EqualFold(left, right)
+	}
+	return left == right
 }
 
 // piWritePrivate replaces path atomically with an owner-only file.

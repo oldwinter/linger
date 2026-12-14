@@ -47,6 +47,7 @@ import {
   type InstructionTier,
 } from "../prompt/instruction-tier.js";
 import { isWindowsShellDialect, type ShellDialect } from "../prompt/index.js";
+import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
 import {
   isLocalComputerOfflineError,
   localComputerRunFailure,
@@ -137,6 +138,8 @@ export interface ContextRuntimeBackendActivation {
   ): Promise<InstructionTier | undefined>;
   /** Re-resolves the shell dialect before starting a new Run when host shell capabilities may have changed; returns undefined when the host platform is currently unavailable. */
   resolveShellDialect?(): ShellDialect | undefined;
+  /** Reports whether the placed Agent Runner still matches this activation before claiming the next Run. */
+  isPlacementCurrent?(): boolean;
   setActiveRunContext(context: ToolRunContext | null): void;
   /** Installs the Agent CLI credential and attaches the per-Run CLI context. */
   prepareRunInput?(input: AgentInput, signal: AbortSignal): Promise<AgentInput>;
@@ -947,6 +950,7 @@ function createActivatedContextRuntime<TRuntimeSettings>(
   );
   const checksInstructionTier = backend.resolveInstructionTier !== undefined;
   const checksShellDialect = backend.resolveShellDialect !== undefined;
+  const checksPlacement = backend.isPlacementCurrent !== undefined;
   return Object.freeze({
     ref: request.ref,
     provider,
@@ -954,7 +958,10 @@ function createActivatedContextRuntime<TRuntimeSettings>(
     runtimeSession: scope.runtimeSession,
     sessionSpec: backend.sessionSpec,
     ...(executionResources ? { executionResources } : {}),
-    ...(checksExecutionResources || checksInstructionTier || checksShellDialect
+    ...(checksExecutionResources ||
+    checksInstructionTier ||
+    checksShellDialect ||
+    checksPlacement
       ? {
           async prepareNextRun(
             nextSignal: AbortSignal,
@@ -980,6 +987,9 @@ function createActivatedContextRuntime<TRuntimeSettings>(
               ) {
                 return false;
               }
+            }
+            if (backend.isPlacementCurrent && !backend.isPlacementCurrent()) {
+              return false;
             }
             if (
               !agentResourcesResolver ||
@@ -1520,7 +1530,23 @@ class SynchronizedContextProvider implements AgentProvider {
         { cause: error },
       );
     }
-    const run = await this.#provider.startRun(session, preparedInput, spec);
+    let run: AgentRun;
+    try {
+      run = await this.#provider.startRun(session, preparedInput, spec);
+    } catch (error) {
+      if (spec.signal?.aborted || this.#healthSignal.aborted) throw error;
+      if (error instanceof LocalRuntimeAdmissionUnavailableError) {
+        throw new ProviderRunAdmissionUnavailableError({ cause: error });
+      }
+      if (error instanceof AgentRunnerDesiredStateError) {
+        throw new ProviderRunStartError(
+          "definitely_not_started",
+          error.message,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     const runGuard = new InterruptibleRun(run);
     const healthSignal = this.#healthSignal;
     const onHealthFailure = () => run.cancel();

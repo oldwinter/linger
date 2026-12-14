@@ -19,6 +19,7 @@ import {
   type ContextViewManifest,
   type ContextViewSnapshotInput,
 } from "../../../src/agent/runner-gateway/context-view-content.js";
+import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import {
   LocalComputerOfflineError,
   LocalModelUnavailableError,
@@ -1247,6 +1248,48 @@ describe("Local Context Runtime backend", () => {
       expect(relay.register).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("reports placement drift through isPlacementCurrent only on AgentRunnerDesiredStateError", async () => {
+    let readBehavior: () => number = () => 7;
+    const { backend } = backendFixture(
+      viewContent(FIRST).content,
+      async () => 7,
+      undefined,
+      undefined,
+      () => readBehavior(),
+    );
+    const activation = await backend.activate(requestFixture());
+    try {
+      expect(activation.isPlacementCurrent?.()).toBe(true);
+
+      readBehavior = () => {
+        throw new AgentRunnerDesiredStateError(
+          "Agent Runner desired state is not ready",
+        );
+      };
+      expect(activation.isPlacementCurrent?.()).toBe(false);
+
+      readBehavior = () => {
+        throw new AgentRunnerDesiredStateError(
+          "Agent Runner placement does not match Operation",
+        );
+      };
+      expect(activation.isPlacementCurrent?.()).toBe(false);
+
+      // Transient offline/admission errors stay handled by run start waits.
+      readBehavior = () => {
+        throw new LocalComputerOfflineError();
+      };
+      expect(activation.isPlacementCurrent?.()).toBe(true);
+
+      readBehavior = () => {
+        throw new LocalRuntimeAdmissionUnavailableError();
+      };
+      expect(activation.isPlacementCurrent?.()).toBe(true);
+    } finally {
+      await activation.deactivate();
     }
   });
 });

@@ -36,9 +36,17 @@ import {
   createAgentLogger,
   isSensitiveField,
 } from "../../../src/agent/observability/agent-log.js";
+import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
-import { LocalRuntimeAuthenticationRequiredError } from "../../../src/agent/runner-gateway/local-computer-management.js";
-import { RunnerOperationInputError } from "../../../src/agent/runner-gateway/runner-operation.js";
+import {
+  LocalRuntimeAdmissionUnavailableError,
+  LocalRuntimeAuthenticationRequiredError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  RunnerGatewayError,
+  RunnerGatewayProtocolError,
+  RunnerOperationInputError,
+} from "../../../src/agent/runner-gateway/runner-operation.js";
 import {
   createRuntimeStatusPublisher,
   type RuntimeStatusPublisher,
@@ -3174,6 +3182,7 @@ describe("RunLoop", () => {
               failure: {
                 code: "unclassified",
                 runtime_type: "pi",
+                detail: "Error: provider failed",
               },
             },
         expect.anything(),
@@ -6166,6 +6175,161 @@ describe("RunLoop end-to-end latency", () => {
     await vi.waitFor(() =>
       expect(harness.state.getLocalRun(secondId)?.status).toBe("succeeded"),
     );
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
+  it.each([
+    {
+      name: "AgentRunnerDesiredStateError becomes computer_unavailable with detail",
+      error: new AgentRunnerDesiredStateError(
+        "Agent Runner desired state is not ready",
+      ),
+      wantFailure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail:
+          "AgentRunnerDesiredStateError: Agent Runner desired state is not ready",
+      },
+    },
+    {
+      name: "RunnerGatewayError becomes computer_unavailable with detail",
+      error: new RunnerGatewayError("Runner workspace grant is unavailable"),
+      wantFailure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail: "RunnerGatewayError: Runner workspace grant is unavailable",
+      },
+    },
+    {
+      name: "RunnerGatewayProtocolError becomes protocol_incompatible with detail",
+      error: new RunnerGatewayProtocolError("Invalid Runner Gateway envelope"),
+      wantFailure: {
+        code: "protocol_incompatible",
+        runtime_type: "pi",
+        detail: "RunnerGatewayProtocolError: Invalid Runner Gateway envelope",
+      },
+    },
+    {
+      name: "unmapped RunnerOperationError becomes execution_failed with code and detail",
+      error: new RunnerOperationError(
+        "agent_moved",
+        "The Agent no longer runs on this Computer",
+        false,
+      ),
+      wantFailure: {
+        code: "execution_failed",
+        runtime_type: "pi",
+        detail:
+          "RunnerOperationError (agent_moved): The Agent no longer runs on this Computer",
+      },
+    },
+    {
+      name: "LocalRuntimeAdmissionUnavailableError becomes computer_unavailable with detail",
+      error: new LocalRuntimeAdmissionUnavailableError(
+        'Local Computer runtime "pi" is unavailable (status: error)',
+      ),
+      wantFailure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail: 'Local Computer runtime "pi" is unavailable (status: error)',
+      },
+    },
+    {
+      name: "unclassified fallback populates redacted detail without leaking secrets or home paths",
+      error: new TypeError(
+        "failed reading /Users/alice/work/config.json with Bearer sk-secret1234567890abcdefghij",
+      ),
+      wantFailure: {
+        code: "unclassified",
+        runtime_type: "pi",
+        detail:
+          "TypeError: failed reading ~/work/config.json with Bearer [Redacted]",
+      },
+    },
+  ])(
+    "classifies gateway and fallback failures with redacted detail: $name",
+    async ({ error, wantFailure }) => {
+      const harness = createHarness();
+      const run = new FakeRun();
+      harness.provider.runs.push(run);
+      const runId = enqueue(harness.state, message("structured-failure"));
+      harness.execution.start();
+      await vi.waitFor(() => expect(run.waitCalls).toBe(1));
+      run.fail(error);
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runId)?.terminal).toMatchObject({
+          type: "failed",
+          failure: wantFailure,
+        }),
+      );
+      await harness.execution.drain({ cancelActive: false });
+      harness.state.close();
+    },
+  );
+
+  it("recovers Turn 2 after transient desired-state drift and bounds persistent drift to computer_unavailable", async () => {
+    const harness = createHarness();
+    const turn1 = new FakeRun();
+    const turn2Recovered = new FakeRun();
+    harness.provider.runs.push(turn1, turn2Recovered);
+
+    // Turn 1 succeeds on the hot Context.
+    const turn1Id = enqueue(harness.state, message("hello"));
+    harness.execution.start();
+    await vi.waitFor(() => expect(turn1.waitCalls).toBe(1));
+    turn1.complete("hi");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(turn1Id)?.status).toBe("succeeded"),
+    );
+
+    // Turn 2 hits transient placement drift on attempt 1 and succeeds on attempt 2.
+    const driftError = new AgentRunnerDesiredStateError(
+      "Agent Runner desired state is not ready",
+    );
+    harness.provider.startErrors.push(
+      new ProviderRunStartError("definitely_not_started", driftError.message, {
+        cause: driftError,
+      }),
+    );
+    const turn2Id = enqueue(harness.state, message("turn 2"));
+    harness.execution.notifyWorkAvailable();
+    await vi.waitFor(() => expect(turn2Recovered.waitCalls).toBe(1));
+    turn2Recovered.complete("recovered on attempt 2");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(turn2Id)?.status).toBe("succeeded"),
+    );
+    expect(harness.provider.starts).toHaveLength(3);
+
+    // Turn 3 encounters persistent drift across both attempts: bounded at 2 attempts
+    // and reports structured computer_unavailable instead of pi · unclassified.
+    const persistentDrift = new AgentRunnerDesiredStateError(
+      "Agent Runner placement does not match Operation",
+    );
+    const persistentStartError = new ProviderRunStartError(
+      "definitely_not_started",
+      persistentDrift.message,
+      { cause: persistentDrift },
+    );
+    harness.provider.startErrors.push(
+      persistentStartError,
+      persistentStartError,
+    );
+    const turn3Id = enqueue(harness.state, message("turn 3"));
+    harness.execution.notifyWorkAvailable();
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(turn3Id)?.status).toBe("failed"),
+    );
+    expect(harness.provider.starts).toHaveLength(5);
+    expect(harness.state.getLocalRun(turn3Id)?.terminal).toMatchObject({
+      type: "failed",
+      failure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail:
+          "AgentRunnerDesiredStateError: Agent Runner placement does not match Operation",
+      },
+    });
     await harness.execution.drain({ cancelActive: false });
     harness.state.close();
   });

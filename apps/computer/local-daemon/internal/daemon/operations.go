@@ -349,12 +349,18 @@ const (
 )
 
 func (d *Daemon) finishFailure(ctx context.Context, stream transport.Stream, command protocol.Command, code, message string) error {
+	payload := map[string]any{
+		"code": code, "message": message, "retryable": false,
+	}
+	if code == operationCodeExecutionFailed {
+		if failure, ok := d.preAdmissionFailure(command.RuntimeType, code, message); ok {
+			payload["failure"] = failure
+		}
+	}
 	event := withOperationIdentity(protocol.Event{
-		Type:   protocol.EventOperationFailed,
-		SentAt: time.Now().UTC(),
-		Payload: mustJSON(map[string]any{
-			"code": code, "message": message, "retryable": false,
-		}),
+		Type:    protocol.EventOperationFailed,
+		SentAt:  time.Now().UTC(),
+		Payload: mustJSON(payload),
 	}, command)
 	if command.OperationID != "" {
 		persisted, err := d.ledger.Complete(ctx, operationIdentity(command), event)

@@ -4,8 +4,13 @@ package lingercontext
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWindowsContextRejectsFilenameAliasesBeforePublication(t *testing.T) {
@@ -32,5 +37,44 @@ func TestWindowsContextRejectsFilenameAliasesBeforePublication(t *testing.T) {
 		mappings := []Mapping{{TargetPath: "docs", Files: []FileInput{{RelativePath: names[0]}, {RelativePath: names[1]}}}}
 		mappings[0].Access = "read_only"
 		reject(mappings)
+	}
+}
+
+func TestWindowsTransientReplaceErrorMatchesSharingAndAccessDeniedOnly(t *testing.T) {
+	if !isWindowsTransientReplaceError(fmt.Errorf("rename: %w", windows.ERROR_SHARING_VIOLATION)) {
+		t.Fatal("expected ERROR_SHARING_VIOLATION to be retryable")
+	}
+	if !isWindowsTransientReplaceError(fmt.Errorf("rename: %w", windows.ERROR_ACCESS_DENIED)) {
+		t.Fatal("expected ERROR_ACCESS_DENIED to be retryable")
+	}
+	if isWindowsTransientReplaceError(os.ErrNotExist) || isWindowsTransientReplaceError(errors.New("other")) {
+		t.Fatal("unexpected non-transient error treated as retryable")
+	}
+}
+
+func TestWindowsReplaceProjectionFileOverwritesExistingReadOnlyTarget(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("turn1.tmp", []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceProjectionFile(root, "turn1.tmp", "token"); err != nil {
+		t.Fatalf("turn 1 replace failed: %v", err)
+	}
+	if err := chmodOpened(root, "token", 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("turn2.tmp", []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceProjectionFile(root, "turn2.tmp", "token"); err != nil {
+		t.Fatalf("turn 2 replace failed: %v", err)
+	}
+	got, err := root.ReadFile("token")
+	if err != nil || string(got) != "v2\n" {
+		t.Fatalf("token = %q, err = %v", got, err)
 	}
 }

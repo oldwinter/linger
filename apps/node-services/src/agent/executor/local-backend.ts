@@ -17,6 +17,7 @@ import type {
   ContextViewSkill,
   ContextViewSnapshot,
 } from "../runner-gateway/context-view-content.js";
+import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
 import {
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
@@ -844,6 +845,22 @@ async function activateLocalContextRuntime(
             return undefined;
           }
           throw error;
+        }
+      },
+      isPlacementCurrent(): boolean {
+        if (!options.gateway.readReadyLocalAgentRunnerRevision) {
+          return true;
+        }
+        try {
+          options.gateway.readReadyLocalAgentRunnerRevision(runnerOptions);
+          return true;
+        } catch (error) {
+          if (error instanceof AgentRunnerDesiredStateError) {
+            return false;
+          }
+          // Offline, handshake-in-progress, or transient admission errors are
+          // handled during run start/wait rather than by tearing down activation.
+          return true;
         }
       },
       synchronize: (viewPlan: RuntimeViewPlan, signal?: AbortSignal) =>

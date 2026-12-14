@@ -10,7 +10,11 @@ import { codexAgentInstructions } from "../codex-agent-instructions.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
-import { LocalComputerOfflineError } from "./local-computer-management.js";
+import {
+  LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "./local-computer-management.js";
+import { AgentRunnerDesiredStateError } from "./agent-runner-desired-state.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
 import { toContextRunContext, toRemoteRunResult } from "./remote-run-wire.js";
 import type {
@@ -30,6 +34,7 @@ import {
   formatRuntimeFailureDetail,
   RuntimeExecutionError,
   StreamingAgentRun,
+  ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,
   ProviderRunYieldedError,
   ProviderRunInterruptedError,
@@ -578,29 +583,46 @@ export class RemoteRuntimeProvider implements AgentProvider {
         runStartContext.run_resources.mcp_servers,
         input.text,
       );
-      operation = await this.#start(
-        {
-          kind: "run.start",
-          runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
-          session_options: sessionOptions,
-          session: mutableSession,
-          ...(spec.previousSession
-            ? {
-                previous_session: {
-                  provider_type: spec.previousSession.providerType,
-                  session_id: spec.previousSession.sessionId,
-                },
-              }
-            : {}),
-          input,
-          ...runStartContext,
-          ...(cliRunContext ? { cli_run_context: cliRunContext } : {}),
-        },
-        signal,
-        spec.runContext.executionEpoch,
-        spec,
-        estimatedContextBreakdown,
-      );
+      try {
+        operation = await this.#start(
+          {
+            kind: "run.start",
+            runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
+            session_options: sessionOptions,
+            session: mutableSession,
+            ...(spec.previousSession
+              ? {
+                  previous_session: {
+                    provider_type: spec.previousSession.providerType,
+                    session_id: spec.previousSession.sessionId,
+                  },
+                }
+              : {}),
+            input,
+            ...runStartContext,
+            ...(cliRunContext ? { cli_run_context: cliRunContext } : {}),
+          },
+          signal,
+          spec.runContext.executionEpoch,
+          spec,
+          estimatedContextBreakdown,
+        );
+      } catch (error) {
+        if (signal.aborted || spec.preemptSignal?.aborted) {
+          throw error;
+        }
+        if (error instanceof LocalRuntimeAdmissionUnavailableError) {
+          throw new ProviderRunAdmissionUnavailableError({ cause: error });
+        }
+        if (error instanceof AgentRunnerDesiredStateError) {
+          throw new ProviderRunStartError(
+            "definitely_not_started",
+            error.message,
+            { cause: error },
+          );
+        }
+        throw localRunFailure(error, false, this.#runtime.type);
+      }
       if (spec.runContext.cancellationRequested) {
         await this.#cancel(operation, "Durable user cancellation");
         throw new ProviderRunInterruptedError(
@@ -619,7 +641,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
         }
         if (first.done || first.value.type !== "run.started") {
           await operation.result;
-          throw new Error("Local Runtime did not start a steerable run");
+          throw new RuntimeExecutionError({
+            code: "protocol_incompatible",
+            runtime_type: this.#runtime.type,
+            detail: "Local Runtime did not start a steerable run",
+          });
         }
         break;
       } catch (error) {
@@ -815,6 +841,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
             }
           : undefined,
       operation,
+      runtimeType: this.#runtime.type,
       iterator,
       turnId: first.value.turn_id,
       ...(first.value.process_reused === undefined
@@ -1181,6 +1208,7 @@ class RemoteAgentRun implements AgentRun {
   readonly processReused?: boolean;
   readonly dispatchedAtUnixMs?: number;
   readonly #operation: RunnerOperation;
+  readonly #runtimeType: RuntimeExecutionFailure["runtime_type"];
   readonly #stream: StreamingAgentRun;
   readonly #streamAbortController: AbortController;
   readonly #session: OpaqueObject;
@@ -1191,6 +1219,7 @@ class RemoteAgentRun implements AgentRun {
 
   constructor(options: {
     operation: RunnerOperation;
+    runtimeType: RuntimeExecutionFailure["runtime_type"];
     onHumanInteraction?: (request: OpaqueObject) => Promise<void>;
     onPermissionReview?: (request: OpaqueObject) => void;
     onStopHook?: (request: OpaqueObject) => void;
@@ -1204,6 +1233,7 @@ class RemoteAgentRun implements AgentRun {
     withContextView?: RemoteContextRunResourceResolver["withContextView"];
   }) {
     this.#operation = options.operation;
+    this.#runtimeType = options.runtimeType;
     if (options.processReused !== undefined)
       this.processReused = options.processReused;
     if (options.dispatchedAtUnixMs !== undefined)
@@ -1310,7 +1340,7 @@ class RemoteAgentRun implements AgentRun {
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
-      throw localRunFailure(error, true);
+      throw localRunFailure(error, true, this.#runtimeType);
     }
   }
 }
@@ -1364,6 +1394,41 @@ const localRunFailure = (
     error.code === OPERATION_OUTCOME_UNKNOWN
   ) {
     return new ProviderRunInterruptedError(error.message, { cause: error });
+  }
+  if (error.code === "runner_event_invalid") {
+    const detail = formatRuntimeFailureDetail(
+      error.message ? `${error.code}: ${error.message}` : error.code,
+    );
+    return new RuntimeExecutionError(
+      {
+        code: "protocol_incompatible",
+        ...(runtimeType ? { runtime_type: runtimeType } : {}),
+        ...(detail ? { detail } : {}),
+      },
+      { cause: error },
+    );
+  }
+  if (
+    error.code === "RUNTIME_EXECUTION_FAILED" ||
+    error.code === "CONTEXT_VIEW_FAILED" ||
+    error.code === "CONTEXT_RECOVERY_REQUIRED" ||
+    error.code === "SKILL_PACKAGE_UNAVAILABLE"
+  ) {
+    const rawDetail =
+      error.code === "RUNTIME_EXECUTION_FAILED"
+        ? error.message || error.code
+        : error.message
+          ? `${error.code}: ${error.message}`
+          : error.code;
+    const detail = formatRuntimeFailureDetail(rawDetail);
+    return new RuntimeExecutionError(
+      {
+        code: "execution_failed",
+        ...(runtimeType ? { runtime_type: runtimeType } : {}),
+        ...(detail ? { detail } : {}),
+      },
+      { cause: error },
+    );
   }
   return error;
 };

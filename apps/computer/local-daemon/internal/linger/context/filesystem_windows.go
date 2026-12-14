@@ -7,7 +7,10 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 	"unicode"
+
+	"golang.org/x/sys/windows"
 )
 
 const contextFileOpenFlags = os.O_RDONLY
@@ -56,22 +59,19 @@ func validatePlatformMappings(mappings []Mapping) error {
 	}
 	return nil
 }
+func isWindowsTransientReplaceError(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
 func replaceProjectionFile(root *os.Root, source, target string) error {
-	previous, err := root.Stat(target)
-	if errors.Is(err, os.ErrNotExist) {
-		return root.Rename(source, target)
-	}
-	if err != nil {
-		return err
-	}
-	if err := chmodOpened(root, target, 0o600); err != nil {
-		return err
-	}
-	if err := root.Rename(source, target); err != nil {
-		_ = chmodOpened(root, target, previous.Mode())
-		return err
-	}
-	return nil
+	return replaceProjectionFileWithRetry(source, target, projectionReplaceOps{
+		stat:        root.Stat,
+		chmod:       func(name string, mode os.FileMode) error { return chmodOpened(root, name, mode) },
+		rename:      root.Rename,
+		isRetryable: isWindowsTransientReplaceError,
+		delays:      windowsReplaceRetryDelays,
+		sleep:       time.Sleep,
+	})
 }
 
 // Windows has no directory fsync primitive available to an ordinary user.

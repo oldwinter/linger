@@ -17,7 +17,18 @@ import {
   type AutomationResultsToMode,
 } from "./run-loop-automation.js";
 import type { AgentLogger } from "../observability/agent-log.js";
-import { localComputerRunFailure } from "../runner-gateway/local-computer-management.js";
+import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
+import {
+  LocalAgentRunnerReadinessError,
+  LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
+  localComputerRunFailure,
+} from "../runner-gateway/local-computer-management.js";
+import {
+  RunnerGatewayError,
+  RunnerGatewayProtocolError,
+  RunnerOperationError,
+} from "../runner-gateway/runner-operation.js";
 import {
   formatRuntimeFailureDetail,
   mergeRunWorktreeSummary,
@@ -3035,6 +3046,13 @@ const classifiedRunFailure = (
       formatRuntimeFailureDetail(error.message),
     );
   }
+  if (error instanceof LocalRuntimeAdmissionUnavailableError) {
+    return runFailure(
+      "computer_unavailable",
+      runtimeType,
+      formatRuntimeFailureDetail(error.message),
+    );
+  }
   if (
     error instanceof ProviderRunStartError &&
     isRetryableAdmissionNotAdmittedError(error.cause)
@@ -3052,12 +3070,81 @@ const classifiedRunFailure = (
       formatRuntimeFailureDetail(error.message),
     );
   }
+  const typedCause =
+    error instanceof ProviderRunStartError && error.cause !== undefined
+      ? error.cause
+      : error;
+  if (
+    typedCause instanceof AgentRunnerDesiredStateError ||
+    typedCause instanceof LocalComputerOfflineError ||
+    typedCause instanceof LocalAgentRunnerReadinessError
+  ) {
+    return runFailure(
+      "computer_unavailable",
+      runtimeType,
+      formatStructuredErrorDetail(typedCause),
+    );
+  }
+  if (typedCause instanceof RunnerGatewayProtocolError) {
+    return runFailure(
+      "protocol_incompatible",
+      runtimeType,
+      formatStructuredErrorDetail(typedCause),
+    );
+  }
+  if (typedCause instanceof RunnerOperationError) {
+    return runFailure(
+      "execution_failed",
+      runtimeType,
+      formatStructuredErrorDetail(typedCause),
+    );
+  }
+  if (typedCause instanceof RunnerGatewayError) {
+    return runFailure(
+      "computer_unavailable",
+      runtimeType,
+      formatStructuredErrorDetail(typedCause),
+    );
+  }
   return runFailure(
     "unclassified",
     // A Run that definitely never started did not reach the Runtime, so
     // naming it would point the user at the wrong component.
     error instanceof ProviderRunStartError ? undefined : runtimeType,
+    formatUnclassifiedErrorDetail(error),
   );
+};
+
+const formatStructuredErrorDetail = (error: Error): string | undefined => {
+  const name = error.name || "Error";
+  const code =
+    "code" in error &&
+    typeof (error as { readonly code?: unknown }).code === "string" &&
+    (error as { readonly code: string }).code.trim().length > 0
+      ? (error as { readonly code: string }).code.trim()
+      : undefined;
+  const prefix = code ? `${name} (${code})` : name;
+  const message = error.message.trim();
+  return formatRuntimeFailureDetail(message ? `${prefix}: ${message}` : prefix);
+};
+
+const formatUnclassifiedErrorDetail = (error: unknown): string | undefined => {
+  if (error instanceof Error) {
+    const primary = formatStructuredErrorDetail(error);
+    if (
+      error instanceof ProviderRunStartError &&
+      error.cause instanceof Error &&
+      error.cause !== error
+    ) {
+      const cause = formatStructuredErrorDetail(error.cause);
+      if (cause && primary && !primary.includes(cause)) {
+        return formatRuntimeFailureDetail(`${primary} (${cause})`);
+      }
+      return cause ?? primary;
+    }
+    return primary;
+  }
+  return formatRuntimeFailureDetail(String(error));
 };
 
 const runFailure = (
