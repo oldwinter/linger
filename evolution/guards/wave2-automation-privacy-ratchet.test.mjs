@@ -120,11 +120,54 @@ describe("evolution/guards Wave 2 Airlock & Automation synthetic regression proo
           v.includes("reconcileEnterpriseDaemonAirlockConfig"),
         ),
       );
-      assert.ok(
-        res.violations.some((v) =>
-          v.includes("buildDaemonPrivacyPolicyPayload"),
-        ),
-      );
+    });
+
+    const orgPolicyFix = {
+      "apps/computer/local-daemon/internal/privacy/detector.go": [
+        "package privacy",
+        "func (d *HybridDetector) SetRegexRules(rules []OrgRegexRule) error {",
+        "  _, err := CompileOrgRegexRules(rules)",
+        "  return err",
+        "}",
+      ].join("\n"),
+      "apps/computer/local-daemon/internal/daemon/local_ai_control.go": [
+        "package daemon",
+        "func (c *LocalAiController) updatePolicyWithRegexRules() (map[string]any, error) {",
+        "  _, _ = privacy.CompileOrgRegexRules(nil)",
+        "  _ = c.validatePersonalRegexRulesLocked(nil)",
+        "  merged := mergeDaemonRegexRules(nil, nil)",
+        "  _ = c.detector.SetRegexRules(merged)",
+        '  return map[string]any{"regex_rules": c.effectiveRegexRulesLocked()}, nil',
+        "}",
+      ].join("\n"),
+      "apps/computer/local-daemon/internal/daemon/local_ai_control_audit.go": [
+        "package daemon",
+        "func (c *LocalAiController) validatePersonalRegexRulesLocked(proposed []privacy.OrgRegexRule) error {",
+        "  if !daemonRegexListRetainsOrgRule(proposed, privacy.OrgRegexRule{}) {",
+        "    _ = privacy.ErrorCodeOrgPolicyLocked",
+        '    c.enqueuePolicyViolationAuditLocked("a", "b", "c")',
+        "  }",
+        "  return nil",
+        "}",
+        "func (c *LocalAiController) recordAudit(record privacy.AuditRecord, targetHost, domainClass string) {",
+        "  rf, rt := resolveAuditRoute(record, targetHost, domainClass)",
+        "  eu := resolveAuditEngineUsed(record, c.policy, false)",
+        "  _ = LocalAiAuditEvent{RouteFrom: rf, RouteTo: rt, EngineUsed: eu}",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/app/handlers_enterprise_policy.go": [
+        "package app",
+        "func (a *App) reconcileEnterpriseDaemonAirlockConfig() {",
+        "  if a.cfg.Enterprise.Mode {",
+        '    _, _ = a.dispatchDaemonLocalAiControl(ctx, computer, "update_org_policy", nil)',
+        "  }",
+        "}",
+      ].join("\n"),
+    };
+
+    withMockTree(orgPolicyFix, (root) => {
+      const res = checkPrivacyAirlockOrgRegexSyncAndTelemetry(root);
+      assert.equal(res.ok, true, res.violations.join("\n"));
     });
   });
 
@@ -246,6 +289,136 @@ describe("evolution/guards Wave 2 Airlock & Automation synthetic regression proo
       assert.ok(
         res.violations.some((v) => v.includes("ResolveMemoryTidyTarget")),
       );
+    });
+
+    const hardenedCrossAgent = {
+      "apps/computer/local-daemon/internal/permission/allowlist.go": [
+        "package permission",
+        "func isTeamHubPrecheckGuardedPath(path []string) bool {",
+        '  switch path[0] { case "automation", "routine", "memory": return true; case "agent": return len(path) >= 2 && path[1] == "look-around" }',
+        "  return false",
+        "}",
+        "func defaultTeamHubJudgeFlags(path []string) []string {",
+        '  if isTeamHubPrecheckGuardedPath(path) { return []string{"--precheck"} }',
+        "  return nil",
+        "}",
+        "func (c TeamHubCommand) hasJudgeFlags() bool { return len(effectiveTeamHubJudgeFlags(c.Path, c.JudgeFlags)) > 0 }",
+        "func TeamHubAllowedCommands(dir string) ([]TeamHubCommand, error) {",
+        "  _ = effectiveTeamHubJudgeFlags(nil, nil)",
+        "  return nil, nil",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/reminder/runs_sanitize.go": [
+        "package reminder",
+        "func SanitizeTriggerPayloadSummary(raw string, extra ...string) string {",
+        "  _ = redactRunPayloadValue(raw, extra...)",
+        "  return fence.NeutralizeTags(redactRunTextSecrets(raw, extra...))",
+        "}",
+        "func redactRunTextSecrets(raw string, extra ...string) string {",
+        '  s := strings.ReplaceAll(raw, "\\x00", "")',
+        "  _ = []any{runSecretIngestPathPattern, runSecretWebhookSecPattern, runSecretWebhookIDPattern, runSecretBearerPattern, runSecretBasicPattern, runSecretAWSAKIAPattern, runSecretAWSTempPattern, runSecretGitHubTokenPattern, runSecretOpenAIKeyPattern, runSecretStripeKeyPattern, runSecretPEMPattern}",
+        "  return s",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/reminder/runs.go": [
+        "package reminder",
+        "func recordRoutineRunTx() error {",
+        '  _ = redactRunTextSecrets(""); _ = SanitizeTriggerPayloadSummary(""); return nil',
+        "}",
+        "func finalizeRoutineRunDeliveryTx() error {",
+        '  _ = redactRunTextSecrets(""); return nil',
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/app/handlers_reminders.go": [
+        "package app",
+        "func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunFields {",
+        "  _ = reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary)",
+        "  return sanitizedRoutineRunFields{}",
+        "}",
+        "func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {",
+        "  _ = sanitizeRoutineRunModelFields(run); return httpapi.RoutineRun{}",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/app/contract_server_agent_routines.go": [
+        "package app",
+        "func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {",
+        "  _ = sanitizeRoutineRunModelFields(run); return teamhubagentapi.RoutineRun{}",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/reminder/cross_agent.go": [
+        "package reminder",
+        "func validateCrossAgentContext(auth agentauth.Authorization, target string) (string, error) {",
+        '  if auth.ExternalAttribution.ExternalNonOwner { return "", ErrForbidden }',
+        "  return target, nil",
+        "}",
+        "func resolveSponsorSpecialistInTx() error {",
+        "  _, _ = queries.IsActiveRoomMember(ctx, params)",
+        '  if reg.AgentType != "general" || reg.CreatedByActorID != ownerActorID { return ErrForbidden }',
+        "  return nil",
+        "}",
+        "func prepareCrossAgentTargetDirectRoomWriteTx() error {",
+        "  _ = agentcredential.RevalidateInTx(ctx, tx, p)",
+        "  return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth)",
+        "}",
+        "func (s *Service) CreateForTargetAgent() error {",
+        "  _ = agentcredential.RevalidateInTx(ctx, tx, p)",
+        "  return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth)",
+        "}",
+        "func (s *Service) UpsertWatchPRForTargetAgent() error {",
+        "  _ = agentcredential.RevalidateInTx(ctx, tx, p)",
+        "  return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth)",
+        "}",
+        "func (s *Service) ListForTargetAgent() error { return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth) }",
+        "func (s *Service) GetForTargetAgent() error { return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth) }",
+      ].join("\n"),
+      "apps/teamhub/internal/agentauth/action_policy.go": [
+        "package agentauth",
+        "var ActionPolicyTable = map[string]ActionPolicy{",
+        '  "forget_memory": { Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false },',
+        '  "tidy_memory": { Tier: ActionTierLegacy, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: true },',
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/agentruntimestate/memory_tidy.go": [
+        "package agentruntimestate",
+        "func (s *Service) ResolveMemoryTidyTarget() (MemoryTidyTarget, error) {",
+        '  if crossAgent && (reg.AgentType != "general" || reg.CreatedByActorID != ownerActorID) { return MemoryTidyTarget{}, ErrMemoryForbidden }',
+        "  return MemoryTidyTarget{}, nil",
+        "}",
+      ].join("\n"),
+    };
+
+    withMockTree(hardenedCrossAgent, (root) => {
+      const res = checkAutomationPrecheckAndRunSanitizationBoundary(root, {
+        cross_agent_read_external_non_owner_legacy_gaps: [
+          "GetForTargetAgent",
+          "ListForTargetAgent",
+        ],
+      });
+      assert.equal(res.ok, true, res.violations.join("\n"));
+      assert.equal(res.ratchetDownCandidates.length, 2);
+      assert.deepEqual(res.measured.unprotectedCrossAgentReadFns, []);
+    });
+
+    const unhardenedReadCrossAgent = {
+      ...hardenedCrossAgent,
+      "apps/teamhub/internal/reminder/cross_agent.go": hardenedCrossAgent[
+        "apps/teamhub/internal/reminder/cross_agent.go"
+      ]
+        .replace(
+          '  if auth.ExternalAttribution.ExternalNonOwner { return "", ErrForbidden }\n',
+          "",
+        )
+        .replace(
+          "func (s *Service) ListForTargetAgent() error { return rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth) }",
+          "func (s *Service) ListForTargetAgent() error { return nil }",
+        ),
+    };
+    withMockTree(unhardenedReadCrossAgent, (root) => {
+      const res = checkAutomationPrecheckAndRunSanitizationBoundary(root, {
+        cross_agent_read_external_non_owner_legacy_gaps: [],
+      });
+      assert.equal(res.ok, false);
+      assert.ok(res.violations.some((v) => v.includes("ListForTargetAgent")));
     });
   });
 
