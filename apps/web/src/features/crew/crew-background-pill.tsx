@@ -137,7 +137,7 @@ export function CrewBackgroundPill({
                 aria-hidden="true"
                 className={cn(
                   "size-2 shrink-0 rounded-full",
-                  !reducedMotion && "animate-pulse",
+                  !reducedMotion && "motion-safe:animate-pulse",
                 )}
                 data-crew-pill-pulse={reducedMotion ? "reduced" : "active"}
                 style={CREW_JADE_DOT_STYLE}

@@ -114,7 +114,7 @@ export function CrewAnalysisProgressCard({
             aria-hidden="true"
             className={cn(
               "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
-              !step1Done && !reducedMotion && "animate-pulse",
+              !step1Done && !reducedMotion && "motion-safe:animate-pulse",
             )}
             style={
               step1Done ? CREW_JADE_BADGE_STYLE : CREW_STEP_ACTIVE_RING_STYLE
@@ -153,7 +153,7 @@ export function CrewAnalysisProgressCard({
             className={cn(
               "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
               !step2Done && !step2Active && "bg-muted text-muted-foreground",
-              step2Active && !reducedMotion && "animate-pulse",
+              step2Active && !reducedMotion && "motion-safe:animate-pulse",
             )}
             style={
               step2Done
@@ -208,7 +208,7 @@ export function CrewAnalysisProgressCard({
             className={cn(
               "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
               !step3Active && "bg-muted text-muted-foreground",
-              step3Active && !reducedMotion && "animate-pulse",
+              step3Active && !reducedMotion && "motion-safe:animate-pulse",
             )}
             style={step3Active ? CREW_STEP_ACTIVE_RING_STYLE : undefined}
           >
