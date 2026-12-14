@@ -570,7 +570,7 @@ private fun RoutineRunHistoryRow(
         if (timeText.isNotBlank()) {
             Text(
                 text = timeText,
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = TownTheme.typography.meta.tabular(),
                 color = colors.inkSubtle,
             )
         }
@@ -599,23 +599,26 @@ private fun RoutineRunHistoryRow(
 }
 
 @Composable
+internal fun routineKindLabel(kind: RoutineCadenceKind): String = when (kind) {
+    RoutineCadenceKind.DAILY -> stringResource(R.string.work_routines_cadence_daily)
+    RoutineCadenceKind.WEEKLY -> stringResource(R.string.work_routines_cadence_weekly)
+    RoutineCadenceKind.EVERY_N_HOURS -> stringResource(R.string.work_routines_cadence_hours)
+    RoutineCadenceKind.EVERY_N_MINUTES -> stringResource(R.string.work_routines_cadence_minutes)
+    RoutineCadenceKind.CRON -> stringResource(R.string.work_routines_cadence_cron)
+    RoutineCadenceKind.ONCE -> stringResource(R.string.work_routines_cadence_once)
+    RoutineCadenceKind.ONCE_WAIT -> stringResource(R.string.work_routines_cadence_once_wait)
+    RoutineCadenceKind.APP_LISTENER -> stringResource(R.string.work_routines_cadence_app_listener)
+    is RoutineCadenceKind.UNKNOWN -> if (kind.raw.isNotBlank()) {
+        stringResource(R.string.work_routines_cadence_unknown, kind.raw)
+    } else {
+        stringResource(R.string.work_routines_cadence_unknown_plain)
+    }
+}
+
+@Composable
 internal fun routineTypeBadgeLabel(routine: RoutineRecordDto): String {
     if (routine.isWatchPr) return stringResource(R.string.work_routines_cadence_watch_pr)
-    return when (val kind = routine.cadenceKind()) {
-        RoutineCadenceKind.DAILY -> stringResource(R.string.work_routines_cadence_daily)
-        RoutineCadenceKind.WEEKLY -> stringResource(R.string.work_routines_cadence_weekly)
-        RoutineCadenceKind.EVERY_N_HOURS -> stringResource(R.string.work_routines_cadence_hours)
-        RoutineCadenceKind.EVERY_N_MINUTES -> stringResource(R.string.work_routines_cadence_minutes)
-        RoutineCadenceKind.CRON -> stringResource(R.string.work_routines_cadence_cron)
-        RoutineCadenceKind.ONCE -> stringResource(R.string.work_routines_cadence_once)
-        RoutineCadenceKind.ONCE_WAIT -> stringResource(R.string.work_routines_cadence_once_wait)
-        RoutineCadenceKind.APP_LISTENER -> stringResource(R.string.work_routines_cadence_app_listener)
-        is RoutineCadenceKind.UNKNOWN -> if (kind.raw.isNotBlank()) {
-            stringResource(R.string.work_routines_cadence_unknown, kind.raw)
-        } else {
-            stringResource(R.string.work_routines_cadence_unknown_plain)
-        }
-    }
+    return routineKindLabel(routine.cadenceKind())
 }
 
 @Composable
