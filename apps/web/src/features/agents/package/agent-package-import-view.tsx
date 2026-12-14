@@ -31,6 +31,7 @@ import {
   type AgentPackageBlockedResponse,
   type AgentPackageImportAgentItem,
   type AgentPackageImportResponse,
+  type AgentPackageTargetComputer,
   type AgentPackageWorkspaceMergePolicy,
   type AgentPackageWorkspacePreview,
 } from "./agent-package-api";
@@ -43,6 +44,7 @@ import { AgentPackageImportCompleteView } from "./agent-package-import-complete"
 import {
   hasReadyComputerRuntime,
   InlineRuntimeSelector,
+  isCompleteRuntimeDraft,
   resolveDraftForComputer,
   type TargetRuntimeDraft,
 } from "./agent-package-runtime-selector";
@@ -109,6 +111,32 @@ function hasWorkspacePreviewContent(
     preview.has_client_preferences ||
     preview.shared_mcps_count > 0,
   );
+}
+
+function resolveDefaultGlobalRuntime(
+  response: AgentPackageImportResponse | null,
+  computers: readonly AgentPackageTargetComputer[],
+  current?: TargetRuntimeDraft,
+): TargetRuntimeDraft {
+  if (current && isCompleteRuntimeDraft(current)) {
+    const resolvedCurrent = resolveDraftForComputer(computers, current);
+    if (isCompleteRuntimeDraft(resolvedCurrent)) {
+      return resolvedCurrent;
+    }
+  }
+  const agents = response ? normalizePreviewAgents(response) : [];
+  const firstResolved = agents.find(
+    (item) => item.runtime_resolution.status === "resolved",
+  )?.runtime_resolution;
+  return resolveDraftForComputer(computers, {
+    computerId: current?.computerId || firstResolved?.computer_id,
+    workspaceGrantId:
+      current?.workspaceGrantId || firstResolved?.workspace_grant_id,
+    runtimeType: current?.runtimeType || firstResolved?.runtime_type,
+    model: current?.model || firstResolved?.model,
+    reasoningEffort:
+      current?.reasoningEffort || firstResolved?.reasoning_effort,
+  });
 }
 
 export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
@@ -228,19 +256,61 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       };
     }
     setAgentDrafts(nextDrafts);
-    const firstResolved = agents.find(
-      (item) => item.runtime_resolution.status === "resolved",
-    )?.runtime_resolution;
-    setGlobalRuntimeOverride(
-      resolveDraftForComputer(computers, {
-        computerId: firstResolved?.computer_id,
-        workspaceGrantId: firstResolved?.workspace_grant_id,
-        runtimeType: firstResolved?.runtime_type,
-        model: firstResolved?.model,
-        reasoningEffort: firstResolved?.reasoning_effort,
-      }),
-    );
+    setGlobalRuntimeOverride(resolveDefaultGlobalRuntime(response, computers));
     setUseGlobalRuntimeOverride(false);
+  }
+
+  function hydrateDraftsFromPreview(response: AgentPackageImportResponse) {
+    const agents = normalizePreviewAgents(response);
+    const computers = Array.isArray(response.available_computers)
+      ? response.available_computers
+      : [];
+    setAgentDrafts((prev) => {
+      const nextDrafts: Record<string, PerAgentImportDraft> = {};
+      for (const item of agents) {
+        const existing = prev[item.slug];
+        const resolutionSeed: TargetRuntimeDraft = {
+          computerId: item.runtime_resolution.computer_id,
+          workspaceGrantId: item.runtime_resolution.workspace_grant_id,
+          runtimeType: item.runtime_resolution.runtime_type,
+          model: item.runtime_resolution.model,
+          reasoningEffort: item.runtime_resolution.reasoning_effort,
+        };
+        if (!existing) {
+          nextDrafts[item.slug] = {
+            include: true,
+            name: "",
+            conflictPolicy: item.effective_conflict_policy,
+            useCustomRuntime: false,
+            runtime: resolveDraftForComputer(computers, resolutionSeed),
+          };
+          continue;
+        }
+        const nextRuntime = isCompleteRuntimeDraft(existing.runtime)
+          ? resolveDraftForComputer(computers, existing.runtime)
+          : resolveDraftForComputer(computers, {
+              computerId:
+                existing.runtime.computerId || resolutionSeed.computerId,
+              workspaceGrantId:
+                existing.runtime.workspaceGrantId ||
+                resolutionSeed.workspaceGrantId,
+              runtimeType:
+                existing.runtime.runtimeType || resolutionSeed.runtimeType,
+              model: existing.runtime.model || resolutionSeed.model,
+              reasoningEffort:
+                existing.runtime.reasoningEffort ||
+                resolutionSeed.reasoningEffort,
+            });
+        nextDrafts[item.slug] = {
+          ...existing,
+          runtime: nextRuntime,
+        };
+      }
+      return nextDrafts;
+    });
+    setGlobalRuntimeOverride((prev) =>
+      resolveDefaultGlobalRuntime(response, computers, prev),
+    );
   }
 
   async function runDryRun(
@@ -280,6 +350,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       setPreview(outcome.response);
       if (!preserveDrafts) {
         seedDraftsFromPreview(outcome.response);
+      } else {
+        hydrateDraftsFromPreview(outcome.response);
       }
     } catch (error) {
       if (requestEpochRef.current !== epoch) return;
@@ -312,6 +384,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     setTrialOpen(false);
     setTrialInitialPrompt(null);
     setAgentDrafts({});
+    setGlobalRuntimeOverride({});
     setUseGlobalRuntimeOverride(false);
     if (picked) {
       void runDryRun(picked);
@@ -339,20 +412,10 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       draft?.conflictPolicy ?? item.effective_conflict_policy;
     if (effectivePolicy === "skip") return false;
     if (draft?.useCustomRuntime) {
-      return !(
-        draft.runtime.computerId &&
-        draft.runtime.workspaceGrantId &&
-        draft.runtime.runtimeType &&
-        draft.runtime.model
-      );
+      return !isCompleteRuntimeDraft(draft.runtime);
     }
     if (useGlobalRuntimeOverride) {
-      return !(
-        globalRuntimeOverride.computerId &&
-        globalRuntimeOverride.workspaceGrantId &&
-        globalRuntimeOverride.runtimeType &&
-        globalRuntimeOverride.model
-      );
+      return !isCompleteRuntimeDraft(globalRuntimeOverride);
     }
     const renamedAwayFromExisting =
       Boolean(draft?.name.trim()) &&
@@ -544,6 +607,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     setBlocked(null);
     setErrorMessage(null);
     setAgentDrafts({});
+    setGlobalRuntimeOverride({});
     setUseGlobalRuntimeOverride(false);
     setTrialOpen(false);
     setTrialInitialPrompt(null);
@@ -847,9 +911,19 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     checked={useGlobalRuntimeOverride}
                     className="size-3.5 cursor-pointer rounded border-border accent-primary"
                     data-testid="import-global-runtime-toggle"
-                    onChange={(event) =>
-                      setUseGlobalRuntimeOverride(event.target.checked)
-                    }
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setUseGlobalRuntimeOverride(checked);
+                      if (checked) {
+                        setGlobalRuntimeOverride((current) =>
+                          resolveDefaultGlobalRuntime(
+                            preview,
+                            availableComputers,
+                            current,
+                          ),
+                        );
+                      }
+                    }}
                     type="checkbox"
                   />
                   <span>{t(m.customizeRuntimeToggle)}</span>
@@ -1025,7 +1099,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     preview.workspace_preview.system_model_routes_count > 0 ||
                     preview.workspace_preview.has_privacy_router ||
                     preview.workspace_preview.has_client_preferences ||
-                    preview.workspace_preview.shared_mcps_count > 0 ? (
+                    (preview.workspace_preview.shared_mcps_count ?? 0) > 0 ? (
                       <div className="space-y-1.5">
                         <label className="flex cursor-pointer items-center gap-2.5 text-foreground">
                           <input
@@ -1072,7 +1146,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                               {t(m.workspaceBadgeClientPrefs)}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.shared_mcps_count > 0 ? (
+                          {(preview.workspace_preview.shared_mcps_count ?? 0) >
+                          0 ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5 tabular-nums">
                               {t(m.workspaceBadgeSharedMcps, {
                                 count:

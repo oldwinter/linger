@@ -14,6 +14,8 @@ import {
   effortDisplayLabel,
   formatRuntimeSummary,
   InlineRuntimeSelector,
+  isCompleteRuntimeDraft,
+  resolveDraftForComputer,
   RuntimeMatchBadge,
   type TargetRuntimeDraft,
 } from "./agent-package-runtime-selector";
@@ -309,12 +311,37 @@ export function AgentPackageImportAgentCard({
             <input
               checked={draft.useCustomRuntime}
               className="size-3.5 cursor-pointer rounded border-border accent-primary"
-              onChange={(event) =>
+              onChange={(event) => {
+                const checked = event.target.checked;
                 onUpdateDraft(item.slug, (current) => ({
                   ...current,
-                  useCustomRuntime: event.target.checked,
-                }))
-              }
+                  useCustomRuntime: checked,
+                  runtime: checked
+                    ? isCompleteRuntimeDraft(current.runtime)
+                      ? resolveDraftForComputer(
+                          availableComputers,
+                          current.runtime,
+                        )
+                      : resolveDraftForComputer(availableComputers, {
+                          computerId:
+                            current.runtime.computerId ||
+                            item.runtime_resolution.computer_id,
+                          workspaceGrantId:
+                            current.runtime.workspaceGrantId ||
+                            item.runtime_resolution.workspace_grant_id,
+                          runtimeType:
+                            current.runtime.runtimeType ||
+                            item.runtime_resolution.runtime_type,
+                          model:
+                            current.runtime.model ||
+                            item.runtime_resolution.model,
+                          reasoningEffort:
+                            current.runtime.reasoningEffort ||
+                            item.runtime_resolution.reasoning_effort,
+                        })
+                    : current.runtime,
+                }));
+              }}
               type="checkbox"
             />
             <span>{t(m.customizeRuntimeToggle)}</span>

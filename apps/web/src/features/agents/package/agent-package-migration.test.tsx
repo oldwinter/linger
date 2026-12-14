@@ -10,6 +10,8 @@ import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { createTeamHubTestSeed } from "@/test/teamhub-seed";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { resolveDraftForComputer } from "./agent-package-runtime-selector";
+
 const defaultHuman = createTeamHubTestSeed().identity.actors[0]!;
 
 const sampleAnotherMe: TeamHubTenantAgent = {
@@ -654,5 +656,593 @@ describe("AgentPackage cross-device migration regressions (#1074)", () => {
     });
 
     queryClient.clear();
+  });
+});
+
+describe("AgentPackage shared MCP opt-out & re-check computer runtime hydration (#1203)", () => {
+  it("hydrates runtime drafts after Re-check computers and enables Confirm Import both with and without global runtime override", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentFormFields: Record<string, string> = {};
+    vi.spyOn(FormData.prototype, "set").mockImplementation(function (
+      this: FormData,
+      key: string,
+      value: string | Blob,
+      fileName?: string,
+    ) {
+      currentFormFields[key] =
+        typeof value === "string"
+          ? value
+          : (fileName ?? (value instanceof File ? value.name : "blob"));
+      return undefined;
+    });
+
+    const recordedCalls: Array<{
+      dryRun: boolean;
+      fields: Record<string, string>;
+    }> = [];
+    let dryRunCount = 0;
+
+    const onlineComputer = {
+      computer_id: "comp-mbp-m4",
+      display_name: "MacBook Pro M4",
+      status: "online",
+      workspace_grants: [
+        {
+          grant_id: "wg-mbp",
+          label: "Workspace",
+          mode: "workspace-write",
+        },
+      ],
+      runtimes: [
+        {
+          type: "claude",
+          status: "ready",
+          default_model: "claude-sonnet-4-5",
+          models: ["claude-sonnet-4-5"],
+        },
+      ],
+    };
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        const fields = currentFormFields;
+        currentFormFields = {};
+        recordedCalls.push({ dryRun, fields });
+        if (dryRun) {
+          dryRunCount += 1;
+        }
+        const computerOnline = !dryRun || dryRunCount >= 2;
+        return new Response(
+          JSON.stringify({
+            dry_run: dryRun,
+            blocked: false,
+            encrypted: false,
+            package_kind: "linger-agent",
+            schema_version: "2.0",
+            manifest: {
+              schema_version: "2.0",
+              package_kind: "linger-agent",
+              name: "Solo Analyst",
+              description: "Needs an online computer.",
+              agent_type: "general",
+              has_memory: false,
+              memory_files: [],
+              skills: [],
+              schedules_count: 0,
+              mcp_servers_count: 0,
+            },
+            plan: {
+              comes: [],
+              stripped: [],
+              warnings: [],
+              required_connectors: [],
+            },
+            findings: [],
+            available_computers: computerOnline ? [onlineComputer] : [],
+            agents: [
+              {
+                slug: "solo-analyst",
+                agent_type: "general",
+                conflict_detected: false,
+                effective_conflict_policy: "rename",
+                runtime_resolution: computerOnline
+                  ? {
+                      status: "resolved",
+                      match_kind: "exact",
+                      computer_id: "comp-mbp-m4",
+                      computer_display_name: "MacBook Pro M4",
+                      workspace_grant_id: "wg-mbp",
+                      runtime_type: "claude",
+                      model: "claude-sonnet-4-5",
+                    }
+                  : {
+                      status: "needs_setup",
+                      match_kind: "needs_setup",
+                      reason:
+                        "No online local computer with a ready runtime found.",
+                    },
+                manifest: {
+                  schema_version: "2.0",
+                  package_kind: "linger-agent",
+                  name: "Solo Analyst",
+                  description: "Needs an online computer.",
+                  agent_type: "general",
+                  has_memory: false,
+                  memory_files: [],
+                  skills: [],
+                  schedules_count: 0,
+                  mcp_servers_count: 0,
+                },
+                plan: {
+                  comes: [],
+                  stripped: [],
+                  warnings: [],
+                  required_connectors: [],
+                },
+                ...(dryRun
+                  ? {}
+                  : {
+                      imported_agent: {
+                        actor_id: "actor-solo-analyst",
+                        name: fields.name || "Solo Analyst",
+                        description: "Needs an online computer.",
+                        agent_type: "general",
+                        action: "created",
+                        direct_room_id: "room-solo-analyst",
+                        memory_imported: false,
+                        skills_imported: 0,
+                        skills_reused: 0,
+                        schedules_imported: 0,
+                        mcp_servers_imported: 0,
+                      },
+                    }),
+              },
+            ],
+          }),
+          {
+            status: dryRun ? 200 : 201,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      },
+    );
+
+    const { queryClient } = renderMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+
+    const zipFile = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "solo-analyst.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [zipFile] },
+    });
+
+    // 1. Initial dry-run with 0 online computers shows needs-setup banner and disables Confirm Import.
+    expect(
+      await screen.findByTestId("agent-package-needs-setup-banner"),
+    ).toBeVisible();
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+    expect(confirmBtn).toBeDisabled();
+
+    // User edits display name before re-checking computers; preserveDrafts must retain it.
+    const nameInput = screen.getByPlaceholderText("Keep package name");
+    fireEvent.change(nameInput, { target: { value: "Recovered Analyst" } });
+
+    // 2. Computer comes online and user clicks Re-check computers (preserveDrafts = true).
+    fireEvent.click(screen.getByRole("button", { name: "Re-check computers" }));
+
+    const globalToggle = await screen.findByTestId(
+      "import-global-runtime-toggle",
+    );
+    expect(screen.queryByTestId("agent-package-needs-setup-banner")).toBeNull();
+    expect(nameInput).toHaveValue("Recovered Analyst");
+
+    // Confirm Import is enabled even before toggling global runtime override.
+    expect(confirmBtn).not.toBeDisabled();
+
+    // 3. Toggling global runtime override ON must hydrate globalRuntimeOverride and keep Confirm Import enabled.
+    fireEvent.click(globalToggle);
+    const selector = screen.getByTestId("inline-runtime-selector-global");
+    expect(selector).toBeVisible();
+    expect(selector).toHaveTextContent("MacBook Pro M4");
+    expect(selector).toHaveTextContent("Claude Code");
+    expect(confirmBtn).not.toBeDisabled();
+
+    // 4. Confirm Import submits valid computer_id, workspace_grant_id, runtime_type, and model.
+    fireEvent.click(confirmBtn);
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+
+    expect(recordedCalls).toHaveLength(3);
+    expect(recordedCalls[2]?.dryRun).toBe(false);
+    expect(recordedCalls[2]?.fields).toMatchObject({
+      name: "Recovered Analyst",
+      computer_id: "comp-mbp-m4",
+      workspace_grant_id: "wg-mbp",
+      runtime_type: "claude",
+      model: "claude-sonnet-4-5",
+    });
+
+    queryClient.clear();
+  });
+
+  it("enables Confirm Import when global or per-agent runtime override is toggled ON after Re-check computers returns a ready computer for a needs_setup agent", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentFormFields: Record<string, string> = {};
+    vi.spyOn(FormData.prototype, "set").mockImplementation(function (
+      this: FormData,
+      key: string,
+      value: string | Blob,
+      fileName?: string,
+    ) {
+      currentFormFields[key] =
+        typeof value === "string"
+          ? value
+          : (fileName ?? (value instanceof File ? value.name : "blob"));
+      return undefined;
+    });
+
+    const recordedCalls: Array<{
+      dryRun: boolean;
+      fields: Record<string, string>;
+    }> = [];
+    let dryRunCount = 0;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        const fields = currentFormFields;
+        currentFormFields = {};
+        recordedCalls.push({ dryRun, fields });
+        if (dryRun) dryRunCount += 1;
+        const hasComputer = !dryRun || dryRunCount >= 2;
+
+        return new Response(
+          JSON.stringify({
+            dry_run: dryRun,
+            blocked: false,
+            encrypted: false,
+            package_kind: "linger-agent",
+            schema_version: "2.0",
+            manifest: {
+              schema_version: "2.0",
+              package_kind: "linger-agent",
+              name: "Manual Override Bot",
+              description: "Requires explicit selection after re-check.",
+              agent_type: "general",
+              has_memory: false,
+              memory_files: [],
+              skills: [],
+              schedules_count: 0,
+              mcp_servers_count: 0,
+            },
+            plan: {
+              comes: [],
+              stripped: [],
+              warnings: [],
+              required_connectors: [],
+            },
+            findings: [],
+            available_computers: hasComputer
+              ? [
+                  {
+                    computer_id: "comp-mbp-m4",
+                    display_name: "MacBook Pro M4",
+                    status: "online",
+                    workspace_grants: [
+                      {
+                        grant_id: "wg-mbp",
+                        label: "Workspace",
+                        mode: "workspace-write",
+                      },
+                    ],
+                    runtimes: [
+                      {
+                        type: "claude",
+                        status: "ready",
+                        default_model: "",
+                        models: ["claude-sonnet-4-5"],
+                      },
+                    ],
+                  },
+                ]
+              : [],
+            agents: [
+              {
+                slug: "manual-override-bot",
+                agent_type: "general",
+                conflict_detected: false,
+                effective_conflict_policy: "rename",
+                runtime_resolution: {
+                  status: "needs_setup",
+                  match_kind: "needs_setup",
+                  reason: "Choose target computer and runtime.",
+                },
+                manifest: {
+                  schema_version: "2.0",
+                  package_kind: "linger-agent",
+                  name: "Manual Override Bot",
+                  description: "Requires explicit selection after re-check.",
+                  agent_type: "general",
+                  has_memory: false,
+                  memory_files: [],
+                  skills: [],
+                  schedules_count: 0,
+                  mcp_servers_count: 0,
+                },
+                plan: {
+                  comes: [],
+                  stripped: [],
+                  warnings: [],
+                  required_connectors: [],
+                },
+                ...(dryRun
+                  ? {}
+                  : {
+                      imported_agent: {
+                        actor_id: "actor-manual-override",
+                        name: "Manual Override Bot",
+                        description:
+                          "Requires explicit selection after re-check.",
+                        agent_type: "general",
+                        action: "created",
+                        direct_room_id: "room-manual-override",
+                        memory_imported: false,
+                        skills_imported: 0,
+                        skills_reused: 0,
+                        schedules_imported: 0,
+                        mcp_servers_imported: 0,
+                      },
+                    }),
+              },
+            ],
+          }),
+          {
+            status: dryRun ? 200 : 201,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      },
+    );
+
+    const { queryClient } = renderMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+
+    const zipFile = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "manual-override.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [zipFile] },
+    });
+
+    await screen.findByTestId("agent-package-needs-setup-banner");
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-check computers" }));
+    const globalToggle = await screen.findByTestId(
+      "import-global-runtime-toggle",
+    );
+
+    // Toggling global runtime override ON hydrates default online computer/runtime and enables Confirm Import.
+    fireEvent.click(globalToggle);
+    expect(confirmBtn).not.toBeDisabled();
+
+    // Toggling global runtime override OFF and using per-agent custom runtime also hydrates draft.runtime.
+    fireEvent.click(globalToggle);
+    expect(confirmBtn).toBeDisabled();
+
+    const card = screen.getByTestId("import-agent-card-manual-override-bot");
+    const perAgentToggle = card.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]',
+    );
+    expect(perAgentToggle).not.toBeNull();
+    fireEvent.click(perAgentToggle!);
+    expect(confirmBtn).not.toBeDisabled();
+
+    fireEvent.click(confirmBtn);
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+    expect(recordedCalls[2]?.fields).toMatchObject({
+      computer_id: "comp-mbp-m4",
+      workspace_grant_id: "wg-mbp",
+      runtime_type: "claude",
+      model: "claude-sonnet-4-5",
+    });
+
+    queryClient.clear();
+  });
+
+  it("lets 0-Agent workspace bundles opt out of Shared MCPs via Account global settings checkbox", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentFormFields: Record<string, string> = {};
+    vi.spyOn(FormData.prototype, "set").mockImplementation(function (
+      this: FormData,
+      key: string,
+      value: string | Blob,
+      fileName?: string,
+    ) {
+      currentFormFields[key] =
+        typeof value === "string"
+          ? value
+          : (fileName ?? (value instanceof File ? value.name : "blob"));
+      return undefined;
+    });
+
+    const recordedCalls: Array<{
+      dryRun: boolean;
+      fields: Record<string, string>;
+    }> = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        const fields = currentFormFields;
+        currentFormFields = {};
+        recordedCalls.push({ dryRun, fields });
+        return new Response(
+          JSON.stringify({
+            dry_run: dryRun,
+            blocked: false,
+            encrypted: false,
+            package_kind: "linger-agent-bundle",
+            schema_version: "2.0",
+            manifest: {
+              schema_version: "2.0",
+              package_kind: "linger-agent-bundle",
+              name: "Workspace Backup",
+              description: "Workspace settings and shared MCP bundle",
+              has_memory: false,
+              memory_files: [],
+              skills: [],
+              schedules_count: 0,
+              mcp_servers_count: 0,
+            },
+            plan: {
+              comes: [],
+              stripped: [],
+              warnings: [],
+              required_connectors: [],
+            },
+            findings: [],
+            available_computers: [],
+            agents: [],
+            workspace_preview: {
+              has_personal_profile: false,
+              has_user_memory: false,
+              has_my_rules: true,
+              my_rules_count: 1,
+              has_account_profile: false,
+              has_voice_settings: false,
+              system_model_routes_count: 0,
+              has_privacy_router: false,
+              has_client_preferences: false,
+              shared_mcps_count: 2,
+            },
+            ...(dryRun
+              ? {}
+              : {
+                  workspace_import: {
+                    my_rules_action: "merged",
+                    shared_mcps_imported: 0,
+                  },
+                  post_import_checklist: [],
+                }),
+          }),
+          {
+            status: dryRun ? 200 : 201,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      },
+    );
+
+    const { queryClient } = renderMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+
+    const zipFile = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "workspace-shared-mcps.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [zipFile] },
+    });
+
+    const wsPreview = await screen.findByTestId(
+      "agent-package-workspace-preview",
+    );
+    expect(wsPreview).toHaveTextContent("Shared MCPs (2)");
+
+    const settingsCheckbox = screen.getByTestId(
+      "import-workspace-settings-checkbox",
+    );
+    const rulesCheckbox = screen.getByTestId("import-workspace-rules-checkbox");
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+
+    // Unchecking both workspace checkboxes disables Confirm Import (nothing selected).
+    fireEvent.click(settingsCheckbox);
+    fireEvent.click(rulesCheckbox);
+    expect(confirmBtn).toBeDisabled();
+
+    // Re-checking only My Rules keeps Account global settings (including Shared MCPs) opted out.
+    fireEvent.click(rulesCheckbox);
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+    expect(recordedCalls).toHaveLength(2);
+    expect(recordedCalls[1]?.dryRun).toBe(false);
+    expect(recordedCalls[1]?.fields).toMatchObject({
+      import_my_rules: "true",
+      import_account_settings: "false",
+    });
+
+    queryClient.clear();
+  });
+
+  it("prefers online ready computers and non-empty models in resolveDraftForComputer", () => {
+    const resolved = resolveDraftForComputer(
+      [
+        {
+          computer_id: "comp-offline",
+          display_name: "Offline Node",
+          status: "offline",
+          workspace_grants: [],
+          runtimes: [],
+        },
+        {
+          computer_id: "comp-online",
+          display_name: "MacBook Pro M4",
+          status: "online",
+          workspace_grants: [
+            { grant_id: "wg-1", label: "Workspace", mode: "workspace-write" },
+          ],
+          runtimes: [
+            {
+              type: "claude",
+              status: "ready",
+              default_model: "",
+              models: ["claude-sonnet-4-5"],
+            },
+          ],
+        },
+      ],
+      {},
+    );
+    expect(resolved).toEqual({
+      computerId: "comp-online",
+      workspaceGrantId: "wg-1",
+      runtimeType: "claude",
+      model: "claude-sonnet-4-5",
+      reasoningEffort: undefined,
+    });
   });
 });

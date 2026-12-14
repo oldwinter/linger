@@ -418,8 +418,8 @@ func (s *Service) importWorkspaceModules(
 		}
 	}
 
-	// 4. Tenant-shared MCP servers.
-	if opts.ImportMCPServers && len(bundle.SharedMCPs) > 0 && s.mcpServers != nil {
+	// 4. Tenant-shared MCP servers (grouped under Account & workspace settings).
+	if opts.ImportAccountSettings && len(bundle.SharedMCPs) > 0 && s.mcpServers != nil {
 		imported, sharedChecklist, sharedWarnings := s.importSharedMCPServers(ctx, accountID, tenantID, bundle.SharedMCPs)
 		result.SharedMCPsImported = imported
 		checklist = append(checklist, sharedChecklist...)
