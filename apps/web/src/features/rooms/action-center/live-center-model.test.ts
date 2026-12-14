@@ -636,6 +636,8 @@ describe("live-center-model", () => {
     expect(overlappingModel.counts.inProgress).toBe(2);
     expect(overlappingModel.counts.live).toBe(2);
     expect(overlappingModel.counts.totalOpen).toBe(2);
+    expect(overlappingModel.runningTasks).toEqual([]);
+    expect(overlappingModel.groups.in_progress).toHaveLength(2);
 
     // Adding an unlinked running task and an active room run increments both counts 1:1.
     const withExtrasModel = buildLiveCenterModel({
@@ -675,5 +677,126 @@ describe("live-center-model", () => {
     expect(withExtrasModel.counts.inProgress).toBe(4);
     expect(withExtrasModel.counts.live).toBe(4);
     expect(withExtrasModel.counts.totalOpen).toBe(4);
+    expect(withExtrasModel.runningTasks.map((task) => task.task_id)).toEqual([
+      "task-unlinked-2",
+    ]);
+    expect(withExtrasModel.activeRoomRuns).toHaveLength(1);
+    expect(withExtrasModel.groups.in_progress).toHaveLength(2);
+  });
+
+  it("counts and retains running tasks linked to non-in_progress work items consistently with active runs (#1182)", () => {
+    const waitingItem = makeWorkItem("wi-waiting-1", 501, {
+      origin_room_id: "room-codex",
+      state: "waiting",
+      title: "Await partner sign-off",
+      wait_reason: "Pending external reply",
+    });
+    const plannedItem = makeWorkItem("wi-planned-1", 502, {
+      origin_room_id: "room-codex",
+      state: "open",
+      title: "Queued follow-up",
+    });
+
+    const waitingModel = buildLiveCenterModel({
+      agents,
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: emptyInbox,
+      nowMs: NOW_MS,
+      rooms,
+      runningRoomIds: ["room-atlas"],
+      runningTasks: [
+        {
+          assignee_agent_id: "actor-codex",
+          assignee_name: "Codex",
+          origin_room_id: "room-codex",
+          started_at: "2026-12-12T11:50:00Z",
+          status: "running",
+          task_id: "rt-linked-waiting",
+          title: "Linked running task on waiting item",
+          work_item_id: "wi-waiting-1",
+        },
+      ],
+      workItems: [waitingItem],
+    });
+
+    // 1 running task linked to a waiting Work Item + 1 active room run = 2 everywhere.
+    expect(waitingModel.counts.inProgress).toBe(2);
+    expect(waitingModel.counts.live).toBe(2);
+    expect(waitingModel.counts.waiting).toBe(1);
+    expect(waitingModel.runningTasks.map((task) => task.task_id)).toEqual([
+      "rt-linked-waiting",
+    ]);
+    expect(waitingModel.activeRoomRuns).toHaveLength(1);
+    expect(waitingModel.groups.in_progress).toHaveLength(0);
+
+    const plannedModel = buildLiveCenterModel({
+      agents,
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: emptyInbox,
+      nowMs: NOW_MS,
+      rooms,
+      runningRoomIds: ["room-atlas"],
+      runningTasks: [
+        {
+          assignee_agent_id: "actor-codex",
+          assignee_name: "Codex",
+          origin_room_id: "room-codex",
+          started_at: "2026-12-12T11:50:00Z",
+          status: "running",
+          task_id: "rt-linked-planned",
+          title: "Linked running task on planned item",
+          work_item_id: "wi-planned-1",
+        },
+      ],
+      workItems: [plannedItem],
+    });
+
+    expect(plannedModel.counts.inProgress).toBe(2);
+    expect(plannedModel.counts.live).toBe(2);
+    expect(plannedModel.counts.planned).toBe(1);
+    expect(plannedModel.runningTasks.map((task) => task.task_id)).toEqual([
+      "rt-linked-planned",
+    ]);
+    expect(plannedModel.activeRoomRuns).toHaveLength(1);
+    expect(plannedModel.groups.in_progress).toHaveLength(0);
+
+    // When linked to an in_progress Work Item, deduplicate consistently everywhere (1).
+    const inProgressItem = makeWorkItem("wi-inprog-1", 503, {
+      origin_room_id: "room-codex",
+      state: "in_progress",
+      title: "Already in progress item",
+    });
+    const deduplicatedModel = buildLiveCenterModel({
+      agents,
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: emptyInbox,
+      nowMs: NOW_MS,
+      rooms,
+      runningRoomIds: ["room-codex"],
+      runningTasks: [
+        {
+          assignee_agent_id: "actor-codex",
+          assignee_name: "Codex",
+          origin_room_id: "room-codex",
+          started_at: "2026-12-12T11:50:00Z",
+          status: "running",
+          task_id: "rt-linked-inprog",
+          title: "Already in progress item",
+          work_item_id: "wi-inprog-1",
+        },
+      ],
+      workItems: [inProgressItem],
+    });
+
+    expect(deduplicatedModel.counts.inProgress).toBe(1);
+    expect(deduplicatedModel.counts.live).toBe(1);
+    expect(deduplicatedModel.runningTasks).toEqual([]);
+    expect(deduplicatedModel.activeRoomRuns).toEqual([]);
+    expect(deduplicatedModel.groups.in_progress.map((e) => e.id)).toEqual([
+      "wi-inprog-1",
+    ]);
   });
 });

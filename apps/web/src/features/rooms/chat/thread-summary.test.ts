@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { getTranslation, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import { threadReplyLabel, threadSummary } from "./thread-summary";
 
 const ana = { id: "actor-ana", name: "Ana" };
@@ -58,9 +61,24 @@ describe("threadSummary", () => {
 });
 
 describe("threadReplyLabel", () => {
-  it("says no replies, one reply, or a count", () => {
+  it("says no replies, one reply, or a count in English", () => {
     expect(threadReplyLabel(0)).toBe("No replies");
     expect(threadReplyLabel(1)).toBe("1 reply");
     expect(threadReplyLabel(2)).toBe("2 replies");
+  });
+
+  it("localizes reply counts in Simplified Chinese (#1217)", async () => {
+    try {
+      await setLanguage("zh-CN");
+      const { t } = getTranslation();
+      expect(zhCN.chat.noReplies).toBe("\u6682\u65e0\u56de\u590d");
+      expect(threadReplyLabel(0, t)).toBe("\u6682\u65e0\u56de\u590d");
+      expect(threadReplyLabel(1, t)).toBe("1 \u6761\u56de\u590d");
+      expect(threadReplyLabel(2, t)).toBe("2 \u6761\u56de\u590d");
+      expect(threadReplyLabel(0)).toBe("\u6682\u65e0\u56de\u590d");
+      expect(threadReplyLabel(2)).toBe("2 \u6761\u56de\u590d");
+    } finally {
+      await setLanguage("en");
+    }
   });
 });

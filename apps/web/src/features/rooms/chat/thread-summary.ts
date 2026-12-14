@@ -1,3 +1,7 @@
+import { translate, type Translate } from "@/i18n/language";
+
+import { chatMessages } from "./chat.messages";
+
 /** Who wrote a Thread Message, as the rows name them. */
 export interface ThreadParticipant {
   id: string;
@@ -16,9 +20,12 @@ export interface ThreadSummary {
 export const THREAD_SUMMARY_NAME_LIMIT = 2;
 
 /** The header's words for how many replies a Thread has. */
-export function threadReplyLabel(count: number): string {
-  if (count === 0) return "No replies";
-  return count === 1 ? "1 reply" : `${count} replies`;
+export function threadReplyLabel(
+  count: number,
+  t: Translate = translate,
+): string {
+  if (count === 0) return t(chatMessages.noReplies);
+  return t(chatMessages.replyCount, { count });
 }
 
 /**

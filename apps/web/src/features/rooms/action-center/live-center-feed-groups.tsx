@@ -20,9 +20,10 @@ import { ActionCenterFailureDistribution } from "./action-center-failure-distrib
 import { InboxHerdrTerminalRow } from "./action-center-items";
 import { roomDisplayName } from "./action-center-room-avatar";
 import { actionCenterMessages as m } from "./action-center.messages";
-import type {
-  LiveCenterModel,
-  LiveCenterWorkItemEntry,
+import {
+  deduplicateInProgressRunningTasks,
+  type LiveCenterModel,
+  type LiveCenterWorkItemEntry,
 } from "./live-center-model";
 import {
   LiveCenterActiveRoomRow,
@@ -393,10 +394,19 @@ export function LiveCenterInProgressGroup({
   tenantId: string;
 }) {
   const { t } = useTranslation();
+  const inProgressWorkItemIds = new Set(
+    model.groups.in_progress.map((entry) => entry.id),
+  );
+  const runningTasks = deduplicateInProgressRunningTasks(
+    model.runningTasks,
+    inProgressWorkItemIds,
+  );
+  const activeRunCount = model.activeRoomRuns.reduce(
+    (sum, entry) => sum + (entry.roomRunning ? 1 : 0) + entry.threads.length,
+    0,
+  );
   const count =
-    model.runningTasks.length +
-    model.activeRoomRuns.length +
-    model.groups.in_progress.length;
+    runningTasks.length + activeRunCount + model.groups.in_progress.length;
   if (count === 0) return null;
 
   return (
@@ -415,7 +425,7 @@ export function LiveCenterInProgressGroup({
       />
       {!collapsed ? (
         <div className="flex flex-col gap-1.5" role="list">
-          {model.runningTasks.map((task) => {
+          {runningTasks.map((task) => {
             const originRoom = roomsById.get(task.origin_room_id);
             return (
               <LiveCenterRunningTaskRow

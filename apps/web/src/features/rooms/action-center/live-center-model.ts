@@ -260,6 +260,22 @@ function entryTimestamp(entry: LiveCenterWorkItemEntry): number {
 }
 
 /**
+ * Excludes running background tasks whose linked Work Item is already
+ * represented in the `in_progress` Work Item group, while preserving standalone
+ * tasks and tasks attached to non-`in_progress` Work Items (`waiting`,
+ * `planned`, `needs_you`, `closed`) so counts and inline cards stay 1:1.
+ */
+export function deduplicateInProgressRunningTasks(
+  runningTasks: readonly TenantRunningTask[],
+  inProgressWorkItemIds: ReadonlySet<string>,
+): TenantRunningTask[] {
+  return runningTasks.filter(
+    (task) =>
+      !task.work_item_id || !inProgressWorkItemIds.has(task.work_item_id),
+  );
+}
+
+/**
  * Pure cross-agent projection combining tenant Work Items, Needs You Inbox,
  * active Room/Thread runs, and Tenant Agents into Orca-aligned Activity groups
  * with deduplicated counts and multi-dimensional filtering.
@@ -533,9 +549,13 @@ export function buildLiveCenterModel({
     planned: 0,
     closed: 0,
   };
+  const inProgressWorkItemIds = new Set<string>();
   let snoozedWorkCount = 0;
   for (const entry of rawWorkEntries) {
     rawGroupCounts[entry.group] += 1;
+    if (entry.group === "in_progress") {
+      inProgressWorkItemIds.add(entry.id);
+    }
     if (entry.snoozed) snoozedWorkCount += 1;
   }
   const activeUnattachedDecisionCount = rawUnattachedDecisions.filter(
@@ -545,9 +565,10 @@ export function buildLiveCenterModel({
     (decision) => decision.snoozed,
   ).length;
 
-  const extraRunningTasksCount = safeRunningTasks.filter(
-    (task) => !task.work_item_id || !mergedItemsById.has(task.work_item_id),
-  ).length;
+  const inProgressRunningTasks = deduplicateInProgressRunningTasks(
+    safeRunningTasks,
+    inProgressWorkItemIds,
+  );
 
   const totalNeedsYou =
     rawGroupCounts.needs_you +
@@ -557,7 +578,7 @@ export function buildLiveCenterModel({
     summary.attentionItemCount;
   const totalInProgress =
     rawGroupCounts.in_progress +
-    extraRunningTasksCount +
+    inProgressRunningTasks.length +
     summary.activeRunCount;
   const totalLive = totalInProgress;
 
@@ -729,9 +750,15 @@ export function buildLiveCenterModel({
         })
       : [];
 
+  const visibleInProgressWorkItemIds = new Set(
+    groups.in_progress.map((entry) => entry.id),
+  );
   const filteredRunningTasks =
     allowRuns && statusAllowsInProgress && !filter.snoozedOnly
-      ? summary.runningTasks.filter((task) => {
+      ? deduplicateInProgressRunningTasks(
+          summary.runningTasks,
+          visibleInProgressWorkItemIds,
+        ).filter((task) => {
           const originRoom = task.origin_room_id
             ? roomsById.get(task.origin_room_id)
             : undefined;

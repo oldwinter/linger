@@ -110,8 +110,8 @@ export function JumpPage() {
   }
 
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
-      <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
+    <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
+      <div className="mx-auto flex w-full min-w-0 max-w-xl flex-col gap-6">
         <header className="flex flex-col gap-3">
           <div className="flex items-center">
             <Button
@@ -205,7 +205,7 @@ export function JumpPage() {
         ) : (
           <ul
             aria-label={t(m.placesLabel)}
-            className="flex flex-col gap-1"
+            className="flex min-w-0 flex-col gap-1"
             id="jump-places"
             role="listbox"
           >
@@ -213,7 +213,9 @@ export function JumpPage() {
               <li
                 aria-selected={index === active}
                 className={
-                  index === active ? "rounded-xl bg-app-selected" : "rounded-xl"
+                  index === active
+                    ? "min-w-0 rounded-xl bg-app-selected"
+                    : "min-w-0 rounded-xl"
                 }
                 id={`jump-place-${place.id}`}
                 key={place.id}
@@ -223,11 +225,13 @@ export function JumpPage() {
                 role="option"
               >
                 <Link
-                  className="flex items-baseline justify-between gap-3 rounded-xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex min-w-0 items-baseline justify-between gap-3 overflow-hidden rounded-xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onMouseMove={() => setActiveIndex(index)}
                   to={place.path}
                 >
-                  <span>{place.title}</span>
+                  <span className="min-w-0 flex-1 truncate" title={place.title}>
+                    {place.title}
+                  </span>
                   <span className="shrink-0 text-app-muted">
                     {place.detail}
                   </span>

@@ -107,6 +107,7 @@ export const chatMessages = defineMessages("chat", {
   instructionsUpdated: "Instructions updated",
   viewInAgentInfo: "View in Agent Info",
   // Threads.
+  noReplies: "No replies",
   replyCount: { one: "{count} reply", other: "{count} replies" },
   backgroundFailedIncompatible:
     "Wiki, Memory and daily reports aren't updating: check your computer's runtime or model in Settings › Computers.",
