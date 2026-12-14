@@ -180,18 +180,32 @@ var destructiveActionVerbs = map[string]bool{
 }
 
 // calendarBatchHasOnlyNonDeleteOps reports whether GOOGLECALENDAR_BATCH_EVENTS
-// explicitly lists non-empty operations where none uses HTTP DELETE. Missing,
+// explicitly lists non-empty operations where none uses HTTP DELETE. Dual keys
+// ("operations" + "requests"), case variants, unknown top-level keys, missing,
 // empty, or malformed operation lists fail closed to strict confirmation.
 func calendarBatchHasOnlyNonDeleteOps(arguments map[string]any) bool {
 	if len(arguments) == 0 {
 		return false
 	}
 	var rawOps any
-	if ops, ok := arguments["operations"]; ok {
-		rawOps = ops
-	} else if reqs, ok := arguments["requests"]; ok {
-		rawOps = reqs
-	} else {
+	opsKeyCount := 0
+	for key, value := range arguments {
+		switch key {
+		case "operations", "requests":
+			opsKeyCount++
+			rawOps = value
+		case "fail_fast":
+			if _, ok := value.(bool); !ok {
+				return false
+			}
+		default:
+			// Fail closed on any unknown key or case variant (for example
+			// "Operations", "REQUESTS", or unrecognized batch wrappers).
+			return false
+		}
+	}
+	// Reject ambiguous dual-key payloads carrying both "operations" and "requests".
+	if opsKeyCount != 1 {
 		return false
 	}
 	entries, ok := rawOps.([]any)
@@ -203,9 +217,22 @@ func calendarBatchHasOnlyNonDeleteOps(arguments map[string]any) bool {
 		if !ok {
 			return false
 		}
+		for key := range item {
+			if (strings.EqualFold(key, "method") && key != "method") ||
+				strings.EqualFold(key, "http_method") ||
+				strings.EqualFold(key, "x-http-method-override") ||
+				strings.EqualFold(key, "_method") {
+				return false
+			}
+		}
 		method, ok := item["method"].(string)
 		method = strings.ToUpper(strings.TrimSpace(method))
-		if !ok || method == "" || method == "DELETE" {
+		if !ok {
+			return false
+		}
+		switch method {
+		case "GET", "POST", "PUT", "PATCH":
+		default:
 			return false
 		}
 	}

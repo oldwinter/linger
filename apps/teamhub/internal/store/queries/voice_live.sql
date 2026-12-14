@@ -546,6 +546,13 @@ LEFT JOIN LATERAL (
 WHERE c.tenant_id=sqlc.arg(tenant_id)::text
   AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
   AND c.hidden_at IS NULL AND c.status='finalized'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = c.tenant_id
+        AND hidden.owner_actor_id = sqlc.arg(human_actor_id)::text
+        AND hidden.capture_session_id = c.id
+  )
   AND c.room_id=sqlc.arg(room_id)::text
   AND NOT EXISTS (SELECT 1 FROM room_member_states departed
     WHERE departed.room_id=member.room_id AND departed.actor_id=member.actor_id

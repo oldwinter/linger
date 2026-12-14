@@ -540,6 +540,13 @@ FROM (
     WHERE capture.tenant_id = $1::text
       AND capture.status = 'finalized'
       AND capture.hidden_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.hidden_meetings hidden
+          WHERE hidden.tenant_id = capture.tenant_id
+            AND hidden.owner_actor_id = $2::text
+            AND hidden.capture_session_id = capture.id
+      )
       AND capture.created_at >= $4::timestamptz
 ) events
 GROUP BY activity_date
@@ -607,6 +614,13 @@ JOIN public.room_members membership
 WHERE capture.tenant_id = $2::text
   AND capture.status = 'finalized'
   AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = $1::text
+        AND hidden.capture_session_id = capture.id
+  )
   AND capture.created_at >= $3::timestamptz
   AND capture.created_at < $4::timestamptz
 ORDER BY capture.created_at DESC, capture.id DESC

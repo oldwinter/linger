@@ -383,18 +383,71 @@ func TestClassifyToolAnnotationsVerbsAndWritePolicies(t *testing.T) {
 				map[string]any{"method": "delete"},
 			},
 		},
+		"dual key operations plus requests delete": {
+			"operations": []any{
+				map[string]any{"method": "POST"},
+			},
+			"requests": []any{
+				map[string]any{"method": "DELETE", "event_id": "evt_1"},
+			},
+		},
+		"dual key benign operations plus requests": {
+			"operations": []any{
+				map[string]any{"method": "POST"},
+			},
+			"requests": []any{
+				map[string]any{"method": "PATCH"},
+			},
+		},
+		"case variant key": {
+			"operations": []any{map[string]any{"method": "POST"}},
+			"Requests":   []any{map[string]any{"method": "DELETE"}},
+		},
+		"unknown top-level key": {
+			"operations": []any{map[string]any{"method": "POST"}},
+			"extra":      true,
+		},
+		"non-bool fail_fast": {
+			"operations": []any{map[string]any{"method": "POST"}},
+			"fail_fast":  "yes",
+		},
+		"case variant method key": {
+			"operations": []any{
+				map[string]any{"method": "POST", "Method": "DELETE"},
+			},
+		},
+		"method override key": {
+			"operations": []any{
+				map[string]any{"method": "POST", "http_method": "DELETE"},
+			},
+		},
+		"unknown http verb": {
+			"operations": []any{
+				map[string]any{"method": "PURGE"},
+			},
+		},
 	} {
 		if got := classifyTool(batchTool, args); got != tierConfirmStrict {
 			t.Errorf("GOOGLECALENDAR_BATCH_EVENTS (%s) = %v, want tierConfirmStrict", name, got)
 		}
 	}
-	if got := classifyTool(batchTool, map[string]any{
-		"operations": []any{
-			map[string]any{"method": "POST"},
-			map[string]any{"method": "PATCH"},
+	for name, args := range map[string]map[string]any{
+		"operations non-delete": {
+			"operations": []any{
+				map[string]any{"method": "POST"},
+				map[string]any{"method": "PATCH"},
+			},
+			"fail_fast": true,
 		},
-	}); got != tierWorkspaceWrite {
-		t.Errorf("GOOGLECALENDAR_BATCH_EVENTS (non-delete) = %v, want tierWorkspaceWrite", got)
+		"requests non-delete": {
+			"requests": []any{
+				map[string]any{"method": "POST"},
+			},
+		},
+	} {
+		if got := classifyTool(batchTool, args); got != tierWorkspaceWrite {
+			t.Errorf("GOOGLECALENDAR_BATCH_EVENTS (%s) = %v, want tierWorkspaceWrite", name, got)
+		}
 	}
 
 	// Composio annotations: readOnlyHint promotes an unknown verb to read-only,

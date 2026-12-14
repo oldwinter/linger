@@ -26,6 +26,7 @@ import (
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 const (
@@ -47,31 +48,6 @@ var (
 		resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		return net.DefaultResolver.LookupNetIP(resolveCtx, "ip", host)
-	}
-
-	byokBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("127.0.0.0/8"),
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.168.0.0/16"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("224.0.0.0/4"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("::1/128"),
-		netip.MustParsePrefix("64:ff9b::/96"),
-		netip.MustParsePrefix("100::/64"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("fc00::/7"),
-		netip.MustParsePrefix("fe80::/10"),
-		netip.MustParsePrefix("ff00::/8"),
 	}
 )
 
@@ -1418,20 +1394,22 @@ func validateByokProbeBaseURL(ctx context.Context, rawBaseURL string) error {
 	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
 		return errByokSSRFBlocked
 	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
-	if host == "" {
+	rawHost := strings.TrimSpace(parsed.Hostname())
+	if rawHost == "" || strings.Contains(rawHost, "%") {
 		return errByokSSRFBlocked
 	}
-	if host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal") ||
+	if err := netaddr.ValidatePublicHostSyntax(rawHost); err != nil {
+		return errByokSSRFBlocked
+	}
+	host := netaddr.NormalizeHost(rawHost)
+	if host == "" ||
 		strings.HasSuffix(host, ".localdomain") ||
 		host == "instance-data" ||
-		host == "metadata.goog" {
+		host == "metadata" ||
+		host == "metadata.tencentyun.com" {
 		return errByokSSRFBlocked
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
 		if !isPublicRoutableByokAddr(addr) {
 			return errByokSSRFBlocked
 		}
@@ -1450,25 +1428,10 @@ func validateByokProbeBaseURL(ctx context.Context, rawBaseURL string) error {
 }
 
 func isPublicRoutableByokAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		addr.IsInterfaceLocalMulticast() {
-		return false
-	}
-	for _, prefix := range byokBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	return netaddr.IsPublicIP(addr)
 }
 
 func sanitizeByokDisplayURL(raw string) string {

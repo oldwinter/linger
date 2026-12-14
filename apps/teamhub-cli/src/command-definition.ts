@@ -46,6 +46,7 @@ export interface CommandExecutionContext {
   readonly client: TeamHubHttpClient;
   readonly cwd: string;
   readonly stateRoot: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly localPath?: (source: string, relativeTo?: string) => string;
   /** Present for write commands; TeamHub deduplicates the write by it. */
   readonly operationId?: string;

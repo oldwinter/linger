@@ -307,7 +307,9 @@ const webOpen: CommandDefinition = {
     const { webURL } = await import("./web-page.js");
     const url = args.positionals[0]!.trim();
     if (!webURL(url))
-      usage("Provide an absolute http or https URL of at most 2048 bytes.");
+      usage(
+        "Provide an absolute public http or https URL of at most 2048 bytes (without credentials, loopback, private, reserved, or metadata hosts).",
+      );
     const backend = choice(
       option(args, "--backend"),
       openBackends,

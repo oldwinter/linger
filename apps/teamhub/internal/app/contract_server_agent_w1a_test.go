@@ -400,10 +400,30 @@ func TestW1AModelsByokSSRFAndNoPlaintextAPIKey(t *testing.T) {
 		"https://ollama.local/v1",
 		"https://metadata.google.internal",
 		"https://rebind.evil.test/v1",
+		"https://[64:ff9b::169.254.169.254]/v1",
+		"https://[64:ff9b:1::a9fe:a9fe]/v1",
+		"https://[2002:a9fe:a9fe::1]/v1",
+		"https://[fec0::1]/v1",
+		"https://[2001::1]/v1",
+		"https://[64:ff9b::7f00:1%25en0]/v1",
+		"https://[::1%25lo0]/v1",
 	}
 	for _, raw := range blockedURLs {
 		if err := validateByokProbeBaseURL(context.Background(), raw); err == nil {
 			t.Errorf("expected SSRF block for %q", raw)
+		}
+	}
+	for _, rawAddr := range []string{
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::a9fe:a9fe",
+		"2002:a9fe:a9fe::1",
+		"fec0::1",
+		"2001::1",
+		"64:ff9b::7f00:1%en0",
+		"1.1.1.1%en0",
+	} {
+		if addr, err := netip.ParseAddr(rawAddr); err == nil && isPublicRoutableByokAddr(addr) {
+			t.Errorf("isPublicRoutableByokAddr(%q) = true, want false", rawAddr)
 		}
 	}
 	if err := validateByokProbeBaseURL(context.Background(), "https://api.openai.com/v1"); err != nil {

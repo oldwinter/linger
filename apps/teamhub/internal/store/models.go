@@ -1661,6 +1661,13 @@ type HerdrCoreTerminalAlert struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
+type HiddenMeeting struct {
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CaptureSessionID string             `json:"capture_session_id"`
+	HiddenAt         pgtype.Timestamptz `json:"hidden_at"`
+}
+
 type ImChannelBinding struct {
 	ID                string             `json:"id"`
 	TenantID          string             `json:"tenant_id"`
@@ -2078,8 +2085,9 @@ type MemorySourceFinalizedMeeting struct {
 }
 
 type MemorySourceHiddenMeeting struct {
-	TenantID         string `json:"tenant_id"`
-	CaptureSessionID string `json:"capture_session_id"`
+	TenantID         string      `json:"tenant_id"`
+	CaptureSessionID string      `json:"capture_session_id"`
+	OwnerActorID     pgtype.Text `json:"owner_actor_id"`
 }
 
 type MemorySourceMessageAttachment struct {

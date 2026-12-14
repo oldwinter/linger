@@ -163,7 +163,7 @@ func (a *App) hideMeeting(c *gin.Context) {
 	if a.writePersonalWikiError(c, "authorize meeting hide", err) {
 		return
 	}
-	found, err := a.voice.HideMeeting(c.Request.Context(), wiki.TenantID, captureSessionID)
+	found, err := a.voice.HideMeeting(c.Request.Context(), wiki.TenantID, wiki.OwnerActorID, captureSessionID)
 	if err != nil {
 		a.internalError(c, "hide meeting", err)
 		return

@@ -913,3 +913,32 @@ func TestSSRFBlocksZonedIPv6LoopbackLinkLocalAndIMDS(t *testing.T) {
 		t.Fatalf("NewSafeHTTPClient zoned loopback err=%v, want ErrSSRFBlocked", err)
 	}
 }
+
+func TestSSRFIPv6SpecialPrefixParity(t *testing.T) {
+	t.Parallel()
+
+	vectors := []struct {
+		name   string
+		rawURL string
+		addr   string
+	}{
+		{"nat64_well_known_imds", "https://[64:ff9b::169.254.169.254]/", "64:ff9b::169.254.169.254"},
+		{"nat64_local_use", "https://[64:ff9b:1::7f00:1]/", "64:ff9b:1::7f00:1"},
+		{"6to4_imds", "https://[2002:a9fe:a9fe::1]/", "2002:a9fe:a9fe::1"},
+		{"site_local", "https://[fec0::1]/", "fec0::1"},
+		{"teredo", "https://[2001::1]/", "2001::1"},
+		{"zoned_nat64", "https://[64:ff9b::7f00:1%25en0]/", "64:ff9b::7f00:1%en0"},
+	}
+	for _, allowLAN := range []bool{false, true} {
+		policy := SSRFPolicy{AllowPrivateLANIssuer: allowLAN}
+		for _, tc := range vectors {
+			if _, err := ValidateEndpointURL(tc.rawURL, policy); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateEndpointURL(%s, allowLAN=%v) = %v, want ErrSSRFBlocked", tc.name, allowLAN, err)
+			}
+			ip := netip.MustParseAddr(tc.addr)
+			if err := ValidateIP(ip, policy); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateIP(%s, allowLAN=%v) = %v, want ErrSSRFBlocked", tc.name, allowLAN, err)
+			}
+		}
+	}
+}

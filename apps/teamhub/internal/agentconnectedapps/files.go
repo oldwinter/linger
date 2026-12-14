@@ -14,6 +14,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 type FileUploadInput struct {
@@ -116,12 +117,14 @@ func hasFileUploadInput(value any, depth int) bool {
 	return false
 }
 
-// fileTransferClient sends staged bytes to the provider's upload URL. It never
-// follows a redirect, so the bytes go only where the provider said.
-var fileTransferClient = &http.Client{
+// fileTransferClient sends staged bytes to the provider's upload URL. It
+// enforces connect-time public-only SSRF defenses, ignores implicit proxy env
+// vars, and never follows a redirect, so bytes only go to a public upload host.
+var fileTransferClient = netaddr.NewHTTPClient(netaddr.ClientOptions{
+	Policy:        netaddr.PolicyPublicOnly,
 	Timeout:       3 * time.Minute,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
+})
 
 // StageFile uploads content for a tool's file input and returns the reference
 // that input takes. It is TeamHub's side of the CLI's upload staging, for

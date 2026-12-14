@@ -314,6 +314,9 @@ func isAuditorPermittedPath(path, method string) bool {
 func isTenantAdminMutationPath(path string) bool {
 	trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
 	if !ok {
+		trimmed, ok = strings.CutPrefix(path, "/v1/tenants/")
+	}
+	if !ok {
 		return false
 	}
 	_, rest, ok := strings.Cut(trimmed, "/")
@@ -323,7 +326,8 @@ func isTenantAdminMutationPath(path string) bool {
 	rest = "/" + rest
 	return strings.HasPrefix(rest, "/webhooks") ||
 		strings.HasPrefix(rest, "/system-model-routes") ||
-		strings.HasPrefix(rest, "/mcp-servers")
+		strings.HasPrefix(rest, "/mcp-servers") ||
+		strings.HasPrefix(rest, "/restart-resume-settings")
 }
 
 func enterpriseActorFromContext(c *gin.Context) ent.AuditActor {
