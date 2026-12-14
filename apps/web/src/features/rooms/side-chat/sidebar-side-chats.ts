@@ -51,13 +51,27 @@ export function isSideChatRunning(
  * activity first for deterministic tree rendering.
  */
 export function indexActiveSideChats(
-  items: readonly TeamHubSideChatSummary[],
+  items: readonly TeamHubSideChatSummary[] | null | undefined,
 ): ActiveSideChatIndex {
   const grouped = new Map<string, TeamHubSideChatSummary[]>();
   const parentBySideChatId = new Map<string, string>();
+  if (!Array.isArray(items)) {
+    return {
+      byParentRoomId: grouped,
+      parentBySideChatId,
+    };
+  }
 
   for (const item of items) {
-    if (item.archived_at || item.side_chat_kind === "btw") continue;
+    if (
+      !item ||
+      !item.id ||
+      !item.side_chat_of_room_id ||
+      item.archived_at ||
+      item.side_chat_kind === "btw"
+    ) {
+      continue;
+    }
     parentBySideChatId.set(item.id, item.side_chat_of_room_id);
     const list = grouped.get(item.side_chat_of_room_id);
     if (list) {
@@ -103,8 +117,12 @@ export function summarizeParentSideChats({
   let latestActivityMs = 0;
   let latestActivityIso: string | undefined;
 
-  for (const item of sideChats) {
-    unreadCount += item.unread_message_count;
+  const safeSideChats = Array.isArray(sideChats)
+    ? sideChats.filter((item): item is TeamHubSideChatSummary => Boolean(item))
+    : [];
+
+  for (const item of safeSideChats) {
+    unreadCount += item.unread_message_count ?? 0;
     if (isSideChatRunning(item, runningRoomIds)) hasRunningChild = true;
     if (failedRoomIds.has(item.id)) hasFailedChild = true;
     if (activeRoomId && item.id === activeRoomId) hasActiveChild = true;
@@ -117,7 +135,7 @@ export function summarizeParentSideChats({
   }
 
   return {
-    activeCount: sideChats.length,
+    activeCount: safeSideChats.length,
     hasActiveChild,
     hasFailedChild,
     hasRunningChild,
@@ -168,18 +186,23 @@ export function filterVisibleSideChats({
   runningRoomIds: ReadonlySet<string>;
   sideChats: readonly TeamHubSideChatSummary[];
 }): readonly TeamHubSideChatSummary[] {
+  if (!Array.isArray(sideChats)) {
+    return [];
+  }
   if (sideChats.length === 0 || mode === "all" || mode === "mentions") {
     return sideChats;
   }
   if (mode === "unread") {
     const matching = sideChats.filter(
-      (item) => item.unread_message_count > 0 || item.id === activeRoomId,
+      (item) =>
+        (item?.unread_message_count ?? 0) > 0 || item?.id === activeRoomId,
     );
     return matching.length > 0 ? matching : sideChats;
   }
   const matching = sideChats.filter(
     (item) =>
-      isSideChatRunning(item, runningRoomIds) || item.id === activeRoomId,
+      Boolean(item) &&
+      (isSideChatRunning(item, runningRoomIds) || item.id === activeRoomId),
   );
   return matching.length > 0 ? matching : sideChats;
 }

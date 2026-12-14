@@ -189,8 +189,8 @@ export function BtwSideCabin({
   });
   const activeCabinSummary = useMemo(
     () =>
-      cabinId
-        ? btwCabinsQuery.data?.items.find((item) => item.id === cabinId)
+      cabinId && Array.isArray(btwCabinsQuery.data?.items)
+        ? btwCabinsQuery.data.items.find((item) => item?.id === cabinId)
         : undefined,
     [btwCabinsQuery.data?.items, cabinId],
   );
@@ -544,7 +544,7 @@ export function BtwSideCabin({
     <aside
       aria-label={t(m.regionLabel)}
       className={cn(
-        "fixed inset-0 z-40 flex h-full min-h-0 w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:w-[360px] lg:w-[400px]",
+        "fixed inset-0 z-40 flex h-full min-h-0 w-full max-w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:w-[360px] lg:w-[400px]",
         overlay
           ? "md:absolute md:inset-y-0 md:left-auto md:right-0 md:z-30 md:shadow-xl"
           : "md:static md:inset-auto md:z-auto md:shrink-0",
@@ -667,7 +667,10 @@ export function BtwSideCabin({
               const isHuman = message.author?.kind === "human";
               const authorName = isHuman
                 ? t(m.youAuthor)
-                : (message.author?.display_name ?? t(m.targetAgentFallback));
+                : typeof message.author?.display_name === "string" &&
+                    message.author.display_name
+                  ? message.author.display_name
+                  : t(m.targetAgentFallback);
               return (
                 <li
                   className={cn(

@@ -1,9 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useEffect, useRef } from "react";
 import { createMemoryRouter, Outlet } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import {
@@ -23,6 +30,7 @@ import {
 } from "../room-queries";
 import { RoomSurface } from "../room-surface";
 import "../task-sidebar/room-task-sidebar";
+import { shouldOverlayBtwCabin } from "./use-room-btw-cabin";
 
 vi.mock("@/features/teamhub/event-transport", async (importOriginal) => {
   const actual =
@@ -33,10 +41,26 @@ vi.mock("@/features/teamhub/event-transport", async (importOriginal) => {
   };
 });
 
-describe("RoomSurface /btw Side Cabin coordination (#938)", () => {
+describe("RoomSurface /btw Side Cabin coordination (#938, #1193)", () => {
+  const originalInnerWidth = window.innerWidth;
+
+  function setViewportWidth(width: number) {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: width,
+      writable: true,
+    });
+  }
+
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
+    setViewportWidth(1440);
+  });
+
+  afterEach(() => {
+    cleanup();
+    setViewportWidth(originalInnerWidth);
   });
 
   it("yields the right PanelSidebar when room width is tight and restores composer focus on Escape", async () => {
@@ -156,5 +180,229 @@ describe("RoomSurface /btw Side Cabin coordination (#938)", () => {
       expect(screen.queryByTestId("btw-side-cabin")).toBeNull(),
     );
     expect(await screen.findByTestId("agent-task-sidebar-panel")).toBeVisible();
+  });
+
+  it("decides /btw overlay vs inline cleanly across the 1120px breakpoint and tight layout widths (#1193)", () => {
+    expect(shouldOverlayBtwCabin({ viewportWidth: 768 })).toBe(true);
+    expect(shouldOverlayBtwCabin({ viewportWidth: 900 })).toBe(true);
+    expect(shouldOverlayBtwCabin({ viewportWidth: 1024 })).toBe(true);
+    expect(shouldOverlayBtwCabin({ viewportWidth: 1119 })).toBe(true);
+
+    expect(shouldOverlayBtwCabin({ viewportWidth: 1120 })).toBe(false);
+    expect(shouldOverlayBtwCabin({ viewportWidth: 1440 })).toBe(false);
+    expect(
+      shouldOverlayBtwCabin({ layoutWidth: 880, viewportWidth: 1120 }),
+    ).toBe(false);
+    expect(
+      shouldOverlayBtwCabin({ layoutWidth: 760, viewportWidth: 1280 }),
+    ).toBe(true);
+  });
+
+  it.each([
+    { expectedOverlay: true, layoutWidth: 447, viewportWidth: 900 },
+    { expectedOverlay: true, layoutWidth: 571, viewportWidth: 1024 },
+    { expectedOverlay: true, layoutWidth: 666, viewportWidth: 1119 },
+    { expectedOverlay: false, layoutWidth: 1056, viewportWidth: 1120 },
+    { expectedOverlay: false, layoutWidth: 1080, viewportWidth: 1440 },
+  ])(
+    "renders /btw Side Cabin with overlay=$expectedOverlay at viewportWidth=$viewportWidth when right PanelSidebar is closed (#1193)",
+    async ({ expectedOverlay, layoutWidth, viewportWidth }) => {
+      setViewportWidth(viewportWidth);
+      const runtime = createTestTeamHubRuntime();
+      acceptRoomMessages(runtime);
+      acceptTenantAgentUpdates(runtime);
+
+      function OpenBtwProbe() {
+        const { openBtwCabin } = useRoomOutletContext();
+        return (
+          <button
+            onClick={() => openBtwCabin?.({ initialPrompt: "quick check" })}
+            type="button"
+          >
+            Open btw
+          </button>
+        );
+      }
+
+      const tenantId = "tenant-northstar";
+      const roomId = "room-dm-codex";
+      const router = createMemoryRouter(
+        [
+          {
+            element: <Outlet context={{ openRoomSearch: () => {} }} />,
+            path: "/t/:tenantId",
+            children: [
+              {
+                element: <RoomSurface />,
+                path: "rooms/:roomId",
+                children: [{ element: <OpenBtwProbe />, path: "chat" }],
+              },
+            ],
+          },
+        ],
+        { initialEntries: [`/t/${tenantId}/rooms/${roomId}/chat`] },
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      await Promise.all([
+        queryClient.ensureQueryData(
+          roomQueryOptions(runtime.client, tenantId, roomId),
+        ),
+        queryClient.ensureQueryData(
+          roomMembersQueryOptions(runtime.client, tenantId, roomId),
+        ),
+        queryClient.ensureInfiniteQueryData(
+          roomMessagesInfiniteQueryOptions(runtime.client, tenantId, roomId),
+        ),
+        queryClient.ensureQueryData(
+          teamHubIdentityQueryOptions(runtime.client),
+        ),
+      ]);
+      void queryClient.prefetchQuery(
+        tenantActorsQueryOptions(runtime.client, tenantId),
+      );
+      void queryClient.prefetchQuery(
+        roomDocumentsQueryOptions(runtime.client, tenantId, roomId),
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const openButton = await screen.findByRole("button", {
+        name: "Open btw",
+      });
+      const layoutEl = document.querySelector<HTMLElement>(".app-room-layout");
+      expect(layoutEl).not.toBeNull();
+      Object.defineProperty(layoutEl!, "clientWidth", {
+        configurable: true,
+        value: layoutWidth,
+      });
+
+      fireEvent.click(openButton);
+      const cabin = await screen.findByTestId("btw-side-cabin");
+      if (expectedOverlay) {
+        expect(cabin).toHaveAttribute("data-overlay", "true");
+        expect(cabin).toHaveClass("md:absolute", "md:right-0", "md:z-30");
+      } else {
+        expect(cabin).not.toHaveAttribute("data-overlay");
+        expect(cabin).toHaveClass("md:static");
+      }
+    },
+  );
+
+  it("switches an open /btw Side Cabin between inline and overlay when the window resizes across 1120px (#1193)", async () => {
+    setViewportWidth(1440);
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMessages(runtime);
+    acceptTenantAgentUpdates(runtime);
+
+    function OpenBtwProbe() {
+      const { openBtwCabin } = useRoomOutletContext();
+      return (
+        <button
+          onClick={() => openBtwCabin?.({ initialPrompt: "resize check" })}
+          type="button"
+        >
+          Open btw
+        </button>
+      );
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-dm-codex";
+    const router = createMemoryRouter(
+      [
+        {
+          element: <Outlet context={{ openRoomSearch: () => {} }} />,
+          path: "/t/:tenantId",
+          children: [
+            {
+              element: <RoomSurface />,
+              path: "rooms/:roomId",
+              children: [{ element: <OpenBtwProbe />, path: "chat" }],
+            },
+          ],
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/rooms/${roomId}/chat`] },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await Promise.all([
+      queryClient.ensureQueryData(
+        roomQueryOptions(runtime.client, tenantId, roomId),
+      ),
+      queryClient.ensureQueryData(
+        roomMembersQueryOptions(runtime.client, tenantId, roomId),
+      ),
+      queryClient.ensureInfiniteQueryData(
+        roomMessagesInfiniteQueryOptions(runtime.client, tenantId, roomId),
+      ),
+      queryClient.ensureQueryData(teamHubIdentityQueryOptions(runtime.client)),
+    ]);
+    void queryClient.prefetchQuery(
+      tenantActorsQueryOptions(runtime.client, tenantId),
+    );
+    void queryClient.prefetchQuery(
+      roomDocumentsQueryOptions(runtime.client, tenantId, roomId),
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const openButton = await screen.findByRole("button", { name: "Open btw" });
+    const layoutEl = document.querySelector<HTMLElement>(".app-room-layout");
+    expect(layoutEl).not.toBeNull();
+    Object.defineProperty(layoutEl!, "clientWidth", {
+      configurable: true,
+      value: 1080,
+    });
+
+    fireEvent.click(openButton);
+    const cabin = await screen.findByTestId("btw-side-cabin");
+    expect(cabin).not.toHaveAttribute("data-overlay");
+
+    act(() => {
+      setViewportWidth(1024);
+      Object.defineProperty(layoutEl!, "clientWidth", {
+        configurable: true,
+        value: 571,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("btw-side-cabin")).toHaveAttribute(
+        "data-overlay",
+        "true",
+      );
+    });
+
+    act(() => {
+      setViewportWidth(1440);
+      Object.defineProperty(layoutEl!, "clientWidth", {
+        configurable: true,
+        value: 1080,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("btw-side-cabin")).not.toHaveAttribute(
+        "data-overlay",
+      );
+    });
   });
 });

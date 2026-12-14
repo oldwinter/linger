@@ -152,11 +152,17 @@ interface HydratedBriefingContext {
 
 function countsFromInput(input: BriefingInput): BriefingContextCounts {
   return {
-    awayRecap: input.awayRecap.length,
-    calendarEvents: input.calendarEvents.length,
-    meetingFollowUps: input.meetingFollowUps.length,
-    pocketNotes: input.pocketNotes.length,
-    highlights: input.highlights.length,
+    awayRecap: Array.isArray(input.awayRecap) ? input.awayRecap.length : 0,
+    calendarEvents: Array.isArray(input.calendarEvents)
+      ? input.calendarEvents.length
+      : 0,
+    meetingFollowUps: Array.isArray(input.meetingFollowUps)
+      ? input.meetingFollowUps.length
+      : 0,
+    pocketNotes: Array.isArray(input.pocketNotes)
+      ? input.pocketNotes.length
+      : 0,
+    highlights: Array.isArray(input.highlights) ? input.highlights.length : 0,
   };
 }
 
@@ -199,8 +205,15 @@ function mapServerBriefingContext(
         ...(typeof event.location === "string" && event.location
           ? { location: event.location }
           : {}),
-        ...(Array.isArray(event.attendees) && event.attendees.length > 0
-          ? { attendees: event.attendees }
+        ...(Array.isArray(event.attendees)
+          ? (() => {
+              const safeAttendees = event.attendees.filter(
+                (attendee): attendee is string => typeof attendee === "string",
+              );
+              return safeAttendees.length > 0
+                ? { attendees: safeAttendees }
+                : {};
+            })()
           : {}),
         ...(typeof event.notes === "string" && event.notes
           ? { notes: event.notes }
@@ -287,12 +300,16 @@ function mapPocketNotesFallback(
           typeof item?.text === "string" && item.text.trim().length > 0,
       )
       .slice(0, 5)
-      .map((item) => ({
-        id: item.date,
-        title: item.date,
-        content: item.text.trim(),
-        createdAt: item.updated_at,
-      })),
+      .map((item) => {
+        const safeDate = typeof item.date === "string" ? item.date : "";
+        return {
+          ...(safeDate ? { id: safeDate, title: safeDate } : {}),
+          content: item.text.trim(),
+          ...(typeof item.updated_at === "string" && item.updated_at
+            ? { createdAt: item.updated_at }
+            : {}),
+        };
+      }),
   };
   return {
     input,
@@ -666,8 +683,8 @@ function VoiceCompanionPageContent({
     readonly pauseBriefing: (briefingId: string) => void;
   }>({
     activeTab: effectiveTab,
-    briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
-    isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
+    briefingId: briefingQuery.data?.briefing?.manifest?.id ?? null,
+    isPlaying: briefingQuery.data?.briefing?.playback?.kind === "playing",
     pauseBriefing: (briefingId) => {
       controlPlayback.mutate({ briefingId, command: { action: "pause" } });
     },
@@ -676,8 +693,8 @@ function VoiceCompanionPageContent({
   useEffect(() => {
     backgroundBriefingRef.current = {
       activeTab: effectiveTab,
-      briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
-      isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
+      briefingId: briefingQuery.data?.briefing?.manifest?.id ?? null,
+      isPlaying: briefingQuery.data?.briefing?.playback?.kind === "playing",
       pauseBriefing: (briefingId) => {
         controlPlayback.mutate({ briefingId, command: { action: "pause" } });
       },
@@ -1015,8 +1032,9 @@ function VoiceCompanionPageContent({
                   onDeleteVoice={handleDeleteVoice}
                   onRegisterVoice={handleRegisterVoice}
                   profiles={
-                    voiceRegistryQuery.data?.profiles ??
-                    EMPTY_VOICE_REGISTRY.profiles
+                    Array.isArray(voiceRegistryQuery.data?.profiles)
+                      ? voiceRegistryQuery.data.profiles
+                      : EMPTY_VOICE_REGISTRY.profiles
                   }
                 />
               )
