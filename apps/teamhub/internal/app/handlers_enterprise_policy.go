@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -257,8 +258,12 @@ func (a *App) buildDaemonPrivacyPolicyPayload(
 	tenantID string,
 	cfg localailab.PrivacyRouterConfig,
 ) map[string]any {
-	effectiveCfg, orgRegexRules, _ := a.mergeEnterprisePrivacyRouterConfig(ctx, tenantID, cfg)
-	return buildPrivacyPolicyControlPayload(effectiveCfg.Policy, orgRegexRules)
+	effectiveCfg, orgRegexRules, enterpriseMeta := a.mergeEnterprisePrivacyRouterConfig(ctx, tenantID, cfg)
+	payload := buildPrivacyPolicyControlPayload(effectiveCfg.Policy, orgRegexRules)
+	if len(enterpriseMeta) > 0 && len(orgRegexRules) == 0 {
+		payload["regex_rules"] = []policy.RegexRule{}
+	}
+	return payload
 }
 
 func buildPrivacyPolicyControlPayload(state localailab.PrivacyPolicyState, orgRegexRules []policy.RegexRule) map[string]any {
@@ -289,9 +294,14 @@ func (a *App) reconcileEnterpriseDaemonAirlockConfig(
 	if rawPolicy, ok := airlock["policy"]; ok && rawPolicy != nil {
 		var livePolicy localailab.PrivacyPolicyState
 		if encoded, err := json.Marshal(rawPolicy); err == nil && json.Unmarshal(encoded, &livePolicy) == nil {
-			if privacyPoliciesDiffer(effectiveCfg.Policy, livePolicy) || len(orgRegexRules) > 0 {
+			liveRegexRules := extractLiveAirlockRegexRules(airlock)
+			regexDiffers := privacyRegexRulesDiffer(orgRegexRules, liveRegexRules)
+			if privacyPoliciesDiffer(effectiveCfg.Policy, livePolicy) || regexDiffers {
 				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
 				syncPayload := buildPrivacyPolicyControlPayload(effectiveCfg.Policy, orgRegexRules)
+				if regexDiffers && len(orgRegexRules) == 0 {
+					syncPayload["regex_rules"] = []policy.RegexRule{}
+				}
 				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_policy", syncPayload)
 				cancel()
 			}
@@ -309,6 +319,100 @@ func (a *App) reconcileEnterpriseDaemonAirlockConfig(
 			}
 		}
 	}
+}
+
+func extractLiveAirlockRegexRules(airlock map[string]any) []policy.RegexRule {
+	if len(airlock) == 0 {
+		return nil
+	}
+	raw := airlock["regex_rules"]
+	if raw == nil {
+		if polMap, ok := airlock["policy"].(map[string]any); ok {
+			raw = polMap["regex_rules"]
+		}
+	}
+	if raw == nil {
+		if orgMap, ok := airlock["org_policy"].(map[string]any); ok {
+			raw = orgMap["regex_rules"]
+		}
+	}
+	if raw == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var rules []policy.RegexRule
+	if err := json.Unmarshal(encoded, &rules); err != nil {
+		return nil
+	}
+	return rules
+}
+
+func canonicalizePrivacyRegexRules(rules []policy.RegexRule) []policy.RegexRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]policy.RegexRule, 0, len(rules))
+	seen := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		if r.Disabled || strings.TrimSpace(r.Pattern) == "" {
+			continue
+		}
+		cat := strings.ToUpper(strings.TrimSpace(r.Category))
+		repl := strings.TrimSpace(r.Replacement)
+		if cat != "" && repl == "[REDACTED:"+cat+"]" {
+			repl = ""
+		}
+		norm := policy.RegexRule{
+			ID:          strings.TrimSpace(r.ID),
+			Name:        strings.TrimSpace(r.Name),
+			Pattern:     r.Pattern,
+			Category:    cat,
+			Replacement: repl,
+			Disabled:    false,
+		}
+		key := "pat:" + norm.Pattern
+		if norm.ID != "" {
+			key = "id:" + norm.ID
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		if out[i].Pattern != out[j].Pattern {
+			return out[i].Pattern < out[j].Pattern
+		}
+		if out[i].Category != out[j].Category {
+			return out[i].Category < out[j].Category
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Replacement < out[j].Replacement
+	})
+	return out
+}
+
+func privacyRegexRulesDiffer(want, got []policy.RegexRule) bool {
+	cw := canonicalizePrivacyRegexRules(want)
+	cg := canonicalizePrivacyRegexRules(got)
+	if len(cw) != len(cg) {
+		return true
+	}
+	for i := range cw {
+		if cw[i] != cg[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func localGlossaryToPolicyEntries(entries []localailab.GlossaryEntry) []policy.GlossaryEntry {

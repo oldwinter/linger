@@ -79,6 +79,9 @@ type LocalAiAuditEvent struct {
 	EntityCounts    map[string]int `json:"entity_counts,omitempty"`
 	BlockedReason   string         `json:"blocked_reason,omitempty"`
 	DecisionChoice  string         `json:"decision_choice,omitempty"`
+	RouteFrom       string         `json:"route_from,omitempty"`
+	RouteTo         string         `json:"route_to,omitempty"`
+	EngineUsed      string         `json:"engine_used,omitempty"`
 }
 
 // LocalAiSessionAudit reports aggregate Privacy Airlock statistics without raw sensitive text.
@@ -111,9 +114,10 @@ const (
 )
 
 type storedAirlockConfig struct {
-	Schema   string                 `json:"schema"`
-	Policy   LocalAiPolicyState     `json:"policy"`
-	Glossary []LocalAiGlossaryEntry `json:"glossary"`
+	Schema     string                 `json:"schema"`
+	Policy     LocalAiPolicyState     `json:"policy"`
+	Glossary   []LocalAiGlossaryEntry `json:"glossary"`
+	RegexRules []privacy.OrgRegexRule `json:"regex_rules,omitempty"`
 }
 
 type approvedDecisionOverride struct {
@@ -141,6 +145,7 @@ type LocalAiController struct {
 	sessionID             string
 	policy                LocalAiPolicyState
 	glossary              []LocalAiGlossaryEntry
+	regexRules            []privacy.OrgRegexRule
 	audit                 LocalAiSessionAudit
 	recentEvents          []LocalAiAuditEvent
 	eventSeq              uint64
@@ -381,17 +386,20 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 		c.glossary = append([]LocalAiGlossaryEntry(nil), stored.Glossary...)
 		c.detector.SetGlossary(toPrivacyGlossaryEntries(c.glossary))
 	}
+	if len(stored.RegexRules) > 0 {
+		if _, err := privacy.CompileOrgRegexRules(stored.RegexRules); err != nil {
+			slog.Warn("privacy_airlock.regex_rules_load_failed", "error", err)
+		} else {
+			c.regexRules = sanitizePolicyRegexRules(stored.RegexRules)
+			_ = c.syncDetectorRegexRulesLocked()
+		}
+	}
 	c.mu.Unlock()
 }
 
-func (c *LocalAiController) persistAirlockConfigSnapshot(stateDir string, policy LocalAiPolicyState, glossary []LocalAiGlossaryEntry) {
+func (c *LocalAiController) persistAirlockConfigSnapshot(stateDir string, payload storedAirlockConfig) {
 	if strings.TrimSpace(stateDir) == "" {
 		return
-	}
-	payload := storedAirlockConfig{
-		Schema:   airlockConfigSchema,
-		Policy:   policy,
-		Glossary: glossary,
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -434,70 +442,7 @@ func (c *LocalAiController) activeSessionID() string {
 // Record implements privacy.AuditSink, updating aggregate metadata and entity
 // category counts atomically without ever storing raw sensitive values.
 func (c *LocalAiController) Record(record privacy.AuditRecord) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.audit.TotalRequests++
-	switch record.Action {
-	case privacy.ActionPseudonymize:
-		c.audit.PseudonymizedCount++
-	case privacy.ActionBlock:
-		c.audit.BlockedCount++
-	case privacy.ActionAllow:
-		c.audit.AllowedCount++
-	}
-	c.audit.TotalMasked += record.TotalEntities
-	c.audit.TotalRehydrated += record.RehydratedCount
-	if c.audit.EntityCounts == nil {
-		c.audit.EntityCounts = map[string]int{}
-	}
-	for cat, count := range record.EntityCounts {
-		if count > 0 {
-			c.audit.EntityCounts[string(cat)] += count
-		}
-	}
-	ts := record.Timestamp
-	if ts.IsZero() {
-		ts = c.now()
-	}
-	tsUTC := ts.UTC().Format(time.RFC3339)
-	c.audit.LastActivity = tsUTC
-
-	if record.TotalEntities > 0 || record.RehydratedCount > 0 || record.Action == privacy.ActionBlock {
-		evID := strings.TrimSpace(record.ID)
-		if evID == "" {
-			c.eventSeq++
-			evID = fmt.Sprintf("airlock-ev-%d-%d", ts.UnixMilli(), c.eventSeq)
-		}
-		var counts map[string]int
-		if len(record.EntityCounts) > 0 {
-			counts = make(map[string]int, len(record.EntityCounts))
-			for cat, count := range record.EntityCounts {
-				if count > 0 {
-					counts[string(cat)] = count
-				}
-			}
-		}
-		ev := LocalAiAuditEvent{
-			ID:              evID,
-			Timestamp:       tsUTC,
-			Action:          string(record.Action),
-			Endpoint:        strings.TrimSpace(record.Endpoint),
-			TotalMasked:     record.TotalEntities,
-			RehydratedCount: record.RehydratedCount,
-			EntityCounts:    counts,
-			BlockedReason:   strings.TrimSpace(record.BlockedReason),
-			DecisionChoice:  string(record.DecisionChoice),
-		}
-		if len(c.recentEvents) >= maxLocalAiRecentEvents {
-			copy(c.recentEvents, c.recentEvents[1:])
-			c.recentEvents[len(c.recentEvents)-1] = ev
-		} else {
-			c.recentEvents = append(c.recentEvents, ev)
-		}
-	}
+	c.recordAudit(record, "", "")
 }
 
 func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionID string, decision privacy.PolicyDecision) privacy.DecisionChoice {
@@ -1333,18 +1278,19 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		return c.airlockStatus(ctx), nil
 	case "update_policy":
 		var patch struct {
-			Mode                   *string  `json:"mode"`
-			BlockCategories        []string `json:"block_categories"`
-			MaxHighRiskBeforeBlock *int     `json:"max_high_risk_before_block"`
-			LocalClassifierEnabled *bool    `json:"local_classifier_enabled"`
-			ClassifierEngine       *string  `json:"classifier_engine"`
+			Mode                   *string                 `json:"mode"`
+			BlockCategories        []string                `json:"block_categories"`
+			MaxHighRiskBeforeBlock *int                    `json:"max_high_risk_before_block"`
+			LocalClassifierEnabled *bool                   `json:"local_classifier_enabled"`
+			ClassifierEngine       *string                 `json:"classifier_engine"`
+			RegexRules             *[]privacy.OrgRegexRule `json:"regex_rules"`
 		}
 		if len(rawPayload) > 0 {
 			if err := json.Unmarshal(rawPayload, &patch); err != nil {
 				return nil, errors.New("invalid update_policy payload")
 			}
 		}
-		return c.updatePolicy(patch.Mode, patch.BlockCategories, patch.MaxHighRiskBeforeBlock, patch.LocalClassifierEnabled, patch.ClassifierEngine)
+		return c.updatePolicyWithRegexRules(patch.Mode, patch.BlockCategories, patch.MaxHighRiskBeforeBlock, patch.LocalClassifierEnabled, patch.ClassifierEngine, patch.RegexRules)
 	case "privacy_compare":
 		var req struct {
 			Text string `json:"text"`
@@ -1535,6 +1481,7 @@ func (c *LocalAiController) airlockStatus(_ context.Context) map[string]any {
 	}
 	policyCopy.ClassifierEngine = string(privacy.NormalizeClassifierEngine(policyCopy.ClassifierEngine, policyCopy.LocalClassifierEnabled))
 	glossaryCopy := append([]LocalAiGlossaryEntry{}, c.glossary...)
+	regexRulesCopy := c.effectiveRegexRulesLocked()
 	auditCopy := c.audit
 	auditCopy.EntityCounts = maps.Clone(c.audit.EntityCounts)
 	if auditCopy.EntityCounts == nil {
@@ -1567,6 +1514,7 @@ func (c *LocalAiController) airlockStatus(_ context.Context) map[string]any {
 	return c.withEnterpriseAirlockStatus(map[string]any{
 		"policy":            policyCopy,
 		"glossary":          glossaryCopy,
+		"regex_rules":       regexRulesCopy,
 		"session_audit":     auditCopy,
 		"pending_decisions": decisions,
 		"recent_events":     recentCopy,
@@ -1580,6 +1528,17 @@ func (c *LocalAiController) updatePolicy(
 	maxHigh *int,
 	localClassifier *bool,
 	classifierEngine *string,
+) (map[string]any, error) {
+	return c.updatePolicyWithRegexRules(mode, blockCats, maxHigh, localClassifier, classifierEngine, nil)
+}
+
+func (c *LocalAiController) updatePolicyWithRegexRules(
+	mode *string,
+	blockCats []string,
+	maxHigh *int,
+	localClassifier *bool,
+	classifierEngine *string,
+	regexRules *[]privacy.OrgRegexRule,
 ) (map[string]any, error) {
 	if mode != nil {
 		trimmedMode := strings.TrimSpace(*mode)
@@ -1598,11 +1557,31 @@ func (c *LocalAiController) updatePolicy(
 		}
 		parsedEngine = engine
 	}
+	var sanitizedRegex []privacy.OrgRegexRule
+	if regexRules != nil {
+		if _, err := privacy.CompileOrgRegexRules(*regexRules); err != nil {
+			return nil, err
+		}
+		sanitizedRegex = sanitizePolicyRegexRules(*regexRules)
+	}
 
 	c.mu.Lock()
 	if err := c.validatePersonalPolicyChangeLocked(mode, blockCats); err != nil {
 		c.mu.Unlock()
 		return nil, err
+	}
+	if regexRules != nil {
+		if err := c.validatePersonalRegexRulesLocked(*regexRules); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		orgRules := c.activeOrgRegexRulesLocked()
+		mergedRegex := mergeDaemonRegexRules(orgRules, sanitizedRegex)
+		if err := c.detector.SetRegexRules(mergedRegex); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.regexRules = stripOrgCoveredRegexRules(orgRules, sanitizedRegex)
 	}
 	if mode != nil {
 		c.policy.Mode = strings.TrimSpace(*mode)
@@ -1627,22 +1606,18 @@ func (c *LocalAiController) updatePolicy(
 	c.policyEngine.UpdateConfig(toPrivacyPolicyConfig(c.policy))
 	c.syncClassifierLocked()
 	onChange := c.onAirlockPolicyChange
-	stateDir := c.stateDir
-	policySnap := c.policy
-	if c.policy.BlockCategories != nil {
-		policySnap.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
-	}
-	glossarySnap := append([]LocalAiGlossaryEntry{}, c.glossary...)
+	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	resp := map[string]any{
 		"mode":                       c.policy.Mode,
 		"block_categories":           append([]string(nil), c.policy.BlockCategories...),
 		"max_high_risk_before_block": c.policy.MaxHighRiskBeforeBlock,
 		"local_classifier_enabled":   c.policy.LocalClassifierEnabled,
 		"classifier_engine":          c.policy.ClassifierEngine,
+		"regex_rules":                c.effectiveRegexRulesLocked(),
 	}
 	c.mu.Unlock()
 
-	c.persistAirlockConfigSnapshot(stateDir, policySnap, glossarySnap)
+	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
 	if onChange != nil {
 		go onChange()
 	}
@@ -1657,17 +1632,12 @@ func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) map[s
 		c.glossary = append([]LocalAiGlossaryEntry(nil), entries...)
 	}
 	c.detector.SetGlossary(toPrivacyGlossaryEntries(c.glossary))
-	stateDir := c.stateDir
-	policySnap := c.policy
-	if c.policy.BlockCategories != nil {
-		policySnap.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
-	}
-	glossarySnap := append([]LocalAiGlossaryEntry{}, c.glossary...)
+	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	c.mu.Unlock()
 
-	c.persistAirlockConfigSnapshot(stateDir, policySnap, glossarySnap)
+	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
 	return map[string]any{
-		"entries": glossarySnap,
+		"entries": storedSnap.Glossary,
 	}
 }
 
