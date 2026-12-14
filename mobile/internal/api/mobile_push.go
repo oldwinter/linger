@@ -30,28 +30,29 @@ type PushPreferences struct {
 	WhenActive bool `json:"when_active"`
 }
 
-// RequestPushGrant exchanges a device push token (ExpoPushToken[...]) and
-// 32-char lowercase hex hostID with the Push Service for a sealed push grant.
-func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, expoToken, hostID, language string) (PushGrantResponse, error) {
-	base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+// ValidatePushServiceURL validates a Push Service base URL against the endpoint
+// security policy. Empty input is allowed (meaning DefaultPushServiceURL).
+// Plain HTTP is rejected unless allowLoopbackHTTP is true and the host is loopback.
+func ValidatePushServiceURL(rawURL string, allowLoopbackHTTP bool) error {
+	if err := checkURLControlChars(rawURL, false); err != nil {
+		return err
+	}
+	base := strings.TrimRight(strings.Trim(rawURL, " "), "/")
+	if base == "" {
+		return nil
+	}
+	return validateEndpointPolicy(base, allowLoopbackHTTP && isLoopbackServiceURL(base))
+}
+
+func postPushGrant(ctx context.Context, httpClient *http.Client, serviceURL string, body map[string]string) (PushGrantResponse, error) {
+	if err := ValidatePushServiceURL(serviceURL, httpClient != nil); err != nil {
+		return PushGrantResponse{}, err
+	}
+	base := strings.TrimRight(strings.Trim(serviceURL, " "), "/")
 	if base == "" {
 		base = DefaultPushServiceURL
 	}
-	allowLoopbackHTTP := httpClient != nil && isLoopbackServiceURL(base)
-	if err := validateEndpointPolicy(base, allowLoopbackHTTP); err != nil {
-		return PushGrantResponse{}, err
-	}
-	if strings.TrimSpace(expoToken) == "" {
-		return PushGrantResponse{}, errors.New("api: push token is required")
-	}
-	if strings.TrimSpace(hostID) == "" {
-		return PushGrantResponse{}, errors.New("api: host ID is required for push grant")
-	}
-	payload, err := json.Marshal(map[string]string{
-		"expo_token": strings.TrimSpace(expoToken),
-		"host_id":    strings.TrimSpace(hostID),
-		"language":   strings.TrimSpace(language),
-	})
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return PushGrantResponse{}, err
 	}
@@ -100,6 +101,48 @@ func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, 
 		return PushGrantResponse{}, errors.New("api: push service returned empty grant")
 	}
 	return out, nil
+}
+
+// RequestPushGrant exchanges a device push token (ExpoPushToken[...]) and
+// 32-char lowercase hex hostID with the Push Service for a sealed push grant.
+func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, expoToken, hostID, language string) (PushGrantResponse, error) {
+	if err := ValidatePushServiceURL(serviceURL, httpClient != nil); err != nil {
+		return PushGrantResponse{}, err
+	}
+	if strings.TrimSpace(expoToken) == "" {
+		return PushGrantResponse{}, errors.New("api: push token is required")
+	}
+	if strings.TrimSpace(hostID) == "" {
+		return PushGrantResponse{}, errors.New("api: host ID is required for push grant")
+	}
+	return postPushGrant(ctx, httpClient, serviceURL, map[string]string{
+		"expo_token": strings.TrimSpace(expoToken),
+		"host_id":    strings.TrimSpace(hostID),
+		"language":   strings.TrimSpace(language),
+	})
+}
+
+// RequestDirectPushGrant exchanges a native canonical APNs (`apns:<hex>`) or
+// FCM (`fcm:<token>`) device push token and hostID with the Push Service for a
+// sealed push grant while enforcing HTTPS, no redirects, and bounded reads.
+func RequestDirectPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, canonicalToken, platform, hostID, language string) (PushGrantResponse, error) {
+	if err := ValidatePushServiceURL(serviceURL, httpClient != nil); err != nil {
+		return PushGrantResponse{}, err
+	}
+	tok := strings.TrimSpace(canonicalToken)
+	plat := strings.TrimSpace(platform)
+	if tok == "" || plat == "" {
+		return PushGrantResponse{}, errors.New("api: canonical push token and platform are required")
+	}
+	if strings.TrimSpace(hostID) == "" {
+		return PushGrantResponse{}, errors.New("api: host ID is required for push grant")
+	}
+	return postPushGrant(ctx, httpClient, serviceURL, map[string]string{
+		"token":    tok,
+		"platform": plat,
+		"host_id":  strings.TrimSpace(hostID),
+		"language": strings.TrimSpace(language),
+	})
 }
 
 func isLoopbackServiceURL(rawURL string) bool {

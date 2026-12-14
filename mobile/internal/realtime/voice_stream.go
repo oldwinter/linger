@@ -96,6 +96,13 @@ func (s *VoiceSessionStream) RunOnce(ctx context.Context) error {
 				s.callbacks.OnSessionExpired("SESSION_EXPIRED", "voice session expired")
 			}
 			return false
+		case "", "error":
+			if code, msg, ok := parseStructuredSessionExpired(frame.Data); ok {
+				if s.callbacks.OnSessionExpired != nil {
+					s.callbacks.OnSessionExpired(code, msg)
+				}
+				return false
+			}
 		}
 		return true
 	})

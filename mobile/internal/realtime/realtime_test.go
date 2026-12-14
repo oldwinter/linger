@@ -3,8 +3,10 @@ package realtime_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -357,5 +359,250 @@ func TestStreamManagerResetsBackoffAfterHealthySession(t *testing.T) {
 	gapAfterHealthy := timestamps[5].Sub(timestamps[4])
 	if gapAfterHealthy > 500*time.Millisecond {
 		t.Fatalf("expected backoff reset after healthy session (<500ms), got %v (latched near MaxBackoff)", gapAfterHealthy)
+	}
+}
+
+func TestReadSSEEnforcesCumulativeEventByteLimit(t *testing.T) {
+	// 1. Multi-line event exceeding MaxSSEEventBytes (e.g., 10 MiB across 1 MiB lines)
+	// must fail closed with ErrSSEEventTooLarge without invoking onEvent.
+	line1MiB := strings.Repeat("x", 1<<20)
+	var oversized strings.Builder
+	oversized.WriteString("event: room.event\n")
+	for i := 0; i < 10; i++ {
+		oversized.WriteString("data: ")
+		oversized.WriteString(line1MiB)
+		oversized.WriteByte('\n')
+	}
+	oversized.WriteByte('\n')
+
+	delivered := 0
+	err := realtime.ReadSSE(strings.NewReader(oversized.String()), func(realtime.SSEEvent) bool {
+		delivered++
+		return true
+	})
+	if !errors.Is(err, realtime.ErrSSEEventTooLarge) {
+		t.Fatalf("ReadSSE(10MiB multi-line) err=%v, want ErrSSEEventTooLarge", err)
+	}
+	if delivered != 0 {
+		t.Fatalf("expected 0 delivered events for oversized frame, got %d", delivered)
+	}
+
+	// 2. Exact MaxSSEEventBytes across multiple data lines (counting joining newlines) succeeds.
+	// 4 lines: 3 * (1<<20) + 3 newlines + (1<<20 - 3) = 4<<20 bytes exactly.
+	var exact strings.Builder
+	exact.WriteString("event: custom\n")
+	for i := 0; i < 3; i++ {
+		exact.WriteString("data: ")
+		exact.WriteString(line1MiB)
+		exact.WriteByte('\n')
+	}
+	exact.WriteString("data: ")
+	exact.WriteString(strings.Repeat("y", (1<<20)-3))
+	exact.WriteString("\n\n")
+
+	var gotExact []realtime.SSEEvent
+	if err := realtime.ReadSSE(strings.NewReader(exact.String()), func(ev realtime.SSEEvent) bool {
+		gotExact = append(gotExact, ev)
+		return true
+	}); err != nil {
+		t.Fatalf("ReadSSE(exact limit) failed: %v", err)
+	}
+	if len(gotExact) != 1 || len(gotExact[0].Data) != realtime.MaxSSEEventBytes {
+		t.Fatalf("exact boundary frame mismatch: count=%d len=%d", len(gotExact), len(gotExact[0].Data))
+	}
+
+	// 3. One extra byte pushed over by joining newline fails closed.
+	var exactPlusOne strings.Builder
+	exactPlusOne.WriteString("event: custom\n")
+	for i := 0; i < 3; i++ {
+		exactPlusOne.WriteString("data: ")
+		exactPlusOne.WriteString(line1MiB)
+		exactPlusOne.WriteByte('\n')
+	}
+	exactPlusOne.WriteString("data: ")
+	exactPlusOne.WriteString(strings.Repeat("y", (1<<20)-2))
+	exactPlusOne.WriteString("\n\n")
+
+	if err := realtime.ReadSSE(strings.NewReader(exactPlusOne.String()), func(realtime.SSEEvent) bool {
+		return true
+	}); !errors.Is(err, realtime.ErrSSEEventTooLarge) {
+		t.Fatalf("ReadSSE(limit+1) err=%v, want ErrSSEEventTooLarge", err)
+	}
+
+	// 4. Separate events each under the limit (combined stream > MaxSSEEventBytes) all succeed,
+	// and empty multi-line data preserves newline semantics.
+	var multi strings.Builder
+	for i := 0; i < 5; i++ {
+		multi.WriteString("event: ping\ndata: ")
+		multi.WriteString(line1MiB)
+		multi.WriteString("\n\n")
+	}
+	multi.WriteString("data:\ndata:\n\n")
+	var gotMulti []realtime.SSEEvent
+	if err := realtime.ReadSSE(strings.NewReader(multi.String()), func(ev realtime.SSEEvent) bool {
+		gotMulti = append(gotMulti, ev)
+		return true
+	}); err != nil {
+		t.Fatalf("ReadSSE(multiple under-limit frames) failed: %v", err)
+	}
+	if len(gotMulti) != 6 || gotMulti[5].Data != "\n" {
+		t.Fatalf("unexpected multi-frame parse: count=%d last=%q", len(gotMulti), gotMulti[len(gotMulti)-1].Data)
+	}
+}
+
+func TestStreamManagerSessionExpiredExactMatchingAndOversizedRecovery(t *testing.T) {
+	// Part A: Unknown events or non-expired error/unnamed payloads mentioning
+	// "SESSION_EXPIRED" must NOT permanently terminate the stream.
+	var reqCount atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		if n == 1 {
+			// Unknown events with literal substring or even code field must not kill the session.
+			_, _ = w.Write([]byte(
+				"event: audit.notice\n" +
+					`data: {"summary":"Investigated SESSION_EXPIRED incident"}` + "\n\n" +
+					"event: future.status\n" +
+					`data: {"code":"SESSION_EXPIRED","detail":"unrelated custom event"}` + "\n\n" +
+					"event: error\n" +
+					`data: {"code":"RATE_LIMITED","message":"saw SESSION_EXPIRED in user text"}` + "\n\n" +
+					`data: {"message":"plain unnamed frame quoting SESSION_EXPIRED"}` + "\n\n" +
+					"data: SESSION_EXPIRED\n\n" +
+					"event: resource.invalidated\n" +
+					`data: {"tenant_id":"ten_1","resource":"room","id":"rm_after_noise"}` + "\n\n",
+			))
+			if fl != nil {
+				fl.Flush()
+			}
+			// Now trigger an oversized frame (>4 MiB) to verify StreamManager recovers by reconnecting.
+			chunk := strings.Repeat("z", 1<<20)
+			_, _ = w.Write([]byte("event: room.event\n"))
+			for i := 0; i < 5; i++ {
+				_, _ = w.Write([]byte("data: " + chunk + "\n"))
+			}
+			_, _ = w.Write([]byte("\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			return
+		}
+		// Second connection succeeds and delivers another invalidation to prove recovery.
+		_, _ = w.Write([]byte(
+			"event: resource.invalidated\n" +
+				`data: {"tenant_id":"ten_1","resource":"room","id":"rm_after_oversized"}` + "\n\n",
+		))
+		if fl != nil {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var expired atomic.Int32
+	invCh := make(chan string, 4)
+	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
+		OnInvalidated: func(inv realtime.ResourceInvalidation) {
+			invCh <- inv.ID
+		},
+		OnSessionExpired: func(_, _ string) {
+			expired.Add(1)
+		},
+	}, realtime.StreamOptions{
+		BaseBackoff: 50 * time.Millisecond,
+		MaxBackoff:  100 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mgr.Run(ctx) }()
+
+	gotIDs := make([]string, 0, 2)
+	for len(gotIDs) < 2 {
+		select {
+		case id := <-invCh:
+			gotIDs = append(gotIDs, id)
+		case <-time.After(4 * time.Second):
+			t.Fatalf("timed out waiting for invalidations after noise + oversized recovery (got=%v expired=%d state=%s)", gotIDs, expired.Load(), mgr.State())
+		}
+	}
+	if gotIDs[0] != "rm_after_noise" || gotIDs[1] != "rm_after_oversized" {
+		t.Fatalf("unexpected invalidation sequence: %v", gotIDs)
+	}
+	if expired.Load() != 0 || mgr.State() == realtime.StateExpired {
+		t.Fatalf("false positive SESSION_EXPIRED triggered: count=%d state=%s", expired.Load(), mgr.State())
+	}
+	cancel()
+	<-done
+
+	// Part B: Structured SESSION_EXPIRED on unnamed ("") or "error" events (flat or nested)
+	// MUST still expire the session cleanly.
+	structuredCases := []struct {
+		name  string
+		frame string
+	}{
+		{
+			name:  "error_event_flat",
+			frame: "event: error\n" + `data: {"code":"SESSION_EXPIRED","message":"revoked"}` + "\n\n",
+		},
+		{
+			name:  "error_event_nested",
+			frame: "event: error\n" + `data: {"error":{"code":"SESSION_EXPIRED","message":"nested revoked"}}` + "\n\n",
+		},
+		{
+			name:  "unnamed_event_flat",
+			frame: `data: {"code":"SESSION_EXPIRED","message":"unnamed revoked"}` + "\n\n",
+		},
+		{
+			name:  "unnamed_event_nested",
+			frame: `data: {"error":{"code":"SESSION_EXPIRED","message":"unnamed nested"}}` + "\n\n",
+		},
+	}
+	for _, tc := range structuredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.frame))
+			}))
+			defer srv.Close()
+
+			c, err := api.NewClient(api.ClientConfig{
+				BaseURL:        srv.URL,
+				Mode:           api.AuthModeCompanion,
+				Token:          "tok",
+				AllowPlainHTTP: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotCode string
+			m := realtime.NewStreamManager(c, realtime.StreamCallbacks{
+				OnSessionExpired: func(code, _ string) {
+					gotCode = code
+				},
+			}, realtime.StreamOptions{BaseBackoff: 50 * time.Millisecond})
+
+			runCtx, runCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer runCancel()
+			if err := m.Run(runCtx); err == nil {
+				t.Fatalf("%s: expected session expired error, got nil", tc.name)
+			}
+			if m.State() != realtime.StateExpired || gotCode != "SESSION_EXPIRED" {
+				t.Fatalf("%s: got state=%s code=%q, want expired/SESSION_EXPIRED", tc.name, m.State(), gotCode)
+			}
+		})
 	}
 }

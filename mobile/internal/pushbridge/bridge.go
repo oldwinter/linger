@@ -5,17 +5,14 @@
 package pushbridge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -420,14 +417,10 @@ func NewManager(opts Options) *Manager {
 	if prov == nil {
 		prov = defaultProvider()
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
-	}
 	m := &Manager{
 		cfg:            opts.ConfigStore,
 		provider:       prov,
-		httpClient:     httpClient,
+		httpClient:     opts.HTTPClient,
 		exchanger:      opts.Exchanger,
 		handoffTracker: NewHandoffProgressTracker(opts.AndroidProgressNotifier, nil),
 		supported:      true,
@@ -802,7 +795,7 @@ func (m *Manager) recordError(serviceURL string, enabled bool, err error) Status
 	m.status.GrantActive = false
 	m.status.ServiceURL = serviceURL
 	if err != nil {
-		m.status.LastError = err.Error()
+		m.status.LastError = api.RedactSensitiveErrorText(err.Error())
 		m.status.LastErrorCode = extractPushErrorCode(err)
 	} else {
 		m.status.LastError = ""
@@ -862,65 +855,29 @@ func requestExpoPushGrant(ctx context.Context, httpClient *http.Client, serviceU
 }
 
 func requestDirectPushGrant(ctx context.Context, httpClient *http.Client, serviceURL string, tok CanonicalToken, hostID, language string) (api.PushGrantResponse, error) {
-	base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
-	if base == "" {
-		base = api.DefaultPushServiceURL
-	}
 	if tok.Canonical == "" || tok.Platform == "" {
 		return api.PushGrantResponse{}, ErrInvalidToken
 	}
 	if strings.TrimSpace(hostID) == "" {
 		return api.PushGrantResponse{}, ErrMissingHostID
 	}
-	payload, err := json.Marshal(map[string]string{
-		"token":    tok.Canonical,
-		"platform": tok.Platform,
-		"host_id":  strings.TrimSpace(hostID),
-		"language": strings.TrimSpace(language),
-	})
+	resp, err := api.RequestDirectPushGrant(ctx, httpClient, serviceURL, tok.Canonical, tok.Platform, hostID, language)
 	if err != nil {
-		return api.PushGrantResponse{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/push/grants", bytes.NewReader(payload))
-	if err != nil {
-		return api.PushGrantResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", api.UserAgent)
-
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return api.PushGrantResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return api.PushGrantResponse{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		apiErr := parsePushServiceError(resp.StatusCode, raw)
-		if resp.StatusCode == http.StatusServiceUnavailable &&
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusServiceUnavailable &&
 			strings.EqualFold(strings.TrimSpace(apiErr.Code), ErrCodeBackendNotConfigured) {
+			base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+			if base == "" {
+				base = api.DefaultPushServiceURL
+			}
 			return api.PushGrantResponse{}, &BackendNotConfiguredError{
 				Kind:       tok.Kind,
 				ServiceURL: base,
 			}
 		}
-		return api.PushGrantResponse{}, apiErr
+		return api.PushGrantResponse{}, err
 	}
-	var out api.PushGrantResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return api.PushGrantResponse{}, fmt.Errorf("pushbridge: decode push grant response: %w", err)
-	}
-	if strings.TrimSpace(out.Grant) == "" {
-		return api.PushGrantResponse{}, errors.New("pushbridge: push service returned empty grant")
-	}
-	return out, nil
+	return resp, nil
 }
 
 func parsePushServiceError(statusCode int, raw []byte) *api.APIError {
@@ -929,9 +886,10 @@ func parsePushServiceError(statusCode int, raw []byte) *api.APIError {
 	}
 	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Error != nil {
 		envelope.Error.StatusCode = statusCode
+		envelope.Error.Message = truncateUTF8Bytes(api.RedactSensitiveErrorText(strings.TrimSpace(envelope.Error.Message)), 240)
 		return envelope.Error
 	}
-	msg := truncateUTF8Bytes(strings.TrimSpace(string(raw)), 240)
+	msg := truncateUTF8Bytes(api.RedactSensitiveErrorText(strings.TrimSpace(string(raw))), 240)
 	return &api.APIError{
 		StatusCode: statusCode,
 		Code:       http.StatusText(statusCode),

@@ -805,6 +805,10 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 // UpdateHostPushSettings atomically updates push notification preferences and
 // Push Service URL for a saved host.
 func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, whenActive bool, serviceURL string) (bool, error) {
+	normalizedURL, err := ValidatePushServiceURL(serviceURL)
+	if err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
@@ -815,8 +819,8 @@ func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, w
 			s.hosts[i].PushReplies = &r
 			s.hosts[i].PushDecisions = &d
 			s.hosts[i].PushWhenActive = whenActive
-			if strings.TrimSpace(serviceURL) != "" {
-				s.hosts[i].PushServiceURL = strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+			if normalizedURL != "" {
+				s.hosts[i].PushServiceURL = normalizedURL
 			}
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}

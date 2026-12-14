@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/flynn/noise"
 	"github.com/gorilla/websocket"
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
@@ -325,5 +327,44 @@ func TestPairWithCompanionRelayTryLANUpgradeAndCloudStatus(t *testing.T) {
 	defer eventsMu.Unlock()
 	if len(events) == 0 || events[len(events)-1].Kind != relaytransport.RouteTransitionUpgrade || events[len(events)-1].Reason != "try_lan_upgrade" {
 		t.Fatalf("expected try_lan_upgrade RouteEvent, got %+v", events)
+	}
+}
+
+func TestConfigureHostPushRejectsInvalidServiceURLWithoutSideEffects(t *testing.T) {
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	profile := config.HostProfile{
+		ID:             "host_push_guard",
+		Name:           "Studio Mac",
+		Mode:           config.HostModeRelay,
+		RelayURL:       "wss://relay.heylinger.com",
+		HostPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		RelayHostID:    "0123456789abcdef0123456789abcdef",
+		PushServiceURL: "https://relay.heylinger.com",
+	}
+	if err := cfgStore.UpsertHost(profile); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	_, err := store.ConfigureHostPush(
+		context.Background(),
+		profile.ID,
+		true, true, true, false,
+		"http://push.example.invalid",
+		"ExpoPushToken[must_not_be_saved_1234]",
+	)
+	if !errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		t.Fatalf("ConfigureHostPush(http://) err=%v, want api.ErrPlainHTTPDisallowed", err)
+	}
+	if tok, tokErr := cfgStore.LoadDevicePushToken(); tokErr == nil && tok != "" {
+		t.Fatalf("rejected ConfigureHostPush unexpectedly saved manual token %q", tok)
+	}
+	saved, ok := cfgStore.Host(profile.ID)
+	if !ok || saved.PushServiceURL != "https://relay.heylinger.com" || saved.PushEnabled {
+		t.Fatalf("rejected ConfigureHostPush mutated host profile: %+v", saved)
 	}
 }

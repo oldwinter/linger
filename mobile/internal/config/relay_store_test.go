@@ -89,3 +89,55 @@ func TestStoreRelayProfileAndKeychainSecretLifecycle(t *testing.T) {
 		t.Fatalf("expected push grant deleted on RemoveHost, got %v", err)
 	}
 }
+
+func TestUpdateHostPushSettingsValidatesServiceURL(t *testing.T) {
+	store := NewStore(NewMemoryPreferencesBackend(), NewMemorySecretsBackend())
+	profile := HostProfile{
+		ID:             "relay-host-url-check",
+		Name:           "Studio Mac",
+		Mode:           HostModeRelay,
+		RelayURL:       "wss://relay.heylinger.com",
+		HostPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		RelayHostID:    "0123456789abcdef0123456789abcdef",
+		PushServiceURL: "https://relay.heylinger.com",
+	}
+	if err := store.UpsertHost(profile); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+
+	invalidURLs := []string{
+		"http://push.example.invalid",
+		"http://127.0.0.1:8080",
+		"https://alice:secret@relay.example.com",
+		"https://relay.example.com?token=abc",
+		"https://relay.example.com#section",
+		"https://relay.example.com\r\n",
+		"https://relay.example.com/with space",
+		"ftp://relay.example.com",
+		"https://",
+	}
+	for _, raw := range invalidURLs {
+		ok, err := store.UpdateHostPushSettings(profile.ID, true, true, true, false, raw)
+		if err == nil || !errors.Is(err, ErrInvalidPushServiceURL) || ok {
+			t.Fatalf("UpdateHostPushSettings(%q) = (ok=%v, err=%v), want ErrInvalidPushServiceURL", raw, ok, err)
+		}
+	}
+
+	// Stored push settings must remain untouched after rejected updates.
+	saved, _ := store.Host(profile.ID)
+	if saved.PushServiceURL != "https://relay.heylinger.com" || saved.PushEnabled {
+		t.Fatalf("host mutated after rejected PushServiceURL: %+v", saved)
+	}
+
+	// Empty serviceURL keeps existing PushServiceURL; valid HTTPS normalizes trailing slash.
+	if ok, err := store.UpdateHostPushSettings(profile.ID, true, true, false, false, ""); err != nil || !ok {
+		t.Fatalf("UpdateHostPushSettings(empty): ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.UpdateHostPushSettings(profile.ID, true, true, true, true, "https://push.custom.example/v1/"); err != nil || !ok {
+		t.Fatalf("UpdateHostPushSettings(valid https): ok=%v err=%v", ok, err)
+	}
+	saved, _ = store.Host(profile.ID)
+	if saved.PushServiceURL != "https://push.custom.example/v1" {
+		t.Fatalf("expected normalized PushServiceURL, got %q", saved.PushServiceURL)
+	}
+}

@@ -766,6 +766,10 @@ func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled
 	if _, ok := s.cfg.Host(hostID); !ok {
 		return pushbridge.Status{}, errors.New(i18n.T("state.err.host_not_found"))
 	}
+	if err := api.ValidatePushServiceURL(serviceURL, false); err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return pushbridge.Status{}, err
+	}
 	if strings.TrimSpace(manualToken) != "" && s.pushMgr != nil {
 		if err := s.pushMgr.SaveToken(manualToken); err != nil {
 			s.SetTransientError(api.PresentError(err))

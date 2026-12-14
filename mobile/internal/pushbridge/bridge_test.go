@@ -532,4 +532,158 @@ func TestParsePushServiceErrorUTF8SafeTruncation(t *testing.T) {
 	if !utf8.ValidString(redacted) {
 		t.Fatalf("MaskToken produced invalid UTF-8: %x", []byte(redacted))
 	}
+
+	// Reflected credentials and device push tokens must be scrubbed from error messages.
+	apnsLeak := "apns:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	fcmLeak := "fcm:device_secret_registration_token:APA91bLeak123456"
+	rawLeak := `{"error":{"code":"INTERNAL","message":"failed for ` + apnsLeak + ` and ` + fcmLeak + ` via https://alice:hunter2@push.example.com Bearer super_secret_token_999"}}`
+	redactedErr := parsePushServiceError(http.StatusInternalServerError, []byte(rawLeak))
+	for _, secret := range []string{apnsLeak, fcmLeak, "hunter2", "super_secret_token_999"} {
+		if strings.Contains(redactedErr.Message, secret) {
+			t.Fatalf("parsePushServiceError leaked secret %q in message %q", secret, redactedErr.Message)
+		}
+	}
+}
+
+type failingRoundTripper struct {
+	called bool
+}
+
+func (f *failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	f.called = true
+	return nil, errors.New("unexpected network call")
+}
+
+func TestDirectPushGrantEnforcesHTTPSNoRedirectsAndSizeCap(t *testing.T) {
+	const hostID = "0123456789abcdef0123456789abcdef"
+	apnsTok, ok := ParseToken("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if !ok {
+		t.Fatal("ParseToken(apns) failed")
+	}
+	fcmTok, ok := ParseToken("fcm_android_secret_token:APA91bRedirectCheck_1234567890")
+	if !ok {
+		t.Fatal("ParseToken(fcm) failed")
+	}
+
+	// 1. Plaintext non-loopback HTTP, embedded credentials, query/fragment, and control chars
+	// must fail before any transport RoundTrip is invoked.
+	badURLs := []string{
+		"http://push.example.invalid",
+		"https://alice:topsecret@push.example.invalid",
+		"https://push.example.invalid?token=leak123",
+		"https://push.example.invalid#frag",
+		"https://push.example.invalid\r\n",
+		"ftp://push.example.invalid",
+	}
+	for _, badURL := range badURLs {
+		rt := &failingRoundTripper{}
+		client := &http.Client{Transport: rt}
+		_, err := requestDirectPushGrant(context.Background(), client, badURL, apnsTok, hostID, "en")
+		if err == nil {
+			t.Fatalf("requestDirectPushGrant(%q) unexpectedly succeeded", badURL)
+		}
+		if rt.called {
+			t.Fatalf("requestDirectPushGrant(%q) invoked transport despite invalid URL", badURL)
+		}
+		if strings.Contains(err.Error(), "topsecret") || strings.Contains(err.Error(), "leak123") {
+			t.Fatalf("requestDirectPushGrant(%q) leaked secret in error: %v", badURL, err)
+		}
+		if strings.HasPrefix(badURL, "http://") && !errors.Is(err, api.ErrPlainHTTPDisallowed) {
+			t.Fatalf("requestDirectPushGrant(%q) err=%v, want api.ErrPlainHTTPDisallowed", badURL, err)
+		}
+	}
+
+	// 2. Even loopback HTTP must be rejected when no custom test HTTPClient is provided (production default).
+	if _, err := requestDirectPushGrant(context.Background(), nil, "http://127.0.0.1:18080", apnsTok, hostID, "en"); !errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		t.Fatalf("expected api.ErrPlainHTTPDisallowed for loopback HTTP with nil httpClient, got %v", err)
+	}
+
+	// 3. 307/308 redirects (HTTPS -> HTTP) must NOT be followed and must NEVER replay device tokens.
+	var thirdPartyHits int
+	var thirdPartyMu sync.Mutex
+	thirdPartyHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		thirdPartyMu.Lock()
+		thirdPartyHits++
+		thirdPartyMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"grant":"forged_redirect_grant","expires_at":"2026-12-31T00:00:00Z"}`))
+	}))
+	defer thirdPartyHTTP.Close()
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirectTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, thirdPartyHTTP.URL+"/v1/push/grants", status)
+		}))
+
+		for _, tok := range []CanonicalToken{apnsTok, fcmTok} {
+			got, err := requestDirectPushGrant(context.Background(), redirectTLS.Client(), redirectTLS.URL, tok, hostID, "en")
+			if err == nil {
+				t.Fatalf("status %d (%s): unexpectedly accepted grant %+v", status, tok.Kind, got)
+			}
+			var apiErr *api.APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Fatalf("status %d (%s): want APIError status %d, got %v", status, tok.Kind, status, err)
+			}
+		}
+		redirectTLS.Close()
+	}
+	thirdPartyMu.Lock()
+	hits := thirdPartyHits
+	thirdPartyMu.Unlock()
+	if hits != 0 {
+		t.Fatalf("redirect target was contacted %d times; push token was replayed across redirect", hits)
+	}
+
+	// 4. Oversized (> 64 KiB) push grant responses must fail closed instead of silently truncating.
+	oversizedTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"grant":"` + strings.Repeat("a", 64*1024+16) + `"}`))
+	}))
+	defer oversizedTLS.Close()
+	if _, err := requestDirectPushGrant(context.Background(), oversizedTLS.Client(), oversizedTLS.URL, apnsTok, hostID, "en"); err == nil {
+		t.Fatal("expected error for >64KiB push grant response")
+	}
+
+	// 5. Reflected tokens in upstream error bodies must be redacted in both returned error and Manager status.
+	leakTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":{"code":"UPSTREAM","message":"rejected ` + apnsTok.Canonical + ` Bearer secret_bearer_9999"}}`))
+	}))
+	defer leakTLS.Close()
+	teamhubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer teamhubSrv.Close()
+	apiClient, err := api.NewClient(api.ClientConfig{
+		BaseURL:        teamhubSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "comp_test_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	mgr := NewManager(Options{
+		ConfigStore: cfgStore,
+		Provider:    &fakeProvider{token: apnsTok.Raw},
+		HTTPClient:  leakTLS.Client(),
+	})
+	defer mgr.Close()
+	st, syncErr := mgr.SyncHostGrant(context.Background(), apiClient, config.HostProfile{
+		ID:             "host_leak",
+		PrimaryURL:     teamhubSrv.URL,
+		RelayHostID:    hostID,
+		PushServiceURL: leakTLS.URL,
+		PushEnabled:    true,
+	}, "en")
+	if syncErr == nil || st.GrantActive {
+		t.Fatalf("expected SyncHostGrant failure, got st=%+v err=%v", st, syncErr)
+	}
+	for _, secret := range []string{apnsTok.Canonical, "secret_bearer_9999"} {
+		if strings.Contains(syncErr.Error(), secret) || strings.Contains(st.LastError, secret) {
+			t.Fatalf("secret %q leaked in err=%q or status=%q", secret, syncErr.Error(), st.LastError)
+		}
+	}
 }
