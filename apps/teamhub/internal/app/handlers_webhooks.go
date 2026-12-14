@@ -1072,7 +1072,7 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 			entry.ReceivedAt = &ts
 		}
 		if item.SubjectKey != "" {
-			subj := webhook.RedactAgentText(webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...), realHookID)
+			subj := webhook.RedactAgentText(webhook.RedactSensitiveToken(webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...), realHookID), realHookID)
 			entry.SubjectKey = &subj
 		}
 		if item.Note != "" {
