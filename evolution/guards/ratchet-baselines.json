@@ -81,10 +81,19 @@
   ],
   "readonly_git_diff_non_value_flag_legacy_sites": ["-U"],
   "web_proxy_openapi_prefix_legacy_gaps": [
+    "static-host-proxy:/channels/v1",
+    "static-host-proxy:/hooks/v1",
+    "static-host-proxy:/v1/enterprise",
     "static-host-proxy:/v1/rooms",
     "static-host-proxy:/v1/tenants",
+    "static-host-reserved:/channels/v1",
+    "static-host-reserved:/hooks/v1",
+    "static-host-reserved:/v1/enterprise",
     "static-host-reserved:/v1/rooms",
     "static-host-reserved:/v1/tenants",
+    "vite-proxy:/channels/v1",
+    "vite-proxy:/hooks/v1",
+    "vite-proxy:/v1/enterprise",
     "vite-proxy:/v1/rooms",
     "vite-proxy:/v1/tenants"
   ],
@@ -106,5 +115,18 @@
   "daemon_lineage_reaper_legacy_gaps": [
     "daemon-comm-truncation",
     "darwin-lineage-cwd"
+  ],
+  "mobile_deeplink_route_legacy_gaps": ["android:approvals"],
+  "teamhub_auth_rbac_legacy_gaps": [
+    "action-policy:add_tracking_item",
+    "action-policy:complete_tracking_item",
+    "action-policy:list_tracking_items",
+    "action-policy:update_tracking_item",
+    "agent-files:external-non-owner-guard",
+    "agentcredential:anotherme-sponsor-run-token",
+    "agentcredential:anotherme-sponsor-tx",
+    "enterprise-rbac:external-apps-provider-key",
+    "enterprise-rbac:voice-provider-keys",
+    "enterprise-rbac:web-search-global-write"
   ]
 }

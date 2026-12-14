@@ -124,6 +124,34 @@ function normalizeProxyPrefix(raw) {
   return trimmed.replace(/\/+$/, "");
 }
 
+function classifyTeamHubPublicApiPrefix(rawPath) {
+  if (
+    rawPath === "/healthz" ||
+    rawPath === "/readyz" ||
+    rawPath === "/internal" ||
+    rawPath.startsWith("/internal/") ||
+    rawPath === "/api/agent" ||
+    rawPath.startsWith("/api/agent/")
+  ) {
+    return null;
+  }
+  if (rawPath === "/v0" || rawPath.startsWith("/v0/")) {
+    return "/v0";
+  }
+  const versionedSegMatch =
+    /^(\/v[1-9]\d*\/[A-Za-z0-9][A-Za-z0-9_-]*)(?:\/|$)/.exec(rawPath);
+  if (versionedSegMatch) {
+    return versionedSegMatch[1];
+  }
+  const namedVersionMatch = /^(\/[A-Za-z][A-Za-z0-9_-]*\/v\d+)(?:\/|$)/.exec(
+    rawPath,
+  );
+  if (namedVersionMatch) {
+    return namedVersionMatch[1];
+  }
+  return null;
+}
+
 function extractTeamHubPublicApiPrefixes(openapiYaml) {
   const lines = openapiYaml.split(/\r?\n/);
   let inPaths = false;
@@ -140,20 +168,45 @@ function extractTeamHubPublicApiPrefixes(openapiYaml) {
     }
     const pathMatch = /^\s{2}(\/[^\s:]+)\s*:/.exec(line);
     if (!pathMatch) continue;
-    const rawPath = pathMatch[1];
-    if (rawPath === "/v0" || rawPath.startsWith("/v0/")) {
-      prefixes.add("/v0");
+    const prefix = classifyTeamHubPublicApiPrefix(pathMatch[1]);
+    if (prefix) {
+      prefixes.add(prefix);
+    }
+  }
+  return [...prefixes].sort();
+}
+
+function extractTeamHubGoPublicApiPrefixes(repoRoot) {
+  const appDir = path.join(repoRoot, "apps/teamhub/internal/app");
+  if (!fs.existsSync(appDir)) {
+    return [];
+  }
+  const prefixes = new Set();
+  const routeRes = [
+    /\broute\s*\(\s*http\.Method[A-Za-z]+\s*,\s*"(\/[^"]+)"/g,
+    /\b(?:engine|router|public|group)\.(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any|Group)\s*\(\s*"(\/[^"]+)"/g,
+  ];
+  for (const entry of fs.readdirSync(appDir, { withFileTypes: true })) {
+    if (
+      !entry.isFile() ||
+      !entry.name.endsWith(".go") ||
+      entry.name.endsWith("_test.go") ||
+      entry.name === "routes_internal.go"
+    ) {
       continue;
     }
-    const apiVersionMatch = /^(\/api\/v\d+)(?:\/|$)/.exec(rawPath);
-    if (apiVersionMatch) {
-      prefixes.add(apiVersionMatch[1]);
-      continue;
-    }
-    const versionedSegMatch =
-      /^(\/v[1-9]\d*\/[A-Za-z0-9][A-Za-z0-9_-]*)(?:\/|$)/.exec(rawPath);
-    if (versionedSegMatch) {
-      prefixes.add(versionedSegMatch[1]);
+    const stripped = stripGoSourceComments(
+      fs.readFileSync(path.join(appDir, entry.name), "utf8"),
+    );
+    for (const re of routeRes) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(stripped)) !== null) {
+        const prefix = classifyTeamHubPublicApiPrefix(m[1]);
+        if (prefix) {
+          prefixes.add(prefix);
+        }
+      }
     }
   }
   return [...prefixes].sort();
@@ -747,10 +800,12 @@ export function checkAutomationPrecheckAndRunSanitizationBoundary(
 }
 
 /**
- * Guard 27 (#1293, monotonic subset + zero-debt anti-shadowing): Ensures every
- * browser-facing versioned TeamHub public API prefix declared in
- * contracts/openapi/teamhub-public/teamhub-api.openapi.yaml (/v0, /api/v1,
- * /v1/<segment>) is reserved and forwarded to TeamHub in both
+ * Guard 27 (#1293 / #1315, monotonic subset + zero-debt anti-shadowing):
+ * Ensures every versioned TeamHub public HTTP prefix declared in
+ * contracts/openapi/teamhub-public/teamhub-api.openapi.yaml OR mounted directly
+ * on TeamHub's Go public routers (/v0, /<segment>/v<N> such as /api/v1,
+ * /hooks/v1, /channels/v1, and /v<N>/<segment> such as /v1/rooms, /v1/tenants,
+ * /v1/enterprise) is reserved and forwarded to TeamHub in both
  * apps/web/static-host.mjs and apps/web/vite.config.ts without shadowing
  * Node Services /v1/* routes.
  */
@@ -789,10 +844,14 @@ export function checkWebProxyOpenApiPrefixParity(
   );
 
   const violations = [];
-  const requiredPrefixes = extractTeamHubPublicApiPrefixes(openapiRaw);
+  const openapiPrefixes = extractTeamHubPublicApiPrefixes(openapiRaw);
+  const goRouterPrefixes = extractTeamHubGoPublicApiPrefixes(repoRoot);
+  const requiredPrefixes = [
+    ...new Set([...openapiPrefixes, ...goRouterPrefixes]),
+  ].sort();
   if (requiredPrefixes.length === 0) {
     violations.push(
-      `[${guardId}] Could not discover any versioned API prefixes from ${rels.openapi} (#1293).`,
+      `[${guardId}] Could not discover any versioned API prefixes from ${rels.openapi} (#1293 / #1315).`,
     );
   }
 
@@ -862,7 +921,7 @@ export function checkWebProxyOpenApiPrefixParity(
     if (!allowedLegacyGaps.has(gap)) {
       const [surface, prefix] = gap.split(":");
       violations.push(
-        `[${guardId}] TeamHub OpenAPI prefix "${prefix}" from ${rels.openapi} is missing from ${surface} (prevent silent SPA index.html fallback, #1293).`,
+        `[${guardId}] TeamHub public prefix "${prefix}" (from OpenAPI or Go router) is missing from ${surface} (prevent silent SPA index.html fallback, #1293 / #1315).`,
       );
     }
   }

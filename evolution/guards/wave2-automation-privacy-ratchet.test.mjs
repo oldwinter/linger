@@ -41,11 +41,14 @@ describe("evolution/guards Wave 2 Airlock & Automation live repository ratchets"
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
-  test("Guard 27: web-proxy-openapi-prefix-parity passes within frozen #1293 legacy baseline", () => {
+  test("Guard 27: web-proxy-openapi-prefix-parity passes within frozen #1293 / #1315 legacy baseline", () => {
     const res = checkWebProxyOpenApiPrefixParity(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.ok(res.measured.requiredPrefixes.includes("/v0"));
     assert.ok(res.measured.requiredPrefixes.includes("/api/v1"));
+    assert.ok(res.measured.requiredPrefixes.includes("/hooks/v1"));
+    assert.ok(res.measured.requiredPrefixes.includes("/channels/v1"));
+    assert.ok(res.measured.requiredPrefixes.includes("/v1/enterprise"));
     assert.ok(res.measured.requiredPrefixes.includes("/v1/voice-companion"));
     assert.ok(res.measured.requiredPrefixes.includes("/v1/rooms"));
     assert.ok(res.measured.requiredPrefixes.includes("/v1/tenants"));
@@ -526,10 +529,9 @@ describe("evolution/guards Wave 2 Airlock & Automation synthetic regression proo
       },
     );
 
-    const fixedOpenapi = openapi.replace(
-      "  /v1/new-feature/items:\n    get: {}\n",
-      "",
-    );
+    const fixedOpenapi = openapi
+      .replace("  /v1/new-feature/items:\n    get: {}\n", "")
+      .replace("  /hooks/v1/{hookId}:\n    post: {}\n", "");
     const fixedStatic = [
       "const reservedPathPrefixes = [",
       '  "/v0",',
@@ -579,6 +581,68 @@ describe("evolution/guards Wave 2 Airlock & Automation synthetic regression proo
         assert.equal(res.ok, true, res.violations.join("\n"));
         assert.equal(res.ratchetDownCandidates.length, 6);
         assert.deepEqual(res.measured.missingGaps, []);
+      },
+    );
+
+    // #1315 proof: catches OpenAPI /<segment>/v1 (/hooks/v1, /channels/v1) and
+    // Go-mounted /v1/enterprise routes outside OpenAPI when missing from web proxies.
+    const openapi1315 = [
+      "openapi: 3.1.0",
+      "paths:",
+      "  /v0/session:",
+      "    get: {}",
+      "  /api/v1/terminal/attach:",
+      "    get: {}",
+      "  /hooks/v1/{hookId}:",
+      "    post: {}",
+      "  /channels/v1/{provider}/{relayRouteId}:",
+      "    post: {}",
+      "  /v1/voice-companion/status:",
+      "    get: {}",
+      "components: {}",
+    ].join("\n");
+    const enterpriseGo = [
+      "package app",
+      "func (a *App) registerEnterpriseAuxiliaryRoutes(engine *gin.Engine) {",
+      '  engine.GET("/v1/enterprise/inference/v1/models", a.enterpriseInferenceModels)',
+      '  engine.POST("/v1/enterprise/inference/v1/chat/completions", a.enterpriseInferenceChatCompletions)',
+      "}",
+    ].join("\n");
+    withMockTree(
+      {
+        "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml":
+          openapi1315,
+        "apps/teamhub/internal/app/feature_enterprise.go": enterpriseGo,
+        "apps/web/static-host.mjs": fixedStatic,
+        "apps/web/vite.config.ts": fixedVite,
+      },
+      (root) => {
+        const res = checkWebProxyOpenApiPrefixParity(root, {
+          web_proxy_openapi_prefix_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        for (const prefix of ["/hooks/v1", "/channels/v1", "/v1/enterprise"]) {
+          assert.ok(
+            res.violations.some(
+              (v) =>
+                v.includes(`"${prefix}"`) && v.includes("static-host-reserved"),
+            ),
+            `missing static-host-reserved violation for ${prefix}`,
+          );
+          assert.ok(
+            res.violations.some(
+              (v) =>
+                v.includes(`"${prefix}"`) && v.includes("static-host-proxy"),
+            ),
+            `missing static-host-proxy violation for ${prefix}`,
+          );
+          assert.ok(
+            res.violations.some(
+              (v) => v.includes(`"${prefix}"`) && v.includes("vite-proxy"),
+            ),
+            `missing vite-proxy violation for ${prefix}`,
+          );
+        }
       },
     );
   });
