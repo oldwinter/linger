@@ -25,7 +25,6 @@ import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   SegmentedTabs,
   type SegmentedTab,
@@ -33,6 +32,11 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
+import {
+  EXPERIMENTAL_FEATURES,
+  type ExperimentalFeatureId,
+} from "@/features/labs/experimental-features";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { dispatchOpenActionCenter } from "@/features/rooms/action-center/action-center-events";
 import {
   needsYouInboxCount,
@@ -147,10 +151,62 @@ function localizeSourceLabel(
     case "Pocket Notes":
       return t(m.sourcePocketNotes);
     case "Life Alchemy":
+    case "life_alchemy":
       return t(m.sourceLifeAlchemy);
     default:
       return value;
   }
+}
+
+const DAYS_OBSERVED_PROOF_RE = /^(\d+)\s*\/\s*(\d+)\s+days?\s+observed$/i;
+
+function localizeProofLabel(
+  raw: string | null | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  const observedMatch = DAYS_OBSERVED_PROOF_RE.exec(value);
+  if (observedMatch) {
+    return t(m.proofDaysObserved, {
+      observed: observedMatch[1]!,
+      required: observedMatch[2]!,
+    });
+  }
+  switch (value) {
+    case "Local transcript":
+      return t(m.proofLocalTranscript);
+    case "Local scratchpad":
+      return t(m.proofLocalScratchpad);
+    default:
+      return value;
+  }
+}
+
+function experimentalFeatureForRoutePath(
+  routePath: string | null | undefined,
+): ExperimentalFeatureId | undefined {
+  if (!routePath) return undefined;
+  const pathOnly = routePath.split(/[?#]/, 1)[0] ?? "";
+  const tenantRelative = pathOnly.replace(/^\/t\/[^/]+/, "");
+  if (
+    tenantRelative === "/library/life-alchemy" ||
+    tenantRelative.startsWith("/library/life-alchemy/") ||
+    tenantRelative === "/wiki/life-alchemy" ||
+    tenantRelative.startsWith("/wiki/life-alchemy/")
+  ) {
+    return "life-alchemy";
+  }
+  for (const feature of EXPERIMENTAL_FEATURES) {
+    if (!feature.routeSuffix) continue;
+    if (
+      tenantRelative === feature.routeSuffix ||
+      tenantRelative.startsWith(`${feature.routeSuffix}/`)
+    ) {
+      return feature.id;
+    }
+  }
+  return undefined;
 }
 
 function localizeFocusStatus(
@@ -260,8 +316,14 @@ function localizeEditionNarration(
 
 export function MomentsPage() {
   const { language, t } = useTranslation();
-  const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
-  const liveStudioEnabled = useExperimentalFeature("live-studio");
+  const labs = useExperimentalFeaturesControl();
+  const lifeAlchemyEnabled = labs.isEffectiveEnabled("life-alchemy");
+  const liveStudioEnabled = labs.isEffectiveEnabled("live-studio");
+  const canOpenRoutePath = (routePath: string | null | undefined): boolean => {
+    if (!routePath) return false;
+    const requiredLab = experimentalFeatureForRoutePath(routePath);
+    return !requiredLab || labs.isEffectiveEnabled(requiredLab);
+  };
   const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const todayStr = dayKey(new Date());
@@ -685,8 +747,9 @@ export function MomentsPage() {
                   className="group relative flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   key={`${item.kind}-${item.rank}`}
                   to={
-                    item.route_path ??
-                    `/t/${encodeURIComponent(tenantId)}/goals`
+                    canOpenRoutePath(item.route_path) && item.route_path
+                      ? item.route_path
+                      : `/t/${encodeURIComponent(tenantId)}/goals`
                   }
                 >
                   <span
@@ -863,7 +926,8 @@ export function MomentsPage() {
                               {t(m.navGoals)}
                             </Link>
                           ) : null}
-                          {item.route_path ? (
+                          {canOpenRoutePath(item.route_path) &&
+                          item.route_path ? (
                             <Link
                               className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               to={item.route_path}
@@ -893,7 +957,7 @@ export function MomentsPage() {
                                 size={14}
                               />
                               <span className="font-medium text-foreground [overflow-wrap:anywhere]">
-                                {item.proof.label}
+                                {localizeProofLabel(item.proof.label, t)}
                               </span>
                               {item.proof.digest ? (
                                 <span className="max-w-full rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">

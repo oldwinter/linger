@@ -459,41 +459,7 @@ func (s *Service) DistillIdeas(ctx context.Context, tenantID, ownerActorID strin
 		return DistillIdeasResult{}, err
 	}
 	scanned = append(scanned, "life_undercurrents")
-	undercurrentSparks := 0
-	for _, u := range undercurrents {
-		if u.Status == "dismissed" || u.Status == "muted" {
-			continue
-		}
-		uTitle, _ := lifealchemy.ScrubPermanent(u.Title, 110)
-		uHyp, _ := lifealchemy.ScrubPermanent(u.Hypothesis, 400)
-		if uTitle == "" {
-			continue
-		}
-		urgency := 4
-		if u.RequiredDays > 0 && u.EvidenceDays >= u.RequiredDays {
-			urgency += 6
-		}
-		candidates = append(candidates, candidateIdea{
-			SourceKey:          "undercurrent:" + u.PatternKey,
-			OriginKind:         "undercurrent",
-			Title:              uTitle,
-			Summary:            uHyp,
-			WhyNow:             fmt.Sprintf("Observed across %d/%d active days in Life Alchemy.", u.EvidenceDays, u.RequiredDays),
-			SuggestedFirstStep: "Promote to a quiet weekly Goal with calm review boundaries.",
-			Evidence: []EvidenceItem{{
-				Label: fmt.Sprintf("Undercurrent · %s", u.PatternKey),
-				Kind:  "undercurrent",
-				Ref:   u.ID,
-				Date:  u.UpdatedAt.Time.UTC().Format(dateLayout),
-			}},
-			Tags:       []string{"rhythm", "undercurrent"},
-			Confidence: computeIdeaSignalScore(2, now.Sub(u.UpdatedAt.Time.UTC()), urgency, alignedWithActiveGoal(uTitle+" "+uHyp)),
-		})
-		undercurrentSparks++
-		if undercurrentSparks >= 2 {
-			break
-		}
-	}
+	candidates = append(candidates, buildUndercurrentIdeaCandidates(undercurrents, now, alignedWithActiveGoal)...)
 
 	// 5. Personal Memory / Wiki cross-source collisions (real lexical + semantic overlap).
 	if s.memory != nil {
@@ -2040,29 +2006,8 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 		})
 	}
 
-	// E. Life Alchemy undercurrents.
-	for i, u := range undercurrents {
-		if i >= 1 || u.Status == "dismissed" || u.Status == "muted" || !withinRefDay(u.UpdatedAt.Time) {
-			continue
-		}
-		uTitle, _ := lifealchemy.ScrubPermanent(u.Title, 130)
-		uHyp, _ := lifealchemy.ScrubPermanent(u.Hypothesis, 260)
-		moments = append(moments, MomentItem{
-			Key:         "undercurrent:" + u.ID,
-			Category:    "reflections",
-			Kind:        "undercurrent",
-			Title:       uTitle,
-			Summary:     uHyp,
-			Timestamp:   u.UpdatedAt.Time.UTC(),
-			SourceLabel: "Life Alchemy",
-			SourceRef:   u.ID,
-			RoutePath:   fmt.Sprintf("/t/%s/library/life-alchemy", tenantID),
-			Proof: &MomentProof{
-				Label:  fmt.Sprintf("%d/%d days observed", u.EvidenceDays, u.RequiredDays),
-				Status: u.Status,
-			},
-		})
-	}
+	// E. Life Alchemy undercurrents (only once the quiet 14-day window settles).
+	moments = append(moments, buildUndercurrentMoments(tenantID, undercurrents, withinRefDay)...)
 
 	// Attach persisted feedback, snooze/mute suppression, read watermark, and priority ranking.
 	filtered := make([]MomentItem, 0, len(moments))

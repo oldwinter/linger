@@ -233,3 +233,156 @@ func TestEditionSlotsAndFeedbackRules(t *testing.T) {
 		t.Fatalf("unexpected tell_sooner rule=%q", got)
 	}
 }
+
+func TestUndercurrentQuietAccumulationGateForIdeasAndMoments(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	sameDay := func(ts time.Time) bool {
+		return ts.UTC().Format(dateLayout) == now.Format(dateLayout)
+	}
+
+	immatureOnly := []store.LifeUndercurrentExperiment{
+		{
+			ID:           "lue_collecting_5d",
+			PatternKey:   "weekly_rhythm_peak",
+			Title:        "Tuesdays carry the densest trace",
+			Hypothesis:   "Worth leaving one quiet block on Tuesdays.",
+			EvidenceDays: 5,
+			RequiredDays: 14,
+			Status:       "collecting",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		{
+			ID:           "lue_collecting_14d",
+			PatternKey:   "collecting_even_at_14d",
+			Title:        "Still marked collecting",
+			Hypothesis:   "Must stay hidden while collecting.",
+			EvidenceDays: 14,
+			RequiredDays: 14,
+			Status:       "collecting",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		{
+			ID:           "lue_active_under_required",
+			PatternKey:   "premature_active",
+			Title:        "Premature active undercurrent",
+			Hypothesis:   "Cannot surface before 14 evidence days.",
+			EvidenceDays: 13,
+			RequiredDays: 14,
+			Status:       "active",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		{
+			ID:           "lue_ready_zero_required",
+			PatternKey:   "zero_required_guard",
+			Title:        "Malformed zero required days",
+			Hypothesis:   "Default 14-day floor must still apply.",
+			EvidenceDays: 9,
+			RequiredDays: 0,
+			Status:       "ready",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		{
+			ID:           "lue_dismissed",
+			PatternKey:   "dismissed_pattern",
+			Title:        "Dismissed observation",
+			Hypothesis:   "Should stay dismissed.",
+			EvidenceDays: 18,
+			RequiredDays: 14,
+			Status:       "dismissed",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		{
+			ID:           "lue_muted",
+			PatternKey:   "muted_pattern",
+			Title:        "Muted observation",
+			Hypothesis:   "Should stay muted.",
+			EvidenceDays: 20,
+			RequiredDays: 14,
+			Status:       "muted",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+	}
+
+	if got := buildUndercurrentIdeaCandidates(immatureOnly, now, nil); len(got) != 0 {
+		t.Fatalf("expected 0 idea candidates for collecting/immature/suppressed undercurrents, got %+v", got)
+	}
+	if got := buildUndercurrentMoments("ten_1", immatureOnly, sameDay); len(got) != 0 {
+		t.Fatalf("expected 0 moments for collecting/immature/suppressed undercurrents, got %+v", got)
+	}
+
+	// Mature undercurrents (>= 14 days, status active/ready/surfaced) still surface
+	// even when preceded by collecting rows.
+	mixed := append([]store.LifeUndercurrentExperiment{immatureOnly[0]},
+		store.LifeUndercurrentExperiment{
+			ID:           "lue_mature_active",
+			PatternKey:   "weekly_rhythm_peak",
+			Title:        "Tuesdays carry the densest trace",
+			Hypothesis:   "Leave a quiet morning focus block on Tuesdays.",
+			EvidenceDays: 14,
+			RequiredDays: 14,
+			Status:       "active",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		store.LifeUndercurrentExperiment{
+			ID:           "lue_mature_ready",
+			PatternKey:   "pocket_closure_rhythm",
+			Title:        "Short notes pair with closed work",
+			Hypothesis:   "Write two lines before wrapping up.",
+			EvidenceDays: 16,
+			RequiredDays: 14,
+			Status:       "ready",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+		store.LifeUndercurrentExperiment{
+			ID:           "lue_mature_third",
+			PatternKey:   "third_pattern",
+			Title:        "Third mature observation",
+			Hypothesis:   "Capped at 2 for ideas and 1 for moments.",
+			EvidenceDays: 21,
+			RequiredDays: 14,
+			Status:       "surfaced",
+			UpdatedAt:    toPGTimestamptz(now),
+		},
+	)
+
+	ideaCandidates := buildUndercurrentIdeaCandidates(mixed, now, nil)
+	if len(ideaCandidates) != 2 {
+		t.Fatalf("len(ideaCandidates)=%d want 2 (%+v)", len(ideaCandidates), ideaCandidates)
+	}
+	if ideaCandidates[0].SourceKey != "undercurrent:weekly_rhythm_peak" {
+		t.Fatalf("ideaCandidates[0].SourceKey=%q want undercurrent:weekly_rhythm_peak", ideaCandidates[0].SourceKey)
+	}
+	if ideaCandidates[0].WhyNow != "Observed across 14/14 active days in Life Alchemy." {
+		t.Fatalf("ideaCandidates[0].WhyNow=%q", ideaCandidates[0].WhyNow)
+	}
+	if ideaCandidates[1].SourceKey != "undercurrent:pocket_closure_rhythm" {
+		t.Fatalf("ideaCandidates[1].SourceKey=%q want undercurrent:pocket_closure_rhythm", ideaCandidates[1].SourceKey)
+	}
+
+	momentItems := buildUndercurrentMoments("ten_1", mixed, sameDay)
+	if len(momentItems) != 1 {
+		t.Fatalf("len(momentItems)=%d want 1 (%+v)", len(momentItems), momentItems)
+	}
+	if momentItems[0].Key != "undercurrent:lue_mature_active" {
+		t.Fatalf("momentItems[0].Key=%q want undercurrent:lue_mature_active", momentItems[0].Key)
+	}
+	if momentItems[0].SourceLabel != "Life Alchemy" {
+		t.Fatalf("momentItems[0].SourceLabel=%q want Life Alchemy", momentItems[0].SourceLabel)
+	}
+	if momentItems[0].Proof == nil || momentItems[0].Proof.Label != "14/14 days observed" || momentItems[0].Proof.Status != "active" {
+		t.Fatalf("unexpected moment proof=%+v", momentItems[0].Proof)
+	}
+	if momentItems[0].RoutePath != "/t/ten_1/library/life-alchemy" {
+		t.Fatalf("momentItems[0].RoutePath=%q", momentItems[0].RoutePath)
+	}
+
+	// Mature rows outside reference day are still excluded from Moments.
+	oldDay := func(ts time.Time) bool {
+		return ts.UTC().Format(dateLayout) == "2026-12-10"
+	}
+	if got := buildUndercurrentMoments("ten_1", mixed, oldDay); len(got) != 0 {
+		t.Fatalf("expected 0 moments when mature undercurrent is outside ref day, got %+v", got)
+	}
+}

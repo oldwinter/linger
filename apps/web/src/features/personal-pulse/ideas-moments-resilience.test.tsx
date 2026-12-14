@@ -10,6 +10,10 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  resetExperimentalFeaturesSessionFallback,
+  setExperimentalFeatureEnabled,
+} from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -51,6 +55,8 @@ afterEach(() => {
   cleanup();
   clearToasts();
   resetLanguageForTest();
+  resetExperimentalFeaturesSessionFallback();
+  window.localStorage.clear();
 });
 
 describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
@@ -404,5 +410,104 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
     );
     expect((ruleInput as HTMLInputElement).value).not.toContain("Work Items");
     expect((ruleInput as HTMLInputElement).value).not.toContain("Tell now");
+  });
+
+  it("hides /library/life-alchemy Moment links when life-alchemy Lab is off and localizes observed-days proof in zh-CN (#1201)", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (): PersonalMomentsEdition => ({
+        dreaming_rules: [],
+        edition_slot: "morning",
+        focus_priorities: [],
+        generated_at: new Date().toISOString(),
+        headline: "Updates",
+        metrics: {
+          active_goals: 1,
+          active_proactive_rules: 0,
+          completed_work_items: 0,
+          fresh_ideas: 0,
+          locked_contracts: 1,
+          verified_checkpoints: 0,
+        },
+        moments: [
+          {
+            category: "reflections",
+            key: "undercurrent:lue_1",
+            kind: "undercurrent",
+            proof: {
+              label: "14/14 days observed",
+              status: "surfaced",
+            },
+            route_path: `/t/${tenantId}/library/life-alchemy`,
+            source_label: "Life Alchemy",
+            summary: "Tuesdays pair well with a quiet morning focus block.",
+            timestamp: new Date().toISOString(),
+            title: "Tuesdays carry the densest trace",
+          },
+          {
+            category: "goal_proof",
+            key: "goal_1",
+            kind: "goal_checkpoint",
+            route_path: `/t/${tenantId}/goals?goal=goal_1`,
+            source_label: "Goals",
+            summary: "Completed weekly verification.",
+            timestamp: new Date().toISOString(),
+            title: "Weekly goal progress",
+          },
+        ],
+        reference_day: "2026-12-10",
+        summary_narration: "Morning edition.",
+      }),
+    );
+
+    const expectedObservedLabel = zhCN.personalPulse.proofDaysObserved
+      .replace("{observed}", "14")
+      .replace("{required}", "14");
+
+    // Default state: life-alchemy Lab is OFF -> /library/life-alchemy link must stay hidden.
+    renderRoute(runtime, `/t/${tenantId}/moments`);
+
+    expect(
+      await screen.findByText("Tuesdays carry the densest trace"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.personalPulse.sourceLifeAlchemy),
+    ).toBeVisible();
+    expect(screen.getByText(expectedObservedLabel)).toBeVisible();
+    expect(screen.queryByText(/days observed/i)).not.toBeInTheDocument();
+
+    const linksWhileOff = screen.getAllByRole("link");
+    expect(
+      linksWhileOff.some((link) =>
+        link.getAttribute("href")?.includes("/library/life-alchemy"),
+      ),
+    ).toBe(false);
+    expect(
+      linksWhileOff.some(
+        (link) =>
+          link.getAttribute("href") === `/t/${tenantId}/goals?goal=goal_1`,
+      ),
+    ).toBe(true);
+
+    // Turning life-alchemy Lab ON reveals the /library/life-alchemy Moment link.
+    cleanup();
+    setExperimentalFeatureEnabled(undefined, "life-alchemy", true);
+    renderRoute(runtime, `/t/${tenantId}/moments`);
+
+    expect(
+      await screen.findByText("Tuesdays carry the densest trace"),
+    ).toBeVisible();
+    const linksWhileOn = screen.getAllByRole("link");
+    expect(
+      linksWhileOn.some(
+        (link) =>
+          link.getAttribute("href") === `/t/${tenantId}/library/life-alchemy`,
+      ),
+    ).toBe(true);
   });
 });
