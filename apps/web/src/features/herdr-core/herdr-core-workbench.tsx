@@ -350,7 +350,7 @@ export function HerdrCoreWorkbench({
   const templatesQuery = useQuery({
     queryKey: ["herdr-core", "templates", computerId, client.transportMode],
     queryFn: ({ signal }) => client.listTemplates(signal),
-    enabled: isAvailable && launchOpen,
+    enabled: isAvailable && (directOpen || launchOpen),
     retry: false,
   });
 
@@ -599,12 +599,10 @@ export function HerdrCoreWorkbench({
         version: herdrAppDocQuery.data?.version ?? 0,
       });
       if (!isEpochCurrent(epoch)) return;
-      if (client.transportMode === "desktop_direct") {
-        await client
-          .labelTerminal(terminal.address, adoption.labels)
-          .catch(() => undefined);
-        if (!isEpochCurrent(epoch)) return;
-      }
+      await client
+        .labelTerminal(terminal.address, adoption.labels)
+        .catch(() => undefined);
+      if (!isEpochCurrent(epoch)) return;
       await herdrAppDocQuery.refetch();
       if (!isEpochCurrent(epoch)) return;
       refreshAll();

@@ -430,6 +430,22 @@ components:
       properties:
         ok:
           type: boolean
+    HerdrCoreTerminalLabelRequest:
+      type: object
+      additionalProperties: false
+      required: [address, labels]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        labels:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            type: string
+            maxLength: 256
+            nullable: true
     HerdrCoreTerminalDeleteResponse:
       type: object
       additionalProperties: false

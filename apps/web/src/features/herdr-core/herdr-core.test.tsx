@@ -621,7 +621,7 @@ describe("HerdrCoreWorkbench UI", () => {
       }),
     );
 
-    // Adopt terminal into herdr-app Space updates docs/herdr-app without hitting labelTerminal in relay mode.
+    // Adopt terminal into herdr-app Space updates docs/herdr-app AND syncs Space/Tab labels via relay.
     fireEvent.click(screen.getByRole("button", { name: "Add to Space" }));
     const spaceInput = screen.getByPlaceholderText("Space name…");
     fireEvent.change(spaceInput, { target: { value: "Main Space" } });
@@ -637,7 +637,12 @@ describe("HerdrCoreWorkbench UI", () => {
         { version: 1 },
       ),
     );
-    expect(client.labelTerminal).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(client.labelTerminal).toHaveBeenCalledWith("vps/t2", {
+        "herdr.space": "sp-main",
+        "herdr.tab": "tab-vps-t2",
+      }),
+    );
 
     // Two-step inline Kill confirmation prevents accidental kills.
     fireEvent.click(screen.getByRole("button", { name: "Kill" }));

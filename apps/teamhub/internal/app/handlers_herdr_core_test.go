@@ -1001,3 +1001,151 @@ func TestProxyWebSocketsSessionRenewalAndRevocation(t *testing.T) {
 		}
 	})
 }
+
+type fakeOwnerHerdrCoreCaller struct {
+	roomagent.LocalComputerManagement
+	lastCall roomagent.LocalComputerHerdrCoreCall
+	result   map[string]any
+	err      error
+}
+
+func (f *fakeOwnerHerdrCoreCaller) CallLocalComputerHerdrCore(_ context.Context, call roomagent.LocalComputerHerdrCoreCall) (map[string]any, error) {
+	f.lastCall = call
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.result != nil {
+		return f.result, nil
+	}
+	return map[string]any{"terminal": map[string]any{"address": call.Arguments["address"]}}, nil
+}
+
+func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPrincipal("acct_hc_lbl", "tenant_hc_lbl", "actor_hc_lbl", "tok_hc_lbl", time.Now().Add(time.Hour))
+
+	makeApp := func(status string, caller *fakeOwnerHerdrCoreCaller) (*App, *gin.Engine) {
+		application := &App{
+			logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+			localComputers: caller,
+			localComputerGetter: func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+				return agentruntimestate.LocalComputer{
+					ComputerID:  "comp-1",
+					DisplayName: "Dev Mac",
+					Status:      status,
+					LastSeenAt:  &now,
+					Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_hc_lbl", OwnerActorID: "actor_hc_lbl"},
+				}, nil
+			},
+		}
+		engine := gin.New()
+		engine.POST("/api/v1/computers/:computerId/herdr-core/terminal/label", func(c *gin.Context) {
+			c.Set("request_id", "req-herdr-label")
+			c.Set(principalKey, p)
+			application.labelHerdrCoreTerminal(c)
+		})
+		return application, engine
+	}
+
+	t.Run("registers route in publicRoutes", func(t *testing.T) {
+		found := false
+		for _, r := range (&App{}).publicRoutes() {
+			if r.method == http.MethodPost && r.path == "/api/v1/computers/:computerId/herdr-core/terminal/label" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatal("POST /api/v1/computers/:computerId/herdr-core/terminal/label is not registered in publicRoutes")
+		}
+	})
+
+	t.Run("rejects invalid payloads", func(t *testing.T) {
+		caller := &fakeOwnerHerdrCoreCaller{}
+		_, engine := makeApp("online", caller)
+		for _, body := range []string{
+			`{"address":"","labels":{"herdr.space":"main"}}`,
+			`{"address":"t1","labels":{}}`,
+			`{"address":"t1","labels":{"   ":"main"}}`,
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/computers/comp-1/herdr-core/terminal/label", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_REQUEST"`) {
+				t.Fatalf("body=%s => status=%d resp=%s, want 400 INVALID_REQUEST", body, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("returns 409 LOCAL_COMPUTER_OFFLINE when computer is offline", func(t *testing.T) {
+		caller := &fakeOwnerHerdrCoreCaller{}
+		_, engine := makeApp("offline", caller)
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/computers/comp-1/herdr-core/terminal/label",
+			strings.NewReader(`{"address":"t1","labels":{"herdr.space":"main"}}`),
+		)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_COMPUTER_OFFLINE"`) {
+			t.Fatalf("status=%d resp=%s, want 409 LOCAL_COMPUTER_OFFLINE", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("forwards string values and normalizes null removals to empty strings", func(t *testing.T) {
+		caller := &fakeOwnerHerdrCoreCaller{
+			result: map[string]any{
+				"terminal": map[string]any{
+					"address": "vps/t7",
+					"labels":  map[string]any{"herdr.space": "sp-main"},
+				},
+			},
+		}
+		_, engine := makeApp("online", caller)
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/computers/comp-1/herdr-core/terminal/label",
+			strings.NewReader(`{"address":" vps/t7 ","labels":{"herdr.space":"sp-main","obsolete.key":null}}`),
+		)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d resp=%s, want 200", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control=%q want no-store", rec.Header().Get("Cache-Control"))
+		}
+		if caller.lastCall.ToolName != "label" || caller.lastCall.ComputerID != "comp-1" ||
+			caller.lastCall.TenantID != "tenant_hc_lbl" || caller.lastCall.OwnerActorID != "actor_hc_lbl" {
+			t.Fatalf("unexpected call metadata: %+v", caller.lastCall)
+		}
+		if caller.lastCall.Arguments["address"] != "vps/t7" {
+			t.Fatalf("address=%v want vps/t7", caller.lastCall.Arguments["address"])
+		}
+		gotLabels, ok := caller.lastCall.Arguments["labels"].(map[string]string)
+		if !ok || gotLabels["herdr.space"] != "sp-main" || gotLabels["obsolete.key"] != "" {
+			t.Fatalf("labels=%#v want herdr.space=sp-main and obsolete.key=\"\"", caller.lastCall.Arguments["labels"])
+		}
+	})
+
+	t.Run("maps daemon terminal_not_found to 404 HERDR_CORE_NOT_FOUND", func(t *testing.T) {
+		caller := &fakeOwnerHerdrCoreCaller{
+			err: &roomagent.LocalComputerToolError{Code: "terminal_not_found", Message: "terminal gone"},
+		}
+		_, engine := makeApp("online", caller)
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/computers/comp-1/herdr-core/terminal/label",
+			strings.NewReader(`{"address":"t-missing","labels":{"herdr.space":"sp-main"}}`),
+		)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"HERDR_CORE_NOT_FOUND"`) {
+			t.Fatalf("status=%d resp=%s, want 404 HERDR_CORE_NOT_FOUND", rec.Code, rec.Body.String())
+		}
+	})
+}

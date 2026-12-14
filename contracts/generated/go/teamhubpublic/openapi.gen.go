@@ -20072,6 +20072,12 @@ type HerdrCoreTerminalKillResponse struct {
 	Ok bool `json:"ok"`
 }
 
+// HerdrCoreTerminalLabelRequest defines model for HerdrCoreTerminalLabelRequest.
+type HerdrCoreTerminalLabelRequest struct {
+	Address string             `json:"address"`
+	Labels  map[string]*string `json:"labels"`
+}
+
 // HerdrCoreTerminalPutRequest defines model for HerdrCoreTerminalPutRequest.
 type HerdrCoreTerminalPutRequest struct {
 	Address    string `json:"address"`
@@ -31983,6 +31989,9 @@ type SendHerdrCoreTerminalKeysJSONRequestBody = HerdrCoreTerminalKeysRequest
 
 // KillHerdrCoreTerminalJSONRequestBody defines body for KillHerdrCoreTerminal for application/json ContentType.
 type KillHerdrCoreTerminalJSONRequestBody = HerdrCoreTerminalKillRequest
+
+// LabelHerdrCoreTerminalJSONRequestBody defines body for LabelHerdrCoreTerminal for application/json ContentType.
+type LabelHerdrCoreTerminalJSONRequestBody = HerdrCoreTerminalLabelRequest
 
 // PutHerdrCoreTerminalFileJSONRequestBody defines body for PutHerdrCoreTerminalFile for application/json ContentType.
 type PutHerdrCoreTerminalFileJSONRequestBody = HerdrCoreTerminalPutRequest

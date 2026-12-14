@@ -45,6 +45,7 @@ describe("herdr-core HTTP error classification property invariants [fee4afd48]",
     fc.constantFrom(
       "NOT_FOUND",
       "LOCAL_COMPUTER_NOT_FOUND",
+      "HERDR_CORE_NOT_FOUND",
       "BLOCKED",
       "PAYLOAD_TOO_LARGE",
       "LOCAL_COMPUTER_OFFLINE",
@@ -67,7 +68,7 @@ describe("herdr-core HTTP error classification property invariants [fee4afd48]",
     ),
   );
 
-  it("classifies HTTP errors deterministically with offline > not_installed > unavailable precedence on 502/503/504", async () => {
+  it("classifies HTTP errors deterministically with offline code precedence over HTTP status and 404 HERDR_CORE_NOT_FOUND -> not_found", async () => {
     await fc.assert(
       fc.asyncProperty(
         statusArb,
@@ -113,10 +114,22 @@ describe("herdr-core HTTP error classification property invariants [fee4afd48]",
           const upper = effectiveCode?.toUpperCase();
           const effectiveMessage = message || `Request failed (${status})`;
 
-          if (status === 501) {
+          if (
+            upper === "LOCAL_COMPUTER_OFFLINE" ||
+            upper === "COMPUTER_OFFLINE" ||
+            upper === "HERDR_CORE_OFFLINE"
+          ) {
+            // Structured offline codes always beat HTTP status (409/502/503/504) and message text.
+            expect(err.kind).toBe("offline");
+            expect(isHerdrCoreNotInstalledError(err)).toBe(false);
+          } else if (status === 501) {
             expect(err.kind).toBe("not_implemented");
           } else if (status === 404) {
-            if (upper === "NOT_FOUND" || upper === "LOCAL_COMPUTER_NOT_FOUND") {
+            if (
+              upper === "NOT_FOUND" ||
+              upper === "LOCAL_COMPUTER_NOT_FOUND" ||
+              upper === "HERDR_CORE_NOT_FOUND"
+            ) {
               expect(err.kind).toBe("not_found");
             } else {
               expect(err.kind).toBe("not_implemented");
@@ -127,14 +140,6 @@ describe("herdr-core HTTP error classification property invariants [fee4afd48]",
             expect(err.kind).toBe("payload_too_large");
           } else if (status === 502 || status === 503 || status === 504) {
             if (
-              upper === "LOCAL_COMPUTER_OFFLINE" ||
-              upper === "COMPUTER_OFFLINE" ||
-              upper === "HERDR_CORE_OFFLINE"
-            ) {
-              // Offline codes always beat not_installed message text
-              expect(err.kind).toBe("offline");
-              expect(isHerdrCoreNotInstalledError(err)).toBe(false);
-            } else if (
               upper === "HERDR_CORE_NOT_INSTALLED" ||
               /\bnot installed\b/i.test(effectiveMessage)
             ) {
