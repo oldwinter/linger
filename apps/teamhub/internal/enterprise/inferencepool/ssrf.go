@@ -222,7 +222,7 @@ func (d *nodeSSRFDialer) dialPoolNode(ctx context.Context, network, addr string)
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
 	}
 	if netaddr.IsNonCanonicalNumericHost(host) {
-		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
+		return nil, fmt.Errorf("%w: pool node non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 
 	var candidates []netip.Addr

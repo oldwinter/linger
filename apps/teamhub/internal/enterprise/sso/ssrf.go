@@ -104,7 +104,7 @@ func ValidateEndpointURL(rawURL string, policy SSRFPolicy) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
 	}
 	if netaddr.IsNonCanonicalNumericHost(host) {
-		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
+		return nil, fmt.Errorf("%w: OIDC non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if err := ValidateIP(addr, policy); err != nil {
@@ -178,7 +178,7 @@ func (d *ssrfDialer) dialOIDC(ctx context.Context, network, addr string) (net.Co
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
 	}
 	if netaddr.IsNonCanonicalNumericHost(host) {
-		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
+		return nil, fmt.Errorf("%w: OIDC non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 
 	var candidates []netip.Addr

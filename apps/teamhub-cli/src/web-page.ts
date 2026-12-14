@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import http from "node:http";
-import https from "node:https";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { LookupFunction } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -248,7 +248,8 @@ function safeNodeFetch(
 ): Promise<Response> {
   return new Promise<Response>((resolveResponse, rejectResponse) => {
     const parsed = new URL(targetURL);
-    const transport = parsed.protocol === "https:" ? https : http;
+    const sendRequest =
+      parsed.protocol === "https:" ? httpsRequest : httpRequest;
     const safeLookup: LookupFunction = (hostname, options, callback) => {
       void (async () => {
         try {
@@ -278,7 +279,7 @@ function safeNodeFetch(
       })();
     };
 
-    const req = transport.request(
+    const req = sendRequest(
       parsed,
       {
         method: "GET",
