@@ -6,7 +6,10 @@ import {
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { RunnerGatewayError } from "../../../src/agent/runner-gateway/runner-operation.js";
-import { RunnerWorkspaceGrantReadOnlyError } from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
+import {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import {
   acceptReadyConnection,
@@ -64,16 +67,87 @@ describe("RunnerGateway operation eligibility and placement drift", () => {
     await expect(gateway.startOperation(missingModelTarget)).rejects.toSatisfy(
       (error: unknown) => {
         expect(error).toBeInstanceOf(LocalComputerModelError);
-        expect((error as LocalComputerModelError).failure).toMatchObject({
+        expect((error as LocalComputerModelError).failure).toEqual({
           code: "model_not_offered",
           runtime_type: "pi",
-          detail:
-            'Runner model "local/removed-model" is unavailable for Runtime "pi"',
+          detail: "stage=operation_preparation; code=model_not_offered",
         });
+        expect((error as Error).message).not.toContain("local/removed-model");
         return true;
       },
     );
   });
+
+  it.each([
+    String.raw`D:\Models\private-client\qwen.gguf`,
+    "/srv/secret/model.bin",
+  ])(
+    "never leaks raw local model paths (%s) into public LocalComputerModelError failure.detail or message",
+    async (leakyModelId) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      await acceptReadyConnection(
+        gateway,
+        peer,
+        {
+          ...contextHello(),
+          runtimes: ["pi"],
+          runtime_diagnostics: [
+            {
+              type: "pi",
+              status: "ready",
+              protocol: "rpc",
+              checked_at: "2026-12-14T00:00:00Z",
+              models: [
+                {
+                  id: "local/qwen4",
+                  label: "Qwen4",
+                  allowed_reasoning_effort: [],
+                },
+              ],
+            },
+          ],
+        },
+        defaultAgentPlacement({
+          workspaceGrantId: "grant-owner",
+          runtime: { type: "pi", model: "local/qwen4" },
+        }),
+      );
+      const base = contextRunTarget(localContextViewIdentity(), []);
+      const target = {
+        ...base,
+        request: {
+          ...base.request,
+          runtime: { type: "pi" as const, model: leakyModelId },
+        },
+      };
+      await expect(gateway.startOperation(target)).rejects.toSatisfy(
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(LocalComputerModelError);
+          const failure = (error as LocalComputerModelError).failure;
+          expect(failure).toEqual({
+            code: "model_not_offered",
+            runtime_type: "pi",
+            detail: "stage=operation_preparation; code=model_not_offered",
+          });
+          for (const forbidden of [
+            leakyModelId,
+            "private-client",
+            "qwen.gguf",
+            "secret",
+            "model.bin",
+          ]) {
+            expect(failure.detail ?? "").not.toContain(forbidden);
+            expect((error as Error).message).not.toContain(forbidden);
+          }
+          return true;
+        },
+      );
+    },
+  );
 
   it("throws LocalRuntimeAdmissionUnavailableError with structured diagnostic detail when the Runtime is not ready", async () => {
     const gateway = createTestRunnerGateway({
@@ -308,6 +382,65 @@ describe("RunnerGateway operation eligibility and placement drift", () => {
       runtime_type: "pi",
       detail:
         "stage=workspace_authorization; code=workspace_grant_read_only; error=RunnerWorkspaceGrantReadOnlyError",
+    });
+  });
+
+  it("classifies missing workspace grant as permanent execution_failed (excluded from restartresume)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: [
+          {
+            type: "pi",
+            status: "ready",
+            protocol: "rpc",
+            checked_at: "2026-12-14T00:00:00Z",
+            models: [
+              {
+                id: "local/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "pi", model: "local/qwen4" },
+      }),
+    );
+
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const missingGrantTarget = {
+      ...base,
+      workspaceGrantId: "grant-revoked",
+      request: {
+        ...base.request,
+        runtime: { type: "pi" as const, model: "local/qwen4" },
+      },
+    };
+    let thrown: unknown;
+    try {
+      await gateway.startOperation(missingGrantTarget);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(RunnerWorkspaceGrantUnavailableError);
+    expect(thrown).toBeInstanceOf(RunnerGatewayError);
+    expect(classifiedRunFailure(thrown, "pi")).toEqual({
+      code: "execution_failed",
+      runtime_type: "pi",
+      detail:
+        "stage=workspace_authorization; code=workspace_grant_missing; error=RunnerWorkspaceGrantUnavailableError",
     });
   });
 });

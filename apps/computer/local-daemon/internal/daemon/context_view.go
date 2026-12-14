@@ -102,7 +102,7 @@ func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.
 	if err != nil {
 		return err
 	}
-	return stream.Send(ctx, persisted)
+	return stream.Send(ctx, downgradeUnsupportedFailurePayload(persisted, d.failurePayloadFeatures()))
 }
 
 var supportedWireRuntimeTypes = map[string]struct{}{
@@ -146,10 +146,10 @@ func (d *Daemon) reportedRuntimeVersion(runtimeType string) string {
 	return ""
 }
 
-// attachPreAdmissionFailure populates payload["failure"] with a schema-valid,
-// whitelist-only RuntimeExecutionFailure for a non-retryable operation.failed
-// emitted before operation.accepted when the connected Agent Service opted into
-// runtime_failure_detail.
+// attachPreAdmissionFailure populates payload["failure"] with a canonical,
+// schema-valid, whitelist-only RuntimeExecutionFailure for a non-retryable
+// operation.failed emitted before operation.accepted. Delivery and replay paths
+// downgrade unsupported fields (such as failure.detail) per connection features.
 func (d *Daemon) attachPreAdmissionFailure(payload map[string]any, runtimeType, stage, code, reason string) {
 	if failure, ok := d.preAdmissionFailure(runtimeType, stage, code, reason); ok {
 		payload["failure"] = failure
@@ -157,7 +157,7 @@ func (d *Daemon) attachPreAdmissionFailure(payload map[string]any, runtimeType, 
 }
 
 func (d *Daemon) preAdmissionFailure(runtimeType, stage, code, reason string) (provider.RuntimeExecutionFailure, bool) {
-	if d == nil || !d.runtimeFailureDetail.Load() || !isSupportedWireRuntimeType(runtimeType) {
+	if d == nil || !isSupportedWireRuntimeType(runtimeType) {
 		return provider.RuntimeExecutionFailure{}, false
 	}
 	version := d.reportedRuntimeVersion(runtimeType)

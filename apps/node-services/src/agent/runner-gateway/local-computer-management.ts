@@ -644,11 +644,10 @@ export class LocalComputerModelError extends LocalComputerPlacementError {
   ) {
     super(message);
     this.name = "LocalComputerModelError";
-    const detail = formatRuntimeFailureDetail(message);
     this.failure = {
       code: "model_not_offered",
       runtime_type: runtimeType,
-      ...(detail ? { detail } : {}),
+      detail: "stage=operation_preparation; code=model_not_offered",
     };
   }
 }

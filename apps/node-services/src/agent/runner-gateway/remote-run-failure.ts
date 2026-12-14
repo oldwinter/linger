@@ -10,7 +10,10 @@ import {
   RunnerGatewayProtocolError,
   RunnerOperationError,
 } from "./runner-operation.js";
-import { RunnerWorkspaceGrantReadOnlyError } from "./runner-operation-preparation.js";
+import {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "./runner-operation-preparation.js";
 import {
   ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,
@@ -21,17 +24,200 @@ import {
   type RuntimeExecutionFailure,
 } from "../executor/provider.js";
 
-const SAFE_DETAIL_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/u;
+const ALLOWED_DETAIL_STAGES: ReadonlySet<string> = new Set([
+  "operation_admission",
+  "operation_preparation",
+  "context_view",
+  "runner_protocol",
+  "runtime_execution",
+  "runtime_admission",
+  "runtime_cleanup",
+  "runtime_replacement",
+  "placement_drift",
+  "runner_connection",
+  "runner_readiness",
+  "workspace_authorization",
+  "runner_operation",
+  "runner_gateway",
+  "run_start",
+  "run_execution",
+  "unknown",
+]);
 
-const safeDetailToken = (value: unknown): string | undefined => {
-  if (typeof value !== "string") return undefined;
+const ALLOWED_DETAIL_CODES: ReadonlySet<string> = new Set([
+  // Daemon / RunnerOperationError wire & internal codes
+  "RUNNER_STOPPED",
+  "RUNTIME_NOT_ENABLED",
+  "RUNTIME_CLEANUP_UNCONFIRMED",
+  "EXECUTION_NOT_ADMITTED",
+  "OPERATION_CAPACITY_BUSY",
+  "RUNTIME_EXECUTION_FAILED",
+  "CONTEXT_VIEW_FAILED",
+  "CONTEXT_RECOVERY_REQUIRED",
+  "SKILL_PACKAGE_UNAVAILABLE",
+  "DAEMON_RESTARTED",
+  "OPERATION_OUTCOME_UNKNOWN",
+  "host_restart",
+  "update_install",
+  "agent_moved",
+  "cancelled",
+  "runner_event_invalid",
+  // Structured classification codes
+  "runtime_not_ready",
+  "agent_runner_desired_state",
+  "computer_offline",
+  "agent_runner_not_ready",
+  "protocol_error",
+  "workspace_grant_missing",
+  "workspace_grant_read_only",
+  "runner_operation_error",
+  "runner_gateway_error",
+  "response_too_large",
+  "model_not_offered",
+  "runtime_replacement_budget_exhausted",
+  "runtime_cleanup_failed",
+  // Standard Node / POSIX system error codes
+  "EACCES",
+  "EADDRINUSE",
+  "EAGAIN",
+  "EAI_AGAIN",
+  "EBUSY",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EEXIST",
+  "EHOSTUNREACH",
+  "EISDIR",
+  "EMFILE",
+  "ENETUNREACH",
+  "ENOENT",
+  "ENOSPC",
+  "ENOTDIR",
+  "ENOTFOUND",
+  "EPERM",
+  "EPIPE",
+  "EROFS",
+  "ETIMEDOUT",
+  "ERR_ABORTED",
+  "ABORT_ERR",
+  "unknown",
+]);
+
+const ALLOWED_DETAIL_ERRORS: ReadonlySet<string> = new Set([
+  // Standard JS Error names
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "AbortError",
+  "TimeoutError",
+  "DOMException",
+  // Internal Executor / RunnerGateway Error names
+  "RuntimeExecutionError",
+  "ProviderRunStartError",
+  "ProviderRunAdmissionUnavailableError",
+  "ProviderRunCleanupError",
+  "ProviderRunInterruptedError",
+  "ProviderRunYieldedError",
+  "ProviderSessionInspectionError",
+  "StreamingAgentRunLimitError",
+  "ContextRuntimeCleanupError",
+  "ContextActivationError",
+  "AgentManagerError",
+  "AgentIdentityResolutionError",
+  "AgentIdentityHttpError",
+  "AgentRunnerDesiredStateError",
+  "LocalComputerPlacementError",
+  "LocalComputerOfflineError",
+  "LocalRuntimeAdmissionUnavailableError",
+  "LocalComputerModelError",
+  "LocalModelUnavailableError",
+  "LocalRuntimeAuthenticationRequiredError",
+  "LocalAgentRunnerReadinessError",
+  "LocalComputerNotFoundError",
+  "LocalComputerCapabilityError",
+  "RunnerGatewayError",
+  "RunnerGatewayProtocolError",
+  "RunnerUpgradeRequiredError",
+  "RunnerDaemonIdentityInUseError",
+  "RunnerOperationError",
+  "RunnerOperationInputError",
+  "RunnerWorkspaceGrantUnavailableError",
+  "RunnerWorkspaceGrantReadOnlyError",
+  "RunnerModelInvokeUnavailableError",
+  "RunnerModelInvokeYieldedError",
+  "TeamHubRuntimeStateError",
+  "TeamHubMcpContextResolverError",
+  "LocalComputerHttpError",
+  "non_error_thrown",
+  "unknown_error",
+]);
+
+const ALLOWED_DETAIL_STATUSES: ReadonlySet<string> = new Set([
+  "not_installed",
+  "authentication_required",
+  "ready",
+  "incompatible",
+  "error",
+  "missing",
+  "unsupported",
+  "unknown",
+]);
+
+const ALLOWED_DETAIL_REASONS: ReadonlySet<string> = new Set([
+  "RUNTIME_NOT_INSTALLED",
+  "RUNTIME_AUTHENTICATION_REQUIRED",
+  "RUNTIME_INCOMPATIBLE",
+  "RUNTIME_DIAGNOSTIC_FAILED",
+  "RUNTIME_UNSUPPORTED",
+  "unknown",
+]);
+
+const ALLOWED_DETAIL_VALUE_TYPES: ReadonlySet<string> = new Set([
+  "string",
+  "number",
+  "boolean",
+  "bigint",
+  "symbol",
+  "undefined",
+  "object",
+  "function",
+  "unknown",
+]);
+
+const whitelistRequired = (
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  fallback: string,
+): string => {
+  if (typeof value !== "string") return fallback;
   const trimmed = value.trim();
-  return SAFE_DETAIL_TOKEN_PATTERN.test(trimmed) ? trimmed : undefined;
+  return allowed.has(trimmed) ? trimmed : fallback;
+};
+
+const whitelistOptional = (
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  fallback: string,
+): string | undefined => {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  return allowed.has(trimmed) ? trimmed : fallback;
 };
 
 const safeErrorCode = (error: Error): string | undefined =>
   "code" in error
-    ? safeDetailToken((error as { readonly code?: unknown }).code)
+    ? whitelistOptional(
+        (error as { readonly code?: unknown }).code,
+        ALLOWED_DETAIL_CODES,
+        "unknown",
+      )
     : undefined;
 
 export interface StructuredFailureDetailFields {
@@ -46,32 +232,56 @@ export interface StructuredFailureDetailFields {
 }
 
 /**
- * Formats a public `failure.detail` strictly from whitelisted structured
- * identifier tokens (`stage`, `code`, `error`, `status`, `reason`, `cause`).
- * Never accepts raw `error.message` or free-form text so local paths, URLs,
- * and credentials can never leak into public Room diagnostics.
+ * Formats a public `failure.detail` strictly from closed internal enum
+ * whitelists (`stage`, `code`, `error`, `status`, `reason`, `cause`).
+ * Unrecognized values are mapped to fixed safe placeholders (`unknown` /
+ * `unknown_error`) so local paths, URLs, and token-shaped strings can never
+ * leak into public Room diagnostics.
  */
 export const formatStructuredFailureDetail = (
   fields: StructuredFailureDetailFields,
 ): string | undefined => {
-  const entries: ReadonlyArray<readonly [string, unknown]> = [
-    ["stage", fields.stage],
-    ["code", fields.code],
-    ["error", fields.error],
-    ["status", fields.status],
-    ["reason", fields.reason],
-    ["cause", fields.cause],
-    ["cause_code", fields.causeCode],
-    ["type", fields.type],
+  const parts: string[] = [
+    `stage=${whitelistRequired(fields.stage, ALLOWED_DETAIL_STAGES, "unknown")}`,
   ];
-  const parts: string[] = [];
-  for (const [key, raw] of entries) {
-    const token = safeDetailToken(raw);
-    if (token !== undefined) {
-      parts.push(`${key}=${token}`);
-    }
-  }
-  if (parts.length === 0) return undefined;
+  const code = whitelistOptional(fields.code, ALLOWED_DETAIL_CODES, "unknown");
+  if (code !== undefined) parts.push(`code=${code}`);
+  const error = whitelistOptional(
+    fields.error,
+    ALLOWED_DETAIL_ERRORS,
+    "unknown_error",
+  );
+  if (error !== undefined) parts.push(`error=${error}`);
+  const status = whitelistOptional(
+    fields.status,
+    ALLOWED_DETAIL_STATUSES,
+    "unknown",
+  );
+  if (status !== undefined) parts.push(`status=${status}`);
+  const reason = whitelistOptional(
+    fields.reason,
+    ALLOWED_DETAIL_REASONS,
+    "unknown",
+  );
+  if (reason !== undefined) parts.push(`reason=${reason}`);
+  const cause = whitelistOptional(
+    fields.cause,
+    ALLOWED_DETAIL_ERRORS,
+    "unknown_error",
+  );
+  if (cause !== undefined) parts.push(`cause=${cause}`);
+  const causeCode = whitelistOptional(
+    fields.causeCode,
+    ALLOWED_DETAIL_CODES,
+    "unknown",
+  );
+  if (causeCode !== undefined) parts.push(`cause_code=${causeCode}`);
+  const type = whitelistOptional(
+    fields.type,
+    ALLOWED_DETAIL_VALUE_TYPES,
+    "unknown",
+  );
+  if (type !== undefined) parts.push(`type=${type}`);
   return sanitizeRuntimeFailureDetail(parts.join("; "));
 };
 
@@ -211,12 +421,20 @@ export const formatStructuredErrorDetail = (
   formatStructuredFailureDetail({
     stage: options?.stage ?? "run_execution",
     code: options?.code ?? safeErrorCode(error),
-    error: safeDetailToken(error.name) ?? "Error",
+    error: whitelistRequired(
+      error.name,
+      ALLOWED_DETAIL_ERRORS,
+      "unknown_error",
+    ),
     ...(options?.status ? { status: options.status } : {}),
     ...(options?.reason ? { reason: options.reason } : {}),
     ...(options?.cause
       ? {
-          cause: safeDetailToken(options.cause.name) ?? "Error",
+          cause: whitelistRequired(
+            options.cause.name,
+            ALLOWED_DETAIL_ERRORS,
+            "unknown_error",
+          ),
           causeCode: safeErrorCode(options.cause),
         }
       : {}),
@@ -229,8 +447,7 @@ export const formatAdmissionUnavailableDetail = (
   formatStructuredFailureDetail({
     stage: "runtime_admission",
     code: "runtime_not_ready",
-    error:
-      safeDetailToken(errorName) ?? "LocalRuntimeAdmissionUnavailableError",
+    error: whitelistRequired(errorName, ALLOWED_DETAIL_ERRORS, "unknown_error"),
     ...(error.diagnosticStatus ? { status: error.diagnosticStatus } : {}),
     ...(error.diagnosticCode ? { reason: error.diagnosticCode } : {}),
   });
@@ -299,6 +516,15 @@ export const classifyRunnerGatewayRunFailure = (
       }),
     );
   }
+  if (typedCause instanceof RunnerWorkspaceGrantUnavailableError) {
+    return build(
+      "execution_failed",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "workspace_authorization",
+        code: typedCause.code,
+      }),
+    );
+  }
   if (typedCause instanceof RunnerWorkspaceGrantReadOnlyError) {
     return build(
       "execution_failed",
@@ -313,7 +539,9 @@ export const classifyRunnerGatewayRunFailure = (
       "execution_failed",
       formatStructuredErrorDetail(typedCause, {
         stage: "runner_operation",
-        code: safeDetailToken(typedCause.code) ?? "runner_operation_error",
+        code:
+          whitelistOptional(typedCause.code, ALLOWED_DETAIL_CODES, "unknown") ??
+          "runner_operation_error",
       }),
     );
   }

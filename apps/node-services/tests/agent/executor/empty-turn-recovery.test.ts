@@ -5,15 +5,16 @@ import {
   isStructuredNoReply,
   isToolActivityEvent,
 } from "../../../src/agent/executor/empty-turn-recovery.js";
-import type {
-  AgentInput,
-  AgentProvider,
-  AgentRun,
-  ExecutionSpec,
-  ProviderSteerAck,
-  RunEvent,
-  RunResult,
-  RuntimeSession,
+import {
+  RuntimeExecutionError,
+  type AgentInput,
+  type AgentProvider,
+  type AgentRun,
+  type ExecutionSpec,
+  type ProviderSteerAck,
+  type RunEvent,
+  type RunResult,
+  type RuntimeSession,
 } from "../../../src/agent/executor/provider.js";
 import { RunLoop } from "../../../src/agent/executor/run-loop.js";
 import type { Message } from "../../../src/agent/executor/types.js";
@@ -470,4 +471,123 @@ describe("RunLoop zero-tool empty-turn continuation recovery", () => {
       entries.some((entry) => entry.event === "local_run.start_retry_queued"),
     ).toBe(false);
   });
+
+  it.each([
+    {
+      name: "session_not_found during empty-turn continuation start",
+      failureCode: "session_not_found" as const,
+      failInStart: true,
+    },
+    {
+      name: "context_too_long during empty-turn continuation wait",
+      failureCode: "context_too_long" as const,
+      failInStart: false,
+    },
+  ])(
+    "never triggers session recovery or replays segment-1 tools on $name",
+    async ({ failureCode, failInStart }) => {
+      const state = new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: TASK_REF,
+      });
+      const starts: Array<{ input: AgentInput; spec: ExecutionSpec }> = [];
+      let toolExecutions = 0;
+      const recoverySpy = vi.fn();
+      const recoveryError = new RuntimeExecutionError({
+        code: failureCode,
+        runtime_type: "pi",
+      });
+      const provider: AgentProvider = {
+        async createSession(): Promise<RuntimeSession> {
+          return { threadId: "existing-thread-1" };
+        },
+        async resumeSession(session: RuntimeSession): Promise<RuntimeSession> {
+          return session;
+        },
+        async startRun(
+          _session: RuntimeSession,
+          input: AgentInput,
+          spec: ExecutionSpec,
+        ): Promise<AgentRun> {
+          starts.push({ input, spec });
+          if (spec.toolFreeContinuation) {
+            if (failInStart) {
+              throw recoveryError;
+            }
+            return {
+              steerTarget: { turnId: "turn-recovery" },
+              events: (async function* (): AsyncIterable<RunEvent> {
+                yield { type: "run.started" };
+              })(),
+              wait: async (): Promise<RunResult> => {
+                throw recoveryError;
+              },
+              cancel: () => undefined,
+            };
+          }
+          return {
+            steerTarget: { turnId: "turn-1" },
+            events: (async function* (): AsyncIterable<RunEvent> {
+              yield { type: "run.started" };
+              toolExecutions += 1;
+              yield TOOL_CALL_EVENT;
+            })(),
+            wait: async (): Promise<RunResult> => ({ finalResponse: "" }),
+            cancel: () => undefined,
+          };
+        },
+        async steer(): Promise<ProviderSteerAck> {
+          return { turnId: "turn-1" };
+        },
+        async close(): Promise<void> {
+          return undefined;
+        },
+      };
+      const { logger, entries } = createSilentLogger();
+      const loop = new RunLoop({
+        logger,
+        executionContextRef: TASK_REF,
+        provider,
+        runtimeName: "pi",
+        runtimeSession: { threadId: "existing-thread-1" },
+        state,
+        prepareInput: (m) => m,
+        onRunEvent: () => [],
+        onSessionRecoveryRequested: recoverySpy,
+      });
+
+      const runId = state.enqueueTrustedTurn([
+        makeMessage(`m-session-${failureCode}`, "Apply schema migration once"),
+      ]);
+      loop.start();
+      await loop.drain({ cancelActive: false });
+      const settledRun = state.getLocalRun(runId);
+      state.close();
+
+      expect(recoverySpy).not.toHaveBeenCalled();
+      expect(
+        starts.filter(({ spec }) => !spec.toolFreeContinuation),
+      ).toHaveLength(1);
+      expect(
+        starts.filter(({ spec }) => spec.toolFreeContinuation),
+      ).toHaveLength(1);
+      expect(toolExecutions).toBe(1);
+      expect(settledRun).toMatchObject({
+        status: "failed",
+        attemptCount: 1,
+        terminal: {
+          type: "failed",
+          failure: {
+            code: failureCode,
+            runtime_type: "pi",
+          },
+        },
+      });
+      expect(
+        entries.some(
+          (entry) => entry.event === "local_run.session_recovery_requested",
+        ),
+      ).toBe(false);
+    },
+  );
 });

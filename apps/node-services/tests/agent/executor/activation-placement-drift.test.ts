@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createBuiltinAgentFeatures } from "../../../src/agent/agent-features/builtin.js";
 import {
+  ContextRuntimeCleanupError,
   createContextRuntimeActivator,
   createContextViewSessions,
   type ContextRuntimeActivationRequest,
@@ -237,6 +238,14 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
 
   async function createDriftExecutorHarness(
     isPlacementCurrentForActivation: (activationNumber: number) => boolean,
+    hooks?: {
+      readonly onActivate?: (activationNumber: number) => Promise<void> | void;
+      readonly onDeactivate?: (
+        activationNumber: number,
+        attempt: number,
+      ) => Promise<void> | void;
+      readonly onFinishRun?: (runId: string) => Promise<void> | void;
+    },
   ) {
     const ref = metaRef();
     const contextKey = encodeExecutionContextRef(ref);
@@ -247,6 +256,8 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
     const runs = new Map<string, StoredRun>();
     const activations: ContextRuntimeActivationRequest<TestRuntime>[] = [];
     const deactivations: number[] = [];
+    const deactivateAttempts = new Map<number, number>();
+    const releasedHandles = new Set<number>();
     let startRunCalls = 0;
 
     const save = (checkpoint: Checkpoint) => {
@@ -315,6 +326,7 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
         return { success: true };
       },
       finishRun: async ({ run_id, terminal, session }) => {
+        await hooks?.onFinishRun?.(run_id);
         const run = runs.get(run_id)!;
         run.status = terminal.type;
         run.terminal = terminal;
@@ -329,6 +341,7 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
       async activate(request) {
         const activationNumber = activations.length + 1;
         activations.push(request);
+        await hooks?.onActivate?.(activationNumber);
         const runtimeSession = (request.previousSession ?? {
           threadId: "",
         }) as {
@@ -372,7 +385,11 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
           },
           setActiveRunContext() {},
           async deactivate() {
+            const attempt = (deactivateAttempts.get(activationNumber) ?? 0) + 1;
+            deactivateAttempts.set(activationNumber, attempt);
+            await hooks?.onDeactivate?.(activationNumber, attempt);
             deactivations.push(activationNumber);
+            releasedHandles.add(activationNumber);
             await provider.close();
           },
         };
@@ -407,6 +424,7 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
       runs,
       activations,
       deactivations,
+      releasedHandles,
       get startRunCalls() {
         return startRunCalls;
       },
@@ -443,7 +461,7 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
             terminal: {
               type: "failed",
               failure: {
-                code: "computer_unavailable",
+                code: "execution_failed",
                 runtime_type: "pi",
                 detail:
                   "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
@@ -458,6 +476,172 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
       expect(harness.deactivations).toHaveLength(4);
       expect(harness.startRunCalls).toBe(0);
     } finally {
+      await harness.close();
+    }
+  });
+
+  it("blocks concurrent requestActive from bypassing the 3-replacement budget across drift-4 and terminal persistence", async () => {
+    for (const racePoint of [
+      "during_activate_4",
+      "during_deactivate_4",
+      "during_finish_run",
+    ] as const) {
+      let releaseGate: (() => void) | undefined;
+      let gateEntered: (() => void) | undefined;
+      const entered = new Promise<void>((resolve) => {
+        gateEntered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const harness = await createDriftExecutorHarness(() => false, {
+        onActivate: async (activationNumber) => {
+          if (racePoint === "during_activate_4" && activationNumber === 4) {
+            gateEntered?.();
+            await gate;
+          }
+        },
+        onDeactivate: async (activationNumber) => {
+          if (racePoint === "during_deactivate_4" && activationNumber === 4) {
+            gateEntered?.();
+            await gate;
+          }
+        },
+        onFinishRun: async () => {
+          if (racePoint === "during_finish_run") {
+            gateEntered?.();
+            await gate;
+          }
+        },
+      });
+      try {
+        await harness.shell.start();
+        harness.enqueue(`run-race-${racePoint}`);
+        harness.shell.notifyWorkAvailable();
+
+        await entered;
+        const concurrentRequest = harness.shell.requestActive("queued_input");
+        const concurrentStart = harness.shell.start();
+        // Let both concurrent callers enter and queue behind the recovery wait.
+        await Promise.resolve();
+        await Promise.resolve();
+        releaseGate?.();
+
+        const settled = await Promise.allSettled([
+          concurrentRequest,
+          concurrentStart,
+        ]);
+        if (racePoint === "during_activate_4") {
+          for (const outcome of settled) {
+            if (outcome.status === "rejected") {
+              expect(outcome.reason).toMatchObject({
+                name: "RuntimeExecutionError",
+                failure: {
+                  code: "execution_failed",
+                  runtime_type: "pi",
+                  detail:
+                    "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
+                },
+              });
+            }
+          }
+        } else {
+          for (const outcome of settled) {
+            expect(outcome.status).toBe("rejected");
+            expect(
+              outcome.status === "rejected" ? outcome.reason : undefined,
+            ).toMatchObject({
+              name: "RuntimeExecutionError",
+              failure: {
+                code: "execution_failed",
+                runtime_type: "pi",
+                detail:
+                  "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
+              },
+            });
+          }
+        }
+
+        await vi.waitFor(
+          () =>
+            expect(harness.runs.get(`run-race-${racePoint}`)).toMatchObject({
+              status: "failed",
+              attempt_count: 1,
+              terminal: {
+                type: "failed",
+                failure: {
+                  code: "execution_failed",
+                  runtime_type: "pi",
+                  detail:
+                    "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
+                },
+              },
+            }),
+          { timeout: 3000 },
+        );
+
+        // Strictly 4 activations total: concurrent requestActive never races a 5th activation.
+        expect(harness.activations).toHaveLength(4);
+        expect(harness.deactivations).toHaveLength(4);
+        expect(harness.releasedHandles.size).toBe(4);
+        expect(harness.startRunCalls).toBe(0);
+      } finally {
+        releaseGate?.();
+        await harness.close();
+      }
+    }
+  });
+
+  it("retains the old handle, blocks replacement, fails queued runs, and releases every handle on stop when replacement cleanup fails", async () => {
+    let allowCleanupOnFourth = false;
+    const harness = await createDriftExecutorHarness(() => false, {
+      onDeactivate: (activationNumber) => {
+        if (activationNumber === 4 && !allowCleanupOnFourth) {
+          throw new Error("Simulated handle teardown failure on activation 4");
+        }
+      },
+    });
+    try {
+      await harness.shell.start();
+      harness.enqueue("run-cleanup-fail");
+      harness.shell.notifyWorkAvailable();
+
+      await vi.waitFor(
+        () =>
+          expect(harness.runs.get("run-cleanup-fail")).toMatchObject({
+            status: "failed",
+            attempt_count: 1,
+            terminal: {
+              type: "failed",
+              failure: {
+                code: "execution_failed",
+                runtime_type: "pi",
+                detail:
+                  "stage=runtime_replacement; code=runtime_cleanup_failed",
+              },
+            },
+          }),
+        { timeout: 3000 },
+      );
+
+      // Activation 4 cleanup failed: its handle must stay retained and block any replacement.
+      expect(harness.activations).toHaveLength(4);
+      expect(harness.releasedHandles).toEqual(new Set([1, 2, 3]));
+      await expect(harness.shell.start()).rejects.toBeInstanceOf(
+        ContextRuntimeCleanupError,
+      );
+      await expect(
+        harness.shell.requestActive("queued_input"),
+      ).rejects.toBeInstanceOf(ContextRuntimeCleanupError);
+      expect(harness.activations).toHaveLength(4);
+      expect(harness.startRunCalls).toBe(0);
+
+      // Once cleanup can succeed, stop() must release the retained 4th handle with zero leaks.
+      allowCleanupOnFourth = true;
+      await harness.shell.stop();
+      expect(harness.releasedHandles).toEqual(new Set([1, 2, 3, 4]));
+    } finally {
+      allowCleanupOnFourth = true;
       await harness.close();
     }
   });

@@ -44,6 +44,8 @@ export class RuntimeRecoveryCoordinator {
   #inFlight: Promise<void> | null = null;
   #pending: PendingRuntimeRecovery | null = null;
   #consecutiveReplacements = 0;
+  #terminalFailureSequence = 0;
+  #lastTerminalFailure: Error | null = null;
 
   constructor(private readonly hooks: RuntimeRecoveryCoordinatorHooks) {}
 
@@ -51,8 +53,89 @@ export class RuntimeRecoveryCoordinator {
     return this.#inFlight;
   }
 
+  get terminalFailureSequence(): number {
+    return this.#terminalFailureSequence;
+  }
+
+  assertNotTerminatedSince(observedSequence: number): void {
+    if (this.#terminalFailureSequence !== observedSequence) {
+      throw (
+        this.#lastTerminalFailure ??
+        new Error("Runtime recovery terminated with failure")
+      );
+    }
+  }
+
   isBusy(): boolean {
     return this.#inFlight !== null || this.#pending !== null;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.#inFlight !== null || this.#pending !== null) {
+      const current = this.#inFlight;
+      if (current === null) {
+        return;
+      }
+      await current;
+    }
+  }
+
+  async coordinateStart(params: {
+    readonly observedTerminalFailureSeq: number;
+    readonly isStopped: () => boolean;
+    readonly createCancelledError: () => Error;
+    readonly hasActivatedRuntime: () => boolean;
+    readonly isProviderReady: () => boolean;
+    readonly getDeactivationPromise: () => Promise<boolean> | null;
+    readonly getActivationPromise: () => Promise<void> | null;
+    readonly getUnreleasedRuntimeError: () => ContextRuntimeCleanupError | null;
+    readonly discardStaleRuntimeSession: () => Promise<void>;
+    readonly beginActivation: (mode: "start" | "resume") => Promise<void>;
+  }): Promise<void> {
+    const checkPreconditions = (): void => {
+      if (params.isStopped()) throw params.createCancelledError();
+      this.assertNotTerminatedSince(params.observedTerminalFailureSeq);
+    };
+    const hasPendingTransition = (): boolean =>
+      this.isBusy() ||
+      params.isProviderReady() ||
+      params.getDeactivationPromise() !== null ||
+      params.getActivationPromise() !== null;
+    checkPreconditions();
+    if (!params.hasActivatedRuntime() && !this.isBusy()) {
+      this.resetBudget();
+    }
+    for (;;) {
+      if (this.isBusy()) {
+        await this.waitForIdle();
+      }
+      checkPreconditions();
+      if (params.isProviderReady()) return;
+      const deactivation = params.getDeactivationPromise();
+      if (deactivation) {
+        await deactivation;
+        continue;
+      }
+      const activation = params.getActivationPromise();
+      if (activation) {
+        await activation;
+        if (params.isProviderReady()) return;
+        continue;
+      }
+      if (this.isBusy()) continue;
+      const unreleasedBeforePrepare = params.getUnreleasedRuntimeError();
+      if (unreleasedBeforePrepare) throw unreleasedBeforePrepare;
+      await params.discardStaleRuntimeSession();
+      checkPreconditions();
+      if (hasPendingTransition()) continue;
+      const mode = await this.hooks.resolveActivationMode();
+      checkPreconditions();
+      if (hasPendingTransition()) continue;
+      const unreleased = params.getUnreleasedRuntimeError();
+      if (unreleased) throw unreleased;
+      await params.beginActivation(mode);
+      return;
+    }
   }
 
   resetBudget(): void {
@@ -77,19 +160,18 @@ export class RuntimeRecoveryCoordinator {
         this.hooks.log("error", "runtime.recovery.failed", { error });
       })
       .finally(() => {
-        if (this.#inFlight === recovery) {
-          this.#inFlight = null;
+        if (this.#inFlight !== recovery) {
+          return;
         }
-        this.hooks.onActivityChanged();
         const pending = this.#pending;
-        if (
-          pending !== null &&
-          this.#inFlight === null &&
-          this.hooks.canContinue()
-        ) {
+        if (pending !== null && this.hooks.canContinue()) {
           this.#pending = null;
           this.#start(pending);
+          return;
         }
+        this.#pending = null;
+        this.#inFlight = null;
+        this.hooks.onActivityChanged();
       });
     this.#inFlight = recovery;
   }
@@ -116,6 +198,9 @@ export class RuntimeRecoveryCoordinator {
       return;
     }
     const startedAt = Date.now();
+    const runtimeType = isSupportedLocalRuntimeType(request.runtime.runtimeName)
+      ? request.runtime.runtimeName
+      : undefined;
     const budgetExhausted =
       request.kind === "replace" &&
       ++this.#consecutiveReplacements > MAX_PRE_RUN_RUNTIME_REPLACEMENTS;
@@ -131,31 +216,51 @@ export class RuntimeRecoveryCoordinator {
     } catch (error) {
       cleanupFailure = error;
     }
-    if (budgetExhausted) {
-      this.#resetAfterTerminalFailure();
-    }
     if (cleanupFailure) {
-      throw new Error("Runtime recovery cleanup failed", {
-        cause: cleanupFailure,
+      const cleanupError =
+        cleanupFailure instanceof ContextRuntimeCleanupError
+          ? cleanupFailure
+          : new ContextRuntimeCleanupError([cleanupFailure]);
+      this.hooks.log("error", "runtime.recovery.cleanup_failed", {
+        error: cleanupFailure,
+        budgetExhausted,
       });
+      try {
+        if (this.hooks.canContinue()) {
+          await this.hooks.failQueuedRun(
+            new RuntimeExecutionError(
+              {
+                code: "execution_failed",
+                ...(runtimeType ? { runtime_type: runtimeType } : {}),
+                detail:
+                  "stage=runtime_replacement; code=runtime_cleanup_failed",
+              },
+              { cause: cleanupFailure },
+            ),
+          );
+        }
+      } finally {
+        this.#recordTerminalFailure(cleanupError);
+        this.#resetAfterTerminalFailure();
+      }
+      return;
     }
     if (!this.hooks.canContinue()) {
       return;
     }
     if (budgetExhausted) {
-      const runtimeType = isSupportedLocalRuntimeType(
-        request.runtime.runtimeName,
-      )
-        ? request.runtime.runtimeName
-        : undefined;
-      await this.hooks.failQueuedRun(
-        new RuntimeExecutionError({
-          code: "computer_unavailable",
-          ...(runtimeType ? { runtime_type: runtimeType } : {}),
-          detail:
-            "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
-        }),
-      );
+      const exhaustionError = new RuntimeExecutionError({
+        code: "execution_failed",
+        ...(runtimeType ? { runtime_type: runtimeType } : {}),
+        detail:
+          "stage=runtime_replacement; code=runtime_replacement_budget_exhausted",
+      });
+      try {
+        await this.hooks.failQueuedRun(exhaustionError);
+      } finally {
+        this.#recordTerminalFailure(exhaustionError);
+        this.#resetAfterTerminalFailure();
+      }
       return;
     }
     const mode = await this.hooks.resolveActivationMode();
@@ -177,9 +282,13 @@ export class RuntimeRecoveryCoordinator {
       } catch (error) {
         if (
           !this.hooks.canContinue() ||
-          this.hooks.isActivationCancelled(error) ||
-          error instanceof ContextRuntimeCleanupError
+          this.hooks.isActivationCancelled(error)
         ) {
+          return;
+        }
+        if (error instanceof ContextRuntimeCleanupError) {
+          this.#recordTerminalFailure(error);
+          this.#resetAfterTerminalFailure();
           return;
         }
         this.hooks.log(
@@ -192,11 +301,25 @@ export class RuntimeRecoveryCoordinator {
           },
         );
         if (attempt === MAX_RECOVERY_ACTIVATION_ATTEMPTS) {
-          this.#resetAfterTerminalFailure();
-          await this.hooks.failQueuedRun(error);
+          try {
+            await this.hooks.failQueuedRun(error);
+          } finally {
+            this.#recordTerminalFailure(error);
+            this.#resetAfterTerminalFailure();
+          }
         }
       }
     }
+  }
+
+  #recordTerminalFailure(error: unknown): void {
+    this.#lastTerminalFailure =
+      error instanceof Error
+        ? error
+        : new Error("Runtime recovery terminated with failure", {
+            cause: error,
+          });
+    this.#terminalFailureSequence += 1;
   }
 
   #resetAfterTerminalFailure(): void {

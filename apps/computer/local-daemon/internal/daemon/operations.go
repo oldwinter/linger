@@ -149,8 +149,6 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		)
 	}
 	slog.Info("runner.operation.finished", finishLogArgs...)
-	includeDetail := d.runtimeFailureDetail.Load()
-	includeQuotaMetadata := d.quotaLimitMetadata.Load()
 	var worktreeSummary *worktree.TaskSummary
 	if terminalType == protocol.EventOperationCompleted && spec.WorktreeIsolation != nil && d.agentTaskWorktree.Load() {
 		worktreeSummary = d.captureTaskWorktreeSummary(context.WithoutCancel(ctx), spec)
@@ -158,7 +156,10 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	if terminalType == protocol.EventOperationCancelled && !yieldRequested && spec.WorktreeIsolation != nil {
 		d.releaseTaskWorktreeOnCancel(context.WithoutCancel(ctx), spec)
 	}
-	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, includeDetail, includeQuotaMetadata, canonicalUsageProviderFeatures, worktreeSummary)
+	// Always record canonical failure fields in the ledger so a later compatible
+	// connection receives full detail/quota metadata on replay; live delivery and
+	// replay downgrade a wire copy per current connection capabilities.
+	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
 	if terminalType == protocol.EventOperationCancelled {
 		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
 	}
@@ -173,7 +174,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	terminal, err := d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	if errors.Is(err, ErrLedgerCapacity) {
-		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(spec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, includeDetail, canonicalUsageProviderFeatures)}, command)
+		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(spec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
 		terminal, err = d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	}
 	if err != nil {
@@ -401,7 +402,7 @@ func (d *Daemon) finishFailureWithDetail(ctx context.Context, stream transport.S
 		}
 		event = persisted
 	}
-	return stream.Send(ctx, event)
+	return stream.Send(ctx, downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures()))
 }
 
 // payloadType decodes only the top-level type of an event payload for logging.

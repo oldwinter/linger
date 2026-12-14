@@ -2000,6 +2000,7 @@ export class RunLoop {
       !controller.signal.aborted &&
       !execution.hasYielded &&
       !execution.startedFreshSession &&
+      !execution.emptyTurn.attempted &&
       this.#onSessionRecoveryRequested &&
       (this.#canRecoverSession ? this.#canRecoverSession(runId) : true)
     ) {
@@ -2050,6 +2051,7 @@ export class RunLoop {
       !(error instanceof ProviderRunAdmissionUnavailableError) &&
       error.effect === "definitely_not_started" &&
       !execution.providerStarted &&
+      !execution.emptyTurn.attempted &&
       !execution.hasYielded &&
       attemptCount < MAX_LOCAL_RUN_START_ATTEMPTS &&
       !controller.signal.aborted
@@ -2072,6 +2074,7 @@ export class RunLoop {
     if (
       error instanceof LocalRunPreemptedError &&
       !providerCleanupFailed &&
+      !execution.emptyTurn.attempted &&
       !controller.signal.aborted
     ) {
       await this.#settleRuntimeStatusEvents(execution);

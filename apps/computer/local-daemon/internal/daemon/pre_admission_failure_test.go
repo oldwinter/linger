@@ -70,17 +70,23 @@ func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *
 			if payload.Code != operationCodeExecutionFailed || payload.Retryable {
 				t.Fatalf("unexpected error header: %+v", payload)
 			}
-			if !optIn {
-				if payload.Failure != nil {
-					t.Fatalf("expected failure omitted without runtime_failure_detail, got %+v", payload.Failure)
-				}
-				return
-			}
 			if payload.Failure == nil {
-				t.Fatal("expected structured failure with runtime_failure_detail opt-in")
+				t.Fatal("expected structured failure on non-retryable pre-admission failure")
 			}
 			if payload.Failure.Code != "execution_failed" || payload.Failure.RuntimeType != "pi" || payload.Failure.RuntimeVersion != "0.42.1" {
 				t.Fatalf("unexpected structured failure: %+v", payload.Failure)
+			}
+			if !optIn {
+				var raw struct {
+					Failure map[string]any `json:"failure"`
+				}
+				if err := json.Unmarshal(events[0].Payload, &raw); err != nil {
+					t.Fatal(err)
+				}
+				if _, hasDetail := raw.Failure["detail"]; hasDetail {
+					t.Fatalf("expected failure.detail omitted without runtime_failure_detail, got %+v", raw.Failure)
+				}
+				return
 			}
 			wantDetail := "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=resolve_failed"
 			if payload.Failure.Detail != wantDetail {
@@ -184,12 +190,13 @@ func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T
 			wantHasFailure: false,
 		},
 		{
-			name:           "non-retryable recovery omits failure without feature opt-in",
+			name:           "non-retryable recovery strips failure.detail without feature opt-in",
 			optIn:          false,
 			cause:          lingercontext.ErrProjectionRecoveryRequired,
 			wantCode:       "CONTEXT_RECOVERY_REQUIRED",
 			wantRetryable:  false,
-			wantHasFailure: false,
+			wantHasFailure: true,
+			wantDetail:     "",
 		},
 	}
 
@@ -373,6 +380,166 @@ func TestReplayRetainedEventsDowngradesFailureDetailForOlderServiceAndRetainsFor
 	execFailureC := decodeRawFailure(connCEvents, execCmd.OperationID)
 	if execFailureC["detail"] != "Quota exceeded (HTTP 429)" || execFailureC["profile_id"] != "profile-1" {
 		t.Fatalf("connection C exec failure lost detail/quota metadata: %+v", execFailureC)
+	}
+}
+
+func TestLedgerRetainsCanonicalFailureWhenRecordedDisconnectedOrOnOlderConnection(t *testing.T) {
+	oldStream := &fakeStream{}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:    "computer-1",
+		ControlPlane:  fakeControlPlane{stream: oldStream},
+		IdentityStore: fakeStore{},
+		OperationResolver: preAdmissionFailingResolver{
+			err: fmt.Errorf("resolve failed: %w", os.ErrPermission),
+		},
+		RuntimeDiagnostics: json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","version":"0.42.1","checked_at":"2026-12-14T00:00:00Z","models":[]}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decodeRawFailure := func(events []protocol.Event, opID string) map[string]any {
+		t.Helper()
+		for _, event := range events {
+			if event.OperationID != opID || event.Type != protocol.EventOperationFailed {
+				continue
+			}
+			var payload struct {
+				Failure map[string]any `json:"failure"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("unmarshal payload for %s: %v", opID, err)
+			}
+			if payload.Failure == nil {
+				t.Fatalf("missing failure object for %s: %s", opID, event.Payload)
+			}
+			return payload.Failure
+		}
+		t.Fatalf("missing operation.failed event for %s in %+v", opID, events)
+		return nil
+	}
+
+	// Simulate an older connection (or disconnected state) where both feature flags are false.
+	d.runtimeFailureDetail.Store(false)
+	d.quotaLimitMetadata.Store(false)
+
+	// 1. Pre-admission failure recorded while connected to an older service.
+	preAdmitCmd := daemonOperationStart("op-old-preadmit", "agent-1")
+	preAdmitCmd.RuntimeType = "pi"
+	if err := d.handleOperationStart(t.Context(), oldStream, preAdmitCmd); err != nil {
+		t.Fatalf("handleOperationStart() error = %v", err)
+	}
+	oldPreAdmitFailure := decodeRawFailure(oldStream.snapshotEvents(), preAdmitCmd.OperationID)
+	if _, hasDetail := oldPreAdmitFailure["detail"]; hasDetail {
+		t.Fatalf("older live delivery must strip pre-admission failure.detail, got %+v", oldPreAdmitFailure)
+	}
+
+	// 2. Accepted operation finishes while disconnected (operationStream == nil and flags == false).
+	disconnectedExecCmd := daemonOperationStart("op-disconnected-exec", "agent-1")
+	disconnectedExecCmd.RuntimeType = "pi"
+	if _, err := d.ledger.Begin(t.Context(), operationIdentity(disconnectedExecCmd)); err != nil {
+		t.Fatal(err)
+	}
+	_, cancelDisconnected := context.WithCancel(t.Context())
+	defer cancelDisconnected()
+	d.activeOperations[disconnectedExecCmd.OperationID] = &activeOperation{
+		identity: operationIdentity(disconnectedExecCmd),
+		cancel:   cancelDisconnected,
+	}
+	d.operationStream = nil
+	resetAt := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	d.finishOperation(t.Context(), disconnectedExecCmd, provider.OperationSpec{
+		OperationKind: "run.start",
+		Provider:      "pi",
+		CodexVersion:  "0.42.1",
+	}, provider.Result{
+		Status:       "failed",
+		FailureCode:  "rate_limited",
+		PublicDetail: "Quota exceeded (HTTP 429)",
+		QuotaLimit: &provider.QuotaLimitEvent{
+			ResetsAt:  resetAt,
+			ProfileID: "profile-disconnected",
+		},
+	})
+
+	// 3. Accepted operation finishes on an older live connection (flags == false).
+	oldExecCmd := daemonOperationStart("op-old-exec", "agent-1")
+	oldExecCmd.RuntimeType = "pi"
+	if _, err := d.ledger.Begin(t.Context(), operationIdentity(oldExecCmd)); err != nil {
+		t.Fatal(err)
+	}
+	_, cancelOld := context.WithCancel(t.Context())
+	defer cancelOld()
+	d.activeOperations[oldExecCmd.OperationID] = &activeOperation{
+		identity: operationIdentity(oldExecCmd),
+		cancel:   cancelOld,
+	}
+	d.operationStream = oldStream
+	d.finishOperation(t.Context(), oldExecCmd, provider.OperationSpec{
+		OperationKind: "run.start",
+		Provider:      "pi",
+		CodexVersion:  "0.42.1",
+	}, provider.Result{
+		Status:       "failed",
+		FailureCode:  "rate_limited",
+		PublicDetail: "Quota exceeded (HTTP 429)",
+		QuotaLimit: &provider.QuotaLimitEvent{
+			ResetsAt:  resetAt,
+			ProfileID: "profile-old",
+		},
+	})
+	oldLiveExecFailure := decodeRawFailure(oldStream.snapshotEvents(), oldExecCmd.OperationID)
+	for _, strippedKey := range []string{"detail", "quota_resets_at", "profile_id"} {
+		if _, present := oldLiveExecFailure[strippedKey]; present {
+			t.Fatalf("older live delivery must strip %s, got %+v", strippedKey, oldLiveExecFailure)
+		}
+	}
+
+	opIDs := []string{preAdmitCmd.OperationID, disconnectedExecCmd.OperationID, oldExecCmd.OperationID}
+
+	// Reconnect to a newer Agent Service: every canonical field recorded while disconnected
+	// or on an older connection must replay intact.
+	newerStream := &fakeStream{}
+	d.runtimeFailureDetail.Store(true)
+	d.quotaLimitMetadata.Store(true)
+	if err := d.replayRetainedEvents(t.Context(), newerStream, opIDs); err != nil {
+		t.Fatalf("replayRetainedEvents(newer) error = %v", err)
+	}
+	newerEvents := newerStream.snapshotEvents()
+	if got := decodeRawFailure(newerEvents, preAdmitCmd.OperationID)["detail"]; got != "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied" {
+		t.Fatalf("newer replay lost pre-admission detail: %v", got)
+	}
+	for _, tc := range []struct {
+		opID      string
+		profileID string
+	}{
+		{disconnectedExecCmd.OperationID, "profile-disconnected"},
+		{oldExecCmd.OperationID, "profile-old"},
+	} {
+		f := decodeRawFailure(newerEvents, tc.opID)
+		if f["detail"] != "Quota exceeded (HTTP 429)" || f["profile_id"] != tc.profileID || f["quota_resets_at"] != resetAt.Format(time.RFC3339) {
+			t.Fatalf("newer replay for %s lost canonical failure fields: %+v", tc.opID, f)
+		}
+	}
+
+	// Reconnect to an older Agent Service again: detail and quota metadata must still be stripped.
+	olderReplayStream := &fakeStream{}
+	d.runtimeFailureDetail.Store(false)
+	d.quotaLimitMetadata.Store(false)
+	if err := d.replayRetainedEvents(t.Context(), olderReplayStream, opIDs); err != nil {
+		t.Fatalf("replayRetainedEvents(older) error = %v", err)
+	}
+	olderReplayEvents := olderReplayStream.snapshotEvents()
+	for _, opID := range opIDs {
+		f := decodeRawFailure(olderReplayEvents, opID)
+		for _, strippedKey := range []string{"detail", "quota_resets_at", "profile_id"} {
+			if _, present := f[strippedKey]; present {
+				t.Fatalf("older replay for %s must strip %s, got %+v", opID, strippedKey, f)
+			}
+		}
+		if f["runtime_type"] != "pi" {
+			t.Fatalf("older replay for %s lost runtime_type: %+v", opID, f)
+		}
 	}
 }
 

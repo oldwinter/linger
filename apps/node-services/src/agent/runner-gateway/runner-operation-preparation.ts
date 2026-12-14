@@ -38,6 +38,15 @@ import {
   type RunnerProviderPrepareTarget,
 } from "./runner-operation.js";
 
+export class RunnerWorkspaceGrantUnavailableError extends RunnerGatewayError {
+  readonly code = "workspace_grant_missing";
+
+  constructor(message = "Runner workspace grant is unavailable") {
+    super(message);
+    this.name = "RunnerWorkspaceGrantUnavailableError";
+  }
+}
+
 export class RunnerWorkspaceGrantReadOnlyError extends RunnerGatewayError {
   readonly code = "workspace_grant_read_only";
 
@@ -151,7 +160,7 @@ export class RunnerOperationPreparation {
       grant.tenant_id !== target.tenantId ||
       !grantAuthorized
     ) {
-      throw new RunnerGatewayError("Runner workspace grant is unavailable");
+      throw new RunnerWorkspaceGrantUnavailableError();
     }
     if (grant.mode !== "workspace-write") {
       throw new RunnerWorkspaceGrantReadOnlyError();
@@ -171,7 +180,7 @@ export class RunnerOperationPreparation {
     if (!model) {
       throw new LocalComputerModelError(
         runtimeType,
-        `Runner model "${selectedModel}" is unavailable for Runtime "${runtimeType}"`,
+        `Runner model is unavailable for Runtime "${runtimeType}"`,
       );
     }
     return model;

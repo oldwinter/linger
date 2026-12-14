@@ -18,7 +18,10 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
 } from "../../../src/agent/runner-gateway/runner-operation.js";
-import { RunnerWorkspaceGrantReadOnlyError } from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
+import {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
 import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
 
 const ROOM_REF = {
@@ -128,6 +131,9 @@ const createHarness = () => {
 
 const SENSITIVE_RAW_MESSAGE = String.raw`failed opening D:\Private\Client\secret.txt, \\fileserver\confidential\a.db, and /srv/tenant-secret/token with Bearer sk-secret1234567890abcdefghij`;
 
+const TOKEN_LIKE_SECRET_A = "sk_live_abc123456789";
+const TOKEN_LIKE_SECRET_B = "ghp_secretTokenValue123";
+
 const FORBIDDEN_LEAK_SUBSTRINGS = [
   String.raw`D:\Private\Client\secret.txt`,
   "Private",
@@ -136,6 +142,10 @@ const FORBIDDEN_LEAK_SUBSTRINGS = [
   "/srv/tenant-secret/token",
   "tenant-secret",
   "sk-secret1234567890",
+  TOKEN_LIKE_SECRET_A,
+  TOKEN_LIKE_SECRET_B,
+  "sk_live_",
+  "ghp_",
 ] as const;
 
 describe("RunLoop structured failure classification and Turn 2 drift recovery", () => {
@@ -148,6 +158,16 @@ describe("RunLoop structured failure classification and Turn 2 drift recovery", 
         runtime_type: "pi",
         detail:
           "stage=placement_drift; code=agent_runner_desired_state; error=AgentRunnerDesiredStateError",
+      },
+    },
+    {
+      name: "RunnerWorkspaceGrantUnavailableError becomes execution_failed (never computer_unavailable)",
+      error: new RunnerWorkspaceGrantUnavailableError(SENSITIVE_RAW_MESSAGE),
+      wantFailure: {
+        code: "execution_failed",
+        runtime_type: "pi",
+        detail:
+          "stage=workspace_authorization; code=workspace_grant_missing; error=RunnerWorkspaceGrantUnavailableError",
       },
     },
     {
@@ -223,6 +243,76 @@ describe("RunLoop structured failure classification and Turn 2 drift recovery", 
         code: "unclassified",
         runtime_type: "pi",
         detail: "stage=run_execution; error=non_error_thrown; type=string",
+      },
+    },
+    {
+      name: "token-shaped error.name and error.code are replaced with closed whitelist placeholders",
+      error: Object.assign(new Error(SENSITIVE_RAW_MESSAGE), {
+        name: TOKEN_LIKE_SECRET_A,
+        code: TOKEN_LIKE_SECRET_B,
+      }),
+      wantFailure: {
+        code: "unclassified",
+        runtime_type: "pi",
+        detail: "stage=run_execution; code=unknown; error=unknown_error",
+      },
+    },
+    {
+      name: "token-shaped RunnerOperationError code is mapped to unknown placeholder",
+      error: new RunnerOperationError(
+        TOKEN_LIKE_SECRET_A,
+        SENSITIVE_RAW_MESSAGE,
+        false,
+      ),
+      wantFailure: {
+        code: "execution_failed",
+        runtime_type: "pi",
+        detail:
+          "stage=runner_operation; code=unknown; error=RunnerOperationError",
+      },
+    },
+    {
+      name: "token-shaped RunnerGatewayError name and code are mapped to closed placeholders",
+      error: Object.assign(new RunnerGatewayError(SENSITIVE_RAW_MESSAGE), {
+        name: TOKEN_LIKE_SECRET_B,
+        code: TOKEN_LIKE_SECRET_A,
+      }),
+      wantFailure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail: "stage=runner_gateway; code=unknown; error=unknown_error",
+      },
+    },
+    {
+      name: "token-shaped cause name and code on ProviderRunStartError never leak",
+      error: new ProviderRunStartError(
+        "definitely_not_started",
+        SENSITIVE_RAW_MESSAGE,
+        {
+          cause: Object.assign(new Error(SENSITIVE_RAW_MESSAGE), {
+            name: TOKEN_LIKE_SECRET_A,
+            code: TOKEN_LIKE_SECRET_B,
+          }),
+        },
+      ),
+      wantFailure: {
+        code: "unclassified",
+        runtime_type: "pi",
+        detail:
+          "stage=run_start; error=ProviderRunStartError; cause=unknown_error; cause_code=unknown",
+      },
+    },
+    {
+      name: "token-shaped diagnosticStatus and diagnosticCode never leak from LocalRuntimeAdmissionUnavailableError",
+      error: new LocalRuntimeAdmissionUnavailableError(SENSITIVE_RAW_MESSAGE, {
+        diagnosticStatus: TOKEN_LIKE_SECRET_A,
+        diagnosticCode: TOKEN_LIKE_SECRET_B,
+      }),
+      wantFailure: {
+        code: "computer_unavailable",
+        runtime_type: "pi",
+        detail:
+          "stage=runtime_admission; code=runtime_not_ready; error=LocalRuntimeAdmissionUnavailableError; status=unknown; reason=unknown",
       },
     },
   ])(

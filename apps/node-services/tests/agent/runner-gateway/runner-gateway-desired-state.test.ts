@@ -11,9 +11,9 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 
 import {
-  RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
   type RunnerGatewayConnection,
   type RunnerGatewayPeer,
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
@@ -755,7 +755,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
         ownerActorId: "actor-bob",
       };
       await expect(gateway.startOperation(revokedOwnerTarget)).rejects.toThrow(
-        new RunnerGatewayError("Runner workspace grant is unavailable"),
+        new RunnerWorkspaceGrantUnavailableError(),
       );
       await expect(
         gateway.startOperation(revokedOwnerTarget),
@@ -766,7 +766,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
         workspaceGrantId: "grant-missing",
       });
       await expect(gateway.startOperation(missingGrantTarget)).rejects.toThrow(
-        new RunnerGatewayError("Runner workspace grant is unavailable"),
+        new RunnerWorkspaceGrantUnavailableError(),
       );
       await expect(
         gateway.startOperation(missingGrantTarget),

@@ -61,7 +61,10 @@ export const classifiedRunFailure = (
   if (error instanceof ProviderRunAdmissionUnavailableError) {
     const detail =
       error.cause instanceof LocalRuntimeAdmissionUnavailableError
-        ? formatAdmissionUnavailableDetail(error.cause, error.name)
+        ? formatAdmissionUnavailableDetail(
+            error.cause,
+            "ProviderRunAdmissionUnavailableError",
+          )
         : formatStructuredFailureDetail({
             stage: "runtime_admission",
             code: "runtime_not_ready",
