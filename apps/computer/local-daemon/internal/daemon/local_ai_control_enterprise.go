@@ -820,7 +820,7 @@ func (c *LocalAiController) RecordEnterprise(record privacy.EnterpriseAuditRecor
 	if c == nil {
 		return
 	}
-	c.Record(record.AuditRecord)
+	c.recordAudit(record.AuditRecord, record.TargetHost, record.DomainClass)
 	c.enqueueEnterpriseAirlockAudit(record)
 }
 
@@ -1158,12 +1158,7 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 	}
 
 	onChange := c.onAirlockPolicyChange
-	stateDir := c.stateDir
-	policySnap := c.policy
-	if c.policy.BlockCategories != nil {
-		policySnap.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
-	}
-	glossarySnap := append([]LocalAiGlossaryEntry{}, c.glossary...)
+	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	statusResp := c.orgPolicyStatusMapLocked(effOrg)
 	c.mu.Unlock()
 
@@ -1181,7 +1176,7 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 		}
 	}
 	c.persistOrgPolicySnapshot(stateDir, storedOrg)
-	c.persistAirlockConfigSnapshot(stateDir, policySnap, glossarySnap)
+	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
 	if onChange != nil {
 		go onChange()
 	}
@@ -1195,6 +1190,7 @@ func (c *LocalAiController) clearOrgPolicy() map[string]any {
 	if c.enterprise != nil {
 		c.enterprise.orgPolicy = nil
 	}
+	_ = c.syncDetectorRegexRulesLocked()
 	c.mu.Unlock()
 	if strings.TrimSpace(stateDir) != "" {
 		_ = os.Remove(filepath.Join(stateDir, orgPolicyFileName))
@@ -1408,6 +1404,7 @@ func (c *LocalAiController) applyCompiledOrgPolicyLocked(
 	merged := privacy.MergeGlossaryWithOrg(effOrg, toPrivacyGlossaryEntries(c.glossary))
 	c.glossary = fromPrivacyGlossaryEntries(merged)
 	c.detector.SetGlossary(merged)
+	_ = c.syncDetectorRegexRulesLocked()
 	return storedOrg
 }
 
