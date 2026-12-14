@@ -15,13 +15,22 @@ func (r *Runtime) handleRunsResume(ctx context.Context, payload []byte) (any, st
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	if strings.TrimSpace(p.RoomID) == "" || strings.TrimSpace(p.RunID) == "" {
+	roomID := strings.TrimSpace(p.RoomID)
+	runID := strings.TrimSpace(p.RunID)
+	requestID := strings.TrimSpace(p.RequestID)
+	if roomID == "" || runID == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("room_id and run_id are required")
 	}
-	res, err := r.store.ResumeRun(ctx, p.RoomID, p.RunID, p.RequestID)
+	res, err := r.store.ResumeRun(ctx, roomID, runID, requestID)
 	if err != nil {
 		return nil, "", err
 	}
-	r.coalescer.MarkDirty("core", "live", "room:"+p.RoomID, "run:"+p.RunID)
+	dirty := []string{"core", "live", "room:" + roomID, "run:" + runID}
+	if res.ResumedRunID != nil {
+		if resumedID := strings.TrimSpace(*res.ResumedRunID); resumedID != "" && resumedID != runID {
+			dirty = append(dirty, "run:"+resumedID)
+		}
+	}
+	r.coalescer.MarkDirty(dirty...)
 	return res, "", nil
 }

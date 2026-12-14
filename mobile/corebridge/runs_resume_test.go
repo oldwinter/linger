@@ -103,3 +103,101 @@ func TestRunsResumeRequiresRoomAndRun(t *testing.T) {
 		}
 	}
 }
+
+func TestRunsResumeTrimsWhitespaceInEndpointAndDirtyKeys(t *testing.T) {
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+	srv.SeedAllFixtures()
+
+	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
+	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	loginPayload, _ := json.Marshal(map[string]any{
+		"url":              srv.URL,
+		"email":            "alex@linger.dev",
+		"password":         "linger-pass",
+		"allow_plain_http": true,
+	})
+	loginReq, _ := json.Marshal(ActionRequest{ID: "r_login", Type: "auth.loginDirect", Payload: loginPayload})
+	if raw, dErr := rt.Dispatch(loginReq); dErr != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"room_id":    "  room_general  ",
+		"run_id":     "  run_interrupted_9  ",
+		"request_id": "  req-trim-1  ",
+	})
+	req, _ := json.Marshal(ActionRequest{ID: "r_resume_trim", Type: "runs.resume", Payload: payload})
+	raw, dErr := rt.Dispatch(req)
+	if dErr != nil {
+		t.Fatalf("runs.resume trimmed: %v (%s)", dErr, string(raw))
+	}
+	want := "POST /v1/rooms/room_general/runs/run_interrupted_9/resume"
+	endpoints := srv.SnapshotRequestedEndpoints()
+	if !slices.Contains(endpoints, want) {
+		t.Fatalf("expected trimmed endpoint %q, got %v", want, endpoints)
+	}
+	for _, ep := range endpoints {
+		if strings.Contains(ep, "%20") {
+			t.Fatalf("unexpected untrimmed %%20 in endpoint %q", ep)
+		}
+	}
+}
+
+func TestPushNotificationOpenedBlockedWhileBiometricLocked(t *testing.T) {
+	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
+	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	lockReq, _ := json.Marshal(ActionRequest{
+		ID:      "r_lock",
+		Type:    "lifecycle.setBiometricLocked",
+		Payload: json.RawMessage(`{"locked":true}`),
+	})
+	if raw, dErr := rt.Dispatch(lockReq); dErr != nil {
+		t.Fatalf("setBiometricLocked: %v (%s)", dErr, string(raw))
+	}
+	before := rt.store.Snapshot()
+	if !before.BiometricLocked || before.PendingDeepLink != "" {
+		t.Fatalf("unexpected initial locked snapshot: locked=%v pending=%q", before.BiometricLocked, before.PendingDeepLink)
+	}
+
+	for _, tc := range []struct {
+		id      string
+		payload string
+	}{
+		{
+			id:      "push_term",
+			payload: `{"kind":"terminal_blocked","room_id":"needs_you","event_id":"term_spoof"}`,
+		},
+		{
+			id:      "push_dec",
+			payload: `{"kind":"decision","decision_id":"dec_attacker_99","room_id":"room_victim","event_id":"evt_1"}`,
+		},
+	} {
+		req, _ := json.Marshal(ActionRequest{
+			ID:      tc.id,
+			Type:    "push.notificationOpened",
+			Payload: json.RawMessage(tc.payload),
+		})
+		raw, dErr := rt.Dispatch(req)
+		if dErr == nil || !strings.Contains(string(raw), `"code":"BIOMETRIC_LOCKED"`) {
+			t.Fatalf("%s: expected BIOMETRIC_LOCKED, got %s (%v)", tc.id, string(raw), dErr)
+		}
+		after := rt.store.Snapshot()
+		if !after.BiometricLocked || after.ActiveTab != before.ActiveTab || after.PendingDeepLink != "" {
+			t.Fatalf("%s: state mutated while locked: tab=%d (want %d) pending=%q", tc.id, after.ActiveTab, before.ActiveTab, after.PendingDeepLink)
+		}
+	}
+}

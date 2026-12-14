@@ -60,7 +60,13 @@
     <string name="runwatch_recovery_resume_anyway">仍然继续</string>
     <string name="runwatch_recovery_resuming">正在继续…</string>
     <string name="runwatch_recovery_resumed_toast">已继续被中断的运行。</string>
+    <string name="runwatch_recovery_already_resumed_toast">该中断运行已在其他端恢复。</string>
+    <string name="runwatch_recovery_already_active_toast">该房间已有正在进行的运行。</string>
+    <string name="runwatch_recovery_not_resumable_toast">该中断运行已无法恢复。</string>
     <string name="runwatch_recovery_resume_failed_toast">继续失败，请重试。</string>
+    <string name="runwatch_recovery_badge_interrupted">因重启中断</string>
+    <string name="runwatch_recovery_badge_paused_on_quit">退出时暂停</string>
+    <string name="runwatch_recovery_badge_cap_exhausted">已暂停自动恢复</string>
 
     <!-- Live tab: runs, background tasks, snooze -->
     <string name="runwatch_live_tab_runs">运行</string>

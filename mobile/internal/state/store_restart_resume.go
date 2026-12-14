@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
@@ -14,18 +15,79 @@ func (s *AppStore) ResumeRun(ctx context.Context, roomID, runID, requestID strin
 	if client == nil {
 		return api.RoomRunResumeResult{}, errors.New(i18n.T("state.err.not_connected"))
 	}
+	roomID = strings.TrimSpace(roomID)
+	runID = strings.TrimSpace(runID)
+	requestID = strings.TrimSpace(requestID)
 	res, err := client.ResumeRoomRun(ctx, roomID, runID, requestID)
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return api.RoomRunResumeResult{}, err
 	}
+	status := strings.TrimSpace(res.Status)
+	isNonResumable := status != "resumed" && status != "already_resumed" && status != "already_active"
 	if runs, rsErr := client.ListRoomRunStatuses(ctx, roomID); rsErr == nil {
 		s.mu.Lock()
 		s.mergeRoomRunsLocked(roomID, runs)
-		s.transientError = ""
+		if !isNonResumable {
+			s.transientError = ""
+		}
 		s.mu.Unlock()
 		s.notify()
 	}
-	s.SetStatusMessage(i18n.T("state.toast.run_resumed"))
+	switch status {
+	case "resumed":
+		s.SetStatusMessage(i18n.T("state.toast.run_resumed"))
+	case "already_resumed":
+		s.SetStatusMessage(i18n.T("state.toast.run_already_resumed"))
+	case "already_active":
+		s.SetStatusMessage(i18n.T("state.toast.run_already_active"))
+	default:
+		s.SetTransientError(i18n.T("state.toast.run_not_resumable"))
+	}
 	return res, nil
+}
+
+func (s *AppStore) refreshRoomRunStatusesAsync(ctx context.Context, gen uint64, targetRoomID string) {
+	s.mu.RLock()
+	if s.connGen != gen || s.client == nil {
+		s.mu.RUnlock()
+		return
+	}
+	client := s.client
+	currentRoomID := s.roomBodies.current
+	s.mu.RUnlock()
+
+	roomIDs := make([]string, 0, 2)
+	if id := strings.TrimSpace(targetRoomID); id != "" {
+		roomIDs = append(roomIDs, id)
+	}
+	if cur := strings.TrimSpace(currentRoomID); cur != "" && (len(roomIDs) == 0 || roomIDs[0] != cur) {
+		roomIDs = append(roomIDs, cur)
+	}
+	if len(roomIDs) == 0 {
+		return
+	}
+	go func() {
+		changed := false
+		for _, rid := range roomIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			runs, err := client.ListRoomRunStatuses(ctx, rid)
+			if err != nil {
+				continue
+			}
+			s.mu.Lock()
+			if s.connGen != gen || s.client != client {
+				s.mu.Unlock()
+				return
+			}
+			s.mergeRoomRunsLocked(rid, runs)
+			s.mu.Unlock()
+			changed = true
+		}
+		if changed {
+			s.notify()
+		}
+	}()
 }

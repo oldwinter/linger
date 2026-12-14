@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -58,11 +59,13 @@ import dev.oldwinter.lingerx.core.RunPresentationFold
 import dev.oldwinter.lingerx.core.RunRecoveryBadgeKind
 import dev.oldwinter.lingerx.core.RunRecoveryCauseKind
 import dev.oldwinter.lingerx.core.RunRecoverySummary
+import dev.oldwinter.lingerx.core.RunResumeOutcomeKind
 import dev.oldwinter.lingerx.core.RunResumePromptKind
 import dev.oldwinter.lingerx.core.RunStatus
 import dev.oldwinter.lingerx.core.RunTone
 import dev.oldwinter.lingerx.core.RunWatchController
 import dev.oldwinter.lingerx.core.dispatchManualResumeRun
+import dev.oldwinter.lingerx.core.parseManualResumeOutcome
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -78,7 +81,9 @@ import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.TurnTelemetryStrip
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -102,6 +107,7 @@ fun RunWatchScreen(
     dirtyScopes: Flow<List<String>>,
     onBack: () -> Unit,
     onShowToast: (message: String, isError: Boolean) -> Unit,
+    onSwitchRun: (newRunId: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -133,6 +139,9 @@ fun RunWatchScreen(
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
     val redeliveredToast = stringResource(R.string.runwatch_redelivered_toast)
     val resumedToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val alreadyResumedToast = stringResource(R.string.runwatch_recovery_already_resumed_toast)
+    val alreadyActiveToast = stringResource(R.string.runwatch_recovery_already_active_toast)
+    val notResumableToast = stringResource(R.string.runwatch_recovery_not_resumable_toast)
     val resumeFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
     fun report(resp: ActionResponseDto, okMessage: String, fallbackError: String? = null) {
         if (resp.ok) {
@@ -140,6 +149,23 @@ fun RunWatchScreen(
         } else {
             val errMsg = resp.message?.takeIf { it.isNotBlank() } ?: fallbackError
             errMsg?.let { onShowToast(it, true) }
+        }
+    }
+    fun reportManualResume(resp: ActionResponseDto) {
+        val outcome = parseManualResumeOutcome(resp)
+        val msg = when (outcome.kind) {
+            RunResumeOutcomeKind.RESUMED -> resumedToast
+            RunResumeOutcomeKind.ALREADY_RESUMED -> alreadyResumedToast
+            RunResumeOutcomeKind.ALREADY_ACTIVE -> alreadyActiveToast
+            RunResumeOutcomeKind.NOT_RESUMABLE -> notResumableToast
+            RunResumeOutcomeKind.FAILED -> outcome.errorMessage ?: resumeFailedToast
+        }
+        onShowToast(msg, outcome.isError)
+        if (outcome.shouldSwitchRun) {
+            val nextRunId = outcome.resumedRunId
+            if (!nextRunId.isNullOrBlank() && nextRunId != runId) {
+                onSwitchRun(nextRunId)
+            }
         }
     }
 
@@ -239,7 +265,7 @@ fun RunWatchScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (model.recovery.badgeKind != RunRecoveryBadgeKind.NONE) {
+                    if (model.recovery.showRecoveryCallout) {
                         RunRecoveryCallout(recovery = model.recovery)
                     }
                     if (model.statusDetail.isNotBlank()) {
@@ -249,7 +275,7 @@ fun RunWatchScreen(
                             color = colors.inkSecondary,
                         )
                     }
-                    if (model.failureCode.isNotBlank() && !model.recovery.canManualResume) {
+                    if (model.failureCode.isNotBlank() && model.recovery.shouldShowFailureCode) {
                         Text(
                             text = stringResource(R.string.runwatch_failure, model.failureCode),
                             style = TownTheme.typography.meta,
@@ -274,7 +300,7 @@ fun RunWatchScreen(
                                 },
                             ),
                             onClick = {
-                                controller.resumeRun { report(it, resumedToast, resumeFailedToast) }
+                                controller.resumeRun { reportManualResume(it) }
                             },
                             loading = state.resuming,
                             modifier = Modifier.fillMaxWidth(),
@@ -470,6 +496,9 @@ fun RunWatchChatBanner(
     var resuming by remember(run.runId) { mutableStateOf(false) }
     val resumeRequestId = remember(run.runId) { "android:${UUID.randomUUID()}" }
     val resumedToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val alreadyResumedToast = stringResource(R.string.runwatch_recovery_already_resumed_toast)
+    val alreadyActiveToast = stringResource(R.string.runwatch_recovery_already_active_toast)
+    val notResumableToast = stringResource(R.string.runwatch_recovery_not_resumable_toast)
     val resumeFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
 
     LaunchedEffect(run.runId, active) {
@@ -545,6 +574,10 @@ fun RunWatchChatBanner(
                 }
                 Box(
                     modifier = Modifier
+                        .defaultMinSize(
+                            minWidth = TownTheme.spacing.touchTarget,
+                            minHeight = TownTheme.spacing.touchTarget,
+                        )
                         .clip(RoundedCornerShape(999.dp))
                         .background(colors.surfaceElevated)
                         .border(0.75.dp, colors.borderHairline, RoundedCornerShape(999.dp))
@@ -553,25 +586,36 @@ fun RunWatchChatBanner(
                             haptics?.tick()
                             resuming = true
                             scope.launch(Dispatchers.IO) {
-                                val resp = dispatchManualResumeRun(
-                                    gateway = gateway,
-                                    roomId = run.roomId,
-                                    runId = run.runId,
-                                    requestId = resumeRequestId,
-                                )
-                                withContext(Dispatchers.Main) {
-                                    resuming = false
-                                    if (resp.ok) {
-                                        onShowToast(resumedToast)
-                                    } else {
-                                        onShowToast(
-                                            resp.message?.takeIf { it.isNotBlank() } ?: resumeFailedToast,
-                                        )
+                                val resp = try {
+                                    dispatchManualResumeRun(
+                                        gateway = gateway,
+                                        roomId = run.roomId,
+                                        runId = run.runId,
+                                        requestId = resumeRequestId,
+                                    )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    ActionResponseDto(ok = false, message = t.message)
+                                } finally {
+                                    withContext(NonCancellable + Dispatchers.Main) {
+                                        resuming = false
                                     }
+                                }
+                                val outcome = parseManualResumeOutcome(resp)
+                                val toastMsg = when (outcome.kind) {
+                                    RunResumeOutcomeKind.RESUMED -> resumedToast
+                                    RunResumeOutcomeKind.ALREADY_RESUMED -> alreadyResumedToast
+                                    RunResumeOutcomeKind.ALREADY_ACTIVE -> alreadyActiveToast
+                                    RunResumeOutcomeKind.NOT_RESUMABLE -> notResumableToast
+                                    RunResumeOutcomeKind.FAILED -> outcome.errorMessage ?: resumeFailedToast
+                                }
+                                withContext(Dispatchers.Main) {
+                                    onShowToast(toastMsg)
                                 }
                             }
                         }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -603,7 +647,7 @@ fun RunWatchChatBanner(
 @Composable
 private fun RunRecoveryCallout(recovery: RunRecoverySummary) {
     val colors = TownTheme.colors
-    val badge = recoveryBadgeLabel(recovery) ?: return
+    val badge = recoveryBadgeLabel(recovery) ?: recoveryPromptBadgeLabel(recovery) ?: return
     val causeText = when (recovery.causeKind) {
         RunRecoveryCauseKind.UPDATE_INSTALL -> stringResource(R.string.runwatch_recovery_cause_update_install)
         RunRecoveryCauseKind.HOST_RESTART -> stringResource(R.string.runwatch_recovery_cause_host_restart)
@@ -622,10 +666,10 @@ private fun RunRecoveryCallout(recovery: RunRecoverySummary) {
     ) {
         TownBadge(
             label = badge,
-            dotColor = if (recovery.badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED) {
-                colors.infoDot
-            } else {
-                colors.inkMuted
+            dotColor = when {
+                recovery.badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED -> colors.infoDot
+                recovery.canManualResume -> colors.warn
+                else -> colors.inkMuted
             },
         )
         if (causeText != null) {
@@ -646,6 +690,14 @@ private fun RunRecoveryCallout(recovery: RunRecoverySummary) {
             )
         }
     }
+}
+
+@Composable
+private fun recoveryPromptBadgeLabel(recovery: RunRecoverySummary): String? = when (recovery.resumePrompt) {
+    RunResumePromptKind.PAUSED_ON_QUIT -> stringResource(R.string.runwatch_recovery_badge_paused_on_quit)
+    RunResumePromptKind.CAP_EXHAUSTED -> stringResource(R.string.runwatch_recovery_badge_cap_exhausted)
+    RunResumePromptKind.INTERRUPTED -> stringResource(R.string.runwatch_recovery_badge_interrupted)
+    RunResumePromptKind.NONE -> null
 }
 
 @Composable

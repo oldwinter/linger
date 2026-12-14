@@ -422,7 +422,7 @@ fun SettingsPushScreen(
                             context = context,
                             title = testNotifTitle,
                             body = testNotifBody,
-                            deepLinkUri = "lingerx://approvals",
+                            deepLinkUri = PushBridgeHost.DEFAULT_APPROVAL_DEEP_LINK,
                         )
                         if (sent) {
                             onShowToast(testSentToast, false)

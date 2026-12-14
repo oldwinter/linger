@@ -228,6 +228,20 @@ func TestRunPresentationTrackerAndVoiceSessionStream(t *testing.T) {
 		t.Fatalf("expected 3 total presentation events (ordinal 3), got %d (ord %d)", len(gotEvents), tracker.LastOrdinal("run_1"))
 	}
 
+	// TeamHub canonical nested envelope {"kind":"agent_run.status_changed","run":{...}} (#1226).
+	srv.AppendPresentationEvent("run_1", json.RawMessage(`{"event_ordinal":4,"type":"presentation_output_created","output_text":"Auto-resumed output"}`))
+	evNested := api.RoomEventEnvelope{
+		RoomID:    "room_general",
+		EventType: "agent_run.status_changed",
+		Payload:   json.RawMessage(`{"kind":"agent_run.status_changed","run":{"run_id":"run_1","room_id":"room_general","status":"active","event_ordinal":4,"replied":false,"recovery_origin":"auto_restart","resumed_from_run_id":"run_0","resume_available":false}}`),
+	}
+	if err := tracker.HandleRoomEvent(context.Background(), evNested); err != nil {
+		t.Fatalf("HandleRoomEvent nested: %v", err)
+	}
+	if len(gotEvents) != 4 || tracker.LastOrdinal("run_1") != 4 {
+		t.Fatalf("expected 4 total presentation events after nested TeamHub SSE payload (ordinal 4), got %d (ord %d)", len(gotEvents), tracker.LastOrdinal("run_1"))
+	}
+
 	// Test VoiceSessionStream.
 	voiceCtx, voiceCancel := context.WithCancel(context.Background())
 	defer voiceCancel()

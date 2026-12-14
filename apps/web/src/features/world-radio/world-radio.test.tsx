@@ -403,7 +403,8 @@ describe("World Radio Phases 1-3", () => {
     };
 
     // Return exact Go local-daemon snake_case wire contracts to verify cross-stack alignment.
-    setWorldRadioFetchForTest(async (input) => {
+    const translateRequestBodies: Array<Record<string, unknown>> = [];
+    setWorldRadioFetchForTest(async (input, init) => {
       const url =
         typeof input === "string"
           ? input
@@ -433,6 +434,11 @@ describe("World Radio Phases 1-3", () => {
         });
       }
       if (url.endsWith("/translate-recent")) {
+        if (typeof init?.body === "string") {
+          translateRequestBodies.push(
+            JSON.parse(init.body) as Record<string, unknown>,
+          );
+        }
         return Response.json({
           transcript: "Konbanwa Tokyo",
           translation: "Good evening Tokyo",
@@ -505,11 +511,15 @@ describe("World Radio Phases 1-3", () => {
     expect(aiRes.filter.includeLanguages).toEqual(["ja"]);
 
     // 15s on-device translation over loopback bridge (Go transcript/translation/asr_model)
+    // Rounds fractional durationSec (12.5 -> 13) so older Daemons expecting int seconds accept it (#1200).
     const translation = await translateWorldRadioRecent15s("en");
     expect(translation.ok).toBe(true);
     expect(translation.originalText).toBe("Konbanwa Tokyo");
     expect(translation.translatedText).toBe("Good evening Tokyo");
     expect(translation.modelName).toBe("whisper-small");
+    expect(translateRequestBodies).toHaveLength(1);
+    expect(translateRequestBodies[0]?.seconds).toBe(13);
+    expect(Number.isInteger(translateRequestBodies[0]?.seconds)).toBe(true);
 
     // Break recall fades out smoothly and fires Desktop notification
     startWorldRadioBreak({

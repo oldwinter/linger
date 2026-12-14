@@ -1,12 +1,20 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class RestartResumeRunWatchTest {
 
@@ -209,5 +217,127 @@ class RestartResumeRunWatchTest {
         assertFalse(model.isLive)
         assertEquals(RunResumePromptKind.CAP_EXHAUSTED, model.recovery.resumePrompt)
         assertEquals(RunRecoveryCauseKind.HOST_RESTART, model.recovery.causeKind)
+        assertTrue(model.recovery.showRecoveryCallout)
+        assertFalse(model.recovery.shouldShowFailureCode)
+    }
+
+    @Test
+    fun `first resumable interruption without prior badge still renders callout and fallback failure code (#1226)`() {
+        val withoutCause = RunPresentationFold.recoverySummary(
+            RoomRunStatusDto(
+                runId = "run_first_int",
+                roomId = "room_1",
+                status = RunStatus.ABORTED,
+                resumeAvailable = true,
+            ),
+        )
+        assertEquals(RunRecoveryBadgeKind.NONE, withoutCause.badgeKind)
+        assertTrue(withoutCause.canManualResume)
+        assertTrue(withoutCause.showRecoveryCallout)
+        assertTrue(withoutCause.shouldShowFailureCode)
+
+        val withCause = RunPresentationFold.recoverySummary(
+            RoomRunStatusDto(
+                runId = "run_first_cause",
+                roomId = "room_1",
+                status = RunStatus.ABORTED,
+                resumeAvailable = true,
+                recoveryInterruptedCause = "manual_quit",
+            ),
+        )
+        assertEquals(RunRecoveryBadgeKind.NONE, withCause.badgeKind)
+        assertTrue(withCause.showRecoveryCallout)
+        assertFalse(withCause.shouldShowFailureCode)
+    }
+
+    @Test
+    fun `parseManualResumeOutcome distinguishes all 4 HTTP 200 resume states and switch targets (#1226)`() {
+        val resumed = parseManualResumeOutcome(
+            ActionResponseDto(
+                ok = true,
+                data = buildJsonObject {
+                    put("status", "resumed")
+                    put("resumed_run_id", "run_new_99")
+                },
+            ),
+        )
+        assertEquals(RunResumeOutcomeKind.RESUMED, resumed.kind)
+        assertFalse(resumed.isError)
+        assertTrue(resumed.shouldSwitchRun)
+        assertEquals("run_new_99", resumed.resumedRunId)
+
+        val alreadyResumed = parseManualResumeOutcome(
+            ActionResponseDto(
+                ok = true,
+                data = buildJsonObject {
+                    put("status", "already_resumed")
+                    put("resumed_run_id", "run_existing_77")
+                },
+            ),
+        )
+        assertEquals(RunResumeOutcomeKind.ALREADY_RESUMED, alreadyResumed.kind)
+        assertFalse(alreadyResumed.isError)
+        assertTrue(alreadyResumed.shouldSwitchRun)
+        assertEquals("run_existing_77", alreadyResumed.resumedRunId)
+
+        val alreadyActive = parseManualResumeOutcome(
+            ActionResponseDto(
+                ok = true,
+                data = buildJsonObject { put("status", "already_active") },
+            ),
+        )
+        assertEquals(RunResumeOutcomeKind.ALREADY_ACTIVE, alreadyActive.kind)
+        assertFalse(alreadyActive.isError)
+        assertFalse(alreadyActive.shouldSwitchRun)
+
+        val notResumable = parseManualResumeOutcome(
+            ActionResponseDto(
+                ok = true,
+                data = buildJsonObject { put("status", "not_resumable") },
+            ),
+        )
+        assertEquals(RunResumeOutcomeKind.NOT_RESUMABLE, notResumable.kind)
+        assertTrue(notResumable.isError)
+        assertFalse(notResumable.shouldSwitchRun)
+
+        val failed = parseManualResumeOutcome(
+            ActionResponseDto(ok = false, message = "network timeout"),
+        )
+        assertEquals(RunResumeOutcomeKind.FAILED, failed.kind)
+        assertTrue(failed.isError)
+        assertEquals("network timeout", failed.errorMessage)
+    }
+
+    @Test
+    fun `RunWatchController resumeRun resets resuming flag even when gateway throws (#1226)`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val throwingGateway = object : RunCoreGateway {
+                override val isActive: Boolean = true
+                override fun dispatch(type: String, payload: JsonObject): ActionResponseDto {
+                    throw IllegalStateException("bridge exploded")
+                }
+                override fun snapshot(scopes: List<String>): SnapshotResponseDto =
+                    SnapshotResponseDto(ok = true)
+            }
+            val controller = RunWatchController(
+                scope = scope,
+                roomId = "room_1",
+                runId = "run_dead",
+                gateway = throwingGateway,
+                resumeRequestId = "android:req-throw",
+            )
+            val latch = CountDownLatch(1)
+            controller.resumeRun { latch.countDown() }
+            // Even if Main dispatcher is unavailable in plain JVM tests, finally on IO resets resuming.
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (controller.state.value.resuming && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertFalse(controller.state.value.resuming)
+            latch.await(50, TimeUnit.MILLISECONDS)
+        } finally {
+            scope.cancel()
+        }
     }
 }

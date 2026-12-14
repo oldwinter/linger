@@ -914,3 +914,51 @@ func TestGatewayStreamHardeningUnicodeICYCSPAndHeaderOverflow(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayTranslateRecentAcceptsFloatSeconds(t *testing.T) {
+	dur := 6.4
+	gw := newTestGateway(t, GatewayOptions{
+		LocalASR: &fakeASR{
+			available: true,
+			res: ASRResult{
+				Text:     "Bonjour Paris",
+				Language: "fr",
+				Duration: &dur,
+				Model:    "whisper-tiny",
+			},
+		},
+		LocalLLM: &fakeLLM{
+			available: true,
+			res: LLMCompletionResult{
+				Content: "Hello Paris",
+				Model:   "qwen-local",
+			},
+		},
+	})
+	wavB64 := base64.StdEncoding.EncodeToString(makeTestWAV(1.5))
+	body, _ := json.Marshal(map[string]any{
+		"seconds":          6.4,
+		"target_language":  "en",
+		"audio_wav_base64": wavB64,
+	})
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.BaseURL()+"/v0/world-radio/translate-recent", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+gw.BearerToken())
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST translate-recent: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST translate-recent with float seconds = %d (%s), want 200", resp.StatusCode, string(raw))
+	}
+	var decoded translateRecentResponse
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if decoded.Transcript != "Bonjour Paris" || decoded.Translation != "Hello Paris" {
+		t.Fatalf("unexpected translate-recent response: %+v", decoded)
+	}
+}

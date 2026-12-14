@@ -1425,6 +1425,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"accepted": true}, "", nil
 
 	case "push.notificationOpened":
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", errors.New("push notification navigation blocked while app is biometric locked")
+		}
 		r.pushProv.emitOpened(payload)
 		return map[string]any{"accepted": true}, "", nil
 

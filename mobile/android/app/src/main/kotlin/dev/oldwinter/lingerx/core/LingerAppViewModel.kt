@@ -911,6 +911,24 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.RunWatch(roomId, runId, fromChat)) }
     }
 
+    fun switchRunWatch(roomId: String, newRunId: String) {
+        val cleanRoomId = roomId.trim()
+        val cleanRunId = newRunId.trim()
+        if (cleanRoomId.isEmpty() || cleanRunId.isEmpty()) return
+        val current = _uiState.value.route
+        val fromChat = when (current) {
+            is AppRoute.RunWatch -> current.fromChat
+            is AppRoute.RoomChat -> current.roomId == cleanRoomId
+            else -> false
+        }
+        _uiState.update { it.copy(route = AppRoute.RunWatch(cleanRoomId, cleanRunId, fromChat)) }
+        if (_uiState.value.nativeCoreActive) {
+            viewModelScope.launch(Dispatchers.IO) {
+                refreshScopes(listOf("live", "room:$cleanRoomId", "run:$cleanRunId"))
+            }
+        }
+    }
+
     fun openDocument(docId: String, initialTitle: String = "") {
         val cleanId = docId.trim()
         if (cleanId.isEmpty()) return
@@ -993,8 +1011,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun notifyPushOpened(payloadJson: String) {
         val trimmed = payloadJson.trim()
-        if (trimmed.isEmpty() || !_uiState.value.nativeCoreActive) return
+        val current = _uiState.value
+        if (trimmed.isEmpty() || !current.nativeCoreActive || current.core.biometricLocked) return
         viewModelScope.launch(Dispatchers.IO) {
+            if (_uiState.value.core.biometricLocked) return@launch
             runCatching {
                 val parsed = CoreBridgeJson.parseToJsonElement(trimmed)
                 CoreBridge.dispatch("push.notificationOpened", parsed)
