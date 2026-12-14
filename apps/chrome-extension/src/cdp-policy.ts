@@ -7,6 +7,10 @@ const BLOCKED_CDP_METHODS: ReadonlySet<string> = new Set([
   "Network.deleteCookies",
   "Network.clearBrowserCookies",
   "Network.clearBrowserCache",
+  // Browser-process fetches that bypass tab CORS and origin isolation.
+  "Network.loadNetworkResource",
+  // Disables page Content-Security-Policy enforcement in the owned tab.
+  "Page.setBypassCSP",
   // Deprecated Page alias for browser-wide download path redirection.
   "Page.setDownloadBehavior",
   // Browser-wide TLS certificate validation bypasses.
@@ -31,12 +35,37 @@ const ALLOWED_TARGET_METHODS: ReadonlySet<string> = new Set([
   "Target.detachFromTarget",
 ]);
 
+// Cross-origin, profile-wide, or host-scoped CDP domains that read or mutate
+// browser state outside the owned tab's active origin/session.
 const BLOCKED_CDP_DOMAINS: readonly string[] = [
+  "Autofill.",
+  "BackgroundService.",
+  "BluetoothEmulation.",
+  "CacheStorage.",
+  "Cast.",
+  "DOMStorage.",
+  "Database.",
+  "DeviceAccess.",
   "Extensions.",
+  "FedCm.",
+  "FileSystem.",
+  "IndexedDB.",
+  "PWA.",
+  "ServiceWorker.",
   "Storage.",
   "SystemInfo.",
+  "Tethering.",
   "Tracing.",
+  "WebAuthn.",
 ];
+
+const BLOCKED_CDP_METHODS_LOWER: ReadonlySet<string> = new Set(
+  [...BLOCKED_CDP_METHODS].map((method) => method.toLowerCase()),
+);
+
+const BLOCKED_CDP_DOMAINS_LOWER: readonly string[] = BLOCKED_CDP_DOMAINS.map(
+  (prefix) => prefix.toLowerCase(),
+);
 
 const ALLOWED_NAVIGATION_PROTOCOLS: ReadonlySet<string> = new Set([
   "http:",
@@ -85,20 +114,27 @@ export function assertAllowedNavigationUrl(rawUrl: unknown): void {
 }
 
 /**
- * Refuses browser-wide CDP methods that read or mutate global browser state
- * (cookies, permissions, targets, extensions) and validates navigation URLs.
+ * Refuses browser-wide, cross-origin, and CSP-bypass CDP methods that read or
+ * mutate global profile state outside the owned tab, and validates navigation
+ * URLs.
  */
 export function assertAllowedCdpMethod(
   method: string,
   params?: Record<string, unknown>,
 ): void {
+  const normalizedMethod =
+    typeof method === "string" ? method.toLowerCase() : "";
   if (
     typeof method !== "string" ||
     !CDP_METHOD_PATTERN.test(method) ||
-    BLOCKED_CDP_METHODS.has(method) ||
-    BLOCKED_CDP_DOMAINS.some((prefix) => method.startsWith(prefix)) ||
-    (method.startsWith("Browser.") && !ALLOWED_BROWSER_METHODS.has(method)) ||
-    (method.startsWith("Target.") && !ALLOWED_TARGET_METHODS.has(method))
+    BLOCKED_CDP_METHODS_LOWER.has(normalizedMethod) ||
+    BLOCKED_CDP_DOMAINS_LOWER.some((prefix) =>
+      normalizedMethod.startsWith(prefix),
+    ) ||
+    (normalizedMethod.startsWith("browser.") &&
+      !ALLOWED_BROWSER_METHODS.has(method)) ||
+    (normalizedMethod.startsWith("target.") &&
+      !ALLOWED_TARGET_METHODS.has(method))
   ) {
     throw new Error(
       `${String(method)} is not allowed: it changes or reads browser-wide state outside the owned tab`,
@@ -113,7 +149,7 @@ export function assertAllowedCdpMethod(
       `${method} with an explicit targetId is not allowed outside the owned tab`,
     );
   }
-  if (method === "Page.createIsolatedWorld") {
+  if (normalizedMethod === "page.createisolatedworld") {
     const grantLegacy = params?.["grantUniveralAccess"];
     const grantModern = params?.["grantUniversalAccess"];
     if (
@@ -125,7 +161,7 @@ export function assertAllowedCdpMethod(
       );
     }
   }
-  if (method === "Page.navigate") {
+  if (normalizedMethod === "page.navigate") {
     assertAllowedNavigationUrl(params?.["url"]);
   }
 }

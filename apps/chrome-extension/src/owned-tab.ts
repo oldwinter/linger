@@ -427,7 +427,7 @@ export class OwnedTab {
   }
 
   async detach(): Promise<void> {
-    if (this.#pausedForTakeover) {
+    if (this.#isTakeoverPaused()) {
       throw new Error(TAKEOVER_BLOCKED_ERROR);
     }
     this.#attachEpoch += 1;
@@ -437,6 +437,9 @@ export class OwnedTab {
     this.#cancelPendingScreencast();
     if (this.#attached) {
       await this.#overlay.uninstall();
+      if (this.#isTakeoverPaused()) {
+        throw new Error(TAKEOVER_BLOCKED_ERROR);
+      }
     }
     this.#setDialogOpen(false);
     this.#setAttached(false);
@@ -449,7 +452,7 @@ export class OwnedTab {
     method: string,
     params?: Record<string, unknown>,
   ): Promise<unknown> {
-    if (this.#pausedForTakeover) {
+    if (this.#isTakeoverPaused()) {
       throw new Error(TAKEOVER_BLOCKED_ERROR);
     }
     const target: ChromeDebuggee = cdpSessionId
@@ -478,11 +481,11 @@ export class OwnedTab {
           if (
             !this.#attached ||
             this.#disposed ||
-            this.#pausedForTakeover ||
+            this.#isTakeoverPaused() ||
             this.#navGeneration !== expectedGen
           ) {
             throw new Error(
-              this.#pausedForTakeover
+              this.#isTakeoverPaused()
                 ? TAKEOVER_BLOCKED_ERROR
                 : "Mouse event aborted: tab navigated or debugger detached",
             );
@@ -506,16 +509,24 @@ export class OwnedTab {
           if (
             !this.#attached ||
             this.#disposed ||
-            this.#pausedForTakeover ||
+            this.#isTakeoverPaused() ||
             this.#navGeneration !== expectedGen
           ) {
             throw new Error(
-              this.#pausedForTakeover
+              this.#isTakeoverPaused()
                 ? TAKEOVER_BLOCKED_ERROR
                 : "Mouse event aborted: tab navigated or debugger detached",
             );
           }
-          return await this.#api.debugger.sendCommand(target, method, params);
+          const mouseResult = await this.#api.debugger.sendCommand(
+            target,
+            method,
+            params,
+          );
+          if (this.#isTakeoverPaused()) {
+            throw new Error(TAKEOVER_BLOCKED_ERROR);
+          }
+          return mouseResult;
         });
       }
       if (!this.#dialogOpen) {
@@ -539,7 +550,11 @@ export class OwnedTab {
         }
       }
     }
-    return await this.#api.debugger.sendCommand(target, method, params);
+    const result = await this.#api.debugger.sendCommand(target, method, params);
+    if (this.#isTakeoverPaused()) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
+    return result;
   }
 
   async dispose(): Promise<void> {
@@ -643,34 +658,51 @@ export class OwnedTab {
     }
   }
 
+  #isTakeoverPaused(): boolean {
+    return this.#pausedForTakeover || this.session.pausedForTakeover === true;
+  }
+
+  #assertScreenshotAllowed(expectedAttachEpoch: number): void {
+    if (this.#isTakeoverPaused()) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
+    if (
+      this.#disposed ||
+      !this.#attached ||
+      this.#attachEpoch !== expectedAttachEpoch
+    ) {
+      throw new Error("Screenshot aborted: tab debugger detached");
+    }
+  }
+
   async #captureScreenshot(
     target: ChromeDebuggee,
     params: Record<string, unknown> | undefined,
   ): Promise<unknown> {
+    const expectedAttachEpoch = this.#attachEpoch;
+    this.#assertScreenshotAllowed(expectedAttachEpoch);
     // Skip overlay Runtime.evaluate and screencast while a JS modal dialog
     // blocks the renderer main thread so captureScreenshot never deadlocks.
     if (this.#dialogOpen) {
-      return await this.#api.debugger.sendCommand(
+      const dialogShot = await this.#api.debugger.sendCommand(
         target,
         "Page.captureScreenshot",
         params,
       );
+      this.#assertScreenshotAllowed(expectedAttachEpoch);
+      return dialogShot;
     }
     const viewport = await this.#overlay.hideForScreenshot();
-    if (this.#pausedForTakeover || this.#disposed || !this.#attached) {
-      throw new Error(
-        this.#pausedForTakeover
-          ? TAKEOVER_BLOCKED_ERROR
-          : "Screenshot aborted: tab debugger detached",
-      );
-    }
+    this.#assertScreenshotAllowed(expectedAttachEpoch);
     try {
       if (!this.#overlay.lastHideTimedOut && canUseScreencastFastPath(params)) {
         const fastFrame = await this.#captureViaScreencast(
           target,
           params,
           viewport,
+          expectedAttachEpoch,
         );
+        this.#assertScreenshotAllowed(expectedAttachEpoch);
         if (fastFrame !== undefined) {
           return fastFrame;
         }
@@ -697,25 +729,34 @@ export class OwnedTab {
           "Page.captureScreenshot",
           cleanParams,
         );
+        this.#assertScreenshotAllowed(expectedAttachEpoch);
         const rescaled = await rescaleScreenshotResult(
           raw,
           clip,
           viewport,
           cleanParams,
         );
+        this.#assertScreenshotAllowed(expectedAttachEpoch);
         if (rescaled !== undefined) {
           return rescaled;
         }
         // Offscreen crop/rescale failed; never leak uncropped full-viewport
         // pixels when a sub-clip was requested — fall back to Chrome's native clip.
       }
-      return await this.#api.debugger.sendCommand(
+      const screenshot = await this.#api.debugger.sendCommand(
         target,
         "Page.captureScreenshot",
         params,
       );
+      this.#assertScreenshotAllowed(expectedAttachEpoch);
+      return screenshot;
     } finally {
-      if (this.#attached && !this.#disposed) {
+      if (
+        this.#attached &&
+        !this.#disposed &&
+        !this.#isTakeoverPaused() &&
+        this.#attachEpoch === expectedAttachEpoch
+      ) {
         this.#overlay.showAfterScreenshot();
       }
     }
@@ -725,8 +766,15 @@ export class OwnedTab {
     target: ChromeDebuggee,
     params: Record<string, unknown> | undefined,
     viewport: OverlayViewportMetrics | undefined,
+    expectedAttachEpoch: number,
   ): Promise<{ readonly data: string } | undefined> {
-    if (this.#pendingScreencast !== undefined) {
+    if (
+      this.#pendingScreencast !== undefined ||
+      this.#isTakeoverPaused() ||
+      this.#disposed ||
+      !this.#attached ||
+      this.#attachEpoch !== expectedAttachEpoch
+    ) {
       return undefined;
     }
     const quality =
@@ -770,14 +818,35 @@ export class OwnedTab {
         "Page.startScreencast",
         screencastParams,
       );
+      if (
+        this.#isTakeoverPaused() ||
+        this.#disposed ||
+        !this.#attached ||
+        this.#attachEpoch !== expectedAttachEpoch
+      ) {
+        return undefined;
+      }
       const data = await framePromise;
+      if (
+        this.#isTakeoverPaused() ||
+        this.#disposed ||
+        !this.#attached ||
+        this.#attachEpoch !== expectedAttachEpoch
+      ) {
+        return undefined;
+      }
       return data !== undefined ? { data } : undefined;
     } catch {
       return undefined;
     } finally {
       clearTimeout(timer);
       pending.settled = true;
-      if (this.#attached && !this.#disposed) {
+      if (
+        this.#attached &&
+        !this.#disposed &&
+        !this.#isTakeoverPaused() &&
+        this.#attachEpoch === expectedAttachEpoch
+      ) {
         await this.#api.debugger
           .sendCommand(target, "Page.stopScreencast")
           .catch(() => {});
@@ -792,6 +861,10 @@ export class OwnedTab {
     const pending = this.#pendingScreencast;
     if (!pending || pending.target.sessionId !== source.sessionId) {
       return false;
+    }
+    if (this.#isTakeoverPaused() || this.#disposed || !this.#attached) {
+      this.#cancelPendingScreencast();
+      return true;
     }
     if (typeof params === "object" && params !== null) {
       const frame = params as { data?: unknown; sessionId?: unknown };
@@ -842,7 +915,7 @@ export class OwnedTab {
   }
 
   #reannounceLater(): void {
-    if (this.#disposed || this.#pausedForTakeover || this.session.closed) {
+    if (this.#disposed || this.#isTakeoverPaused() || this.session.closed) {
       return;
     }
     const now = Date.now();
@@ -853,11 +926,17 @@ export class OwnedTab {
       if (this.#reannounceTimer === timer) {
         this.#reannounceTimer = undefined;
       }
-      if (this.#disposed || this.session.closed) return;
+      if (this.#disposed || this.#isTakeoverPaused() || this.session.closed) {
+        return;
+      }
       void this.#api.tabs
         .get(this.tabId)
         .then((tab) => {
-          if (!this.#disposed && !this.session.closed) {
+          if (
+            !this.#disposed &&
+            !this.#isTakeoverPaused() &&
+            !this.session.closed
+          ) {
             this.#announce(tab);
           }
         })
@@ -867,7 +946,7 @@ export class OwnedTab {
   }
 
   #announce(tab: ChromeTab): void {
-    if (this.#announced || this.#pausedForTakeover || !isDebuggableTab(tab)) {
+    if (this.#announced || this.#isTakeoverPaused() || !isDebuggableTab(tab)) {
       return;
     }
     this.#announced = true;

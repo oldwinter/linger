@@ -121,12 +121,100 @@ describe("cdp-policy", () => {
     for (const allowed of [
       "Page.navigate",
       "Page.captureScreenshot",
+      "Page.getLayoutMetrics",
       "Runtime.evaluate",
+      "Runtime.callFunctionOn",
+      "Input.dispatchMouseEvent",
+      "Input.dispatchKeyEvent",
+      "Input.insertText",
+      "DOM.getDocument",
       "DOM.setFileInputFiles",
+      "Accessibility.getFullAXTree",
       "Emulation.setFocusEmulationEnabled",
     ]) {
       expect(() => assertAllowedCdpMethod(allowed)).not.toThrow();
     }
+  });
+
+  it("blocks cross-origin storage, worker, identity, autofill, filesystem, host, and CSP-bypass CDP methods including case variations", () => {
+    for (const blocked of [
+      // DOMStorage.*
+      "DOMStorage.enable",
+      "DOMStorage.getDOMStorageItems",
+      "DOMStorage.setDOMStorageItem",
+      "DOMStorage.removeDOMStorageItem",
+      "DOMStorage.clear",
+      // IndexedDB.*
+      "IndexedDB.requestDatabaseNames",
+      "IndexedDB.requestData",
+      "IndexedDB.deleteDatabase",
+      "IndexedDB.clearObjectStore",
+      // CacheStorage.*
+      "CacheStorage.requestCacheNames",
+      "CacheStorage.requestEntries",
+      "CacheStorage.requestCachedResponse",
+      "CacheStorage.deleteCache",
+      // ServiceWorker.*
+      "ServiceWorker.enable",
+      "ServiceWorker.unregister",
+      "ServiceWorker.deliverPushMessage",
+      "ServiceWorker.dispatchSyncEvent",
+      // BackgroundService.*
+      "BackgroundService.startObserving",
+      "BackgroundService.setRecording",
+      "BackgroundService.clearEvents",
+      // Autofill.*
+      "Autofill.enable",
+      "Autofill.trigger",
+      "Autofill.setAddresses",
+      // WebAuthn.*
+      "WebAuthn.enable",
+      "WebAuthn.addVirtualAuthenticator",
+      "WebAuthn.getCredentials",
+      // FedCm.*
+      "FedCm.enable",
+      "FedCm.selectAccount",
+      "FedCm.confirmIdpLogin",
+      // FileSystem.*
+      "FileSystem.getDirectory",
+      // Page CSP bypass
+      "Page.setBypassCSP",
+      // Additional cross-origin / host-scoped escape primitives
+      "Network.loadNetworkResource",
+      "BluetoothEmulation.enable",
+      "Cast.startDesktopMirroring",
+      "Database.executeSQL",
+      "DeviceAccess.selectPrompt",
+      "PWA.install",
+      "Tethering.bind",
+      // Case-variation bypass attempts
+      "domstorage.getDOMStorageItems",
+      "DOMSTORAGE.clear",
+      "indexeddb.requestData",
+      "serviceworker.unregister",
+      "webauthn.addVirtualAuthenticator",
+      "page.setBypassCSP",
+      "PAGE.SETBYPASSCSP",
+      "network.getAllCookies",
+      "browser.close",
+      "browser.getVersion",
+      "target.createTarget",
+      "target.getTargetInfo",
+    ]) {
+      expect(() => assertAllowedCdpMethod(blocked), blocked).toThrow(
+        /not allowed/u,
+      );
+    }
+
+    expect(() =>
+      assertAllowedCdpMethod("page.navigate", { url: "chrome://settings" }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("page.createIsolatedWorld", {
+        frameId: "frame-1",
+        grantUniversalAccess: true,
+      }),
+    ).toThrow(/not allowed/u);
   });
 
   it("allows only web/blank/data/http-blob URLs as debuggable", () => {
