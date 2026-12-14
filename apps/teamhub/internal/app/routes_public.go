@@ -468,6 +468,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminal/keys", nil, session, a.sendHerdrCoreTerminalKeys),
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminal/interrupt", nil, session, a.interruptHerdrCoreTerminal),
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminal/kill", nil, session, a.killHerdrCoreTerminal),
+		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminal/label", nil, session, a.labelHerdrCoreTerminal),
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminal/put", nil, session, a.putHerdrCoreTerminalFile),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/templates", nil, session, a.listHerdrCoreTemplates),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/machines", nil, session, a.listHerdrCoreMachines),

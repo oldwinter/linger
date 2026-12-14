@@ -6766,6 +6766,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/computers/{computerId}/herdr-core/terminal/label": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update or delete free-form labels on one herdr-core terminal. */
+    post: operations["labelHerdrCoreTerminal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/computers/{computerId}/herdr-core/terminal/put": {
     parameters: {
       query?: never;
@@ -20271,6 +20290,12 @@ export interface components {
     };
     HerdrCoreTerminalKillResponse: {
       ok: boolean;
+    };
+    HerdrCoreTerminalLabelRequest: {
+      address: string;
+      labels: {
+        [key: string]: string | null;
+      };
     };
     HerdrCoreTerminalPutRequest: {
       address: string;
@@ -36203,6 +36228,48 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["HerdrCoreTerminalKillResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  labelHerdrCoreTerminal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreTerminalLabelRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated terminal summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreTerminalResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

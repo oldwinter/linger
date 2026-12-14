@@ -200,6 +200,31 @@ export function editTab(layout: Layout, change: (tab: Tab) => Tab): Layout {
     ),
   }));
 }
+export function setPaneOwned(
+  layout: Layout,
+  id: string,
+  owned: boolean,
+): Layout {
+  let changed = false;
+  const projects = layout.projects.map((project) => {
+    let projectChanged = false;
+    const tabs = project.tabs.map((tab) => {
+      const nextTree = mapTree(tab.tree, (node) => {
+        if ("id" in node && node.id === id && node.owned !== owned) {
+          changed = true;
+          projectChanged = true;
+          return { ...node, owned };
+        }
+        return node;
+      });
+      return nextTree && nextTree !== tab.tree
+        ? { ...tab, tree: nextTree }
+        : tab;
+    });
+    return projectChanged ? { ...project, tabs } : project;
+  });
+  return changed ? { ...layout, projects } : layout;
+}
 export function detachPane(layout: Layout, id: string) {
   return editProject(layout, (p) => {
     const tab = p.tabs[p.index];

@@ -189,11 +189,22 @@ function classifyHttpError(
   message?: string,
 ): HerdrCoreApiErrorKind {
   const upper = code?.toUpperCase();
+  if (
+    upper === "LOCAL_COMPUTER_OFFLINE" ||
+    upper === "COMPUTER_OFFLINE" ||
+    upper === "HERDR_CORE_OFFLINE"
+  ) {
+    return "offline";
+  }
   if (status === 501 || (status === 404 && !upper)) {
     return "not_implemented";
   }
   if (status === 404) {
-    if (upper === "NOT_FOUND" || upper === "LOCAL_COMPUTER_NOT_FOUND") {
+    if (
+      upper === "NOT_FOUND" ||
+      upper === "LOCAL_COMPUTER_NOT_FOUND" ||
+      upper === "HERDR_CORE_NOT_FOUND"
+    ) {
       return "not_found";
     }
     return "not_implemented";
@@ -203,13 +214,6 @@ function classifyHttpError(
   if (status === 413 || upper === "PAYLOAD_TOO_LARGE")
     return "payload_too_large";
   if (status === 502 || status === 503 || status === 504) {
-    if (
-      upper === "LOCAL_COMPUTER_OFFLINE" ||
-      upper === "COMPUTER_OFFLINE" ||
-      upper === "HERDR_CORE_OFFLINE"
-    ) {
-      return "offline";
-    }
     if (
       upper === "HERDR_CORE_NOT_INSTALLED" ||
       (typeof message === "string" && NOT_INSTALLED_PATTERN.test(message))
@@ -579,10 +583,20 @@ export function createHerdrCoreClient(
       });
     },
     labelTerminal: (address, labels) =>
-      requestJson<Record<string, unknown>>("/terminal/label", {
-        method: "POST",
-        body: { address, labels },
-      }),
+      teamHubApi
+        ? runTeamHub<Record<string, unknown>>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/terminal/label",
+              {
+                params: { path: { computerId } },
+                body: { address, labels: { ...labels } },
+              },
+            ),
+          )
+        : requestJson<Record<string, unknown>>("/terminal/label", {
+            method: "POST",
+            body: { address, labels },
+          }),
     putFile: (input) =>
       teamHubApi
         ? runTeamHub<HerdrCorePutResponse>(() =>

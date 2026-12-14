@@ -159,6 +159,38 @@ export function LazyXtermView({
     ws.send(JSON.stringify(message));
   }, []);
 
+  const prevInteractivePropRef = useRef(interactive);
+  useEffect(() => {
+    if (prevInteractivePropRef.current === interactive) return;
+    prevInteractivePropRef.current = interactive;
+    const nextObserve = !interactive;
+    if (observeRef.current === nextObserve) return;
+    observeRef.current = nextObserve;
+    setObserve(nextObserve);
+    setObserveNudge(false);
+    setErrorText(null);
+    const fit = fitRef.current;
+    const term = termRef.current;
+    if (!nextObserve && fit) {
+      try {
+        fit.fit();
+      } catch {
+        // Ignore fit metrics errors when container has not painted yet.
+      }
+    }
+    sendControl({
+      type: "mode",
+      observe: nextObserve,
+      ...(term ? { cols: term.cols, rows: term.rows } : {}),
+    });
+    if (!nextObserve) {
+      sendControl({ type: "focus", focused: true });
+      if (focusRef.current) {
+        term?.focus();
+      }
+    }
+  }, [interactive, sendControl]);
+
   const toggleMode = useCallback(() => {
     const nextObserve = !observeRef.current;
     observeRef.current = nextObserve;

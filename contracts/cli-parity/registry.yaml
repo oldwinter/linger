@@ -146,6 +146,13 @@ operations:
       - kill
     server_action: call_herdr_core
   - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/label
+    operation_id: labelHerdrCoreTerminal
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr Space and Tab label adoption alongside docs/herdr-app; Agents label terminals via computer hc run --label or call_herdr_core.
+  - method: POST
     path: /api/v1/computers/{computerId}/herdr-core/terminal/put
     operation_id: putHerdrCoreTerminalFile
     domain: computer

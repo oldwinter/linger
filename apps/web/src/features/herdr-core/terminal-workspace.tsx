@@ -42,6 +42,7 @@ import {
   panes,
   removeProject,
   restoreLayout,
+  setPaneOwned,
   setRatio,
   type Axis,
   type Box,
@@ -145,6 +146,9 @@ export function TerminalWorkspace({
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
   const [paneViews, setPaneViews] = useState<Record<string, PaneViewMode>>({});
+  const [paneWriteGrants, setPaneWriteGrants] = useState<
+    Record<string, boolean>
+  >({});
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
@@ -265,7 +269,14 @@ export function TerminalWorkspace({
   }
   function attach(term: HerdrCoreTerminal, own = false) {
     setList(false);
+    onLaunchOpen(false);
     setLayout((prev) => addPane(prev, paneFor(coreId, term, own)));
+  }
+  function setPaneWrite(id: string, writable: boolean) {
+    setPaneWriteGrants((prev) =>
+      prev[id] === writable ? prev : { ...prev, [id]: writable },
+    );
+    setLayout((prev) => setPaneOwned(prev, id, writable));
   }
   function cycle(direction: number, tabs = false) {
     if (!project || !tab) return;
@@ -308,6 +319,12 @@ export function TerminalWorkspace({
       removePreference(storageKey + ".scroll." + id);
     }
     setPaneViews((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setPaneWriteGrants((prev) => {
       if (!(id in prev)) return prev;
       const next = { ...prev };
       delete next[id];
@@ -505,7 +522,10 @@ export function TerminalWorkspace({
         {tool(
           Folder01Icon,
           t(m.launchTerminal),
-          () => onLaunchOpen(true),
+          () => {
+            setList(false);
+            onLaunchOpen(true);
+          },
           busy,
         )}
         <div
@@ -629,14 +649,16 @@ export function TerminalWorkspace({
                   </ul>
                 </section>
               ) : null}
-              {renderLaunch(
-                project?.cwd ?? "",
-                attach,
-                () => onLaunchOpen(false),
-                {
-                  inline: true,
-                },
-              )}
+              {!launchOpen
+                ? renderLaunch(
+                    project?.cwd ?? "",
+                    attach,
+                    () => onLaunchOpen(false),
+                    {
+                      inline: true,
+                    },
+                  )
+                : null}
             </div>
           ) : null}
           {shape.leaves.map(({ pane, box }) => {
@@ -647,7 +669,20 @@ export function TerminalWorkspace({
             const workItem = term?.labels?.["linger.work_item"];
             const focused = active === pane;
             const hidden = zoom && !focused;
-            const paneMode = paneViews[pane.id] ?? "terminal";
+            const isLive = term?.state === "live";
+            const isFinished = term?.state === "finished";
+            const canInspectTerm = Boolean((isLive || isFinished) && !error);
+            const requestedPaneMode =
+              paneViews[pane.id] ?? (isFinished ? "transcript" : "terminal");
+            const paneMode: PaneViewMode =
+              isFinished && requestedPaneMode === "terminal"
+                ? "transcript"
+                : requestedPaneMode;
+            const paneCanWrite = Boolean(
+              term &&
+              (paneWriteGrants[pane.id] ??
+                (isLive ? pane.owned && canResumeShell(term) : pane.owned)),
+            );
             const setPaneMode = (nextMode: PaneViewMode) =>
               setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
             const focusPaneToolbar = () => {
@@ -684,25 +719,27 @@ export function TerminalWorkspace({
                   </button>
                 ) : null}
                 {term ? <HerdrCoreStatusPill terminal={term} compact /> : null}
-                {term ? (
+                {canInspectTerm ? (
                   <div
                     aria-label={t(m.viewModeLabel)}
                     className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
                     role="group"
                   >
-                    <button
-                      aria-pressed={paneMode === "terminal"}
-                      className={cn(
-                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                        paneMode === "terminal"
-                          ? "bg-card text-foreground shadow-outline"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => setPaneMode("terminal")}
-                      type="button"
-                    >
-                      {t(m.paneViewTerminal)}
-                    </button>
+                    {isLive ? (
+                      <button
+                        aria-pressed={paneMode === "terminal"}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                          paneMode === "terminal"
+                            ? "bg-card text-foreground shadow-outline"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        onClick={() => setPaneMode("terminal")}
+                        type="button"
+                      >
+                        {t(m.paneViewTerminal)}
+                      </button>
+                    ) : null}
                     <button
                       aria-pressed={paneMode === "changes"}
                       className={cn(
@@ -781,39 +818,49 @@ export function TerminalWorkspace({
                   hidden ? "hidden" : "flex",
                 )}
               >
-                {term?.state === "live" && !error ? (
+                {canInspectTerm && term ? (
                   <>
-                    <div
-                      className={cn(
-                        "min-h-0 flex-1 flex-col",
-                        paneMode === "terminal" ? "flex" : "hidden",
-                      )}
-                    >
-                      <Suspense fallback={<span>{t(m.connectingPty)}</span>}>
-                        <Xterm
-                          key={pane.id}
-                          address={term.address}
-                          client={client}
-                          initialCols={term.cols}
-                          initialRows={term.rows}
-                          history={5000}
-                          compact
-                          onEscapeFocus={focusPaneToolbar}
-                          toolbar={toolbarLeading}
-                          toolbarTrailing={toolbarTrailing}
-                          focused={focused && !list && paneMode === "terminal"}
-                          interactive={pane.owned && canResumeShell(term)}
-                          scrollKey={
-                            storageKey && storageKey + ".scroll." + pane.id
-                          }
-                          onStatusMessage={(msg) => {
-                            if (msg.type === "status" || msg.type === "closed")
-                              refresh();
-                          }}
-                        />
-                      </Suspense>
-                    </div>
-                    {paneMode !== "terminal" ? (
+                    {isLive ? (
+                      <div
+                        className={cn(
+                          "min-h-0 flex-1 flex-col",
+                          paneMode === "terminal" ? "flex" : "hidden",
+                        )}
+                      >
+                        <Suspense fallback={<span>{t(m.connectingPty)}</span>}>
+                          <Xterm
+                            key={pane.id}
+                            address={term.address}
+                            client={client}
+                            initialCols={term.cols}
+                            initialRows={term.rows}
+                            history={5000}
+                            compact
+                            onEscapeFocus={focusPaneToolbar}
+                            onModeChange={(writable) =>
+                              setPaneWrite(pane.id, writable)
+                            }
+                            toolbar={toolbarLeading}
+                            toolbarTrailing={toolbarTrailing}
+                            focused={
+                              focused && !list && paneMode === "terminal"
+                            }
+                            interactive={paneCanWrite}
+                            scrollKey={
+                              storageKey && storageKey + ".scroll." + pane.id
+                            }
+                            onStatusMessage={(msg) => {
+                              if (
+                                msg.type === "status" ||
+                                msg.type === "closed"
+                              )
+                                refresh();
+                            }}
+                          />
+                        </Suspense>
+                      </div>
+                    ) : null}
+                    {!isLive || paneMode !== "terminal" ? (
                       <div className="flex min-h-0 flex-1 flex-col gap-1">
                         <div
                           className="flex items-center justify-between gap-1 overflow-x-auto"
@@ -830,16 +877,29 @@ export function TerminalWorkspace({
                             key={term.address}
                             onRefreshWorkbench={refresh}
                             onSendToRoomChat={onSendToRoomChat}
-                            onTakeOver={() => setPaneMode("terminal")}
+                            onTakeOver={
+                              isLive
+                                ? () => {
+                                    setPaneWrite(pane.id, true);
+                                    setPaneMode("terminal");
+                                  }
+                                : undefined
+                            }
                             terminal={term}
                           />
                         ) : (
                           <TerminalLightView
-                            canWrite={pane.owned && canResumeShell(term)}
+                            canWrite={paneCanWrite}
                             client={client}
                             key={pane.id}
                             onRefreshList={refresh}
-                            onToggleWrite={() => setPaneMode("terminal")}
+                            onToggleWrite={() => {
+                              const nextWrite = !paneCanWrite;
+                              setPaneWrite(pane.id, nextWrite);
+                              if (nextWrite && isLive) {
+                                setPaneMode("terminal");
+                              }
+                            }}
                             terminal={term}
                           />
                         )}
@@ -964,7 +1024,7 @@ export function TerminalWorkspace({
             })}
         </div>
       </div>
-      {launchOpen && tab
+      {launchOpen
         ? renderLaunch(project?.cwd ?? "", attach, () => onLaunchOpen(false))
         : null}
     </div>

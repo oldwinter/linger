@@ -469,6 +469,51 @@ terminalKill:
             schema:
               $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
 
+terminalLabel:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: labelHerdrCoreTerminal
+    summary: Update or delete free-form labels on one herdr-core terminal.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreTerminalLabelRequest"
+    responses:
+      "200":
+        description: Updated terminal summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreTerminalResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
 terminalPut:
   parameters:
     - name: computerId

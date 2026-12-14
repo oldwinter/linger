@@ -8,7 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { HerdrCoreClient } from "./api";
+import { createHerdrCoreClient, type HerdrCoreClient } from "./api";
+import { HerdrCoreCockpitCard } from "./herdr-core-cockpit-card";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { TerminalLightView } from "./terminal-light-view";
@@ -278,5 +279,88 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("recovered output")).toBeVisible();
     expect(readTerminal).toHaveBeenCalledTimes(2);
+  });
+
+  it("classifies 409 LOCAL_COMPUTER_OFFLINE as offline in Cockpit, 404 HERDR_CORE_NOT_FOUND as not_found, and relays labelTerminal via teamHubApi (#1204)", async () => {
+    const offlineClient = createHerdrCoreClient({
+      baseOrigin: "https://linger.example.com",
+      computerId: "comp-offline",
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "LOCAL_COMPUTER_OFFLINE",
+                message: "Local Computer is offline",
+              },
+            }),
+            { headers: { "content-type": "application/json" }, status: 409 },
+          ),
+      ),
+    });
+
+    await expect(offlineClient.getStatus()).rejects.toMatchObject({
+      code: "LOCAL_COMPUTER_OFFLINE",
+      kind: "offline",
+      status: 409,
+    });
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <HerdrCoreCockpitCard
+          client={offlineClient}
+          computerId="comp-offline"
+        />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("herdr-core offline")).toBeVisible();
+    expect(
+      screen.getByText("Reconnect this Computer to monitor live terminals."),
+    ).toBeVisible();
+    expect(screen.queryByText("hc server start")).toBeNull();
+
+    const notFoundClient = createHerdrCoreClient({
+      baseOrigin: "https://linger.example.com",
+      computerId: "comp-1",
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "HERDR_CORE_NOT_FOUND",
+                message: "terminal not found",
+              },
+            }),
+            { headers: { "content-type": "application/json" }, status: 404 },
+          ),
+      ),
+    });
+    await expect(notFoundClient.getTerminal("t-gone")).rejects.toMatchObject({
+      code: "HERDR_CORE_NOT_FOUND",
+      kind: "not_found",
+      status: 404,
+    });
+
+    const postSpy = vi.fn(async () => ({
+      data: { terminal: makeTerminal({ address: "t1" }) },
+    }));
+    const relayClient = createHerdrCoreClient({
+      computerId: "comp-1",
+      teamHubApi: { POST: postSpy } as never,
+    });
+    await relayClient.labelTerminal("t1", {
+      "herdr.space": "sp-main",
+      "old.label": null,
+    });
+    expect(postSpy).toHaveBeenCalledWith(
+      "/api/v1/computers/{computerId}/herdr-core/terminal/label",
+      {
+        body: {
+          address: "t1",
+          labels: { "herdr.space": "sp-main", "old.label": null },
+        },
+        params: { path: { computerId: "comp-1" } },
+      },
+    );
   });
 });

@@ -7460,6 +7460,8 @@ paths:
     $ref: '../paths/web-herdr-core.yaml#/terminalInterrupt'
   /api/v1/computers/{computerId}/herdr-core/terminal/kill:
     $ref: '../paths/web-herdr-core.yaml#/terminalKill'
+  /api/v1/computers/{computerId}/herdr-core/terminal/label:
+    $ref: '../paths/web-herdr-core.yaml#/terminalLabel'
   /api/v1/computers/{computerId}/herdr-core/terminal/put:
     $ref: '../paths/web-herdr-core.yaml#/terminalPut'
   /api/v1/computers/{computerId}/herdr-core/templates:

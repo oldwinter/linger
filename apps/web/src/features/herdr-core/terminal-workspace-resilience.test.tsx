@@ -539,4 +539,263 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     localStorage.setItem("linger.theme", "light");
     expect(detectDocumentTheme()).toBe("light");
   });
+
+  it("wires Take Over / Release control across Changes, Transcript, and live Xterm panes (#1204)", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const term = sampleTerminal({
+      address: "t-observe",
+      cwd: "/workspace/linger",
+      name: "shell-obs",
+      pid: 303,
+    });
+    const storageKey = "test.takeover.1204";
+    // Start attached in read-only observe mode (pane.owned === false).
+    localStorage.setItem(
+      storageKey + ".layout",
+      JSON.stringify(addPane(emptyLayout, paneFor("core-1", term, false))),
+    );
+
+    const client = createMockClient({
+      getWorktreeStatus: vi.fn(async () => ({
+        ahead: 0,
+        behind: 0,
+        branch: "main",
+        diff: "",
+        diff_path: "",
+        diff_truncated: false,
+        dirty_count: 0,
+        files: [],
+        head_sha: "abc1234",
+        head_subject: "init",
+        is_git: true,
+        staged: false,
+        worktree: {
+          branch: "main",
+          dirty_count: 0,
+          head_sha: "abc1234",
+          id: "wt-1",
+          is_main: true,
+          managed: false,
+          path: "/workspace/linger",
+          repo_path: "/workspace/linger",
+        },
+      })),
+      readTerminal: vi.fn(async () => ({
+        complete: true,
+        how: "screen",
+        text: "live screen output",
+      })),
+    });
+
+    renderWithQuery(
+      <TerminalWorkspace
+        client={client}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={storageKey}
+        terminals={[term]}
+        visible={[term]}
+      />,
+    );
+
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => {
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          observe: true,
+          cols: 100,
+          rows: 30,
+        }),
+      );
+    });
+    expect(screen.getByTestId("herdr-take-over-toggle")).toHaveTextContent(
+      "Take Over",
+    );
+
+    // 1. Switch to Changes and click "Take over terminal" -> updates pane.owned, switches to terminal, unlocks Xterm WS.
+    fireEvent.click(screen.getByTestId("herdr-mode-changes"));
+    const takeOverChanges = await screen.findByRole("button", {
+      name: "Take over terminal",
+    });
+    fireEvent.click(takeOverChanges);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("herdr-take-over-toggle")).toHaveTextContent(
+        "Release control",
+      ),
+    );
+    expect(
+      ws.sent.some(
+        (frame) =>
+          typeof frame === "string" &&
+          frame.includes('"type":"mode"') &&
+          frame.includes('"observe":false'),
+      ),
+    ).toBe(true);
+    const savedAfterTakeOver = JSON.parse(
+      localStorage.getItem(storageKey + ".layout") ?? "{}",
+    ) as { projects: { tabs: { tree: { owned: boolean } }[] }[] };
+    expect(savedAfterTakeOver.projects[0]?.tabs[0]?.tree.owned).toBe(true);
+
+    // 2. Switch to Transcript -> sees Release control, clicking it reverts pane.owned=false and sends observe:true.
+    fireEvent.click(screen.getByRole("button", { name: "Transcript" }));
+    const lightView = await screen.findByTestId("herdr-light-view");
+    const releaseBtn = within(lightView).getByRole("button", {
+      name: "Release control",
+    });
+    fireEvent.click(releaseBtn);
+
+    expect(
+      within(lightView).getByRole("button", { name: "Take Over" }),
+    ).toBeVisible();
+    const savedAfterRelease = JSON.parse(
+      localStorage.getItem(storageKey + ".layout") ?? "{}",
+    ) as { projects: { tabs: { tree: { owned: boolean } }[] }[] };
+    expect(savedAfterRelease.projects[0]?.tabs[0]?.tree.owned).toBe(false);
+    expect(
+      ws.sent.some(
+        (frame) =>
+          typeof frame === "string" &&
+          frame.includes('"type":"mode"') &&
+          frame.includes('"observe":true'),
+      ),
+    ).toBe(true);
+
+    // 3. Clicking Take Over inside Transcript re-grants write control and switches back to live terminal mode.
+    fireEvent.click(
+      within(lightView).getByRole("button", { name: "Take Over" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("herdr-light-view")).toBeNull(),
+    );
+    expect(screen.getByTestId("herdr-take-over-toggle")).toHaveTextContent(
+      "Release control",
+    );
+    const savedAfterTranscriptTakeOver = JSON.parse(
+      localStorage.getItem(storageKey + ".layout") ?? "{}",
+    ) as { projects: { tabs: { tree: { owned: boolean } }[] }[] };
+    expect(savedAfterTranscriptTakeOver.projects[0]?.tabs[0]?.tree.owned).toBe(
+      true,
+    );
+  });
+
+  it("allows finished terminals in TerminalWorkspace to inspect Transcript, reveal Remove, and view Changes (#1204)", async () => {
+    const finishedTerm = sampleTerminal({
+      address: "t-done",
+      cwd: "/workspace/linger",
+      exit_code: 0,
+      name: "finished-build",
+      pid: 404,
+      state: "finished",
+      status: { state: "done" },
+    });
+    const storageKey = "test.finished.1204";
+    localStorage.setItem(
+      storageKey + ".layout",
+      JSON.stringify(
+        addPane(emptyLayout, paneFor("core-1", finishedTerm, false)),
+      ),
+    );
+
+    const removeTerminal = vi.fn(async () => undefined);
+    const client = createMockClient({
+      readTerminal: vi.fn(async () => ({
+        complete: true,
+        how: "scrollback",
+        text: "Build finished with exit code 0",
+      })),
+      removeTerminal,
+    });
+
+    renderWithQuery(
+      <TerminalWorkspace
+        client={client}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={storageKey}
+        terminals={[finishedTerm]}
+        visible={[finishedTerm]}
+      />,
+    );
+
+    // Finished terminal enters Transcript directly without attempting a live PTY mount.
+    const lightView = await screen.findByTestId("herdr-light-view");
+    expect(
+      await within(lightView).findByText("Build finished with exit code 0"),
+    ).toBeVisible();
+    expect(mockXtermMountCount).toBe(0);
+    expect(
+      within(lightView).queryByRole("button", { name: "Remove" }),
+    ).toBeNull();
+
+    // Clicking Take Over on a finished terminal stays in Transcript and reveals Remove.
+    fireEvent.click(
+      within(lightView).getByRole("button", { name: "Take Over" }),
+    );
+    const removeBtn = await within(lightView).findByRole("button", {
+      name: "Remove",
+    });
+    fireEvent.click(removeBtn);
+    await waitFor(() => expect(removeTerminal).toHaveBeenCalledWith("t-done"));
+  });
+
+  it("loads inline empty-project launcher templates immediately and exits list overlay on toolbar Launch (#1204)", async () => {
+    const listTemplates = vi.fn(async () => ({
+      templates: [{ name: "reviewer", description: "Code reviewer" }],
+    }));
+    const client = createMockClient({
+      listTemplates,
+      listTerminals: vi.fn(async () => ({ terminals: [], machines: [] })),
+    });
+
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        directOpen
+        projectKey="test.inline.templates.1204"
+      />,
+    );
+
+    // Inline empty-project launcher loads templates immediately without launchOpen=true.
+    const moreOptions = await screen.findByRole("button", {
+      name: /More options/i,
+    });
+    await waitFor(() => expect(listTemplates).toHaveBeenCalled());
+    fireEvent.click(moreOptions);
+    expect(
+      await screen.findByRole("radio", { name: /reviewer/i }),
+    ).toBeVisible();
+
+    // Open list overlay (!tab && list === true), which hides terminal-grid.
+    fireEvent.click(screen.getByRole("button", { name: "All terminals" }));
+    expect(screen.getByTestId("terminal-grid")).toHaveClass("hidden");
+
+    // Clicking toolbar Launch exits the list overlay and opens the Launch dialog cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "New terminal" }));
+    expect(screen.getByTestId("terminal-grid")).not.toHaveClass("hidden");
+    const dialog = await screen.findByRole("dialog", {
+      name: "Launch terminal",
+    });
+    expect(
+      await within(dialog).findByRole("radio", { name: /reviewer/i }),
+    ).toBeVisible();
+  });
 });

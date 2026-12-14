@@ -7,6 +7,7 @@ import {
   panes,
   paneFor,
   restoreLayout,
+  setPaneOwned,
   setRatio,
 } from "./terminal-layout";
 import { isPlainLaunch, terminalProjectScope } from "./terminal-project";
@@ -98,5 +99,14 @@ describe("local terminal workspace", () => {
       { labels: { "herdr.space": "shared" } },
     ])
       expect(isPlainLaunch(request)).toBe(false);
+  });
+  it("toggles pane ownership immutably across split trees", () => {
+    const observed = paneFor("core", terminal, false);
+    const base = addPane(emptyLayout, observed);
+    const taken = setPaneOwned(base, observed.id, true);
+    expect(panes(taken.projects[0]!.tabs[0]!.tree)[0]!.owned).toBe(true);
+    expect(setPaneOwned(taken, observed.id, true)).toBe(taken);
+    const released = setPaneOwned(taken, observed.id, false);
+    expect(panes(released.projects[0]!.tabs[0]!.tree)[0]!.owned).toBe(false);
   });
 });
