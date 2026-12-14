@@ -10,8 +10,9 @@ import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
 export type PeriodReportKind = "daily" | "weekly";
 
 export function reportDate(entry: TeamHubMemoryEntry): string | undefined {
-  const date =
-    entry.date ?? /\/(\d{4}-\d{2}-\d{2})\.md$/u.exec(entry.path)?.[1];
+  if (!entry) return;
+  const path = typeof entry.path === "string" ? entry.path : "";
+  const date = entry.date ?? /\/(\d{4}-\d{2}-\d{2})\.md$/u.exec(path)?.[1];
   if (!date || !/^\d{4}-\d{2}-\d{2}$/u.test(date)) return;
   const parsed = Date.parse(`${date}T00:00:00Z`);
   if (
@@ -39,10 +40,11 @@ async function listReports(
         },
       }),
     );
-    for (const entry of page.items)
-      if (entry.kind === kind && reportDate(entry))
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    for (const entry of pageItems)
+      if (entry && entry.kind === kind && reportDate(entry))
         entries.set(entry.id, entry);
-    if (!page.next_cursor) return [...entries.values()];
+    if (!page?.next_cursor) return [...entries.values()];
     if (seen.has(page.next_cursor))
       throw new Error(translate(m.repeatedCursor));
     seen.add(page.next_cursor);

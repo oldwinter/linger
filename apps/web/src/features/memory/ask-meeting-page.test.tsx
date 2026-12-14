@@ -232,6 +232,52 @@ it("submits with Cmd/Ctrl+Enter unless IME composition is active", async () => {
   });
 });
 
+it("renders saved answers safely when sources or items are null from Go", async () => {
+  const runtime = createTestTeamHubRuntime();
+  serveMeeting(runtime);
+  runtime.server.on(
+    "GET",
+    "/v0/voice-captures/{captureSessionId}/questions",
+    () => ({
+      items: [
+        {
+          answer: "Launch is planned for Friday.",
+          answered: true,
+          created_at: "2026-09-23T07:10:00Z",
+          cutoff_offset_ms: 12000,
+          id: "question-null-sources",
+          kind: "answer" as const,
+          question: "When is launch?",
+          sources: null as unknown as TeamHubVoiceCaptureQuestion["sources"],
+        },
+      ],
+    }),
+  );
+
+  renderPage(runtime);
+
+  expect(await screen.findByText("When is launch?")).toBeVisible();
+  expect(screen.getByText("Launch is planned for Friday.")).toBeVisible();
+});
+
+it("shows empty state safely when saved questions endpoint returns items: null", async () => {
+  const runtime = createTestTeamHubRuntime();
+  serveMeeting(runtime);
+  runtime.server.on(
+    "GET",
+    "/v0/voice-captures/{captureSessionId}/questions",
+    () => ({
+      items: null as unknown as TeamHubVoiceCaptureQuestion[],
+    }),
+  );
+
+  renderPage(runtime);
+
+  expect(
+    await screen.findByText("Nothing has been asked of this recording yet."),
+  ).toBeVisible();
+});
+
 function serveMeeting(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
   runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
     items: [meeting],

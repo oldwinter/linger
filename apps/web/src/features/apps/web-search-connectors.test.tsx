@@ -301,6 +301,41 @@ describe("Web search connectors", () => {
     expect(dialog).toHaveTextContent("TEAMHUB_SECRET_ENCRYPTION_KEY");
     expect(within(dialog).queryByLabelText("Tavily API key")).toBeNull();
   });
+
+  it("opens backend details safely when commands or quota numbers are null from Go", async () => {
+    const runtime = createTestTeamHubRuntime();
+    setBackends(runtime, {
+      tavily: {
+        commands: null as unknown as TeamHubWebSearchBackend["commands"],
+        quota: {
+          from: "provider",
+          limit: null as unknown as number,
+          remaining: null as unknown as number,
+          unit: "credits",
+        },
+      },
+    });
+    renderPage(runtime);
+
+    const section = await screen.findByRole("region", { name: "Web search" });
+    fireEvent.click(within(section).getByRole("button", { name: "Tavily" }));
+    const dialog = await screen.findByRole("dialog", { name: "Tavily" });
+    expect(dialog).toBeVisible();
+    expect(dialog).toHaveTextContent("DoesSearches the web");
+  });
+
+  it("renders safely when GET /v0/web-search/backends returns backends: null from Go", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/web-search/backends", () => ({
+      backends: null as unknown as TeamHubWebSearchBackend[],
+      can_save_keys: false,
+      default_search: "",
+    }));
+    renderPage(runtime);
+
+    const section = await screen.findByRole("region", { name: "Web search" });
+    expect(within(section).queryAllByRole("article")).toHaveLength(0);
+  });
 });
 
 function saved(

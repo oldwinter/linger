@@ -58,7 +58,12 @@ export function WebSearchSection({
 }) {
   const t = useT();
   const [openID, setOpenID] = useState<string | null>(null);
-  const opened = backends.find((backend) => backend.id === openID);
+  const safeBackends = Array.isArray(backends)
+    ? backends.filter((backend): backend is ShownWebSearchBackend =>
+        Boolean(backend),
+      )
+    : [];
+  const opened = safeBackends.find((backend) => backend.id === openID);
   const headingId = "connector-group-web-search";
   return (
     <section
@@ -87,10 +92,10 @@ export function WebSearchSection({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {backends.map((backend) => (
+          {safeBackends.map((backend) => (
             <WebSearchBackendCard
               backend={backend}
-              isDefault={list.data.default_search === backend.id}
+              isDefault={list.data?.default_search === backend.id}
               key={backend.id}
               onOpen={() => setOpenID(backend.id)}
             />
@@ -124,6 +129,7 @@ function WebSearchBackendCard({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const backendName = backend.name ?? "";
   const state = connectionState(backend, translation);
   const line = state?.label ?? webSearchBackendDescription(backend, t);
   const canConnect =
@@ -132,7 +138,7 @@ function WebSearchBackendCard({
   return (
     <article className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-3 transition-colors duration-150 hover:bg-accent motion-reduce:transition-none">
       <button
-        aria-label={backend.name}
+        aria-label={backendName}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onOpen}
         type="button"
@@ -141,7 +147,7 @@ function WebSearchBackendCard({
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-baseline gap-1.5">
             <span className="truncate text-sm font-medium text-foreground">
-              {backend.name}
+              {backendName}
             </span>
             {isDefault ? (
               <span className="shrink-0 text-xs text-muted-foreground">
@@ -169,7 +175,7 @@ function WebSearchBackendCard({
       </button>
       {canConnect ? (
         <Button
-          aria-label={t(m.connectApp, { app: backend.name })}
+          aria-label={t(m.connectApp, { app: backendName })}
           className="px-2.5"
           onClick={onOpen}
           size="compact"
@@ -193,20 +199,20 @@ function WebSearchBackendDialog({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const backendName = backend.name ?? "";
+  const commands = Array.isArray(backend.commands) ? backend.commands : [];
   const usage = usageLine(backend, translation);
   return (
     <ModalDialog
       closeOnBackdrop
       onClose={onClose}
       size="md"
-      title={backend.name}
+      title={backendName}
     >
       <div className="space-y-5 px-5 py-5 text-sm text-app-body">
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
           <Fact label={t(m.factDoes)}>
-            {backend.commands.includes("open")
-              ? t(m.searchesAndReads)
-              : t(m.searches)}
+            {commands.includes("open") ? t(m.searchesAndReads) : t(m.searches)}
           </Fact>
           {backend.free_tier ? (
             <Fact label={t(m.factFreeTier)}>
@@ -221,7 +227,7 @@ function WebSearchBackendDialog({
           {usage ? <Fact label={t(m.factUsage)}>{usage}</Fact> : null}
         </dl>
         {isWebSearchKeyBackend(backend) ? (
-          <KeySection backend={backend} canSave={list.can_save_keys} />
+          <KeySection backend={backend} canSave={Boolean(list.can_save_keys)} />
         ) : null}
         <DefaultSection backend={backend} list={list} />
       </div>
@@ -288,7 +294,7 @@ function KeySection({
         <ModalDialog
           closeOnBackdrop={!remove.isPending}
           description={t(m.removeKeyConfirmDescription, {
-            backend: backend.name,
+            backend: backend.name ?? "",
           })}
           footer={
             <>
@@ -313,7 +319,7 @@ function KeySection({
             if (!remove.isPending) setConfirmRemoveOpen(false);
           }}
           size="sm"
-          title={t(m.removeKeyConfirmTitle, { backend: backend.name })}
+          title={t(m.removeKeyConfirmTitle, { backend: backend.name ?? "" })}
         >
           {remove.error ? (
             <p className="px-5 py-4 text-sm text-app-danger" role="alert">
@@ -357,7 +363,7 @@ function DefaultSection({
         : backend.status === "ready"
           ? m.defaultOffer
           : m.defaultNeedsKey,
-    { backend: backend.name },
+    { backend: backend.name ?? "" },
   );
   return (
     <section aria-label={t(m.defaultSearchBackend)} className="space-y-2">
@@ -408,7 +414,7 @@ function BackendLogoTile({ backend }: { backend: TeamHubWebSearchBackend }) {
       )}
     >
       {logo ? (
-        <AppLogo appKey={backend.id} name={backend.name} url={logo} />
+        <AppLogo appKey={backend.id} name={backend.name ?? ""} url={logo} />
       ) : (
         <Icon icon={Globe02Icon} size={20} />
       )}
@@ -443,10 +449,11 @@ function savedKeyText(
   backend: TeamHubWebSearchBackend,
   t: Translation["t"],
 ): string {
+  const backendName = backend.name ?? "";
   if (backend.key_state === "rejected")
-    return t(m.savedKeyRefused, { backend: backend.name });
+    return t(m.savedKeyRefused, { backend: backendName });
   if (backend.key_state === "unverified")
-    return t(m.savedKeyUnverified, { backend: backend.name });
+    return t(m.savedKeyUnverified, { backend: backendName });
   return t(m.keySaved);
 }
 
@@ -471,13 +478,15 @@ function usageLine(
         return null;
     }
   }
-  if (quota.remaining === undefined) return null;
+  if (quota.remaining == null || !Number.isFinite(quota.remaining)) return null;
   const format = new Intl.NumberFormat(
     formatLocale(translation.language),
     quota.unit === "usd" ? { currency: "USD", style: "currency" } : {},
   );
   const amount = `${format.format(quota.remaining)}${
-    quota.limit === undefined ? "" : ` / ${format.format(quota.limit)}`
+    quota.limit == null || !Number.isFinite(quota.limit)
+      ? ""
+      : ` / ${format.format(quota.limit)}`
   }`;
   const left = t(
     quota.unit === "credits"

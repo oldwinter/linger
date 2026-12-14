@@ -115,15 +115,20 @@ export function matchesGoogleDirectQuery(
     t(m.serviceDrive),
     t(m.searchKeywords),
   ];
-  return haystacks.some((text) => text.toLowerCase().includes(normalizedQuery));
+  return haystacks.some((text) =>
+    (text ?? "").toLowerCase().includes(normalizedQuery),
+  );
 }
 
 function buildCliConnectCommand(
   clientId: string,
   scopes: readonly GoogleDirectOAuthScope[],
 ): string {
-  const safeId = clientId.trim() || "<YOUR_GOOGLE_CLIENT_ID>";
-  const scopeList = (scopes.length > 0 ? scopes : DEFAULT_SCOPES).join(",");
+  const safeId = (clientId ?? "").trim() || "<YOUR_GOOGLE_CLIENT_ID>";
+  const safeScopes = Array.isArray(scopes) ? scopes : [];
+  const scopeList = (safeScopes.length > 0 ? safeScopes : DEFAULT_SCOPES).join(
+    ",",
+  );
   return `linger-computer google connect --client-id "${safeId}" --client-secret-stdin --scopes "${scopeList}"`;
 }
 
@@ -199,7 +204,10 @@ export function GoogleDirectOAuthSection({
     retry: false,
     staleTime: 60_000,
   });
-  const tenantId = routeTenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
+  const tenantItems = Array.isArray(tenantsQuery.data?.items)
+    ? tenantsQuery.data.items
+    : [];
+  const tenantId = routeTenantId ?? tenantItems[0]?.id ?? "";
 
   const configQuery = useQuery(googleDirectOAuthQueryOptions(client, tenantId));
 
@@ -228,12 +236,16 @@ export function GoogleDirectOAuthSection({
   const authModeSelectId = useId();
 
   const data = configQuery.data;
+  const configuredScopes = Array.isArray(data?.scopes) ? data.scopes : [];
+  const availableScopes = Array.isArray(data?.available_scopes)
+    ? data.available_scopes.filter((scope) => Boolean(scope))
+    : [];
   const currentForm: DraftFormState = draft ?? {
     authMode: data?.auth_mode ?? "direct_oauth",
     clientId: data?.client_id ?? "",
     clientSecret: "",
     scopes:
-      data && data.scopes.length > 0 ? [...data.scopes] : [...DEFAULT_SCOPES],
+      configuredScopes.length > 0 ? [...configuredScopes] : [...DEFAULT_SCOPES],
   };
 
   function updateDraft(patch: Partial<DraftFormState>) {
@@ -313,7 +325,7 @@ export function GoogleDirectOAuthSection({
 
   function handleSave(event: FormEvent) {
     event.preventDefault();
-    const trimmedId = currentForm.clientId.trim();
+    const trimmedId = (currentForm.clientId ?? "").trim();
     if (!trimmedId) {
       setValidationError(t(m.validationClientIdRequired));
       return;
@@ -325,7 +337,7 @@ export function GoogleDirectOAuthSection({
     saveMutation.mutate({
       authMode: currentForm.authMode,
       clientId: trimmedId,
-      clientSecret: currentForm.clientSecret.trim() || undefined,
+      clientSecret: (currentForm.clientSecret ?? "").trim() || undefined,
       scopes: currentForm.scopes,
     });
   }
@@ -432,7 +444,9 @@ export function GoogleDirectOAuthSection({
         <>
           <TokenHealthRow config={data} translation={translation} />
           <ServiceCoexistenceGrid
-            services={Array.isArray(data.services) ? data.services : []}
+            services={
+              Array.isArray(data.services) ? data.services.filter(Boolean) : []
+            }
             t={t}
           />
 
@@ -448,7 +462,7 @@ export function GoogleDirectOAuthSection({
               copied={copied}
               copyError={copyError}
               onCopy={() => void handleCopyCommand(cliCommand)}
-              redirectPattern={data.loopback_redirect_pattern}
+              redirectPattern={data.loopback_redirect_pattern ?? ""}
               t={t}
             />
           ) : null}
@@ -547,7 +561,7 @@ export function GoogleDirectOAuthSection({
                   </span>
                 </legend>
                 <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {data.available_scopes.map((scope) => {
+                  {availableScopes.map((scope) => {
                     const checked = currentForm.scopes.includes(scope.key);
                     const scopeId = `${clientIdInputId}-scope-${scope.key}`;
                     return (
@@ -731,13 +745,16 @@ function ServiceCoexistenceGrid({
   services: readonly GoogleDirectServiceStatus[];
   t: Translate;
 }) {
+  const safeServices = Array.isArray(services)
+    ? services.filter((service) => Boolean(service))
+    : [];
   return (
     <div className="mt-3">
       <p className="text-[11px] font-medium text-muted-foreground">
         {t(m.servicesHeading)}
       </p>
       <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
-        {services.map((service) => {
+        {safeServices.map((service) => {
           const badge = serviceBadgeText(service, t);
           return (
             <div
@@ -745,7 +762,7 @@ function ServiceCoexistenceGrid({
               key={service.service}
             >
               <span className="truncate text-xs font-medium text-foreground">
-                {serviceLabel(service.service, t)}
+                {serviceLabel(service.service ?? "", t)}
               </span>
               <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
             </div>

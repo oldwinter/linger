@@ -333,4 +333,28 @@ describe("ChannelsSettingsPage", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders safely when GET /v0/channels returns bindings: null from Go", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          bindings: null,
+        },
+      })),
+      POST: vi.fn(),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderPage(api);
+
+    expect(
+      await screen.findByRole("heading", { name: "Channels" }),
+    ).toBeVisible();
+    const weChatSwitch = screen.getByRole("switch", { name: "Use WeChat" });
+    expect(weChatSwitch).not.toBeChecked();
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+  });
 });

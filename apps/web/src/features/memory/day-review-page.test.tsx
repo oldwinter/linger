@@ -16,7 +16,7 @@ import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import { DayReviewPage } from "./day-review-page";
+import { DayReviewPage, loadPocketDay } from "./day-review-page";
 
 function meeting(): TeamHubMemoryEntry {
   return {
@@ -471,5 +471,98 @@ describe("This day", () => {
     expect(await screen.findByLabelText("Today's Pocket Note")).toHaveValue(
       "Recovered note",
     );
+  });
+
+  it("renders safely when pocket-notes and memory endpoints return items: null from Go", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: null as unknown as never[],
+      page: { has_more: false },
+      today: "2026-12-14",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: null as unknown as never[],
+      next_cursor: null as unknown as string,
+    }));
+
+    const router = createMemoryRouter(
+      [{ element: <DayReviewPage />, path: "/t/:tenantId/library/day" }],
+      { initialEntries: ["/t/tenant-northstar/library/day"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Monday, December 14, 2026",
+      }),
+    ).toBeVisible();
+    expect(await screen.findByLabelText("Today's Pocket Note")).toHaveValue("");
+    expect(await screen.findByText("No meetings.")).toBeVisible();
+    expect(
+      await screen.findByText("Another Me has not written this day."),
+    ).toBeVisible();
+  });
+
+  it("handles null pocket-notes items across pagination in loadPocketDay", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/pocket-notes",
+      ({ query }) => {
+        if (!query.get("cursor")) {
+          return {
+            items: null as unknown as never[],
+            page: { has_more: true, next_cursor: "page-2" },
+            today: "2026-12-14",
+          };
+        }
+        return {
+          items: [
+            null as unknown as never,
+            {
+              date: "2026-12-12",
+              text: "Past note",
+              updated_at: "2026-12-12T08:00:00Z",
+            },
+          ],
+          page: { has_more: false },
+          today: "2026-12-14",
+        };
+      },
+    );
+
+    const found = await loadPocketDay(
+      runtime.client,
+      "tenant-northstar",
+      "2026-12-12",
+    );
+    expect(found).toEqual({
+      date: "2026-12-12",
+      text: "Past note",
+      today: "2026-12-14",
+      updatedAt: "2026-12-12T08:00:00Z",
+    });
+
+    const missing = await loadPocketDay(
+      runtime.client,
+      "tenant-northstar",
+      "2026-12-14",
+    );
+    expect(missing).toEqual({
+      date: "2026-12-14",
+      text: "",
+      today: "2026-12-14",
+      updatedAt: "",
+    });
   });
 });

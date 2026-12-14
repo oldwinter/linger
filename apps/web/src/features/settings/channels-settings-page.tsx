@@ -70,6 +70,8 @@ function weChatStatusMeta(
       return { label: t(channelsMessages.statusDisconnected), tone: "neutral" };
     case "error":
       return { label: t(channelsMessages.statusError), tone: "danger" };
+    default:
+      return { tone: "neutral" };
   }
 }
 
@@ -668,12 +670,17 @@ export function ChannelsSettingsPage() {
   const channelsQuery = useQuery<IMChannelListResponse>({
     queryFn: () => teamHubData(client.api.GET("/v0/channels")),
     queryKey: CHANNELS_QUERY_KEY,
-    refetchInterval: (query) =>
-      query.state.data?.bindings.some(
-        (binding) => binding.enabled && binding.runtime_status === "starting",
+    refetchInterval: (query) => {
+      const bindings = Array.isArray(query.state.data?.bindings)
+        ? query.state.data.bindings
+        : [];
+      return bindings.some(
+        (binding) =>
+          Boolean(binding?.enabled) && binding?.runtime_status === "starting",
       )
         ? PAIRING_POLL_INTERVAL_MS
-        : false,
+        : false;
+    },
     retry: false,
   });
 
@@ -709,8 +716,9 @@ export function ChannelsSettingsPage() {
   }, [queryClient]);
 
   const data = channelsQuery.data;
-  const wechatBinding = data?.bindings.find(
-    (binding) => binding.provider === "wechat",
+  const bindings = Array.isArray(data?.bindings) ? data.bindings : [];
+  const wechatBinding = bindings.find(
+    (binding) => binding?.provider === "wechat",
   );
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
