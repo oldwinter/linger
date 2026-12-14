@@ -6,11 +6,23 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
+
+func waitForReconciled(t *testing.T, d *Daemon) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !d.Reconciled() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !d.Reconciled() {
+		t.Fatal("daemon did not reach reconciled state")
+	}
+}
 
 func piByokConcurrency(t *testing.T, raw json.RawMessage) int {
 	t.Helper()
@@ -73,8 +85,10 @@ func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- d.runConnection(context.Background(), device) }()
 
-		// Wait for the post-welcome runtime_diagnostics event that restores concurrency=4.
-		waitForEvents(t, stream, 1)
+		// Commands apply in order: once reconciled, runner.hello, runner.welcome,
+		// and the post-welcome runtime_diagnostics event have all completed.
+		waitForReconciled(t, d)
+		waitForEvents(t, stream, 2)
 
 		if len(cp.hellos) != 1 {
 			t.Fatalf("hello count = %d, want 1", len(cp.hellos))
@@ -97,7 +111,7 @@ func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
 		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil); err != nil {
 			t.Fatalf("UpdateRuntimeInventory: %v", err)
 		}
-		waitForEvents(t, stream, 2)
+		waitForEvents(t, stream, 3)
 		var sawUpdated bool
 		for _, ev := range stream.snapshotEvents() {
 			if ev.Type == protocol.EventRuntimeDiagnostics && piByokConcurrency(t, ev.Payload) == 6 {
@@ -155,8 +169,15 @@ func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- d.runConnection(context.Background(), device) }()
 
-		// Wait until reconciliation finishes (runner.hello was sent and welcome processed).
+		// Commands apply in order: wait until welcome and reconciliation finish
+		// before updating inventory so the update exercises the live stream path.
+		waitForReconciled(t, d)
 		waitForEvents(t, stream, 1)
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventRuntimeDiagnostics {
+				t.Fatalf("unexpected post-welcome runtime_diagnostics without feature: %+v", ev)
+			}
+		}
 		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil); err != nil {
 			t.Fatalf("UpdateRuntimeInventory: %v", err)
 		}
