@@ -28,7 +28,8 @@ export function AskMeetingPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const entryId = useSearchParams()[0].get("entry") ?? "";
   const meetings = useMeetings(tenantId);
-  const meeting = meetings.data?.find((entry) => entry.id === entryId);
+  const meetingEntries = Array.isArray(meetings.data) ? meetings.data : [];
+  const meeting = meetingEntries.find((entry) => entry?.id === entryId);
   const captureId = meeting?.meeting?.capture_id;
   const questions = useQuery({
     enabled: Boolean(captureId),
@@ -105,14 +106,14 @@ export function AskMeetingPage() {
     );
   }
 
-  const when = meetingWhen(meeting.path);
+  const when = meetingWhen(meeting.path ?? "");
   const name =
     meeting.meeting.title?.trim() ||
     (when
       ? t(m.meetingHeading, {
           when: formatMeetingWhen(when.date, when.time, t, locale),
         })
-      : meeting.title);
+      : (meeting.title ?? ""));
 
   function submitQuestion() {
     const text = question.trim();
@@ -125,7 +126,11 @@ export function AskMeetingPage() {
     submitQuestion();
   }
 
-  const saved = questions.data?.items ?? [];
+  const saved = Array.isArray(questions.data?.items)
+    ? questions.data.items.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item),
+      )
+    : [];
 
   return (
     <LibrarySubpageShell
@@ -218,6 +223,11 @@ function SavedQuestion({
   tenantId: string;
 }) {
   const t = useT();
+  const sources = Array.isArray(item?.sources)
+    ? item.sources.filter((source): source is NonNullable<typeof source> =>
+        Boolean(source),
+      )
+    : [];
   return (
     <article className="rounded-xl border border-border bg-card p-4 shadow-xs">
       <h2 className="text-sm font-medium text-foreground">{item.question}</h2>
@@ -228,9 +238,9 @@ function SavedQuestion({
       ) : (
         <p className="mt-2 text-sm leading-6 text-foreground">{item.answer}</p>
       )}
-      {item.sources.length > 0 ? (
+      {sources.length > 0 ? (
         <ul className="mt-3 flex flex-col gap-1.5">
-          {item.sources.map((source) => {
+          {sources.map((source) => {
             const hasOffset =
               typeof source.start_offset_ms === "number" &&
               Number.isFinite(source.start_offset_ms) &&
@@ -238,10 +248,11 @@ function SavedQuestion({
             const seconds = hasOffset
               ? Math.floor(source.start_offset_ms / 1000)
               : undefined;
+            const sourceText = source.text ?? "";
             return (
               <li
                 className="text-sm text-muted-foreground"
-                key={`${source.start_offset_ms}-${source.end_offset_ms}-${source.text}`}
+                key={`${source.start_offset_ms ?? ""}-${source.end_offset_ms ?? ""}-${sourceText}`}
               >
                 {seconds !== undefined ? (
                   <Link
@@ -251,10 +262,10 @@ function SavedQuestion({
                     <span className="shrink-0 font-mono text-xs tabular-nums">
                       {formatSourceTimestamp(seconds)}
                     </span>
-                    <span>{source.text}</span>
+                    <span>{sourceText}</span>
                   </Link>
                 ) : (
-                  source.text
+                  sourceText
                 )}
               </li>
             );

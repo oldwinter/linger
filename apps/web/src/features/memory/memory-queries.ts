@@ -47,7 +47,9 @@ export function useHideMeeting(tenantId: string) {
       ),
     onSuccess: (_, captureId) => {
       queryClient.setQueryData<TeamHubMemoryEntry[]>(key, (entries) =>
-        entries?.filter((entry) => entry.meeting?.capture_id !== captureId),
+        Array.isArray(entries)
+          ? entries.filter((entry) => entry?.meeting?.capture_id !== captureId)
+          : entries,
       );
       void queryClient.invalidateQueries({ queryKey: key });
     },
@@ -68,8 +70,11 @@ async function listEveryMeetingPage(client: TeamHubClient, tenantId: string) {
         },
       }),
     );
-    items.push(...page.items);
-    if (!page.next_cursor) return items;
+    const pageItems = Array.isArray(page?.items)
+      ? page.items.filter((item): item is TeamHubMemoryEntry => Boolean(item))
+      : [];
+    items.push(...pageItems);
+    if (!page?.next_cursor) return items;
     if (seenCursors.has(page.next_cursor)) {
       throw new Error("Memory pagination returned a repeated cursor.");
     }

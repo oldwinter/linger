@@ -125,10 +125,10 @@ function matchesConnectorQuery(
 ): boolean {
   if (!normalizedQuery) return true;
   return (
-    app.display_name.toLowerCase().includes(normalizedQuery) ||
-    appSummary(app, t).toLowerCase().includes(normalizedQuery) ||
-    appDescription(app, t).toLowerCase().includes(normalizedQuery) ||
-    app.description.toLowerCase().includes(normalizedQuery)
+    (app.display_name ?? "").toLowerCase().includes(normalizedQuery) ||
+    (appSummary(app, t) ?? "").toLowerCase().includes(normalizedQuery) ||
+    (appDescription(app, t) ?? "").toLowerCase().includes(normalizedQuery) ||
+    (app.description ?? "").toLowerCase().includes(normalizedQuery)
   );
 }
 
@@ -152,16 +152,20 @@ export function ConnectedAppsPage() {
     retry: false,
     staleTime: 60_000,
   });
-  const directGoogleTenantId =
-    params.tenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
+  const tenantItems = Array.isArray(tenantsQuery.data?.items)
+    ? tenantsQuery.data.items
+    : [];
+  const directGoogleTenantId = params.tenantId ?? tenantItems[0]?.id ?? "";
   const directGoogleQuery = useQuery(
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
   // TeamHub lists only Connections that are not revoked.
   const visibleConnections = Array.isArray(connections.data?.connections)
-    ? connections.data.connections
+    ? connections.data.connections.filter(Boolean)
     : [];
-  const allApps = Array.isArray(apps.data?.apps) ? apps.data.apps : [];
+  const allApps = Array.isArray(apps.data?.apps)
+    ? apps.data.apps.filter(Boolean)
+    : [];
   const groups = groupCatalogApps(allApps);
   const catalogApps = groups.flatMap((entry) => entry.apps);
   // Apps outside the groups are not offered, but an account already connected
@@ -221,18 +225,20 @@ export function ConnectedAppsPage() {
         matchesConnectorQuery(app, normalizedQuery, t),
       )
     : undefined;
-  const allSearchBackends = webSearch.data?.backends ?? [];
+  const allSearchBackends = Array.isArray(webSearch.data?.backends)
+    ? webSearch.data.backends.filter(Boolean)
+    : [];
   const baseSearchBackends = connectedOnly
     ? connectedWebSearchBackends(allSearchBackends)
     : shownWebSearchBackends(allSearchBackends);
   const searchBackends = hasSearch
     ? baseSearchBackends.filter(
         (backend) =>
-          backend.name.toLowerCase().includes(normalizedQuery) ||
-          webSearchBackendDescription(backend, t)
+          (backend.name ?? "").toLowerCase().includes(normalizedQuery) ||
+          (webSearchBackendDescription(backend, t) ?? "")
             .toLowerCase()
             .includes(normalizedQuery) ||
-          backend.description.toLowerCase().includes(normalizedQuery),
+          (backend.description ?? "").toLowerCase().includes(normalizedQuery),
       )
     : baseSearchBackends;
   // DuckDuckGo needs no key, so Connected only always keeps the section;
@@ -663,11 +669,15 @@ function CatalogAppCard({
     useState<TeamHubExternalConnection | null>(null);
   const connectFlow = useConnectAppFlow();
   const createConnection = connectFlow.connection;
-  const active = activeExternalConnections(connections);
-  const pending = openPendingExternalConnection(connections, app.key);
+  const safeConnections = Array.isArray(connections)
+    ? connections.filter(Boolean)
+    : [];
+  const displayName = app.display_name ?? "";
+  const active = activeExternalConnections(safeConnections);
+  const pending = openPendingExternalConnection(safeConnections, app.key);
   const canConnect = app.availability === "available";
   const canStart = connectFlow.canStart(app);
-  const attention = connections.filter(externalConnectionNeedsAttention);
+  const attention = safeConnections.filter(externalConnectionNeedsAttention);
   const needsReconnecting = attention.length;
   const connectedLabel = active.length
     ? active.length === 1
@@ -683,7 +693,7 @@ function CatalogAppCard({
     : null;
   const authorizing =
     createConnection.isPending || Boolean(createConnection.blockedConnectUrl);
-  const unconfirmed = connections.some(externalConnectionUnconfirmed);
+  const unconfirmed = safeConnections.some(externalConnectionUnconfirmed);
   const unavailable =
     connectFlow.configured && app.availability === "unavailable";
   const showNeedsReconnecting =
@@ -698,7 +708,7 @@ function CatalogAppCard({
           : t(m.needReconnectingCount, { count: needsReconnecting })
         : unconfirmed
           ? t(m.couldNotConfirm)
-          : appSummary(app, t);
+          : (appSummary(app, t) ?? "");
 
   return (
     <article
@@ -711,21 +721,17 @@ function CatalogAppCard({
       )}
     >
       <button
-        aria-label={app.display_name}
+        aria-label={displayName}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onOpen}
         type="button"
       >
         <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/45 text-foreground">
-          <AppLogo
-            appKey={app.key}
-            name={app.display_name}
-            url={app.logo_url}
-          />
+          <AppLogo appKey={app.key} name={displayName} url={app.logo_url} />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">
-            {app.display_name}
+            {displayName}
           </span>
           <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
             {connectedLabel ? (
@@ -761,7 +767,7 @@ function CatalogAppCard({
       </button>
       {active.length === 0 && needsReconnecting > 0 ? (
         <Button
-          aria-label={t(m.manageApp, { app: app.display_name })}
+          aria-label={t(m.manageApp, { app: displayName })}
           className="px-2.5"
           onClick={(event) => {
             stopCardClick(event);
@@ -774,7 +780,7 @@ function CatalogAppCard({
         </Button>
       ) : canStart && active.length === 0 ? (
         <Button
-          aria-label={t(m.connectApp, { app: app.display_name })}
+          aria-label={t(m.connectApp, { app: displayName })}
           className="px-2.5"
           disabled={createConnection.isPending}
           onClick={(event) => {
@@ -802,7 +808,7 @@ function CatalogAppCard({
                 ]
               : [{ label: t(m.manage), onSelect: onOpen }]
           }
-          label={t(m.actionsFor, { app: app.display_name })}
+          label={t(m.actionsFor, { app: displayName })}
         />
       ) : null}
       <ConnectAppStatus className="basis-full" flow={connectFlow} />

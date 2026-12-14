@@ -465,4 +465,67 @@ describe("GoogleDirectOAuthSection", () => {
     expect(screen.queryByText(/hours ago|just now/i)).toBeNull();
     expect(screen.queryByText(/privatefs/i)).toBeNull();
   });
+
+  it("renders and expands safely when scopes, available_scopes, and services are null from Go", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/connectors/google-direct",
+      () => ({
+        auth_mode: "direct_oauth",
+        available_scopes: null,
+        client_secret_configured: false,
+        configured: false,
+        connected: false,
+        guardrails: {
+          always_allow_permitted: false,
+          calendar_mutation_tier: "confirm_strict",
+          draft_sha256_lock_required: true,
+          drive_share_tier: "confirm_strict",
+          send_email_tier: "confirm_strict",
+        },
+        loopback_redirect_pattern: "http://127.0.0.1:<port>/oauth2/callback",
+        scopes: null,
+        services: null,
+        status: "not_configured",
+        storage_available: true,
+        tenant_id: runtime.seed.tenant.id,
+        token_healthy: false,
+      }),
+    );
+
+    renderSection(runtime);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Direct Google OAuth (Self-Hosted / No Composio)",
+      }),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Configure Direct OAuth" }),
+    );
+    expect(screen.getByText("3 scopes selected")).toBeVisible();
+  });
+
+  it("handles null tenant items when resolving fallback tenantId", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants", () => ({ items: null }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <MemoryRouter initialEntries={["/apps"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <GoogleDirectOAuthSection />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(container).toBeEmptyDOMElement();
+    });
+  });
 });

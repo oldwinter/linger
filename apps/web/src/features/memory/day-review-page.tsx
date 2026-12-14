@@ -85,30 +85,36 @@ export async function loadPocketDay(
         },
       }),
     );
-    const today = page.today;
+    const pageItems = Array.isArray(page?.items)
+      ? page.items.filter((item): item is NonNullable<typeof item> =>
+          Boolean(item),
+        )
+      : [];
+    const today = page?.today;
     const date = reviewDay(requested ?? null, today)!;
-    const found = page.items.find((item) => item.date === date);
+    const found = pageItems.find((item) => item.date === date);
     if (found) {
       return {
         date,
-        text: found.text,
+        text: found.text ?? "",
         today,
         updatedAt: pocketNoteExpectedUpdatedAt(found),
       };
     }
-    const oldest = page.items.at(-1)?.date;
+    const oldest = pageItems.at(-1)?.date;
     const passed = Boolean(oldest && oldest < date);
+    const nextCursor = page?.page?.next_cursor;
     if (
       date === today ||
       passed ||
-      !page.page.has_more ||
-      !page.page.next_cursor ||
-      seen.has(page.page.next_cursor)
+      !page?.page?.has_more ||
+      !nextCursor ||
+      seen.has(nextCursor)
     ) {
       return { date, text: "", today, updatedAt: "" as string | undefined };
     }
-    seen.add(page.page.next_cursor);
-    cursor = page.page.next_cursor;
+    seen.add(nextCursor);
+    cursor = nextCursor;
   }
 }
 
@@ -146,8 +152,15 @@ export function DayReviewPage() {
   const validRequested = isCalendarDay(requested) ? requested : undefined;
   const { client } = useTeamHubRuntime();
   const notes = useInfiniteQuery(pocketNotesQueryOptions(client, tenantId));
-  const loadedNotes = notes.data?.pages.flatMap((page) => page.items) ?? [];
-  const today = notes.data?.pages[0]?.today;
+  const pages = Array.isArray(notes.data?.pages) ? notes.data.pages : [];
+  const loadedNotes = pages.flatMap((page) =>
+    Array.isArray(page?.items)
+      ? page.items.filter((item): item is NonNullable<typeof item> =>
+          Boolean(item),
+        )
+      : [],
+  );
+  const today = pages[0]?.today;
   const day = reviewDay(requested, today);
   const loadedMatch = day
     ? loadedNotes.find((item) => item.date === day)
@@ -174,8 +187,12 @@ export function DayReviewPage() {
   });
   const meetings = useMeetings(tenantId);
   const reports = usePeriodReports(tenantId, "daily");
-  const onDay = day ? (meetingsByDate(meetings.data ?? []).get(day) ?? []) : [];
-  const report = reports.data?.find((entry) => reportDate(entry) === day);
+  const meetingEntries = Array.isArray(meetings.data) ? meetings.data : [];
+  const reportEntries = Array.isArray(reports.data) ? reports.data : [];
+  const onDay = day ? (meetingsByDate(meetingEntries).get(day) ?? []) : [];
+  const report = reportEntries.find(
+    (entry) => Boolean(entry) && reportDate(entry) === day,
+  );
   const library = `/t/${encodeURIComponent(tenantId)}/library`;
   const isLibraryRoute = location.pathname.includes("/library/");
   const backTo = isLibraryRoute ? library : meetingsTabPath(tenantId, "week");
@@ -395,7 +412,7 @@ export function DayReviewPage() {
                       >
                         {title ?? t(m.meetingNamed, { when: whenLabel })}
                       </Link>
-                      {title ? (
+                      {title && meeting.time ? (
                         <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                           {meeting.time.slice(0, 5)}
                         </span>
@@ -539,7 +556,7 @@ function TodayPocket({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const identity = useQuery(teamHubIdentityQueryOptions(client));
-  const accountId = identity.data?.account.id;
+  const accountId = identity.data?.account?.id;
   const [serverConflict, setServerConflict] =
     useState<TodayPocketConflict | null>(null);
 
