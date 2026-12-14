@@ -328,10 +328,15 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		return OnceWaitTriggerResult{}, false, err
 	}
 	now := s.currentTime()
+	displaySubject := sanitizeRunSubject(key, event.WebhookEndpointID)
+	if displaySubject == "" {
+		displaySubject = "[redacted]"
+	}
+	safeEventKind := redactRunTextSecrets(eventKind, event.WebhookEndpointID)
 	fireStatus := "event_triggered"
-	fireDetail := formatFireDetail("matched " + source + " " + key + func() string {
-		if eventKind != "" {
-			return " (" + eventKind + ")"
+	fireDetail := formatFireDetail("matched " + source + " " + displaySubject + func() string {
+		if safeEventKind != "" {
+			return " (" + safeEventKind + ")"
 		}
 		return ""
 	}())
@@ -417,18 +422,22 @@ func sanitizeOnceWaitHeaderField(raw string) string {
 }
 
 func formatOnceWaitEventContext(event OnceWaitEvent, receivedAt time.Time) string {
+	displaySubject := sanitizeRunSubject(event.Key, event.WebhookEndpointID)
+	if displaySubject == "" && strings.TrimSpace(event.Key) != "" {
+		displaySubject = "[redacted]"
+	}
 	lines := []string{
 		"[Once-wait event matched]",
 		"Source: " + sanitizeOnceWaitHeaderField(event.Source),
-		"Subject: " + sanitizeOnceWaitHeaderField(event.Key),
+		"Subject: " + displaySubject,
 	}
-	if kind := sanitizeOnceWaitHeaderField(event.EventKind); kind != "" {
+	if kind := sanitizeOnceWaitHeaderField(redactRunTextSecrets(event.EventKind, event.WebhookEndpointID)); kind != "" {
 		lines = append(lines, "Event: "+kind)
 	}
 	if conclusion := NormalizeWorkflowConclusion(event.Conclusion); conclusion != "" {
 		lines = append(lines, "Conclusion: [conclusion="+conclusion+"]")
 	}
-	body := fence.NeutralizeTags(strings.TrimSpace(event.Summary))
+	body := redactRunTextSecrets(fence.NeutralizeTags(strings.TrimSpace(event.Summary)), event.WebhookEndpointID)
 	if NormalizeWorkflowConclusion(event.Conclusion) != "" || matchesWaitEventKind(onceWaitEventKinds(event), "workflow_finished") {
 		body = EscapeBracketTokens(body)
 	}

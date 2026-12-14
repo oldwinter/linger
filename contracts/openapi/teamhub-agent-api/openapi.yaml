@@ -1010,6 +1010,12 @@ paths:
             application/json:
               schema:
                 $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentCancelRoutineRunResponse"
+        "202":
+          description: Cancellation requested for an active Routine run still finishing asynchronously.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentCancelRoutineRunResponse"
         "400":
           $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
         "401":

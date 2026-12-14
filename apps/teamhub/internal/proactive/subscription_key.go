@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/mail"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -621,8 +622,26 @@ func NormalizeWebhookSubscriptionKey(webhookID, subject string) (SubscriptionKey
 	return SubscriptionKey{
 		SourceType:    SubscriptionSourceWebhook,
 		NormalizedKey: normalized,
-		DisplayLabel:  truncateDisplayLabel(normalized),
+		DisplayLabel:  truncateDisplayLabel(sanitizeWebhookDisplayLabel(subj)),
 	}, nil
+}
+
+var webhookSubscriptionIDPattern = regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`)
+
+func sanitizeWebhookDisplayLabel(subject string) string {
+	trimmed := strings.TrimSpace(subject)
+	for {
+		prefix, rest, found := strings.Cut(trimmed, ":")
+		if !found || !webhookSubscriptionIDPattern.MatchString(prefix) {
+			break
+		}
+		trimmed = strings.TrimSpace(rest)
+	}
+	cleaned := webhookSubscriptionIDPattern.ReplaceAllString(trimmed, "[redacted]")
+	if cleaned == "" {
+		return "webhook"
+	}
+	return cleaned
 }
 
 func normalizeWebhookFromParts(webhookID, externalID string) (SubscriptionKey, error) {

@@ -582,20 +582,51 @@ func extractRedactedSubject(doc, redactedDoc map[string]any, subjectFrom string)
 	return RedactSubjectKey(subject, subjectFrom)
 }
 
-// RedactPreviewMap recursively redacts sensitive keys (at any nesting depth or
-// flattened dot-path segment) and secret-like string values before returning a
-// dry-run preview to an Agent caller.
+// IsSensitivePreviewKey reports whether a dot-separated field path or header
+// name references sensitive secret or credential material.
+func IsSensitivePreviewKey(key string) bool {
+	return isSensitivePreviewKey(key)
+}
+
+// extractSafeSubject extracts subject_from for inbound webhook routing and
+// summaries while stripping sensitive paths (such as auth/token/secret/password/
+// cookie/authorization/api_key) and any secret-bearing or real webhook ID values.
+func extractSafeSubject(doc map[string]any, subjectFrom, realHookID string) string {
+	if strings.TrimSpace(subjectFrom) == "" || doc == nil {
+		return ""
+	}
+	if isSensitivePreviewKey(subjectFrom) {
+		return ""
+	}
+	subject := ExtractSubject(doc, subjectFrom)
+	if subject == "" {
+		return ""
+	}
+	if RedactAgentText(subject, realHookID) == RedactedPreviewValue {
+		return ""
+	}
+	return subject
+}
+
+// RedactPreviewMap recursively redacts sensitive keys, secret-bearing map key
+// names (at any nesting depth or flattened dot-path segment), and secret-like
+// string values before returning a preview or summary to an Agent caller.
 func RedactPreviewMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return map[string]any{}
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if isSensitivePreviewKey(k) {
-			out[k] = RedactedPreviewValue
+		safeKey := RedactAgentText(k)
+		if isSensitivePreviewKey(k) || safeKey != k {
+			out[safeKey] = RedactedPreviewValue
 			continue
 		}
-		out[k] = redactPreviewValue(v)
+		redactedVal := redactPreviewValue(v)
+		if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+			continue
+		}
+		out[safeKey] = redactedVal
 	}
 	return out
 }
@@ -611,7 +642,10 @@ func redactPreviewValue(v any) any {
 		}
 		return out
 	case string:
-		if containsSecretMaterial(x) {
+		if containsSecretMaterial(x) ||
+			secretWebhookIDPattern.MatchString(x) ||
+			secretIngestPathPattern.MatchString(x) ||
+			secretWebhookSecPattern.MatchString(x) {
 			return RedactedPreviewValue
 		}
 		return x
@@ -744,18 +778,35 @@ func RedactAgentText(value string, extraSecretTokens ...string) string {
 	return cleaned
 }
 
-// RedactSensitiveTokenInMap recursively replaces any string value inside m
-// that contains secretToken (case-insensitively) with RedactedPreviewValue.
+// RedactSensitiveTokenInMap recursively replaces any map key name or string
+// value inside m that contains secretToken (case-insensitively) or secret
+// material with RedactedPreviewValue.
 func RedactSensitiveTokenInMap(m map[string]any, secretToken string) map[string]any {
-	token := strings.ToLower(strings.TrimSpace(secretToken))
-	if len(m) == 0 || token == "" {
+	if len(m) == 0 {
 		return m
 	}
+	token := strings.ToLower(strings.TrimSpace(secretToken))
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = redactSensitiveTokenValue(v, token)
+		safeKey := redactSensitiveMapKey(k, token)
+		redactedVal := redactSensitiveTokenValue(v, token)
+		if safeKey != k {
+			out[safeKey] = RedactedPreviewValue
+			continue
+		}
+		if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+			continue
+		}
+		out[safeKey] = redactedVal
 	}
 	return out
+}
+
+func redactSensitiveMapKey(key, lowerToken string) string {
+	if lowerToken != "" && strings.Contains(strings.ToLower(key), lowerToken) {
+		return RedactedPreviewValue
+	}
+	return RedactAgentText(key, lowerToken)
 }
 
 func redactSensitiveTokenValue(v any, lowerToken string) any {
@@ -763,7 +814,16 @@ func redactSensitiveTokenValue(v any, lowerToken string) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, elem := range x {
-			out[k] = redactSensitiveTokenValue(elem, lowerToken)
+			safeKey := redactSensitiveMapKey(k, lowerToken)
+			redactedElem := redactSensitiveTokenValue(elem, lowerToken)
+			if safeKey != k {
+				out[safeKey] = RedactedPreviewValue
+				continue
+			}
+			if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+				continue
+			}
+			out[safeKey] = redactedElem
 		}
 		return out
 	case []any:
@@ -773,10 +833,10 @@ func redactSensitiveTokenValue(v any, lowerToken string) any {
 		}
 		return out
 	case string:
-		if strings.Contains(strings.ToLower(x), lowerToken) {
+		if lowerToken != "" && strings.Contains(strings.ToLower(x), lowerToken) {
 			return RedactedPreviewValue
 		}
-		return x
+		return RedactAgentText(x, lowerToken)
 	default:
 		return v
 	}

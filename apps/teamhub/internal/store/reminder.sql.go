@@ -73,34 +73,7 @@ func (q *Queries) AdvanceRoomReminderSchedule(ctx context.Context, arg AdvanceRo
 	return i, err
 }
 
-const attachRoutineRunMessageID = `-- name: AttachRoutineRunMessageID :exec
-UPDATE routine_runs
-SET message_id = $1::text,
-    updated_at = clock_timestamp()
-WHERE id = (
-    SELECT id
-    FROM routine_runs
-    WHERE routine_id = $2::text
-      AND tenant_id = $3::text
-      AND status = 'running'
-      AND message_id IS NULL
-    ORDER BY started_at DESC, id DESC
-    LIMIT 1
-)
-`
-
-type AttachRoutineRunMessageIDParams struct {
-	MessageID string `json:"message_id"`
-	RoutineID string `json:"routine_id"`
-	TenantID  string `json:"tenant_id"`
-}
-
-func (q *Queries) AttachRoutineRunMessageID(ctx context.Context, arg AttachRoutineRunMessageIDParams) error {
-	_, err := q.db.Exec(ctx, attachRoutineRunMessageID, arg.MessageID, arg.RoutineID, arg.TenantID)
-	return err
-}
-
-const attachRoutineRunMessageIDByID = `-- name: AttachRoutineRunMessageIDByID :exec
+const attachRoutineRunMessageIDByID = `-- name: AttachRoutineRunMessageIDByID :execrows
 UPDATE routine_runs
 SET message_id = $1::text,
     updated_at = clock_timestamp()
@@ -116,9 +89,12 @@ type AttachRoutineRunMessageIDByIDParams struct {
 	TenantID  string `json:"tenant_id"`
 }
 
-func (q *Queries) AttachRoutineRunMessageIDByID(ctx context.Context, arg AttachRoutineRunMessageIDByIDParams) error {
-	_, err := q.db.Exec(ctx, attachRoutineRunMessageIDByID, arg.MessageID, arg.ID, arg.TenantID)
-	return err
+func (q *Queries) AttachRoutineRunMessageIDByID(ctx context.Context, arg AttachRoutineRunMessageIDByIDParams) (int64, error) {
+	result, err := q.db.Exec(ctx, attachRoutineRunMessageIDByID, arg.MessageID, arg.ID, arg.TenantID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const cancelRoutineMessageForRoomAgents = `-- name: CancelRoutineMessageForRoomAgents :execrows
@@ -577,7 +553,7 @@ SET status = $1::text,
 WHERE id = $5::text
   AND tenant_id = $6::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 `
 
 type FinalizeRoutineRunDeliveryParams struct {
@@ -608,6 +584,7 @@ func (q *Queries) FinalizeRoutineRunDelivery(ctx context.Context, arg FinalizeRo
 		&i.Status,
 		&i.StartedAt,
 		&i.FinishedAt,
+		&i.CancellationRequestedAt,
 		&i.Summary,
 		&i.ErrorMessage,
 		&i.TriggerPayloadSummary,
@@ -1187,7 +1164,7 @@ func (q *Queries) GetRoutineLatestOccurrenceState(ctx context.Context, arg GetRo
 }
 
 const getRoutineRun = `-- name: GetRoutineRun :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
@@ -1219,6 +1196,7 @@ func (q *Queries) GetRoutineRun(ctx context.Context, arg GetRoutineRunParams) (R
 		&i.Status,
 		&i.StartedAt,
 		&i.FinishedAt,
+		&i.CancellationRequestedAt,
 		&i.Summary,
 		&i.ErrorMessage,
 		&i.TriggerPayloadSummary,
@@ -1323,7 +1301,7 @@ INSERT INTO routine_runs (
     $12::text,
     $13::text
 )
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 `
 
 type InsertRoutineRunParams struct {
@@ -1368,6 +1346,7 @@ func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunPara
 		&i.Status,
 		&i.StartedAt,
 		&i.FinishedAt,
+		&i.CancellationRequestedAt,
 		&i.Summary,
 		&i.ErrorMessage,
 		&i.TriggerPayloadSummary,
@@ -2175,7 +2154,7 @@ func (q *Queries) ListRoutineMessageInputsInContext(ctx context.Context, arg Lis
 }
 
 const listRoutineRuns = `-- name: ListRoutineRuns :many
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
@@ -2222,6 +2201,7 @@ func (q *Queries) ListRoutineRuns(ctx context.Context, arg ListRoutineRunsParams
 			&i.Status,
 			&i.StartedAt,
 			&i.FinishedAt,
+			&i.CancellationRequestedAt,
 			&i.Summary,
 			&i.ErrorMessage,
 			&i.TriggerPayloadSummary,
@@ -2555,7 +2535,7 @@ SELECT context_key, tenant_id, agent_actor_id, agent_management_id, coalesce(roo
 FROM agent_execution_contexts
 WHERE context_key = ANY($1::text[])
 ORDER BY context_key ASC
-FOR UPDATE
+FOR NO KEY UPDATE
 `
 
 type LockAgentExecutionContextsForUpdateRow struct {
@@ -2719,14 +2699,50 @@ func (q *Queries) LockRoomReminder(ctx context.Context, arg LockRoomReminderPara
 	return i, err
 }
 
+const lockRoutineLocalRunForUpdate = `-- name: LockRoutineLocalRunForUpdate :one
+SELECT run_id, context_key, status, cancellation_requested, terminal, updated_at
+FROM agent_local_runs
+WHERE run_id = $1::text
+  AND context_key = $2::text
+FOR NO KEY UPDATE
+`
+
+type LockRoutineLocalRunForUpdateParams struct {
+	RunID      string `json:"run_id"`
+	ContextKey string `json:"context_key"`
+}
+
+type LockRoutineLocalRunForUpdateRow struct {
+	RunID                 string             `json:"run_id"`
+	ContextKey            string             `json:"context_key"`
+	Status                string             `json:"status"`
+	CancellationRequested bool               `json:"cancellation_requested"`
+	Terminal              []byte             `json:"terminal"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) LockRoutineLocalRunForUpdate(ctx context.Context, arg LockRoutineLocalRunForUpdateParams) (LockRoutineLocalRunForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, lockRoutineLocalRunForUpdate, arg.RunID, arg.ContextKey)
+	var i LockRoutineLocalRunForUpdateRow
+	err := row.Scan(
+		&i.RunID,
+		&i.ContextKey,
+		&i.Status,
+		&i.CancellationRequested,
+		&i.Terminal,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const lockRoutineRunForUpdate = `-- name: LockRoutineRunForUpdate :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
   AND tenant_id = $3::text
   AND room_id = $4::text
-FOR UPDATE
+FOR NO KEY UPDATE
 `
 
 type LockRoutineRunForUpdateParams struct {
@@ -2753,6 +2769,57 @@ func (q *Queries) LockRoutineRunForUpdate(ctx context.Context, arg LockRoutineRu
 		&i.Status,
 		&i.StartedAt,
 		&i.FinishedAt,
+		&i.CancellationRequestedAt,
+		&i.Summary,
+		&i.ErrorMessage,
+		&i.TriggerPayloadSummary,
+		&i.RunSessionID,
+		&i.MessageID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const markRoutineRunCancellationRequested = `-- name: MarkRoutineRunCancellationRequested :one
+UPDATE routine_runs
+SET cancellation_requested_at = COALESCE(cancellation_requested_at, $1::timestamptz),
+    summary = CASE WHEN $2::text <> '' THEN $2::text ELSE summary END,
+    updated_at = clock_timestamp()
+WHERE id = $3::text
+  AND routine_id = $4::text
+  AND tenant_id = $5::text
+  AND status = 'running'
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+`
+
+type MarkRoutineRunCancellationRequestedParams struct {
+	RequestedAt pgtype.Timestamptz `json:"requested_at"`
+	Summary     string             `json:"summary"`
+	ID          string             `json:"id"`
+	RoutineID   string             `json:"routine_id"`
+	TenantID    string             `json:"tenant_id"`
+}
+
+func (q *Queries) MarkRoutineRunCancellationRequested(ctx context.Context, arg MarkRoutineRunCancellationRequestedParams) (RoutineRun, error) {
+	row := q.db.QueryRow(ctx, markRoutineRunCancellationRequested,
+		arg.RequestedAt,
+		arg.Summary,
+		arg.ID,
+		arg.RoutineID,
+		arg.TenantID,
+	)
+	var i RoutineRun
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.RoutineID,
+		&i.TriggerKind,
+		&i.Status,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CancellationRequestedAt,
 		&i.Summary,
 		&i.ErrorMessage,
 		&i.TriggerPayloadSummary,
@@ -3115,22 +3182,22 @@ func (q *Queries) ResolveReminderHumanRoomAuthority(ctx context.Context, arg Res
 	return i, err
 }
 
-const routineRunMessageExists = `-- name: RoutineRunMessageExists :one
+const routineRunMessageCancellationExists = `-- name: RoutineRunMessageCancellationExists :one
 SELECT EXISTS (
     SELECT 1
-    FROM messages
-    WHERE id = $1::text
+    FROM room_agent_message_cancellations
+    WHERE message_id = $1::text
       AND tenant_id = $2::text
 )::boolean
 `
 
-type RoutineRunMessageExistsParams struct {
+type RoutineRunMessageCancellationExistsParams struct {
 	MessageID string `json:"message_id"`
 	TenantID  string `json:"tenant_id"`
 }
 
-func (q *Queries) RoutineRunMessageExists(ctx context.Context, arg RoutineRunMessageExistsParams) (bool, error) {
-	row := q.db.QueryRow(ctx, routineRunMessageExists, arg.MessageID, arg.TenantID)
+func (q *Queries) RoutineRunMessageCancellationExists(ctx context.Context, arg RoutineRunMessageCancellationExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, routineRunMessageCancellationExists, arg.MessageID, arg.TenantID)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -3215,6 +3282,28 @@ func (q *Queries) StopWatchPRReminder(ctx context.Context, arg StopWatchPRRemind
 		&i.ResultsToMode,
 	)
 	return i, err
+}
+
+const touchAgentLocalRunCancellation = `-- name: TouchAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs
+SET updated_at = clock_timestamp()
+WHERE context_key = $1::text
+  AND run_id = $2::text
+  AND status = 'running'
+  AND cancellation_requested
+`
+
+type TouchAgentLocalRunCancellationParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) TouchAgentLocalRunCancellation(ctx context.Context, arg TouchAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, touchAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateRoomReminder = `-- name: UpdateRoomReminder :one
@@ -3413,7 +3502,7 @@ WHERE id = $5::text
   AND routine_id = $6::text
   AND tenant_id = $7::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
 `
 
 type UpdateRoutineRunTerminalParams struct {
@@ -3446,6 +3535,7 @@ func (q *Queries) UpdateRoutineRunTerminal(ctx context.Context, arg UpdateRoutin
 		&i.Status,
 		&i.StartedAt,
 		&i.FinishedAt,
+		&i.CancellationRequestedAt,
 		&i.Summary,
 		&i.ErrorMessage,
 		&i.TriggerPayloadSummary,

@@ -164,7 +164,10 @@ func (a *App) cancelRoutineRun(c *gin.Context) {
 	if a.writeReminderError(c, "cancel Routine run", err) {
 		return
 	}
-	c.JSON(http.StatusOK, publicRoutineRunModel(result.Run))
+	if result.Status == 0 {
+		result.Status = http.StatusOK
+	}
+	c.JSON(result.Status, publicRoutineRunModel(result.Run))
 }
 
 func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateInput, error) {
@@ -496,6 +499,10 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 	if run.FinishedAt != nil {
 		finished := run.FinishedAt.UTC()
 		model.FinishedAt = &finished
+	}
+	if run.CancellationRequestedAt != nil {
+		requestedAt := run.CancellationRequestedAt.UTC()
+		model.CancellationRequestedAt = &requestedAt
 	}
 	sanitized := sanitizeRoutineRunModelFields(run)
 	model.Summary = sanitized.Summary

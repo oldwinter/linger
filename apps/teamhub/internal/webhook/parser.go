@@ -48,7 +48,7 @@ func ParseEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[
 // buildEvent converts a verified, filtered inbound webhook payload into a
 // structured proactive.Event with untrusted payload fencing.
 func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {
-	subjectFromVal := ExtractSubject(doc, endpoint.Filters.SubjectFrom)
+	subjectFromVal := extractSafeSubject(doc, endpoint.Filters.SubjectFrom, endpoint.ID)
 
 	switch endpoint.Adapter {
 	case AdapterGitHub:
@@ -368,7 +368,10 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte,
 		untrustedLines = append(untrustedLines, "Title: "+sanitizeLine(title, 300))
 	}
 	if subjectOverride != "" {
-		untrustedLines = append(untrustedLines, "Subject: "+sanitizeLine(subjectOverride, 256))
+		safeSubject := sanitizeLine(RedactAgentText(subjectOverride, endpoint.ID), 256)
+		if safeSubject != "" && safeSubject != RedactedPreviewValue {
+			untrustedLines = append(untrustedLines, "Subject: "+safeSubject)
+		}
 	}
 	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 	actor := &proactive.EventActor{
@@ -455,9 +458,22 @@ func redactUntrustedLines(lines []string, realHookID string) []string {
 	}
 	out := make([]string, len(lines))
 	for i, line := range lines {
-		out[i] = RedactSensitiveToken(line, realHookID)
+		out[i] = redactUntrustedLine(line, realHookID)
 	}
 	return out
+}
+
+func redactUntrustedLine(line, realHookID string) string {
+	if label, value, ok := strings.Cut(line, ": "); ok {
+		if RedactAgentText(value, realHookID) == RedactedPreviewValue {
+			return label + ": " + RedactedPreviewValue
+		}
+		return label + ": " + RedactSensitiveToken(value, realHookID)
+	}
+	if RedactAgentText(line, realHookID) == RedactedPreviewValue {
+		return RedactedPreviewValue
+	}
+	return RedactSensitiveToken(line, realHookID)
 }
 
 func extractGitHubRepo(doc map[string]any) (string, string) {

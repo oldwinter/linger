@@ -30,6 +30,35 @@ func (q *Queries) AdvanceConversationWindowProgress(ctx context.Context, arg Adv
 	return result.RowsAffected(), nil
 }
 
+const cancelUndeliveredWakesForWebhookEndpoint = `-- name: CancelUndeliveredWakesForWebhookEndpoint :exec
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE webhook_endpoint_id = $1::text
+      AND tenant_id = $2::text
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status = 'canceled',
+    finished_at = clock_timestamp(),
+    summary = 'canceled: webhook endpoint deleted',
+    updated_at = clock_timestamp()
+FROM deleted
+WHERE routine_runs.id = deleted.routine_run_id
+  AND routine_runs.tenant_id = deleted.tenant_id
+  AND routine_runs.status = 'running'
+`
+
+type CancelUndeliveredWakesForWebhookEndpointParams struct {
+	WebhookEndpointID string `json:"webhook_endpoint_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+func (q *Queries) CancelUndeliveredWakesForWebhookEndpoint(ctx context.Context, arg CancelUndeliveredWakesForWebhookEndpointParams) error {
+	_, err := q.db.Exec(ctx, cancelUndeliveredWakesForWebhookEndpoint, arg.WebhookEndpointID, arg.TenantID)
+	return err
+}
+
 const countRoomConversationMessages = `-- name: CountRoomConversationMessages :one
 SELECT count(*)::bigint FROM messages
 WHERE room_id=$1::text AND message_kind='conversation'
@@ -423,6 +452,40 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUndeliveredWakeRoomIDsForWebhookEndpoint = `-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoint :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE webhook_endpoint_id = $1::text
+  AND tenant_id = $2::text
+  AND delivered_at IS NULL
+ORDER BY room_id ASC
+`
+
+type ListUndeliveredWakeRoomIDsForWebhookEndpointParams struct {
+	WebhookEndpointID string `json:"webhook_endpoint_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+func (q *Queries) ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx context.Context, arg ListUndeliveredWakeRoomIDsForWebhookEndpointParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listUndeliveredWakeRoomIDsForWebhookEndpoint, arg.WebhookEndpointID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var room_id string
+		if err := rows.Scan(&room_id); err != nil {
+			return nil, err
+		}
+		items = append(items, room_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

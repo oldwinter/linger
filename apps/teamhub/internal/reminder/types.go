@@ -185,21 +185,22 @@ type RunCanceler func(ctx context.Context, req RunCancelRequest) (string, error)
 // RoutineRun records one scheduled, manual, event, webhook, or app-listener
 // execution attempt of a Routine.
 type RoutineRun struct {
-	ID                    string     `json:"id"`
-	TenantID              string     `json:"tenant_id,omitempty"`
-	RoomID                string     `json:"room_id"`
-	RoutineID             string     `json:"routine_id"`
-	TriggerKind           string     `json:"trigger_kind"`
-	Status                string     `json:"status"`
-	StartedAt             time.Time  `json:"started_at"`
-	FinishedAt            *time.Time `json:"finished_at,omitempty"`
-	Summary               string     `json:"summary,omitempty"`
-	ErrorMessage          string     `json:"error_message,omitempty"`
-	TriggerPayloadSummary string     `json:"trigger_payload_summary,omitempty"`
-	RunSessionID          *string    `json:"run_session_id,omitempty"`
-	MessageID             *string    `json:"message_id,omitempty"`
-	CreatedAt             time.Time  `json:"created_at"`
-	UpdatedAt             time.Time  `json:"updated_at"`
+	ID                      string     `json:"id"`
+	TenantID                string     `json:"tenant_id,omitempty"`
+	RoomID                  string     `json:"room_id"`
+	RoutineID               string     `json:"routine_id"`
+	TriggerKind             string     `json:"trigger_kind"`
+	Status                  string     `json:"status"`
+	StartedAt               time.Time  `json:"started_at"`
+	FinishedAt              *time.Time `json:"finished_at,omitempty"`
+	CancellationRequestedAt *time.Time `json:"cancellation_requested_at,omitempty"`
+	Summary                 string     `json:"summary,omitempty"`
+	ErrorMessage            string     `json:"error_message,omitempty"`
+	TriggerPayloadSummary   string     `json:"trigger_payload_summary,omitempty"`
+	RunSessionID            *string    `json:"run_session_id,omitempty"`
+	MessageID               *string    `json:"message_id,omitempty"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
 }
 
 // RoutineRunPage is one cursor-paginated slice of RoutineRun records.

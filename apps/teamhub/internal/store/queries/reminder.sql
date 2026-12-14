@@ -896,7 +896,18 @@ WHERE id = sqlc.arg(id)::text
   AND routine_id = sqlc.arg(routine_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND room_id = sqlc.arg(room_id)::text
-FOR UPDATE;
+FOR NO KEY UPDATE;
+
+-- name: MarkRoutineRunCancellationRequested :one
+UPDATE routine_runs
+SET cancellation_requested_at = COALESCE(cancellation_requested_at, sqlc.arg(requested_at)::timestamptz),
+    summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+RETURNING *;
 
 -- name: UpdateRoutineRunTerminal :one
 UPDATE routine_runs
@@ -923,7 +934,7 @@ WHERE id = sqlc.arg(id)::text
   AND status = 'running'
 RETURNING *;
 
--- name: AttachRoutineRunMessageIDByID :exec
+-- name: AttachRoutineRunMessageIDByID :execrows
 UPDATE routine_runs
 SET message_id = sqlc.arg(message_id)::text,
     updated_at = clock_timestamp()
@@ -932,20 +943,20 @@ WHERE id = sqlc.arg(id)::text
   AND status = 'running'
   AND message_id IS NULL;
 
--- name: AttachRoutineRunMessageID :exec
-UPDATE routine_runs
-SET message_id = sqlc.arg(message_id)::text,
-    updated_at = clock_timestamp()
-WHERE id = (
-    SELECT id
-    FROM routine_runs
-    WHERE routine_id = sqlc.arg(routine_id)::text
-      AND tenant_id = sqlc.arg(tenant_id)::text
-      AND status = 'running'
-      AND message_id IS NULL
-    ORDER BY started_at DESC, id DESC
-    LIMIT 1
-);
+-- name: LockRoutineLocalRunForUpdate :one
+SELECT run_id, context_key, status, cancellation_requested, terminal, updated_at
+FROM agent_local_runs
+WHERE run_id = sqlc.arg(run_id)::text
+  AND context_key = sqlc.arg(context_key)::text
+FOR NO KEY UPDATE;
+
+-- name: TouchAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs
+SET updated_at = clock_timestamp()
+WHERE context_key = sqlc.arg(context_key)::text
+  AND run_id = sqlc.arg(run_id)::text
+  AND status = 'running'
+  AND cancellation_requested;
 
 -- name: GetRoutineRunActiveLocalRun :one
 -- Finds the underlying agent_local_runs record (if any) associated with a
@@ -1034,7 +1045,7 @@ SELECT context_key, tenant_id, agent_actor_id, agent_management_id, coalesce(roo
 FROM agent_execution_contexts
 WHERE context_key = ANY(sqlc.arg(context_keys)::text[])
 ORDER BY context_key ASC
-FOR UPDATE;
+FOR NO KEY UPDATE;
 
 -- name: ListRoutineMessageInputsInContext :many
 SELECT inp.input_id,
@@ -1097,11 +1108,11 @@ WHERE message.id = sqlc.arg(message_id)::text
   AND message.tenant_id = sqlc.arg(tenant_id)::text
 ON CONFLICT DO NOTHING;
 
--- name: RoutineRunMessageExists :one
+-- name: RoutineRunMessageCancellationExists :one
 SELECT EXISTS (
     SELECT 1
-    FROM messages
-    WHERE id = sqlc.arg(message_id)::text
+    FROM room_agent_message_cancellations
+    WHERE message_id = sqlc.arg(message_id)::text
       AND tenant_id = sqlc.arg(tenant_id)::text
 )::boolean;
 

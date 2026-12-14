@@ -16455,6 +16455,8 @@ export interface components {
       status: components["schemas"]["RoutineRunStatus"];
       started_at: components["schemas"]["Timestamp"];
       finished_at?: components["schemas"]["Timestamp"];
+      /** @description Timestamp when cancellation was requested for an in-flight execution still finishing asynchronously. */
+      cancellation_requested_at?: components["schemas"]["Timestamp"];
       summary?: string;
       error_message?: string;
       trigger_payload_summary?: string;
@@ -19039,11 +19041,23 @@ export interface components {
       token_expires_at?: components["schemas"]["Timestamp"];
       last_error?: string;
     };
+    /** @description Partial patch merged server-side under the endpoint row lock onto the existing filters configuration; omitted fields keep their current values and null clears them. */
+    WebhookFilterPatch: {
+      /** @description Replace where rules, or pass null/empty array to clear them. */
+      where?: components["schemas"]["WebhookWhereRule"][] | null;
+      /** @description Replace pick paths, or pass null/empty array to clear them. */
+      pick?: string[] | null;
+      /** @description Set subject_from path, or pass null to clear it. */
+      subject_from?: string | null;
+      /** @description Set contains substring, or pass null to clear it. */
+      contains?: string | null;
+    };
     WebhookUpdateRequest: {
       name?: string;
       target_room_id?: string | null;
       target_agent_id?: string | null;
       filters?: components["schemas"]["WebhookFilters"];
+      filter_patch?: components["schemas"]["WebhookFilterPatch"];
       rate_limit_per_hour?: number;
       enabled?: boolean;
     };
@@ -29223,6 +29237,15 @@ export interface operations {
     responses: {
       /** @description Routine run canceled. */
       200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineRun"];
+        };
+      };
+      /** @description Cancellation requested for an active Routine run still finishing asynchronously. */
+      202: {
         headers: {
           [name: string]: unknown;
         };

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -395,20 +396,16 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 		return err
 	}
 	if wake.RoutineRunID.Valid && strings.TrimSpace(wake.RoutineRunID.String) != "" {
-		if err := queries.AttachRoutineRunMessageIDByID(ctx, store.AttachRoutineRunMessageIDByIDParams{
+		attached, err := queries.AttachRoutineRunMessageIDByID(ctx, store.AttachRoutineRunMessageIDByIDParams{
 			MessageID: created.Message.ID,
 			ID:        wake.RoutineRunID.String,
 			TenantID:  wake.TenantID,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
-	} else if wake.FiredRoutineID.Valid && strings.TrimSpace(wake.FiredRoutineID.String) != "" {
-		if err := queries.AttachRoutineRunMessageID(ctx, store.AttachRoutineRunMessageIDParams{
-			MessageID: created.Message.ID,
-			RoutineID: wake.FiredRoutineID.String,
-			TenantID:  wake.TenantID,
-		}); err != nil {
-			return err
+		if attached != 1 {
+			return fmt.Errorf("quiet wake %s failed to attach message %s to routine run %s (updated %d rows)", wake.ID, created.Message.ID, wake.RoutineRunID.String, attached)
 		}
 	}
 	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID})

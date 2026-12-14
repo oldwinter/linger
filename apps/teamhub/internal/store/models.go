@@ -2873,21 +2873,22 @@ type RoutineEventDelivery struct {
 }
 
 type RoutineRun struct {
-	ID                    string             `json:"id"`
-	TenantID              string             `json:"tenant_id"`
-	RoomID                string             `json:"room_id"`
-	RoutineID             string             `json:"routine_id"`
-	TriggerKind           string             `json:"trigger_kind"`
-	Status                string             `json:"status"`
-	StartedAt             pgtype.Timestamptz `json:"started_at"`
-	FinishedAt            pgtype.Timestamptz `json:"finished_at"`
-	Summary               string             `json:"summary"`
-	ErrorMessage          string             `json:"error_message"`
-	TriggerPayloadSummary string             `json:"trigger_payload_summary"`
-	RunSessionID          pgtype.Text        `json:"run_session_id"`
-	MessageID             pgtype.Text        `json:"message_id"`
-	CreatedAt             pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	ID                      string             `json:"id"`
+	TenantID                string             `json:"tenant_id"`
+	RoomID                  string             `json:"room_id"`
+	RoutineID               string             `json:"routine_id"`
+	TriggerKind             string             `json:"trigger_kind"`
+	Status                  string             `json:"status"`
+	StartedAt               pgtype.Timestamptz `json:"started_at"`
+	FinishedAt              pgtype.Timestamptz `json:"finished_at"`
+	CancellationRequestedAt pgtype.Timestamptz `json:"cancellation_requested_at"`
+	Summary                 string             `json:"summary"`
+	ErrorMessage            string             `json:"error_message"`
+	TriggerPayloadSummary   string             `json:"trigger_payload_summary"`
+	RunSessionID            pgtype.Text        `json:"run_session_id"`
+	MessageID               pgtype.Text        `json:"message_id"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 }
 
 type RuntimeLocalComputer struct {

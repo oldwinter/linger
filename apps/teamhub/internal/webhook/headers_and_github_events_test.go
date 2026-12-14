@@ -433,3 +433,90 @@ func TestParseEventDoesNotLeakEndpointIDOrSecretsAndMergeFilterPatchPreservesFie
 		t.Fatalf("merged.SubjectFrom was clobbered: %q", merged.SubjectFrom)
 	}
 }
+
+func TestParseEventStripsSensitiveSubjectFromAndRedactsMapKeys(t *testing.T) {
+	t.Parallel()
+
+	realHookID := "wh_0123456789abcdef0123456789abcdef"
+	otherHookID := "wh_fedcba9876543210fedcba9876543210"
+	signingSec := "whsec_SensitiveKeyInMapAndSubject99"
+	rawSecretVal := "top-secret-subject-value-xyz"
+
+	sensitivePaths := []string{
+		"auth.token",
+		"secret",
+		"headers.authorization",
+		"cookie",
+		"user.password",
+		"credentials.api_key",
+	}
+	for _, subjectPath := range sensitivePaths {
+		ep := Endpoint{
+			ID:           realHookID,
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_owner",
+			Name:         "Sensitive Subject Hook",
+			Adapter:      AdapterStandard,
+			Filters:      FilterConfig{SubjectFrom: subjectPath},
+		}
+		doc := map[string]any{
+			"title":   "Incident " + signingSec + " " + otherHookID,
+			"secret":  rawSecretVal,
+			"cookie":  rawSecretVal,
+			"auth":    map[string]any{"token": rawSecretVal},
+			"headers": map[string]any{"authorization": rawSecretVal},
+			"user":    map[string]any{"password": rawSecretVal},
+			"credentials": map[string]any{
+				"api_key": rawSecretVal,
+			},
+			// Secret material placed inside map KEY names at top-level and nested levels.
+			realHookID: "value-under-real-hook",
+			signingSec: "value-under-signing-secret",
+			"nested": map[string]any{
+				otherHookID: "nested-under-other-hook",
+			},
+		}
+		raw, _ := json.Marshal(doc)
+		parsed, err := buildEvent(ep, http.Header{}, raw, doc, ApplyPick(doc, nil), "whd_sens_"+subjectPath)
+		if err != nil {
+			t.Fatalf("buildEvent(%s): %v", subjectPath, err)
+		}
+		for _, forbidden := range []string{
+			rawSecretVal,
+			realHookID,
+			otherHookID,
+			signingSec,
+			"value-under-real-hook",
+			"value-under-signing-secret",
+			"nested-under-other-hook",
+		} {
+			if strings.Contains(parsed.Event.Summary, forbidden) {
+				t.Fatalf("subject_from=%s leaked %q in Event.Summary:\n%s", subjectPath, forbidden, parsed.Event.Summary)
+			}
+			if strings.Contains(parsed.SubjectKey, forbidden) {
+				t.Fatalf("subject_from=%s leaked %q in parsed.SubjectKey: %q", subjectPath, forbidden, parsed.SubjectKey)
+			}
+		}
+	}
+
+	// Direct recursive map-key redaction check on RedactPreviewMap and RedactSensitiveTokenInMap.
+	rawMap := map[string]any{
+		realHookID: "v1",
+		signingSec: "v2",
+		"safe": map[string]any{
+			"Bearer secret_token_123456": "v3",
+			"inner": []any{
+				map[string]any{otherHookID: "v4"},
+			},
+		},
+	}
+	redactedPreview, _ := json.Marshal(RedactPreviewMap(rawMap))
+	redactedToken, _ := json.Marshal(RedactSensitiveTokenInMap(rawMap, realHookID))
+	for _, encoded := range []string{string(redactedPreview), string(redactedToken)} {
+		for _, forbidden := range []string{realHookID, otherHookID, signingSec, "secret_token_123456", "v1", "v2", "v3", "v4"} {
+			if strings.Contains(encoded, forbidden) {
+				t.Fatalf("recursive map redaction leaked %q in: %s", forbidden, encoded)
+			}
+		}
+	}
+}

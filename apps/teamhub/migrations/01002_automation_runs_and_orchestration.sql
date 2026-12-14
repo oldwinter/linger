@@ -6,8 +6,9 @@
 --
 -- Goose executes this migration inside a single transaction, so CONCURRENTLY
 -- index creation is unavailable here. New CHECK constraints on existing tables
--- are added NOT VALID and validated in separate statements so constraint
--- definitions stay explicit and minimal-lock friendly.
+-- are added NOT VALID here and validated in 01003_automation_runs_validate.sql
+-- in a separate transaction so ACCESS EXCLUSIVE locks from ALTER TABLE are
+-- released before table-scanning VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE).
 
 CREATE TABLE IF NOT EXISTS public.routine_runs (
     id text PRIMARY KEY,
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS public.routine_runs (
     )),
     started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     finished_at timestamp with time zone NULL,
+    cancellation_requested_at timestamp with time zone NULL,
     summary text NOT NULL DEFAULT '' CHECK (char_length(summary) <= 2000),
     error_message text NOT NULL DEFAULT '' CHECK (char_length(error_message) <= 2000),
     trigger_payload_summary text NOT NULL DEFAULT '' CHECK (char_length(trigger_payload_summary) <= 4000),
@@ -66,7 +68,7 @@ ALTER TABLE public.proactive_pending_wakes
     ADD COLUMN IF NOT EXISTS routine_run_id text NULL
         REFERENCES public.routine_runs(id) ON DELETE SET NULL;
 
-CREATE INDEX IF NOT EXISTS idx_proactive_pending_wakes_routine_run_id
+CREATE UNIQUE INDEX IF NOT EXISTS idx_proactive_pending_wakes_routine_run_id
     ON public.proactive_pending_wakes (routine_run_id)
     WHERE routine_run_id IS NOT NULL;
 
@@ -110,13 +112,6 @@ ALTER TABLE public.room_reminders
         )
     ) NOT VALID;
 
-ALTER TABLE public.room_reminders
-    VALIDATE CONSTRAINT room_reminders_reasoning_effort_override_check,
-    VALIDATE CONSTRAINT room_reminders_missed_run_grace_minutes_check,
-    VALIDATE CONSTRAINT room_reminders_runs_in_mode_check,
-    VALIDATE CONSTRAINT room_reminders_results_to_mode_check,
-    VALIDATE CONSTRAINT room_reminders_last_fire_status_check;
-
 CREATE INDEX IF NOT EXISTS idx_room_reminders_work_item_id
     ON public.room_reminders (tenant_id, work_item_id)
     WHERE work_item_id IS NOT NULL;
@@ -130,9 +125,6 @@ ALTER TABLE public.agent_look_around_configs
         focus_prompt IS NULL OR char_length(focus_prompt) <= 1000
     ) NOT VALID;
 
-ALTER TABLE public.agent_look_around_configs
-    VALIDATE CONSTRAINT agent_look_around_configs_focus_prompt_check;
-
 ALTER TABLE public.webhook_deliveries
     ADD COLUMN IF NOT EXISTS sanitized_headers jsonb NOT NULL DEFAULT '{}'::jsonb;
 
@@ -141,9 +133,6 @@ ALTER TABLE public.webhook_deliveries
     ADD CONSTRAINT webhook_deliveries_sanitized_headers_check CHECK (
         jsonb_typeof(sanitized_headers) = 'object'
     ) NOT VALID;
-
-ALTER TABLE public.webhook_deliveries
-    VALIDATE CONSTRAINT webhook_deliveries_sanitized_headers_check;
 
 -- +goose Down
 ALTER TABLE public.webhook_deliveries

@@ -174,3 +174,29 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND fired_routine_id=sqlc.arg(routine_id)::text
   AND routine_run_id=sqlc.arg(routine_run_id)::text
   AND delivered_at IS NULL;
+
+-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoint :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE webhook_endpoint_id = sqlc.arg(webhook_endpoint_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND delivered_at IS NULL
+ORDER BY room_id ASC;
+
+-- name: CancelUndeliveredWakesForWebhookEndpoint :exec
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE webhook_endpoint_id = sqlc.arg(webhook_endpoint_id)::text
+      AND tenant_id = sqlc.arg(tenant_id)::text
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status = 'canceled',
+    finished_at = clock_timestamp(),
+    summary = 'canceled: webhook endpoint deleted',
+    updated_at = clock_timestamp()
+FROM deleted
+WHERE routine_runs.id = deleted.routine_run_id
+  AND routine_runs.tenant_id = deleted.tenant_id
+  AND routine_runs.status = 'running';

@@ -140,6 +140,10 @@ func routineRunFromRecord(record store.RoutineRun) RoutineRun {
 		finished := record.FinishedAt.Time.UTC()
 		run.FinishedAt = &finished
 	}
+	if record.CancellationRequestedAt.Valid {
+		requestedAt := record.CancellationRequestedAt.Time.UTC()
+		run.CancellationRequestedAt = &requestedAt
+	}
 	if record.RunSessionID.Valid {
 		sessionID := record.RunSessionID.String
 		run.RunSessionID = &sessionID

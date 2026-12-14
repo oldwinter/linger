@@ -217,6 +217,12 @@ routineRunCancel:
           application/json:
             schema:
               $ref: "../components/routines.yaml#/components/schemas/RoutineRun"
+      "202":
+        description: Cancellation requested for an active Routine run still finishing asynchronously.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineRun"
       "400":
         $ref: "../components/common.yaml#/components/responses/BadRequest"
       "401":

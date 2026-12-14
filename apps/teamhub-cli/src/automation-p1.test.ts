@@ -441,27 +441,6 @@ describe("Automation P1 CLI commands", () => {
                 ? JSON.parse(init.body)
                 : undefined,
           });
-          if (url.endsWith("/webhooks/get")) {
-            return Response.json({
-              id: "wh_0123456789abcdef0123456789abcdef",
-              name: "Releases",
-              ingest_path: "/hooks/v1/wh_0123456789abcdef0123456789abcdef",
-              adapter: "github",
-              secret_epoch: 1,
-              rate_limit_per_hour: 200,
-              enabled: true,
-              filters: {
-                where: [
-                  {
-                    path: "headers.x-github-event",
-                    op: "eq",
-                    value: "release",
-                  },
-                ],
-                contains: "v1.2.3",
-              },
-            });
-          }
           return Response.json({
             id: "wh_0123456789abcdef0123456789abcdef",
             name: "Releases",
@@ -487,13 +466,12 @@ describe("Automation P1 CLI commands", () => {
     );
     expect(clearCode).toBe(0);
     expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
-      "/api/agent/v1/webhooks/get",
       "/api/agent/v1/webhooks/updates",
     ]);
-    expect(requests[1]?.body).toEqual({
+    expect(requests[0]?.body).toEqual({
       webhook_id: "wh_0123456789abcdef0123456789abcdef",
-      filters: {
-        where: [{ path: "headers.x-github-event", op: "eq", value: "release" }],
+      filter_patch: {
+        contains: null,
       },
     });
   });

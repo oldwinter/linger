@@ -25,6 +25,7 @@ import (
 
 type Service struct {
 	pool             *pgxpool.Pool
+	instanceID       string
 	mu               sync.RWMutex
 	now              func() time.Time
 	feishuMail       FeishuMailFeed
@@ -32,10 +33,22 @@ type Service struct {
 	quotaTaskResumer QuotaTaskResumer
 	runCanceler      RunCanceler
 	paused           func() bool
+
+	cancelMu                 sync.Mutex
+	inFlightCancelTokens     map[string]struct{}
+	inFlightLocalRunCancels  map[string]string
+	cancelClaimLeaseTTLValue time.Duration
+	beforeFinalizeCancelHook func(ctx context.Context) error
 }
 
 func New(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, now: time.Now}
+	return &Service{
+		pool:                    pool,
+		instanceID:              ids.New("rsvc"),
+		now:                     time.Now,
+		inFlightCancelTokens:    make(map[string]struct{}),
+		inFlightLocalRunCancels: make(map[string]string),
+	}
 }
 
 // SetPaused configures an optional runtime pause predicate (for example when
@@ -549,10 +562,12 @@ func (s *Service) applyUpdateTx(
 	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil) {
 		return Result{}, ErrAppListener
 	}
-	if touchesProtectedRoutineFields(input) {
+	protectedAuthorized := false
+	if touchesProtectedRoutineFieldsForRecord(current, input) {
 		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
+		protectedAuthorized = true
 	}
 	value := reminderFromRecord(current)
 	if input.Name != nil {
@@ -602,6 +617,11 @@ func (s *Service) applyUpdateTx(
 			return Result{}, encErr
 		}
 		value.Instruction = encoded
+	}
+	if !protectedAuthorized && value.Instruction != current.Instruction {
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
 	}
 	if input.MissedRunGraceMinutes != nil {
 		value.MissedRunGraceMinutes = normalized.missedRunGraceMinutes
@@ -958,6 +978,18 @@ func guardInternalQuotaResetMutationTx(
 
 func touchesProtectedRoutineFields(input UpdateInput) bool {
 	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil || input.RunsInMode != nil || input.ResultsToMode != nil
+}
+
+func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput) bool {
+	if touchesProtectedRoutineFields(input) {
+		return true
+	}
+	if input.WorkItemID != nil {
+		if _, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR {
+			return true
+		}
+	}
+	return false
 }
 
 type routineUpdateActorContext struct {

@@ -112,12 +112,173 @@ function isCommandBoundaryChar(ch: string | undefined): boolean {
   );
 }
 
+function findBalancedBracketClose(text: string, openIdx: number): number {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelPipeAlternatives(inner: string): string[] {
+  const branches: string[] = [];
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (
+      ch === "|" &&
+      depth === 0 &&
+      i > 0 &&
+      i + 1 < inner.length &&
+      isHorizontalSpace(inner[i - 1]) &&
+      isHorizontalSpace(inner[i + 1])
+    ) {
+      const part = inner.slice(start, i).trim();
+      if (part.length > 0) branches.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail.length > 0) branches.push(tail);
+  return branches;
+}
+
+/**
+ * Expands a bracketed optional/mutually-exclusive group such as
+ * `[--file <image-path> [--auto-color] | --figure <name>]` into EVERY concrete
+ * non-empty branch so no alternative flag or nested option is silently dropped.
+ */
+function expandBracketGroup(inner: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: string) => {
+    const normalized = val.replace(/\s+/gu, " ").trim();
+    if (normalized.length > 0 && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  };
+
+  for (const branch of splitTopLevelPipeAlternatives(inner)) {
+    const openIdx = branch.indexOf("[");
+    if (openIdx === -1) {
+      add(branch);
+      continue;
+    }
+    const closeIdx = findBalancedBracketClose(branch, openIdx);
+    if (closeIdx === -1) {
+      add(branch);
+      continue;
+    }
+    const prefix = branch.slice(0, openIdx);
+    const nestedInner = branch.slice(openIdx + 1, closeIdx);
+    const suffix = branch.slice(closeIdx + 1);
+    // Variant with the nested optional group omitted:
+    for (const variant of expandBracketGroup(`${prefix} ${suffix}`)) {
+      add(variant);
+    }
+    // Variants with each branch of the nested optional group included:
+    for (const nestedBranch of expandBracketGroup(nestedInner)) {
+      for (const variant of expandBracketGroup(
+        `${prefix} ${nestedBranch} ${suffix}`,
+      )) {
+        add(variant);
+      }
+    }
+  }
+  return out;
+}
+
+function expandFlagValueAlternatives(parts: readonly string[]): string[] {
+  let variants: string[][] = [[]];
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i]!;
+    const prev = i > 0 ? parts[i - 1] : undefined;
+    const isQuoted =
+      (token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'"));
+    if (
+      prev &&
+      prev.startsWith("-") &&
+      !isQuoted &&
+      token.includes("|") &&
+      !token.includes(" ")
+    ) {
+      const alts = token
+        .split("|")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (alts.length > 1) {
+        const next: string[][] = [];
+        for (const acc of variants) {
+          for (const alt of alts) {
+            next.push([...acc, alt]);
+          }
+        }
+        variants = next;
+        continue;
+      }
+    }
+    for (const acc of variants) {
+      acc.push(token);
+    }
+  }
+  return variants.map((v) => v.join(" "));
+}
+function cartesianExpandOptionalGroups(
+  groups: readonly (readonly string[])[],
+): string[] {
+  let combinations: string[][] = [[]];
+  for (const branches of groups) {
+    const next: string[][] = [];
+    for (const acc of combinations) {
+      for (const branch of branches) {
+        next.push([...acc, branch]);
+      }
+    }
+    combinations = next;
+  }
+  return combinations
+    .map((parts) => parts.join(" ").trim())
+    .filter((s) => s.length > 0);
+}
+
 /**
  * Dynamically extracts every concrete
  * `teamhub automation|routine|webhook|agent|memory|capabilities ...`
  * command invocation from rendered prompt prose without adding or mutating flags.
- * Optional bracketed groups such as `[--for 2h]` produce both the base invocation
- * (optional omitted) and the expanded invocation (optional unwrapped).
+ * Optional and mutually exclusive bracketed groups such as
+ * `[--for 2h | --by <RFC3339>]` or `[--file <image-path> [--auto-color] | --figure <name>]`
+ * are fully expanded across EVERY branch so no alternative is ever skipped.
  */
 function extractPromptTeamHubCommands(
   promptText: string,
@@ -147,7 +308,7 @@ function extractPromptTeamHubCommands(
     }
 
     const baseParts: string[] = ["teamhub", domain];
-    const optionalGroups: string[] = [];
+    const optionalGroups: string[][] = [];
     let expectingFlagValue = false;
     let subcommandRead = false;
     let isPipeInventory = false;
@@ -165,16 +326,15 @@ function extractPromptTeamHubCommands(
         break;
       }
 
-      // Optional bracketed segment like `[--for 2h]` or `[--file <path> | --figure <name>]`.
+      // Optional/mutually-exclusive bracketed segment (supports nested `[...]`).
       if (ch === "[" && !expectingFlagValue) {
-        const closeIdx = promptText.indexOf("]", pos + 1);
+        const closeIdx = findBalancedBracketClose(promptText, pos);
         if (closeIdx === -1) break;
         const inner = promptText.slice(pos + 1, closeIdx).trim();
         if (inner.length > 0) {
-          // For mutually exclusive syntax `[--a <x> | --b <y>]`, take the first branch.
-          const firstBranch = inner.split(/\s+\|\s+/u)[0]!.trim();
-          if (firstBranch.length > 0) {
-            optionalGroups.push(firstBranch);
+          const branches = expandBracketGroup(inner);
+          if (branches.length > 0) {
+            optionalGroups.push(branches);
           }
         }
         pos = closeIdx + 1;
@@ -275,25 +435,48 @@ function extractPromptTeamHubCommands(
 
     if (isPipeInventory || !subcommandRead) continue;
 
-    const baseCmd = baseParts.join(" ");
+    const baseVariants = expandFlagValueAlternatives(baseParts);
+    const primaryBase = baseVariants[0]!;
     if (
       optionalGroups.length === 0 &&
-      ALLOWED_PROSE_COMMAND_SHORTHANDS.has(baseCmd)
+      ALLOWED_PROSE_COMMAND_SHORTHANDS.has(primaryBase)
     ) {
-      skippedShorthands.push(baseCmd);
+      skippedShorthands.push(primaryBase);
       continue;
     }
 
     // Some commands require at least one optional flag to be meaningful when
     // rendered as `teamhub agent avatar set [...]` or `teamhub agent look-around set [...]`.
     const requiresOptionGroup =
-      baseCmd === "teamhub agent avatar set" ||
-      baseCmd === "teamhub agent look-around set";
-    if (!requiresOptionGroup) {
-      commands.push(baseCmd);
-    }
-    if (optionalGroups.length > 0) {
-      commands.push(`${baseCmd} ${optionalGroups.join(" ")}`);
+      primaryBase === "teamhub agent avatar set" ||
+      primaryBase === "teamhub agent look-around set";
+    const emitted = new Set<string>();
+    const emit = (cmd: string) => {
+      if (!emitted.has(cmd)) {
+        emitted.add(cmd);
+        commands.push(cmd);
+      }
+    };
+    for (const baseCmd of baseVariants) {
+      if (!requiresOptionGroup) {
+        emit(baseCmd);
+      }
+      if (optionalGroups.length > 0) {
+        // Test every individual branch of every optional group, except lone target-only
+        // modifiers on commands that require an action flag (`agent avatar set --agent-id`).
+        if (!requiresOptionGroup) {
+          for (const branches of optionalGroups) {
+            for (const branch of branches) {
+              emit(`${baseCmd} ${branch}`);
+            }
+          }
+        }
+        // Test the full Cartesian expansion across all bracketed optional/alternative groups
+        // so incompatible cross-group combinations (such as --figure + --auto-color) are caught.
+        for (const combo of cartesianExpandOptionalGroups(optionalGroups)) {
+          emit(`${baseCmd} ${combo}`);
+        }
+      }
     }
   }
 
@@ -339,6 +522,16 @@ function tokenizePromptCommand(commandLine: string): string[] {
   }
   if (current.length > 0) tokens.push(current);
 
+  const waitSourceIdx = tokens.indexOf("--wait-source");
+  const waitSource =
+    waitSourceIdx >= 0 ? tokens[waitSourceIdx + 1]?.toLowerCase() : undefined;
+  const keySample =
+    waitSource === "linear"
+      ? "eng-42"
+      : waitSource === "webhook"
+        ? "hook:deploy-42"
+        : "oldwinter/linger#42";
+
   const materialize = (token: string): string => {
     if (token === "owner/repo#n") return "oldwinter/linger#42";
     return token
@@ -348,8 +541,8 @@ function tokenizePromptCommand(commandLine: string): string[] {
       .replace(/<query>/gu, "automation")
       .replace(/<RFC3339>/gu, "2027-01-01T00:00:00Z")
       .replace(/<5-field>/gu, "*/10 * * * *")
-      .replace(/<key>/gu, "oldwinter/linger#42")
-      .replace(/<k>/gu, "oldwinter/linger#42")
+      .replace(/<key>/gu, keySample)
+      .replace(/<k>/gu, keySample)
       .replace(/<id>/gu, "routine_1")
       .replace(/<run-id>/gu, "rrun_1")
       .replace(/<actor-id>/gu, "actor_specialist")
@@ -492,12 +685,33 @@ describe("agent prompt CLI command examples", () => {
       }
     }
 
+    // Assert non-zero validated command counts per expected domain in every tier
+    // so an entire domain can never silently drop out of prompt coverage.
+    const countByDomain = (cmds: readonly string[]): Map<string, number> => {
+      const counts = new Map<string, number>();
+      for (const cmd of cmds) {
+        const domain = cmd.split(/\s+/u)[1];
+        if (domain) counts.set(domain, (counts.get(domain) ?? 0) + 1);
+      }
+      return counts;
+    };
+
     // Confirm every renderer actually extracted and parsed the real prompt examples
-    // covering ALL new P1 flags and commands (zero hardcoded bypass lists).
+    // covering ALL new P1 flags, commands, and mutually exclusive branches
+    // (zero hardcoded bypass lists).
     const fullCommands = [...(validatedByTier.get("meta-instructions") ?? [])];
+    const fullDomains = countByDomain(fullCommands);
+    for (const domain of ["automation", "webhook", "agent", "memory"]) {
+      expect(
+        fullDomains.get(domain) ?? 0,
+        `expected non-zero extracted commands for domain ${domain} in meta-instructions`,
+      ).toBeGreaterThan(0);
+    }
     for (const requiredToken of [
       "teamhub automation trigger-options",
       "teamhub automation create",
+      "--in 30m",
+      "--at <RFC3339>",
       "--work-item",
       "--effort",
       "--missed-run-grace",
@@ -505,6 +719,13 @@ describe("agent prompt CLI command examples", () => {
       "--results-to",
       "--wait-run",
       "--wait-conclusion",
+      "--wait-source github",
+      "--wait-source linear",
+      "--wait-source webhook",
+      "--for 2h",
+      "--for 4h",
+      "--for 7d",
+      "--by <RFC3339>",
       "--no-work-item",
       "--no-effort",
       "--no-missed-run-grace",
@@ -518,6 +739,9 @@ describe("agent prompt CLI command examples", () => {
       "--contains",
       "--sample-headers",
       "teamhub agent list",
+      "teamhub agent avatar set --agent-id <actor-id> --file <image-path>",
+      "teamhub agent avatar set --agent-id <actor-id> --file <image-path> --auto-color",
+      "teamhub agent avatar set --agent-id <actor-id> --figure <name>",
       "teamhub agent look-around get",
       "teamhub agent look-around run",
       "teamhub agent look-around set --focus",
@@ -533,6 +757,13 @@ describe("agent prompt CLI command examples", () => {
     const compactCommands = [
       ...(validatedByTier.get("compact-meta-instructions") ?? []),
     ];
+    const compactDomains = countByDomain(compactCommands);
+    for (const domain of ["automation", "agent", "memory"]) {
+      expect(
+        compactDomains.get(domain) ?? 0,
+        `expected non-zero extracted commands for domain ${domain} in compact-meta-instructions`,
+      ).toBeGreaterThan(0);
+    }
     expect(
       compactCommands.some((c) =>
         c.startsWith("teamhub automation create --target-agent-id <actor-id>"),
@@ -547,6 +778,13 @@ describe("agent prompt CLI command examples", () => {
     const minimalCommands = [
       ...(validatedByTier.get("minimal-meta-instructions") ?? []),
     ];
+    const minimalDomains = countByDomain(minimalCommands);
+    for (const domain of ["capabilities", "automation"]) {
+      expect(
+        minimalDomains.get(domain) ?? 0,
+        `expected non-zero extracted commands for domain ${domain} in minimal-meta-instructions`,
+      ).toBeGreaterThan(0);
+    }
     expect(
       minimalCommands.some(
         (c) => c === 'teamhub capabilities search "<query>"',
@@ -563,20 +801,35 @@ describe("agent prompt CLI command examples", () => {
       ),
     ).toBe(true);
 
-    // Negative proofs: the exact incomplete forms previously caught in review MUST be
-    // extracted by the dynamic extractor AND rejected by real teamhub-cli parsing.
+    // Negative proofs: broken flags, incompatible mutually exclusive branches,
+    // and incomplete commands MUST be expanded by the dynamic extractor AND
+    // rejected by real teamhub-cli parsing.
     const brokenPromptSnippets = [
       "(use teamhub automation update <id> to reschedule or edit).",
       "Mobilize via teamhub automation create --target-agent-id <actor-id>, or teamhub room create.",
       "One-off: teamhub automation create --in 30m.",
       "Use teamhub capabilities search and teamhub --help.",
+      "Broken avatar combo: teamhub agent avatar set [--agent-id <actor-id>] [--file <image-path> | --figure <name>] [--color <#RRGGBB>] [--auto-color].",
+      `Broken webhook check combo: teamhub webhook check <hook-id> [--payload '{"action":"published"}'] [--sample-headers '{"X-GitHub-Event":"release"}'].`,
+      "Typo in second branch: teamhub automation watch-pr owner/repo#n [--for 2h | --bogus-flag 2h].",
+      "Typo in clear flag: teamhub automation update <id> --no-bogus-field.",
     ];
     for (const snippet of brokenPromptSnippets) {
       const { commands } = extractPromptTeamHubCommands(snippet);
-      expect(commands.length, snippet).toBe(1);
-      await expect(
-        assertValidTeamHubCommand(commands[0]!, `negative:${snippet}`),
-      ).rejects.toThrow();
+      expect(commands.length, snippet).toBeGreaterThan(0);
+      let rejected = false;
+      for (const cmd of commands) {
+        try {
+          await assertValidTeamHubCommand(cmd, `negative:${snippet}`);
+        } catch {
+          rejected = true;
+          break;
+        }
+      }
+      expect(
+        rejected,
+        `expected at least one expanded branch of broken snippet to fail CLI parsing: ${snippet}\nextracted:\n${commands.join("\n")}`,
+      ).toBe(true);
     }
   });
 });

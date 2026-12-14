@@ -695,6 +695,7 @@ func completeRoutineRunsForTerminalLocalRunTx(
 	queries *store.Queries,
 	tenantID, runID, status string,
 	rawTerminal json.RawMessage,
+	extraMessageIDs ...string,
 ) error {
 	switch status {
 	case "succeeded", "failed", "canceled":
@@ -711,21 +712,37 @@ func completeRoutineRunsForTerminalLocalRunTx(
 		summary = TruncateRoutineRunText(payload.Reason, MaxRoutineRunTextRunes)
 	}
 	errMsg := PublicRoutineRunErrorFromTerminal(status, rawTerminal)
-	var msgIDs []string
-	if rows, err := queries.ListAgentLocalRunInputs(ctx, runID); err == nil {
-		initial := make([]StoredRuntimeInput, 0, len(rows))
-		for _, row := range rows {
-			if row.RunRelation != "initial" {
-				continue
+	seen := make(map[string]struct{}, len(extraMessageIDs)+2)
+	msgIDs := make([]string, 0, len(extraMessageIDs)+2)
+	addMsgID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		msgIDs = append(msgIDs, id)
+	}
+	for _, id := range extraMessageIDs {
+		addMsgID(id)
+	}
+	if runID != "" {
+		if rows, err := queries.ListAgentLocalRunInputs(ctx, runID); err == nil {
+			initial := make([]StoredRuntimeInput, 0, len(rows))
+			for _, row := range rows {
+				if row.RunRelation != "initial" {
+					continue
+				}
+				if converted, convErr := storedInputFromRunRow(row); convErr == nil {
+					initial = append(initial, converted)
+				}
 			}
-			if converted, convErr := storedInputFromRunRow(row); convErr == nil {
-				initial = append(initial, converted)
+			for _, id := range runInputMessageIDs(initial) {
+				addMsgID(id)
 			}
 		}
-		msgIDs = runInputMessageIDs(initial)
-	}
-	if msgIDs == nil {
-		msgIDs = []string{}
 	}
 	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
 		Status:       status,

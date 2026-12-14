@@ -341,6 +341,9 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 	if input.TargetAgentID != nil {
 		ep.TargetAgentID = *input.TargetAgentID
 	}
+	if input.Filters != nil && input.FilterPatch != nil {
+		return Endpoint{}, ErrInvalid
+	}
 	if input.Filters != nil {
 		normalized, err := NormalizeFilterConfig(*input.Filters)
 		if err != nil {
@@ -437,21 +440,64 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	return EndpointWithSecret{Endpoint: ep, Secret: plaintextSecret}, nil
 }
 
-// Delete removes a webhook endpoint and its delivery logs.
+// Delete removes a webhook endpoint, its delivery logs, and atomically settles
+// any undelivered pending wakes (and their linked running routine_runs) inside
+// the same transaction before the endpoint deletion cascades.
 func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) error {
 	hookID = strings.TrimSpace(hookID)
 	if !hookIDPattern.MatchString(hookID) {
 		return ErrNotFound
 	}
-	_, err := store.New(s.pool).DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
+		return err
+	}
+	if _, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
 		ID:           hookID,
 		TenantID:     auth.TenantID,
 		OwnerActorID: auth.OwnerActorID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+
+	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx, store.ListUndeliveredWakeRoomIDsForWebhookEndpointParams{
+		WebhookEndpointID: hookID,
+		TenantID:          auth.TenantID,
+	})
+	if err != nil {
+		return err
+	}
+	for _, roomID := range roomIDs {
+		if err := queries.LockRoomPendingWakes(ctx, roomID); err != nil {
+			return err
+		}
+	}
+	if err := queries.CancelUndeliveredWakesForWebhookEndpoint(ctx, store.CancelUndeliveredWakesForWebhookEndpointParams{
+		WebhookEndpointID: hookID,
+		TenantID:          auth.TenantID,
+	}); err != nil {
+		return err
+	}
+	if _, err := queries.DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ListDeliveries returns recent delivery records (within the 7-day retention
@@ -835,7 +881,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 
 	if !MatchFilters(doc, input.RawBody, sanitizedHeaders, ep.Filters) {
 		summary := ApplyPick(doc, ep.Filters.Pick)
-		subject := ExtractSubject(doc, ep.Filters.SubjectFrom)
+		subject := extractSafeSubject(doc, ep.Filters.SubjectFrom, ep.ID)
 		if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, sanitizedHeaders, "", now); err != nil {
 			return ReceiveResult{}, err
 		}

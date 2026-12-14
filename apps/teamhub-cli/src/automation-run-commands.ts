@@ -258,6 +258,9 @@ export function buildAutomationRunCommands(
       ),
     render: (result) => {
       const run = (result.run ?? {}) as Json;
+      if (run.status === "running") {
+        return `Cancellation requested for ${noun.toLowerCase()} run ${singleLineText(run.id)} (status=running)`;
+      }
       return `Canceled ${noun.toLowerCase()} run ${singleLineText(run.id)} (status=${singleLineText(run.status)})`;
     },
   };

@@ -847,7 +847,7 @@ describe("webhook CLI commands", () => {
     }
   });
 
-  it("merges --contains update per field without wiping existing where, pick, or subject_from", async () => {
+  it("sends server-side filter_patch for --contains and --no-contains without client-side read-modify-write", async () => {
     const { root, env } = await setupRoom("room");
     const hookId = "wh_abcdef0123456789abcdef0123456789";
     const existingEndpoint = {
@@ -882,13 +882,20 @@ describe("webhook CLI commands", () => {
       const body =
         typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       requests.push({ url, body });
-      if (url.endsWith("/webhooks/get")) {
-        return Response.json(existingEndpoint);
-      }
       if (url.endsWith("/webhooks/updates")) {
+        const patch = (body as { filter_patch?: Record<string, unknown> })
+          .filter_patch;
+        const merged = { ...existingEndpoint.filters };
+        if (patch && Object.hasOwn(patch, "contains")) {
+          if (patch.contains === null) {
+            delete (merged as Record<string, unknown>).contains;
+          } else if (typeof patch.contains === "string") {
+            merged.contains = patch.contains;
+          }
+        }
         return Response.json({
           ...existingEndpoint,
-          filters: (body as { filters?: unknown }).filters,
+          filters: merged,
         });
       }
       throw new Error(`unexpected URL ${url}`);
@@ -908,17 +915,39 @@ describe("webhook CLI commands", () => {
       },
     );
     expect(code, stderr.join("")).toBe(0);
+    // Must make a single atomic POST /webhooks/updates with filter_patch (NO /webhooks/get round-trip).
     expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
-      "/api/agent/v1/webhooks/get",
+      "/api/agent/v1/webhooks/updates",
+    ]);
+    expect(requests[0]?.body).toEqual({
+      webhook_id: hookId,
+      filter_patch: {
+        contains: "OOMKilled",
+      },
+    });
+
+    // Clearing contains sends explicit null in filter_patch without touching where/pick/subject_from.
+    const clearCode = await runCli(
+      ["webhook", "update", hookId, "--no-contains"],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: () => {},
+        stderr: (chunk) => {
+          stderr.push(chunk);
+        },
+      },
+    );
+    expect(clearCode, stderr.join("")).toBe(0);
+    expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
+      "/api/agent/v1/webhooks/updates",
       "/api/agent/v1/webhooks/updates",
     ]);
     expect(requests[1]?.body).toEqual({
       webhook_id: hookId,
-      filters: {
-        where: [{ path: "env", op: "eq", value: "prod" }],
-        pick: ["service", "message"],
-        subject_from: "service",
-        contains: "OOMKilled",
+      filter_patch: {
+        contains: null,
       },
     });
   });

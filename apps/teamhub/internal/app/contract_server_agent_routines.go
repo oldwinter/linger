@@ -753,7 +753,11 @@ func (a *App) cancelAgentRoutineRun(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, teamhubagentapi.AgentCancelRoutineRunResponse{
+	status := result.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, teamhubagentapi.AgentCancelRoutineRunResponse{
 		Run: agentRoutineRunModel(result.Run),
 	})
 }
@@ -773,6 +777,10 @@ func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
 	if run.FinishedAt != nil {
 		finished := run.FinishedAt.UTC()
 		model.FinishedAt = &finished
+	}
+	if run.CancellationRequestedAt != nil {
+		requestedAt := run.CancellationRequestedAt.UTC()
+		model.CancellationRequestedAt = &requestedAt
 	}
 	fields := sanitizeRoutineRunModelFields(run)
 	model.Summary = fields.Summary

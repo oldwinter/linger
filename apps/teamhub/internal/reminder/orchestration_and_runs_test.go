@@ -329,6 +329,23 @@ func TestTriggerPayloadSummaryWhitelistAndRecursiveRedaction(t *testing.T) {
 		t.Fatalf("projectOnceWaitTriggerPayloadSummary produced invalid UTF-8")
 	}
 
+	// P1-7: formatOnceWaitEventContext must strip real wh_... prefixes from Subject/Event/body.
+	wakeCtx := formatOnceWaitEventContext(OnceWaitEvent{
+		Source:            "webhook",
+		Key:               realHookID + ":deploy-prod",
+		EventKind:         "webhook.received:" + realHookID,
+		WebhookEndpointID: realHookID,
+		Summary:           "Webhook matched " + realHookID + " " + secretToken,
+	}, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	for _, forbidden := range []string{realHookID, secretToken} {
+		if strings.Contains(wakeCtx, forbidden) {
+			t.Fatalf("formatOnceWaitEventContext leaked %q:\n%s", forbidden, wakeCtx)
+		}
+	}
+	if !strings.Contains(wakeCtx, "Subject: deploy-prod") {
+		t.Fatalf("expected stripped Subject: deploy-prod in wake context:\n%s", wakeCtx)
+	}
+
 	// Recursive map redaction must scrub nested secrets, sensitive keys, and opaque handles.
 	nested := map[string]any{
 		"source":     "webhook",

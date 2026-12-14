@@ -111,7 +111,7 @@ func TestWebhookDeliveryAndFilterMappingSanitizesHeadersAndContains(t *testing.T
 	if domainFilters.Contains != contains {
 		t.Fatalf("contains=%q want %q", domainFilters.Contains, contains)
 	}
-	roundTrip := agentWebhookFiltersModel(domainFilters)
+	roundTrip := agentWebhookFiltersModel(domainFilters, "")
 	if roundTrip.Contains == nil || *roundTrip.Contains != contains {
 		t.Fatalf("round-trip contains=%v", roundTrip.Contains)
 	}
@@ -319,10 +319,20 @@ func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
 	auth := webhook.Authority{TenantID: "ten_1", OwnerActorID: "act_owner"}
 
 	ep := webhook.Endpoint{
-		ID:        realHookID,
-		Name:      "Prod https://api.example/hooks/v1/" + realHookID + " " + secret,
-		Adapter:   webhook.AdapterStandard,
-		Enabled:   true,
+		ID:      realHookID,
+		Name:    "Prod https://api.example/hooks/v1/" + realHookID + " " + secret,
+		Adapter: webhook.AdapterStandard,
+		Enabled: true,
+		Filters: webhook.FilterConfig{
+			Contains:    "match " + realHookID + " " + secret,
+			SubjectFrom: "headers." + realHookID,
+			Pick:        []string{"event", "path." + realHookID},
+			Where: []webhook.WhereRule{
+				{Path: "auth.token", Op: "eq", Value: "plain-secret-value"},
+				{Path: "note", Op: "eq", Value: "callback " + realHookID + " " + bearer},
+				{Path: "env", Op: "in", Values: []any{"prod", realHookID, secret}},
+			},
+		},
 		CreatedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
 		UpdatedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
 	}
@@ -347,6 +357,11 @@ func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
 				PickedPreview: map[string]any{
 					"authorization": bearer,
 					"hook_url":      "https://api.example/hooks/v1/" + realHookID,
+					realHookID:      "echoed-under-real-hook-key",
+					secret:          "echoed-under-secret-key",
+					"nested": map[string]any{
+						"key_" + realHookID: "nested-val",
+					},
 				},
 			},
 		},
@@ -361,7 +376,7 @@ func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
 		t.Fatalf("marshal agentWebhookCheckModel: %v", err)
 	}
 	out := string(raw)
-	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret, "tok_exposed_987654321"} {
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret, "tok_exposed_987654321", "echoed-under-real-hook-key", "echoed-under-secret-key", "nested-val"} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("agentWebhookCheckModel leaked %q in: %s", forbidden, out)
 		}
@@ -374,10 +389,84 @@ func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agentWebhookEndpointModel: %v", err)
 	}
-	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret} {
-		if strings.Contains(epModel.Name, forbidden) {
-			t.Fatalf("agentWebhookEndpointModel.Name leaked %q: %q", forbidden, epModel.Name)
+	epJSON, err := json.Marshal(epModel)
+	if err != nil {
+		t.Fatalf("marshal agentWebhookEndpointModel: %v", err)
+	}
+	epOut := string(epJSON)
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret, "tok_exposed_987654321", "plain-secret-value"} {
+		if strings.Contains(epOut, forbidden) {
+			t.Fatalf("agentWebhookEndpointModel leaked %q in: %s", forbidden, epOut)
 		}
+	}
+	if epModel.Filters.Where == nil || len(*epModel.Filters.Where) != 3 {
+		t.Fatalf("expected 3 where rules preserved, got %+v", epModel.Filters.Where)
+	}
+	if (*epModel.Filters.Where)[0].Value != webhook.RedactedPreviewValue {
+		t.Fatalf("sensitive where.path value = %v, want %q", (*epModel.Filters.Where)[0].Value, webhook.RedactedPreviewValue)
+	}
+}
+
+func TestWebhookUpdateInputFilterPatchParsingAndConflictRejection(t *testing.T) {
+	// Agent update with partial filter_patch updating only contains (preserving omitted where/pick/subject_from).
+	patchPayload := []byte(`{"webhook_id":"wh_0123456789abcdef0123456789abcdef","filter_patch":{"contains":"OOMKilled"}}`)
+	var agentReq api.AgentWebhookUpdateRequest
+	if err := json.Unmarshal(patchPayload, &agentReq); err != nil {
+		t.Fatalf("unmarshal agent filter_patch: %v", err)
+	}
+	upd, err := agentWebhookUpdateInput(agentReq, patchPayload)
+	if err != nil {
+		t.Fatalf("agentWebhookUpdateInput(filter_patch): %v", err)
+	}
+	if upd.Filters != nil {
+		t.Fatalf("expected nil full Filters when using filter_patch, got %+v", upd.Filters)
+	}
+	if upd.FilterPatch == nil || upd.FilterPatch.Contains == nil || *upd.FilterPatch.Contains != "OOMKilled" {
+		t.Fatalf("expected FilterPatch.Contains=OOMKilled, got %+v", upd.FilterPatch)
+	}
+	if upd.FilterPatch.Where != nil || upd.FilterPatch.Pick != nil || upd.FilterPatch.SubjectFrom != nil {
+		t.Fatalf("omitted filter_patch fields must remain nil, got %+v", upd.FilterPatch)
+	}
+
+	// Explicit null clears contains without touching omitted fields.
+	clearPayload := []byte(`{"webhook_id":"wh_0123456789abcdef0123456789abcdef","filter_patch":{"contains":null}}`)
+	var clearReq api.AgentWebhookUpdateRequest
+	if err := json.Unmarshal(clearPayload, &clearReq); err != nil {
+		t.Fatalf("unmarshal clear filter_patch: %v", err)
+	}
+	clearUpd, err := agentWebhookUpdateInput(clearReq, clearPayload)
+	if err != nil {
+		t.Fatalf("agentWebhookUpdateInput(clear): %v", err)
+	}
+	if clearUpd.FilterPatch == nil || clearUpd.FilterPatch.Contains == nil || *clearUpd.FilterPatch.Contains != "" {
+		t.Fatalf("expected FilterPatch.Contains=empty string for null clear, got %+v", clearUpd.FilterPatch)
+	}
+
+	// Supplying both filters and filter_patch simultaneously must fail closed with ErrInvalid.
+	conflictPayload := []byte(`{"webhook_id":"wh_0123456789abcdef0123456789abcdef","filters":{"contains":"a"},"filter_patch":{"contains":"b"}}`)
+	var conflictReq api.AgentWebhookUpdateRequest
+	if err := json.Unmarshal(conflictPayload, &conflictReq); err != nil {
+		t.Fatalf("unmarshal conflict: %v", err)
+	}
+	if _, err := agentWebhookUpdateInput(conflictReq, conflictPayload); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("expected webhook.ErrInvalid when both filters and filter_patch are set, got %v", err)
+	}
+
+	// Public update mirrors filter_patch support.
+	pubPayload := []byte(`{"filter_patch":{"where":[{"path":"env","op":"eq","value":"prod"}],"contains":null}}`)
+	var pubReq httpapi.WebhookUpdateRequest
+	if err := json.Unmarshal(pubPayload, &pubReq); err != nil {
+		t.Fatalf("unmarshal public filter_patch: %v", err)
+	}
+	pubUpd, err := publicWebhookUpdateInput(pubReq, pubPayload)
+	if err != nil {
+		t.Fatalf("publicWebhookUpdateInput: %v", err)
+	}
+	if pubUpd.FilterPatch == nil || pubUpd.FilterPatch.Where == nil || len(*pubUpd.FilterPatch.Where) != 1 {
+		t.Fatalf("expected 1 where rule in public FilterPatch, got %+v", pubUpd.FilterPatch)
+	}
+	if pubUpd.FilterPatch.Contains == nil || *pubUpd.FilterPatch.Contains != "" {
+		t.Fatalf("expected empty contains clear in public FilterPatch, got %+v", pubUpd.FilterPatch)
 	}
 }
 

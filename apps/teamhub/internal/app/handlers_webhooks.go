@@ -610,9 +610,16 @@ func publicWebhookUpdateInput(req httpapi.WebhookUpdateRequest, payload []byte) 
 		RateLimitPerHour: req.RateLimitPerHour,
 		Enabled:          req.Enabled,
 	}
+	if req.Filters != nil && req.FilterPatch != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	}
 	if req.Filters != nil {
 		filters := publicWebhookFiltersToDomain(*req.Filters)
 		input.Filters = &filters
+	} else if patch, ok, err := parseWebhookFilterPatch(payload); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.FilterPatch = patch
 	}
 	if targetRoom, ok, err := nullableStringPatch(payload, "target_room_id"); err != nil {
 		return webhook.UpdateInput{}, webhook.ErrInvalid
@@ -633,9 +640,16 @@ func agentWebhookUpdateInput(req teamhubapi.AgentWebhookUpdateRequest, payload [
 		RateLimitPerHour: req.RateLimitPerHour,
 		Enabled:          req.Enabled,
 	}
+	if req.Filters != nil && req.FilterPatch != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	}
 	if req.Filters != nil {
 		filters := agentWebhookFiltersToDomain(*req.Filters)
 		input.Filters = &filters
+	} else if patch, ok, err := parseWebhookFilterPatch(payload); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.FilterPatch = patch
 	}
 	if targetRoom, ok, err := nullableStringPatch(payload, "target_room_id"); err != nil {
 		return webhook.UpdateInput{}, webhook.ErrInvalid
@@ -669,6 +683,87 @@ func nullableStringPatch(payload []byte, field string) (*string, bool, error) {
 		return nil, false, webhook.ErrInvalid
 	}
 	return &value, true, nil
+}
+
+func parseWebhookFilterPatch(payload []byte) (*webhook.FilterPatch, bool, error) {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return nil, false, err
+	}
+	rawPatch, found := body["filter_patch"]
+	if !found {
+		return nil, false, nil
+	}
+	trimmed := bytes.TrimSpace(rawPatch)
+	if string(trimmed) == "null" {
+		return nil, false, webhook.ErrInvalid
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, false, webhook.ErrInvalid
+	}
+	patch := &webhook.FilterPatch{}
+	if rawWhere, ok := fields["where"]; ok {
+		if string(bytes.TrimSpace(rawWhere)) == "null" {
+			empty := []webhook.WhereRule{}
+			patch.Where = &empty
+		} else {
+			var rules []httpapi.WebhookWhereRule
+			if err := json.Unmarshal(rawWhere, &rules); err != nil {
+				return nil, false, webhook.ErrInvalid
+			}
+			domainRules := make([]webhook.WhereRule, 0, len(rules))
+			for _, rule := range rules {
+				item := webhook.WhereRule{
+					Path:  rule.Path,
+					Op:    string(rule.Op),
+					Value: rule.Value,
+				}
+				if rule.Values != nil {
+					item.Values = append([]any(nil), (*rule.Values)...)
+				}
+				domainRules = append(domainRules, item)
+			}
+			patch.Where = &domainRules
+		}
+	}
+	if rawPick, ok := fields["pick"]; ok {
+		if string(bytes.TrimSpace(rawPick)) == "null" {
+			empty := []string{}
+			patch.Pick = &empty
+		} else {
+			var pick []string
+			if err := json.Unmarshal(rawPick, &pick); err != nil {
+				return nil, false, webhook.ErrInvalid
+			}
+			patch.Pick = &pick
+		}
+	}
+	if rawSubject, ok := fields["subject_from"]; ok {
+		if string(bytes.TrimSpace(rawSubject)) == "null" {
+			empty := ""
+			patch.SubjectFrom = &empty
+		} else {
+			var subject string
+			if err := json.Unmarshal(rawSubject, &subject); err != nil || strings.TrimSpace(subject) == "" {
+				return nil, false, webhook.ErrInvalid
+			}
+			patch.SubjectFrom = &subject
+		}
+	}
+	if rawContains, ok := fields["contains"]; ok {
+		if string(bytes.TrimSpace(rawContains)) == "null" {
+			empty := ""
+			patch.Contains = &empty
+		} else {
+			var contains string
+			if err := json.Unmarshal(rawContains, &contains); err != nil || strings.TrimSpace(contains) == "" {
+				return nil, false, webhook.ErrInvalid
+			}
+			patch.Contains = &contains
+		}
+	}
+	return patch, true, nil
 }
 
 func publicWebhookFiltersToDomain(filters httpapi.WebhookFilters) webhook.FilterConfig {
@@ -879,7 +974,7 @@ func (a *App) agentWebhookEndpointModel(auth webhook.Authority, ep webhook.Endpo
 		TargetAgentId:    ep.TargetAgentID,
 		Adapter:          teamhubapi.WebhookAdapter(ep.Adapter),
 		SecretEpoch:      ep.SecretEpoch,
-		Filters:          agentWebhookFiltersModel(ep.Filters),
+		Filters:          agentWebhookFiltersModel(ep.Filters, realHookID),
 		RateLimitPerHour: ep.RateLimitPerHour,
 		Enabled:          ep.Enabled,
 		CreatedByActorId: ep.CreatedByActorID,
@@ -921,30 +1016,37 @@ func publicWebhookFiltersModel(filters webhook.FilterConfig) httpapi.WebhookFilt
 	return out
 }
 
-func agentWebhookFiltersModel(filters webhook.FilterConfig) teamhubapi.WebhookFilters {
+func agentWebhookFiltersModel(filters webhook.FilterConfig, realHookID string) teamhubapi.WebhookFilters {
 	out := teamhubapi.WebhookFilters{}
 	if filters.SubjectFrom != "" {
-		subject := filters.SubjectFrom
+		subject := webhook.RedactAgentText(filters.SubjectFrom, realHookID)
 		out.SubjectFrom = &subject
 	}
 	if filters.Contains != "" {
-		contains := filters.Contains
+		contains := webhook.RedactAgentText(filters.Contains, realHookID)
 		out.Contains = &contains
 	}
 	if len(filters.Pick) > 0 {
-		pick := append([]string(nil), filters.Pick...)
+		pick := make([]string, len(filters.Pick))
+		for i, p := range filters.Pick {
+			pick[i] = webhook.RedactAgentText(p, realHookID)
+		}
 		out.Pick = &pick
 	}
 	if len(filters.Where) > 0 {
 		rules := make([]teamhubapi.WebhookWhereRule, 0, len(filters.Where))
 		for _, rule := range filters.Where {
+			sensitivePath := webhook.IsSensitivePreviewKey(rule.Path)
 			item := teamhubapi.WebhookWhereRule{
-				Path:  rule.Path,
+				Path:  webhook.RedactAgentText(rule.Path, realHookID),
 				Op:    teamhubapi.WebhookWhereOp(rule.Op),
-				Value: rule.Value,
+				Value: redactAgentWebhookFilterValue(rule.Value, sensitivePath, realHookID),
 			}
 			if len(rule.Values) > 0 {
-				vals := append([]any(nil), rule.Values...)
+				vals := make([]any, len(rule.Values))
+				for i, val := range rule.Values {
+					vals[i] = redactAgentWebhookFilterValue(val, sensitivePath, realHookID)
+				}
 				item.Values = &vals
 			}
 			rules = append(rules, item)
@@ -952,6 +1054,29 @@ func agentWebhookFiltersModel(filters webhook.FilterConfig) teamhubapi.WebhookFi
 		out.Where = &rules
 	}
 	return out
+}
+
+func redactAgentWebhookFilterValue(v any, sensitivePath bool, realHookID string) any {
+	if v == nil {
+		return nil
+	}
+	if sensitivePath {
+		return webhook.RedactedPreviewValue
+	}
+	switch x := v.(type) {
+	case string:
+		return webhook.RedactAgentText(x, realHookID)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactAgentWebhookFilterValue(elem, false, realHookID)
+		}
+		return out
+	case map[string]any:
+		return webhook.RedactSensitiveTokenInMap(webhook.RedactPreviewMap(x), realHookID)
+	default:
+		return v
+	}
 }
 
 func publicWebhookDeliveryModel(d webhook.Delivery) httpapi.WebhookDelivery {
@@ -1008,18 +1133,23 @@ func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string, subjec
 		headers := webhook.SanitizeWebhookHeaderMap(d.SanitizedHeaders)
 		redactedHeaders := make(map[string]string, len(headers))
 		for k, v := range headers {
-			redactedHeaders[k] = webhook.RedactSensitiveToken(v, realHookID)
+			safeKey := webhook.RedactAgentText(k, realHookID)
+			if safeKey != k {
+				redactedHeaders[safeKey] = webhook.RedactedPreviewValue
+				continue
+			}
+			redactedHeaders[safeKey] = webhook.RedactAgentText(webhook.RedactSensitiveToken(v, realHookID), realHookID)
 		}
 		if len(redactedHeaders) > 0 {
 			model.SanitizedHeaders = &redactedHeaders
 		}
 	}
 	if d.EventType != "" {
-		eventType := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.EventType), realHookID)
+		eventType := webhook.RedactAgentText(webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.EventType), realHookID), realHookID)
 		model.EventType = &eventType
 	}
 	if d.SubjectKey != "" {
-		subjectKey := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.SubjectKey, subjectFromHints...), realHookID)
+		subjectKey := webhook.RedactAgentText(webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.SubjectKey, subjectFromHints...), realHookID), realHookID)
 		model.SubjectKey = &subjectKey
 	}
 	if d.ErrorCode != "" {

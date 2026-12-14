@@ -27204,6 +27204,9 @@ type RoutineResultsToMode string
 
 // RoutineRun defines model for RoutineRun.
 type RoutineRun struct {
+	// CancellationRequestedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CancellationRequestedAt *Timestamp `json:"cancellation_requested_at,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt    Timestamp `json:"created_at"`
 	ErrorMessage *string   `json:"error_message,omitempty"`
@@ -30424,6 +30427,21 @@ type WebhookEndpointWithSecret struct {
 	Secret string `json:"secret"`
 }
 
+// WebhookFilterPatch Partial patch merged server-side under the endpoint row lock onto the existing filters configuration; omitted fields keep their current values and null clears them.
+type WebhookFilterPatch struct {
+	// Contains Set contains substring, or pass null to clear it.
+	Contains *string `json:"contains,omitempty"`
+
+	// Pick Replace pick paths, or pass null/empty array to clear them.
+	Pick *[]string `json:"pick,omitempty"`
+
+	// SubjectFrom Set subject_from path, or pass null to clear it.
+	SubjectFrom *string `json:"subject_from,omitempty"`
+
+	// Where Replace where rules, or pass null/empty array to clear them.
+	Where *[]WebhookWhereRule `json:"where,omitempty"`
+}
+
 // WebhookFilters defines model for WebhookFilters.
 type WebhookFilters struct {
 	// Contains Optional case-insensitive substring matched against the serialized webhook payload text.
@@ -30457,12 +30475,15 @@ type WebhookReceiveResponse struct {
 
 // WebhookUpdateRequest defines model for WebhookUpdateRequest.
 type WebhookUpdateRequest struct {
-	Enabled          *bool           `json:"enabled,omitempty"`
-	Filters          *WebhookFilters `json:"filters,omitempty"`
-	Name             *string         `json:"name,omitempty"`
-	RateLimitPerHour *int            `json:"rate_limit_per_hour,omitempty"`
-	TargetAgentId    *string         `json:"target_agent_id,omitempty"`
-	TargetRoomId     *string         `json:"target_room_id,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// FilterPatch Partial patch merged server-side under the endpoint row lock onto the existing filters configuration; omitted fields keep their current values and null clears them.
+	FilterPatch      *WebhookFilterPatch `json:"filter_patch,omitempty"`
+	Filters          *WebhookFilters     `json:"filters,omitempty"`
+	Name             *string             `json:"name,omitempty"`
+	RateLimitPerHour *int                `json:"rate_limit_per_hour,omitempty"`
+	TargetAgentId    *string             `json:"target_agent_id,omitempty"`
+	TargetRoomId     *string             `json:"target_room_id,omitempty"`
 }
 
 // WebhookWhereOp Comparison operator evaluated on a dot-separated JSON payload path.

@@ -102,6 +102,9 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         finished_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        cancellation_requested_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Timestamp when cancellation was requested for an in-flight execution still finishing asynchronously.
         summary:
           type: string
           maxLength: 500
