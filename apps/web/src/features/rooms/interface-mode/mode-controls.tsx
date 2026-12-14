@@ -14,6 +14,7 @@ import { useNavigate } from "react-router";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { crewEntryMessages as crewEntry } from "@/features/crew/crew-entry.messages";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -161,7 +162,12 @@ export function RecentChats({
 function useTools() {
   const mode = useInterfaceMode();
   const t = useT();
-  const tools: RoomTool[] = ["routines", "agentTasks", "terminals"];
+  const routinesEnabled = useCoreModuleEnabled("routines-proactive");
+  const terminalWorkspaceEnabled = useCoreModuleEnabled("terminal-workspace");
+  const tools: RoomTool[] = [];
+  if (routinesEnabled) tools.push("routines");
+  tools.push("agentTasks");
+  if (terminalWorkspaceEnabled) tools.push("terminals");
   if (!mode?.inChat) return [];
   if (!mode.direct) tools.push("collaboration");
   return [
@@ -190,6 +196,7 @@ export function useModeMenu() {
   const t = useT();
   const mode = useInterfaceMode();
   const onboarding = useOptionalOnboardingLx();
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const [exploring, setExploring] = useState(false);
   const items: ActionMenuItem[] = [];
   if (mode) {
@@ -221,16 +228,16 @@ export function useModeMenu() {
           : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
       );
     if (onboarding) {
-      items.push(
-        {
+      if (companionMeshEnabled) {
+        items.push({
           label: t(onboardingLxEntryMessages.pairPhoneLabel),
           onSelect: () => onboarding.openPhonePairing(),
-        },
-        {
-          label: t(onboardingLxEntryMessages.guideLabel),
-          onSelect: () => onboarding.openGuide({ mode: "revisit" }),
-        },
-      );
+        });
+      }
+      items.push({
+        label: t(onboardingLxEntryMessages.guideLabel),
+        onSelect: () => onboarding.openGuide({ mode: "revisit" }),
+      });
     }
   }
   return {
@@ -252,6 +259,7 @@ export function ModeCommands({
   const t = useT();
   const mode = useInterfaceMode();
   const onboarding = useOptionalOnboardingLx();
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const tools = useTools();
   if (!mode) return null;
   const items = [
@@ -269,10 +277,14 @@ export function ModeCommands({
       : []),
     ...(onboarding
       ? [
-          {
-            label: t(onboardingLxEntryMessages.pairPhoneLabel),
-            onSelect: () => onboarding.openPhonePairing(),
-          },
+          ...(companionMeshEnabled
+            ? [
+                {
+                  label: t(onboardingLxEntryMessages.pairPhoneLabel),
+                  onSelect: () => onboarding.openPhonePairing(),
+                },
+              ]
+            : []),
           {
             label: t(onboardingLxEntryMessages.guideLabel),
             onSelect: () => onboarding.openGuide({ mode: "revisit" }),

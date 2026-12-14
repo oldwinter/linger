@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { loadSecondaryRoute } from "@/app/routes/secondary-route-loaders";
 import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features";
 import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
@@ -159,6 +160,24 @@ describe("Core Modules Web feature", () => {
         new Set(["room-deck"]),
       ),
     ).toBe(true);
+    expect(
+      isSearchCommandDisabledByCoreModules(
+        "room-tool-terminals",
+        new Set(["terminal-workspace"]),
+      ),
+    ).toBe(true);
+    expect(
+      isSearchCommandDisabledByCoreModules(
+        "room-tool-routines",
+        new Set(["routines-proactive"]),
+      ),
+    ).toBe(true);
+    expect(
+      isSearchCommandDisabledByCoreModules(
+        "pair-phone",
+        new Set(["companion-mesh"]),
+      ),
+    ).toBe(true);
 
     const unavailableCommands = buildSearchCommands("tenant_1", translate, {
       airgapAvailable: false,
@@ -183,5 +202,57 @@ describe("Core Modules Web feature", () => {
     expect(
       disabledCommands.find((cmd) => cmd.id === "toggle-airgap")?.detail,
     ).toBe(translate(airgapCapsuleMessages.commandToggleOnDetail));
+  });
+
+  it("gates work-item-pair, work-item-story, who-is-speaking, and hearing secondary routes behind their Core Modules (#1205)", async () => {
+    const cases = [
+      {
+        key: "work-item-pair" as const,
+        moduleId: "work-dashboard" as const,
+        path: "/t/tenant_1/dashboard/side-by-side",
+        routePath: "/t/:tenantId/dashboard/side-by-side",
+      },
+      {
+        key: "work-item-story" as const,
+        moduleId: "work-dashboard" as const,
+        path: "/t/tenant_1/work-items/wi_1",
+        routePath: "/t/:tenantId/work-items/:workItemId",
+      },
+      {
+        key: "who-is-speaking" as const,
+        moduleId: "voice-transcription" as const,
+        path: "/t/tenant_1/voices",
+        routePath: "/t/:tenantId/voices",
+      },
+      {
+        key: "hearing" as const,
+        moduleId: "voice-transcription" as const,
+        path: "/t/tenant_1/hearing",
+        routePath: "/t/:tenantId/hearing",
+      },
+    ];
+
+    for (const entry of cases) {
+      const { Component } = await loadSecondaryRoute(entry.key);
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[entry.path]}>
+          <AirgapProvider initialState={{ available: true, enabled: false }}>
+            <CoreModulesProvider
+              accountId="acc_1"
+              initialOverride={{ disabledIds: [entry.moduleId] }}
+            >
+              <Routes>
+                <Route element={<Component />} path={entry.routePath} />
+              </Routes>
+            </CoreModulesProvider>
+          </AirgapProvider>
+        </MemoryRouter>,
+      );
+
+      expect(
+        screen.getByTestId(`core-module-gate-${entry.moduleId}`),
+      ).toBeInTheDocument();
+      unmount();
+    }
   });
 });

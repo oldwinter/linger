@@ -1193,4 +1193,89 @@ describe("Enterprise low-intrusion integration points", () => {
     expect(await screen.findByText("Policy v3")).toBeVisible();
     expect(attempts).toBe(2);
   });
+
+  it("keeps Organization Edit and License Install read-only for admin and security_admin while keeping admin tabs writable (#1205)", async () => {
+    for (const role of ["admin", "security_admin"] as const) {
+      cleanup();
+      await setLanguage("zh-CN");
+      const runtime = createTestTeamHubRuntime();
+      seedEnterpriseServer(runtime, {
+        status: makeStatus({ caller_role: role }),
+      });
+      const patchOrgHandler = vi.fn();
+      const installLicenseHandler = vi.fn();
+      runtime.server.on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/enterprise/organization",
+        patchOrgHandler,
+      );
+      runtime.server.on(
+        "PUT",
+        "/v0/tenants/{tenantId}/enterprise/license",
+        installLicenseHandler,
+      );
+
+      renderConsole(runtime);
+
+      expect(
+        await screen.findByText(zhCN.enterprise.orgOwnerOnlyNotice),
+      ).toBeVisible();
+      expect(
+        screen.getByText(zhCN.enterprise.licenseOwnerOnlyNotice),
+      ).toBeVisible();
+
+      expect(
+        screen.getByLabelText(zhCN.enterprise.organizationNameLabel),
+      ).toBeDisabled();
+      expect(
+        screen.getByLabelText(zhCN.enterprise.deploymentFingerprintLabel),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: zhCN.enterprise.orgUpdateAction }),
+      ).toBeDisabled();
+
+      expect(
+        screen.getByTestId("enterprise-license-file-input"),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: zhCN.enterprise.licenseChooseFile }),
+      ).toBeDisabled();
+      expect(
+        screen.getByLabelText(zhCN.enterprise.licensePasteLabel),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("button", {
+          name: zhCN.enterprise.licenseInstallAction,
+        }),
+      ).toBeDisabled();
+
+      expect(patchOrgHandler).not.toHaveBeenCalled();
+      expect(installLicenseHandler).not.toHaveBeenCalled();
+
+      // Non-owner-only tabs remain writable for admin / security_admin.
+      fireEvent.click(
+        screen.getByRole("tab", { name: zhCN.enterprise.tabIdentity }),
+      );
+      expect(await screen.findByText("Keycloak Intranet")).toBeVisible();
+      expect(
+        document.querySelector('[data-enterprise-add-sso="true"]'),
+      ).not.toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("tab", { name: zhCN.enterprise.tabPolicy }),
+      );
+      expect(await screen.findByText(/v3/)).toBeVisible();
+      expect(
+        document.querySelector('[data-enterprise-save-policy="true"]'),
+      ).not.toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("tab", { name: zhCN.enterprise.tabInference }),
+      );
+      expect(await screen.findByText("mac-studio-ultra-01")).toBeVisible();
+      expect(
+        document.querySelector('[data-enterprise-add-node="true"]'),
+      ).not.toBeNull();
+    }
+  });
 });

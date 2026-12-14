@@ -38,6 +38,10 @@ import {
   secondarySidebarCollapsedKey,
   writeSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import {
+  InterfaceContext,
+  type useInterfaceMode,
+} from "@/features/rooms/interface-mode/workspace-context";
 import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
 
 import { DisconnectAccountDialog } from "./account-disconnect-dialogs";
@@ -1065,6 +1069,103 @@ describe("Account API keys", () => {
     expect(
       within(settingsNav).getByRole("link", { name: "Phones" }),
     ).toBeVisible();
+  });
+
+  it("deduplicates essential nav links and toggles collapse cleanly on non-essential routes in Simple Mode (#1205)", async () => {
+    const runtime = await testRuntime();
+    const simpleModeValue = {
+      ComposerTools: () => null,
+      Invitation: () => null,
+      busy: false,
+      choose: vi.fn(),
+      completed: vi.fn(),
+      createRoom: vi.fn(),
+      direct: true,
+      explore: vi.fn(),
+      inChat: false,
+      invitation: undefined,
+      invite: vi.fn(),
+      markExplored: vi.fn(),
+      openActions: vi.fn(),
+      openSearch: vi.fn(),
+      openSettings: vi.fn(),
+      pending: 0,
+      preview: false,
+      reason: undefined,
+      request: undefined,
+      returnToChat: vi.fn(),
+      rooms: [],
+      setRequest: vi.fn(),
+      showExplore: false,
+      simple: true,
+    } as unknown as NonNullable<ReturnType<typeof useInterfaceMode>>;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const router = createMemoryRouter(
+      [
+        {
+          children: [
+            { element: <p>Models page</p>, path: "models" },
+            { element: <p>Labs page</p>, path: "labs" },
+          ],
+          element: <SettingsLayout />,
+          path: "/t/:tenantId/settings",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/settings/labs"] },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={simpleModeValue}>
+            <RouterProvider router={router} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Labs page")).toBeVisible();
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    const toggle = screen.getByTestId("simple-settings-toggle-expert");
+
+    // Non-essential route starts expanded with zero duplicate essential hrefs.
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const expandedLinks = within(nav).getAllByRole("link");
+    const expandedHrefs = expandedLinks.map((link) =>
+      link.getAttribute("href"),
+    );
+    expect(new Set(expandedHrefs).size).toBe(expandedHrefs.length);
+    for (const seg of ["models", "shortcuts", "phones", "general"]) {
+      expect(
+        expandedHrefs.filter(
+          (href) => href === `/t/tenant-northstar/settings/${seg}`,
+        ),
+      ).toHaveLength(1);
+    }
+
+    // Clicking the collapse toggle on /settings/labs actually collapses the nav
+    // instead of staying a no-op, while keeping the active Labs link visible.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const collapsedLinks = within(nav).getAllByRole("link");
+    expect(collapsedLinks.length).toBeLessThan(expandedLinks.length);
+    expect(
+      within(nav).getByRole("link", { name: "Experimental features" }),
+    ).toBeVisible();
+    expect(within(nav).queryByRole("link", { name: "About" })).toBeNull();
+
+    // Clicking again re-expands all non-essential expert links without duplicates.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(within(nav).getByRole("link", { name: "About" })).toBeVisible();
+    const reExpandedHrefs = within(nav)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(new Set(reExpandedHrefs).size).toBe(reExpandedHrefs.length);
   });
 });
 

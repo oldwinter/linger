@@ -1110,7 +1110,9 @@ function RoomShellContent({
       }),
     [navigate, openSearchDialog],
   );
-  const settingsOpen = location.pathname.startsWith(`/t/${tenantId}/settings/`);
+  const settingsOpen =
+    location.pathname === `/t/${tenantId}/settings` ||
+    location.pathname.startsWith(`/t/${tenantId}/settings/`);
   const pendingPathname = navigation.location?.pathname;
   const changingPage =
     navigation.state !== "idle" &&
@@ -1239,7 +1241,9 @@ function RoomShellContent({
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-                  <SimpleNonChatBar />
+                  {/* SettingsLayout renders its own SimpleSettingsReturnBar; suppress
+                    SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
+                  {settingsOpen ? null : <SimpleNonChatBar />}
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

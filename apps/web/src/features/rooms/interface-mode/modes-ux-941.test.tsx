@@ -17,6 +17,7 @@ import { HerdrCoreWorkbench } from "@/features/herdr-core/herdr-core-workbench";
 import { createMockClient } from "@/features/herdr-core/terminal-test-fixtures";
 import { GlobalSearchDialog } from "@/features/search/global-search-dialog";
 import { AccountSettingsPage } from "@/features/settings/account-settings-page";
+import { SettingsLayout } from "@/features/settings/settings-page";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -99,8 +100,14 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
               path: "library/wiki",
             },
             {
-              element: <AccountSettingsPage />,
-              path: "settings/general",
+              children: [
+                {
+                  element: <AccountSettingsPage />,
+                  path: "general",
+                },
+              ],
+              element: <SettingsLayout />,
+              path: "settings",
             },
           ],
           element: <RoomShell />,
@@ -128,12 +135,25 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     const shell = container.querySelector<HTMLElement>(".app-shell")!;
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 1. Navigating to Settings from Simple mode keeps data-interface="simple"
-    // and provides a lightweight Back to chat bar instead of popping out Expert rail.
+    // 1a. Navigating to Settings from Simple mode keeps data-interface="simple"
+    // and renders strictly ONE return bar (SettingsLayout's SimpleSettingsReturnBar,
+    // never stacking SimpleNonChatBar above it; #1205).
     await act(async () => {
       await router.navigate("/t/tenant-northstar/settings/general");
     });
+    expect(
+      await screen.findByTestId("simple-settings-return-bar"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("simple-non-chat-bar")).toBeNull();
+    expect(shell).toHaveAttribute("data-interface", "simple");
+
+    // 1b. Non-settings Simple mode pages (e.g. Wiki) still show SimpleNonChatBar
+    // with Back to chat and Preview Expert mode.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library/wiki");
+    });
     expect(await screen.findByTestId("simple-non-chat-bar")).toBeVisible();
+    expect(screen.queryByTestId("simple-settings-return-bar")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
 
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
@@ -144,11 +164,12 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     );
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 2. Enter Preview Expert mode from non-chat bar, visit Wiki, then click
+    // 2. Enter Preview Expert mode from non-chat bar on Wiki, then click
     // "Back to Simple" on PreviewBar -> returns to original chat Room in Simple mode.
     await act(async () => {
-      await router.navigate("/t/tenant-northstar/settings/general");
+      await router.navigate("/t/tenant-northstar/library/wiki");
     });
+    expect(await screen.findByTestId("wiki-page-body")).toBeVisible();
     fireEvent.click(
       await screen.findByRole("button", { name: "Preview Expert mode" }),
     );
@@ -156,11 +177,6 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(
       screen.getByRole("button", { name: "Back to Simple" }),
     ).toBeVisible();
-
-    await act(async () => {
-      await router.navigate("/t/tenant-northstar/library/wiki");
-    });
-    expect(await screen.findByTestId("wiki-page-body")).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Back to Simple" }));
     await waitFor(() =>
@@ -174,12 +190,15 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     // 3. Chaos QA regression: while Previewing Expert mode on Settings > General,
     // choosing "Simple mode" from the Interface mode Select exits preview cleanly.
     await act(async () => {
-      await router.navigate("/t/tenant-northstar/settings/general");
+      await router.navigate("/t/tenant-northstar/library/wiki");
     });
     fireEvent.click(
       await screen.findByRole("button", { name: "Preview Expert mode" }),
     );
     expect(shell).toHaveAttribute("data-interface", "preview");
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/settings/general");
+    });
     const modeSelect = await screen.findByRole("combobox", {
       name: "Interface mode",
     });

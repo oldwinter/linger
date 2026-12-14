@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -58,6 +59,7 @@ export function WorkItemStoryPage() {
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const workItemId = requireRoomRouteParam(params.workItemId, "Work Item");
+  const terminalWorkspaceEnabled = useCoreModuleEnabled("terminal-workspace");
   const transition = useWorkItemTransition(tenantId, workItemId);
   const [closeGuardBlock, setCloseGuardBlock] = useState<{
     error: TeamHubError;
@@ -220,7 +222,9 @@ export function WorkItemStoryPage() {
                 {item.title}
               </h1>
               <WorkItemSpecialistBadge className="mt-2" item={item} />
-              <TaskTerminalButton item={item} />
+              {terminalWorkspaceEnabled ? (
+                <TaskTerminalButton item={item} />
+              ) : null}
               {openedDuring ? (
                 <p className="mt-3 text-sm text-foreground [overflow-wrap:anywhere]">
                   {workOpenedDuringMeetingText(openedDuring, t)}{" "}

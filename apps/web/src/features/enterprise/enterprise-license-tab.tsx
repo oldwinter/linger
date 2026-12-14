@@ -21,6 +21,7 @@ import { useT } from "@/i18n/use-translation";
 import { parseLicenseEnvelopeText } from "./enterprise-audit-utils";
 import { enterpriseMessages as m } from "./enterprise.messages";
 import {
+  isEnterpriseOwner,
   useInstallEnterpriseLicenseMutation,
   useUpdateEnterpriseOrganizationMutation,
   type EnterpriseLicenseDecision,
@@ -139,6 +140,11 @@ export function EnterpriseLicenseTab({
 
   const updateOrg = useUpdateEnterpriseOrganizationMutation(client, tenantId);
   const installLicense = useInstallEnterpriseLicenseMutation(client, tenantId);
+  const isOwner = isEnterpriseOwner(status);
+  const effectiveCanWriteOrg = canWriteOrg && isOwner;
+  const effectiveCanInstallLicense = canInstallLicense && isOwner;
+  const isNonOwnerAdmin =
+    status.caller_role === "admin" || status.caller_role === "security_admin";
 
   const parsedEnvelope = rawEnvelope.trim()
     ? parseLicenseEnvelopeText(rawEnvelope)
@@ -152,6 +158,7 @@ export function EnterpriseLicenseTab({
   const daysUntilExpiry = computeDaysUntil(decision.expires_at);
 
   function handleLicenseFiles(files: File[]) {
+    if (!effectiveCanInstallLicense) return;
     const file = files[0];
     if (!file) return;
     setLicenseError(null);
@@ -170,6 +177,7 @@ export function EnterpriseLicenseTab({
   }
 
   function handleInstallLicense() {
+    if (!effectiveCanInstallLicense) return;
     setLicenseError(null);
     setLicenseNotice(null);
     const parsed = parseLicenseEnvelopeText(rawEnvelope);
@@ -189,6 +197,7 @@ export function EnterpriseLicenseTab({
   }
 
   function handleSaveOrg() {
+    if (!effectiveCanWriteOrg) return;
     setOrgError(null);
     setOrgNotice(null);
     const trimmedName = displayName.trim();
@@ -336,17 +345,26 @@ export function EnterpriseLicenseTab({
         </SettingsRow>
       </SettingsGroup>
 
-      {org && canWriteOrg ? (
+      {org && (effectiveCanWriteOrg || isNonOwnerAdmin) ? (
         <SettingsGroup label={t(m.orgSummaryHeading)}>
           <SettingsRow icon={<Icon icon={Building03Icon} size={16} />}>
             <div className="flex w-full flex-col gap-3 py-1">
+              {!effectiveCanWriteOrg ? (
+                <div data-enterprise-owner-only-notice="organization">
+                  <FormFeedback tone="info">
+                    {t(m.orgOwnerOnlyNotice)}
+                  </FormFeedback>
+                </div>
+              ) : null}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field
+                  disabled={!effectiveCanWriteOrg}
                   label={t(m.organizationNameLabel)}
                   onChange={(event) => setDisplayName(event.target.value)}
                   value={displayName}
                 />
                 <Field
+                  disabled={!effectiveCanWriteOrg}
                   label={t(m.deploymentFingerprintLabel)}
                   onChange={(event) => setFingerprint(event.target.value)}
                   value={fingerprint}
@@ -360,7 +378,12 @@ export function EnterpriseLicenseTab({
               ) : null}
               <div className="flex justify-end">
                 <Button
-                  disabled={!displayName.trim() || updateOrg.isPending}
+                  data-enterprise-save-org="true"
+                  disabled={
+                    !effectiveCanWriteOrg ||
+                    !displayName.trim() ||
+                    updateOrg.isPending
+                  }
                   loading={updateOrg.isPending}
                   onClick={handleSaveOrg}
                   size="compact"
@@ -374,11 +397,13 @@ export function EnterpriseLicenseTab({
         </SettingsGroup>
       ) : null}
 
-      {canInstallLicense ? (
+      {effectiveCanInstallLicense || isNonOwnerAdmin ? (
         <SettingsGroup label={t(m.licenseUploadHeading)}>
           <SettingsRow>
             <FileDropTarget
-              canAccept={() => !installLicense.isPending}
+              canAccept={() =>
+                effectiveCanInstallLicense && !installLicense.isPending
+              }
               className="relative flex w-full flex-col gap-3 py-2"
               onFiles={(files) => handleLicenseFiles(files)}
               outlined
@@ -386,6 +411,13 @@ export function EnterpriseLicenseTab({
               testId="enterprise-license-dropzone"
               title={t(m.licenseDropTitle)}
             >
+              {!effectiveCanInstallLicense ? (
+                <div data-enterprise-owner-only-notice="license">
+                  <FormFeedback tone="info">
+                    {t(m.licenseOwnerOnlyNotice)}
+                  </FormFeedback>
+                </div>
+              ) : null}
               <p className="text-xs text-muted-foreground">
                 {t(m.licenseUploadDescription)}
               </p>
@@ -395,6 +427,7 @@ export function EnterpriseLicenseTab({
                   accept=".lingerx-license,.json,application/json"
                   className="hidden"
                   data-testid="enterprise-license-file-input"
+                  disabled={!effectiveCanInstallLicense}
                   onChange={(event) => {
                     const files = Array.from(event.target.files ?? []);
                     if (files.length > 0) handleLicenseFiles(files);
@@ -404,7 +437,9 @@ export function EnterpriseLicenseTab({
                   type="file"
                 />
                 <Button
-                  disabled={installLicense.isPending}
+                  disabled={
+                    !effectiveCanInstallLicense || installLicense.isPending
+                  }
                   onClick={() => fileInputRef.current?.click()}
                   size="compact"
                   tone="secondary"
@@ -422,7 +457,8 @@ export function EnterpriseLicenseTab({
                   {t(m.licensePasteLabel)}
                 </label>
                 <textarea
-                  className="min-h-24 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="min-h-24 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={!effectiveCanInstallLicense}
                   id="enterprise-license-envelope-json"
                   onChange={(event) => {
                     setRawEnvelope(event.target.value);
@@ -458,7 +494,11 @@ export function EnterpriseLicenseTab({
               <div className="flex justify-end">
                 <Button
                   data-enterprise-install-license="true"
-                  disabled={!rawEnvelope.trim() || installLicense.isPending}
+                  disabled={
+                    !effectiveCanInstallLicense ||
+                    !rawEnvelope.trim() ||
+                    installLicense.isPending
+                  }
                   loading={installLicense.isPending}
                   onClick={handleInstallLicense}
                   size="compact"

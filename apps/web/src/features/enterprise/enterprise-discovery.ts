@@ -230,6 +230,12 @@ export function isEnterpriseAuditorOnly(
   return role === "auditor" || role === "member";
 }
 
+export function isEnterpriseOwner(
+  status: EnterpriseStatusResponse | null | undefined,
+): boolean {
+  return status?.caller_role === "owner";
+}
+
 export function canMutateEnterpriseConsole(
   status: EnterpriseStatusResponse | null | undefined,
 ): boolean {
@@ -238,11 +244,19 @@ export function canMutateEnterpriseConsole(
   return status.license.allow_admin_write;
 }
 
+export function canEditEnterpriseOrganization(
+  status: EnterpriseStatusResponse | null | undefined,
+): boolean {
+  if (!status?.enterprise_mode) return false;
+  if (!isEnterpriseOwner(status)) return false;
+  return status.license.allow_admin_write;
+}
+
 export function canInstallEnterpriseLicense(
   status: EnterpriseStatusResponse | null | undefined,
 ): boolean {
   if (!status?.enterprise_mode) return false;
-  if (isEnterpriseAuditorOnly(status.caller_role)) return false;
+  if (!isEnterpriseOwner(status)) return false;
   return status.license.allow_license_install;
 }
 
