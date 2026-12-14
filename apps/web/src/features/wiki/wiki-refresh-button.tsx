@@ -1,4 +1,5 @@
 import { RefreshIcon } from "@hugeicons/core-free-icons";
+import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubPersonalWikiRefreshOutcome } from "@/features/teamhub/teamhub-types";
@@ -17,6 +18,28 @@ export const wikiRefreshOutcomeMessage: Record<
   in_progress: m.refreshAlreadyRunning,
   no_sources: m.addSourceBeforeRefresh,
 };
+
+/**
+ * Resolves a TeamHub refresh outcome to a localized status message, falling
+ * back safely when a newer server sends an unknown or null outcome enum.
+ */
+export function resolveWikiRefreshOutcomeMessage(
+  outcome: string | null | undefined,
+  targeted = false,
+): Message<string> {
+  if (targeted && outcome === "no_sources") {
+    return m.targetedRefreshNoSources;
+  }
+  if (
+    typeof outcome === "string" &&
+    Object.hasOwn(wikiRefreshOutcomeMessage, outcome)
+  ) {
+    return wikiRefreshOutcomeMessage[
+      outcome as TeamHubPersonalWikiRefreshOutcome
+    ];
+  }
+  return m.refreshStarted;
+}
 
 export interface WikiRefreshButtonProps {
   className?: string;
@@ -48,6 +71,7 @@ export function WikiRefreshButton({
 }: WikiRefreshButtonProps) {
   const t = useT();
   const request = useRequestWikiRefresh(tenantId);
+  const refreshPendingRef = useRef(false);
   const targeted = Boolean(pageKeys?.length || documentIds?.length);
   const message = !showOutcome
     ? null
@@ -56,21 +80,27 @@ export function WikiRefreshButton({
       : request.isPending || refreshing
         ? null
         : request.data
-          ? t(
-              targeted && request.data.outcome === "no_sources"
-                ? m.targetedRefreshNoSources
-                : wikiRefreshOutcomeMessage[request.data.outcome],
-            )
+          ? t(resolveWikiRefreshOutcomeMessage(request.data.outcome, targeted))
           : null;
   const triggerRefresh = () => {
-    if (targeted) {
-      request.mutate({
-        ...(pageKeys?.length ? { pageKeys } : {}),
-        ...(documentIds?.length ? { documentIds } : {}),
-      });
+    if (refreshing || refreshPendingRef.current || request.isPending) {
       return;
     }
-    request.mutate(undefined);
+    refreshPendingRef.current = true;
+    const onSettled = () => {
+      refreshPendingRef.current = false;
+    };
+    if (targeted) {
+      request.mutate(
+        {
+          ...(pageKeys?.length ? { pageKeys } : {}),
+          ...(documentIds?.length ? { documentIds } : {}),
+        },
+        { onSettled },
+      );
+      return;
+    }
+    request.mutate(undefined, { onSettled });
   };
   return (
     <div className={className}>

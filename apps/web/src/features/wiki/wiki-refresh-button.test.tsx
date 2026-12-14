@@ -80,3 +80,35 @@ it("shows a refused refresh instead of ignoring it", async () => {
     await screen.findByText("Wiki refresh conflicts with current state"),
   ).toBeVisible();
 });
+
+it("falls back safely on unknown or null refresh outcomes and deduplicates rapid double-clicks (#1306)", async () => {
+  const runtime = await loggedInWikiRuntime();
+  serveWikiStatus(runtime).mockResolvedValue(wikiStatus());
+  let callCount = 0;
+  const firstResponse = deferred<{ outcome: unknown }>();
+  runtime.server.on("POST", refreshPath, () => {
+    callCount += 1;
+    if (callCount === 1) return firstResponse.promise;
+    return { outcome: null };
+  });
+
+  renderWikiSurfaces(runtime);
+  const button = await screen.findByRole("button", {
+    name: translate(m.refreshWiki),
+  });
+
+  // Two synchronous clicks before React disables the button must send only one POST.
+  fireEvent.click(button);
+  fireEvent.click(button);
+  await waitFor(() => expect(callCount).toBe(1));
+  expect(runtime.server.requestsTo("POST", refreshPath)).toHaveLength(1);
+
+  firstResponse.resolve({ outcome: "queued_future_enum" });
+  expect(await screen.findByText(translate(m.refreshStarted))).toBeVisible();
+
+  // Lock releases once settled, and null outcome also falls back safely.
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(callCount).toBe(2));
+  expect(await screen.findByText(translate(m.refreshStarted))).toBeVisible();
+});

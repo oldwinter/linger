@@ -118,10 +118,10 @@ export function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
 }
 
 export interface PrivacyAirlockControlsProps {
-  readonly policy: PrivacyPolicyState;
+  readonly policy: PrivacyPolicyState | null | undefined;
   readonly classifierStatus?: PrivacyClassifierStatus;
   readonly glossary: readonly GlossaryEntry[];
-  readonly sessionAudit: SessionAuditSummary;
+  readonly sessionAudit: SessionAuditSummary | null | undefined;
   readonly pendingDecisions: readonly PendingAirlockDecision[];
   readonly onPolicyModeChange: (mode: PrivacyPolicyMode) => void;
   readonly onLocalClassifierChange?: (enabled: boolean) => void;
@@ -171,14 +171,31 @@ export function PrivacyAirlockControls({
   const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
     useState<GlossaryEntry | null>(null);
 
+  const policyMode: PrivacyPolicyMode =
+    policy && isPrivacyPolicyMode(policy.mode) ? policy.mode : "standard";
+  const totalMasked = sessionAudit?.total_masked ?? 0;
+  const totalRehydrated = sessionAudit?.total_rehydrated ?? 0;
+  const sessionId = sessionAudit?.session_id ?? "";
+  const entityCounts = sessionAudit?.entity_counts ?? {};
+  const safePendingDecisions = Array.isArray(pendingDecisions)
+    ? pendingDecisions.filter((decision): decision is PendingAirlockDecision =>
+        Boolean(decision && typeof decision.decision_id === "string"),
+      )
+    : [];
+  const safeGlossary = Array.isArray(glossary)
+    ? glossary.filter((entry): entry is GlossaryEntry =>
+        Boolean(entry && typeof entry.term === "string"),
+      )
+    : [];
+
   const activeCategories = ENTITY_CATEGORIES.filter(
-    (category) => (sessionAudit?.entity_counts?.[category] ?? 0) > 0,
+    (category) => (entityCounts[category] ?? 0) > 0,
   );
 
   function handleSelectPolicyMode(value: string) {
     if (!isPrivacyPolicyMode(value)) return;
-    if (value === policy.mode) return;
-    if (isPolicyDowngrade(policy.mode, value)) {
+    if (value === policyMode) return;
+    if (isPolicyDowngrade(policyMode, value)) {
       setPendingDowngradeMode(value);
       return;
     }
@@ -195,7 +212,7 @@ export function PrivacyAirlockControls({
   function handleAddGlossaryTerm() {
     const trimmed = newTerm.trim();
     if (trimmed.length < 2) return;
-    const exists = glossary.some(
+    const exists = safeGlossary.some(
       (entry) => entry.term.toLowerCase() === trimmed.toLowerCase(),
     );
     if (exists) {
@@ -208,7 +225,7 @@ export function PrivacyAirlockControls({
       setLastRemovedGlossaryEntry(null);
     }
     onUpdateGlossary([
-      ...glossary,
+      ...safeGlossary,
       { term: trimmed, category: newCategory, whole_word: true },
     ]);
     setNewTerm("");
@@ -216,18 +233,20 @@ export function PrivacyAirlockControls({
 
   function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
     setLastRemovedGlossaryEntry(entry);
-    onUpdateGlossary(glossary.filter((current) => current.term !== entry.term));
+    onUpdateGlossary(
+      safeGlossary.filter((current) => current.term !== entry.term),
+    );
   }
 
   function handleUndoRemoveGlossaryTerm() {
     if (!lastRemovedGlossaryEntry) return;
     const restored = lastRemovedGlossaryEntry;
     setLastRemovedGlossaryEntry(null);
-    const alreadyPresent = glossary.some(
+    const alreadyPresent = safeGlossary.some(
       (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
     );
     if (alreadyPresent) return;
-    onUpdateGlossary([...glossary, restored]);
+    onUpdateGlossary([...safeGlossary, restored]);
   }
 
   return (
@@ -245,7 +264,7 @@ export function PrivacyAirlockControls({
         <FormFeedback tone="info">{decisionNotice}</FormFeedback>
       ) : null}
 
-      {pendingDecisions.length > 0 ? (
+      {safePendingDecisions.length > 0 ? (
         <section
           aria-label={t(m.shieldPendingTitle)}
           className="flex flex-col gap-2.5 rounded-xl border border-destructive/30 bg-(--app-status-danger-surface) p-3"
@@ -266,7 +285,7 @@ export function PrivacyAirlockControls({
               </p>
             </div>
           </div>
-          {pendingDecisions.map((decision) => (
+          {safePendingDecisions.map((decision) => (
             <div
               className="flex flex-col gap-2 rounded-lg bg-app-surface p-2.5 shadow-outline"
               key={decision.decision_id}
@@ -340,12 +359,11 @@ export function PrivacyAirlockControls({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium tabular-nums text-app-ink">
             {t(m.shieldMaskedSummary, {
-              masked: sessionAudit.total_masked,
-              rehydrated: sessionAudit.total_rehydrated,
+              masked: totalMasked,
+              rehydrated: totalRehydrated,
             })}
           </span>
-          {sessionAudit.total_masked > 0 ||
-          sessionAudit.total_rehydrated > 0 ? (
+          {totalMasked > 0 || totalRehydrated > 0 ? (
             <Button
               data-privacy-purge-vault="true"
               data-voice-risk="never"
@@ -366,7 +384,7 @@ export function PrivacyAirlockControls({
               onCancel={() => setConfirmPurgeOpen(false)}
               onConfirm={() => {
                 setConfirmPurgeOpen(false);
-                onPurgeSession(sessionAudit.session_id);
+                onPurgeSession(sessionId);
               }}
               pending={isPurging}
               title={t(m.shieldPurgeConfirmTitle)}
@@ -393,7 +411,7 @@ export function PrivacyAirlockControls({
                   {t(categoryMessage(category))}
                 </span>
                 <span className="font-mono font-semibold tabular-nums text-app-ink">
-                  {String(sessionAudit.entity_counts[category] ?? 0)}
+                  {String(entityCounts[category] ?? 0)}
                 </span>
               </li>
             ))}
@@ -410,7 +428,7 @@ export function PrivacyAirlockControls({
           className="h-9 min-h-9 w-full rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
           disabled={isUpdatingPolicy}
           onValueChange={handleSelectPolicyMode}
-          value={policy.mode}
+          value={policyMode}
           variant="field"
         >
           <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
@@ -476,7 +494,7 @@ export function PrivacyAirlockControls({
             </div>
             <Button
               aria-pressed={normalizeClassifierEngine(policy) === "hot_llm"}
-              disabled={isUpdatingPolicy || policy.mode === "off"}
+              disabled={isUpdatingPolicy || policyMode === "off"}
               onClick={() =>
                 onLocalClassifierChange(
                   normalizeClassifierEngine(policy) !== "hot_llm",
@@ -557,14 +575,14 @@ export function PrivacyAirlockControls({
           </Button>
         </div>
 
-        {glossary.length === 0 ? (
+        {safeGlossary.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t(m.glossaryEmpty)}</p>
         ) : (
           <ul
             className="flex flex-wrap gap-1.5"
             data-privacy-glossary-list="true"
           >
-            {glossary.map((entry) => (
+            {safeGlossary.map((entry) => (
               <li
                 className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
                 key={`${entry.category}:${entry.term}`}

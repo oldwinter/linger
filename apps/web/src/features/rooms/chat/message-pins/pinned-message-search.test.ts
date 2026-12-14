@@ -92,4 +92,30 @@ describe("searchPinnedMessages", () => {
     expect(result.items).toEqual([]);
     expect(result.count).toBe(0);
   });
+
+  it("handles null pins array, null message, null author, and null raw_message (#1241)", () => {
+    const nullFieldPin = {
+      ...release,
+      message: {
+        ...release.message,
+        author: null as never,
+        raw_message: null as never,
+      },
+    };
+    const nullMessagePin = {
+      ...release,
+      message: null as never,
+    };
+
+    expect(searchPinnedMessages(null as never, "ship")).toEqual({
+      count: 0,
+      items: [],
+    });
+    expect(
+      searchPinnedMessages([nullMessagePin, nullFieldPin, ship], "ship").items,
+    ).toEqual([ship]);
+    expect(
+      searchPinnedMessages([nullMessagePin, nullFieldPin, ship], "").items,
+    ).toEqual([nullFieldPin, ship]);
+  });
 });

@@ -50,10 +50,14 @@ export function assignableLocalModelAgents(
     return [];
   }
   const busyByActorId = new Map(
-    (input.availability ?? []).map((snapshot) => [
-      snapshot.actor_id,
-      (snapshot.availability.active_task_count ?? 0) > 0,
-    ]),
+    (Array.isArray(input.availability) ? input.availability : [])
+      .filter((snapshot): snapshot is NonNullable<typeof snapshot> =>
+        Boolean(snapshot && typeof snapshot.actor_id === "string"),
+      )
+      .map((snapshot) => [
+        snapshot.actor_id,
+        (snapshot.availability?.active_task_count ?? 0) > 0,
+      ]),
   );
   const workspaceGrants = Array.isArray(input.computer?.workspace_grants)
     ? input.computer.workspace_grants

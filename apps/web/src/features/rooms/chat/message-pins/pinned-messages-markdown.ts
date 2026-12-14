@@ -5,10 +5,10 @@ import { messageLocalTime, messageQuoteAuthor } from "../message-quote";
 /** One pin as the panel shows it: its Message's author, time, and text. */
 export interface PinnedMessagesMarkdownPin {
   message: {
-    author: { display_name: string };
-    created_at: string;
+    author?: { display_name?: string | null } | null;
+    created_at?: string | null;
     id: string;
-    raw_message: string;
+    raw_message?: string | null;
     room_id: string;
   };
 }
@@ -27,10 +27,15 @@ export function pinnedMessagesMarkdown(input: {
   roomName: string;
   tenantId: string;
 }): string {
-  if (!input.pins.length) return "";
+  const validPins = Array.isArray(input.pins)
+    ? input.pins.filter((pin): pin is PinnedMessagesMarkdownPin =>
+        Boolean(pin?.message),
+      )
+    : [];
+  if (!validPins.length) return "";
   return [
     `# Pinned messages in ${input.roomName}`,
-    ...input.pins.map((pin) => pinSection(pin, input)),
+    ...validPins.map((pin) => pinSection(pin, input)),
   ].join("\n\n");
 }
 
@@ -38,8 +43,10 @@ function pinSection(
   pin: PinnedMessagesMarkdownPin,
   input: { origin: string; tenantId: string },
 ): string {
-  const head = `**${messageQuoteAuthor(pin.message.author.display_name)}, ${messageLocalTime(pin.message.created_at)}**`;
-  const body = messageBodyText(pin.message.raw_message).trimEnd();
+  const head = `**${messageQuoteAuthor(pin.message.author?.display_name)}, ${messageLocalTime(pin.message.created_at ?? "")}**`;
+  const body = messageBodyText(
+    typeof pin.message.raw_message === "string" ? pin.message.raw_message : "",
+  ).trimEnd();
   const link = roomMessageUrl(input.origin, input.tenantId, pin.message);
   return body ? `${head}\n${body}\n${link}` : `${head}\n${link}`;
 }

@@ -774,4 +774,114 @@ describe("SharedWikiGardenPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("Recovered search page body.");
   });
+
+  it("renders pages with null title/collection safely and guards rapid double-click Guide prompts (#1307)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let askCalls = 0;
+    let resolveFirstAsk!: (value: {
+      answer: string;
+      citations: [];
+      grounded: boolean;
+      mode: "model";
+      sandbox_guarantees: string[];
+    }) => void;
+
+    runtime.server.on("POST", "/v0/shared-wiki-garden/read", () => ({
+      snapshot: {
+        id: "snap_null_title",
+        title: "Null-Safe Public Garden",
+        description: null,
+        page_count: 2,
+        guide_enabled: true,
+        created_at: "2026-12-09T08:00:00Z",
+      },
+      pages: [
+        {
+          slug: "untitled-note",
+          title: null,
+          collection: null,
+          sha256: "a".repeat(64),
+          excerpt: null,
+        },
+        {
+          slug: "architecture",
+          title: "Architecture",
+          collection: "topics",
+          sha256: "b".repeat(64),
+          excerpt: "Core design",
+        },
+      ],
+      active_page: {
+        slug: "untitled-note",
+        title: null,
+        collection: null,
+        sanitized_markdown: "# Untitled\n\nBody text.",
+        sha256: "a".repeat(64),
+        backlinks: [null, { slug: "architecture", title: null }],
+      },
+      graph: { nodes: [], edges: [] },
+    }));
+
+    runtime.server.on("POST", "/v0/shared-wiki-garden/ask", async () => {
+      askCalls += 1;
+      if (askCalls === 1) {
+        return await new Promise<{
+          answer: string;
+          citations: [];
+          grounded: boolean;
+          mode: "model";
+          sandbox_guarantees: string[];
+        }>((resolve) => {
+          resolveFirstAsk = resolve;
+        });
+      }
+      return {
+        answer: "Second answer.",
+        citations: [],
+        grounded: true,
+        mode: "model",
+        sandbox_guarantees: ["snapshot_only"],
+      };
+    });
+
+    renderSharedGarden(runtime);
+
+    expect(
+      await screen.findByRole("heading", { name: "Null-Safe Public Garden" }),
+    ).toBeTruthy();
+    expect(screen.getAllByText("untitled-note").length).toBeGreaterThan(0);
+
+    // Filtering pages with null title/collection/excerpt must not throw.
+    const filterInput = screen.getByRole("searchbox");
+    fireEvent.change(filterInput, { target: { value: "arch" } });
+    expect(screen.getByRole("button", { name: /Architecture/ })).toBeTruthy();
+
+    // Open Guide and rapidly double-click the starter prompt in one tick.
+    fireEvent.click(screen.getByRole("button", { name: "Ask guide" }));
+    const overviewPrompt = await screen.findByRole("button", {
+      name: "What is this Public Garden about?",
+    });
+    fireEvent.click(overviewPrompt);
+    fireEvent.click(overviewPrompt);
+    await vi.waitFor(() => expect(askCalls).toBe(1));
+    expect(askCalls).toBe(1);
+
+    resolveFirstAsk({
+      answer: "First answer.",
+      citations: [],
+      grounded: true,
+      mode: "model",
+      sandbox_guarantees: ["snapshot_only"],
+    });
+    await screen.findByText("First answer.");
+
+    // Lock releases after settlement so a follow-up question succeeds.
+    const askInput = screen.getByLabelText(
+      "Ask a question about this Public Garden",
+    );
+    fireEvent.change(askInput, { target: { value: "Follow up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await screen.findByText("Second answer.");
+    expect(askCalls).toBe(2);
+  });
 });

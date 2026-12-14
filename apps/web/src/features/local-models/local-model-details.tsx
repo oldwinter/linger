@@ -375,19 +375,19 @@ export function modelIssue(
   if (
     status === "unavailable" &&
     blockedReason(model) === "too_large" &&
-    model.availability.reason?.code !== "MEMORY_INSUFFICIENT"
+    model.availability?.reason?.code !== "MEMORY_INSUFFICIENT"
   )
     return { text: t(m.blockedTooLarge), tone: "danger" };
   if (status === "unavailable")
     return {
       text: unavailableCopy(
-        model.availability.reason,
+        model.availability?.reason,
         memoryReclaimable(view, model),
         t,
         engineNameCopy(model),
       ),
       tone:
-        model.availability.reason?.code === "DRIVER_UPDATE_REQUIRED"
+        model.availability?.reason?.code === "DRIVER_UPDATE_REQUIRED"
           ? "warning"
           : "danger",
     };

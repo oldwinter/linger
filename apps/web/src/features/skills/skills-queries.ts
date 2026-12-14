@@ -73,15 +73,21 @@ export function skillManifestContentQueryOptions(
 ) {
   return queryOptions({
     queryKey: skillManifestContentQueryKey(tenantId, skillId, manifestVersion),
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const content = await teamHubData(
         client.api.GET(
           "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content",
           {
             params: { path: { tenantId, skillId, manifestVersion } },
           },
         ),
-      ),
+      );
+      return {
+        ...content,
+        files: Array.isArray(content.files) ? content.files : [],
+        skill_md: typeof content.skill_md === "string" ? content.skill_md : "",
+      };
+    },
     staleTime: 5 * 60_000,
   });
 }
