@@ -62,12 +62,15 @@ internal fun WorkRoutineDetailSheet(
     summaryLabels: RoutineSummaryLabels,
     runs: List<RoutineRunDto>,
     runsLoading: Boolean,
+    runsHasMore: Boolean = false,
+    runsLoadingMore: Boolean = false,
     runsError: String?,
     rowBusy: Boolean,
     runBusy: Boolean,
     cancelBusyRunId: String?,
     onDismiss: () -> Unit,
     onLoadRuns: () -> Unit,
+    onLoadMoreRuns: () -> Unit = {},
     onToggleEnabled: (Boolean) -> Unit,
     onRequestRunNow: () -> Unit,
     onRequestEdit: () -> Unit,
@@ -319,16 +322,19 @@ internal fun WorkRoutineDetailSheet(
                             TownBadge(label = stringResource(R.string.work_routines_badge_grace, grace))
                         }
                         if (!routine.isAppListener) {
+                            val runsInText = routine.unknownRunsInModeRaw ?: runsInModeLabel(routine.parsedRunsInMode())
+                            val resultsToText = routine.unknownResultsToModeRaw
+                                ?: resultsToModeLabel(routine.parsedResultsToMode())
                             TownBadge(
                                 label = stringResource(
                                     R.string.work_routines_badge_runs_in,
-                                    runsInModeLabel(routine.parsedRunsInMode()),
+                                    runsInText,
                                 ),
                             )
                             TownBadge(
                                 label = stringResource(
                                     R.string.work_routines_badge_results_to,
-                                    resultsToModeLabel(routine.parsedResultsToMode()),
+                                    resultsToText,
                                 ),
                             )
                         }
@@ -485,6 +491,25 @@ internal fun WorkRoutineDetailSheet(
                                 onCancelRun(run.id, canceledToast, acceptedToast)
                             },
                         )
+                    }
+                    if (runsHasMore) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownCompactButton(
+                                label = if (runsLoadingMore) {
+                                    stringResource(R.string.work_routines_runs_loading_more)
+                                } else {
+                                    stringResource(R.string.work_routines_runs_load_more)
+                                },
+                                enabled = !runsLoading && !runsLoadingMore,
+                                loading = runsLoadingMore,
+                                onClick = onLoadMoreRuns,
+                            )
+                        }
                     }
                 }
             }

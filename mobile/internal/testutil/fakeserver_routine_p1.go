@@ -78,14 +78,37 @@ func (s *C2FakeServer) handleListTenantRoutines(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, api.RoutinePage{Items: items})
 }
 
-func (s *C2FakeServer) handleListRoutineRuns(w http.ResponseWriter, _ *http.Request, routineID string) {
+func (s *C2FakeServer) handleListRoutineRuns(w http.ResponseWriter, r *http.Request, routineID string) {
 	s.mu.Lock()
-	items := append([]api.RoutineRun(nil), s.RoutineRuns[routineID]...)
+	all := append([]api.RoutineRun(nil), s.RoutineRuns[routineID]...)
 	s.mu.Unlock()
-	if items == nil {
-		items = []api.RoutineRun{}
+	if all == nil {
+		all = []api.RoutineRun{}
 	}
-	writeJSON(w, http.StatusOK, api.RoutineRunPage{Items: items})
+	offset := 0
+	if cur := strings.TrimSpace(r.URL.Query().Get("cursor")); cur != "" {
+		if parsed, err := strconv.Atoi(cur); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	if offset > len(all) {
+		offset = len(all)
+	}
+	limit := len(all) - offset
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed < limit {
+			limit = parsed
+		}
+	}
+	end := offset + limit
+	items := all[offset:end]
+	page := api.PageMeta{}
+	if end < len(all) {
+		next := strconv.Itoa(end)
+		page.HasMore = true
+		page.NextCursor = &next
+	}
+	writeJSON(w, http.StatusOK, api.RoutineRunPage{Items: items, Page: page})
 }
 
 func (s *C2FakeServer) handleCancelRoutineRun(w http.ResponseWriter, p string) {

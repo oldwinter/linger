@@ -1026,6 +1026,7 @@
   "work.routines.save_btn": "Save Automation",
   "work.routines.err_connect_first": "Connect to a host before saving Automations.",
   "work.routines.err_required": "Title and instructions are required.",
+  "work.routines.err.cancel_unsupported_gateway": "Canceling automation runs is not enabled on this companion gateway yet.",
   "work.routines.toast.saved": "Automation saved",
   "work.routines.toast.triggered": "Triggered {title}",
   "work.routines.delete_title": "Delete Automation?",

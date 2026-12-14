@@ -180,8 +180,22 @@ func TestAutomationP1WireContractsStrict(t *testing.T) {
 		wpr.RunsInMode == nil || *wpr.RunsInMode != "new_thread" ||
 		wpr.ResultsToMode == nil || *wpr.ResultsToMode != "thread" ||
 		wpr.PrecheckCommand == nil || *wpr.PrecheckCommand != "gh pr checks 1245" ||
-		wpr.LastFireStatus == nil || *wpr.LastFireStatus != "fired" {
+		wpr.LastFireStatus == nil || *wpr.LastFireStatus != "fired" ||
+		wpr.LastFireAt == nil ||
+		wpr.LastFireDetail == nil || *wpr.LastFireDetail != "Triggered on workflow_finished:failure" ||
+		wpr.EffectiveLastFireDetail() != "Triggered on workflow_finished:failure" {
 		t.Fatalf("unexpected decoded tenant routine P1 fields: %+v", wpr)
+	}
+
+	canonicalDetail := "Canonical OpenAPI detail"
+	legacyErr := "Legacy error fallback"
+	both := api.Routine{LastFireDetail: &canonicalDetail, LastFireError: &legacyErr}
+	if got := both.EffectiveLastFireDetail(); got != canonicalDetail {
+		t.Fatalf("EffectiveLastFireDetail() with both = %q, want canonical %q", got, canonicalDetail)
+	}
+	legacyOnly := api.Routine{LastFireError: &legacyErr}
+	if got := legacyOnly.EffectiveLastFireDetail(); got != legacyErr {
+		t.Fatalf("EffectiveLastFireDetail() legacy fallback = %q, want %q", got, legacyErr)
 	}
 
 	src := "github"

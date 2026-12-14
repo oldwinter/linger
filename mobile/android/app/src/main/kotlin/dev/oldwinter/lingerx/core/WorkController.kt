@@ -19,6 +19,8 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** Seam over CoreBridge so WorkController stays testable and preview-safe. */
 interface WorkCoreGateway {
@@ -85,7 +87,10 @@ data class WorkUiState(
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
     val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
+    val routineRunsNextCursorById: Map<String, String> = emptyMap(),
+    val routineRunsHasMoreById: Map<String, Boolean> = emptyMap(),
     val routineRunsLoadingId: String? = null,
+    val routineRunsLoadingMoreId: String? = null,
     val routineRunsErrorById: Map<String, String?> = emptyMap(),
     val routineRunCancelBusyId: String? = null,
 
@@ -139,6 +144,7 @@ class WorkController(
     private val pocketDebounceMs: Long = 650L,
     private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
     internal val beginRoutine: () -> ActionReceipt? = { null },
+    internal val strings: (Int) -> String = { "" },
 ) {
     internal val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
@@ -146,6 +152,17 @@ class WorkController(
     private var pocketDebounceJob: Job? = null
     private var pocketSaveSeq: Long = 0L
     internal var previewSeq: Int = 100
+    private val routineRunsGenerationById = ConcurrentHashMap<String, AtomicLong>()
+
+    internal fun nextRoutineRunsGeneration(routineId: String): Long =
+        routineRunsGenerationById.computeIfAbsent(routineId) { AtomicLong(0L) }.incrementAndGet()
+
+    internal fun currentRoutineRunsGeneration(routineId: String): Long =
+        routineRunsGenerationById[routineId]?.get() ?: 0L
+
+    internal fun clearRoutineRunsGeneration(routineId: String) {
+        routineRunsGenerationById.remove(routineId)
+    }
 
     fun refreshAll() {
         refreshIssues()
@@ -831,6 +848,9 @@ class WorkController(
     fun loadRoutineRuns(routineId: String, limit: Int = 20) =
         loadRoutineRunsImpl(routineId, limit)
 
+    fun loadMoreRoutineRuns(routineId: String, limit: Int = 20) =
+        loadMoreRoutineRunsImpl(routineId, limit)
+
     fun cancelRoutineRun(
         routineId: String,
         runId: String,
@@ -1249,6 +1269,26 @@ class WorkController(
             return list.toMutableList().also { it[idx] = run }
         }
         return listOf(run) + list
+    }
+
+    internal fun mergeRoutineRunsPage(
+        existing: List<RoutineRunDto>,
+        incoming: List<RoutineRunDto>,
+    ): List<RoutineRunDto> {
+        if (existing.isEmpty()) return incoming.distinctBy { it.id }
+        val seen = LinkedHashSet<String>(existing.size + incoming.size)
+        val merged = ArrayList<RoutineRunDto>(existing.size + incoming.size)
+        existing.forEach { run ->
+            if (run.id.isBlank() || seen.add(run.id)) {
+                merged.add(run)
+            }
+        }
+        incoming.forEach { run ->
+            if (run.id.isBlank() || seen.add(run.id)) {
+                merged.add(run)
+            }
+        }
+        return merged
     }
 
     private fun upsertPocketNote(

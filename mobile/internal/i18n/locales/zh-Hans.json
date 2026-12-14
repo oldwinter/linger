@@ -1026,6 +1026,7 @@
   "work.routines.save_btn": "保存自动化",
   "work.routines.err_connect_first": "请先连接主机后再保存自动化。",
   "work.routines.err_required": "名称和执行指令均为必填项。",
+  "work.routines.err.cancel_unsupported_gateway": "当前移动端伴侣网关暂不支持取消自动化运行。",
   "work.routines.toast.saved": "自动化已保存",
   "work.routines.toast.triggered": "已触发 {title}",
   "work.routines.delete_title": "删除自动化？",

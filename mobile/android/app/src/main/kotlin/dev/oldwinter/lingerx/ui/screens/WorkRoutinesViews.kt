@@ -297,12 +297,15 @@ internal fun WorkRoutinesSegment(
             summaryLabels = summaryLabels,
             runs = ui.routineRunsById[rt.id].orEmpty(),
             runsLoading = ui.routineRunsLoadingId == rt.id,
+            runsHasMore = ui.routineRunsHasMoreById[rt.id] == true,
+            runsLoadingMore = ui.routineRunsLoadingMoreId == rt.id,
             runsError = ui.routineRunsErrorById[rt.id],
             rowBusy = ui.routineBusyId == rt.id,
             runBusy = ui.routineRunBusyId == rt.id,
             cancelBusyRunId = ui.routineRunCancelBusyId,
             onDismiss = { detailRoutineId = null },
             onLoadRuns = { controller.loadRoutineRuns(rt.id) },
+            onLoadMoreRuns = { controller.loadMoreRoutineRuns(rt.id) },
             onToggleEnabled = { enabled ->
                 haptics?.tick()
                 controller.toggleRoutineEnabled(

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -8,6 +9,86 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.time.Instant
+
+internal enum class RoutineErrorOp {
+    LIST,
+    SAVE,
+    UPDATE,
+    RUN_NOW,
+    DELETE,
+    LOAD_RUNS,
+    CANCEL_RUN,
+}
+
+private val legacyRoutineOrTransportMessagePattern = Regex(
+    """(?i)\b(?:routines?|reminders?)\b|^api\s+\d+|^corebridge:""",
+)
+
+internal fun WorkController.resolveRoutineActionError(
+    code: String?,
+    message: String?,
+    op: RoutineErrorOp,
+): String {
+    val normCode = code?.trim()?.uppercase().orEmpty()
+    val codeMapping: Pair<Int, String>? = when (normCode) {
+        "CANCEL_UNSUPPORTED_VIA_GATEWAY" -> R.string.work_routines_err_cancel_unsupported_gateway to
+            "Canceling automation runs is not enabled on this companion gateway yet."
+        "CONFLICT" -> if (op == RoutineErrorOp.CANCEL_RUN) {
+            R.string.work_routines_err_run_cancel_conflict to
+                "This run is no longer running. History has been refreshed."
+        } else {
+            R.string.work_routines_err_conflict to
+                "This automation was updated elsewhere. Refresh and try again."
+        }
+        "ROUTINE_APP_LISTENER" -> R.string.work_routines_err_app_listener_conflict to
+            "App listener automations can only be paused or resumed."
+        "ROUTINE_AGENT_UNAVAILABLE" -> R.string.work_routines_err_agent_unavailable to
+            "The target agent for this automation is currently inactive."
+        "REMINDER_LIMIT_REACHED" -> R.string.work_routines_err_limit_reached to
+            "This room has reached the maximum number of automations."
+        "ROOM_ARCHIVED" -> R.string.work_routines_err_room_archived to
+            "Restore this room before managing or running automations."
+        "INVALID_REQUEST", "INVALID_PAYLOAD" -> R.string.work_routines_err_invalid_input to
+            "Automation settings are invalid. Check the fields and try again."
+        "NOT_FOUND" -> if (op == RoutineErrorOp.CANCEL_RUN) {
+            R.string.work_routines_err_run_not_found to "Automation run was not found."
+        } else {
+            R.string.work_routines_err_not_found to "Automation or linked work item was not found."
+        }
+        "FORBIDDEN" -> R.string.work_routines_err_forbidden to
+            "You do not have permission to change this automation."
+        "UNAUTHORIZED" -> R.string.work_routines_err_unauthorized to
+            "Session expired. Sign in again and retry."
+        "NOT_CONNECTED" -> R.string.work_routines_err_not_connected to
+            "Not connected to host. Check your connection and try again."
+        "TIMEOUT" -> R.string.work_routines_err_timeout to
+            "Request timed out. Please try again."
+        "RATE_LIMITED" -> R.string.work_routines_err_rate_limited to
+            "Too many requests. Please try again shortly."
+        else -> null
+    }
+    if (codeMapping != null) {
+        return strings(codeMapping.first).takeIf { it.isNotBlank() } ?: codeMapping.second
+    }
+    val (fallbackResId, fallbackCopy) = when (op) {
+        RoutineErrorOp.LIST -> R.string.work_routines_err_load_failed to "Could not load automations."
+        RoutineErrorOp.SAVE -> R.string.work_routines_err_save_failed to "Could not save automation"
+        RoutineErrorOp.UPDATE -> R.string.work_routines_err_update_failed to "Could not update automation"
+        RoutineErrorOp.RUN_NOW -> R.string.work_routines_err_trigger_failed to "Could not trigger automation"
+        RoutineErrorOp.DELETE -> R.string.work_routines_err_delete_failed to "Could not delete automation"
+        RoutineErrorOp.LOAD_RUNS -> R.string.work_routines_err_load_runs_failed to "Could not load execution history"
+        RoutineErrorOp.CANCEL_RUN -> R.string.work_routines_err_cancel_run_failed to "Could not cancel automation run"
+    }
+    val localizedFallback = strings(fallbackResId).takeIf { it.isNotBlank() }
+    if (localizedFallback != null) {
+        return localizedFallback
+    }
+    val cleanRaw = message?.trim().orEmpty()
+    if (cleanRaw.isNotEmpty() && !legacyRoutineOrTransportMessagePattern.containsMatchIn(cleanRaw)) {
+        return cleanRaw
+    }
+    return fallbackCopy
+}
 
 internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
     if (!gateway.isActive) {
@@ -35,11 +116,12 @@ internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
                 }
             }
         } else {
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LIST)
             _state.update {
                 it.copy(
                     routinesLoading = false,
                     routinesLoaded = true,
-                    routinesError = resp.message?.takeIf { m -> m.isNotBlank() },
+                    routinesError = msg,
                 )
             }
         }
@@ -76,8 +158,8 @@ internal fun WorkController.saveRoutineImpl(
                 reasoningEffortOverride = cleanEffort,
                 workItemId = cleanWorkItem,
                 missedRunGraceMinutes = cleanGrace,
-                runsInMode = draft.runsInMode.apiValue,
-                resultsToMode = draft.resultsToMode.apiValue,
+                runsInMode = draft.effectiveRunsInModeApiValue,
+                resultsToMode = draft.effectiveResultsToModeApiValue,
                 precheckCommand = cleanPrecheck,
                 revision = draft.editingRevision + 1,
                 updatedAt = Instant.now().toString(),
@@ -97,8 +179,8 @@ internal fun WorkController.saveRoutineImpl(
                 reasoningEffortOverride = cleanEffort,
                 workItemId = cleanWorkItem,
                 missedRunGraceMinutes = cleanGrace,
-                runsInMode = draft.runsInMode.apiValue,
-                resultsToMode = draft.resultsToMode.apiValue,
+                runsInMode = draft.effectiveRunsInModeApiValue,
+                resultsToMode = draft.effectiveResultsToModeApiValue,
                 precheckCommand = cleanPrecheck,
                 createdAt = Instant.now().toString(),
                 updatedAt = Instant.now().toString(),
@@ -144,7 +226,7 @@ internal fun WorkController.saveRoutineImpl(
                 onSuccess()
             }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not save automation"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.SAVE)
             _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
             withContext(mainDispatcher) { onToast(msg, true) }
         }
@@ -197,7 +279,7 @@ internal fun WorkController.toggleRoutineEnabledImpl(
                 withContext(mainDispatcher) { onToast(successToast, false) }
             }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update automation"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.UPDATE)
             _state.update { prev ->
                 prev.copy(
                     routines = upsertRoutine(prev.routines, rt),
@@ -242,7 +324,7 @@ internal fun WorkController.runRoutineNowImpl(rt: RoutineRecordDto, triggeredToa
             }
             withContext(mainDispatcher) { onToast(triggeredToast, false) }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not trigger automation"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.RUN_NOW)
             _state.update { it.copy(routineRunBusyId = null, routinesError = msg) }
             withContext(mainDispatcher) { onToast(msg, true) }
         }
@@ -271,17 +353,20 @@ internal fun WorkController.deleteRoutineImpl(rt: RoutineRecordDto, deletedToast
         )
         if (resp.ok) {
             receipt?.success()
+            clearRoutineRunsGeneration(rt.id)
             _state.update { prev ->
                 prev.copy(
                     routines = prev.routines.filterNot { it.id == rt.id },
                     routineRunsById = prev.routineRunsById - rt.id,
+                    routineRunsNextCursorById = prev.routineRunsNextCursorById - rt.id,
+                    routineRunsHasMoreById = prev.routineRunsHasMoreById - rt.id,
                     routineRunsErrorById = prev.routineRunsErrorById - rt.id,
                     routineBusyId = null,
                 )
             }
             withContext(mainDispatcher) { onToast(deletedToast, false) }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete automation"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.DELETE)
             _state.update { it.copy(routineBusyId = null, routinesError = msg) }
             withContext(mainDispatcher) { onToast(msg, true) }
         }
@@ -291,13 +376,18 @@ internal fun WorkController.deleteRoutineImpl(rt: RoutineRecordDto, deletedToast
 internal fun WorkController.loadRoutineRunsImpl(routineId: String, limit: Int = 20) {
     val cleanId = routineId.trim()
     if (cleanId.isEmpty()) return
+    val requestGen = nextRoutineRunsGeneration(cleanId)
     if (!gateway.isActive) {
         _state.update { prev ->
+            if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
             val existing = prev.routineRunsById[cleanId]
             val nextRuns = existing ?: emptyList()
             prev.copy(
                 routineRunsById = prev.routineRunsById + (cleanId to nextRuns),
+                routineRunsNextCursorById = prev.routineRunsNextCursorById - cleanId,
+                routineRunsHasMoreById = prev.routineRunsHasMoreById + (cleanId to false),
                 routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
                 routineRunsErrorById = prev.routineRunsErrorById - cleanId,
             )
         }
@@ -307,6 +397,7 @@ internal fun WorkController.loadRoutineRunsImpl(routineId: String, limit: Int = 
     _state.update { prev ->
         prev.copy(
             routineRunsLoadingId = cleanId,
+            routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
             routineRunsErrorById = prev.routineRunsErrorById - cleanId,
         )
     }
@@ -323,21 +414,104 @@ internal fun WorkController.loadRoutineRunsImpl(routineId: String, limit: Int = 
                 CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
             }.getOrNull()
             _state.update { prev ->
+                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                val nextCursor = decoded?.nextCursor?.trim().orEmpty()
+                val hasMore = decoded?.hasMore == true && nextCursor.isNotEmpty()
                 prev.copy(
                     routineRunsById = if (decoded != null) {
-                        prev.routineRunsById + (cleanId to decoded.items)
+                        prev.routineRunsById + (cleanId to decoded.items.distinctBy { it.id })
                     } else {
                         prev.routineRunsById
+                    },
+                    routineRunsNextCursorById = if (decoded != null) {
+                        if (hasMore) {
+                            prev.routineRunsNextCursorById + (cleanId to nextCursor)
+                        } else {
+                            prev.routineRunsNextCursorById - cleanId
+                        }
+                    } else {
+                        prev.routineRunsNextCursorById
+                    },
+                    routineRunsHasMoreById = if (decoded != null) {
+                        prev.routineRunsHasMoreById + (cleanId to hasMore)
+                    } else {
+                        prev.routineRunsHasMoreById
                     },
                     routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
                     routineRunsErrorById = prev.routineRunsErrorById - cleanId,
                 )
             }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not load execution history"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
             _state.update { prev ->
+                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
                 prev.copy(
                     routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                    routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
+                )
+            }
+        }
+    }
+}
+
+internal fun WorkController.loadMoreRoutineRunsImpl(routineId: String, limit: Int = 20) {
+    val cleanId = routineId.trim()
+    if (cleanId.isEmpty() || !gateway.isActive) return
+    val snap = _state.value
+    if (snap.routineRunsLoadingId == cleanId || snap.routineRunsLoadingMoreId == cleanId) return
+    val cursor = snap.routineRunsNextCursorById[cleanId]?.trim().orEmpty()
+    val hasMore = snap.routineRunsHasMoreById[cleanId] == true
+    if (!hasMore || cursor.isEmpty()) return
+
+    val requestGen = nextRoutineRunsGeneration(cleanId)
+    _state.update { prev ->
+        prev.copy(
+            routineRunsLoadingMoreId = cleanId,
+            routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+        )
+    }
+    scope.launch(ioDispatcher) {
+        val resp = gateway.dispatch(
+            "work.routine.runs",
+            buildJsonObject {
+                put("routine_id", cleanId)
+                put("limit", limit)
+                put("cursor", cursor)
+            },
+        )
+        if (resp.ok && resp.data != null) {
+            val decoded = runCatching {
+                CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
+            }.getOrNull()
+            _state.update { prev ->
+                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                if (decoded == null) {
+                    return@update prev.copy(
+                        routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
+                    )
+                }
+                val existing = prev.routineRunsById[cleanId].orEmpty()
+                val merged = mergeRoutineRunsPage(existing, decoded.items)
+                val nextCursor = decoded.nextCursor.trim()
+                val nextHasMore = decoded.hasMore && nextCursor.isNotEmpty() && nextCursor != cursor
+                prev.copy(
+                    routineRunsById = prev.routineRunsById + (cleanId to merged),
+                    routineRunsNextCursorById = if (nextHasMore) {
+                        prev.routineRunsNextCursorById + (cleanId to nextCursor)
+                    } else {
+                        prev.routineRunsNextCursorById - cleanId
+                    },
+                    routineRunsHasMoreById = prev.routineRunsHasMoreById + (cleanId to nextHasMore),
+                    routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
+                    routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+                )
+            }
+        } else {
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
+            _state.update { prev ->
+                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                prev.copy(
+                    routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
                     routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
                 )
             }
@@ -356,6 +530,7 @@ internal fun WorkController.cancelRoutineRunImpl(
     if (cleanRoutineId.isEmpty() || cleanRunId.isEmpty() || _state.value.routineRunCancelBusyId != null) return
 
     if (!gateway.isActive) {
+        nextRoutineRunsGeneration(cleanRoutineId)
         val now = Instant.now().toString()
         _state.update { prev ->
             val list = prev.routineRunsById[cleanRoutineId].orEmpty().map { run ->
@@ -385,6 +560,8 @@ internal fun WorkController.cancelRoutineRunImpl(
             runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunCancelResultDto>(it) }.getOrNull()
         }
         if (resp.ok) {
+            // Bump generation so any in-flight GET started before cancellation settled is discarded.
+            nextRoutineRunsGeneration(cleanRoutineId)
             val updatedRun = decoded?.run
             val accepted = decoded?.accepted == true || decoded?.statusCode == 202
             _state.update { prev ->
@@ -396,6 +573,8 @@ internal fun WorkController.cancelRoutineRunImpl(
                 }
                 prev.copy(
                     routineRunsById = prev.routineRunsById + (cleanRoutineId to nextRuns),
+                    routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanRoutineId) null else prev.routineRunsLoadingId,
+                    routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanRoutineId) null else prev.routineRunsLoadingMoreId,
                     routineRunCancelBusyId = null,
                     routineRunsErrorById = prev.routineRunsErrorById - cleanRoutineId,
                 )
@@ -404,7 +583,7 @@ internal fun WorkController.cancelRoutineRunImpl(
                 onToast(if (accepted) acceptedToast else canceledToast, false)
             }
         } else {
-            val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not cancel automation run"
+            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.CANCEL_RUN)
             _state.update { prev ->
                 prev.copy(
                     routineRunCancelBusyId = null,

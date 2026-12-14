@@ -6,12 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
+
+var routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
 
 // --- Routines ---
 
@@ -40,7 +45,8 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 	if roomFilter != "" && client != nil {
 		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online)
 		if err != nil {
-			return nil, "", err
+			code, mappedErr := classifyRoutineAPIError(client, err, false)
+			return nil, code, mappedErr
 		}
 		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: offline}, "", nil
 	}
@@ -54,7 +60,8 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 
 	if p.Refresh {
 		if err := r.store.RefreshRoutines(ctx); err != nil {
-			return nil, "", err
+			code, mappedErr := classifyRoutineAPIError(client, err, false)
+			return nil, code, mappedErr
 		}
 		snap = r.store.Snapshot()
 	}
@@ -98,6 +105,9 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
 	precheckPtr := trimOptionalStringPtr(p.PrecheckCommand)
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineOptionalFields(modelPtr, precheckPtr); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 
@@ -159,7 +169,8 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		PrecheckCommand:         precheckPtr,
 	})
 	if err != nil {
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
 	}
 	r.store.ApplyRoutineChange(ctx, client, saved.ID, &saved)
 	r.coalescer.MarkDirty("work")
@@ -222,6 +233,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineOptionalFields(modelOpt.Value, precheckOpt.Value); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	hasField := namePtr != nil || instrPtr != nil || cadPtr != nil || p.Enabled != nil ||
@@ -306,7 +320,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		PrecheckCommand:         precheckOpt,
 	})
 	if err != nil {
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
 	}
 	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
 	r.coalescer.MarkDirty("work")
@@ -347,7 +362,8 @@ func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawM
 	}
 	updated, err := client.RunRoutineNowTyped(ctx, routineID)
 	if err != nil {
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
 	}
 	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
 	r.coalescer.MarkDirty("work")
@@ -395,7 +411,8 @@ func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawM
 	}
 	rev := r.resolveRoutineRevision(routineID, p.ExpectedRevision)
 	if err := client.DeleteRoutineWithRevision(ctx, routineID, rev); err != nil {
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
 	}
 	r.store.ApplyRoutineChange(ctx, client, routineID, nil)
 	r.coalescer.MarkDirty("work")
@@ -439,7 +456,8 @@ func (r *Runtime) handleWorkRoutineRuns(ctx context.Context, payload json.RawMes
 	}
 	page, err := client.ListRoutineRuns(ctx, routineID, limit, strings.TrimSpace(p.Cursor))
 	if err != nil {
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
 	}
 	nextCursor := ""
 	if page.Page.NextCursor != nil {
@@ -513,14 +531,8 @@ func (r *Runtime) handleWorkRoutineRunCancel(ctx context.Context, payload json.R
 	}
 	run, statusCode, err := client.CancelRoutineRun(ctx, routineID, runID)
 	if err != nil {
-		var apiErr *api.APIError
-		if errors.As(err, &apiErr) {
-			if (apiErr.StatusCode == http.StatusForbidden && apiErr.IsCode("FORBIDDEN_PATH")) ||
-				(apiErr.StatusCode == http.StatusNotFound && client.Mode() != api.AuthModeDirect && !apiErr.IsCode("NOT_FOUND")) {
-				return nil, "CANCEL_UNSUPPORTED_VIA_GATEWAY", errors.New("Canceling automation runs is not enabled on this companion gateway yet.")
-			}
-		}
-		return nil, "", err
+		code, mappedErr := classifyRoutineAPIError(client, err, true)
+		return nil, code, mappedErr
 	}
 	r.coalescer.MarkDirty("work")
 	return WorkRoutineRunCancelResultDTO{
@@ -603,11 +615,57 @@ func validateRoutineOrchestrationModes(runsIn, resultsTo *string) error {
 	if runsIn == nil || resultsTo == nil {
 		return nil
 	}
-	if *runsIn == "new_thread" && *resultsTo != "thread" {
+	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none") {
 		return errors.New("corebridge: runs_in_mode=new_thread requires results_to_mode=thread")
 	}
 	if *runsIn == "fresh_session" && *resultsTo == "thread" {
 		return errors.New("corebridge: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread")
 	}
 	return nil
+}
+
+func validateRoutineOptionalFields(modelOverride, precheckCommand *string) error {
+	if modelOverride != nil && !routineModelOverridePattern.MatchString(*modelOverride) {
+		return errors.New("corebridge: model_override cannot contain whitespace and must be a valid model identifier")
+	}
+	if precheckCommand != nil {
+		if utf8.RuneCountInString(*precheckCommand) > 1000 || strings.ContainsAny(*precheckCommand, "\r\n\x00") {
+			return errors.New("corebridge: precheck_command must be a single line up to 1000 characters")
+		}
+	}
+	return nil
+}
+
+func classifyRoutineAPIError(client *api.Client, err error, isRunCancel bool) (string, error) {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) {
+		return "", err
+	}
+	if isRunCancel {
+		if (apiErr.StatusCode == http.StatusForbidden && apiErr.IsCode("FORBIDDEN_PATH")) ||
+			(apiErr.StatusCode == http.StatusNotFound && client != nil && client.Mode() != api.AuthModeDirect && !apiErr.IsCode("NOT_FOUND")) {
+			return "CANCEL_UNSUPPORTED_VIA_GATEWAY", errors.New(i18n.T("work.routines.err.cancel_unsupported_gateway"))
+		}
+	}
+	code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+	switch code {
+	case "ROUTINE_APP_LISTENER", "ROUTINE_AGENT_UNAVAILABLE", "REMINDER_LIMIT_REACHED", "ROOM_ARCHIVED":
+		return code, err
+	}
+	switch {
+	case apiErr.IsUnauthenticated():
+		return "UNAUTHORIZED", err
+	case apiErr.IsConflict():
+		return "CONFLICT", err
+	case apiErr.StatusCode == http.StatusNotFound || code == "NOT_FOUND":
+		return "NOT_FOUND", err
+	case apiErr.StatusCode == http.StatusForbidden || code == "FORBIDDEN":
+		return "FORBIDDEN", err
+	case apiErr.StatusCode == http.StatusTooManyRequests || code == "RATE_LIMITED":
+		return "RATE_LIMITED", err
+	case apiErr.StatusCode == http.StatusBadRequest || code == "INVALID_REQUEST":
+		return "INVALID_REQUEST", err
+	default:
+		return "", err
+	}
 }

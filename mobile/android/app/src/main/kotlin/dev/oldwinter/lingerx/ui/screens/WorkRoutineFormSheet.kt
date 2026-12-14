@@ -84,7 +84,8 @@ internal fun WorkRoutineFormSheet(
             initialDraft.precheckCommand.isNotBlank() ||
             initialDraft.workItemId.isNotBlank() ||
             initialDraft.runsInMode != RoutineRunsInMode.ROOM ||
-            initialDraft.resultsToMode != RoutineResultsToMode.ROOM
+            initialDraft.resultsToMode != RoutineResultsToMode.ROOM ||
+            initialDraft.hasPreservedUnknownOrchestration
     }
     var showAdvanced by remember(initialDraft.editingId) { mutableStateOf(hasInitialAdvanced) }
 
@@ -105,6 +106,8 @@ internal fun WorkRoutineFormSheet(
         RoutineFormError.WAIT_KEY_REQUIRED -> stringResource(R.string.work_routines_err_wait_key)
         RoutineFormError.WAIT_KINDS_INVALID -> stringResource(R.string.work_routines_err_wait_kinds)
         RoutineFormError.MISSED_GRACE_INVALID -> stringResource(R.string.work_routines_err_grace)
+        RoutineFormError.MODEL_OVERRIDE_INVALID -> stringResource(R.string.work_routines_err_model_override)
+        RoutineFormError.PRECHECK_COMMAND_INVALID -> stringResource(R.string.work_routines_err_precheck)
         RoutineFormError.ORCHESTRATION_INVALID -> stringResource(R.string.work_routines_err_orchestration)
         RoutineFormError.MENTION_REQUIRED_FOR_MODE -> stringResource(R.string.work_routines_err_mention_required)
         RoutineFormError.UNSUPPORTED_KIND -> stringResource(R.string.work_routines_err_unsupported)
@@ -428,13 +431,14 @@ internal fun WorkRoutineFormSheet(
                             enabled = !saving,
                         )
 
-                        if (draft.waitEventSource.equals("github", ignoreCase = true)) {
+                        val kindPresets = RoutineCadenceCodec.waitEventKindPresets(draft.waitEventSource)
+                        if (kindPresets.isNotEmpty()) {
                             val selectedKinds = RoutineCadenceCodec.parseWaitEventKinds(draft.waitEventKindsText)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(0.dp),
                             ) {
-                                RoutineCadenceCodec.GITHUB_WAIT_EVENT_KIND_PRESETS.forEach { preset ->
+                                kindPresets.forEach { preset ->
                                     val isSelected = preset in selectedKinds
                                     TownFilterChip(
                                         label = preset,
@@ -684,6 +688,7 @@ internal fun WorkRoutineFormSheet(
                         enabled = !saving,
                     )
 
+                    val orchestrationLocked = draft.hasPreservedUnknownOrchestration
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = stringResource(R.string.work_routines_runs_in_label),
@@ -694,13 +699,24 @@ internal fun WorkRoutineFormSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
+                            draft.preservedUnknownRunsInMode?.let { unknownMode ->
+                                TownFilterChip(
+                                    label = unknownMode,
+                                    selected = true,
+                                    enabled = false,
+                                    onClick = {},
+                                )
+                            }
                             RoutineRunsInMode.entries.forEach { mode ->
                                 TownFilterChip(
                                     label = runsInModeLabel(mode),
-                                    selected = draft.runsInMode == mode,
+                                    selected = draft.preservedUnknownRunsInMode == null && draft.runsInMode == mode,
+                                    enabled = !orchestrationLocked,
                                     onClick = {
-                                        localError = null
-                                        draft = draft.withRunsInMode(mode)
+                                        if (!orchestrationLocked) {
+                                            localError = null
+                                            draft = draft.withRunsInMode(mode)
+                                        }
                                     },
                                 )
                             }
@@ -717,11 +733,19 @@ internal fun WorkRoutineFormSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
+                            draft.preservedUnknownResultsToMode?.let { unknownMode ->
+                                TownFilterChip(
+                                    label = unknownMode,
+                                    selected = true,
+                                    enabled = false,
+                                    onClick = {},
+                                )
+                            }
                             RoutineResultsToMode.entries.forEach { mode ->
-                                val allowed = draft.isResultsToAllowed(mode)
+                                val allowed = !orchestrationLocked && draft.isResultsToAllowed(mode)
                                 TownFilterChip(
                                     label = resultsToModeLabel(mode),
-                                    selected = draft.resultsToMode == mode,
+                                    selected = draft.preservedUnknownResultsToMode == null && draft.resultsToMode == mode,
                                     enabled = allowed,
                                     onClick = {
                                         if (allowed) {
@@ -732,7 +756,20 @@ internal fun WorkRoutineFormSheet(
                                 )
                             }
                         }
-                        if (draft.runsInMode == RoutineRunsInMode.NEW_THREAD) {
+                        if (orchestrationLocked) {
+                            val preservedSummary = listOfNotNull(
+                                draft.preservedUnknownRunsInMode,
+                                draft.preservedUnknownResultsToMode,
+                            ).joinToString(" / ")
+                            Text(
+                                text = stringResource(
+                                    R.string.work_routines_orchestration_preserved_hint,
+                                    preservedSummary,
+                                ),
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                            )
+                        } else if (draft.runsInMode == RoutineRunsInMode.NEW_THREAD) {
                             Text(
                                 text = stringResource(R.string.work_routines_new_thread_hint),
                                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),

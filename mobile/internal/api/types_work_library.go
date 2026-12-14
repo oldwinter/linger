@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -485,31 +486,49 @@ type RoutineWatchPrState struct {
 }
 
 type Routine struct {
-	ID                      string               `json:"id"`
-	RoomID                  string               `json:"room_id"`
-	Name                    string               `json:"name"`
-	Instruction             string               `json:"instruction"`
-	Enabled                 bool                 `json:"enabled"`
-	Revision                int64                `json:"revision"`
-	MentionActorID          *string              `json:"mention_actor_id,omitempty"`
-	Cadence                 json.RawMessage      `json:"cadence,omitempty"`
-	Listener                json.RawMessage      `json:"listener,omitempty"`
-	ModelOverride           *string              `json:"model_override,omitempty"`
-	ReasoningEffortOverride *string              `json:"reasoning_effort_override,omitempty"`
-	WorkItemID              *string              `json:"work_item_id,omitempty"`
-	MissedRunGraceMinutes   *int                 `json:"missed_run_grace_minutes,omitempty"`
-	RunsInMode              *string              `json:"runs_in_mode,omitempty"`
-	ResultsToMode           *string              `json:"results_to_mode,omitempty"`
-	PrecheckCommand         *string              `json:"precheck_command,omitempty"`
-	LastFireStatus          *string              `json:"last_fire_status,omitempty"`
-	LastFireAt              *time.Time           `json:"last_fire_at,omitempty"`
-	LastFireDetail          *string              `json:"last_fire_detail,omitempty"`
-	LastFireError           *string              `json:"last_fire_error,omitempty"`
-	NextRunAt               *time.Time           `json:"next_run_at,omitempty"`
-	WatchPR                 *RoutineWatchPrState `json:"watch_pr,omitempty"`
-	CreatedByActorID        string               `json:"created_by_actor_id"`
-	CreatedAt               time.Time            `json:"created_at"`
-	UpdatedAt               time.Time            `json:"updated_at"`
+	ID                      string          `json:"id"`
+	RoomID                  string          `json:"room_id"`
+	Name                    string          `json:"name"`
+	Instruction             string          `json:"instruction"`
+	Enabled                 bool            `json:"enabled"`
+	Revision                int64           `json:"revision"`
+	MentionActorID          *string         `json:"mention_actor_id,omitempty"`
+	Cadence                 json.RawMessage `json:"cadence,omitempty"`
+	Listener                json.RawMessage `json:"listener,omitempty"`
+	ModelOverride           *string         `json:"model_override,omitempty"`
+	ReasoningEffortOverride *string         `json:"reasoning_effort_override,omitempty"`
+	WorkItemID              *string         `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes   *int            `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode              *string         `json:"runs_in_mode,omitempty"`
+	ResultsToMode           *string         `json:"results_to_mode,omitempty"`
+	PrecheckCommand         *string         `json:"precheck_command,omitempty"`
+	LastFireStatus          *string         `json:"last_fire_status,omitempty"`
+	LastFireAt              *time.Time      `json:"last_fire_at,omitempty"`
+	LastFireDetail          *string         `json:"last_fire_detail,omitempty"`
+	// LastFireError is a legacy alias kept only for backwards-compatible decoding;
+	// OpenAPI canonical field is LastFireDetail.
+	LastFireError    *string              `json:"last_fire_error,omitempty"`
+	NextRunAt        *time.Time           `json:"next_run_at,omitempty"`
+	WatchPR          *RoutineWatchPrState `json:"watch_pr,omitempty"`
+	CreatedByActorID string               `json:"created_by_actor_id"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
+}
+
+// EffectiveLastFireDetail returns the canonical OpenAPI last_fire_detail value,
+// falling back to legacy last_fire_error only when last_fire_detail is empty.
+func (r Routine) EffectiveLastFireDetail() string {
+	if r.LastFireDetail != nil {
+		if trimmed := strings.TrimSpace(*r.LastFireDetail); trimmed != "" {
+			return trimmed
+		}
+	}
+	if r.LastFireError != nil {
+		if trimmed := strings.TrimSpace(*r.LastFireError); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 type RoutineList struct {
