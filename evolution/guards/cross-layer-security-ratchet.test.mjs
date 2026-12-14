@@ -252,6 +252,24 @@ describe("evolution/guards cross-layer synthetic regression proofs", () => {
         res.violations.some((v) => v.includes("agentWebhookCheckModel")),
       );
     });
+
+    const hardenedWithAgentText = {
+      "apps/computer/local-daemon/internal/workspace/antigravity_home.go": [
+        "package workspace",
+        "func antigravityPathEqual(a, b string) bool { return strings.EqualFold(a, b) }",
+        "func canonicalizeAntigravitySourcePath(p string) (string, error) { return canonicalizeDarwinRootAlias(p), nil }",
+        "func canonicalizeDarwinRootAlias(p string) string { _, _ = os.Readlink(p); return p }",
+      ].join("\n"),
+      "apps/teamhub/internal/app/handlers_webhooks.go": [
+        "package app",
+        'func agentWebhookDeliveryModel() { _ = webhook.RedactSensitiveTokenInMap(nil, ""); _ = webhook.RedactAgentText(webhook.RedactSubjectKey("s"), "") }',
+        'func (a *App) agentWebhookCheckModel() { _ = webhook.RedactSensitiveTokenInMap(nil, ""); _ = webhook.RedactAgentText(webhook.RedactSubjectKey("s"), "") }',
+      ].join("\n"),
+    };
+    withFixture(hardenedWithAgentText, (dir) => {
+      const res = checkApfsSymlinkAndWebhookRedactionBoundary(dir);
+      assert.equal(res.ok, true, res.violations.join("\n"));
+    });
   });
 
   test("runCrossLayerSecurityRatchets aggregates all 3 guards cleanly on live repo", () => {

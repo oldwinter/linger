@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   checkChromeExtensionCdpTakeoverBoundary,
+  checkDesktopWorkspacePathAndTunFakeIpBoundary,
   checkPrivacyAirlockStrictJsonBoundary,
   checkReadOnlyGitAndPrecheckConfinement,
   checkVoiceMeetingCoachIsolationBoundary,
@@ -56,13 +57,18 @@ describe("evolution/guards Wave 2 live repository security ratchets", () => {
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
-  test("wave2-security-ratchet CLI exits 0 with 4 passing guards", () => {
+  test("Guard 24: desktop-workspace-path-and-tun-fakeip-boundary passes (#1253 / #1259)", () => {
+    const res = checkDesktopWorkspacePathAndTunFakeIpBoundary(REPO_ROOT);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+  });
+
+  test("wave2-security-ratchet CLI exits 0 with 5 passing guards", () => {
     const stdout = execFileSync(process.execPath, [CLI_PATH, "--json"], {
       encoding: "utf8",
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 4);
+    assert.equal(parsed.checks.length, 5);
     assert.deepEqual(parsed.violations, []);
   });
 });
@@ -258,6 +264,65 @@ describe("evolution/guards Wave 2 synthetic regression proofs", () => {
         res.violations.some((v) => v.includes("evalSymlinksWithMissingTail")),
       );
       assert.ok(res.violations.some((v) => v.includes('"$ENV"')));
+    });
+  });
+
+  test("Guard 24 catches TUN Fake-IP over-broadening and Win32 device-namespace path bypasses (#1253 / #1259)", () => {
+    const regressed = {
+      "apps/desktop/src/main/update-fetch.ts": [
+        "export function isTunFakeIpv4Address(addr: string) { return addr.startsWith('198.'); }",
+        "export function isTrustedTunFakeIpUpdateHost(host: string) { return Boolean(host); }",
+        "export function isTrustedTunFakeIpUpdateUrl(url: URL) { return Boolean(url); }",
+        "export function hasActiveTunFakeIpInterface() { return true; }",
+        "export function createSafeDirectLookup() { return () => {}; }",
+      ].join("\n"),
+      "apps/desktop/src/main/local-models-storage.ts": [
+        'export function isCaseInsensitivePlatform(p: string) { return p === "win32"; }',
+        "export function isWindowsDeviceNamespacePath() { return false; }",
+        "export function isAbsolutePlatformPath(c: string) { return c.length > 0; }",
+      ].join("\n"),
+      "apps/desktop/src/main/workspace-grants.ts": [
+        "export function isDisallowedWindowsWorkspaceRoot() { return false; }",
+      ].join("\n"),
+      "apps/desktop/src/main/companion/workspace-inspector.ts": [
+        "export function workspaceIdForRealPath(p: string) { return p; }",
+        "export function isDisallowedAutoWorkspaceRoot() { return false; }",
+      ].join("\n"),
+    };
+
+    withMockTree(regressed, (root) => {
+      const res = checkDesktopWorkspacePathAndTunFakeIpBoundary(root);
+      assert.equal(res.ok, false);
+      assert.ok(res.violations.some((v) => v.includes("isTunFakeIpv4Address")));
+      assert.ok(
+        res.violations.some((v) => v.includes("isTrustedTunFakeIpUpdateHost")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("isTrustedTunFakeIpUpdateUrl")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("hasActiveTunFakeIpInterface")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("createSafeDirectLookup")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("isCaseInsensitivePlatform")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("isWindowsDeviceNamespacePath")),
+      );
+      assert.ok(
+        res.violations.some((v) =>
+          v.includes("isDisallowedWindowsWorkspaceRoot"),
+        ),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("workspaceIdForRealPath")),
+      );
+      assert.ok(
+        res.violations.some((v) => v.includes("isDisallowedAutoWorkspaceRoot")),
+      );
     });
   });
 });
