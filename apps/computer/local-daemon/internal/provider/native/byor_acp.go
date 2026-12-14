@@ -533,6 +533,8 @@ type byorACPProcess struct {
 	pipeReader      *acpPipeReader
 	conn            *acpConn
 	cancel          context.CancelFunc
+	lineageOpID     string
+	workDir         string
 	exited          chan struct{}
 	waitErr         error
 	stopOnce        sync.Once
@@ -570,12 +572,14 @@ func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(
 		return nil, fmt.Errorf("%s could not be started: %w", byor.DisplayName, ExplainExecError(startErr))
 	}
 	p := &byorACPProcess{
-		cmd:        cmd,
-		stdin:      stdinWrite,
-		stdout:     stdoutRead,
-		pipeReader: newACPPipeReader(stdoutRead),
-		cancel:     cancel,
-		exited:     make(chan struct{}),
+		cmd:         cmd,
+		stdin:       stdinWrite,
+		stdout:      stdoutRead,
+		pipeReader:  newACPPipeReader(stdoutRead),
+		cancel:      cancel,
+		lineageOpID: lineageOpIDFromEnvSlice(inv.Env),
+		workDir:     dir,
+		exited:      make(chan struct{}),
 	}
 	var conn *acpConn
 	var wrappedHandle func(acpFrame)
@@ -638,6 +642,9 @@ func (p *byorACPProcess) stopTree() bool {
 		}
 	} else {
 		_ = process.Signal(p.cmd, syscall.SIGKILL)
+	}
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
 	}
 	if !confirmed {
 		p.closeStdoutAsync()

@@ -85,6 +85,15 @@ type RuntimeMonitorOptions struct {
 	// reconciled) so OnChanged runs even when the unshaped diagnostics match
 	// what was last published.
 	OnCatalogObserved func(runtimeType string, observedAt time.Time, models []RuntimeModel) bool
+	// AntigravityCredentialFingerprintChecked is the inconclusive-aware variant
+	// of AntigravityCredentialFingerprint. When inconclusive is true (e.g. a
+	// transient macOS Keychain timeout), the monitor keeps the last verified
+	// fingerprint and does not trigger a false credential change or backoff reset.
+	AntigravityCredentialFingerprintChecked func(map[string]string) (string, bool)
+	// MemoryPressure returns the host's current memory pressure tier ("normal",
+	// "warning", or "critical"). When non-normal while RuntimeBusy() is true,
+	// routine cold-start CLI auth probes are skipped to avoid compounding swap.
+	MemoryPressure func() string
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -126,18 +135,29 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	prevManaged := maps.Clone(activeDiscovery.ManagedPaths)
 	prevBundled := maps.Clone(activeDiscovery.BundledPaths)
 	prevPinned := maps.Clone(activeDiscovery.PinnedVersions)
-	antigravityCredFn := options.AntigravityCredentialFingerprint
-	if antigravityCredFn == nil {
-		antigravityCredFn = localworkspace.AntigravityAccountIdentityFingerprint
+	antigravityCredCheckedFn := options.AntigravityCredentialFingerprintChecked
+	if antigravityCredCheckedFn == nil {
+		if options.AntigravityCredentialFingerprint != nil {
+			legacyFn := options.AntigravityCredentialFingerprint
+			antigravityCredCheckedFn = func(env map[string]string) (string, bool) {
+				return legacyFn(env), false
+			}
+		} else {
+			antigravityCredCheckedFn = localworkspace.AntigravityAccountIdentityFingerprintChecked
+		}
 	}
-	observeAntigravityCred := func(diagnostics []RuntimeDiagnostic, discovery DiscoveryOptions) (string, bool) {
+	observeAntigravityCred := func(diagnostics []RuntimeDiagnostic, discovery DiscoveryOptions) (fingerprint string, ok bool, inconclusive bool) {
 		diag := findRuntimeDiagnostic(diagnostics, "antigravity")
 		if diag == nil || diag.Status == "not_installed" {
-			return "", false
+			return "", false, false
 		}
-		return antigravityCredFn(discovery.Environment), true
+		fp, inc := antigravityCredCheckedFn(discovery.Environment)
+		if inc {
+			return "", false, true
+		}
+		return fp, true, false
 	}
-	prevAntigravityCred, hasPrevAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
+	prevAntigravityCred, hasPrevAntigravityCred, _ := observeAntigravityCred(current.Diagnostics, activeDiscovery)
 	prevCredFingerprints := observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
 	transientFailures := make(map[string]int)
 	stabilityWindow := authProbeStabilityWindow(options.RefreshInterval, options.ReadyRefreshInterval)
@@ -224,7 +244,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					}
 				} else {
 					current, published = merged, shaped
-					prevAntigravityCred, hasPrevAntigravityCred = observeAntigravityCred(current.Diagnostics, activeDiscovery)
+					if fp, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
+						prevAntigravityCred, hasPrevAntigravityCred = fp, ok
+					}
 					prevCredFingerprints = observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
 				}
 			}
@@ -258,8 +280,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			!maps.Equal(prevManaged, activeDiscovery.ManagedPaths) ||
 			!maps.Equal(prevBundled, activeDiscovery.BundledPaths) ||
 			!maps.Equal(prevPinned, activeDiscovery.PinnedVersions)
-		nextAntigravityCred, hasNextAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
-		antigravityCredChanged := hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
+		nextAntigravityCred, hasNextAntigravityCred, antigravityCredInconclusive := observeAntigravityCred(current.Diagnostics, activeDiscovery)
+		antigravityCredChanged := !antigravityCredInconclusive && hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
 		if antigravityCredChanged {
 			prevAntigravityCred = nextAntigravityCred
 			backoff.reset("antigravity")
@@ -268,7 +290,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			if options.OnCredentialsChanged != nil {
 				options.OnCredentialsChanged("antigravity")
 			}
-		} else if !hasPrevAntigravityCred && hasNextAntigravityCred {
+		} else if !antigravityCredInconclusive && !hasPrevAntigravityCred && hasNextAntigravityCred {
 			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
 		}
 		nextCredFingerprints := observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
@@ -305,6 +327,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
 		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged || terminalPathChanged
+		busyUnderMemoryPressure := options.RuntimeBusy != nil && options.RuntimeBusy() &&
+			options.MemoryPressure != nil && isElevatedMemoryPressure(options.MemoryPressure())
+		if busyUnderMemoryPressure && !forceFull && len(requestedRuntimes) == 0 {
+			slog.Debug("runtime_monitor.routine_probe_skipped_memory_pressure",
+				"pressure", options.MemoryPressure(),
+			)
+			continue
+		}
 		if (forceFull || scheduledFull) && fullAllowed {
 			if forceFull {
 				backoff.resetAll()
@@ -478,10 +508,12 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
-			if cred, ok := observeAntigravityCred(current.Diagnostics, activeDiscovery); !ok {
-				prevAntigravityCred, hasPrevAntigravityCred = "", false
-			} else if !hasPrevAntigravityCred {
-				prevAntigravityCred, hasPrevAntigravityCred = cred, true
+			if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
+				if !ok {
+					prevAntigravityCred, hasPrevAntigravityCred = "", false
+				} else if !hasPrevAntigravityCred {
+					prevAntigravityCred, hasPrevAntigravityCred = cred, true
+				}
 			}
 			continue
 		}
@@ -494,11 +526,22 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		}
 		current, published = next, shaped
 		catalogReconciled = false
-		if cred, ok := observeAntigravityCred(current.Diagnostics, activeDiscovery); !ok {
-			prevAntigravityCred, hasPrevAntigravityCred = "", false
-		} else if !hasPrevAntigravityCred {
-			prevAntigravityCred, hasPrevAntigravityCred = cred, true
+		if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
+			if !ok {
+				prevAntigravityCred, hasPrevAntigravityCred = "", false
+			} else if !hasPrevAntigravityCred {
+				prevAntigravityCred, hasPrevAntigravityCred = cred, true
+			}
 		}
+	}
+}
+
+func isElevatedMemoryPressure(pressure string) bool {
+	switch strings.ToLower(strings.TrimSpace(pressure)) {
+	case "warning", "critical":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -4052,13 +4052,17 @@ func (RuntimeRegistrationObserved) RequiredFields() []string {
 
 // RunnerHeartbeat mirrors the RunnerHeartbeat schema shape.
 type RunnerHeartbeat struct {
-	Type               string           `json:"type"`
-	ProtocolVersion    string           `json:"protocol_version"`
-	RunnerID           string           `json:"runner_id"`
-	SentAt             string           `json:"sent_at"`
-	ActiveOperationIDs []string         `json:"active_operation_ids"`
-	ManagedServices    []ManagedService `json:"managed_services,omitempty"`
-	Draining           *bool            `json:"draining,omitempty"`
+	Type                  string           `json:"type"`
+	ProtocolVersion       string           `json:"protocol_version"`
+	RunnerID              string           `json:"runner_id"`
+	SentAt                string           `json:"sent_at"`
+	ActiveOperationIDs    []string         `json:"active_operation_ids"`
+	ManagedServices       []ManagedService `json:"managed_services,omitempty"`
+	Draining              *bool            `json:"draining,omitempty"`
+	HostMemoryPressure    string           `json:"host_memory_pressure,omitempty"`
+	HostSwapUsedBytes     *uint64          `json:"host_swap_used_bytes,omitempty"`
+	HostRamTotalBytes     *uint64          `json:"host_ram_total_bytes,omitempty"`
+	HostRamAvailableBytes *uint64          `json:"host_ram_available_bytes,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHeartbeat.

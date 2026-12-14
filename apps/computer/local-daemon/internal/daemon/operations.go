@@ -71,6 +71,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		reason = active.reason
 		d.activeMu.Unlock()
 	}
+	reapFinishedOperationLineage(command.OperationID, spec)
 	yieldRequested := reason == schedulerYield
 	if yieldRequested {
 		// A natural completion can race the scheduler's cancel. Only an

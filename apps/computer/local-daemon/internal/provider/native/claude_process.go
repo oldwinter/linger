@@ -53,6 +53,8 @@ type claudeProcess struct {
 	stderr        io.ReadCloser
 	stderrSnippet *errorTail
 	shape         *claudeShape
+	lineageOpID   string
+	workDir       string
 	front         *mcpFront
 	mcpPath       string
 	mcpCleanup    func()
@@ -389,6 +391,9 @@ func (p *claudeProcess) closeEventStream(readErr error) {
 	}
 	p.mu.Unlock()
 	if confirmed {
+		if p.lineageOpID != "" {
+			_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+		}
 		p.releaseResources()
 	}
 	claudeSettle(p, confirmed)
@@ -497,6 +502,9 @@ func (p *claudeProcess) stopTree() bool {
 	p.mu.Lock()
 	p.groupConfirmed = true
 	p.mu.Unlock()
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+	}
 	p.releaseResources()
 	return true
 }

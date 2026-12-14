@@ -57,6 +57,8 @@ type acpProcess struct {
 	caps        acpCapabilities
 	shape       *antigravityShape
 	runtimeHome string
+	lineageOpID string
+	workDir     string
 	front       *mcpFront
 	hookEP      *AntigravityHookEndpoint
 	storeRoot   string
@@ -134,6 +136,8 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		pipeReader:  newACPPipeReader(stdoutRead),
 		exited:      make(chan struct{}),
 		cancel:      cancel,
+		lineageOpID: lineageOpIDFromEnvSlice(inv.Env),
+		workDir:     dir,
 		fixedHandle: handle,
 	}
 	p.conn = newACPConn(stdinWrite, p.handleFrame)
@@ -251,7 +255,13 @@ func (p *acpProcess) stop() bool {
 // resident front closes so survivors cannot reach a finished Run's endpoints.
 func (p *acpProcess) stopTree() bool {
 	go func() { _ = p.stdin.Close() }()
-	if !acpWait(p.exited, antigravityExitWait) {
+	// During daemon shutdown, skip the 3s stdin-EOF wait and send SIGTERM
+	// directly so shutdown completes inside the Desktop stop grace window.
+	exited := false
+	if !isFastShutdown() {
+		exited = acpWait(p.exited, antigravityExitWait)
+	}
+	if !exited {
 		p.signaled.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGTERM)
 		if !acpWait(p.exited, antigravityTermWait) {
@@ -265,6 +275,9 @@ func (p *acpProcess) stopTree() bool {
 		_ = process.Signal(p.cmd, syscall.SIGKILL)
 	}
 	confirmed := antigravityTreeGone(p.cmd, antigravityGroupWait)
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+	}
 	if !acpWait(p.conn.closed, antigravityPipeDrain) {
 		go func() { _ = p.stdout.Close() }()
 	}

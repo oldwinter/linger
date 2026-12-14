@@ -102,8 +102,25 @@ func TestLedgerResumesAnOperationByIDWithItsUnacknowledgedEventsInOrder(t *testi
 	if replayed, err := ledger.Replay(t.Context(), []string{identity.OperationID}); err != nil || len(replayed) != 0 {
 		t.Fatalf("events after terminal ACK=%+v err=%v", replayed, err)
 	}
-	if err := ledger.Acknowledge(t.Context(), identity, 2); !errors.Is(err, ErrLedgerIdentityConflict) {
-		t.Fatalf("backward ACK err=%v", err)
+	// Monotonic backward/duplicate ACKs are idempotent no-ops.
+	if err := ledger.Acknowledge(t.Context(), identity, 2); err != nil {
+		t.Fatalf("backward ACK err=%v, want nil", err)
+	}
+	if err := ledger.Acknowledge(t.Context(), identity, 4); err != nil {
+		t.Fatalf("duplicate ACK err=%v, want nil", err)
+	}
+	// Late ACK for an unknown/retired operation is also a safe no-op.
+	if err := ledger.Acknowledge(t.Context(), ledgerIdentity("operation-retired"), 1); err != nil {
+		t.Fatalf("retired operation ACK err=%v, want nil", err)
+	}
+	// Future sequence ACK and mismatched identity on a known operation still fail.
+	if err := ledger.Acknowledge(t.Context(), identity, 5); !errors.Is(err, ErrLedgerIdentityConflict) {
+		t.Fatalf("future ACK err=%v, want ErrLedgerIdentityConflict", err)
+	}
+	mismatched := identity
+	mismatched.RegistrationID = "registration-other"
+	if err := ledger.Acknowledge(t.Context(), mismatched, 4); !errors.Is(err, ErrLedgerIdentityConflict) {
+		t.Fatalf("mismatched identity ACK err=%v, want ErrLedgerIdentityConflict", err)
 	}
 }
 

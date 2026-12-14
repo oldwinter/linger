@@ -451,7 +451,11 @@ func (p *antigravityPrintProcess) stop() bool {
 
 func (p *antigravityPrintProcess) stopTree() bool {
 	go func() { _ = p.stdin.Close() }()
-	if !acpWait(p.exited, antigravityExitWait) {
+	exited := false
+	if !isFastShutdown() {
+		exited = acpWait(p.exited, antigravityExitWait)
+	}
+	if !exited {
 		_ = process.Signal(p.cmd, syscall.SIGTERM)
 		if !acpWait(p.exited, antigravityTermWait) {
 			_ = process.Signal(p.cmd, syscall.SIGKILL)

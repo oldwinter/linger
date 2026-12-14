@@ -348,15 +348,31 @@ func (l *MemoryLedger) complete(identity OperationIdentity, event protocol.Event
 }
 
 // Acknowledge releases the events the Gateway confirmed through a sequence.
+// Monotonic duplicate/older ACKs (through <= lastAcked) and late ACKs for
+// already-retired or unknown operations are treated as idempotent no-ops so
+// delayed network frames never tear down the Gateway stream.
 func (l *MemoryLedger) Acknowledge(_ context.Context, identity OperationIdentity, through uint64) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	operation, err := l.matchLocked(identity)
+	if validateIdentity(identity) != nil {
+		return ErrLedgerIdentityConflict
+	}
+	encoded, err := identityText(identity)
 	if err != nil {
 		return err
 	}
-	if through < operation.lastAcked || through > operation.lastEmitted {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	operation, ok := l.operations[identity.OperationID]
+	if !ok {
+		return nil
+	}
+	if operation.identityJSON != encoded {
 		return ErrLedgerIdentityConflict
+	}
+	if through > operation.lastEmitted {
+		return ErrLedgerIdentityConflict
+	}
+	if through <= operation.lastAcked {
+		return nil
 	}
 	operation.lastAcked = through
 	operation.updatedAt = l.now()

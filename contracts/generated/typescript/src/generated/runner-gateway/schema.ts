@@ -409,6 +409,7 @@ export const runnerGatewayEnvelopeSchema = {
         "agent_task_worktree",
         "model_invoke_failure_code",
         "local_health_tuning",
+        "host_memory_pressure",
       ],
     },
     ReasoningEffort: {
@@ -8465,6 +8466,32 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "Whether the Computer is temporarily holding new Run and model_invoke admissions (for example during an update drain fence). Sent only when runner.welcome service_features names runner_draining.",
           type: "boolean",
+        },
+        host_memory_pressure: {
+          description:
+            "Host kernel or OS memory pressure level sampled with zero forks on the Computer. Sent only when runner.welcome service_features names host_memory_pressure.",
+          enum: ["normal", "warning", "critical"],
+        },
+        host_swap_used_bytes: {
+          description:
+            "Host swap or pagefile usage in bytes at heartbeat time. Sent only when runner.welcome service_features names host_memory_pressure.",
+          type: "integer",
+          minimum: 0,
+          maximum: 9007199254740991,
+        },
+        host_ram_total_bytes: {
+          description:
+            "Total physical host RAM in bytes. Sent only when runner.welcome service_features names host_memory_pressure.",
+          type: "integer",
+          minimum: 0,
+          maximum: 9007199254740991,
+        },
+        host_ram_available_bytes: {
+          description:
+            "Available or reclaimable host RAM in bytes at heartbeat time. Sent only when runner.welcome service_features names host_memory_pressure.",
+          type: "integer",
+          minimum: 0,
+          maximum: 9007199254740991,
         },
       },
     },
