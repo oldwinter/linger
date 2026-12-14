@@ -205,6 +205,7 @@ export function DraftOutboundEditor({
             {hasEdits ? (
               <button
                 className="text-[11px] font-medium text-app-muted underline-offset-2 transition-colors hover:text-app-ink hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-45"
+                data-voice-risk="confirm"
                 disabled={disabled}
                 onClick={onReset}
                 type="button"

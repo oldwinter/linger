@@ -366,7 +366,7 @@ func VerifyDecisionPayloadLock(kind string, viewJSON, requestJSON, answerJSON []
 	}
 	actualDigest, err := ComputeDecisionPayloadDigest(kind, viewJSON, requestJSON)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrPayloadDigestMismatch, err)
+		return fmt.Errorf("%w: %w", ErrPayloadDigestMismatch, err)
 	}
 	if storedDigest != "" && !PayloadDigestsEqual(storedDigest, actualDigest) {
 		return ErrPayloadDigestMismatch

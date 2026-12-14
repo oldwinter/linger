@@ -167,6 +167,7 @@ export function ActionReceiptBarView({
         aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
         className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-app-border/75 bg-app-surface-soft/80 px-2.5 py-1 text-left text-[11px] leading-4 text-app-muted transition-colors duration-150 hover:border-app-border hover:bg-accent/70 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
         data-testid="action-receipt-toggle"
+        data-voice-close={expanded ? "" : undefined}
         onClick={() => setExpanded((current) => !current)}
         type="button"
       >

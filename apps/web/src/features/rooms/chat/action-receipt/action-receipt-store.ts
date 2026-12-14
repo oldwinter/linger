@@ -43,8 +43,8 @@ export interface ActionReceiptExternalAppAction {
 
 /**
  * In-RAM semantic execution receipt attributed to one completed Agent message.
- * Persisted only for the active tab session so outbound byte totals survive
- * Network Activity's 15-minute rolling window without writing to localStorage.
+ * Kept only for the active tab session so outbound byte totals survive Network
+ * Activity's 15-minute rolling window without persisting to browser disk.
  */
 export interface MessageActionReceipt {
   readonly messageId: string;
