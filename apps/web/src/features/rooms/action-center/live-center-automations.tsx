@@ -16,9 +16,10 @@ import { useContext, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
-import { connectedAppDisplayName } from "@/features/rooms/cards/connected-app-names";
 import { isListenerRoutine } from "@/features/routines/routines-model";
-import { tenantRoutinesQueryOptions } from "@/features/routines/routines-queries";
+
+import { tenantRoutinesQueryOptions } from "../../routines/routines-queries";
+import { connectedAppDisplayName } from "../cards/connected-app-names";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {

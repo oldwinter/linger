@@ -11,7 +11,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
-import { connectedAppDisplayName } from "@/features/rooms/cards/connected-app-names";
+import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import { isListenerRoutine } from "@/features/routines/routines-model";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";

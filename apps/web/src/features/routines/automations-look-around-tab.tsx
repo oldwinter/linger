@@ -14,7 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { resolveHelperProfile } from "@/features/helpers/profile";
-import { agentLookAroundConfigQueryKey } from "@/features/look-around/agent-look-around-section";
+import { agentLookAroundConfigQueryKey } from "../look-around/agent-look-around-section";
 import { agentLookAroundMessages as lm } from "@/features/look-around/agent-look-around.messages";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -64,7 +64,7 @@ export default function AutomationsLookAroundTab({
 
       {activeAgents.length === 0 ? (
         <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-6 py-12 text-center">
-          <span className="flex size-9 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
+          <span className="flex size-10 items-center justify-center rounded-lg border border-border bg-muted text-muted-foreground">
             <Icon icon={Search01Icon} size={16} />
           </span>
           <p className="text-xs text-muted-foreground">

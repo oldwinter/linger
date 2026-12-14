@@ -160,6 +160,11 @@ async function openRoutine(name: string | RegExp) {
   return screen.findByRole("dialog", { name: "Edit automation" });
 }
 
+async function openNewAutomationDialog(label = "New automation") {
+  fireEvent.click(await screen.findByRole("button", { name: label }));
+  return screen.findByRole("dialog", { name: label });
+}
+
 describe("RemindersPanel", () => {
   it("never automatically modifies or deletes same-minute routines on render", async () => {
     const at = inDays(1, 9);
@@ -645,12 +650,7 @@ describe("RemindersPanel", () => {
   it("creates a weekday routine, named after its instruction and waking the Agent", async () => {
     const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "New automation" }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "New automation",
-    });
+    const dialog = await openNewAutomationDialog();
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Remind me to leave work.\nBring the laptop." },
     });
@@ -688,12 +688,7 @@ describe("RemindersPanel", () => {
       listRoomRoutines: list([]),
       createRoomRoutine: create,
     });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "New automation" }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "New automation",
-    });
+    const dialog = await openNewAutomationDialog();
     const instruction = within(dialog).getByLabelText("Instruction");
     fireEvent.change(instruction, {
       target: { value: "Review the launch brief tomorrow." },
@@ -831,10 +826,7 @@ describe("RemindersPanel", () => {
 
   it("opens the time menu from the field and accepts typed times", async () => {
     renderPanel({ listRoomRoutines: list([]) });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "New automation" }),
-    );
-    await screen.findByRole("dialog", { name: "New automation" });
+    await openNewAutomationDialog();
     const hour = screen.getByRole("textbox", { name: "Hour" });
     const minute = screen.getByRole("textbox", { name: "Minute" });
     fireEvent.focus(hour);
@@ -1088,12 +1080,7 @@ describe("minute-interval routines", () => {
   it("keeps creating and editing hourly routines unchanged without minute options", async () => {
     const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "New automation" }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "New automation",
-    });
+    const dialog = await openNewAutomationDialog();
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Hourly status check" },
     });
@@ -1205,12 +1192,7 @@ describe("minute-interval routines", () => {
     try {
       const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
       renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "New automation" }),
-      );
-      const dialog = await screen.findByRole("dialog", {
-        name: "New automation",
-      });
+      const dialog = await openNewAutomationDialog();
       fireEvent.click(within(dialog).getByRole("tab", { name: "One-time" }));
       fireEvent.change(within(dialog).getByLabelText("Instruction"), {
         target: { value: "Check evening deploy" },
@@ -1314,12 +1296,7 @@ describe("minute-interval routines", () => {
     try {
       const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
       renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-      fireEvent.click(
-        await screen.findByRole("button", { name: zhCN.routines.newRoutine }),
-      );
-      const dialog = await screen.findByRole("dialog", {
-        name: zhCN.routines.newRoutine,
-      });
+      const dialog = await openNewAutomationDialog(zhCN.routines.newRoutine);
       fireEvent.click(
         within(dialog).getByRole("tab", { name: zhCN.routines.modeOnce }),
       );
