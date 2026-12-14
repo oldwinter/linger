@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Pure Node.js anti-regression ratchets for v0.6.0 security, privacy, and
 // Unicode slice-safety hardening (#1113, #1118, #1120, #1121, #1124, #1125,
-// #1129, #1130, #1131, #929, #1172).
+// #1129, #1130, #1131, #929, #1172, #1185).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -82,6 +82,25 @@ function extractBraceSection(source, openBraceIdx) {
   return null;
 }
 
+function hasGoByteOffsetUsage(block, ident) {
+  const esc = escapeRegExp(ident);
+  if (new RegExp(`\\b${esc}\\s*\\[`).test(block)) return true;
+  if (
+    new RegExp(
+      `\\b(?:strings|bytes)\\.(?:Index|LastIndex|IndexAny|IndexByte|IndexFunc|IndexRune)\\(\\s*${esc}\\b`,
+    ).test(block)
+  ) {
+    return true;
+  }
+  if (new RegExp(`\\brange\\s+${esc}\\b`).test(block)) return true;
+  // Match len(ident) captured as a bound/index (e.g. n := len(s), i < len(s),
+  // len(s)-1, len(s) > i) while ignoring simple emptiness/constant guards like
+  // len(s) == 0 or len(s) > 0.
+  return new RegExp(
+    `(?::=|(?<![=!<>])=|[A-Za-z_]\\w*\\s*<=?)\\s*len\\(\\s*${esc}\\s*\\)|\\blen\\(\\s*${esc}\\s*\\)\\s*(?:[+-]|>=?\\s*[A-Za-z_])`,
+  ).test(block);
+}
+
 function findGoCasefoldSliceHitsInSource(strippedGo) {
   const lines = strippedGo.split("\n");
   const hitLines = new Set();
@@ -89,30 +108,51 @@ function findGoCasefoldSliceHitsInSource(strippedGo) {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
-    // Collect remainder of the enclosing Go function body.
-    const restLines = [];
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (/^func\s/.test(lines[j])) break;
-      restLines.push(lines[j]);
+    // Collect the enclosing Go function body and its remainder after line i.
+    let fnStart = i;
+    while (fnStart > 0 && !/^func\s/.test(lines[fnStart])) {
+      fnStart -= 1;
     }
-    const restBlock = restLines.join("\n");
+    let fnEnd = i + 1;
+    while (fnEnd < lines.length && !/^func\s/.test(lines[fnEnd])) {
+      fnEnd += 1;
+    }
+    const fnBlock = lines.slice(fnStart, fnEnd).join("\n");
+    const restBlock = lines.slice(i + 1, fnEnd).join("\n");
 
-    // Pattern A: inline strings|bytes.(Index|LastIndex|IndexAny|IndexByte) on
+    // Pattern A (lower -> orig, inline): strings|bytes.Index* on
     // strings|bytes.To(Lower|Upper)(origExpr) whose offset slices origExpr.
     const inlineMatch = line.match(
-      /\b([A-Za-z_]\w*)\s*:?=\s*(?:strings|bytes)\.(?:Index|LastIndex|IndexAny|IndexByte)\s*\(\s*(?:strings|bytes)\.To(?:Lower|Upper)\(\s*([A-Za-z_]\w*)\b/,
+      /\b([A-Za-z_]\w*)\s*:?=\s*(?:strings|bytes)\.(?:Index|LastIndex|IndexAny|IndexByte|IndexFunc|IndexRune)\s*\(\s*(?:strings|bytes)\.To(?:Lower|Upper)\(\s*([A-Za-z_]\w*)\b/,
     );
     if (inlineMatch) {
       const origIdent = inlineMatch[2];
       const sliceRe = new RegExp(`\\b${escapeRegExp(origIdent)}\\s*\\[`);
-      if (sliceRe.test(restBlock)) {
+      const sameLineAfter = line.slice(
+        inlineMatch.index + inlineMatch[0].length,
+      );
+      if (sliceRe.test(sameLineAfter) || sliceRe.test(restBlock)) {
         hitLines.add(i + 1);
         continue;
       }
     }
 
-    // Pattern B: lowerVar := strings|bytes.To(Lower|Upper)(origVar) followed by
-    // Index/LastIndex on lowerVar and a direct slice of origVar in the same fn.
+    // Pattern B (orig -> lower, inline, #1185): direct slice/index of
+    // strings|bytes.To(Lower|Upper)(origVar)[...] in a function that derives
+    // byte offsets from origVar.
+    const inlineFoldSliceMatch = line.match(
+      /(?:strings|bytes)\.To(?:Lower|Upper)\(\s*([A-Za-z_]\w*)\s*\)\s*\[/,
+    );
+    if (inlineFoldSliceMatch) {
+      const origIdent = inlineFoldSliceMatch[1];
+      if (hasGoByteOffsetUsage(fnBlock, origIdent)) {
+        hitLines.add(i + 1);
+        continue;
+      }
+    }
+
+    // Pattern C & D (bidirectional variable form):
+    // lowerVar := strings|bytes.To(Lower|Upper)(origVar)
     const varMatch = line.match(
       /\b([A-Za-z_]\w*)\s*:?=\s*(?:strings|bytes)\.To(?:Lower|Upper)\(\s*([A-Za-z_]\w*)\s*\)/,
     );
@@ -120,11 +160,29 @@ function findGoCasefoldSliceHitsInSource(strippedGo) {
       const lowerIdent = varMatch[1];
       const origIdent = varMatch[2];
       if (lowerIdent === origIdent) continue;
-      const idxOnLowerRe = new RegExp(
-        `\\b(?:strings|bytes)\\.(?:Index|LastIndex|IndexAny|IndexByte)\\(\\s*${escapeRegExp(lowerIdent)}\\b`,
+      const lowerEsc = escapeRegExp(lowerIdent);
+      const origEsc = escapeRegExp(origIdent);
+
+      // Direction 1 (lower -> orig): byte offset computed on lowerVar used to
+      // slice origVar.
+      const idxOrRangeOnLowerRe = new RegExp(
+        `\\b(?:strings|bytes)\\.(?:Index|LastIndex|IndexAny|IndexByte|IndexFunc|IndexRune)\\(\\s*${lowerEsc}\\b|\\brange\\s+${lowerEsc}\\b`,
       );
-      const sliceOrigRe = new RegExp(`\\b${escapeRegExp(origIdent)}\\s*\\[`);
-      if (idxOnLowerRe.test(restBlock) && sliceOrigRe.test(restBlock)) {
+      const sliceOrigRe = new RegExp(`\\b${origEsc}\\s*\\[`);
+      if (idxOrRangeOnLowerRe.test(restBlock) && sliceOrigRe.test(restBlock)) {
+        hitLines.add(i + 1);
+        continue;
+      }
+
+      // Direction 2 (orig -> lower, #1185) and symmetric dual-slicing:
+      // lowerVar is sliced/indexed while the same function derives byte offsets
+      // from origVar (panics on shrinking Unicode such as Kelvin U+212A and
+      // corrupts spans on expanding Unicode such as Turkish dotted I U+0130).
+      const sliceLowerRe = new RegExp(`\\b${lowerEsc}\\s*\\[`);
+      if (
+        sliceLowerRe.test(restBlock) &&
+        hasGoByteOffsetUsage(fnBlock, origIdent)
+      ) {
         hitLines.add(i + 1);
       }
     }
@@ -134,10 +192,12 @@ function findGoCasefoldSliceHitsInSource(strippedGo) {
 }
 
 /**
- * Guard 13 (#1124 / #929 / #1172, monotonic legacy-debt): Prevents Go code from
- * computing byte offsets on strings.ToLower/ToUpper output and slicing the
- * original string/byte slice (which panics on expanding Unicode such as U+023A
- * or corrupts spans on shrinking Turkish dotted-I U+0130).
+ * Guard 13 (#1124 / #929 / #1172 / #1185, monotonic legacy-debt): Prevents Go
+ * code from mixing byte offsets between original UTF-8 strings/slices and
+ * strings|bytes.ToLower/ToUpper output in either direction (lower offsets
+ * slicing orig OR orig offsets slicing lower — which panics on length-changing
+ * Unicode such as U+023A / Kelvin U+212A or corrupts spans on Turkish dotted-I
+ * U+0130).
  */
 export function checkGoCasefoldByteSliceSafety(
   repoRoot = REPO_ROOT_DEFAULT,
@@ -166,7 +226,7 @@ export function checkGoCasefoldByteSliceSafety(
     const allowed = allowedByFile[rel] ?? 0;
     if (hitLines.length > allowed) {
       violations.push(
-        `[go-casefold-byte-slice-safety] ${rel} has ${hitLines.length} case-folded byte-offset slice site(s) at line(s) [${hitLines.join(", ")}] (baseline=${allowed}). Scan original UTF-8 bytes with ASCII folding instead of slicing with strings.ToLower/ToUpper offsets (#1124 / #929 / #1172).`,
+        `[go-casefold-byte-slice-safety] ${rel} has ${hitLines.length} case-folded byte-offset slice site(s) at line(s) [${hitLines.join(", ")}] (baseline=${allowed}). Scan original UTF-8 bytes with ASCII folding instead of mixing byte offsets between original values and strings.ToLower/ToUpper (#1124 / #929 / #1172 / #1185).`,
       );
     } else if (rel in allowedByFile && hitLines.length < allowed) {
       ratchetDownCandidates.push({
