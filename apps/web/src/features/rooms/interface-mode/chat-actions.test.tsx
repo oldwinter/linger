@@ -121,7 +121,7 @@ describe("Chat actions", () => {
       screen.getByRole("button", { name: "Set as an Automation" }),
     );
     expect(
-      screen.getByText(/past week.*Results go to Project room/),
+      await screen.findByText(/past week.*Results go to Project room/),
     ).toBeVisible();
     expect(
       screen.getByLabelText<HTMLTextAreaElement>("Instruction").value,
@@ -134,7 +134,7 @@ describe("Chat actions", () => {
       mention_actor_id: "agent",
     });
     fireEvent.click(screen.getByRole("button", { name: "Manage" }));
-    fireEvent.change(screen.getByLabelText("Instruction"), {
+    fireEvent.change(await screen.findByLabelText("Instruction"), {
       target: { value: "Unsaved draft" },
     });
     fireEvent.keyDown(document, { key: "Escape" });
@@ -147,7 +147,9 @@ describe("Chat actions", () => {
     other.unmount();
     mount(runtime, component("account"));
     fireEvent.click(await screen.findByRole("button", { name: "Manage" }));
-    expect(screen.getByLabelText("Instruction")).toHaveValue(saved.instruction);
+    expect(await screen.findByLabelText("Instruction")).toHaveValue(
+      saved.instruction,
+    );
     expect(create).toHaveBeenCalledOnce();
   });
 });

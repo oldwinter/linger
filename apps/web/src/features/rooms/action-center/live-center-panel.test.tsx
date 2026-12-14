@@ -184,7 +184,7 @@ describe("LiveCenterPanel", () => {
         items: [{ actor: codexActor }, { actor: atlasActor }],
         page: { has_more: false },
       }))
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [],
         page: { has_more: false },
       }));
@@ -324,7 +324,7 @@ describe("LiveCenterPanel", () => {
         items: [{ actor: codexActor, created_by: ownerActor }],
         page: { has_more: false },
       }))
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [
           {
             cadence: { kind: "daily", time_of_day: "09:00" },
@@ -498,7 +498,7 @@ describe("LiveCenterPanel", () => {
         herdr_terminals: [],
         waiting_work_items: [],
       }))
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [
           {
             cadence: null,
@@ -657,7 +657,7 @@ describe("LiveCenterPanel", () => {
         ],
         page: { has_more: false },
       }))
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [],
         page: { has_more: false },
       }))

@@ -44,6 +44,8 @@ import {
   roomQueriesKey,
   roomQueryKey,
   roomRoutinesQueryKey,
+  routineRunsQueryKey,
+  routineRunsQueryPrefix,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
@@ -157,6 +159,9 @@ async function applyRoomEvent(
       ? refreshActiveQueries(queryClient, [
           roomRoutinesQueryKey(tenantId, event.room_id),
           tenantRoutinesQueryKey(tenantId),
+          event.payload.kind === "routine.changed" && event.payload.routine_id
+            ? routineRunsQueryKey(tenantId, event.payload.routine_id)
+            : routineRunsQueryPrefix(tenantId),
         ])
       : event.event_type === "room.updated" ||
           event.event_type === "room.deleted" ||

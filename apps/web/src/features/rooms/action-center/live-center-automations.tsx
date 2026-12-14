@@ -4,17 +4,22 @@ import {
   Clock01Icon,
   PauseIcon,
   PlayIcon,
+  Plug01Icon,
 } from "@hugeicons/core-free-icons";
 import {
   QueryClientContext,
   useMutation,
-  useQueries,
+  useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { useContext, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
+import { isListenerRoutine } from "@/features/routines/routines-model";
+
+import { tenantRoutinesQueryOptions } from "../../routines/routines-queries";
+import { connectedAppDisplayName } from "../cards/connected-app-names";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -28,8 +33,7 @@ import { cn } from "@/lib/cn";
 
 import {
   invalidateRoutineQueries,
-  roomRoutinesQueryKey,
-  roomRoutinesQueryOptions,
+  tenantRoutinesQueryKey,
 } from "../room-queries";
 import { formatCompactFutureTime } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import {
@@ -46,20 +50,20 @@ import {
   sidebarMessages as tm,
 } from "./live-center-ui";
 
-const MAX_ROUTINES_ROOMS = 12;
 const MAX_OVERVIEW_ROUTINES = 6;
 
 interface AggregatedRoutineEntry {
-  readonly room: TeamHubRoomListItem;
+  readonly room?: TeamHubRoomListItem;
+  readonly roomId: string;
   readonly roomName: string;
-  readonly routine: TeamHubScheduledRoutine;
+  readonly routine: TeamHubRoutine;
 }
 
 /**
  * Cross-agent Automations & Waits section for the Live Center sidebar.
- * Aggregates scheduled Routines and one-shot Waits across active non-archived
- * Rooms without duplicating state, supporting inline pause/resume, run-now,
- * editing, and explicit room jump.
+ * Queries tenant-level `/v0/tenants/{tenantId}/routines` (no 12-room cap) and
+ * aggregates timed schedules, one-shot waits, PR watches, and App Listeners
+ * across all active non-archived Rooms.
  */
 export interface LiveCenterAutomationsSectionProps {
   agentActorId: string | null;
@@ -97,11 +101,16 @@ function parseTimestampOrInfinity(value: unknown): number {
   return Number.isNaN(parsed) ? Infinity : parsed;
 }
 
-function parseRoomRecency(room: TeamHubRoomListItem): number {
-  const raw = room.latest_message?.created_at ?? room.updated_at;
-  if (typeof raw !== "string" || !raw) return 0;
-  const parsed = Date.parse(raw);
-  return Number.isNaN(parsed) ? 0 : parsed;
+function isRoomArchivedOrInactive(
+  room: TeamHubRoomListItem | undefined,
+): boolean {
+  if (!room) return false;
+  return Boolean(
+    room.archived_at ||
+    room.direct_peer_archived ||
+    (room.kind === "direct" && room.direct_peer_active === false) ||
+    room.kind === "thread",
+  );
 }
 
 function LiveCenterAutomationsSectionConnected({
@@ -117,8 +126,11 @@ function LiveCenterAutomationsSectionConnected({
   const locale = formatLocale(language);
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [editingEntry, setEditingEntry] =
-    useState<AggregatedRoutineEntry | null>(null);
+  const [editingEntry, setEditingEntry] = useState<{
+    room?: TeamHubRoomListItem;
+    roomId: string;
+    routine: TeamHubScheduledRoutine;
+  } | null>(null);
   const [busyRoutineIds, setBusyRoutineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -149,45 +161,27 @@ function LiveCenterAutomationsSectionConnected({
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
 
-  const targetRooms = useMemo(() => {
-    const safeRooms = Array.isArray(rooms)
-      ? rooms.filter((room): room is TeamHubRoomListItem => Boolean(room?.id))
-      : [];
-    const eligible = safeRooms.filter((room) => {
-      if (
-        room.archived_at ||
-        room.direct_peer_archived ||
-        (room.kind === "direct" && room.direct_peer_active === false) ||
-        room.kind === "thread"
-      ) {
-        return false;
-      }
-      if (agentActorId) {
-        return room.kind === "direct" && room.direct_peer?.id === agentActorId;
-      }
-      return true;
-    });
-    return eligible
-      .slice()
-      .sort((left, right) => parseRoomRecency(right) - parseRoomRecency(left))
-      .slice(0, MAX_ROUTINES_ROOMS);
-  }, [agentActorId, rooms]);
+  const roomsById = useMemo(() => {
+    const map = new Map<string, TeamHubRoomListItem>();
+    for (const room of Array.isArray(rooms) ? rooms : []) {
+      if (room?.id) map.set(room.id, room);
+    }
+    return map;
+  }, [rooms]);
 
-  const routineQueries = useQueries({
-    queries: targetRooms.map((room) => ({
-      ...(canFetch && runtime
-        ? roomRoutinesQueryOptions(runtime.client, tenantId, room.id)
-        : {
-            queryFn: async () => ({
-              items: [] as TeamHubRoutine[],
-              page: { has_more: false },
-            }),
-            queryKey: roomRoutinesQueryKey(tenantId, room.id),
+  const routinesQuery = useQuery({
+    ...(canFetch && runtime
+      ? tenantRoutinesQueryOptions(runtime.client, tenantId)
+      : {
+          queryFn: async () => ({
+            items: [] as TeamHubRoutine[],
+            page: { has_more: false },
           }),
-      enabled: canFetch,
-      retry: false,
-      staleTime: 30_000,
-    })),
+          queryKey: tenantRoutinesQueryKey(tenantId),
+        }),
+    enabled: canFetch,
+    retry: false,
+    staleTime: 30_000,
   });
 
   const toggleRoutine = useMutation({
@@ -204,7 +198,7 @@ function LiveCenterAutomationsSectionConnected({
       );
     },
     onError: (cause, entry) => {
-      void invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
+      void invalidateRoutineQueries(queryClient, tenantId, entry.roomId);
       showToast({
         message:
           cause instanceof Error && cause.message
@@ -217,7 +211,7 @@ function LiveCenterAutomationsSectionConnected({
       releaseBusyRoutine(entry.routine.id);
     },
     onSuccess: async (_data, entry) => {
-      await invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
+      await invalidateRoutineQueries(queryClient, tenantId, entry.roomId);
     },
   });
 
@@ -231,7 +225,7 @@ function LiveCenterAutomationsSectionConnected({
       );
     },
     onError: (cause, entry) => {
-      void invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
+      void invalidateRoutineQueries(queryClient, tenantId, entry.roomId);
       showToast({
         message:
           cause instanceof Error && cause.message
@@ -245,7 +239,7 @@ function LiveCenterAutomationsSectionConnected({
     },
     onSuccess: async (_data, entry) => {
       showToast({ message: t(tm.routineRunQueued), tone: "neutral" });
-      await invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
+      await invalidateRoutineQueries(queryClient, tenantId, entry.roomId);
     },
   });
 
@@ -255,27 +249,35 @@ function LiveCenterAutomationsSectionConnected({
   };
 
   const handleRunRoutineNow = (entry: AggregatedRoutineEntry) => {
-    if (!runtime || !acquireBusyRoutine(entry.routine.id)) return;
+    if (!runtime || !isScheduled(entry.routine)) return;
+    if (!acquireBusyRoutine(entry.routine.id)) return;
     runRoutineNow.mutate(entry);
   };
 
   const entries = useMemo(() => {
     const q = safeTrim(query).toLowerCase();
+    const rawItems = routinesQuery.data?.items;
+    const items = Array.isArray(rawItems) ? rawItems : [];
     const collected: AggregatedRoutineEntry[] = [];
-    for (let index = 0; index < targetRooms.length; index += 1) {
-      const room = targetRooms[index]!;
-      const rawItems = routineQueries[index]?.data?.items;
-      const items = Array.isArray(rawItems) ? rawItems : [];
-      const rawRoomName = roomDisplayName(room);
-      const roomName = typeof rawRoomName === "string" ? rawRoomName : "";
-      for (const routine of items) {
-        if (!routine || typeof routine !== "object" || !routine.id) continue;
-        if (!isScheduled(routine)) continue;
+
+    for (const routine of items) {
+      if (!routine || typeof routine !== "object" || !routine.id) continue;
+      const scheduled = isScheduled(routine);
+      const listener = isListenerRoutine(routine);
+      if (!scheduled && !listener) continue;
+
+      const roomId = safeTrim(routine.room_id);
+      if (!roomId) continue;
+      const room = roomsById.get(roomId);
+      if (isRoomArchivedOrInactive(room)) continue;
+
+      if (scheduled) {
         const cadenceKind = safeTrim(routine.cadence?.kind);
         if (
           !routine.enabled &&
           (cadenceKind === "once" || cadenceKind === "once_wait")
         ) {
+          if (routine.watch_pr?.paused_reason) continue;
           const at = Date.parse(
             typeof routine.cadence.run_at === "string"
               ? routine.cadence.run_at
@@ -283,29 +285,40 @@ function LiveCenterAutomationsSectionConnected({
           );
           if (!Number.isNaN(at) && at <= nowMs) continue;
         }
-        if (
-          agentActorId &&
-          routine.created_by_actor_id !== agentActorId &&
-          routine.mention_actor_id !== agentActorId &&
-          !(room.kind === "direct" && room.direct_peer?.id === agentActorId)
-        ) {
-          continue;
-        }
-        if (q) {
-          const hay = [
-            safeTrim(routine.name),
-            safeTrim(routine.instruction),
-            roomName,
-            safeTrim(routine.cadence?.wait_event_source),
-          ]
-            .filter(Boolean)
-            .join(" ")
-            .toLowerCase();
-          if (!hay.includes(q)) continue;
-        }
-        collected.push({ room, roomName, routine });
       }
+
+      if (
+        agentActorId &&
+        routine.created_by_actor_id !== agentActorId &&
+        routine.mention_actor_id !== agentActorId &&
+        !(room?.kind === "direct" && room.direct_peer?.id === agentActorId)
+      ) {
+        continue;
+      }
+
+      const rawRoomName = room ? roomDisplayName(room) : "";
+      const roomName = typeof rawRoomName === "string" ? rawRoomName : "";
+      const listenerApp = listener
+        ? connectedAppDisplayName(routine.listener?.app)
+        : "";
+
+      if (q) {
+        const hay = [
+          safeTrim(routine.name),
+          safeTrim(routine.instruction),
+          roomName,
+          listenerApp,
+          safeTrim(routine.cadence?.wait_event_source),
+          safeTrim(routine.watch_pr?.pr_subject),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      collected.push({ room, roomId, roomName, routine });
     }
+
     return collected.sort((left, right) => {
       if (left.routine.enabled !== right.routine.enabled) {
         return left.routine.enabled ? -1 : 1;
@@ -314,11 +327,9 @@ function LiveCenterAutomationsSectionConnected({
       const rightNext = parseTimestampOrInfinity(right.routine.next_run_at);
       return leftNext - rightNext;
     });
-  }, [agentActorId, nowMs, query, routineQueries, targetRooms]);
+  }, [agentActorId, nowMs, query, roomsById, routinesQuery.data?.items]);
 
-  const isLoading = routineQueries.some(
-    (result) => result.isLoading && !result.data,
-  );
+  const isLoading = routinesQuery.isLoading && !routinesQuery.data;
   const visibleEntries = compact
     ? entries.slice(0, MAX_OVERVIEW_ROUTINES)
     : entries;
@@ -358,23 +369,43 @@ function LiveCenterAutomationsSectionConnected({
       ) : (
         <div className="flex flex-col gap-0.5" role="list">
           {visibleEntries.map((entry) => {
-            const { room, roomName, routine } = entry;
-            const cadenceKind = safeTrim(routine.cadence?.kind);
+            const { room, roomId, roomName, routine } = entry;
+            const scheduled = isScheduled(routine);
+            const listener = isListenerRoutine(routine);
+            const cadenceKind = scheduled
+              ? safeTrim(routine.cadence?.kind)
+              : "";
             const isWait = cadenceKind === "once_wait";
+            const isPrWatch = Boolean(routine.watch_pr);
+            const listenerApp = listener
+              ? connectedAppDisplayName(routine.listener?.app)
+              : "";
             const instructionLine =
               safeTrim(routine.instruction).split("\n")[0]?.trim() ?? "";
             const title =
               safeTrim(routine.name) ||
-              instructionLine ||
+              (listener ? listenerApp : instructionLine) ||
               t(m.untitledAutomation);
             const nextLabel = !routine.enabled
               ? t(tm.routinePaused)
-              : typeof routine.next_run_at === "string" && routine.next_run_at
-                ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
-                : isWait && routine.cadence?.wait_event_source
-                  ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
-                  : "";
-            const editable = isEditableRoutine(routine);
+              : listener
+                ? t(tm.routineListenerWatching)
+                : isPrWatch
+                  ? t(tm.routinePrWatchBadge)
+                  : typeof routine.next_run_at === "string" &&
+                      routine.next_run_at
+                    ? formatCompactFutureTime(
+                        routine.next_run_at,
+                        nowMs,
+                        locale,
+                      )
+                    : isWait && routine.cadence?.wait_event_source
+                      ? waitEventSourceLabel(
+                          routine.cadence.wait_event_source,
+                          t,
+                        )
+                      : "";
+            const editable = scheduled && isEditableRoutine(routine);
             const isBusy = busyRoutineIds.has(routine.id);
 
             return (
@@ -391,14 +422,22 @@ function LiveCenterAutomationsSectionConnected({
                   )}
                   disabled={!editable}
                   onClick={() => {
-                    if (editable) setEditingEntry(entry);
+                    if (editable && scheduled) {
+                      setEditingEntry({ room, roomId, routine });
+                    }
                   }}
                   title={roomName ? `${title} · ${roomName}` : title}
                   type="button"
                 >
                   <span className="flex size-4 shrink-0 items-center justify-center text-app-muted">
                     <Icon
-                      icon={isWait ? AlarmClockIcon : Clock01Icon}
+                      icon={
+                        listener
+                          ? Plug01Icon
+                          : isWait
+                            ? AlarmClockIcon
+                            : Clock01Icon
+                      }
                       size={13}
                     />
                   </span>
@@ -414,7 +453,11 @@ function LiveCenterAutomationsSectionConnected({
                       {title}
                     </p>
                     <p className="truncate text-[11px] leading-4 text-muted-foreground">
-                      {roomName}
+                      {listener && listenerApp
+                        ? roomName
+                          ? `${listenerApp} · ${roomName}`
+                          : listenerApp
+                        : roomName}
                     </p>
                   </div>
                   {nextLabel ? (
@@ -425,7 +468,7 @@ function LiveCenterAutomationsSectionConnected({
                 </button>
 
                 <span className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
-                  {routine.enabled && runtime ? (
+                  {scheduled && routine.enabled && runtime ? (
                     <button
                       aria-label={t(tm.routineRunNow)}
                       className={LIVE_CENTER_HOVER_ICON_BTN}
@@ -459,7 +502,7 @@ function LiveCenterAutomationsSectionConnected({
                   <button
                     aria-label={t(m.openRoomAria, { name: roomName })}
                     className={LIVE_CENTER_HOVER_ICON_BTN}
-                    onClick={() => onJumpToRoom(room.id)}
+                    onClick={() => onJumpToRoom(roomId)}
                     title={t(m.openRoomAria, { name: roomName })}
                     type="button"
                   >
@@ -474,10 +517,10 @@ function LiveCenterAutomationsSectionConnected({
 
       {editingEntry && runtime ? (
         <RoutineDialog
-          agentScoped={editingEntry.room.kind === "direct"}
+          agentScoped={editingEntry.room?.kind === "direct"}
           client={runtime.client}
           mentionActorId={
-            editingEntry.room.direct_peer?.kind === "agent"
+            editingEntry.room?.direct_peer?.kind === "agent"
               ? editingEntry.room.direct_peer.id
               : undefined
           }
@@ -487,12 +530,13 @@ function LiveCenterAutomationsSectionConnected({
             await invalidateRoutineQueries(
               queryClient,
               tenantId,
-              editingEntry.room.id,
+              editingEntry.roomId,
             );
             setEditingEntry(null);
           }}
-          roomId={editingEntry.room.id}
+          roomId={editingEntry.roomId}
           routine={editingEntry.routine}
+          tenantId={tenantId}
         />
       ) : null}
     </section>

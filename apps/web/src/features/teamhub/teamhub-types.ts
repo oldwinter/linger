@@ -378,6 +378,23 @@ export type TeamHubTaskActivityPage = Omit<
 };
 export type TeamHubRoutine = components["schemas"]["Routine"];
 export type TeamHubRoutineCadence = components["schemas"]["RoutineCadence"];
+export type TeamHubRoutineRun = components["schemas"]["RoutineRun"];
+export type TeamHubRoutineRunPage = components["schemas"]["RoutineRunPage"];
+export type TeamHubRoutineRunStatus = components["schemas"]["RoutineRunStatus"];
+export type TeamHubRoutineRunTriggerKind =
+  components["schemas"]["RoutineRunTriggerKind"];
+export type TeamHubRoutineReasoningEffort =
+  components["schemas"]["RoutineReasoningEffort"];
+export type TeamHubRoutineRunsInMode =
+  components["schemas"]["RoutineRunsInMode"];
+export type TeamHubRoutineResultsToMode =
+  components["schemas"]["RoutineResultsToMode"];
+export type TeamHubRoutineWatchPrRequest =
+  components["schemas"]["RoutineWatchPrRequest"];
+export type TeamHubRoutineWatchPrState =
+  components["schemas"]["RoutineWatchPrState"];
+export type TeamHubWorkItemActiveAutomation =
+  components["schemas"]["WorkItemActiveAutomation"];
 /** A Routine on a cadence; an app listener Routine has none. */
 export type TeamHubScheduledRoutine = TeamHubRoutine & {
   cadence: TeamHubRoutineCadence;

@@ -99,52 +99,44 @@ describe("LiveCenterAutomationsSection", () => {
     const roomA = makeRoom(tenantId, owner, "room-a", "Codex", "actor-codex");
     const roomB = makeRoom(tenantId, owner, "room-b", "Atlas", "actor-atlas");
 
-    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", ({ params }) => {
-      if (params.roomId === "room-b") {
-        return {
-          items: null,
-          page: { has_more: false },
-        };
-      }
-      return {
-        items: [
-          null,
-          {
-            ...makeRoutine(tenantId, owner.id, {
-              id: "rt-null-cadence",
-              name: "Ignored null cadence",
-              room_id: "room-a",
-            }),
-            cadence: null,
-          },
-          {
-            ...makeRoutine(tenantId, owner.id, {
-              id: "rt-empty-cadence-kind",
-              name: "Ignored empty cadence kind",
-              room_id: "room-a",
-            }),
-            cadence: { kind: "" },
-          },
-          {
-            ...makeRoutine(tenantId, owner.id, {
-              id: "rt-null-name",
-              instruction: "Check staging health\nSecond line",
-              room_id: "room-a",
-            }),
-            name: null,
-          },
-          {
-            ...makeRoutine(tenantId, owner.id, {
-              id: "rt-empty-all",
-              room_id: "room-a",
-            }),
-            instruction: null,
-            name: null,
-          },
-        ],
-        page: { has_more: false },
-      };
-    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [
+        null,
+        {
+          ...makeRoutine(tenantId, owner.id, {
+            id: "rt-null-cadence",
+            name: "Ignored null cadence",
+            room_id: "room-a",
+          }),
+          cadence: null,
+        },
+        {
+          ...makeRoutine(tenantId, owner.id, {
+            id: "rt-empty-cadence-kind",
+            name: "Ignored empty cadence kind",
+            room_id: "room-a",
+          }),
+          cadence: { kind: "" },
+        },
+        {
+          ...makeRoutine(tenantId, owner.id, {
+            id: "rt-null-name",
+            instruction: "Check staging health\nSecond line",
+            room_id: "room-a",
+          }),
+          name: null,
+        },
+        {
+          ...makeRoutine(tenantId, owner.id, {
+            id: "rt-empty-all",
+            room_id: "room-a",
+          }),
+          instruction: null,
+          name: null,
+        },
+      ],
+      page: { has_more: false },
+    }));
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -231,7 +223,7 @@ describe("LiveCenterAutomationsSection", () => {
     const runResolvers = new Map<string, () => void>();
 
     runtime.server
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [...routinesById.values()],
         page: { has_more: false },
       }))
@@ -363,7 +355,7 @@ describe("LiveCenterAutomationsSection", () => {
     let patchAttempt = 0;
 
     runtime.server
-      .on("GET", "/v0/rooms/{roomId}/routines", () => {
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => {
         fetchCount += 1;
         return {
           items: [
@@ -545,7 +537,7 @@ describe("LiveCenterAutomationsSection", () => {
         items: [{ actor: codexActor }],
         page: { has_more: false },
       }))
-      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: [],
         page: { has_more: false },
       }));
@@ -599,5 +591,77 @@ describe("LiveCenterAutomationsSection", () => {
       name: /In progress/,
     });
     expect(inProgressBtn).toHaveTextContent("In progress2");
+  });
+
+  it("uses tenant-level routines across >12 rooms and displays App Listeners alongside scheduled Automations", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const rooms = Array.from({ length: 15 }, (_, idx) =>
+      makeRoom(
+        tenantId,
+        owner,
+        `room-${idx + 1}`,
+        `Agent ${idx + 1}`,
+        `actor-${idx + 1}`,
+      ),
+    );
+
+    const listenerRoutine: TeamHubRoutine = {
+      created_at: "2026-12-01T00:00:00Z",
+      created_by_actor_id: owner.id,
+      enabled: true,
+      id: "rt-listener-gmail",
+      instruction: "Watch Gmail inbox",
+      listener: { app: "gmail" },
+      name: "Inbox triage",
+      revision: 1,
+      room_id: "room-15",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const room15Scheduled = makeRoutine(tenantId, owner.id, {
+      id: "rt-room-15",
+      name: "Room 15 digest",
+      room_id: "room-15",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [room15Scheduled, listenerRoutine],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={rooms}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Room 15 digest")).toBeVisible();
+    const listenerRow = screen.getByTestId(
+      "live-center-routine-rt-listener-gmail",
+    );
+    expect(within(listenerRow).getByText("Inbox triage")).toBeVisible();
+    expect(within(listenerRow).getByText("Listening")).toBeVisible();
+    // Listener supports Pause/Resume but not Run now.
+    expect(
+      within(listenerRow).queryByRole("button", { name: "Run now" }),
+    ).toBeNull();
+    expect(
+      within(listenerRow).getByRole("button", { name: "Pause" }),
+    ).toBeVisible();
   });
 });

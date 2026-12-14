@@ -1070,4 +1070,119 @@ describe("WebhooksManagementSection", () => {
     fireEvent.click(cancelBtn);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("supports headers.* path rules and filters.contains substring matching, and preserves contains when removing a where rule", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let endpoint = makeEndpoint({
+      filters: {
+        contains: "release-prod",
+        where: [
+          {
+            op: "eq",
+            path: "headers.x-github-event",
+            value: "workflow_run",
+          },
+        ],
+      },
+      id: "wh_contains_headers",
+      name: "Release Workflow Hook",
+      tenant_id: tenantId,
+    });
+    const endpoints: WebhookEndpoint[] = [endpoint];
+    let capturedCreateBody: unknown = null;
+    let capturedPatchBody: unknown = null;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+        items: [...endpoints],
+      }))
+      .on("POST", "/v0/tenants/{tenantId}/webhooks", ({ body }) => {
+        capturedCreateBody = body;
+        const created = makeEndpoint({
+          filters: (body as { filters?: WebhookEndpoint["filters"] }).filters,
+          id: "wh_created_contains",
+          ingest_path: "/hooks/v1/wh_created_contains",
+          name: "Alert Substring Hook",
+          tenant_id: tenantId,
+        });
+        endpoints.unshift(created);
+        return {
+          endpoint: created,
+          secret: "whsec_contains_secret_001",
+        };
+      })
+      .on("PATCH", "/v0/tenants/{tenantId}/webhooks/{hookId}", ({ body }) => {
+        capturedPatchBody = body;
+        const patch = body as { filters?: WebhookEndpoint["filters"] };
+        endpoint = { ...endpoint, filters: patch.filters ?? endpoint.filters };
+        endpoints[endpoints.length - 1] = endpoint;
+        return endpoint;
+      });
+
+    renderWebhooks(runtime);
+
+    const card = await screen.findByTestId(`webhook-card-${endpoint.id}`);
+    expect(
+      within(card).getByText(/headers\.x-github-event = workflow_run/),
+    ).toBeVisible();
+    expect(within(card).getByText(/Contains: “release-prod”/)).toBeVisible();
+
+    // Create a new webhook with contains filter + headers.* rule
+    fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Create inbound webhook",
+    });
+    fireEvent.change(within(dialog).getByLabelText("Endpoint name"), {
+      target: { value: "Alert Substring Hook" },
+    });
+    fireEvent.click(within(dialog).getByTestId("webhook-add-rule-btn"));
+    const ruleRow = within(dialog).getByTestId("webhook-rule-row-0");
+    fireEvent.change(within(ruleRow).getByLabelText("JSON path"), {
+      target: { value: "headers.x-custom-source" },
+    });
+    fireEvent.change(within(ruleRow).getByLabelText("Value"), {
+      target: { value: "pagerduty" },
+    });
+    fireEvent.change(
+      within(dialog).getByLabelText("Payload text contains (optional)"),
+      { target: { value: "critical-alert" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Create webhook" }),
+    );
+
+    await screen.findByTestId("webhook-secret-reveal-banner");
+    expect(capturedCreateBody).toMatchObject({
+      filters: {
+        contains: "critical-alert",
+        where: [
+          {
+            op: "eq",
+            path: "headers.x-custom-source",
+            value: "pagerduty",
+          },
+        ],
+      },
+    });
+
+    // Removing the where rule on existing card must preserve filters.contains
+    fireEvent.click(
+      within(card).getByRole("button", {
+        name: "Remove rule headers.x-github-event",
+      }),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Remove filter rule?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Remove rule" }),
+    );
+    await waitFor(() => expect(capturedPatchBody).not.toBeNull());
+    expect(capturedPatchBody).toMatchObject({
+      filters: {
+        contains: "release-prod",
+      },
+    });
+  });
 });

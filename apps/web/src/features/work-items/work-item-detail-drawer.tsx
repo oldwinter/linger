@@ -598,6 +598,46 @@ export function WorkItemDetailDrawer({
               </>
             ) : null}
 
+            {Array.isArray(item.active_automations) &&
+            item.active_automations.length > 0 ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.wakeAutomations)}
+                </dt>
+                <dd
+                  className="flex min-w-0 flex-wrap gap-1.5"
+                  data-testid="work-item-drawer-active-automations"
+                >
+                  {item.active_automations
+                    .filter(
+                      (auto) => auto != null && typeof auto.id === "string",
+                    )
+                    .map((auto) => (
+                      <Link
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent"
+                        key={auto.id}
+                        to={`/t/${encodeURIComponent(tenantId)}/automations`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 shrink-0 rounded-full ${
+                            auto.enabled
+                              ? "bg-(--app-status-success-text)"
+                              : "bg-muted-foreground/50"
+                          }`}
+                        />
+                        <span className="truncate">{auto.name}</span>
+                        {!auto.enabled ? (
+                          <span className="shrink-0 text-muted-foreground">
+                            · {t(m.wakeAutomationPaused)}
+                          </span>
+                        ) : null}
+                      </Link>
+                    ))}
+                </dd>
+              </>
+            ) : null}
+
             {item.snoozed_until ? (
               <>
                 <dt className="text-muted-foreground">{t(m.snoozedUntil)}</dt>

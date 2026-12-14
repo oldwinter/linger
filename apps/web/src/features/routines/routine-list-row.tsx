@@ -2,6 +2,7 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUpRight01Icon,
+  Clock01Icon,
   CommandLineIcon,
   Copy01Icon,
   Delete02Icon,
@@ -63,6 +64,7 @@ function fireStatusTone(
     case "skipped_precheck":
     case "skipped_overlap":
     case "skipped_inactive":
+    case "skipped_missed_grace":
     case "skipped_closed":
       return "warning";
     default:
@@ -75,6 +77,7 @@ const KNOWN_FIRE_STATUSES = new Set<string>([
   "skipped_precheck",
   "skipped_overlap",
   "skipped_inactive",
+  "skipped_missed_grace",
   "skipped_closed",
   "event_triggered",
   "deadline_triggered",
@@ -88,6 +91,52 @@ function routineFireStatusLabel(
     return formatFireStatus(status, t);
   }
   return t(m.fireStatusUnknown);
+}
+
+function reasoningEffortLabel(
+  effort: NonNullable<TeamHubRoutine["reasoning_effort_override"]>,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (effort) {
+    case "low":
+      return t(rm.effortLow);
+    case "medium":
+      return t(rm.effortMedium);
+    case "high":
+      return t(rm.effortHigh);
+    case "xhigh":
+      return t(rm.effortXhigh);
+    default:
+      return String(effort);
+  }
+}
+
+function runsInModeLabel(
+  mode: NonNullable<TeamHubRoutine["runs_in_mode"]>,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (mode) {
+    case "new_thread":
+      return t(rm.runsInNewThread);
+    case "fresh_session":
+      return t(rm.runsInFreshSession);
+    default:
+      return t(rm.runsInRoom);
+  }
+}
+
+function resultsToModeLabel(
+  mode: NonNullable<TeamHubRoutine["results_to_mode"]>,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (mode) {
+    case "thread":
+      return t(rm.resultsToThread);
+    case "none":
+      return t(rm.resultsToNone);
+    default:
+      return t(rm.resultsToRoom);
+  }
 }
 
 function prPausedReasonLabel(
@@ -144,6 +193,7 @@ export interface RoutineListRowProps {
   readonly nowMs: number;
   readonly onDelete: (routine: TeamHubScheduledRoutine) => void;
   readonly onEdit: (routine: TeamHubScheduledRoutine) => void;
+  readonly onOpenHistory: (routine: TeamHubRoutine) => void;
   readonly onRunNow: (routine: TeamHubScheduledRoutine) => void;
   readonly onToggle: (routine: TeamHubRoutine) => void;
   readonly routine: TeamHubRoutine;
@@ -159,6 +209,7 @@ export function RoutineListRow({
   nowMs,
   onDelete,
   onEdit,
+  onOpenHistory,
   onRunNow,
   onToggle,
   routine,
@@ -340,6 +391,12 @@ export function RoutineListRow({
                   title={routine.model_override}
                 >
                   {routine.model_override}
+                </span>
+              ) : null}
+
+              {routine.reasoning_effort_override ? (
+                <span className="inline-flex items-center rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground">
+                  {reasoningEffortLabel(routine.reasoning_effort_override, t)}
                 </span>
               ) : null}
 
@@ -527,6 +584,17 @@ export function RoutineListRow({
                   icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
                   size={14}
                 />
+              </button>
+
+              <button
+                aria-label={t(rm.historyAction)}
+                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid={`global-routine-history-${routine.id}`}
+                onClick={() => onOpenHistory(routine)}
+                title={t(rm.historyAction)}
+                type="button"
+              >
+                <Icon icon={Clock01Icon} size={14} />
               </button>
 
               {runnable ? (
@@ -743,6 +811,67 @@ export function RoutineListRow({
                 </dt>
                 <dd className="min-w-0 font-mono text-[11px] text-foreground [overflow-wrap:anywhere]">
                   {routine.model_override}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.reasoning_effort_override ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailReasoningEffort)}
+                </dt>
+                <dd className="font-medium text-foreground">
+                  {reasoningEffortLabel(routine.reasoning_effort_override, t)}
+                </dd>
+              </>
+            ) : null}
+
+            {typeof routine.missed_run_grace_minutes === "number" ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailMissedRunGrace)}
+                </dt>
+                <dd className="tabular-nums text-foreground">
+                  {t(rm.detailGraceMinutes, {
+                    count: routine.missed_run_grace_minutes,
+                  })}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.runs_in_mode && routine.runs_in_mode !== "room" ? (
+              <>
+                <dt className="text-muted-foreground">{t(rm.detailRunsIn)}</dt>
+                <dd className="text-foreground">
+                  {runsInModeLabel(routine.runs_in_mode, t)}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.results_to_mode && routine.results_to_mode !== "room" ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailResultsTo)}
+                </dt>
+                <dd className="text-foreground">
+                  {resultsToModeLabel(routine.results_to_mode, t)}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.work_item_id ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailWorkItem)}
+                </dt>
+                <dd className="min-w-0">
+                  <Link
+                    className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
+                    to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(routine.work_item_id)}`}
+                  >
+                    <span>{routine.work_item_id}</span>
+                    <Icon icon={ArrowUpRight01Icon} size={11} />
+                  </Link>
                 </dd>
               </>
             ) : null}

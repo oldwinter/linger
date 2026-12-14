@@ -98,4 +98,23 @@ export const routinesHubMessages = defineMessages("routinesHub", {
     other: "Showing {shown} of {total} automations",
   },
   listenerDescription: "Automatic app listener managed via connected apps.",
+  // Top-level section tabs on /automations
+  sectionTabsLabel: "Automation sections",
+  sectionAutomations: "Automations",
+  sectionWebhooks: "Inbound Webhooks",
+  sectionLookAround: "Look Around",
+  // Look Around aggregation tab
+  lookAroundTabSubtitle:
+    "Configure scheduled read-only sweeps and focus guidance for each Agent.",
+  lookAroundEmptyAgents: "No active Agents found in this workspace.",
+  lookAroundFocusLabel: "Focus guidance",
+  lookAroundFocusPlaceholder:
+    "Tell this Agent what to pay special attention to during sweeps (optional)…",
+  lookAroundSaveFocus: "Save focus",
+  lookAroundFocusSaved: "Focus guidance saved.",
+  lookAroundOpenAgentSettings: "Full settings",
+  lookAroundEnabledBadge: "Enabled",
+  lookAroundDisabledBadge: "Paused",
+  // Webhooks aggregation tab
+  webhooksManageInApps: "Manage in Apps",
 });

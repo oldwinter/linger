@@ -1,0 +1,482 @@
+import { Clock01Icon, RefreshIcon, StopIcon } from "@hugeicons/core-free-icons";
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
+import {
+  invalidateRoutineQueries,
+  routineRunsQueryKey,
+} from "@/features/rooms/room-queries";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type {
+  TeamHubRoutine,
+  TeamHubRoutineRun,
+  TeamHubRoutineRunPage,
+  TeamHubRoutineRunTriggerKind,
+} from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { formatTabularDateTime, routineDisplayName } from "./routines-model";
+import { routinesHubMessages as hm } from "./routines-page.messages";
+import { routineRunsMessages as m } from "./routine-runs.messages";
+
+export interface RoutineRunsDrawerProps {
+  readonly client: TeamHubClient;
+  readonly onClose: () => void;
+  readonly roomArchived?: boolean;
+  readonly routine: TeamHubRoutine;
+  readonly tenantId: string;
+}
+
+const RUNS_PAGE_LIMIT = 20;
+
+const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
+  scheduled: m.triggerScheduled,
+  manual: m.triggerManual,
+  once_wait: m.triggerOnceWait,
+  watch_pr: m.triggerWatchPr,
+  webhook: m.triggerWebhook,
+  app_listener: m.triggerAppListener,
+};
+
+function runStatusPresentation(run: TeamHubRoutineRun): {
+  label: Message<string>;
+  tone: "danger" | "info" | "neutral" | "success" | "warning";
+} {
+  if (run.status === "running" && run.cancellation_requested_at) {
+    return { label: m.statusCanceling, tone: "warning" };
+  }
+  switch (run.status) {
+    case "running":
+      return { label: m.statusRunning, tone: "info" };
+    case "succeeded":
+      return { label: m.statusSucceeded, tone: "success" };
+    case "failed":
+      return { label: m.statusFailed, tone: "danger" };
+    case "skipped_precheck":
+      return { label: m.statusSkippedPrecheck, tone: "warning" };
+    case "skipped_overlap":
+      return { label: m.statusSkippedOverlap, tone: "warning" };
+    case "skipped_missed_grace":
+      return { label: m.statusSkippedMissedGrace, tone: "warning" };
+    case "skipped_inactive":
+      return { label: m.statusSkippedInactive, tone: "neutral" };
+    case "skipped_closed":
+      return { label: m.statusSkippedClosed, tone: "neutral" };
+    case "canceled":
+      return { label: m.statusCanceled, tone: "neutral" };
+    default:
+      return { label: m.statusUnknown, tone: "neutral" };
+  }
+}
+
+function formatDuration(
+  startedAt: string,
+  finishedAt: string | undefined,
+  nowMs: number,
+  t: ReturnType<typeof useTranslation>["t"],
+): string | null {
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return null;
+  const endMs = finishedAt ? Date.parse(finishedAt) : nowMs;
+  if (Number.isNaN(endMs)) return null;
+  const totalSec = Math.max(0, Math.round((endMs - startMs) / 1000));
+  if (totalSec < 60) {
+    return t(m.durationSeconds, { count: totalSec });
+  }
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) {
+    return t(m.durationMinutes, { minutes: totalMin, seconds: remSec });
+  }
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return t(m.durationHours, { hours, minutes: remMin });
+}
+
+export default function RoutineRunsDrawerContent({
+  client,
+  onClose,
+  roomArchived = false,
+  routine,
+  tenantId,
+}: RoutineRunsDrawerProps) {
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const queryClient = useQueryClient();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [cancelingIds, setCancelingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const cancelingIdsRef = useRef<Set<string>>(new Set());
+
+  const queryKey = routineRunsQueryKey(tenantId, routine.id);
+  const runsQuery = useInfiniteQuery({
+    getNextPageParam: (lastPage: TeamHubRoutineRunPage) =>
+      lastPage.page?.has_more && lastPage.page.next_cursor
+        ? lastPage.page.next_cursor
+        : undefined,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      teamHubData(
+        client.api.GET("/v0/routines/{routineId}/runs", {
+          params: {
+            path: { routineId: routine.id },
+            query: {
+              limit: RUNS_PAGE_LIMIT,
+              ...(pageParam ? { cursor: pageParam } : {}),
+            },
+          },
+        }),
+      ),
+    queryKey,
+    staleTime: 3_000,
+  });
+
+  const runs: TeamHubRoutineRun[] = [];
+  const seenIds = new Set<string>();
+  for (const page of runsQuery.data?.pages ?? []) {
+    for (const item of Array.isArray(page?.items) ? page.items : []) {
+      if (item && item.id && !seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        runs.push(item);
+      }
+    }
+  }
+
+  const hasActiveRunning = runs.some((run) => run.status === "running");
+
+  useEffect(() => {
+    if (!hasActiveRunning) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveRunning]);
+
+  const cancelRunMutation = useMutation({
+    mutationFn: async (runId: string) => {
+      const result = await client.api.POST(
+        "/v0/routines/{routineId}/runs/{runId}/cancel",
+        {
+          params: { path: { routineId: routine.id, runId } },
+        },
+      );
+      const run = await teamHubData(Promise.resolve(result));
+      return {
+        run,
+        status: result.response.status,
+      };
+    },
+    onError: (cause) => {
+      const message =
+        cause instanceof Error && cause.message
+          ? cause.message
+          : t(m.cancelRunFailed);
+      setActionError(message);
+      showToast({ message, tone: "danger" });
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onSettled: (_data, _error, runId) => {
+      if (cancelingIdsRef.current.delete(runId)) {
+        setCancelingIds((current) => {
+          if (!current.has(runId)) return current;
+          const next = new Set(current);
+          next.delete(runId);
+          return next;
+        });
+      }
+    },
+    onSuccess: async ({ run, status }) => {
+      setActionError(null);
+      if (run?.id) {
+        queryClient.setQueryData<InfiniteData<TeamHubRoutineRunPage>>(
+          queryKey,
+          (current) => {
+            if (!current) return current;
+            return {
+              ...current,
+              pages: current.pages.map((page) => ({
+                ...page,
+                items: (Array.isArray(page.items) ? page.items : []).map(
+                  (entry) => (entry.id === run.id ? run : entry),
+                ),
+              })),
+            };
+          },
+        );
+      }
+      showToast({
+        message:
+          status === 202
+            ? t(m.cancelRunAcceptedToast)
+            : t(m.cancelRunSucceededToast),
+        tone: "neutral",
+      });
+      await invalidateRoutineQueries(
+        queryClient,
+        tenantId,
+        routine.room_id,
+        routine.id,
+      );
+    },
+  });
+
+  function handleCancelRun(run: TeamHubRoutineRun) {
+    if (
+      roomArchived ||
+      run.status !== "running" ||
+      Boolean(run.cancellation_requested_at)
+    ) {
+      return;
+    }
+    if (cancelingIdsRef.current.has(run.id)) return;
+    cancelingIdsRef.current.add(run.id);
+    setCancelingIds((current) => {
+      const next = new Set(current);
+      next.add(run.id);
+      return next;
+    });
+    setActionError(null);
+    cancelRunMutation.mutate(run.id);
+  }
+
+  const displayName = routineDisplayName(routine, t(hm.untitledAutomation));
+
+  return (
+    <ModalDialog
+      closeOnBackdrop
+      description={t(m.drawerSubtitle, { name: displayName })}
+      headerActions={
+        <Button
+          aria-label={t(m.refresh)}
+          disabled={runsQuery.isFetching}
+          onClick={() => void runsQuery.refetch()}
+          size="compactIcon"
+          title={t(m.refresh)}
+          tone="ghost"
+          type="button"
+        >
+          <Icon
+            className={cn(runsQuery.isFetching && "motion-safe:animate-spin")}
+            icon={RefreshIcon}
+            size={14}
+          />
+        </Button>
+      }
+      onClose={onClose}
+      size="lg"
+      title={t(m.drawerTitle)}
+    >
+      <div
+        className="flex flex-col gap-3 px-5 py-4"
+        data-testid={`routine-runs-drawer-${routine.id}`}
+      >
+        {actionError ? (
+          <p
+            className="rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-3 py-2 text-xs text-destructive"
+            role="alert"
+          >
+            {actionError}
+          </p>
+        ) : null}
+
+        {runsQuery.isPending ? (
+          <div
+            aria-busy="true"
+            aria-label={t(m.loading)}
+            className="flex flex-col gap-2"
+            role="status"
+          >
+            <Skeleton className="h-16 w-full rounded-lg" />
+            <Skeleton className="h-16 w-full rounded-lg" />
+            <Skeleton className="h-16 w-full rounded-lg" />
+          </div>
+        ) : runsQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-3 py-3 text-xs text-destructive"
+            role="alert"
+          >
+            <span>
+              {runsQuery.error instanceof Error && runsQuery.error.message
+                ? runsQuery.error.message
+                : t(m.loadFailed)}
+            </span>
+            <Button
+              onClick={() => void runsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        ) : runs.length === 0 ? (
+          <div
+            className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-app-surface-soft/50 px-6 py-10 text-center"
+            data-testid="routine-runs-empty"
+          >
+            <span className="flex size-9 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
+              <Icon icon={Clock01Icon} size={16} />
+            </span>
+            <h3 className="text-sm font-medium text-foreground">
+              {t(m.emptyTitle)}
+            </h3>
+            <p className="max-w-sm text-xs leading-5 text-muted-foreground">
+              {t(m.emptyBody)}
+            </p>
+          </div>
+        ) : (
+          <>
+            <ul className="flex flex-col gap-2" data-testid="routine-runs-list">
+              {runs.map((run) => {
+                const statusInfo = runStatusPresentation(run);
+                const triggerMsg = Object.hasOwn(
+                  TRIGGER_LABELS,
+                  run.trigger_kind,
+                )
+                  ? TRIGGER_LABELS[run.trigger_kind]
+                  : m.triggerUnknown;
+                const duration = formatDuration(
+                  run.started_at,
+                  run.finished_at,
+                  nowMs,
+                  t,
+                );
+                const isRunning = run.status === "running";
+                const cancelRequested = Boolean(run.cancellation_requested_at);
+                const cancelingThis = cancelingIds.has(run.id);
+
+                return (
+                  <li
+                    className="rounded-xl border border-border bg-card px-3.5 py-3 text-xs"
+                    data-testid={`routine-run-row-${run.id}`}
+                    key={run.id}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <StatusPill tone={statusInfo.tone}>
+                          {t(statusInfo.label)}
+                        </StatusPill>
+                        <span className="rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          {t(triggerMsg)}
+                        </span>
+                        <time
+                          className="tabular-nums text-[11px] text-muted-foreground"
+                          dateTime={run.started_at}
+                        >
+                          {formatTabularDateTime(run.started_at, locale)}
+                        </time>
+                        {duration ? (
+                          <span className="tabular-nums text-[11px] text-muted-foreground">
+                            ·{" "}
+                            {isRunning
+                              ? t(m.inProgressDuration, { elapsed: duration })
+                              : duration}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {isRunning && !roomArchived ? (
+                        cancelRequested ? (
+                          <span
+                            className="inline-flex items-center rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+                            data-testid={`routine-run-cancel-requested-${run.id}`}
+                          >
+                            {t(m.cancellationRequestedBadge)}
+                          </span>
+                        ) : (
+                          <Button
+                            data-testid={`routine-run-cancel-${run.id}`}
+                            data-voice-risk="never"
+                            disabled={cancelingThis}
+                            loading={cancelingThis}
+                            onClick={() => handleCancelRun(run)}
+                            size="compact"
+                            tone="danger"
+                            type="button"
+                          >
+                            <Icon icon={StopIcon} size={12} />
+                            <span>
+                              {cancelingThis
+                                ? t(m.cancelingRun)
+                                : t(m.cancelRunAction)}
+                            </span>
+                          </Button>
+                        )
+                      ) : null}
+                    </div>
+
+                    {run.trigger_payload_summary ? (
+                      <div className="mt-2 flex flex-col gap-0.5">
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          {t(m.triggerPayloadLabel)}
+                        </span>
+                        <p className="rounded-md border border-border/70 bg-app-surface-soft/70 px-2.5 py-1.5 font-mono text-[11px] leading-4 text-foreground [overflow-wrap:anywhere]">
+                          {run.trigger_payload_summary}
+                        </p>
+                      </div>
+                    ) : null}
+
+                    {run.summary ? (
+                      <div className="mt-2 flex flex-col gap-0.5">
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          {t(m.summaryLabel)}
+                        </span>
+                        <p className="whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
+                          {run.summary}
+                        </p>
+                      </div>
+                    ) : null}
+
+                    {run.error_message ? (
+                      <div className="mt-2 flex flex-col gap-0.5 rounded-md border border-destructive/30 bg-(--app-status-danger-surface) px-2.5 py-1.5 text-destructive">
+                        <span className="text-[11px] font-medium">
+                          {t(m.errorLabel)}
+                        </span>
+                        <p className="whitespace-pre-wrap leading-4 [overflow-wrap:anywhere]">
+                          {run.error_message}
+                        </p>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+
+            {runsQuery.hasNextPage ? (
+              <div className="flex justify-center pt-1">
+                <Button
+                  disabled={runsQuery.isFetchingNextPage}
+                  loading={runsQuery.isFetchingNextPage}
+                  onClick={() => void runsQuery.fetchNextPage()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {runsQuery.isFetchingNextPage
+                    ? t(m.loadingMore)
+                    : t(m.loadMore)}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}

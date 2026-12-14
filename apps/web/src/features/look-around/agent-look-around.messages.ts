@@ -39,6 +39,13 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   scopeReposPlaceholder: "owner/repo, org/service",
   scopeChannelsLabel: "Watched channels",
   scopeChannelsPlaceholder: "#eng-alerts, #releases",
+  focusPromptLabel: "Focus guidance (optional)",
+  focusPromptPlaceholder:
+    "Tell this Agent what to pay special attention to during read-only sweeps (e.g. flaky CI checks, open review blockers)…",
+  focusPromptHint:
+    "Injected safely as untrusted owner guidance during each read-only sweep (up to 1,000 characters).",
+  focusPromptTooLongError: "Focus guidance must be 1,000 characters or fewer.",
+  clearFocusPrompt: "Clear focus",
   statusLabel: "Last sweep",
   statusIdle: "Idle",
   statusQueued: "Queued",

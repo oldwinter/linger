@@ -90,6 +90,7 @@ export function WebhookFormDialog({
   const enabledId = useId();
   const pickId = useId();
   const subjectFromId = useId();
+  const containsId = useId();
 
   const [name, setName] = useState(editing?.name ?? "");
   const [adapter, setAdapter] = useState<WebhookAdapter>(
@@ -120,6 +121,9 @@ export function WebhookFormDialog({
   );
   const [subjectFrom, setSubjectFrom] = useState(
     editing?.filters?.subject_from ?? "",
+  );
+  const [containsText, setContainsText] = useState(
+    editing?.filters?.contains ?? "",
   );
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -281,10 +285,13 @@ export function WebhookFormDialog({
       return;
     }
 
+    const trimmedContains = containsText.trim();
+
     const filters: WebhookFilters = {
       ...(normalizedWhere.length > 0 ? { where: normalizedWhere } : {}),
       ...(pickPaths.length > 0 ? { pick: pickPaths } : {}),
       ...(trimmedSubject ? { subject_from: trimmedSubject } : {}),
+      ...(trimmedContains ? { contains: trimmedContains } : {}),
     };
 
     setValidationError(null);
@@ -659,6 +666,25 @@ export function WebhookFormDialog({
                   placeholder={t(m.subjectFromPlaceholder)}
                   type="text"
                   value={subjectFrom}
+                />
+              </label>
+
+              <label
+                className="flex flex-col gap-1 text-[11px] font-medium text-foreground sm:col-span-2"
+                htmlFor={containsId}
+              >
+                <span>{t(m.containsFilterLabel)}</span>
+                <input
+                  className="h-8 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  id={containsId}
+                  maxLength={512}
+                  onChange={(event) => {
+                    setValidationError(null);
+                    setContainsText(event.target.value);
+                  }}
+                  placeholder={t(m.containsFilterPlaceholder)}
+                  type="text"
+                  value={containsText}
                 />
               </label>
             </div>

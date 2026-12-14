@@ -91,7 +91,7 @@ function renderLiveCenterWithInProgressState({
       items: [{ actor: codexActor }],
       page: { has_more: false },
     }))
-    .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+    .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
       items: [],
       page: { has_more: false },
     }));
