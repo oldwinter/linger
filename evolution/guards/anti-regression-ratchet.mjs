@@ -939,7 +939,7 @@ export function runAllAntiRegressionRatchets(
     checkReadOnlyGitAndPrecheckConfinement(repoRoot, baseline),
     checkDesktopWorkspacePathAndTunFakeIpBoundary(repoRoot),
     checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
-    checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot),
+    checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot, baseline),
     checkWebProxyOpenApiPrefixParity(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);

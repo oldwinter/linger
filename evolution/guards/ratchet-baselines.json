@@ -87,5 +87,9 @@
     "static-host-reserved:/v1/tenants",
     "vite-proxy:/v1/rooms",
     "vite-proxy:/v1/tenants"
+  ],
+  "cross_agent_read_external_non_owner_legacy_gaps": [
+    "GetForTargetAgent",
+    "ListForTargetAgent"
   ]
 }

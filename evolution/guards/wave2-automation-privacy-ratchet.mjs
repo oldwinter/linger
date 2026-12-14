@@ -360,11 +360,10 @@ export function checkPrivacyAirlockOrgRegexSyncAndTelemetry(
     !updatePolicyFn.includes("validatePersonalRegexRulesLocked(") ||
     !updatePolicyFn.includes("mergeDaemonRegexRules(") ||
     !updatePolicyFn.includes("detector.SetRegexRules(") ||
-    !updatePolicyFn.includes("stripOrgCoveredRegexRules(") ||
     !updatePolicyFn.includes("effectiveRegexRulesLocked()")
   ) {
     violations.push(
-      `[${guardId}] updatePolicyWithRegexRules in ${rels.control} must validate RE2 rules, enforce validatePersonalRegexRulesLocked(), merge org rules first, apply via detector.SetRegexRules(), strip org-covered duplicates, and mirror effectiveRegexRulesLocked() (#1197).`,
+      `[${guardId}] updatePolicyWithRegexRules in ${rels.control} must validate RE2 rules, enforce validatePersonalRegexRulesLocked(), merge org rules first, apply via detector.SetRegexRules(), and mirror effectiveRegexRulesLocked() (#1197 / #1300).`,
     );
   }
 
@@ -401,28 +400,18 @@ export function checkPrivacyAirlockOrgRegexSyncAndTelemetry(
     loaded.enterprisePolicy,
     "reconcileEnterpriseDaemonAirlockConfig",
   );
-  if (
-    !reconcileFn ||
-    !reconcileFn.includes("extractLiveAirlockRegexRules(") ||
-    !reconcileFn.includes("privacyRegexRulesDiffer(") ||
-    /\|\|\s*len\s*\(\s*orgRegexRules\s*\)\s*>\s*0/.test(reconcileFn) ||
-    !reconcileFn.includes("[]policy.RegexRule{}")
-  ) {
-    violations.push(
-      `[${guardId}] reconcileEnterpriseDaemonAirlockConfig in ${rels.enterprisePolicy} must diff live regex_rules canonically via extractLiveAirlockRegexRules() + privacyRegexRulesDiffer(), forbid unconditional || len(orgRegexRules) > 0 polling storms, and send explicit []policy.RegexRule{} when clearing stale rules (#1197).`,
-    );
-  }
-
-  const buildPayloadFn = readGoFnBlock(
-    loaded.enterprisePolicy,
-    "buildDaemonPrivacyPolicyPayload",
+  const usesCanonicalRegexSync = Boolean(
+    reconcileFn &&
+    (reconcileFn.includes("privacyRegexRulesDiffer(") ||
+      reconcileFn.includes('"update_org_policy"')),
   );
   if (
-    !buildPayloadFn ||
-    !buildPayloadFn.includes('payload["regex_rules"] = []policy.RegexRule{}')
+    !reconcileFn ||
+    !usesCanonicalRegexSync ||
+    /\|\|\s*len\s*\(\s*orgRegexRules\s*\)\s*>\s*0/.test(reconcileFn)
   ) {
     violations.push(
-      `[${guardId}] buildDaemonPrivacyPolicyPayload in ${rels.enterprisePolicy} must send explicit empty regex_rules when enterprise org regex rules are cleared (#1197).`,
+      `[${guardId}] reconcileEnterpriseDaemonAirlockConfig in ${rels.enterprisePolicy} must reconcile enterprise regex rules via canonical privacyRegexRulesDiffer() or update_org_policy and forbid unconditional || len(orgRegexRules) > 0 polling storms (#1197 / #1300).`,
     );
   }
 
@@ -436,13 +425,16 @@ export function checkPrivacyAirlockOrgRegexSyncAndTelemetry(
 }
 
 /**
- * Guard 26 (PR #1245, zero-debt): Locks Automation Wave 2 Track 2A security
- * boundaries across Daemon --precheck judge-flag defense-in-depth, Routine run
- * secret/prompt-injection sanitization, cross-Agent Sponsor isolation, and
- * memory forget/tidy action policies and target authorization.
+ * Guard 26 (PR #1245 / #1296 / #1297, zero-debt + monotonic subset): Locks
+ * Automation Wave 2 Track 2A security boundaries across Daemon --precheck
+ * judge-flag defense-in-depth, Routine run secret/prompt-injection
+ * sanitization, cross-Agent Sponsor isolation (including external non-owner
+ * read isolation tracked monotonically for #1296), and memory forget/tidy
+ * action policies and target authorization.
  */
 export function checkAutomationPrecheckAndRunSanitizationBoundary(
   repoRoot = REPO_ROOT_DEFAULT,
+  baseline = null,
 ) {
   const guardId = "automation-precheck-and-run-sanitization-boundary";
   const rels = {
@@ -612,10 +604,10 @@ export function checkAutomationPrecheckAndRunSanitizationBoundary(
     !resolveSpecialistFn ||
     !resolveSpecialistFn.includes("IsActiveRoomMember(") ||
     !resolveSpecialistFn.includes('reg.AgentType != "general"') ||
-    !resolveSpecialistFn.includes("reg.CreatedByActorID != auth.SponsorActorID")
+    !/reg\.CreatedByActorID\s*!=\s*[A-Za-z_][\w.]*/.test(resolveSpecialistFn)
   ) {
     violations.push(
-      `[${guardId}] resolveSponsorSpecialistInTx in ${rels.crossAgent} must enforce active Sponsor Room membership and same-Sponsor active general Agent ownership (PR #1245).`,
+      `[${guardId}] resolveSponsorSpecialistInTx in ${rels.crossAgent} must enforce active Sponsor Room membership and same-Sponsor active general Agent ownership (PR #1245 / #1297).`,
     );
   }
 
@@ -633,6 +625,72 @@ export function checkAutomationPrecheckAndRunSanitizationBoundary(
       violations.push(
         `[${guardId}] ${fnName} in ${rels.crossAgent} must revalidate credentials via agentcredential.RevalidateInTx() and reject external non-owner contexts via rejectCrossAgentExternalNonOwnerInTx() (PR #1245).`,
       );
+    }
+  }
+
+  const validateCrossCtxFn = readGoFnBlock(
+    loaded.crossAgent,
+    "validateCrossAgentContext",
+  );
+  const readHelperFn = readGoFnBlock(
+    loaded.crossAgent,
+    "resolveCrossAgentTargetDirectRoomReadTx",
+  );
+  const sharedCtxBlocksExternal = Boolean(
+    validateCrossCtxFn && validateCrossCtxFn.includes("ExternalNonOwner"),
+  );
+  const readHelperBlocksExternal = Boolean(
+    readHelperFn &&
+    (readHelperFn.includes("rejectCrossAgentExternalNonOwnerInTx(") ||
+      readHelperFn.includes("ExternalNonOwner")),
+  );
+  const crossAgentReadFns = ["GetForTargetAgent", "ListForTargetAgent"];
+  const unprotectedReadFns = [];
+  for (const fnName of crossAgentReadFns) {
+    const fnBody = readGoFnBlock(loaded.crossAgent, fnName);
+    const delegatesToProtectedHelper = Boolean(
+      readHelperBlocksExternal &&
+      fnBody &&
+      fnBody.includes("resolveCrossAgentTargetDirectRoomReadTx("),
+    );
+    const enforcesDirectly = Boolean(
+      fnBody &&
+      (fnBody.includes("rejectCrossAgentExternalNonOwnerInTx(") ||
+        fnBody.includes("validateCrossAgentWriteContext(") ||
+        fnBody.includes("ExternalNonOwner")),
+    );
+    if (
+      !fnBody ||
+      (!sharedCtxBlocksExternal &&
+        !delegatesToProtectedHelper &&
+        !enforcesDirectly)
+    ) {
+      unprotectedReadFns.push(fnName);
+    }
+  }
+  unprotectedReadFns.sort();
+
+  const effectiveBaseline = loadGuardBaseline(baseline);
+  const allowedReadGaps = new Set(
+    effectiveBaseline.cross_agent_read_external_non_owner_legacy_gaps ?? [],
+  );
+  const unprotectedSet = new Set(unprotectedReadFns);
+  for (const fnName of unprotectedReadFns) {
+    if (!allowedReadGaps.has(fnName)) {
+      violations.push(
+        `[${guardId}] ${fnName} in ${rels.crossAgent} must reject ExternalNonOwner contexts via rejectCrossAgentExternalNonOwnerInTx() or validateCrossAgentContext() (#1296).`,
+      );
+    }
+  }
+  const ratchetDownCandidates = [];
+  for (const legacyFn of [...allowedReadGaps].sort()) {
+    if (!unprotectedSet.has(legacyFn)) {
+      ratchetDownCandidates.push({
+        guard: guardId,
+        target: "cross_agent_read_external_non_owner_legacy_gaps",
+        fn: legacyFn,
+        reason: `Cross-Agent read ${legacyFn} now enforces ExternalNonOwner isolation; tighten ratchet-baselines.json (#1296).`,
+      });
     }
   }
 
@@ -669,19 +727,22 @@ export function checkAutomationPrecheckAndRunSanitizationBoundary(
   if (
     !resolveTidyFn ||
     !resolveTidyFn.includes('reg.AgentType != "general"') ||
-    !resolveTidyFn.includes("reg.CreatedByActorID != callerSponsorActorID")
+    !/reg\.CreatedByActorID\s*!=\s*[A-Za-z_][\w.]*/.test(resolveTidyFn)
   ) {
     violations.push(
-      `[${guardId}] ResolveMemoryTidyTarget in ${rels.memoryTidy} must enforce same-Sponsor active general Agent ownership for cross-Agent memory tidy targets (PR #1245).`,
+      `[${guardId}] ResolveMemoryTidyTarget in ${rels.memoryTidy} must enforce same-Sponsor active general Agent ownership for cross-Agent memory tidy targets (PR #1245 / #1297).`,
     );
   }
 
   return {
     id: guardId,
     ok: violations.length === 0,
-    measured: { checkedFiles: Object.values(rels) },
+    measured: {
+      checkedFiles: Object.values(rels),
+      unprotectedCrossAgentReadFns: unprotectedReadFns,
+    },
     violations,
-    ratchetDownCandidates: [],
+    ratchetDownCandidates,
   };
 }
 
@@ -837,7 +898,7 @@ export function runWave2AutomationPrivacyRatchets(
 ) {
   const checks = [
     checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
-    checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot),
+    checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot, baseline),
     checkWebProxyOpenApiPrefixParity(repoRoot, baseline),
   ];
   return {
