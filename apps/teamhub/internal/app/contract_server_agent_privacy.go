@@ -111,7 +111,12 @@ func (a *App) getAgentPrivacyStatus(c *gin.Context) {
 			if rawPending, ok := airlock["pending_decisions"].([]any); ok {
 				pendingCount = len(rawPending)
 			}
-			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock)
+			if syncErr := a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock); syncErr != nil {
+				c.Header("X-Airlock-Daemon-Synced", "false")
+				if a.logger != nil {
+					a.logger.Warn("agent_privacy.daemon_reconcile_failed", "computer_id", computer.ComputerID, "error", syncErr)
+				}
+			}
 		}
 	}
 

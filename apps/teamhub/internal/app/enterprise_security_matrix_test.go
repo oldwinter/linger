@@ -598,13 +598,15 @@ func TestEnterpriseOrgPolicyLockHTTPEnforcementAndDaemonReconcile(t *testing.T) 
 		ComputerID: "comp_member_1",
 		Owner:      agentruntimestate.LocalComputerOwner{TenantID: h.tenantID, OwnerActorID: memberActorID},
 	}
-	h.app.reconcileDaemonAirlockConfig(context.Background(), comp, localailab.PrivacyRouterConfig{
+	if err := h.app.reconcileDaemonAirlockConfig(context.Background(), comp, localailab.PrivacyRouterConfig{
 		Policy:   localailab.PrivacyPolicyState{Mode: "standard"},
 		Glossary: []localailab.GlossaryEntry{{Term: "MyAlias", Category: "CUSTOM"}},
 	}, map[string]any{
 		"policy":   map[string]any{"mode": "standard", "block_categories": []string{}},
 		"glossary": []any{},
-	})
+	}); err != nil {
+		t.Fatalf("reconcileDaemonAirlockConfig: %v", err)
+	}
 
 	daemonMu.Lock()
 	defer daemonMu.Unlock()
