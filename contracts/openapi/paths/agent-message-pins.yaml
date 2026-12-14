@@ -1,0 +1,101 @@
+list:
+  post:
+    tags: [Agent Business API]
+    operationId: listAgentMessagePins
+    summary: List pinned messages in a Room, newest pin first.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinsListRequest"
+    responses:
+      "200":
+        description: Pinned messages in the Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinsListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+pin:
+  post:
+    tags: [Agent Business API]
+    operationId: pinAgentMessage
+    summary: Pin one conversation message to the Room's Pinned list (idempotent).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinMutationRequest"
+    responses:
+      "200":
+        description: Message pinned to the Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinMutationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+unpin:
+  post:
+    tags: [Agent Business API]
+    operationId: unpinAgentMessage
+    summary: Unpin one conversation message from the Room's Pinned list (idempotent).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinMutationRequest"
+    responses:
+      "200":
+        description: Message removed from the Room's Pinned list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-message-pins.yaml#/components/schemas/AgentMessagePinMutationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

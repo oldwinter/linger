@@ -462,6 +462,78 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "sidebar_organization_pin",
     });
 
+    // Needs You inbox, Room lifecycle, and Message pinning ship with full CLI parity.
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/inbox/needs-you"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["inbox", "list"],
+      server_action: "inbox_needs_you_list",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/inbox/needs-you/snooze"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["inbox", "snooze"],
+      server_action: "inbox_needs_you_snooze",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/inbox/needs-you/unsnooze"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["inbox", "unsnooze"],
+      server_action: "inbox_needs_you_unsnooze",
+    });
+    expect(byKey.get("GET /v0/rooms/{roomId}")).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["room", "get"],
+      server_action: "room_get",
+    });
+    expect(byKey.get("PATCH /v0/rooms/{roomId}")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["room", "update"],
+      server_action: "room_update",
+    });
+    expect(byKey.get("PUT /v0/rooms/{roomId}/archive")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["room", "archive"],
+      server_action: "room_archive_update",
+    });
+    expect(byKey.get("DELETE /v0/rooms/{roomId}")).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["room", "delete"],
+      server_action: "room_delete",
+    });
+    expect(byKey.get("GET /v0/rooms/{roomId}/pins")).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["message", "pins"],
+      server_action: "message_pins_list",
+    });
+    expect(
+      byKey.get("PUT /v0/rooms/{roomId}/messages/{messageId}/pin"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["message", "pin"],
+      server_action: "message_pin_add",
+    });
+    expect(
+      byKey.get("DELETE /v0/rooms/{roomId}/messages/{messageId}/pin"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["message", "unpin"],
+      server_action: "message_pin_remove",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

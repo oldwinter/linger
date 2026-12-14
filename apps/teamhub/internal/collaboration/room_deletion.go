@@ -17,6 +17,79 @@ import (
 // ErrRoomIsWorkRoom reports a Room a Work Item manages.
 var ErrRoomIsWorkRoom = errors.New("room is managed by a Work Item")
 
+// PreflightDeleteRoom verifies without mutating state that accountID owns
+// roomID inside tenantID and that roomID satisfies every structural deletion
+// precondition (not deleting, not a Thread, not a Work Room, not an active
+// Direct/Channel Room, and no pending room_creation card decisions).
+func (s *Service) PreflightDeleteRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	room, err := s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
+		ID: roomID, AccountID: textValue(accountID),
+	})
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if room.TenantID != tenantID || room.DeletionStartedAt.Valid {
+		return httpapi.Room{}, pgx.ErrNoRows
+	}
+	if thread, err := s.queries.IsThreadRoom(ctx, roomID); err != nil {
+		return httpapi.Room{}, err
+	} else if thread {
+		return httpapi.Room{}, ErrThreadImmutable
+	}
+	authority, err := s.queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
+		ID: roomID, AccountID: textValue(accountID),
+	})
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if authority.Role != string(httpapi.Owner) {
+		return httpapi.Room{}, ErrRoomOwnerRequired
+	}
+	if room.SideChatKind != "btw" {
+		direct, err := s.queries.IsDirectRoom(ctx, roomID)
+		if err != nil {
+			return httpapi.Room{}, err
+		}
+		channel := false
+		if !direct {
+			channel, err = s.queries.IsChannelRoom(ctx, roomID)
+			if err != nil {
+				return httpapi.Room{}, err
+			}
+		}
+		if direct || channel {
+			peerNotRevoked, peerErr := s.queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
+			if peerErr != nil {
+				return httpapi.Room{}, peerErr
+			}
+			if peerNotRevoked {
+				return httpapi.Room{}, ErrDirectRoomImmutable
+			}
+		}
+	}
+	if managed, err := s.queries.HasWorkRoomLink(ctx, roomID); err != nil {
+		return httpapi.Room{}, err
+	} else if managed {
+		return httpapi.Room{}, ErrRoomIsWorkRoom
+	}
+	roomMembers, err := s.queries.ListRoomMembersForDeletion(ctx, roomID)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	for _, candidate := range roomMembers {
+		hasPendingDecision, pendingErr := s.queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
+			RoomID: roomID, ActorID: candidate.ActorID,
+		})
+		if pendingErr != nil {
+			return httpapi.Room{}, pendingErr
+		}
+		if hasPendingDecision {
+			return httpapi.Room{}, ErrPendingCardDecision
+		}
+	}
+	return s.GetRoom(ctx, accountID, roomID)
+}
+
 // DeleteRoom deletes a Room for its owner in its own transaction. A Room
 // already deleted is not found.
 func (s *Service) DeleteRoom(ctx context.Context, accountID, roomID string) error {

@@ -1,0 +1,112 @@
+needsYou:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentNeedsYouInbox
+    summary: Read the Sponsor's Needs You inbox snapshot (pending decisions, waiting Work Items, blocked terminals, and due tracking items).
+    description: >-
+      Resolves tenant and account strictly from the authenticated Sponsor.
+      Pending decisions are read-only for Agents and must be decided by the
+      Human in the UI.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: include_snoozed
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+    responses:
+      "200":
+        description: Sanitized Needs You inbox snapshot for the Sponsor.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-inbox.yaml#/components/schemas/AgentNeedsYouInboxResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+snooze:
+  post:
+    tags: [Agent Business API]
+    operationId: snoozeAgentNeedsYouInboxItem
+    summary: Snooze one authorized Needs You inbox item until a future UTC timestamp.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-inbox.yaml#/components/schemas/AgentNeedsYouInboxSnoozeRequest"
+    responses:
+      "200":
+        description: Updated snooze state for the inbox item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-inbox.yaml#/components/schemas/AgentNeedsYouInboxSnoozeResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+unsnooze:
+  post:
+    tags: [Agent Business API]
+    operationId: unsnoozeAgentNeedsYouInboxItem
+    summary: Clear the snooze deadline on one authorized Needs You inbox item immediately.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-inbox.yaml#/components/schemas/AgentNeedsYouInboxUnsnoozeRequest"
+    responses:
+      "200":
+        description: Cleared snooze state for the inbox item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-inbox.yaml#/components/schemas/AgentNeedsYouInboxSnoozeResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

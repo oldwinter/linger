@@ -172,6 +172,16 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/sidebar/sort", nil, a.setAgentSidebarSort),
 		route(http.MethodPost, "/api/agent/v1/sidebar/collapse", nil, a.setAgentSidebarCollapse),
 		route(http.MethodPost, "/api/agent/v1/sidebar/pin", nil, a.setAgentSidebarPin),
+		route(http.MethodGet, "/api/agent/v1/inbox/needs-you", teamhubagentapi.GetAgentNeedsYouInboxParams{}, a.getAgentNeedsYouInbox),
+		route(http.MethodPost, "/api/agent/v1/inbox/needs-you/snooze", nil, a.snoozeAgentNeedsYouInboxItem),
+		route(http.MethodPost, "/api/agent/v1/inbox/needs-you/unsnooze", nil, a.unsnoozeAgentNeedsYouInboxItem),
+		route(http.MethodPost, "/api/agent/v1/rooms/get", nil, a.getAgentRoom),
+		route(http.MethodPost, "/api/agent/v1/rooms/update", nil, a.updateAgentRoom),
+		route(http.MethodPost, "/api/agent/v1/rooms/archive", nil, a.updateAgentRoomArchive),
+		route(http.MethodPost, "/api/agent/v1/rooms/delete", nil, a.deleteAgentRoom),
+		route(http.MethodPost, "/api/agent/v1/messages/pins/list", nil, a.listAgentMessagePins),
+		route(http.MethodPost, "/api/agent/v1/messages/pin", nil, a.pinAgentMessage),
+		route(http.MethodPost, "/api/agent/v1/messages/unpin", nil, a.unpinAgentMessage),
 	}
 }
 

@@ -1106,6 +1106,72 @@ func (e AgentModelsSwitchScope) Valid() bool {
 	}
 }
 
+// Defines values for AgentNeedsYouInboxItemKind.
+const (
+	AgentNeedsYouInboxItemKindDecision      AgentNeedsYouInboxItemKind = "decision"
+	AgentNeedsYouInboxItemKindHerdrTerminal AgentNeedsYouInboxItemKind = "herdr_terminal"
+	AgentNeedsYouInboxItemKindTrackingItem  AgentNeedsYouInboxItemKind = "tracking_item"
+	AgentNeedsYouInboxItemKindWorkItem      AgentNeedsYouInboxItemKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the AgentNeedsYouInboxItemKind enum.
+func (e AgentNeedsYouInboxItemKind) Valid() bool {
+	switch e {
+	case AgentNeedsYouInboxItemKindDecision:
+		return true
+	case AgentNeedsYouInboxItemKindHerdrTerminal:
+		return true
+	case AgentNeedsYouInboxItemKindTrackingItem:
+		return true
+	case AgentNeedsYouInboxItemKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentNeedsYouInboxRoomKind.
+const (
+	AgentNeedsYouInboxRoomKindDirect AgentNeedsYouInboxRoomKind = "direct"
+	AgentNeedsYouInboxRoomKindRoom   AgentNeedsYouInboxRoomKind = "room"
+	AgentNeedsYouInboxRoomKindThread AgentNeedsYouInboxRoomKind = "thread"
+)
+
+// Valid indicates whether the value is a known member of the AgentNeedsYouInboxRoomKind enum.
+func (e AgentNeedsYouInboxRoomKind) Valid() bool {
+	switch e {
+	case AgentNeedsYouInboxRoomKindDirect:
+		return true
+	case AgentNeedsYouInboxRoomKindRoom:
+		return true
+	case AgentNeedsYouInboxRoomKindThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentNeedsYouInboxTrackingItemKind.
+const (
+	AgentNeedsYouInboxTrackingItemKindMeeting  AgentNeedsYouInboxTrackingItemKind = "meeting"
+	AgentNeedsYouInboxTrackingItemKindQuestion AgentNeedsYouInboxTrackingItemKind = "question"
+	AgentNeedsYouInboxTrackingItemKindTodo     AgentNeedsYouInboxTrackingItemKind = "todo"
+)
+
+// Valid indicates whether the value is a known member of the AgentNeedsYouInboxTrackingItemKind enum.
+func (e AgentNeedsYouInboxTrackingItemKind) Valid() bool {
+	switch e {
+	case AgentNeedsYouInboxTrackingItemKindMeeting:
+		return true
+	case AgentNeedsYouInboxTrackingItemKindQuestion:
+		return true
+	case AgentNeedsYouInboxTrackingItemKindTodo:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPackageAgentType.
 const (
 	AgentPackageAgentTypeAnotherMe AgentPackageAgentType = "anotherme"
@@ -1496,6 +1562,27 @@ func (e AgentReferenceMessageSegmentTargetType) Valid() bool {
 	case AgentReferenceMessageSegmentTargetTypeAgent:
 		return true
 	case AgentReferenceMessageSegmentTargetTypeUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoomKind.
+const (
+	AgentRoomKindDirect AgentRoomKind = "direct"
+	AgentRoomKindRoom   AgentRoomKind = "room"
+	AgentRoomKindThread AgentRoomKind = "thread"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoomKind enum.
+func (e AgentRoomKind) Valid() bool {
+	switch e {
+	case AgentRoomKindDirect:
+		return true
+	case AgentRoomKindRoom:
+		return true
+	case AgentRoomKindThread:
 		return true
 	default:
 		return false
@@ -5909,6 +5996,56 @@ type AgentMessageDocumentResource struct {
 // AgentMessageDocumentResourceStatus defines model for AgentMessageDocumentResource.Status.
 type AgentMessageDocumentResourceStatus string
 
+// AgentMessagePinAuthor defines model for AgentMessagePinAuthor.
+type AgentMessagePinAuthor struct {
+	DisplayName string `json:"display_name"`
+	Id          string `json:"id"`
+	Kind        string `json:"kind"`
+}
+
+// AgentMessagePinItem defines model for AgentMessagePinItem.
+type AgentMessagePinItem struct {
+	Author AgentMessagePinAuthor `json:"author"`
+	Body   string                `json:"body"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt   Timestamp `json:"created_at"`
+	MessageId   string    `json:"message_id"`
+	MessageKind *string   `json:"message_kind,omitempty"`
+
+	// PinnedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PinnedAt         Timestamp `json:"pinned_at"`
+	PinnedByActorId  string    `json:"pinned_by_actor_id"`
+	ReplyToMessageId *string   `json:"reply_to_message_id,omitempty"`
+	RoomId           string    `json:"room_id"`
+	RoomSeq          int64     `json:"room_seq"`
+}
+
+// AgentMessagePinMutationRequest defines model for AgentMessagePinMutationRequest.
+type AgentMessagePinMutationRequest struct {
+	MessageId   string  `json:"message_id"`
+	OperationId *string `json:"operation_id,omitempty"`
+	RoomId      *string `json:"room_id,omitempty"`
+}
+
+// AgentMessagePinMutationResponse defines model for AgentMessagePinMutationResponse.
+type AgentMessagePinMutationResponse struct {
+	MessageId string `json:"message_id"`
+	Pinned    bool   `json:"pinned"`
+	RoomId    string `json:"room_id"`
+}
+
+// AgentMessagePinsListRequest defines model for AgentMessagePinsListRequest.
+type AgentMessagePinsListRequest struct {
+	RoomId *string `json:"room_id,omitempty"`
+}
+
+// AgentMessagePinsListResponse defines model for AgentMessagePinsListResponse.
+type AgentMessagePinsListResponse struct {
+	Items  []AgentMessagePinItem `json:"items"`
+	RoomId string                `json:"room_id"`
+}
+
 // AgentMessageReadRequest defines model for AgentMessageReadRequest.
 type AgentMessageReadRequest struct {
 	Cursor      *string   `json:"cursor,omitempty"`
@@ -6268,6 +6405,181 @@ type AgentModelsSwitchRequest struct {
 
 // AgentModelsSwitchScope defines model for AgentModelsSwitchScope.
 type AgentModelsSwitchScope string
+
+// AgentNeedsYouInboxCounts defines model for AgentNeedsYouInboxCounts.
+type AgentNeedsYouInboxCounts struct {
+	// NeedsYou Unsnoozed pending decisions, blocked herdr-core terminals, and due tracking items.
+	NeedsYou int `json:"needs_you"`
+
+	// Snoozed Total currently snoozed inbox items across all categories.
+	Snoozed int `json:"snoozed"`
+
+	// Waiting Unsnoozed waiting Work Items and waiting-for-approval Tasks.
+	Waiting int `json:"waiting"`
+}
+
+// AgentNeedsYouInboxDecisionItem Read-only summary of one pending Typed Card decision awaiting Human action. Agents cannot approve or deny decisions.
+type AgentNeedsYouInboxDecisionItem struct {
+	AlterEgoTaskId *string `json:"alter_ego_task_id,omitempty"`
+	CardKind       string  `json:"card_kind"`
+	CardStatus     string  `json:"card_status"`
+	CardTitle      string  `json:"card_title"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt   Timestamp `json:"created_at"`
+	DeciderName *string   `json:"decider_name,omitempty"`
+	DecisionId  string    `json:"decision_id"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt     *Timestamp `json:"expires_at,omitempty"`
+	MessageId     string     `json:"message_id"`
+	ParentRoomId  *string    `json:"parent_room_id,omitempty"`
+	RequesterName *string    `json:"requester_name,omitempty"`
+	RoomId        string     `json:"room_id"`
+
+	// RoomKind Room kind holding an inbox decision or task.
+	RoomKind                  AgentNeedsYouInboxRoomKind `json:"room_kind"`
+	RoomMemberDecisionAllowed bool                       `json:"room_member_decision_allowed"`
+	RoomName                  string                     `json:"room_name"`
+	Snoozed                   bool                       `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+}
+
+// AgentNeedsYouInboxHerdrTerminalItem Sanitized projection of one blocked herdr-core terminal alert on a Sponsor-owned Local Computer. Local host filesystem paths are redacted.
+type AgentNeedsYouInboxHerdrTerminalItem struct {
+	Address        string  `json:"address"`
+	App            *string `json:"app,omitempty"`
+	BlockKind      *string `json:"block_kind,omitempty"`
+	BlockReason    *string `json:"block_reason,omitempty"`
+	ComputerId     string  `json:"computer_id"`
+	ComputerName   string  `json:"computer_name"`
+	ComputerOnline bool    `json:"computer_online"`
+	Cwd            *string `json:"cwd,omitempty"`
+	Id             string  `json:"id"`
+	Machine        *string `json:"machine,omitempty"`
+	Name           *string `json:"name,omitempty"`
+	RoomId         *string `json:"room_id,omitempty"`
+	RoomName       *string `json:"room_name,omitempty"`
+	Snoozed        bool    `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	StatusMs     int64      `json:"status_ms"`
+	Tail         *string    `json:"tail,omitempty"`
+	Title        *string    `json:"title,omitempty"`
+	Turn         int64      `json:"turn"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt  Timestamp `json:"updated_at"`
+	WorkItemId *string   `json:"work_item_id,omitempty"`
+}
+
+// AgentNeedsYouInboxItemKind Item category inside the Sponsor's Needs You inbox.
+type AgentNeedsYouInboxItemKind string
+
+// AgentNeedsYouInboxResponse Sanitized Needs You inbox snapshot for the calling Agent's Sponsor.
+type AgentNeedsYouInboxResponse struct {
+	Counts                AgentNeedsYouInboxCounts         `json:"counts"`
+	Decisions             []AgentNeedsYouInboxDecisionItem `json:"decisions"`
+	DecisionsReadOnlyNote string                           `json:"decisions_read_only_note"`
+	DueTrackingItems      []AgentNeedsYouInboxTrackingItem `json:"due_tracking_items"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt      Timestamp                             `json:"generated_at"`
+	HerdrTerminals   []AgentNeedsYouInboxHerdrTerminalItem `json:"herdr_terminals"`
+	WaitingWorkItems []AgentNeedsYouInboxWorkItemEntry     `json:"waiting_work_items"`
+}
+
+// AgentNeedsYouInboxRoomKind Room kind holding an inbox decision or task.
+type AgentNeedsYouInboxRoomKind string
+
+// AgentNeedsYouInboxSnoozeRequest defines model for AgentNeedsYouInboxSnoozeRequest.
+type AgentNeedsYouInboxSnoozeRequest struct {
+	ItemId string `json:"item_id"`
+
+	// ItemKind Item category inside the Sponsor's Needs You inbox.
+	ItemKind    AgentNeedsYouInboxItemKind `json:"item_kind"`
+	OperationId *string                    `json:"operation_id,omitempty"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil Timestamp `json:"snoozed_until"`
+}
+
+// AgentNeedsYouInboxSnoozeResponse defines model for AgentNeedsYouInboxSnoozeResponse.
+type AgentNeedsYouInboxSnoozeResponse struct {
+	ItemId string `json:"item_id"`
+
+	// ItemKind Item category inside the Sponsor's Needs You inbox.
+	ItemKind AgentNeedsYouInboxItemKind `json:"item_kind"`
+	Snoozed  bool                       `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+}
+
+// AgentNeedsYouInboxTrackingItem Overdue or due-soon open Tracking Item owned by the Sponsor.
+type AgentNeedsYouInboxTrackingItem struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt   Timestamp `json:"due_at"`
+	DueText *string   `json:"due_text,omitempty"`
+	Id      string    `json:"id"`
+
+	// Kind Tracking Item category surfaced in the Needs You inbox.
+	Kind    AgentNeedsYouInboxTrackingItemKind `json:"kind"`
+	Overdue bool                               `json:"overdue"`
+	Snoozed bool                               `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	SourceRef    string     `json:"source_ref"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentNeedsYouInboxTrackingItemKind Tracking Item category surfaced in the Needs You inbox.
+type AgentNeedsYouInboxTrackingItemKind string
+
+// AgentNeedsYouInboxUnsnoozeRequest defines model for AgentNeedsYouInboxUnsnoozeRequest.
+type AgentNeedsYouInboxUnsnoozeRequest struct {
+	ItemId string `json:"item_id"`
+
+	// ItemKind Item category inside the Sponsor's Needs You inbox.
+	ItemKind    AgentNeedsYouInboxItemKind `json:"item_kind"`
+	OperationId *string                    `json:"operation_id,omitempty"`
+}
+
+// AgentNeedsYouInboxWorkItemEntry Compact projection of one waiting Work Item or waiting-for-approval Task.
+type AgentNeedsYouInboxWorkItemEntry struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt          Timestamp `json:"created_at"`
+	Kind               string    `json:"kind"`
+	NeedsApproval      bool      `json:"needs_approval"`
+	Number             int64     `json:"number"`
+	OriginRoomId       *string   `json:"origin_room_id,omitempty"`
+	OriginRoomName     *string   `json:"origin_room_name,omitempty"`
+	PendingDecisionIds []string  `json:"pending_decision_ids"`
+	Priority           string    `json:"priority"`
+	Snoozed            bool      `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	State        string     `json:"state"`
+	TaskStatus   *string    `json:"task_status,omitempty"`
+	Title        string     `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt  Timestamp `json:"updated_at"`
+	WaitReason *string   `json:"wait_reason,omitempty"`
+	WorkItemId string    `json:"work_item_id"`
+}
 
 // AgentPackageAgentType defines model for AgentPackageAgentType.
 type AgentPackageAgentType string
@@ -6915,6 +7227,20 @@ type AgentReplaceDocumentBlocksSemanticOperation struct {
 	StableBlockIds []Id                     `json:"stable_block_ids"`
 }
 
+// AgentRoomActorSummary defines model for AgentRoomActorSummary.
+type AgentRoomActorSummary struct {
+	DisplayName string `json:"display_name"`
+	Id          string `json:"id"`
+	Kind        string `json:"kind"`
+}
+
+// AgentRoomArchiveRequest defines model for AgentRoomArchiveRequest.
+type AgentRoomArchiveRequest struct {
+	Archived    bool    `json:"archived"`
+	OperationId *string `json:"operation_id,omitempty"`
+	RoomId      *string `json:"room_id,omitempty"`
+}
+
 // AgentRoomCreationApprovalRequest Room caller input, separately frozen effective payload, Manifest attestation, and infrastructure-owned active Run provenance.
 type AgentRoomCreationApprovalRequest struct {
 	// CallerInput Exact model-visible input submitted to create_room before normalization.
@@ -6978,6 +7304,50 @@ type AgentRoomCreationSkippedArtifact struct {
 	Reason string `json:"reason"`
 }
 
+// AgentRoomDeleteRequest defines model for AgentRoomDeleteRequest.
+type AgentRoomDeleteRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Rationale   *string `json:"rationale,omitempty"`
+	RoomId      string  `json:"room_id"`
+}
+
+// AgentRoomDetail Sanitized Room detail projection scoped strictly to the Sponsor's active Tenant.
+type AgentRoomDetail struct {
+	Archived bool `json:"archived"`
+
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+	Channel    *string    `json:"channel,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt          Timestamp              `json:"created_at"`
+	CreatedBy          *AgentRoomActorSummary `json:"created_by,omitempty"`
+	Description        *string                `json:"description,omitempty"`
+	DirectPeer         *AgentRoomActorSummary `json:"direct_peer,omitempty"`
+	DirectPeerActive   *bool                  `json:"direct_peer_active,omitempty"`
+	DirectPeerArchived *bool                  `json:"direct_peer_archived,omitempty"`
+	Id                 string                 `json:"id"`
+
+	// Kind Room subtype.
+	Kind             AgentRoomKind `json:"kind"`
+	Name             string        `json:"name"`
+	ParentRoomId     *string       `json:"parent_room_id,omitempty"`
+	Participation    *string       `json:"participation,omitempty"`
+	RootMessageId    *string       `json:"root_message_id,omitempty"`
+	SideChatKind     *string       `json:"side_chat_kind,omitempty"`
+	SideChatOfRoomId *string       `json:"side_chat_of_room_id,omitempty"`
+	SnapshotRoomSeq  *int64        `json:"snapshot_room_seq,omitempty"`
+	TenantId         string        `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentRoomGetRequest defines model for AgentRoomGetRequest.
+type AgentRoomGetRequest struct {
+	RoomId *string `json:"room_id,omitempty"`
+}
+
 // AgentRoomHandoffRequest The Room to hand the Human's request to and the instruction the AnotherMe's Context there carries out. The caller, its direct chat and its Human are derived by TeamHub, never accepted from the caller.
 type AgentRoomHandoffRequest struct {
 	// HandoffId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -7011,6 +7381,9 @@ type AgentRoomHandoffResponse struct {
 	Reason *string `json:"reason,omitempty"`
 }
 
+// AgentRoomKind Room subtype.
+type AgentRoomKind string
+
 // AgentRoomMembersRequest defines model for AgentRoomMembersRequest.
 type AgentRoomMembersRequest struct {
 	InboxId string `json:"inbox_id"`
@@ -7024,6 +7397,14 @@ type AgentRoomMembersResponse struct {
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId Id `json:"room_id"`
+}
+
+// AgentRoomUpdateRequest defines model for AgentRoomUpdateRequest.
+type AgentRoomUpdateRequest struct {
+	Description *string `json:"description,omitempty"`
+	Name        *string `json:"name,omitempty"`
+	OperationId *string `json:"operation_id,omitempty"`
+	RoomId      *string `json:"room_id,omitempty"`
 }
 
 // AgentRoutine A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app.
@@ -10424,6 +10805,12 @@ type PublicDownloadAgentCLIFileParams struct {
 // PublicDownloadAgentCLIFileParamsFormat defines parameters for PublicDownloadAgentCLIFile.
 type PublicDownloadAgentCLIFileParamsFormat string
 
+// GetAgentNeedsYouInboxParams defines parameters for GetAgentNeedsYouInbox.
+type GetAgentNeedsYouInboxParams struct {
+	IncludeSnoozed *bool `form:"include_snoozed,omitempty" json:"include_snoozed,omitempty"`
+	Limit          *int  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetAgentCliLookAroundConfigParams defines parameters for GetAgentCliLookAroundConfig.
 type GetAgentCliLookAroundConfigParams struct {
 	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
@@ -10616,6 +11003,12 @@ type LeaveAgentCliExternalThreadJSONRequestBody = AgentExternalThreadLeaveReques
 // ListAgentCliExternalThreadsJSONRequestBody defines body for ListAgentCliExternalThreads for application/json ContentType.
 type ListAgentCliExternalThreadsJSONRequestBody = AgentExternalConversationLinkListRequest
 
+// SnoozeAgentNeedsYouInboxItemJSONRequestBody defines body for SnoozeAgentNeedsYouInboxItem for application/json ContentType.
+type SnoozeAgentNeedsYouInboxItemJSONRequestBody = AgentNeedsYouInboxSnoozeRequest
+
+// UnsnoozeAgentNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeAgentNeedsYouInboxItem for application/json ContentType.
+type UnsnoozeAgentNeedsYouInboxItemJSONRequestBody = AgentNeedsYouInboxUnsnoozeRequest
+
 // ReadAgentKnowledgeJSONRequestBody defines body for ReadAgentKnowledge for application/json ContentType.
 type ReadAgentKnowledgeJSONRequestBody = AgentKnowledgeReadRequest
 
@@ -10637,11 +11030,20 @@ type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest
 // CommitAgentMessageMultipartRequestBody defines body for CommitAgentMessage for multipart/form-data ContentType.
 type CommitAgentMessageMultipartRequestBody = AgentMessageCommitMultipart
 
+// PinAgentMessageJSONRequestBody defines body for PinAgentMessage for application/json ContentType.
+type PinAgentMessageJSONRequestBody = AgentMessagePinMutationRequest
+
+// ListAgentMessagePinsJSONRequestBody defines body for ListAgentMessagePins for application/json ContentType.
+type ListAgentMessagePinsJSONRequestBody = AgentMessagePinsListRequest
+
 // ReadAgentHistoryMessagesJSONRequestBody defines body for ReadAgentHistoryMessages for application/json ContentType.
 type ReadAgentHistoryMessagesJSONRequestBody = AgentMessageReadRequest
 
 // SearchAgentHistoryMessagesJSONRequestBody defines body for SearchAgentHistoryMessages for application/json ContentType.
 type SearchAgentHistoryMessagesJSONRequestBody = AgentMessageSearchRequest
+
+// UnpinAgentMessageJSONRequestBody defines body for UnpinAgentMessage for application/json ContentType.
+type UnpinAgentMessageJSONRequestBody = AgentMessagePinMutationRequest
 
 // ListAgentByokModelsJSONRequestBody defines body for ListAgentByokModels for application/json ContentType.
 type ListAgentByokModelsJSONRequestBody = AgentModelsByokListRequest
@@ -10739,8 +11141,20 @@ type AddAgentRoomMemberJSONRequestBody = AgentAddRoomMemberRequest
 // GetAgentRoomMembersJSONRequestBody defines body for GetAgentRoomMembers for application/json ContentType.
 type GetAgentRoomMembersJSONRequestBody = AgentRoomMembersRequest
 
+// UpdateAgentRoomArchiveJSONRequestBody defines body for UpdateAgentRoomArchive for application/json ContentType.
+type UpdateAgentRoomArchiveJSONRequestBody = AgentRoomArchiveRequest
+
+// DeleteAgentRoomJSONRequestBody defines body for DeleteAgentRoom for application/json ContentType.
+type DeleteAgentRoomJSONRequestBody = AgentRoomDeleteRequest
+
+// GetAgentRoomJSONRequestBody defines body for GetAgentRoom for application/json ContentType.
+type GetAgentRoomJSONRequestBody = AgentRoomGetRequest
+
 // PostAgentRoomJuryVerdictJSONRequestBody defines body for PostAgentRoomJuryVerdict for application/json ContentType.
 type PostAgentRoomJuryVerdictJSONRequestBody = AgentPostRoomJuryVerdictRequest
+
+// UpdateAgentRoomJSONRequestBody defines body for UpdateAgentRoom for application/json ContentType.
+type UpdateAgentRoomJSONRequestBody = AgentRoomUpdateRequest
 
 // CreateAgentRoutineJSONRequestBody defines body for CreateAgentRoutine for application/json ContentType.
 type CreateAgentRoutineJSONRequestBody = AgentCreateRoutineRequest

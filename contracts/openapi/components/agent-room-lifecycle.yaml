@@ -1,0 +1,167 @@
+components:
+  schemas:
+    AgentRoomKind:
+      type: string
+      enum: [room, direct, thread]
+      x-enum-varnames:
+        - AgentRoomKindRoom
+        - AgentRoomKindDirect
+        - AgentRoomKindThread
+      description: Room subtype.
+
+    AgentRoomActorSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - display_name
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 32
+        display_name:
+          type: string
+          maxLength: 200
+
+    AgentRoomDetail:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized Room detail projection scoped strictly to the Sponsor's active
+        Tenant.
+      required:
+        - id
+        - tenant_id
+        - name
+        - kind
+        - archived
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 2000
+        kind:
+          $ref: "#/components/schemas/AgentRoomKind"
+        archived:
+          type: boolean
+        archived_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        parent_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        root_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        side_chat_of_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        side_chat_kind:
+          type: string
+          maxLength: 32
+        channel:
+          type: string
+          maxLength: 64
+        participation:
+          type: string
+          maxLength: 32
+        created_by:
+          $ref: "#/components/schemas/AgentRoomActorSummary"
+        direct_peer:
+          $ref: "#/components/schemas/AgentRoomActorSummary"
+        direct_peer_active:
+          type: boolean
+        direct_peer_archived:
+          type: boolean
+        snapshot_room_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentRoomGetRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentRoomUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 2000
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentRoomArchiveRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - archived
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        archived:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentRoomDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        rationale:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256

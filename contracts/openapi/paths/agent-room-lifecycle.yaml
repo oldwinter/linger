@@ -1,0 +1,141 @@
+get:
+  post:
+    tags: [Agent Business API]
+    operationId: getAgentRoom
+    summary: Read metadata, archive state, and subtype details of one Room in the Sponsor's Tenant.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomGetRequest"
+    responses:
+      "200":
+        description: Sanitized Room detail projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDetail"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+update:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentRoom
+    summary: Update a Room's name or description for its owner.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomUpdateRequest"
+    responses:
+      "200":
+        description: Updated Room detail projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDetail"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+archive:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentRoomArchive
+    summary: Archive or unarchive a Room for its owner.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomArchiveRequest"
+    responses:
+      "200":
+        description: Room detail with updated archive status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDetail"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+delete:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentRoom
+    summary: Request permanent Room deletion behind a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDeleteRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

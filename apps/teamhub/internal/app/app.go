@@ -228,6 +228,9 @@ type App struct {
 	documents                      *document.Service
 	collaboration                  *collaboration.Service
 	agentSidebar                   agentSidebarService
+	agentInbox                     agentInboxService
+	agentRoomLifecycle             agentRoomLifecycleService
+	agentMessagePins               agentMessagePinsService
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
@@ -649,6 +652,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		cliActions:             NewCliActionRegistry(),
 	}
 	application.registerW1ACliActionHandlers()
+	application.registerRoomCliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }

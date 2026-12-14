@@ -3366,6 +3366,72 @@ LEARN MORE
 {"command":["image-gen"],"description":"Start an image generation job, look up model prices, or check a job and save its result.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["provider","type","mode"],"properties":{"provider":{"enum":["fal","higgsfield","local"]},"type":{"enum":["image","video"]},"mode":{"enum":["generate","price","job"]},"model":{"type":"string","minLength":1},"parameters":{"type":"object","additionalProperties":true},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["field","path"],"properties":{"field":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}}}},"jobIds":{"type":"array","items":{"type":"string","minLength":1}},"output":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"cursor":{"type":"string","minLength":1},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"anyOf":[{"anyOf":[{"type":"object","additionalProperties":false,"required":["account","models","hasMore","pricingStatus"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["modelId","outputType"],"properties":{"modelId":{"type":"string","minLength":1},"name":{"type":"string"},"outputType":{"enum":["image","video"]},"description":{"type":"string"},"price":{"type":"object","additionalProperties":false,"required":["unitPrice"],"properties":{"unitPrice":{"type":"number","minimum":0},"unit":{"type":"string"},"currency":{"type":"string"}}},"inputs":{"type":"array","items":{"type":"object","additionalProperties":true}},"outputs":{"type":"array","items":{"type":"object","additionalProperties":true}},"parameters":{"type":"array","items":{"type":"object","additionalProperties":true}},"medias":{"type":"array","items":{"type":"object","additionalProperties":true}},"aspectRatios":{"type":"array","items":{}},"durations":{"type":"array","items":{}},"durationRange":{"type":"object","additionalProperties":true},"supportsUnlimited":{"type":"boolean"},"docsUrl":{"type":"string"}}}},"hasMore":{"type":"boolean"},"nextCursor":{"type":"string","minLength":1},"pricingStatus":{"enum":["available","partial","unavailable"]},"warning":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","requestId","model","status"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"requestId":{"type":"string","minLength":1},"model":{"type":"string","minLength":1},"status":{"enum":["queued","running","completed","failed"]},"queuePosition":{"type":"integer","minimum":0},"error":{"type":"string"},"outputs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string","minLength":1},"contentType":{"type":"string"},"fileName":{"type":"string"},"sizeBytes":{"type":"integer"}}}},"result":{"type":"object","additionalProperties":true},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"},"warning":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","jobs"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"jobs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["jobId","status"],"properties":{"jobId":{"type":"string","minLength":1},"type":{"type":"string"},"model":{"type":"string"},"status":{"enum":["queued","running","completed","failed"]},"error":{"type":"string"},"url":{"type":"string"},"thumbnailUrl":{"type":"string"}}}},"rejected":{"type":"object","additionalProperties":false,"required":[],"properties":{"error":{"type":"string"},"reason":{"type":"string"},"recoveryTool":{"type":"string"}}},"unlimitedChoice":{},"inputs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","mediaId"],"properties":{"source":{"type":"string","minLength":1},"mediaId":{"type":"string","minLength":1}}}},"adjustments":{"type":"object","additionalProperties":true},"warning":{"type":"string"},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","requestId","model","status"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"requestId":{"type":"string","minLength":1},"modality":{"enum":["image","video"]},"model":{"type":"string","minLength":1},"status":{"enum":["queued","running","completed","failed"]},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"fps":{"type":"integer","minimum":1},"durationSeconds":{"type":"integer","minimum":1},"numFrames":{"type":"integer","minimum":1},"steps":{"type":"integer","minimum":1},"seed":{"type":"integer","minimum":0},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"contentType":{"type":"string"},"artifactPath":{"type":"string"},"arbiterStrategy":{"enum":["coexist","soft_yield","exclusive_lease"]},"yieldedModels":{"type":"array","items":{"type":"string"}},"yieldReason":{"type":"string"},"durationMs":{"type":"integer","minimum":0},"error":{"type":"string"},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"},"warning":{"type":"string"}}}]},{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":false,"required":["action","confirmation"],"properties":{"action":{"const":"confirmation_requested"},"confirmation":{"type":"object","additionalProperties":false,"required":["status","interactionId","messageId","roomId"],"properties":{"status":{"const":"pending"},"interactionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1},"roomId":{"type":"string","minLength":1}}}}}}}]},"cli":{"usage":["teamhub image-gen --provider <provider> --model <model-id> (--prompt <text> | --prompt-file <path|->) [flags]","teamhub image-gen --provider <provider> --price [--model <model-id>] [flags]","teamhub image-gen --provider <provider> --model <model-id> --job <job-id> [flags]"],"arguments":[],"options":{"--provider":{"description":"fal, higgsfield, or local; required."},"--model":{"description":"Provider model ID; required for fal/higgsfield generation and job lookup (local defaults to flux2-klein-4b)."},"--prompt":{"description":"What to generate; required for generation."},"--prompt-file":{"description":"Read the UTF-8 generation prompt from a file or - for stdin; exclusive with --prompt."},"--price":{"description":"Read model prices without starting a job; --model selects one model and its parameters.","boolean":true},"--job":{"description":"Check an existing job once without submitting again; repeatable for Higgsfield.","repeatable":true},"--set":{"description":"Model parameter as field=value; repeatable. JSON values keep their types.","repeatable":true},"--params-file":{"description":"Read a JSON object of model parameters from a file or - for stdin; preserves nested JSON types."},"--file":{"description":"Reference input as field=local-path; repeatable. Use a fal input field, a Higgsfield media role, or image=<path> for local editing.","repeatable":true},"--output":{"description":"Where finished results are saved: one to a new file, several to a new directory. Saved by the --job check that finds the job finished; never overwrites."},"--limit":{"description":"Price-list page size, 1-100, default 20."},"--cursor":{"description":"Continue the previous price-list page with the same provider and account."},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Generation with fal or Higgsfield spends the selected connected account's balance. --provider local runs zero-cost on-demand mflux generation on the user's Local Computer (unitPrice: 0, no fal/Higgsfield account or paid approval card required; defaults to flux2-klein-4b when --model is omitted).","Cloud providers return as soon as they accept the job; run the returned nextCommand later to save to --output. --provider local completes synchronously and writes --output right away when finished.","--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.","A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "inbox list": {
+    "help": "exit 0
+teamhub inbox list [--include-snoozed] [--limit <n>] [flags]
+Read your Sponsor's Needs You inbox: pending decisions (read-only), waiting Work Items, blocked herdr terminals, and due tracking items.
+
+Options:
+  --include-snoozed  Include currently snoozed inbox items.
+  --limit <value>  Maximum items returned per category (1-200, default 100).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Pending decisions are strictly read-only for Agents and must be approved or denied by the Human in the UI.
+Local host filesystem paths in blocked terminal details are redacted server-side.
+Examples:
+teamhub inbox list --json
+teamhub inbox list --include-snoozed --limit 50 --json
+",
+    "schema": "exit 0
+{"command":["inbox","list"],"description":"Read your Sponsor's Needs You inbox: pending decisions (read-only), waiting Work Items, blocked herdr terminals, and due tracking items.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"include_snoozed":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200}}},"output_schema":{"type":"object","additionalProperties":false,"required":["generated_at","counts","decisions","waiting_work_items","herdr_terminals","due_tracking_items","decisions_read_only_note"],"properties":{"generated_at":{"type":"string","format":"date-time"},"counts":{"type":"object","additionalProperties":false,"required":["needs_you","waiting","snoozed"],"properties":{"needs_you":{"type":"integer","minimum":0},"waiting":{"type":"integer","minimum":0},"snoozed":{"type":"integer","minimum":0}}},"decisions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["decision_id","message_id","room_id","room_name","room_kind","created_at","snoozed","room_member_decision_allowed","card_kind","card_title","card_status"],"properties":{"decision_id":{"type":"string"},"message_id":{"type":"string"},"room_id":{"type":"string"},"room_name":{"type":"string"},"room_kind":{"enum":["room","direct","thread"]},"parent_room_id":{"type":"string"},"alter_ego_task_id":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"snoozed_until":{"type":"string","format":"date-time"},"snoozed":{"type":"boolean"},"room_member_decision_allowed":{"type":"boolean"},"card_kind":{"type":"string"},"card_title":{"type":"string"},"card_status":{"type":"string"},"expires_at":{"type":"string","format":"date-time"},"requester_name":{"type":"string"},"decider_name":{"type":"string"}}}},"waiting_work_items":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["work_item_id","number","kind","title","state","priority","needs_approval","pending_decision_ids","snoozed","created_at","updated_at"],"properties":{"work_item_id":{"type":"string"},"number":{"type":"integer","minimum":1},"kind":{"type":"string"},"title":{"type":"string"},"state":{"type":"string"},"priority":{"type":"string"},"origin_room_id":{"type":"string"},"origin_room_name":{"type":"string"},"wait_reason":{"type":"string"},"task_status":{"type":"string"},"needs_approval":{"type":"boolean"},"pending_decision_ids":{"type":"array","items":{"type":"string"}},"snoozed":{"type":"boolean"},"snoozed_until":{"type":"string","format":"date-time"},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}}},"herdr_terminals":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","computer_id","computer_name","computer_online","address","turn","status_ms","updated_at","snoozed"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"computer_name":{"type":"string"},"computer_online":{"type":"boolean"},"address":{"type":"string"},"machine":{"type":"string"},"turn":{"type":"integer","minimum":0},"status_ms":{"type":"integer","minimum":0},"app":{"type":"string"},"name":{"type":"string"},"cwd":{"type":"string"},"title":{"type":"string"},"room_id":{"type":"string"},"room_name":{"type":"string"},"work_item_id":{"type":"string"},"block_kind":{"type":"string"},"block_reason":{"type":"string"},"tail":{"type":"string"},"updated_at":{"type":"string","format":"date-time"},"snoozed_until":{"type":"string","format":"date-time"},"snoozed":{"type":"boolean"}}}},"due_tracking_items":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","content","due_at","source_ref","overdue","created_at","updated_at","snoozed"],"properties":{"id":{"type":"string"},"kind":{"enum":["todo","question","meeting"]},"content":{"type":"string"},"due_at":{"type":"string","format":"date-time"},"due_text":{"type":"string"},"source_ref":{"type":"string"},"overdue":{"type":"boolean"},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"snoozed_until":{"type":"string","format":"date-time"},"snoozed":{"type":"boolean"}}}},"decisions_read_only_note":{"type":"string"}}},"cli":{"usage":["[--include-snoozed] [--limit <n>] [flags]"],"arguments":[],"options":{"--include-snoozed":{"description":"Include currently snoozed inbox items.","boolean":true},"--limit":{"description":"Maximum items returned per category (1-200, default 100)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Pending decisions are strictly read-only for Agents and must be approved or denied by the Human in the UI.","Local host filesystem paths in blocked terminal details are redacted server-side."]}}
+",
+  },
+  "inbox snooze": {
+    "help": "exit 0
+teamhub inbox snooze --kind <decision|work_item|herdr_terminal|tracking_item> --id <id> (--until <RFC3339> | --for <duration>) [flags]
+Snooze one authorized Needs You inbox item until a future UTC timestamp or relative duration.
+
+Options:
+  --kind <value>  Inbox item category: decision, work_item, herdr_terminal, or tracking_item.
+  --id <value>  Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID).
+  --until <value>  Future RFC 3339 timestamp with timezone offset (mutually exclusive with --for).
+  --for <value>  Relative duration such as 30m, 2h, 1d, 1w, or 1h30m (mutually exclusive with --until).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Specify exactly one of --until or --for; relative --for durations are converted to UTC RFC 3339 timestamps.
+Examples:
+teamhub inbox snooze --kind decision --id dec_123 --for 2h --json
+teamhub inbox snooze --kind work_item --id workitem_123 --until 2026-12-15T09:00:00Z --json
+",
+    "schema": "exit 0
+{"command":["inbox","snooze"],"description":"Snooze one authorized Needs You inbox item until a future UTC timestamp or relative duration.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["item_kind","item_id","snoozed_until"],"properties":{"item_kind":{"enum":["decision","work_item","herdr_terminal","tracking_item"]},"item_id":{"type":"string","minLength":1,"maxLength":320},"snoozed_until":{"type":"string","format":"date-time"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["item_kind","item_id","snoozed"],"properties":{"item_kind":{"enum":["decision","work_item","herdr_terminal","tracking_item"]},"item_id":{"type":"string","minLength":1,"maxLength":320},"snoozed":{"type":"boolean"},"snoozed_until":{"type":"string","format":"date-time"}}},"cli":{"usage":["--kind <decision|work_item|herdr_terminal|tracking_item> --id <id> (--until <RFC3339> | --for <duration>) [flags]"],"arguments":[],"options":{"--kind":{"description":"Inbox item category: decision, work_item, herdr_terminal, or tracking_item."},"--id":{"description":"Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID)."},"--until":{"description":"Future RFC 3339 timestamp with timezone offset (mutually exclusive with --for)."},"--for":{"description":"Relative duration such as 30m, 2h, 1d, 1w, or 1h30m (mutually exclusive with --until)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Specify exactly one of --until or --for; relative --for durations are converted to UTC RFC 3339 timestamps."]}}
+",
+  },
+  "inbox unsnooze": {
+    "help": "exit 0
+teamhub inbox unsnooze --kind <decision|work_item|herdr_terminal|tracking_item> --id <id> [flags]
+Clear the snooze deadline on one authorized Needs You inbox item immediately.
+
+Options:
+  --kind <value>  Inbox item category: decision, work_item, herdr_terminal, or tracking_item.
+  --id <value>  Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub inbox unsnooze --kind decision --id dec_123 --json
+",
+    "schema": "exit 0
+{"command":["inbox","unsnooze"],"description":"Clear the snooze deadline on one authorized Needs You inbox item immediately.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["item_kind","item_id"],"properties":{"item_kind":{"enum":["decision","work_item","herdr_terminal","tracking_item"]},"item_id":{"type":"string","minLength":1,"maxLength":320}}},"output_schema":{"type":"object","additionalProperties":false,"required":["item_kind","item_id","snoozed"],"properties":{"item_kind":{"enum":["decision","work_item","herdr_terminal","tracking_item"]},"item_id":{"type":"string","minLength":1,"maxLength":320},"snoozed":{"type":"boolean"},"snoozed_until":{"type":"string","format":"date-time"}}},"cli":{"usage":["--kind <decision|work_item|herdr_terminal|tracking_item> --id <id> [flags]"],"arguments":[],"options":{"--kind":{"description":"Inbox item category: decision, work_item, herdr_terminal, or tracking_item."},"--id":{"description":"Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
   "jury guard": {
     "help": "exit 0
 teamhub jury guard [flags]
@@ -3653,6 +3719,50 @@ Repeating the same emoji on the same message changes nothing.
 {"command":["message","emoji"],"description":"React to a visible message with one emoji.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["message_id","emoji"],"properties":{"message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"emoji":{"type":"string","pattern":"^[a-z0-9_+-]{1,64}$"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["accepted","message_id","emoji"],"properties":{"accepted":{"const":true},"message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"emoji":{"type":"string","pattern":"^[a-z0-9_+-]{1,64}$"}}},"cli":{"usage":["<message-id> <emoji>"],"arguments":["<message-id>  Message in a Room or Thread you belong to.","<emoji>  Emoji ID from the official Reaction library, e.g. joy, ok_hand, +1, heart, tada."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A Reaction is not a message: it never notifies or wakes anyone.","Repeating the same emoji on the same message changes nothing."]}}
 ",
   },
+  "message pin": {
+    "help": "exit 0
+teamhub message pin <message-id> [--room-id <room-id>] [flags]
+Pin one conversation message to the Room's Pinned list (idempotent; defaults to the current Room).
+
+Arguments:
+  <message-id>  ID of the conversation message to pin.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: pinning an already-pinned message preserves its original pinner and timestamp.
+Examples:
+teamhub message pin msg_123 --json
+teamhub message pin msg_123 --room-id room_123 --json
+",
+    "schema": "exit 0
+{"command":["message","pin"],"description":"Pin one conversation message to the Room's Pinned list (idempotent; defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["message_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room_id","message_id","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}},"cli":{"usage":["<message-id> [--room-id <room-id>] [flags]"],"arguments":["<message-id>  ID of the conversation message to pin."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: pinning an already-pinned message preserves its original pinner and timestamp."]}}
+",
+  },
+  "message pins": {
+    "help": "exit 0
+teamhub message pins [--room-id <room-id>] [flags]
+List pinned messages in a Room, newest pin first (defaults to the current Room).
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns up to 50 pinned conversation messages ordered newest pin first.
+Examples:
+teamhub message pins --json
+teamhub message pins --room-id room_123 --json
+",
+    "schema": "exit 0
+{"command":["message","pins"],"description":"List pinned messages in a Room, newest pin first (defaults to the current Room).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room_id","items"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"items":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["message_id","room_id","room_seq","body","author","pinned_by_actor_id","pinned_at","created_at"],"properties":{"message_id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"room_seq":{"type":"integer","minimum":0},"body":{"type":"string","maxLength":32000},"message_kind":{"type":"string","maxLength":64},"reply_to_message_id":{"type":"string","minLength":1,"maxLength":128},"author":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"pinned_by_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned_at":{"type":"string","format":"date-time"},"created_at":{"type":"string","format":"date-time"}}}}}},"cli":{"usage":["[--room-id <room-id>] [flags]"],"arguments":[],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Returns up to 50 pinned conversation messages ordered newest pin first."]}}
+",
+  },
   "message read": {
     "help": "exit 0
 teamhub message read [--thread <id>] [flags]
@@ -3766,6 +3876,30 @@ Only the current AnotherMe Meta collaboration identity may queue sequences.
 ",
     "schema": "exit 0
 {"command":["message","sequence"],"description":"Queue 2-8 ordered conversational bubbles in a Room.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["inbox_id","messages"],"properties":{"inbox_id":{"type":"string","pattern":"^room[_-][A-Za-z0-9_-]*$","minLength":6,"maxLength":64},"messages":{"type":"array","minItems":2,"maxItems":8,"items":[{"type":"object","additionalProperties":false,"required":["content","pause_before"],"properties":{"content":{"type":"string","minLength":1,"maxLength":50000,"pattern":"\\\\S"},"pause_before":{"const":"none"}}}],"additionalItems":{"type":"object","additionalProperties":false,"required":["content","pause_before"],"properties":{"content":{"type":"string","minLength":1,"maxLength":50000,"pattern":"\\\\S"},"pause_before":{"enum":["none","brief","natural"]}}}},"source_message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["accepted","inbox_id","sequence_id","duplicate_request"],"properties":{"accepted":{"const":true},"inbox_id":{"type":"string"},"sequence_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"duplicate_request":{"type":"boolean"},"reason":{"type":"string","minLength":1}}},"cli":{"usage":["(--content <text> | --file <path|->) ... --pause <tier>","(--message <JSON> | --message-file <path|->)"],"arguments":[],"options":{"--content":{"description":"Inline body text; never read as a path. Outside code, \\\\n and \\\\t become a line break and a tab, and \\\\\\\\ becomes \\\\ (write \\\\\\\\n for a literal \\\\n; inside shell double quotes type \\\\\\\\\\\\\\\\n). Code and --file bodies are never decoded.","repeatable":true},"--file":{"description":"Read a UTF-8 body file; - consumes stdin. Pass text through a quoted heredoc (<<'EOF'), which keeps $ and backticks literal; shell double quotes expand them.","repeatable":true},"--message":{"description":"One complete JSON object."},"--message-file":{"description":"Read one complete JSON object from a file or stdin."},"--pause":{"description":"Required ordinary-mode rhythm: none, brief or natural."},"--reply-to":{"description":"Shared reply source for the whole sequence."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["First bubble pause_before is always none. Complete input specifies every pause explicitly.","Presentation is queued; accepted does not mean every bubble has been displayed.","Only the current AnotherMe Meta collaboration identity may queue sequences."]}}
+",
+  },
+  "message unpin": {
+    "help": "exit 0
+teamhub message unpin <message-id> [--room-id <room-id>] [flags]
+Remove one message from the Room's Pinned list (idempotent; defaults to the current Room).
+
+Arguments:
+  <message-id>  ID of the pinned message to unpin.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: unpinning a message that is not pinned succeeds without error.
+Examples:
+teamhub message unpin msg_123 --json
+teamhub message unpin msg_123 --room-id room_123 --json
+",
+    "schema": "exit 0
+{"command":["message","unpin"],"description":"Remove one message from the Room's Pinned list (idempotent; defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["message_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room_id","message_id","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}},"cli":{"usage":["<message-id> [--room-id <room-id>] [flags]"],"arguments":["<message-id>  ID of the pinned message to unpin."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: unpinning a message that is not pinned succeeds without error."]}}
 ",
   },
   "models byok list": {
@@ -5295,6 +5429,31 @@ Options:
 {"command":["profile","skill","publish"],"description":"Publish a deterministic Skill package from an existing folder.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["folder_path"],"properties":{"folder_path":{"type":"string","minLength":1,"description":"Local skill folder containing SKILL.md."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["status","skill_id","name","manifest_version","binding_version","replayed"],"properties":{"status":{"enum":["published","unchanged"]},"skill_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"manifest_version":{"type":"string","minLength":1},"binding_version":{"type":"integer","minimum":1},"replayed":{"type":"boolean"}}},"cli":{"usage":["teamhub profile skill publish [flags]"],"arguments":["<folder>"],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "room archive": {
+    "help": "exit 0
+teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
+Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.
+Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
+Examples:
+teamhub room archive room_123 --json
+teamhub room archive --json
+",
+    "schema": "exit 0
+{"command":["room","archive"],"description":"Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":true}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.","Work Rooms, Threads, and active Direct Rooms cannot be archived directly."]}}
+",
+  },
   "room collaborate": {
     "help": "exit 0
 teamhub room collaborate [flags]
@@ -5337,6 +5496,53 @@ Options:
 ",
     "schema": "exit 0
 {"command":["room","create"],"description":"Create a collaboration Room with its members and first message; your sponsor owns it.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","member_ids","initial_message_segments"],"properties":{"name":{"type":"string","description":"Name of the new collaboration Room.","minLength":1,"maxLength":120},"description":{"type":"string","description":"Optional description of the new collaboration Room.","maxLength":2000},"member_ids":{"minItems":1,"maxItems":100,"type":"array","items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Stable TeamHub Actor identifier of one proposed member."},"description":"TeamHub Actors who join the new Room.","uniqueItems":true},"artifacts":{"description":"Optional existing Documents delivered with the initial message.","minItems":1,"maxItems":5,"type":"array","items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Stable unified Document identifier delivered with the initial Room message."},"uniqueItems":true},"initial_message_segments":{"minItems":1,"maxItems":1000,"type":"array","items":{"oneOf":[{"type":"object","required":["type","content"],"properties":{"type":{"type":"string","const":"text","description":"Discriminator identifying the message segment kind."},"content":{"type":"string","description":"User-visible text carried by this segment.","minLength":1,"maxLength":50000}},"additionalProperties":false,"description":"Plain text segment. Include both fields, for example {\\"type\\":\\"text\\",\\"content\\":\\"Start here.\\"}."},{"type":"object","required":["type","content","target","target_type"],"properties":{"type":{"type":"string","const":"reference","description":"Discriminator identifying the message segment kind."},"content":{"type":"string","description":"User-visible text carried by this segment.","minLength":1,"maxLength":50000},"target":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Stable TeamHub Actor identifier referenced by this segment."},"target_type":{"type":"string","enum":["agent","user"],"description":"Declared Actor kind; TeamHub verifies it against the target."}},"additionalProperties":false,"description":"Actor-reference segment. Include type:\\"reference\\", content, target, and target_type; for example {\\"type\\":\\"reference\\",\\"content\\":\\"@Analyst\\",\\"target\\":\\"actor_analyst\\",\\"target_type\\":\\"agent\\"}."}],"description":"One text or Actor-reference segment of the initial message."},"description":"Ordered structured segments of the new Room's initial message."}},"additionalProperties":false,"description":"Arguments accepted by the create_room tool."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["accepted","status"],"properties":{"accepted":{"type":"boolean","const":true,"description":"Whether TeamHub accepted the Creation request."},"status":{"type":"string","enum":["created","pending_approval"],"description":"created when the Room exists; pending_approval only when an earlier submission's approval card still waits."},"room_id":{"description":"The created Room, when status is created.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"skipped_artifacts":{"description":"Requested Documents the new Room did not receive.","type":"array","items":{"type":"object","required":["document_id","reason"],"properties":{"document_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Document not delivered."},"reason":{"type":"string","description":"Why it was not delivered."}},"additionalProperties":false,"description":"A requested Document the new Room did not receive."}},"creation_approval_request_id":{"description":"The pending approval request, when status is pending_approval.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The pending approval card, when status is pending_approval.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false,"description":"Successful result returned by the create_room tool."},"cli":{"usage":["teamhub room create [flags]"],"arguments":[],"options":{"--name":{"description":"Proposed Room name."},"--description":{"description":"Optional description."},"--member-id":{"description":"Explicit member Actor ID; repeat for each member.","repeatable":true},"--member-ids":{"description":"Explicit member Actor ID array as JSON."},"--content":{"description":"Inline Markdown body; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--file":{"description":"Read UTF-8 body from a file or - for stdin."},"--initial-message-segments":{"description":"Initial text/reference segments as a JSON array."},"--initial-message-segments-file":{"description":"Read initial-message-segments JSON from a file or - for stdin."},"--artifact-id":{"description":"Authorized existing Document ID; repeat up to five times.","repeatable":true},"--artifacts":{"description":"Authorized Document IDs as a JSON array."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "room delete": {
+    "help": "exit 0
+teamhub room delete <room-id> [--rationale <reason>] [flags]
+Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <room-id>  Explicit Room ID to permanently delete (never defaults to the current Room).
+
+Options:
+  --rationale <value>  Optional short reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.
+Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.
+Examples:
+teamhub room delete room_old --rationale "Project completed and archived" --json
+",
+    "schema": "exit 0
+{"command":["room","delete"],"description":"Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["room_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<room-id> [--rationale <reason>] [flags]"],"arguments":["<room-id>  Explicit Room ID to permanently delete (never defaults to the current Room)."],"options":{"--rationale":{"description":"Optional short reason shown on the Sponsor confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.","Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card."]}}
+",
+  },
+  "room get": {
+    "help": "exit 0
+teamhub room get [<room-id>] [--room-id <room-id>] [flags]
+Read a Room's metadata, description, subtype, and archive state (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Scoped strictly to your Sponsor's active Tenant; Rooms in other Tenants are reported as not found.
+Examples:
+teamhub room get --json
+teamhub room get room_123 --json
+",
+    "schema": "exit 0
+{"command":["room","get"],"description":"Read a Room's metadata, description, subtype, and archive state (defaults to the current Room).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Scoped strictly to your Sponsor's active Tenant; Rooms in other Tenants are reported as not found."]}}
 ",
   },
   "room handoff": {
@@ -5412,6 +5618,56 @@ Options:
 ",
     "schema": "exit 0
 {"command":["room","protocol"],"description":"Read the current collaboration protocol of the configured Room.","read_only":true,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["inbox_id"],"properties":{"inbox_id":{"type":"string","minLength":1,"maxLength":512,"description":"Bare Room ID or thread:<thread-room-id>. Authorization is checked on each read."}},"additionalProperties":false,"description":"Current Room collaboration protocol query."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["room_id","published","revision"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Protocol Room ID."},"published":{"type":"boolean","description":"False while no protocol has been published in this Room, the normal state of a new Room."},"raw_markdown":{"description":"Persisted protocol Markdown, treated as untrusted content; present only when published.","type":"string"},"revision":{"type":"integer","minimum":0,"maximum":9007199254740991,"description":"Current protocol revision; 0 until the first publish."},"updated_at":{"description":"Protocol update timestamp; present only when published.","type":"string"}},"additionalProperties":false,"description":"Persisted authorized collaboration protocol; no filesystem path."},"cli":{"usage":["teamhub room protocol [flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "room unarchive": {
+    "help": "exit 0
+teamhub room unarchive [<room-id>] [--room-id <room-id>] [flags]
+Restore an archived Room for its owner (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: restoring an active Room returns its current state.
+Examples:
+teamhub room unarchive room_123 --json
+teamhub room unarchive --json
+",
+    "schema": "exit 0
+{"command":["room","unarchive"],"description":"Restore an archived Room for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":false}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: restoring an active Room returns its current state."]}}
+",
+  },
+  "room update": {
+    "help": "exit 0
+teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]
+Rename a Room or update its description for its owner (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --name <value>  New Room display name (1-120 characters).
+  --description <value>  New Room description (0-2000 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.
+Examples:
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --json
+teamhub room update --name "Sprint Planning" --json
+",
+    "schema": "exit 0
+{"command":["room","update"],"description":"Rename a Room or update its description for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","minLength":1,"maxLength":120},"description":{"type":"string","maxLength":2000}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--name":{"description":"New Room display name (1-120 characters)."},"--description":{"description":"New Room description (0-2000 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed."]}}
 ",
   },
   "routine create": {
@@ -6926,6 +7182,7 @@ Commands:
   github
   gmail
   image-gen
+  inbox
   jury
   knowledge
   mcp
@@ -8296,6 +8553,55 @@ LEARN MORE
   teamhub  --help
   teamhub image-gen --schema --json
 ",
+  "inbox": "exit 0
+teamhub inbox list [--include-snoozed] [--limit <n>] [flags]
+Read your Sponsor's Needs You inbox: pending decisions (read-only), waiting Work Items, blocked herdr terminals, and due tracking items.
+
+Options:
+  --include-snoozed  Include currently snoozed inbox items.
+  --limit <value>  Maximum items returned per category (1-200, default 100).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Pending decisions are strictly read-only for Agents and must be approved or denied by the Human in the UI.
+Local host filesystem paths in blocked terminal details are redacted server-side.
+Examples:
+teamhub inbox list --json
+teamhub inbox list --include-snoozed --limit 50 --json
+
+teamhub inbox snooze --kind <decision|work_item|herdr_terminal|tracking_item> --id <id> (--until <RFC3339> | --for <duration>) [flags]
+Snooze one authorized Needs You inbox item until a future UTC timestamp or relative duration.
+
+Options:
+  --kind <value>  Inbox item category: decision, work_item, herdr_terminal, or tracking_item.
+  --id <value>  Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID).
+  --until <value>  Future RFC 3339 timestamp with timezone offset (mutually exclusive with --for).
+  --for <value>  Relative duration such as 30m, 2h, 1d, 1w, or 1h30m (mutually exclusive with --until).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Specify exactly one of --until or --for; relative --for durations are converted to UTC RFC 3339 timestamps.
+Examples:
+teamhub inbox snooze --kind decision --id dec_123 --for 2h --json
+teamhub inbox snooze --kind work_item --id workitem_123 --until 2026-12-15T09:00:00Z --json
+
+teamhub inbox unsnooze --kind <decision|work_item|herdr_terminal|tracking_item> --id <id> [flags]
+Clear the snooze deadline on one authorized Needs You inbox item immediately.
+
+Options:
+  --kind <value>  Inbox item category: decision, work_item, herdr_terminal, or tracking_item.
+  --id <value>  Target item ID (decision ID, work item ID, <computer_id>/<address>, or tracking item ID).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub inbox unsnooze --kind decision --id dec_123 --json
+",
   "jury": "exit 0
 teamhub jury guard [flags]
 Read the live 24 GB unified-memory guard status before running a local jury or Overnight MAGI Reading deliberation.
@@ -8591,6 +8897,56 @@ Options:
 Each body is one complete message; blank lines do not split messages.
 TeamHub resolves the Sponsor. No recipient lookup or configured Room fallback.
 Bodies do not create structured mentions or upload resources.
+
+teamhub message pins [--room-id <room-id>] [flags]
+List pinned messages in a Room, newest pin first (defaults to the current Room).
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns up to 50 pinned conversation messages ordered newest pin first.
+Examples:
+teamhub message pins --json
+teamhub message pins --room-id room_123 --json
+
+teamhub message pin <message-id> [--room-id <room-id>] [flags]
+Pin one conversation message to the Room's Pinned list (idempotent; defaults to the current Room).
+
+Arguments:
+  <message-id>  ID of the conversation message to pin.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: pinning an already-pinned message preserves its original pinner and timestamp.
+Examples:
+teamhub message pin msg_123 --json
+teamhub message pin msg_123 --room-id room_123 --json
+
+teamhub message unpin <message-id> [--room-id <room-id>] [flags]
+Remove one message from the Room's Pinned list (idempotent; defaults to the current Room).
+
+Arguments:
+  <message-id>  ID of the pinned message to unpin.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: unpinning a message that is not pinned succeeds without error.
+Examples:
+teamhub message unpin msg_123 --json
+teamhub message unpin msg_123 --room-id room_123 --json
 ",
   "models": "exit 0
 teamhub models status [flags]
@@ -9287,6 +9643,98 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+
+teamhub room get [<room-id>] [--room-id <room-id>] [flags]
+Read a Room's metadata, description, subtype, and archive state (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Scoped strictly to your Sponsor's active Tenant; Rooms in other Tenants are reported as not found.
+Examples:
+teamhub room get --json
+teamhub room get room_123 --json
+
+teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]
+Rename a Room or update its description for its owner (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --name <value>  New Room display name (1-120 characters).
+  --description <value>  New Room description (0-2000 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.
+Examples:
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --json
+teamhub room update --name "Sprint Planning" --json
+
+teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
+Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.
+Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
+Examples:
+teamhub room archive room_123 --json
+teamhub room archive --json
+
+teamhub room unarchive [<room-id>] [--room-id <room-id>] [flags]
+Restore an archived Room for its owner (defaults to the current Room).
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Idempotent: restoring an active Room returns its current state.
+Examples:
+teamhub room unarchive room_123 --json
+teamhub room unarchive --json
+
+teamhub room delete <room-id> [--rationale <reason>] [flags]
+Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <room-id>  Explicit Room ID to permanently delete (never defaults to the current Room).
+
+Options:
+  --rationale <value>  Optional short reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.
+Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.
+Examples:
+teamhub room delete room_old --rationale "Project completed and archived" --json
 ",
   "routine": "exit 0
 teamhub routine trigger-options

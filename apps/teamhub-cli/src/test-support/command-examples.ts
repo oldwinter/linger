@@ -595,6 +595,24 @@ export const commandExamples: Record<string, string[]> = {
   sidebar_sort: ["running-first"],
   sidebar_collapse: ["sec_life"],
   sidebar_organization_pin: ["--room-id", "room_one"],
+  inbox_needs_you_list: [],
+  inbox_needs_you_snooze: [
+    "--kind",
+    "decision",
+    "--id",
+    "dec_example_1",
+    "--for",
+    "2h",
+  ],
+  inbox_needs_you_unsnooze: ["--kind", "decision", "--id", "dec_example_1"],
+  room_get: ["room_one"],
+  room_update: ["room_one", "--name", "Release Ops"],
+  room_archive: ["room_one"],
+  room_unarchive: ["room_one"],
+  room_delete: ["room_old_1", "--rationale", "Project archived"],
+  message_pins_list: ["--room-id", "room_one"],
+  message_pin_add: ["message_one", "--room-id", "room_one"],
+  message_pin_remove: ["message_one", "--room-id", "room_one"],
 };
 
 export const fileExamples = [
@@ -1016,6 +1034,130 @@ export async function optionalAgentDomainMockResponse(
             resolved_room_ids: ["room_one"],
           }
         : {}),
+    });
+  }
+  if (endpoint === "/api/agent/v1/inbox/needs-you") {
+    return Response.json({
+      generated_at: "2026-12-14T10:00:00Z",
+      counts: { needs_you: 1, waiting: 0, snoozed: 0 },
+      decisions: [
+        {
+          decision_id: "dec_example_1",
+          message_id: "message_one",
+          room_id: "room_one",
+          room_name: "Ops",
+          room_kind: "room",
+          created_at: "2026-12-14T09:50:00Z",
+          snoozed: false,
+          room_member_decision_allowed: false,
+          card_kind: "cli_action_confirmation",
+          card_title: "Confirm room.delete",
+          card_status: "pending",
+        },
+      ],
+      waiting_work_items: [],
+      herdr_terminals: [],
+      due_tracking_items: [],
+      decisions_read_only_note:
+        "Pending decisions are read-only for Agents and must be approved or denied by the Human in the UI.",
+    });
+  }
+  if (endpoint === "/api/agent/v1/inbox/needs-you/snooze") {
+    const body = (await request.json()) as {
+      item_kind: string;
+      item_id: string;
+      snoozed_until: string;
+    };
+    return Response.json({
+      item_kind: body.item_kind,
+      item_id: body.item_id,
+      snoozed: true,
+      snoozed_until: body.snoozed_until,
+    });
+  }
+  if (endpoint === "/api/agent/v1/inbox/needs-you/unsnooze") {
+    const body = (await request.json()) as {
+      item_kind: string;
+      item_id: string;
+    };
+    return Response.json({
+      item_kind: body.item_kind,
+      item_id: body.item_id,
+      snoozed: false,
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/rooms/get" ||
+    endpoint === "/api/agent/v1/rooms/update" ||
+    endpoint === "/api/agent/v1/rooms/archive"
+  ) {
+    const body = (await request.json()) as {
+      room_id?: string;
+      name?: string;
+      description?: string;
+      archived?: boolean;
+    };
+    const archived = body.archived === true;
+    return Response.json({
+      id: body.room_id ?? "room_one",
+      tenant_id: "tenant_one",
+      name: body.name ?? "Ops",
+      ...(body.description !== undefined
+        ? { description: body.description }
+        : {}),
+      kind: "room",
+      archived,
+      ...(archived ? { archived_at: "2026-12-14T10:05:00Z" } : {}),
+      created_at: "2026-12-10T08:00:00Z",
+      updated_at: "2026-12-14T10:05:00Z",
+    });
+  }
+  if (endpoint === "/api/agent/v1/rooms/delete") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_room_del_1",
+      room_id: "room_one",
+      message_id: "msg_room_del_1",
+      expires_at: "2026-12-14T10:15:00Z",
+      action_code: "room.delete",
+      action_summary: 'Permanently delete Room "Old Project" (room_old_1)',
+    });
+  }
+  if (endpoint === "/api/agent/v1/messages/pins/list") {
+    const body = (await request.json()) as { room_id?: string };
+    return Response.json({
+      room_id: body.room_id ?? "room_one",
+      items: [
+        {
+          message_id: "message_one",
+          room_id: body.room_id ?? "room_one",
+          room_seq: 12,
+          body: "Pinned release checklist",
+          message_kind: "conversation",
+          author: {
+            id: "actor_human_1",
+            kind: "human",
+            display_name: "Alice",
+          },
+          pinned_by_actor_id: "actor_human_1",
+          pinned_at: "2026-12-14T09:00:00Z",
+          created_at: "2026-12-14T08:50:00Z",
+        },
+      ],
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/messages/pin" ||
+    endpoint === "/api/agent/v1/messages/unpin"
+  ) {
+    const body = (await request.json()) as {
+      room_id?: string;
+      message_id: string;
+    };
+    return Response.json({
+      room_id: body.room_id ?? "room_one",
+      message_id: body.message_id,
+      pinned: endpoint === "/api/agent/v1/messages/pin",
     });
   }
   return undefined;

@@ -2,7 +2,7 @@
 # Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
 # must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
 schema_version: 1
-planned_max_count: 40
+planned_max_count: 36
 exemption_reasons:
   - human_decider_only
   - human_auth_or_credentials
@@ -1029,23 +1029,32 @@ operations:
     path: /v0/rooms/{roomId}
     operation_id: deleteRoom
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - room
+      - delete
+    server_action: room_delete
   - method: GET
     path: /v0/rooms/{roomId}
     operation_id: getRoom
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - room
+      - get
+    server_action: room_get
   - method: PATCH
     path: /v0/rooms/{roomId}
     operation_id: updateRoom
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - room
+      - update
+    server_action: room_update
   - method: GET
     path: /v0/rooms/{roomId}/active-voice-capture
     operation_id: getActiveVoiceCapture
@@ -1057,10 +1066,12 @@ operations:
     path: /v0/rooms/{roomId}/archive
     operation_id: updateRoomArchive
     domain: room
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: room archive
+    mapped_cli:
+      - room
+      - archive
+    server_action: room_archive_update
   - method: GET
     path: /v0/rooms/{roomId}/background-tasks
     operation_id: listRoomBackgroundTasks
@@ -1247,16 +1258,22 @@ operations:
     path: /v0/rooms/{roomId}/messages/{messageId}/pin
     operation_id: deleteMessagePin
     domain: message
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - message
+      - unpin
+    server_action: message_pin_remove
   - method: PUT
     path: /v0/rooms/{roomId}/messages/{messageId}/pin
     operation_id: putMessagePin
     domain: message
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - message
+      - pin
+    server_action: message_pin_add
   - method: DELETE
     path: /v0/rooms/{roomId}/messages/{messageId}/reactions/{reactionId}
     operation_id: deleteMessageReaction
@@ -1303,9 +1320,12 @@ operations:
     path: /v0/rooms/{roomId}/pins
     operation_id: listMessagePins
     domain: message
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human chat message UI controls, forwarding, pinning, or run timeline inspection.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - message
+      - pins
+    server_action: message_pins_list
   - method: POST
     path: /v0/rooms/{roomId}/presence
     operation_id: notifyRoomPresence
@@ -2107,26 +2127,32 @@ operations:
     path: /v0/tenants/{tenantId}/inbox/needs-you
     operation_id: getNeedsYouInbox
     domain: inbox
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: A
-    planned_cli: inbox list
+    mapped_cli:
+      - inbox
+      - list
+    server_action: inbox_needs_you_list
   - method: POST
     path: /v0/tenants/{tenantId}/inbox/needs-you/snooze
     operation_id: snoozeNeedsYouInboxItem
     domain: inbox
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: inbox snooze
+    mapped_cli:
+      - inbox
+      - snooze
+    server_action: inbox_needs_you_snooze
   - method: POST
     path: /v0/tenants/{tenantId}/inbox/needs-you/unsnooze
     operation_id: unsnoozeNeedsYouInboxItem
     domain: inbox
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: inbox unsnooze
+    mapped_cli:
+      - inbox
+      - unsnooze
+    server_action: inbox_needs_you_unsnooze
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction
