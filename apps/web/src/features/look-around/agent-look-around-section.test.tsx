@@ -965,5 +965,30 @@ describe("AgentLookAroundSection", () => {
       clear_focus_prompt: true,
     });
     expect("focus_prompt" in patchBodies[1]!).toBe(false);
+
+    // P2-9: Removes UTF-16 maxLength so 600 emojis (1200 UTF-16 units, 600 Unicode code points)
+    // can be saved, while 1001 emojis fail code-point validation.
+    expect(focusInput).not.toHaveAttribute("maxlength");
+    const sixHundredEmojis = "🔥".repeat(600);
+    fireEvent.change(focusInput, { target: { value: sixHundredEmojis } });
+    expect(screen.getByTestId("look-around-focus-counter")).toHaveTextContent(
+      "600 / 1000",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    await waitFor(() => expect(patchBodies).toHaveLength(3));
+    expect(patchBodies[2]).toMatchObject({ focus_prompt: sixHundredEmojis });
+
+    const overLimitEmojis = "🔥".repeat(1001);
+    fireEvent.change(focusInput, { target: { value: overLimitEmojis } });
+    expect(screen.getByTestId("look-around-focus-counter")).toHaveTextContent(
+      "1001 / 1000",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    expect(
+      await screen.findByText(
+        "Focus guidance must be 1,000 characters or fewer.",
+      ),
+    ).toBeVisible();
+    expect(patchBodies).toHaveLength(3);
   });
 });

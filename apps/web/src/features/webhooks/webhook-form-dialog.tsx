@@ -11,11 +11,12 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  buildWebhookFilterPatch,
   DEFAULT_RATE_LIMIT_PER_HOUR,
   isValidFilterPath,
   MAX_RATE_LIMIT_PER_HOUR,
   MIN_RATE_LIMIT_PER_HOUR,
-  parseScalarInput,
+  parseFilterScalarForPath,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   WEBHOOK_ADAPTERS,
@@ -246,7 +247,7 @@ export function WebhookFormDialog({
           .split(",")
           .map((item) => item.trim())
           .filter((item) => item.length > 0)
-          .map(parseScalarInput);
+          .map((item) => parseFilterScalarForPath(path, item));
         if (items.length === 0) {
           setValidationError(t(m.errorFilterValuesRequired, { path }));
           return;
@@ -261,7 +262,7 @@ export function WebhookFormDialog({
         normalizedWhere.push({
           op: draft.op,
           path,
-          value: parseScalarInput(valueRaw),
+          value: parseFilterScalarForPath(path, valueRaw),
         });
       }
     }
@@ -297,9 +298,10 @@ export function WebhookFormDialog({
     setValidationError(null);
 
     if (editing && onUpdate) {
+      const filterPatch = buildWebhookFilterPatch(editing.filters, filters);
       const updateBody: WebhookUpdateRequest = {
         enabled,
-        filters,
+        ...(filterPatch ? { filter_patch: filterPatch } : {}),
         name: trimmedName,
         rate_limit_per_hour: parsedRate,
         target_agent_id: targetAgentId ? targetAgentId : null,

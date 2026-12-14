@@ -20,6 +20,7 @@ import {
   roomMembersQueryKey,
   roomQueryKey,
   roomRoutinesQueryKey,
+  routineRunsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
@@ -416,6 +417,41 @@ describe("TeamHub event signals", () => {
     tenantRoutines.stop();
     otherTenantRoutines.stop();
     roomRoutines.stop();
+  });
+
+  it("refreshes active routine run history queries on agent_run.status_changed and room-run-status hints", async () => {
+    const queryClient = new QueryClient();
+    const tenantARuns = observe(
+      queryClient,
+      routineRunsQueryKey("tenant-a", "rt-1"),
+    );
+    const tenantBRuns = observe(
+      queryClient,
+      routineRunsQueryKey("tenant-b", "rt-1"),
+    );
+    await vi.waitFor(() => expect(tenantARuns.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(tenantBRuns.fetch).toHaveBeenCalledOnce());
+
+    await applyTeamHubEventSignal(queryClient, {
+      event: roomEvent("agent_run.status_changed"),
+      type: "room.event",
+    });
+    await vi.waitFor(() => expect(tenantARuns.fetch).toHaveBeenCalledTimes(2));
+    expect(tenantBRuns.fetch).toHaveBeenCalledOnce();
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: {
+        id: "room-1",
+        resource: "room-run-status",
+        tenant_id: "tenant-a",
+      },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(tenantARuns.fetch).toHaveBeenCalledTimes(3));
+    expect(tenantBRuns.fetch).toHaveBeenCalledOnce();
+
+    tenantARuns.stop();
+    tenantBRuns.stop();
   });
 });
 

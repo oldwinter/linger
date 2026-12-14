@@ -44,6 +44,58 @@ export interface RoutineRunsDrawerProps {
 }
 
 const RUNS_PAGE_LIMIT = 20;
+const CANCELING_POLL_INTERVAL_MS = 2_500;
+const RUNNING_POLL_INTERVAL_MS = 5_000;
+const MAX_CONVERGENCE_POLLS = 24;
+
+const TERMINAL_RUN_STATUSES = new Set<string>([
+  "succeeded",
+  "failed",
+  "skipped_precheck",
+  "skipped_overlap",
+  "skipped_missed_grace",
+  "skipped_inactive",
+  "skipped_closed",
+  "canceled",
+]);
+
+export function isTerminalRoutineRunStatus(status: string): boolean {
+  return TERMINAL_RUN_STATUSES.has(status);
+}
+
+/**
+ * Merges a newly received RoutineRun (such as an async 202 cancellation ack)
+ * onto an existing cached row without letting a stale or non-terminal response
+ * regress an already-converged terminal status or newer `updated_at`.
+ */
+export function mergeRoutineRunUpdate(
+  existing: TeamHubRoutineRun,
+  incoming: TeamHubRoutineRun,
+): TeamHubRoutineRun {
+  const existingTerminal = isTerminalRoutineRunStatus(existing.status);
+  const incomingTerminal = isTerminalRoutineRunStatus(incoming.status);
+  if (existingTerminal && !incomingTerminal) {
+    return existing;
+  }
+  if (incomingTerminal && !existingTerminal) {
+    return incoming;
+  }
+  const existingMs = Date.parse(existing.updated_at);
+  const incomingMs = Date.parse(incoming.updated_at);
+  if (!Number.isNaN(existingMs) && !Number.isNaN(incomingMs)) {
+    if (incomingMs < existingMs) {
+      return existing;
+    }
+    if (
+      incomingMs === existingMs &&
+      existing.cancellation_requested_at &&
+      !incoming.cancellation_requested_at
+    ) {
+      return existing;
+    }
+  }
+  return incoming;
+}
 
 const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
   scheduled: m.triggerScheduled,
@@ -161,12 +213,33 @@ export default function RoutineRunsDrawerContent({
   }
 
   const hasActiveRunning = runs.some((run) => run.status === "running");
+  const hasCancelingRun = runs.some(
+    (run) => run.status === "running" && Boolean(run.cancellation_requested_at),
+  );
 
+  // Bounded convergence fallback while the drawer is open and displays any
+  // in-flight or canceling run. Stops automatically once all runs reach a
+  // terminal state, after MAX_CONVERGENCE_POLLS, or on drawer unmount.
   useEffect(() => {
     if (!hasActiveRunning) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    const intervalMs = hasCancelingRun
+      ? CANCELING_POLL_INTERVAL_MS
+      : RUNNING_POLL_INTERVAL_MS;
+    const targetQueryKey = routineRunsQueryKey(tenantId, routine.id);
+    let polls = 0;
+    const timer = window.setInterval(() => {
+      polls += 1;
+      setNowMs(Date.now());
+      void queryClient.invalidateQueries({
+        queryKey: targetQueryKey,
+        refetchType: "active",
+      });
+      if (polls >= MAX_CONVERGENCE_POLLS) {
+        window.clearInterval(timer);
+      }
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [hasActiveRunning]);
+  }, [hasActiveRunning, hasCancelingRun, queryClient, routine.id, tenantId]);
 
   const cancelRunMutation = useMutation({
     mutationFn: async (runId: string) => {
@@ -182,14 +255,25 @@ export default function RoutineRunsDrawerContent({
         status: result.response.status,
       };
     },
-    onError: (cause) => {
+    onError: async (cause) => {
       const message =
         cause instanceof Error && cause.message
           ? cause.message
           : t(m.cancelRunFailed);
       setActionError(message);
       showToast({ message, tone: "danger" });
-      void queryClient.invalidateQueries({ queryKey });
+      try {
+        // Await fresh run status (especially on 409 CONFLICT) before onSettled
+        // releases the per-row button lock.
+        await invalidateRoutineQueries(
+          queryClient,
+          tenantId,
+          routine.room_id,
+          routine.id,
+        );
+      } catch {
+        // Error banner is already shown; let onSettled release the lock cleanly.
+      }
     },
     onSettled: (_data, _error, runId) => {
       if (cancelingIdsRef.current.delete(runId)) {
@@ -213,7 +297,10 @@ export default function RoutineRunsDrawerContent({
               pages: current.pages.map((page) => ({
                 ...page,
                 items: (Array.isArray(page.items) ? page.items : []).map(
-                  (entry) => (entry.id === run.id ? run : entry),
+                  (entry) =>
+                    entry.id === run.id
+                      ? mergeRoutineRunUpdate(entry, run)
+                      : entry,
                 ),
               })),
             };

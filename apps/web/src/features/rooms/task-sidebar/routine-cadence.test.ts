@@ -3,11 +3,15 @@ import { describe, expect, it } from "vitest";
 import {
   cadenceFromDraft,
   cadenceLabel,
+  composeWaitEventKinds,
   dayHeading,
   describeCronExpression,
   draftFromRoutine,
   emptyRoutineDraft,
+  extractWorkflowConclusionFromKinds,
   formatWhen,
+  hasCadenceDraftChanged,
+  isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   normalizeGitHubPrReference,
@@ -120,6 +124,20 @@ describe("full-type P1 cadence round-trips (every_n_minutes, cron, once_wait, wa
     );
     expect(validateCronExpressionClient("*/10 * * * *")).toBeNull();
     expect(validateCronExpressionClient("30 9 * * 1-5")).toBeNull();
+    // P2-2: 0,55 in a single hour (or non-adjacent hours) has a >=55 min gap and must pass.
+    expect(validateCronExpressionClient("0,55 9 * * *")).toBeNull();
+    expect(validateCronExpressionClient("0,55 9,11 * * *")).toBeNull();
+    expect(validateCronExpressionClient("0,55 0,23 * * 1,3,5")).toBeNull();
+    // Adjacent hours or consecutive midnight days with 0,55 have a 5-min gap and must fail.
+    expect(validateCronExpressionClient("0,55 * * * *")).toBe(
+      "Cron schedule must run at least 10 minutes apart.",
+    );
+    expect(validateCronExpressionClient("0,55 9,10 * * *")).toBe(
+      "Cron schedule must run at least 10 minutes apart.",
+    );
+    expect(validateCronExpressionClient("0,55 0,23 * * *")).toBe(
+      "Cron schedule must run at least 10 minutes apart.",
+    );
 
     const routine = {
       name: "Standup",
@@ -158,7 +176,7 @@ describe("full-type P1 cadence round-trips (every_n_minutes, cron, once_wait, wa
         timezone: "UTC",
         waitEventSource: "github",
         waitEventKey: "https://github.com/OldWinter/Linger/actions/runs/555",
-        waitEventKindsText: "workflow_finished, checks_completed",
+        waitEventKindsText: "workflow_finished, ci_finished",
         waitWorkflowConclusion: "failure",
         waitDeadlinePreset: "24h",
       },
@@ -170,7 +188,7 @@ describe("full-type P1 cadence round-trips (every_n_minutes, cron, once_wait, wa
       run_at: "2026-12-15T10:00:00.000Z",
       wait_event_source: "github",
       wait_event_key: "oldwinter/linger#run:555",
-      wait_event_kinds: ["checks_completed", "workflow_finished:failure"],
+      wait_event_kinds: ["workflow_finished:failure", "ci_finished"],
     });
 
     const roundTripped = draftFromRoutine({
@@ -182,7 +200,142 @@ describe("full-type P1 cadence round-trips (every_n_minutes, cron, once_wait, wa
     expect(roundTripped.mode).toBe("once_wait");
     expect(roundTripped.waitEventKey).toBe("oldwinter/linger#run:555");
     expect(roundTripped.waitWorkflowConclusion).toBe("failure");
-    expect(roundTripped.waitEventKindsText).toBe("checks_completed");
+    expect(roundTripped.waitEventKindsText).toBe(
+      "workflow_finished, ci_finished",
+    );
+
+    // P1-2: Clearing conclusion restores bare workflow_finished without emptying events or dropping sibling kinds.
+    expect(
+      extractWorkflowConclusionFromKinds(["workflow_finished:failure"]),
+    ).toEqual({
+      conclusion: "failure",
+      otherKinds: ["workflow_finished"],
+    });
+    expect(composeWaitEventKinds("workflow_finished", "")).toEqual([
+      "workflow_finished",
+    ]);
+    expect(
+      extractWorkflowConclusionFromKinds([
+        "comment",
+        "workflow_finished:failure",
+      ]),
+    ).toEqual({
+      conclusion: "failure",
+      otherKinds: ["comment", "workflow_finished"],
+    });
+    expect(composeWaitEventKinds("comment, workflow_finished", "")).toEqual([
+      "comment",
+      "workflow_finished",
+    ]);
+    expect(
+      composeWaitEventKinds("comment, workflow_finished", "failure"),
+    ).toEqual(["comment", "workflow_finished:failure"]);
+  });
+
+  it("preserves sub-minute ISO seconds, every_n_hours timezone, unknown enums, and detects early-matched once_wait completion", () => {
+    // P1-5: Preserve ISO seconds on once / once_wait and timezone on every_n_hours.
+    const hourlyRoutine = {
+      name: "Poll",
+      instruction: "Check health",
+      cadence: {
+        kind: "every_n_hours" as const,
+        timezone: "America/New_York",
+        interval_hours: 4,
+      },
+      enabled: true,
+    } as Parameters<typeof draftFromRoutine>[0];
+    const hourlyDraft = draftFromRoutine(hourlyRoutine);
+    expect(hourlyDraft.timezone).toBe("America/New_York");
+    expect(hasCadenceDraftChanged(hourlyDraft, { ...hourlyDraft })).toBe(false);
+    expect(
+      hasCadenceDraftChanged(hourlyDraft, {
+        ...hourlyDraft,
+        instruction: "Updated instruction",
+      }),
+    ).toBe(false);
+
+    const onceSecondsRoutine = {
+      name: "Precise once",
+      instruction: "Fire at :45",
+      cadence: {
+        kind: "once" as const,
+        timezone: "UTC",
+        run_at: "2026-12-20T10:00:45Z",
+      },
+      enabled: true,
+    } as Parameters<typeof draftFromRoutine>[0];
+    const onceDraft = draftFromRoutine(onceSecondsRoutine);
+    expect(cadenceFromDraft(onceDraft).run_at).toBe("2026-12-20T10:00:45Z");
+
+    // P1-6: Preserve unknown non-empty runs_in_mode, results_to_mode, wait_event_source.
+    const futureEnumRoutine = {
+      name: "Future enum wait",
+      instruction: "Watch future source",
+      cadence: {
+        kind: "once_wait" as const,
+        timezone: "UTC",
+        run_at: "2026-12-20T10:00:45Z",
+        wait_event_source:
+          "jira" as unknown as TeamHubRoutineCadence["wait_event_source"],
+        wait_event_key: "proj-42",
+      },
+      runs_in_mode:
+        "ephemeral_sandbox" as unknown as TeamHubScheduledRoutine["runs_in_mode"],
+      results_to_mode:
+        "slack_dm" as unknown as TeamHubScheduledRoutine["results_to_mode"],
+      enabled: true,
+    } as Parameters<typeof draftFromRoutine>[0];
+    const futureDraft = draftFromRoutine(futureEnumRoutine);
+    expect(futureDraft.waitEventSource).toBe("jira");
+    expect(futureDraft.runsInMode).toBe("ephemeral_sandbox");
+    expect(futureDraft.resultsToMode).toBe("slack_dm");
+    expect(
+      validateOrchestrationModes(
+        futureDraft.runsInMode,
+        futureDraft.resultsToMode,
+        false,
+      ),
+    ).toBeNull();
+    const rebuiltCadence = cadenceFromDraft(
+      futureDraft,
+      Date.parse("2026-12-14T10:00:00Z"),
+    );
+    expect(rebuiltCadence.wait_event_source).toBe("jira");
+    expect(rebuiltCadence.run_at).toBe("2026-12-20T10:00:45Z");
+
+    // P2-3: Early-matched plain once_wait with future run_at is Done, not Paused.
+    const nowMs = Date.parse("2026-12-14T10:00:00Z");
+    const earlyMatchedWait = {
+      id: "rt-early-wait",
+      enabled: false,
+      last_fire_status: "event_triggered",
+      cadence: {
+        kind: "once_wait",
+        timezone: "UTC",
+        run_at: "2027-01-10T10:00:00Z",
+        wait_event_source: "github",
+        wait_event_key: "oldwinter/linger#42",
+      },
+    } as unknown as TeamHubRoutine;
+    expect(isCompletedOneShotRoutine(earlyMatchedWait, nowMs)).toBe(true);
+
+    const manuallyPausedWait = {
+      ...earlyMatchedWait,
+      last_fire_status: undefined,
+    } as unknown as TeamHubRoutine;
+    expect(isCompletedOneShotRoutine(manuallyPausedWait, nowMs)).toBe(false);
+
+    // Manually paused composite watch_pr without paused_reason stays Paused even after an earlier event_triggered wake.
+    const manuallyPausedWatchPr = {
+      ...earlyMatchedWait,
+      watch_pr: {
+        pr_subject: "oldwinter/linger#42",
+        attempt: 1,
+        max_attempts: 2,
+        awaiting_push: false,
+      },
+    } as unknown as TeamHubRoutine;
+    expect(isCompletedOneShotRoutine(manuallyPausedWatchPr, nowMs)).toBe(false);
   });
 
   it("prefills watch_pr routines losslessly and blocks system-managed quota_reset editing", () => {

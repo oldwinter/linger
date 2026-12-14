@@ -391,6 +391,8 @@ export type TeamHubRoutineResultsToMode =
   components["schemas"]["RoutineResultsToMode"];
 export type TeamHubRoutineWatchPrRequest =
   components["schemas"]["RoutineWatchPrRequest"];
+export type TeamHubRoutineUpdateRequest =
+  components["schemas"]["RoutineUpdateRequest"];
 export type TeamHubRoutineWatchPrState =
   components["schemas"]["RoutineWatchPrState"];
 export type TeamHubWorkItemActiveAutomation =

@@ -147,6 +147,9 @@ async function applyRoomEvent(
           refreshQueriesInBackground(queryClient, {
             queryKey: roomContextTelemetryQueryKey(tenantId, event.room_id),
           }),
+          refreshQueriesInBackground(queryClient, {
+            queryKey: routineRunsQueryPrefix(tenantId),
+          }),
         ])
       : undefined,
     event.event_type === "card.changed"
@@ -229,6 +232,7 @@ async function applyInvalidation(
         tenantRoomActivityQueryKey(tenantId),
         tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
+        routineRunsQueryPrefix(tenantId),
         ...(hint.id ? [roomContextTelemetryQueryKey(tenantId, hint.id)] : []),
       ]);
       return;

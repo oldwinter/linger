@@ -1060,4 +1060,46 @@ describe("AgentTaskSidebarPanel", () => {
       within(wakeBox).getByTestId("work-item-active-automation-auto-pr-wake"),
     ).toHaveTextContent("PR #826 CI Check");
   });
+
+  it("hides early-matched once_wait routines (enabled=false, event_triggered, future run_at) as completed instead of paused", async () => {
+    const earlyMatchedWait: TeamHubRoutine = {
+      cadence: {
+        kind: "once_wait",
+        run_at: "2027-01-10T12:00:00Z",
+        timezone: "UTC",
+        wait_event_key: "oldwinter/linger#77",
+        wait_event_source: "github",
+      },
+      created_at: "2026-12-01T00:00:00Z",
+      created_by_actor_id: AGENT_ID,
+      enabled: false,
+      id: "routine-early-matched",
+      instruction: "Report PR merge",
+      last_fire_status: "event_triggered",
+      mention_actor_id: AGENT_ID,
+      name: "Early matched wait",
+      revision: 2,
+      room_id: ROOM_ID,
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+    const manuallyPausedWait: TeamHubRoutine = {
+      ...earlyMatchedWait,
+      id: "routine-paused-wait",
+      last_fire_status: undefined,
+      name: "Manually paused wait",
+    };
+    const { runtime } = setupRuntime({
+      decisions: [],
+      items: [],
+      routines: [earlyMatchedWait, manuallyPausedWait],
+    });
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByTestId("agent-routine-row-routine-paused-wait"),
+    ).toHaveTextContent("Paused");
+    expect(
+      screen.queryByTestId("agent-routine-row-routine-early-matched"),
+    ).toBeNull();
+  });
 });

@@ -1134,7 +1134,12 @@ export function AgentLookAroundSection({
                     </button>
                   ) : null}
                   <span
-                    className="tabular-nums text-[11px] text-muted-foreground"
+                    className={`tabular-nums text-[11px] ${
+                      [...draft.focusPrompt.trim()].length >
+                      FOCUS_PROMPT_MAX_LENGTH
+                        ? "font-medium text-app-danger"
+                        : "text-muted-foreground"
+                    }`}
                     data-testid="look-around-focus-counter"
                   >
                     {[...draft.focusPrompt].length} / {FOCUS_PROMPT_MAX_LENGTH}
@@ -1156,7 +1161,6 @@ export function AgentLookAroundSection({
                 data-testid="look-around-focus-input"
                 disabled={formDisabled}
                 id={`${formId}-focus-prompt`}
-                maxLength={FOCUS_PROMPT_MAX_LENGTH}
                 onChange={(event) =>
                   patchDraft({ focusPrompt: event.target.value })
                 }
