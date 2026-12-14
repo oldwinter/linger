@@ -2692,6 +2692,8 @@ export interface components {
       messages: components["schemas"]["AgentLocalRunRecentMessage"][];
       next_cursor?: string;
     };
+    /** @enum {string} */
+    RoutineResultsToMode: "room" | "thread" | "none";
     /** @description Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery. */
     AgentLocalRunRecoveryContext: {
       /** @enum {string} */
@@ -2721,6 +2723,9 @@ export interface components {
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @description Optional per-Run model or tier override from a fired Routine, read atomically when this Local Run was claimed. Omitted when using the Agent's configured model. */
       model_override?: string;
+      /** @description When true, this Run originated from a Routine configured with runs_in_mode=fresh_session and must start a clean session without loading or overwriting the Room's saved session checkpoint. */
+      fresh_session?: boolean;
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       recovery_context?: components["schemas"]["AgentLocalRunRecoveryContext"];
     };
     ClaimAgentLocalRunResult: {
@@ -4553,6 +4558,32 @@ export interface components {
       /** @description Optional concise summary of what this deliverable provides. */
       summary?: string;
     };
+    WorkItemActiveAutomation: {
+      id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      name: string;
+      /** @enum {string} */
+      cadence_kind?:
+        | "daily"
+        | "weekly"
+        | "every_n_hours"
+        | "every_n_minutes"
+        | "once"
+        | "cron"
+        | "once_wait";
+      enabled: boolean;
+      next_run_at?: components["schemas"]["Timestamp"];
+      /** @enum {string} */
+      last_fire_status?:
+        | "fired"
+        | "skipped_precheck"
+        | "skipped_overlap"
+        | "skipped_inactive"
+        | "skipped_missed_grace"
+        | "skipped_closed"
+        | "event_triggered"
+        | "deadline_triggered";
+    };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];
       assigned_by: components["schemas"]["AgentActorRef"];
@@ -4582,6 +4613,7 @@ export interface components {
       child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
       deliverables?: components["schemas"]["WorkItemDeliverable"][];
       waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
+      active_automations?: components["schemas"]["WorkItemActiveAutomation"][];
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
       version: number;

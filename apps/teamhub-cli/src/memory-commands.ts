@@ -7,6 +7,8 @@ import { invalidFlag } from "./input-issues.js";
 
 type MemoryForgetScope = AgentApiComponents["schemas"]["MemoryForgetScope"];
 type ForgetMemoryRequest = AgentApiComponents["schemas"]["ForgetMemoryRequest"];
+type TidyMemoryRequest =
+  AgentApiComponents["schemas"]["AgentTidyMemoryRequest"];
 
 const MEMORY_FORGET_SCOPES = new Set<MemoryForgetScope>([
   "all",
@@ -269,6 +271,102 @@ export const memoryCommandDefinitions: readonly CommandDefinition[] = [
         `  L2 agent memory: ${line(agentMem.removed_count)} lines removed across ${line(agentMem.agents_updated)} agent(s), ${line(agentMem.retired_recorded)} 14d guard(s) recorded`,
         `  L3/L4 knowledge: ${line(knowledge.session_facts_removed)} session fact(s), ${line(knowledge.tracking_items_removed)} tracking item(s), ${wikiPages.length} wiki page(s) excluded${wikiSuffix}`,
       ].join("\n");
+    },
+  },
+  {
+    command: ["memory", "tidy"],
+    toolName: "tidy_memory",
+    description:
+      "Trigger an immediate working-memory Ops-Diff consolidation pass for yourself or a same-Sponsor specialist Agent.",
+    readOnly: false,
+    tier: "B",
+    schema: true,
+    operationId: false,
+    unavailableInTask:
+      "memory tidy is unavailable inside a Task context; ask the coordinator Room Meta instead.",
+    discoveryTags: [
+      "memory",
+      "tidy",
+      "consolidate",
+      "cleanup",
+      "compact",
+      "dedupe",
+      "working-memory",
+    ],
+    discoveryAliases: [
+      "tidy memory",
+      "consolidate memory",
+      "clean up memory",
+      "compact agent memory",
+    ],
+    usage: ["[--target-agent-id <actor-id>] [flags]"],
+    arguments: [],
+    options: {
+      "--target-agent-id": {
+        description:
+          "Optional active General Agent Actor ID owned by your Sponsor; omit to tidy your own working memory.",
+      },
+    },
+    examples: [
+      "teamhub memory tidy",
+      "teamhub memory tidy --target-agent-id actor_specialist_1 --json",
+    ],
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["agent_actor_id", "status", "message"],
+      properties: {
+        agent_actor_id: { type: "string" },
+        status: {
+          enum: ["started", "already_running", "rate_limited", "noop"],
+        },
+        message: { type: "string" },
+        retry_after_seconds: { type: "integer", minimum: 0 },
+      },
+    },
+    async normalize(args) {
+      assertPositionals(args, 0);
+      const rawTarget = option(args, "--target-agent-id");
+      let targetAgentId: string | undefined;
+      if (rawTarget !== undefined) {
+        const trimmed = rawTarget.trim();
+        if (!trimmed || trimmed.length > 64) {
+          throw invalidFlag(
+            "--target-agent-id",
+            "invalid_value",
+            "must be 1 to 64 characters.",
+          );
+        }
+        targetAgentId = trimmed;
+      }
+      return {
+        input: targetAgentId ? { target_agent_id: targetAgentId } : {},
+      };
+    },
+    async execute(input, { client }) {
+      const body: TidyMemoryRequest = {
+        ...(typeof input.target_agent_id === "string"
+          ? { target_agent_id: input.target_agent_id }
+          : {}),
+      };
+      return await teamHubData(
+        client.api.POST("/api/agent/v1/memory/tidy", { body }),
+      );
+    },
+    render(result) {
+      const retry =
+        typeof result.retry_after_seconds === "number" &&
+        result.retry_after_seconds > 0
+          ? ` (retry in ${result.retry_after_seconds}s)`
+          : "";
+      return `Memory tidy [${line(result.status)}] for ${line(result.agent_actor_id)}: ${line(result.message)}${retry}`;
     },
   },
 ];

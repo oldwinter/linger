@@ -160,6 +160,10 @@ components:
             type: string
             minLength: 1
             maxLength: 200
+        focus_prompt:
+          type: string
+          maxLength: 1000
+          description: Optional owner focus guidance injected inside an explicit untrusted <owner_focus> fence during read-only sweeps.
         policy_mode:
           type: string
           enum: [read_only_sweep]
@@ -233,6 +237,13 @@ components:
             type: string
             minLength: 1
             maxLength: 200
+        focus_prompt:
+          type: string
+          maxLength: 1000
+          description: Optional owner focus guidance for read-only sweeps (max 1000 characters; pass empty string or set clear_focus_prompt=true to clear).
+        clear_focus_prompt:
+          type: boolean
+          description: When true, clears the persisted focus_prompt.
     AgentLookAroundRunResponse:
       description: Dispatch receipt for an on-demand read-only Look Around sweep.
       type: object

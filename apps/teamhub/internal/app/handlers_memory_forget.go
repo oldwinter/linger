@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -89,5 +90,86 @@ func (a *App) forgetAgentMemory(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeVersionConflict, "Agent memory changed concurrently; retry")
 	default:
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Memory forget could not be completed")
+	}
+}
+
+func (a *App) tidyAgentMemory(c *gin.Context) {
+	auth, ok := a.authorizeCliFacadeAction(c, "tidy_memory")
+	if !ok {
+		return
+	}
+	var request api.AgentTidyMemoryRequest
+	if !a.decodeAgentFacadeJSON(c, &request, true) {
+		return
+	}
+	targetAgentID := ""
+	if request.TargetAgentId != nil {
+		targetAgentID = strings.TrimSpace(*request.TargetAgentId)
+	}
+	target, err := a.agentRuntimeState.ResolveMemoryTidyTarget(
+		c.Request.Context(),
+		auth.TenantID,
+		auth.AgentActorID,
+		auth.SponsorActorID,
+		targetAgentID,
+	)
+	switch {
+	case err == nil:
+	case errors.Is(err, agentruntimestate.ErrInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Memory tidy request is invalid")
+		return
+	case errors.Is(err, agentruntimestate.ErrMemoryForbidden):
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Only the same Sponsor's active General Agents may be targeted for memory tidy")
+		return
+	case errors.Is(err, agentruntimestate.ErrNotFound):
+		a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, "Target Agent was not found")
+		return
+	case errors.Is(err, agentruntimestate.ErrConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeAgentConfigurationUpdating, "Target Agent is not active")
+		return
+	case errors.Is(err, agentruntimestate.ErrMemoryTidyUnavailable):
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Memory tidy service is unavailable")
+		return
+	default:
+		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Memory tidy target resolution failed")
+		return
+	}
+	if a.memoryTidy == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Memory tidy service is unavailable")
+		return
+	}
+	result, err := a.memoryTidy.Tidy(c.Request.Context(), target)
+	switch {
+	case err == nil:
+		resp := api.AgentTidyMemoryResponse{
+			AgentActorId: result.AgentActorID,
+			Status:       api.AgentTidyMemoryStatus(result.Status),
+			Message:      result.Message,
+		}
+		if result.RetryAfterSeconds > 0 {
+			seconds := result.RetryAfterSeconds
+			resp.RetryAfterSeconds = &seconds
+		}
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, resp)
+	case errors.Is(err, agentruntimestate.ErrMemoryTidyRateLimited):
+		seconds := result.RetryAfterSeconds
+		if seconds < 1 {
+			seconds = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		a.writeAgentAPIErrorWithDetails(
+			c,
+			http.StatusTooManyRequests,
+			api.AgentApiErrorCodeRateLimited,
+			"Memory tidy was triggered recently; retry after cooldown",
+			&api.AgentApiErrorDetails{RetryAfterSeconds: &seconds},
+		)
+	case errors.Is(err, agentruntimestate.ErrMemoryTidyUnavailable):
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Memory tidy service is unavailable")
+	case errors.Is(err, agentruntimestate.ErrInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Memory tidy request is invalid")
+	default:
+		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Memory tidy could not be completed")
 	}
 }

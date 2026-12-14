@@ -147,3 +147,42 @@ components:
         total_affected:
           type: integer
           minimum: 0
+    AgentTidyMemoryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When omitted, tidies
+            the calling Agent's working memory.
+    AgentTidyMemoryStatus:
+      type: string
+      enum:
+        - started
+        - already_running
+        - rate_limited
+        - noop
+      x-enum-varnames:
+        - AgentTidyMemoryStatusStarted
+        - AgentTidyMemoryStatusAlreadyRunning
+        - AgentTidyMemoryStatusRateLimited
+        - AgentTidyMemoryStatusNoop
+    AgentTidyMemoryResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - status
+        - message
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/AgentTidyMemoryStatus"
+        message:
+          type: string
+          maxLength: 500
+        retry_after_seconds:
+          type: integer
+          minimum: 0

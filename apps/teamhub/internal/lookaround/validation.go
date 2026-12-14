@@ -45,6 +45,8 @@ const (
 	DefaultSnoozeDurationHours = 24
 	// MaxScopeEntries limits how many repositories or channels a single config may watch.
 	MaxScopeEntries = 20
+	// MaxFocusPromptRunes caps the length of an Agent's Look Around focus_prompt.
+	MaxFocusPromptRunes = 1000
 )
 
 var (
@@ -281,6 +283,24 @@ func isValidRepoSlug(slug string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateFocusPrompt trims and validates an optional Look Around focus prompt.
+// It normalizes CRLF to LF, rejects control characters other than newline/tab,
+// and enforces MaxFocusPromptRunes.
+func ValidateFocusPrompt(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	trimmed := strings.TrimSpace(normalized)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > MaxFocusPromptRunes {
+		return "", fmt.Errorf("%w: focus_prompt must be at most %d characters", ErrInvalid, MaxFocusPromptRunes)
+	}
+	if hasControlChar(trimmed, true) || strings.ContainsAny(trimmed, "\r\u2028\u2029") {
+		return "", fmt.Errorf("%w: focus_prompt contains unsupported control characters", ErrInvalid)
+	}
+	return trimmed, nil
 }
 
 // ValidateDedupeKey ensures an explicit suggestion dedupe_key uses a strict

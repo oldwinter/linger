@@ -56,38 +56,51 @@ type ExternalLink struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// ActiveAutomationSummary summarizes an enabled Routine directly linked to a
+// Work Item via room_reminders.work_item_id.
+type ActiveAutomationSummary struct {
+	ID             string     `json:"id"`
+	RoomID         string     `json:"room_id"`
+	Name           string     `json:"name"`
+	CadenceKind    string     `json:"cadence_kind,omitempty"`
+	Enabled        bool       `json:"enabled"`
+	NextRunAt      *time.Time `json:"next_run_at,omitempty"`
+	LastFireStatus *string    `json:"last_fire_status,omitempty"`
+}
+
 // Item is the canonical projection of a Work Item returned by TeamHub services.
 type Item struct {
-	ID                        string                `json:"id"`
-	TenantID                  string                `json:"tenant_id"`
-	Number                    int64                 `json:"number"`
-	Kind                      string                `json:"kind"`
-	Title                     string                `json:"title"`
-	Description               string                `json:"description"`
-	ReferencedActors          []Actor               `json:"referenced_actors"`
-	Priority                  string                `json:"priority"`
-	State                     string                `json:"state"`
-	Resolution                *string               `json:"resolution,omitempty"`
-	WaitReason                *string               `json:"wait_reason,omitempty"`
-	WakeSource                *string               `json:"wake_source,omitempty"`
-	SnoozedUntil              *time.Time            `json:"snoozed_until,omitempty"`
-	ExternalLinks             []ExternalLink        `json:"external_links"`
-	ParentWorkItemID          *string               `json:"parent_work_item_id,omitempty"`
-	ParentWorkItem            *HierarchyRef         `json:"parent_work_item,omitempty"`
-	ChildWorkItems            []HierarchyRef        `json:"child_work_items"`
-	Deliverables              []Deliverable         `json:"deliverables"`
-	WaitingWatchdogNotifiedAt *time.Time            `json:"waiting_watchdog_notified_at,omitempty"`
-	Version                   int64                 `json:"version"`
-	CreatedBy                 Actor                 `json:"created_by"`
-	UpdatedBy                 Actor                 `json:"updated_by"`
-	Assignees                 []Assignment          `json:"assignees"`
-	ExplicitAccessGrants      []AccessGrant         `json:"explicit_access_grants"`
-	OriginRoomID              *string               `json:"origin_room_id,omitempty"`
-	OriginRoomName            *string               `json:"origin_room_name,omitempty"`
-	OriginMessageID           *string               `json:"origin_message_id,omitempty"`
-	WorkRoomID                *string               `json:"work_room_id,omitempty"`
-	AssignedExternally        *bool                 `json:"assigned_externally,omitempty"`
-	TaskExecution             *TaskExecutionSummary `json:"task_execution,omitempty"`
+	ID                        string                    `json:"id"`
+	TenantID                  string                    `json:"tenant_id"`
+	Number                    int64                     `json:"number"`
+	Kind                      string                    `json:"kind"`
+	Title                     string                    `json:"title"`
+	Description               string                    `json:"description"`
+	ReferencedActors          []Actor                   `json:"referenced_actors"`
+	Priority                  string                    `json:"priority"`
+	State                     string                    `json:"state"`
+	Resolution                *string                   `json:"resolution,omitempty"`
+	WaitReason                *string                   `json:"wait_reason,omitempty"`
+	WakeSource                *string                   `json:"wake_source,omitempty"`
+	SnoozedUntil              *time.Time                `json:"snoozed_until,omitempty"`
+	ExternalLinks             []ExternalLink            `json:"external_links"`
+	ParentWorkItemID          *string                   `json:"parent_work_item_id,omitempty"`
+	ParentWorkItem            *HierarchyRef             `json:"parent_work_item,omitempty"`
+	ChildWorkItems            []HierarchyRef            `json:"child_work_items"`
+	Deliverables              []Deliverable             `json:"deliverables"`
+	ActiveAutomations         []ActiveAutomationSummary `json:"active_automations,omitempty"`
+	WaitingWatchdogNotifiedAt *time.Time                `json:"waiting_watchdog_notified_at,omitempty"`
+	Version                   int64                     `json:"version"`
+	CreatedBy                 Actor                     `json:"created_by"`
+	UpdatedBy                 Actor                     `json:"updated_by"`
+	Assignees                 []Assignment              `json:"assignees"`
+	ExplicitAccessGrants      []AccessGrant             `json:"explicit_access_grants"`
+	OriginRoomID              *string                   `json:"origin_room_id,omitempty"`
+	OriginRoomName            *string                   `json:"origin_room_name,omitempty"`
+	OriginMessageID           *string                   `json:"origin_message_id,omitempty"`
+	WorkRoomID                *string                   `json:"work_room_id,omitempty"`
+	AssignedExternally        *bool                     `json:"assigned_externally,omitempty"`
+	TaskExecution             *TaskExecutionSummary     `json:"task_execution,omitempty"`
 	// Mandate is set when Another Me created the Work Item under one of its
 	// Human's rules.
 	Mandate    *ItemMandate `json:"mandate,omitempty"`

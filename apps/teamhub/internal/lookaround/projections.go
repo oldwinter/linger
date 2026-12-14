@@ -81,6 +81,10 @@ func projectPublicConfig(row store.AgentLookAroundConfig) httpapi.AgentLookAroun
 		reason := row.AutoDisabledReason
 		out.AutoDisabledReason = &reason
 	}
+	if row.FocusPrompt.Valid && strings.TrimSpace(row.FocusPrompt.String) != "" {
+		focus := row.FocusPrompt.String
+		out.FocusPrompt = &focus
+	}
 	if row.NextRunAt.Valid {
 		ts := row.NextRunAt.Time.UTC()
 		out.NextRunAt = &ts
@@ -151,6 +155,7 @@ func projectAgentConfigFromPublic(cfg httpapi.AgentLookAroundConfig) api.AgentLo
 		AutoDisabledReason:       cfg.AutoDisabledReason,
 		ScopeRepos:               cfg.ScopeRepos,
 		ScopeChannels:            cfg.ScopeChannels,
+		FocusPrompt:              cfg.FocusPrompt,
 		PolicyMode:               api.AgentLookAroundConfigPolicyMode(cfg.PolicyMode),
 		NextRunAt:                cfg.NextRunAt,
 		LastRunAt:                cfg.LastRunAt,
@@ -212,6 +217,8 @@ func convertAgentConfigUpdateRequest(req api.AgentLookAroundConfigUpdateRequest)
 		FeaturedSuggestionsLimit: req.FeaturedSuggestionsLimit,
 		ScopeRepos:               req.ScopeRepos,
 		ScopeChannels:            req.ScopeChannels,
+		FocusPrompt:              req.FocusPrompt,
+		ClearFocusPrompt:         req.ClearFocusPrompt,
 	}
 }
 
@@ -238,4 +245,55 @@ func truncateRunes(value string, maxRunes int) string {
 		return value
 	}
 	return string([]rune(value)[:maxRunes])
+}
+
+func upsertParamsFromConfig(
+	current store.AgentLookAroundConfig,
+	agentActorID, tenantID string,
+	nextRun, lastRunAt pgtype.Timestamptz,
+	lastStatus, lastError, updatedByActorID string,
+) store.UpsertAgentLookAroundConfigParams {
+	return store.UpsertAgentLookAroundConfigParams{
+		AgentActorID:             agentActorID,
+		TenantID:                 tenantID,
+		Enabled:                  current.Enabled,
+		CadencePreset:            current.CadencePreset,
+		IntervalHours:            current.IntervalHours,
+		WeekdaysOnly:             current.WeekdaysOnly,
+		ActiveHoursStart:         current.ActiveHoursStart,
+		ActiveHoursEnd:           current.ActiveHoursEnd,
+		Timezone:                 current.Timezone,
+		MaxDurationSec:           current.MaxDurationSec,
+		MaxActiveSuggestions:     current.MaxActiveSuggestions,
+		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
+		ConsecutiveFailures:      current.ConsecutiveFailures,
+		AutoDisabledAt:           current.AutoDisabledAt,
+		AutoDisabledReason:       current.AutoDisabledReason,
+		ScopeReposJson:           current.ScopeReposJson,
+		ScopeChannelsJson:        current.ScopeChannelsJson,
+		NextRunAt:                nextRun,
+		LastRunAt:                lastRunAt,
+		LastStatus:               lastStatus,
+		LastError:                lastError,
+		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
+		UpdatedByActorID:         optionalText(updatedByActorID),
+	}
+}
+
+func resolveFocusPromptPatch(current pgtype.Text, focusPrompt *string, clearFocus *bool) (pgtype.Text, error) {
+	if clearFocus != nil && *clearFocus {
+		return pgtype.Text{}, nil
+	}
+	if focusPrompt == nil {
+		return current, nil
+	}
+	validated, err := ValidateFocusPrompt(*focusPrompt)
+	if err != nil {
+		return pgtype.Text{}, err
+	}
+	if validated == "" {
+		return pgtype.Text{}, nil
+	}
+	return pgtype.Text{String: validated, Valid: true}, nil
 }

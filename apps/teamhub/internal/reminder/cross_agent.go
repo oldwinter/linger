@@ -132,6 +132,91 @@ func resolveSponsorSpecialistInTx(
 	}, nil
 }
 
+func resolveCrossAgentTargetDirectRoomReadTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	auth agentauth.Authorization,
+	targetAgentActorID string,
+) (store.Room, error) {
+	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
+		if errors.Is(err, agentcredential.ErrInvalid) {
+			return store.Room{}, ErrNotFound
+		}
+		return store.Room{}, err
+	}
+	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	if err != nil {
+		return store.Room{}, err
+	}
+	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
+		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
+		return store.Room{}, ErrNotFound
+	}
+	if err != nil {
+		return store.Room{}, err
+	}
+	return direct, nil
+}
+
+func prepareCrossAgentTargetDirectRoomWriteTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	auth agentauth.Authorization,
+	targetAgentActorID string,
+	replayKey idempotency.Key,
+	requestHash []byte,
+) (store.Room, idempotency.Record, bool, error) {
+	if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, targetAgentActorID); err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
+		if errors.Is(err, agentcredential.ErrInvalid) {
+			return store.Room{}, idempotency.Record{}, false, ErrNotFound
+		}
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	stored, replayed, err := idempotency.Lookup(ctx, tx, replayKey, requestHash)
+	if errors.Is(err, idempotency.ErrConflict) {
+		return store.Room{}, idempotency.Record{}, false, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	if err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if replayed {
+		return store.Room{}, stored, true, nil
+	}
+	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
+		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
+		return store.Room{}, idempotency.Record{}, false, ErrNotFound
+	}
+	if err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+direct.ID); err != nil {
+		return store.Room{}, idempotency.Record{}, false, err
+	}
+	if _, err := queries.LockActiveRoomForMutation(ctx, direct.ID); err != nil {
+		return store.Room{}, idempotency.Record{}, false, notFound(err)
+	}
+	return direct, idempotency.Record{}, false, nil
+}
+
 // CreateForTargetAgent provisions a Routine in the target specialist Agent's
 // Direct Room with the shared Sponsor, mentioning targetAgentActorID.
 //
@@ -242,6 +327,12 @@ func (s *Service) CreateForTargetAgent(
 	if err := lockMention(ctx, queries, direct.Room.ID, input.MentionActorID); err != nil {
 		return Result{}, err
 	}
+	if err := validateRunsInRoomTx(ctx, queries, direct.Room.ID, normalized.runsInMode); err != nil {
+		return Result{}, err
+	}
+	if err := validateReminderWorkItemTx(ctx, queries, auth.TenantID, auth.AgentActorID, normalized.workItemID); err != nil {
+		return Result{}, err
+	}
 	if err := checkLimits(ctx, queries, targetAuthority, nil, normalized.cadence.Kind, normalized.enabled); err != nil {
 		return Result{}, err
 	}
@@ -276,6 +367,11 @@ func (s *Service) CreateForTargetAgent(
 		Enabled:         normalized.enabled,
 		NextRunAt:       optionalTimestamptz(next),
 		TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
+		WorkItemID:              optionalText(normalized.workItemID),
+		ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
+		MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
+		RunsInMode:              normalized.runsInMode,
+		ResultsToMode:           normalized.resultsToMode,
 	})
 	if err != nil {
 		return Result{}, err

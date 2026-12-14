@@ -2,6 +2,7 @@ package proactive
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
@@ -378,6 +379,13 @@ func TestNormalizeLinearAndWebhookSubscriptionKeys(t *testing.T) {
 	whKey, ok, err := SubscriptionKeyFromEvent(whEv)
 	if err != nil || !ok || whKey.SourceType != SubscriptionSourceWebhook || whKey.NormalizedKey != "wh_0123456789abcdef0123456789abcdef:inc-999" {
 		t.Fatalf("SubscriptionKeyFromEvent(whEv) = %+v ok=%v err=%v", whKey, ok, err)
+	}
+	// P1-7: Real webhook ID stays strictly in internal NormalizedKey, NEVER in user/agent DisplayLabel.
+	if strings.Contains(whKey.DisplayLabel, "wh_0123456789abcdef0123456789abcdef") {
+		t.Fatalf("DisplayLabel leaked real webhook ID: %q", whKey.DisplayLabel)
+	}
+	if whKey.DisplayLabel != "inc-999" {
+		t.Fatalf("DisplayLabel = %q, want inc-999", whKey.DisplayLabel)
 	}
 	if IsHumanAuthoredEvent(whEv) {
 		t.Fatalf("expected automated WebhookEvent to be non-human")

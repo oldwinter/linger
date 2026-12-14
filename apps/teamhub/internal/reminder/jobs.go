@@ -88,7 +88,7 @@ func (w *fireWorker) Work(ctx context.Context, job *river.Job[FireArgs]) error {
 		if job.Attempt < fireMaxAttempts {
 			return err
 		}
-		skipped, skipErr := w.service.skipOccurrence(ctx, args.ReminderID, args.DueAt)
+		skipped, skipErr := w.service.skipOccurrence(ctx, args.ReminderID, args.DueAt, err)
 		if skipErr != nil {
 			return skipErr
 		}

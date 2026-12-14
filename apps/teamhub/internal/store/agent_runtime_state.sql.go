@@ -381,6 +381,27 @@ func (q *Queries) ClaimAgentLocalRun(ctx context.Context, arg ClaimAgentLocalRun
 	return i, err
 }
 
+const claimAgentLocalRunCancellation = `-- name: ClaimAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
+WHERE context_key=$1::text
+  AND run_id=$2::text
+  AND status='running'
+  AND NOT cancellation_requested
+`
+
+type ClaimAgentLocalRunCancellationParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) ClaimAgentLocalRunCancellation(ctx context.Context, arg ClaimAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const completeAgentRuntimeSteerInput = `-- name: CompleteAgentRuntimeSteerInput :execrows
 UPDATE agent_runtime_inputs
 SET status='handled',selection_result=$1::jsonb,
@@ -415,6 +436,45 @@ func (q *Queries) CompleteAgentRuntimeSteerInput(ctx context.Context, arg Comple
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const completeRoutineRunsForLocalRun = `-- name: CompleteRoutineRunsForLocalRun :exec
+UPDATE routine_runs
+SET status = $1::text,
+    finished_at = clock_timestamp(),
+    summary = CASE WHEN $2::text <> '' THEN $2::text ELSE summary END,
+    error_message = CASE WHEN $3::text <> '' THEN $3::text ELSE error_message END,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $4::text
+  AND status = 'running'
+  AND (
+    run_session_id = $5::text
+    OR (
+      cardinality($6::text[]) > 0
+      AND message_id = ANY($6::text[])
+    )
+  )
+`
+
+type CompleteRoutineRunsForLocalRunParams struct {
+	Status       string   `json:"status"`
+	Summary      string   `json:"summary"`
+	ErrorMessage string   `json:"error_message"`
+	TenantID     string   `json:"tenant_id"`
+	RunSessionID string   `json:"run_session_id"`
+	MessageIds   []string `json:"message_ids"`
+}
+
+func (q *Queries) CompleteRoutineRunsForLocalRun(ctx context.Context, arg CompleteRoutineRunsForLocalRunParams) error {
+	_, err := q.db.Exec(ctx, completeRoutineRunsForLocalRun,
+		arg.Status,
+		arg.Summary,
+		arg.ErrorMessage,
+		arg.TenantID,
+		arg.RunSessionID,
+		arg.MessageIds,
+	)
+	return err
 }
 
 const consumeAgentRuntimeLocalComputerEnrollment = `-- name: ConsumeAgentRuntimeLocalComputerEnrollment :one
@@ -2299,6 +2359,27 @@ func (q *Queries) IsAgentExecutionContextRoomAuthorized(ctx context.Context, arg
 	return exists, err
 }
 
+const linkRoutineRunsToLocalRun = `-- name: LinkRoutineRunsToLocalRun :exec
+UPDATE routine_runs
+SET run_session_id = $1::text,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $2::text
+  AND status = 'running'
+  AND message_id = ANY($3::text[])
+  AND (run_session_id IS NULL OR run_session_id = $1::text)
+`
+
+type LinkRoutineRunsToLocalRunParams struct {
+	RunSessionID string   `json:"run_session_id"`
+	TenantID     string   `json:"tenant_id"`
+	MessageIds   []string `json:"message_ids"`
+}
+
+func (q *Queries) LinkRoutineRunsToLocalRun(ctx context.Context, arg LinkRoutineRunsToLocalRunParams) error {
+	_, err := q.db.Exec(ctx, linkRoutineRunsToLocalRun, arg.RunSessionID, arg.TenantID, arg.MessageIds)
+	return err
+}
+
 const listAgentContextMessageSteers = `-- name: ListAgentContextMessageSteers :many
 SELECT context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, source_inbox_id, status, selection_result, steer_group_id, local_run_id, steer_outcome, created_at, updated_at FROM agent_runtime_inputs
 WHERE context_key=$1::text AND status='steering'
@@ -3174,7 +3255,10 @@ func (q *Queries) ListMaterializableAgentRuntimeRegistrationsAfter(ctx context.C
 const listMessagesRoutineModelOverrides = `-- name: ListMessagesRoutineModelOverrides :many
 SELECT m.id AS message_id,
        coalesce(m.fired_routine_id, '')::text AS fired_routine_id,
-       coalesce(rr.model_override, '')::text AS model_override
+       coalesce(rr.model_override, '')::text AS model_override,
+       coalesce(rr.reasoning_effort_override, '')::text AS reasoning_effort_override,
+       coalesce(rr.runs_in_mode, 'room')::text AS runs_in_mode,
+       coalesce(rr.results_to_mode, 'room')::text AS results_to_mode
 FROM messages m
 LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
@@ -3189,9 +3273,12 @@ type ListMessagesRoutineModelOverridesParams struct {
 }
 
 type ListMessagesRoutineModelOverridesRow struct {
-	MessageID      string `json:"message_id"`
-	FiredRoutineID string `json:"fired_routine_id"`
-	ModelOverride  string `json:"model_override"`
+	MessageID               string `json:"message_id"`
+	FiredRoutineID          string `json:"fired_routine_id"`
+	ModelOverride           string `json:"model_override"`
+	ReasoningEffortOverride string `json:"reasoning_effort_override"`
+	RunsInMode              string `json:"runs_in_mode"`
+	ResultsToMode           string `json:"results_to_mode"`
 }
 
 func (q *Queries) ListMessagesRoutineModelOverrides(ctx context.Context, arg ListMessagesRoutineModelOverridesParams) ([]ListMessagesRoutineModelOverridesRow, error) {
@@ -3203,7 +3290,14 @@ func (q *Queries) ListMessagesRoutineModelOverrides(ctx context.Context, arg Lis
 	items := []ListMessagesRoutineModelOverridesRow{}
 	for rows.Next() {
 		var i ListMessagesRoutineModelOverridesRow
-		if err := rows.Scan(&i.MessageID, &i.FiredRoutineID, &i.ModelOverride); err != nil {
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.FiredRoutineID,
+			&i.ModelOverride,
+			&i.ReasoningEffortOverride,
+			&i.RunsInMode,
+			&i.ResultsToMode,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -5471,7 +5565,7 @@ func (q *Queries) ReplaceAgentServiceEpoch(ctx context.Context) error {
 	return err
 }
 
-const requestAgentLocalRunCancellation = `-- name: RequestAgentLocalRunCancellation :exec
+const requestAgentLocalRunCancellation = `-- name: RequestAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
 WHERE context_key=$1::text AND run_id=$2::text AND status='running'
 `
@@ -5481,9 +5575,12 @@ type RequestAgentLocalRunCancellationParams struct {
 	RunID      string `json:"run_id"`
 }
 
-func (q *Queries) RequestAgentLocalRunCancellation(ctx context.Context, arg RequestAgentLocalRunCancellationParams) error {
-	_, err := q.db.Exec(ctx, requestAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
-	return err
+func (q *Queries) RequestAgentLocalRunCancellation(ctx context.Context, arg RequestAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, requestAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const requeueAgentLocalRun = `-- name: RequeueAgentLocalRun :execrows
@@ -5507,6 +5604,27 @@ type RequeueAgentLocalRunParams struct {
 
 func (q *Queries) RequeueAgentLocalRun(ctx context.Context, arg RequeueAgentLocalRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, requeueAgentLocalRun, arg.RunID, arg.ContextKey, arg.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetAgentLocalRunCancellation = `-- name: ResetAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=false,updated_at=clock_timestamp()
+WHERE context_key=$1::text
+  AND run_id=$2::text
+  AND status='running'
+  AND cancellation_requested
+`
+
+type ResetAgentLocalRunCancellationParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) ResetAgentLocalRunCancellation(ctx context.Context, arg ResetAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resetAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
 	if err != nil {
 		return 0, err
 	}

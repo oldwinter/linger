@@ -194,7 +194,7 @@ function buildWatchPrCommand(
     defaultTarget: "room",
     unavailableInTask: `${group} watch-pr is unavailable inside a Task context; ask the coordinator Room Meta instead.`,
     usage: [
-      `teamhub ${group} watch-pr <owner/repo#number|github-pr-url> [--for <duration> | --hours 1-168 | --by <rfc3339>] [--max-attempts 1-3] [--target-agent-id <actor-id>] [--work-item-id <id>] [--task-id <id>] [--head-sha <sha>] [--model <override>] [--name <name>] [--content <instruction>]`,
+      `teamhub ${group} watch-pr <owner/repo#number|github-pr-url> [--for <duration> | --hours 1-168 | --by <rfc3339>] [--max-attempts 1-3] [--target-agent-id <actor-id>] [--work-item <id>] [--task-id <id>] [--head-sha <sha>] [--model <override>] [--effort low|medium|high|xhigh] [--name <name>] [--content <instruction>]`,
     ],
     arguments: [
       "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
@@ -215,9 +215,10 @@ function buildWatchPrCommand(
       "--target-agent-id": optFlag(
         "Optional active General Agent Actor ID owned by your Sponsor; mounts this PR watch in that Agent's Direct Room.",
       ),
-      "--work-item-id": optFlag(
-        "Optional Work Item ID linked to this PR watch.",
+      "--work-item": optFlag(
+        "Optional same-Tenant Work Item ID linked to this PR watch (first-class FK).",
       ),
+      "--work-item-id": optFlag("Compatibility alias for --work-item."),
       "--task-id": optFlag("Optional Task ID linked to this PR watch."),
       "--head-sha": optFlag(
         "Optional initial PR head commit SHA (7-40 hex chars).",
@@ -228,6 +229,9 @@ function buildWatchPrCommand(
       ...watchPrBodyOptions,
       "--model": optFlag(
         "Optional model or tier override when the Automation fires.",
+      ),
+      "--effort": optFlag(
+        "Optional reasoning effort override when the Automation fires (low, medium, high, or xhigh).",
       ),
       "--mention-actor-id": optFlag(
         "Agent Actor ID to mention on wake; defaults to self (or target Agent when --target-agent-id is set).",
@@ -253,6 +257,10 @@ function buildWatchPrCommand(
         instruction: { type: "string", minLength: 1, maxLength: 50000 },
         mention_actor_id: { type: "string", minLength: 1, maxLength: 64 },
         model_override: { type: "string", minLength: 1, maxLength: 128 },
+        reasoning_effort_override: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh"],
+        },
         timezone: { type: "string", minLength: 1, maxLength: 255 },
       },
       required: ["pr"],
@@ -316,10 +324,18 @@ function buildWatchPrCommand(
         option(args, "--target-agent-id"),
         "--target-agent-id",
       );
-      const workItemId = validateIdFlag(
+      const workItemPrimary = validateIdFlag(
+        option(args, "--work-item"),
+        "--work-item",
+      );
+      const workItemAlias = validateIdFlag(
         option(args, "--work-item-id"),
         "--work-item-id",
       );
+      if (workItemPrimary !== undefined && workItemAlias !== undefined) {
+        throw conflictingFlags(["--work-item", "--work-item-id"]);
+      }
+      const workItemId = workItemPrimary ?? workItemAlias;
       const taskId = validateIdFlag(option(args, "--task-id"), "--task-id");
       const headShaRaw = option(args, "--head-sha");
       let headSha: string | undefined;
@@ -344,6 +360,19 @@ function buildWatchPrCommand(
       const mention = explicitMention ?? (targetAgentId ? undefined : "self");
       const timezone = option(args, "--timezone");
       const model = option(args, "--model");
+      const rawEffort = option(args, "--effort");
+      let effort: string | undefined;
+      if (rawEffort !== undefined) {
+        const normalizedEffort = rawEffort.trim().toLowerCase();
+        if (!["low", "medium", "high", "xhigh"].includes(normalizedEffort)) {
+          throw invalidFlag(
+            "--effort",
+            "invalid_value",
+            `expected low, medium, high, or xhigh; got ${echo(rawEffort)}.`,
+          );
+        }
+        effort = normalizedEffort;
+      }
 
       const input: Json = {
         pr,
@@ -358,6 +387,7 @@ function buildWatchPrCommand(
         ...optionalField("name", name),
         ...optionalField("instruction", customBody),
         ...optionalField("model_override", model),
+        ...optionalField("reasoning_effort_override", effort),
         ...optionalField("timezone", timezone),
       };
       return { input };

@@ -1548,6 +1548,26 @@ operations:
       - run
     server_action: run_routine
   - method: GET
+    path: /v0/routines/{routineId}/runs
+    operation_id: listRoutineRuns
+    domain: routine
+    status: mapped
+    tier: A
+    mapped_cli:
+      - automation
+      - runs
+    server_action: list_routine_runs
+  - method: POST
+    path: /v0/routines/{routineId}/runs/{runId}/cancel
+    operation_id: cancelRoutineRun
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - automation
+      - cancel-run
+    server_action: cancel_routine_run
+  - method: GET
     path: /v0/session
     operation_id: getSession
     domain: auth

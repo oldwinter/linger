@@ -37,3 +37,43 @@ forget:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+tidy:
+  post:
+    tags: [Agent Business API]
+    operationId: tidyAgentMemory
+    summary: Trigger working memory consolidation (tidy) for the calling Agent or a same-Sponsor Specialist Agent.
+    description: >-
+      Triggers the Ops-Diff memory consolidation pipeline for the calling Agent or an optional
+      same-Sponsor target Agent. Enforces single-flight idempotency and per-Agent rate limiting.
+      Disallowed in Task Contexts and External Non-Owner rooms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/memory-forget.yaml#/components/schemas/AgentTidyMemoryRequest"
+    responses:
+      "200":
+        description: Tidy trigger status (started, already_running, or noop).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/memory-forget.yaml#/components/schemas/AgentTidyMemoryResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "429":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/TooManyRequests"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

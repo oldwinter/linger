@@ -204,6 +204,8 @@ export interface ExecutionSpec {
   reasoningEffortOverride?: string;
   /** Optional per-Run model override (same harness, e.g. Routine model_override). */
   modelOverride?: string;
+  /** When true, runs in a clean isolated ephemeral session without loading or overwriting the Room's saved session checkpoint. */
+  freshSession?: boolean;
   /** Marks a bounded zero-tool continuation turn after an empty assistant turn. */
   toolFreeContinuation?: boolean;
   signal?: AbortSignal;

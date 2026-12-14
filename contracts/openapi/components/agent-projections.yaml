@@ -196,6 +196,11 @@ components:
             $ref: "./work-items.yaml#/components/schemas/WorkItemDeliverable"
         waiting_watchdog_notified_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        active_automations:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemActiveAutomation"
         resolution:
           $ref: "./work-items.yaml#/components/schemas/WorkItemResolution"
         version:

@@ -175,20 +175,38 @@ func isTeamHubOutputPathFlag(flag string) bool {
 	return lower == "-o" || lower == "--output" || lower == "--output-file" || strings.HasSuffix(lower, "-output")
 }
 
+// isTeamHubPrecheckGuardedPath reports whether a TeamHub CLI command belongs to
+// the automation/routine/memory/look-around families that must never receive
+// blanket runtime prefix allow rules and must always pass through --precheck
+// inspection in the Daemon permission reviewer.
+func isTeamHubPrecheckGuardedPath(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(path[0])) {
+	case "automation", "routine", "memory":
+		return true
+	case "agent":
+		return len(path) >= 2 && strings.ToLower(strings.TrimSpace(path[1])) == "look-around"
+	default:
+		return false
+	}
+}
+
 // defaultTeamHubJudgeFlags provides defense-in-depth against stale or tampered
-// manifests so automation/routine create/update invocations carrying --precheck
-// and file-writing TeamHub commands carrying -o/--output are always routed
-// through the Daemon permission reviewer instead of receiving blanket runtime
-// prefix allow rules.
+// manifests so automation/routine/memory/look-around invocations carrying
+// --precheck and file-writing TeamHub commands carrying -o/--output are always
+// routed through the Daemon permission reviewer instead of receiving blanket
+// runtime prefix allow rules.
 func defaultTeamHubJudgeFlags(path []string) []string {
-	if len(path) == 2 && (path[0] == "automation" || path[0] == "routine") &&
-		(path[1] == "create" || path[1] == "update") {
-		return []string{"--precheck"}
+	var out []string
+	if isTeamHubPrecheckGuardedPath(path) {
+		out = append(out, "--precheck")
 	}
 	if flags, ok := defaultTeamHubOutputFlagCommands[strings.ToLower(strings.Join(path, " "))]; ok {
-		return flags
+		out = append(out, flags...)
 	}
-	return nil
+	return out
 }
 
 func effectiveTeamHubJudgeFlags(path, declared []string) []string {

@@ -17,6 +17,14 @@ import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
 import type { MemoryClient } from "./client.js";
 import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
 import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
+import {
+  MemoryTidyGate,
+  memoryTargetKey,
+  outputText,
+  type MemoryTidyResult,
+  type MemoryTidyStatus,
+} from "./tidy-gate.js";
+export type { MemoryTidyResult, MemoryTidyStatus };
 import type {
   MemoryTurnGuard,
   SilentDeleteReconcileResult,
@@ -457,6 +465,7 @@ export class AgentMemoryCoordinator {
   readonly #runs = new Map<string, number>();
   // When an Agent with unconsolidated work last finished a succeeded Run.
   readonly #lastRunAt = new Map<string, number>();
+  readonly #tidyGate = new MemoryTidyGate();
   readonly #timer: ReturnType<typeof setInterval>;
   constructor(
     private readonly options: {
@@ -539,6 +548,21 @@ export class AgentMemoryCoordinator {
   /** Extracts and consolidates now, without waiting for Runs or idleness. */
   wake(agentId: string): Promise<void> {
     return this.#wake(agentId, undefined, true);
+  }
+
+  /** Manually triggers one Ops-Diff memory consolidation pass for agentId. */
+  tidy(agentId: string): MemoryTidyResult {
+    return this.#tidyGate.evaluate({
+      agentId,
+      aborted: this.#stop.signal.aborted,
+      running: this.#running.has(agentId.trim()),
+      now: this.#now(),
+      onStart: (trimmed) => {
+        this.#backoff.delete(trimmed);
+        this.#settled.delete(trimmed);
+        void this.#wake(trimmed, undefined, true);
+      },
+    });
   }
 
   #extractionDue(agentId: string): boolean {
@@ -1500,25 +1524,4 @@ export class AgentMemoryCoordinator {
       { agentId, error },
     );
   }
-}
-
-function memoryTargetKey(
-  computerId: string,
-  runtime: string,
-  model: string,
-): string {
-  const encoded = JSON.stringify([computerId, runtime, model]);
-  if (Buffer.byteLength(encoded, "utf8") <= 512) return encoded;
-  return sha256Hex(encoded);
-}
-
-function outputText(
-  value: Record<string, unknown>,
-  field: string,
-  limit: number,
-): string {
-  const text = value[field];
-  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > limit)
-    throw new InvalidMemoryOutputError(`Invalid memory output: ${field}`);
-  return text;
 }

@@ -2,7 +2,11 @@ import type { ModelCall } from "../../../runtime-model-call.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { MemoryClient } from "./client.js";
-import { AgentMemoryCoordinator, type AgentMemoryHost } from "./coordinator.js";
+import {
+  AgentMemoryCoordinator,
+  type AgentMemoryHost,
+  type MemoryTidyResult,
+} from "./coordinator.js";
 import type {
   AgentMemoryFeatureDeps,
   AgentMemoryFileStore,
@@ -69,6 +73,8 @@ export interface AgentMemoryServices {
   readonly memoryTurnGuard: MemoryTurnGuard;
   /** Bind the host and begin shared maintenance; throws on a second call. */
   start(host: AgentMemoryHost): void;
+  /** Manually trigger one Ops-Diff memory consolidation pass for an Agent. */
+  tidy(agentId: string): MemoryTidyResult;
   /** Stop shared maintenance and drain in-flight work; concurrent calls share one completion. */
   close(): Promise<void>;
 }
@@ -140,6 +146,21 @@ export const createAgentMemoryServices = (
           : {}),
         ...(options.now ? { now: options.now } : {}),
       });
+    },
+    tidy(agentId) {
+      if (closed || !started) {
+        return {
+          status: "noop",
+          message: "Agent memory maintenance is not active",
+        };
+      }
+      if (!coordinator) {
+        return {
+          status: "noop",
+          message: "Agent memory maintenance is not configured",
+        };
+      }
+      return coordinator.tidy(agentId);
     },
     close: () =>
       (closePromise ??= (async () => {

@@ -970,22 +970,28 @@ WHERE wi.archived_at IS NULL
       SELECT 1 FROM room_reminders rr
       WHERE rr.tenant_id = wi.tenant_id
         AND rr.enabled
-        AND rr.cadence_kind = 'once_wait'
         AND (rr.next_run_at IS NULL OR rr.next_run_at > $2::timestamptz)
         AND (
-            rr.wait_event_key = wi.id
+            rr.work_item_id = wi.id
             OR (
-                wi.wake_source IS NOT NULL
-                AND EXISTS (
-                    SELECT 1 FROM work_item_room_links link
-                    WHERE link.work_item_id = wi.id
-                      AND link.tenant_id = wi.tenant_id
-                      AND link.room_id = rr.room_id
-                )
+                rr.work_item_id IS NULL
+                AND rr.cadence_kind = 'once_wait'
                 AND (
-                    rr.wait_event_source = wi.wake_source
-                    OR rr.wait_event_key = wi.wake_source
-                    OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
+                    rr.wait_event_key = wi.id
+                    OR (
+                        wi.wake_source IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM work_item_room_links link
+                            WHERE link.work_item_id = wi.id
+                              AND link.tenant_id = wi.tenant_id
+                              AND link.room_id = rr.room_id
+                        )
+                        AND (
+                            rr.wait_event_source = wi.wake_source
+                            OR rr.wait_event_key = wi.wake_source
+                            OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
+                        )
+                    )
                 )
             )
         )

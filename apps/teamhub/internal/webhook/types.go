@@ -28,19 +28,22 @@ const (
 
 // Gateway limits and defaults.
 const (
-	MaxInboundBodyBytes     = 1 << 20 // 1 MiB strict inbound body cap
-	DefaultRateLimitPerHour = 200
-	MinRateLimitPerHour     = 1
-	MaxRateLimitPerHour     = 10000
-	DefaultReplayWindow     = 5 * time.Minute
-	MaxNameRunes            = 120
-	DefaultListLimit        = 50
-	MaxListLimit            = 100
-	DefaultCheckLimit       = 20
-	MaxCheckPayloadBytes    = 64 << 10
-	MaxCheckRequestBytes    = 256 << 10
-	MaxPayloadSummaryBytes  = 8192
-	DedupeWindow            = 24 * time.Hour
+	MaxInboundBodyBytes          = 1 << 20 // 1 MiB strict inbound body cap
+	DefaultRateLimitPerHour      = 200
+	MinRateLimitPerHour          = 1
+	MaxRateLimitPerHour          = 10000
+	DefaultReplayWindow          = 5 * time.Minute
+	MaxNameRunes                 = 120
+	DefaultListLimit             = 50
+	MaxListLimit                 = 100
+	DefaultCheckLimit            = 20
+	MaxCheckPayloadBytes         = 64 << 10
+	MaxCheckRequestBytes         = 256 << 10
+	MaxPayloadSummaryBytes       = 8192
+	MaxContainsRunes             = 512
+	MaxSanitizedHeaders          = 64
+	MaxSanitizedHeaderValueRunes = 512
+	DedupeWindow                 = 24 * time.Hour
 )
 
 // Domain errors returned by the webhook service.
@@ -92,6 +95,7 @@ type Authority struct {
 // one webhook endpoint.
 type FilterConfig struct {
 	Where       []WhereRule `json:"where,omitempty"`
+	Contains    string      `json:"contains,omitempty"`
 	Pick        []string    `json:"pick,omitempty"`
 	SubjectFrom string      `json:"subject_from,omitempty"`
 }
@@ -132,16 +136,17 @@ type EndpointWithSecret struct {
 
 // Delivery records one inbound webhook attempt and its disposition.
 type Delivery struct {
-	ID             string         `json:"id"`
-	WebhookID      string         `json:"webhook_id"`
-	Adapter        Adapter        `json:"adapter"`
-	EventType      string         `json:"event_type,omitempty"`
-	SubjectKey     string         `json:"subject_key,omitempty"`
-	Status         string         `json:"status"`
-	HTTPStatus     int            `json:"http_status"`
-	PayloadSummary map[string]any `json:"payload_summary"`
-	ErrorCode      string         `json:"error_code,omitempty"`
-	ReceivedAt     time.Time      `json:"received_at"`
+	ID               string            `json:"id"`
+	WebhookID        string            `json:"webhook_id"`
+	Adapter          Adapter           `json:"adapter"`
+	EventType        string            `json:"event_type,omitempty"`
+	SubjectKey       string            `json:"subject_key,omitempty"`
+	Status           string            `json:"status"`
+	HTTPStatus       int               `json:"http_status"`
+	PayloadSummary   map[string]any    `json:"payload_summary"`
+	SanitizedHeaders map[string]string `json:"sanitized_headers,omitempty"`
+	ErrorCode        string            `json:"error_code,omitempty"`
+	ReceivedAt       time.Time         `json:"received_at"`
 }
 
 // CreateInput defines parameters for creating a new webhook endpoint.
@@ -155,12 +160,21 @@ type CreateInput struct {
 	Enabled          *bool
 }
 
+// FilterPatch updates individual FilterConfig fields while preserving omitted ones.
+type FilterPatch struct {
+	Where       *[]WhereRule
+	Contains    *string
+	Pick        *[]string
+	SubjectFrom *string
+}
+
 // UpdateInput defines mutable fields for updating an existing webhook endpoint.
 type UpdateInput struct {
 	Name             *string
 	TargetRoomID     **string
 	TargetAgentID    **string
 	Filters          *FilterConfig
+	FilterPatch      *FilterPatch
 	RateLimitPerHour *int
 	Enabled          *bool
 }
@@ -195,10 +209,11 @@ type WhereRuleFailure struct {
 
 // CheckInput configures a read-only dry-run filter check for one webhook endpoint.
 type CheckInput struct {
-	Limit      *int
-	RawPayload []byte
-	Payload    map[string]any
-	Filters    *FilterConfig
+	Limit         *int
+	RawPayload    []byte
+	Payload       map[string]any
+	SampleHeaders map[string]string
+	Filters       *FilterConfig
 }
 
 // CheckItem records the dry-run evaluation of one stored delivery or sample payload.

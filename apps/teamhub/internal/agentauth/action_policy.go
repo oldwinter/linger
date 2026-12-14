@@ -245,6 +245,21 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"list_routine_runs": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"cancel_routine_run": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 
 	// Agent registry and Bot packages (pre-Wave-0 legacy).
 	"list_agent_templates": {
@@ -1007,6 +1022,15 @@ var actionPolicyTable = map[string]ActionPolicy{
 		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	// Wave 2 Track 2A: Manual Agent memory tidy (Ops-Diff consolidate pass).
+	"tidy_memory": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
 

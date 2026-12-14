@@ -229,6 +229,13 @@ type ClaimedLocalRun struct {
 	// ModelOverride carries an optional per-Run model override from a fired
 	// Routine, read atomically when this Local Run was claimed.
 	ModelOverride string `json:"model_override,omitempty"`
+	// FreshSession indicates the fired Routine requested an isolated clean
+	// execution session without loading or overwriting the Room's persistent
+	// Runtime Session history.
+	FreshSession bool `json:"fresh_session,omitempty"`
+	// ResultsToMode carries an optional per-Run output delivery mode from a
+	// fired Routine ("room", "thread", "none"), read atomically on claim.
+	ResultsToMode string `json:"results_to_mode,omitempty"`
 	// RecoveryContext carries structured L2 restart-resume metadata when this
 	// Run was created to recover an interrupted earlier Run.
 	RecoveryContext *RunRecoveryContext `json:"recovery_context,omitempty"`

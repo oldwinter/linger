@@ -325,6 +325,12 @@ export const commandExamples: Record<string, string[]> = {
   run_routine: ["routine_one"],
   update_routine: ["routine_one", "--name", "Review"],
   delete_routine: ["routine_one"],
+  list_routine_runs: ["routine_one", "--limit", "10"],
+  cancel_routine_run: [
+    "routine_one",
+    "--run",
+    "rrun_0123456789abcdef0123456789abcdef",
+  ],
   watch_pr_routine: [
     "oldwinter/linger#42",
     "--for",
@@ -537,6 +543,7 @@ export const commandExamples: Record<string, string[]> = {
     "--reason",
     "Superseded by SSO",
   ],
+  tidy_memory: [],
   work_item_list: ["--state", "open"],
   work_item_get: ["wi_example_1"],
   work_item_create: [
@@ -857,6 +864,13 @@ export async function optionalAgentDomainMockResponse(
       scope?: "all" | "user" | "agent" | "knowledge";
     };
     return Response.json(memoryForgetMockPayload(body));
+  }
+  if (endpoint === "/api/agent/v1/memory/tidy") {
+    return Response.json({
+      agent_actor_id: "actor_agent_1",
+      status: "started",
+      message: "Agent working memory consolidation started.",
+    });
   }
   if (endpoint === "/api/agent/v1/work-items") {
     return Response.json({

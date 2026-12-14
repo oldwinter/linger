@@ -16,6 +16,13 @@ var (
 	clockPattern         = regexp.MustCompile(`^(?:[01][0-9]|2[0-3]):[0-5][0-9]$`)
 	modelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
 	waitEventKindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
+	githubRunURLPattern  = regexp.MustCompile(`^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/actions/runs/([0-9]+)(?:/.*)?(?:\?.*)?(?:#.*)?$`)
+	githubRunKeyPattern  = regexp.MustCompile(`^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#run:([0-9]+)$`)
+)
+
+const (
+	minMissedRunGraceMinutes = 1
+	maxMissedRunGraceMinutes = 7 * 24 * 60
 )
 
 var weekdayIndex = map[string]time.Weekday{
@@ -66,6 +73,119 @@ func normalizePrecheckCommand(value *string) (*string, error) {
 	return &trimmed, nil
 }
 
+func normalizeReasoningEffortOverride(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*value))
+	switch trimmed {
+	case ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh, ReasoningEffortXHigh:
+		return &trimmed, nil
+	default:
+		return nil, ErrReasoningEffortInvalid
+	}
+}
+
+func normalizeWorkItemID(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 128 {
+		return nil, ErrInvalid
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return nil, ErrInvalid
+		}
+	}
+	return &trimmed, nil
+}
+
+func normalizeMissedRunGraceMinutes(value *int) (*int, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if *value < minMissedRunGraceMinutes || *value > maxMissedRunGraceMinutes {
+		return nil, ErrMissedRunGraceInvalid
+	}
+	v := *value
+	return &v, nil
+}
+
+func normalizeRunsInMode(value *string) (string, error) {
+	if value == nil {
+		return RunsInRoom, nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*value))
+	if trimmed == "" {
+		return RunsInRoom, nil
+	}
+	switch trimmed {
+	case RunsInRoom, RunsInNewThread, RunsInFreshSession:
+		return trimmed, nil
+	default:
+		return "", ErrOrchestrationModeInvalid
+	}
+}
+
+func normalizeResultsToMode(value *string) (string, error) {
+	if value == nil {
+		return ResultsToRoom, nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*value))
+	if trimmed == "" {
+		return ResultsToRoom, nil
+	}
+	switch trimmed {
+	case ResultsToRoom, ResultsToThread, ResultsToNone:
+		return trimmed, nil
+	default:
+		return "", ErrOrchestrationModeInvalid
+	}
+}
+
+// ValidateOrchestrationCombination rejects invalid combinations of runs_in_mode,
+// results_to_mode, and mention_actor_id.
+func ValidateOrchestrationCombination(runsInMode, resultsToMode string, hasMention bool) error {
+	if runsInMode == "" {
+		runsInMode = RunsInRoom
+	}
+	if resultsToMode == "" {
+		resultsToMode = ResultsToRoom
+	}
+	if resultsToMode == ResultsToNone && !hasMention {
+		return fmt.Errorf("%w: results_to_mode=none requires an Agent mention", ErrOrchestrationModeInvalid)
+	}
+	if runsInMode == RunsInFreshSession && !hasMention {
+		return fmt.Errorf("%w: runs_in_mode=fresh_session requires an Agent mention", ErrOrchestrationModeInvalid)
+	}
+	if runsInMode == RunsInFreshSession && resultsToMode == ResultsToThread {
+		return fmt.Errorf("%w: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread", ErrOrchestrationModeInvalid)
+	}
+	if runsInMode == RunsInNewThread && resultsToMode != ResultsToThread {
+		return fmt.Errorf("%w: runs_in_mode=new_thread requires results_to_mode=thread (results_to_mode=%s is not supported)", ErrOrchestrationModeInvalid, resultsToMode)
+	}
+	return nil
+}
+
+// NormalizeGitHubWorkflowRunKey converts either a GitHub Actions run URL
+// (https://github.com/<owner>/<repo>/actions/runs/<runId>) or a canonical
+// <owner>/<repo>#run:<runId> key into the normalized lowercase key form.
+func NormalizeGitHubWorkflowRunKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if m := githubRunURLPattern.FindStringSubmatch(trimmed); len(m) == 4 {
+		return strings.ToLower(m[1] + "/" + m[2] + "#run:" + m[3]), true
+	}
+	if m := githubRunKeyPattern.FindStringSubmatch(trimmed); len(m) == 4 {
+		return strings.ToLower(m[1] + "/" + m[2] + "#run:" + m[3]), true
+	}
+	return "", false
+}
+
 func normalizeWaitEventSource(raw string, allowInternal bool) (string, error) {
 	source := strings.ToLower(strings.TrimSpace(raw))
 	switch source {
@@ -79,6 +199,18 @@ func normalizeWaitEventSource(raw string, allowInternal bool) (string, error) {
 	default:
 		return "", ErrWaitEventInvalid
 	}
+}
+
+func normalizeWaitEventKeyForSource(source, raw string) (string, error) {
+	if source == "github" {
+		if runKey, ok := NormalizeGitHubWorkflowRunKey(raw); ok {
+			return runKey, nil
+		}
+		if prSubject, err := NormalizePRSubject(raw); err == nil {
+			return prSubject, nil
+		}
+	}
+	return normalizeWaitEventKey(raw)
 }
 
 func normalizeWaitEventKey(raw string) (string, error) {
@@ -110,6 +242,23 @@ func normalizeWaitEventKinds(kinds []string) ([]string, error) {
 		if !slices.Contains(result, normalized) {
 			result = append(result, normalized)
 		}
+	}
+	hasWorkflowConclusionFilter := false
+	for _, kind := range result {
+		if strings.HasPrefix(kind, "workflow_finished:") && NormalizeWorkflowConclusion(strings.TrimPrefix(kind, "workflow_finished:")) != "" {
+			hasWorkflowConclusionFilter = true
+			break
+		}
+	}
+	if hasWorkflowConclusionFilter {
+		filtered := make([]string, 0, len(result))
+		for _, kind := range result {
+			if kind == "workflow_finished" {
+				continue
+			}
+			filtered = append(filtered, kind)
+		}
+		result = filtered
 	}
 	slices.Sort(result)
 	return result, nil
@@ -207,7 +356,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 		if err != nil {
 			return Cadence{}, err
 		}
-		key, err := normalizeWaitEventKey(cadence.WaitEventKey)
+		key, err := normalizeWaitEventKeyForSource(source, cadence.WaitEventKey)
 		if err != nil {
 			return Cadence{}, err
 		}

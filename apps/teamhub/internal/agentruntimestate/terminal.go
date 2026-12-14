@@ -91,7 +91,21 @@ func TerminateLocalRuns(ctx context.Context, queries *store.Queries, runIDs []st
 		contextKeys = append(contextKeys, run.ContextKey)
 	}
 	slices.Sort(contextKeys)
-	for _, contextKey := range slices.Compact(contextKeys) {
+	uniqueContextKeys := slices.Compact(contextKeys)
+	tenantByContext := make(map[string]string, len(uniqueContextKeys))
+	for _, contextKey := range uniqueContextKeys {
+		contextRow, err := queries.GetAgentExecutionContext(ctx, contextKey)
+		if err != nil {
+			return nil, err
+		}
+		tenantByContext[contextKey] = contextRow.TenantID
+	}
+	for _, run := range terminated {
+		if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, tenantByContext[run.ContextKey], run.RunID, stop.status, terminalJSON); err != nil {
+			return nil, err
+		}
+	}
+	for _, contextKey := range uniqueContextKeys {
 		if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, contextKey); err != nil {
 			return nil, err
 		}

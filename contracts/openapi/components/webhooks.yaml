@@ -73,6 +73,46 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional dot-separated JSON path used to extract a stable folding key.
+        contains:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Optional case-insensitive substring matched against the serialized webhook payload text.
+    WebhookFilterPatch:
+      type: object
+      additionalProperties: false
+      description: >-
+        Partial patch merged server-side under the endpoint row lock onto the existing
+        filters configuration; omitted fields keep their current values and null clears them.
+      properties:
+        where:
+          type: array
+          nullable: true
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/WebhookWhereRule"
+          description: Replace where rules, or pass null/empty array to clear them.
+        pick:
+          type: array
+          nullable: true
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          description: Replace pick paths, or pass null/empty array to clear them.
+        subject_from:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 128
+          description: Set subject_from path, or pass null to clear it.
+        contains:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 512
+          description: Set contains substring, or pass null to clear it.
     WebhookDeliveryStatus:
       type: string
       enum:
@@ -209,6 +249,8 @@ components:
           maxLength: 64
         filters:
           $ref: "#/components/schemas/WebhookFilters"
+        filter_patch:
+          $ref: "#/components/schemas/WebhookFilterPatch"
         rate_limit_per_hour:
           type: integer
           minimum: 1
@@ -248,6 +290,11 @@ components:
         payload_summary:
           type: object
           additionalProperties: true
+        sanitized_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Non-sensitive lowercase HTTP request headers retained for replay and headers.* filtering.
         error_code:
           type: string
           maxLength: 128
@@ -325,6 +372,8 @@ components:
           maxLength: 64
         filters:
           $ref: "#/components/schemas/WebhookFilters"
+        filter_patch:
+          $ref: "#/components/schemas/WebhookFilterPatch"
         rate_limit_per_hour:
           type: integer
           minimum: 1
@@ -368,6 +417,11 @@ components:
           type: object
           additionalProperties: true
           description: Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
+        sample_headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Optional sample HTTP headers for headers.* predicate evaluation (sensitive headers are stripped before evaluation).
         filters:
           $ref: "#/components/schemas/WebhookFilters"
           description: Optional filter rules override to dry-run; defaults to the endpoint's saved filters.

@@ -25,16 +25,30 @@ import (
 
 type Service struct {
 	pool             *pgxpool.Pool
+	instanceID       string
 	mu               sync.RWMutex
 	now              func() time.Time
 	feishuMail       FeishuMailFeed
 	precheck         PrecheckRunner
 	quotaTaskResumer QuotaTaskResumer
+	runCanceler      RunCanceler
 	paused           func() bool
+
+	cancelMu                 sync.Mutex
+	inFlightCancelTokens     map[string]struct{}
+	inFlightLocalRunCancels  map[string]string
+	cancelClaimLeaseTTLValue time.Duration
+	beforeFinalizeCancelHook func(ctx context.Context) error
 }
 
 func New(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, now: time.Now}
+	return &Service{
+		pool:                    pool,
+		instanceID:              ids.New("rsvc"),
+		now:                     time.Now,
+		inFlightCancelTokens:    make(map[string]struct{}),
+		inFlightLocalRunCancels: make(map[string]string),
+	}
 }
 
 // SetPaused configures an optional runtime pause predicate (for example when
@@ -98,6 +112,27 @@ func (s *Service) getQuotaTaskResumer() QuotaTaskResumer {
 	resumer := s.quotaTaskResumer
 	s.mu.RUnlock()
 	return resumer
+}
+
+// SetRunCanceler configures the optional hook that requests live cancellation
+// of an active Agent Local Run when a running Routine execution is canceled.
+func (s *Service) SetRunCanceler(canceler RunCanceler) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.runCanceler = canceler
+	s.mu.Unlock()
+}
+
+func (s *Service) getRunCanceler() RunCanceler {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	canceler := s.runCanceler
+	s.mu.RUnlock()
+	return canceler
 }
 
 // SetClock overrides the clock used by Service for deterministic testing.
@@ -248,14 +283,19 @@ func pageFromRecords(records []store.RoomReminder, limit int32) Page {
 }
 
 type normalizedCreateInput struct {
-	name            string
-	instruction     string
-	cadence         Cadence
-	modelOverride   *string
-	precheckCommand *string
-	enabled         bool
-	trackingID      pgtype.Text
-	trackingPurpose pgtype.Text
+	name                    string
+	instruction             string
+	cadence                 Cadence
+	modelOverride           *string
+	reasoningEffortOverride *string
+	precheckCommand         *string
+	workItemID              *string
+	missedRunGraceMinutes   *int
+	runsInMode              string
+	resultsToMode           string
+	enabled                 bool
+	trackingID              pgtype.Text
+	trackingPurpose         pgtype.Text
 }
 
 func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput, error) {
@@ -279,8 +319,35 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 	if err != nil {
 		return normalizedCreateInput{}, err
 	}
+	reasoningEffortOverride, err := normalizeReasoningEffortOverride(input.ReasoningEffortOverride)
+	if err != nil {
+		return normalizedCreateInput{}, err
+	}
 	precheckCommand, err := normalizePrecheckCommand(input.PrecheckCommand)
 	if err != nil {
+		return normalizedCreateInput{}, err
+	}
+	workItemID, err := normalizeWorkItemID(input.WorkItemID)
+	if err != nil {
+		return normalizedCreateInput{}, err
+	}
+	missedRunGraceMinutes, err := normalizeMissedRunGraceMinutes(input.MissedRunGraceMinutes)
+	if err != nil {
+		return normalizedCreateInput{}, err
+	}
+	runsInMode, err := normalizeRunsInMode(input.RunsInMode)
+	if err != nil {
+		return normalizedCreateInput{}, err
+	}
+	resultsToMode, err := normalizeResultsToMode(input.ResultsToMode)
+	if err != nil {
+		return normalizedCreateInput{}, err
+	}
+	if input.ResultsToMode == nil && runsInMode == RunsInNewThread {
+		resultsToMode = ResultsToThread
+	}
+	hasMention := input.MentionActorID != nil && strings.TrimSpace(*input.MentionActorID) != ""
+	if err := ValidateOrchestrationCombination(runsInMode, resultsToMode, hasMention); err != nil {
 		return normalizedCreateInput{}, err
 	}
 	enabled := input.Enabled == nil || *input.Enabled
@@ -294,14 +361,19 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		trackingPurpose = pgtype.Text{String: purpose, Valid: true}
 	}
 	return normalizedCreateInput{
-		name:            name,
-		instruction:     instruction,
-		cadence:         cadence,
-		modelOverride:   modelOverride,
-		precheckCommand: precheckCommand,
-		enabled:         enabled,
-		trackingID:      trackingID,
-		trackingPurpose: trackingPurpose,
+		name:                    name,
+		instruction:             instruction,
+		cadence:                 cadence,
+		modelOverride:           modelOverride,
+		reasoningEffortOverride: reasoningEffortOverride,
+		precheckCommand:         precheckCommand,
+		workItemID:              workItemID,
+		missedRunGraceMinutes:   missedRunGraceMinutes,
+		runsInMode:              runsInMode,
+		resultsToMode:           resultsToMode,
+		enabled:                 enabled,
+		trackingID:              trackingID,
+		trackingPurpose:         trackingPurpose,
 	}, nil
 }
 
@@ -327,6 +399,12 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		if err := lockMention(ctx, queries, roomID, input.MentionActorID); err != nil {
 			return Result{}, err
 		}
+		if err := validateRunsInRoomTx(ctx, queries, roomID, normalized.runsInMode); err != nil {
+			return Result{}, err
+		}
+		if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, normalized.workItemID); err != nil {
+			return Result{}, err
+		}
 		if err := checkLimits(ctx, queries, authority, nil, normalized.cadence.Kind, normalized.enabled); err != nil {
 			return Result{}, err
 		}
@@ -347,14 +425,20 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			CadenceKind: optionalText(&normalized.cadence.Kind), Timezone: routineTimezone(normalized.cadence), Hour: optionalInt4(normalized.cadence.Hour),
 			Minute: optionalInt4(normalized.cadence.Minute), Weekdays: normalized.cadence.Weekdays,
 			IntervalMinutes: optionalInt4(normalized.cadence.IntervalMinutes), RunAt: optionalTimestamptz(normalized.cadence.RunAt),
-			CronExpression: optionalNonEmptyText(normalized.cadence.CronExpression),
-			ModelOverride:  optionalText(normalized.modelOverride), PrecheckCommand: optionalText(normalized.precheckCommand),
+			CronExpression:  optionalNonEmptyText(normalized.cadence.CronExpression),
+			ModelOverride:   optionalText(normalized.modelOverride),
+			PrecheckCommand: optionalText(normalized.precheckCommand),
 			WaitEventSource: optionalNonEmptyText(normalized.cadence.WaitEventSource),
 			WaitEventKey:    optionalNonEmptyText(normalized.cadence.WaitEventKey),
 			WaitEventKinds:  normalized.cadence.WaitEventKinds,
 			Enabled:         normalized.enabled,
 			NextRunAt:       optionalTimestamptz(next),
 			TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
+			WorkItemID:              optionalText(normalized.workItemID),
+			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
+			MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
+			RunsInMode:              normalized.runsInMode,
+			ResultsToMode:           normalized.resultsToMode,
 		})
 		if err != nil {
 			return Result{}, err
@@ -367,11 +451,16 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 }
 
 type normalizedUpdateInput struct {
-	name            string
-	instruction     string
-	cadence         Cadence
-	modelOverride   *string
-	precheckCommand *string
+	name                    string
+	instruction             string
+	cadence                 Cadence
+	modelOverride           *string
+	reasoningEffortOverride *string
+	precheckCommand         *string
+	workItemID              *string
+	missedRunGraceMinutes   *int
+	runsInMode              string
+	resultsToMode           string
 }
 
 func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput, error) {
@@ -405,8 +494,33 @@ func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput
 			return normalizedUpdateInput{}, err
 		}
 	}
+	if input.ReasoningEffortOverride != nil {
+		if out.reasoningEffortOverride, err = normalizeReasoningEffortOverride(*input.ReasoningEffortOverride); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
 	if input.PrecheckCommand != nil {
 		if out.precheckCommand, err = normalizePrecheckCommand(*input.PrecheckCommand); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.WorkItemID != nil {
+		if out.workItemID, err = normalizeWorkItemID(*input.WorkItemID); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.MissedRunGraceMinutes != nil {
+		if out.missedRunGraceMinutes, err = normalizeMissedRunGraceMinutes(*input.MissedRunGraceMinutes); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.RunsInMode != nil {
+		if out.runsInMode, err = normalizeRunsInMode(input.RunsInMode); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.ResultsToMode != nil {
+		if out.resultsToMode, err = normalizeResultsToMode(input.ResultsToMode); err != nil {
 			return normalizedUpdateInput{}, err
 		}
 	}
@@ -445,28 +559,22 @@ func (s *Service) applyUpdateTx(
 		return Result{}, ErrConflict
 	}
 	listener := len(current.Trigger) > 0
-	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.PrecheckCommand != nil) {
+	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil) {
 		return Result{}, ErrAppListener
 	}
-	if touchesProtectedRoutineFields(input) {
+	protectedAuthorized := false
+	if touchesProtectedRoutineFieldsForRecord(current, input) {
 		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
+		protectedAuthorized = true
 	}
 	value := reminderFromRecord(current)
 	if input.Name != nil {
 		value.Name = normalized.name
 	}
 	if input.Instruction != nil {
-		if existingState, ok := ParseWatchPRState(current.Instruction); ok {
-			encoded, encErr := EncodeWatchPRInstruction(normalized.instruction, existingState)
-			if encErr != nil {
-				return Result{}, encErr
-			}
-			value.Instruction = encoded
-		} else {
-			value.Instruction = normalized.instruction
-		}
+		value.Instruction = normalized.instruction
 	}
 	if input.Cadence != nil {
 		value.Cadence = normalized.cadence
@@ -474,8 +582,55 @@ func (s *Service) applyUpdateTx(
 	if input.ModelOverride != nil {
 		value.ModelOverride = normalized.modelOverride
 	}
+	if input.ReasoningEffortOverride != nil {
+		value.ReasoningEffortOverride = normalized.reasoningEffortOverride
+	}
 	if input.PrecheckCommand != nil {
 		value.PrecheckCommand = normalized.precheckCommand
+	}
+	if input.WorkItemID != nil {
+		value.WorkItemID = normalized.workItemID
+		if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, value.WorkItemID); err != nil {
+			return Result{}, err
+		}
+	}
+	if existingState, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && (input.Instruction != nil || input.WorkItemID != nil) {
+		nextState := existingState
+		if value.WorkItemID != nil {
+			nextState.WorkItemID = *value.WorkItemID
+		} else {
+			nextState.WorkItemID = ""
+		}
+		var visibleInstruction string
+		if input.Instruction != nil {
+			visibleInstruction = normalized.instruction
+		} else {
+			currentVisible := strings.TrimSpace(StripWatchPRState(current.Instruction))
+			if currentVisible == strings.TrimSpace(DefaultWatchPRInstruction(existingState)) {
+				visibleInstruction = DefaultWatchPRInstruction(nextState)
+			} else {
+				visibleInstruction = currentVisible
+			}
+		}
+		encoded, encErr := EncodeWatchPRInstruction(visibleInstruction, nextState)
+		if encErr != nil {
+			return Result{}, encErr
+		}
+		value.Instruction = encoded
+	}
+	if !protectedAuthorized && value.Instruction != current.Instruction {
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+	}
+	if input.MissedRunGraceMinutes != nil {
+		value.MissedRunGraceMinutes = normalized.missedRunGraceMinutes
+	}
+	if input.RunsInMode != nil {
+		value.RunsInMode = normalized.runsInMode
+	}
+	if input.ResultsToMode != nil {
+		value.ResultsToMode = normalized.resultsToMode
 	}
 	if input.Enabled != nil {
 		value.Enabled = *input.Enabled
@@ -485,6 +640,17 @@ func (s *Service) applyUpdateTx(
 		value.MentionActorID = *input.MentionActorID
 		if err := lockMention(ctx, queries, authority.RoomID, value.MentionActorID); err != nil {
 			return Result{}, err
+		}
+	}
+	if !listener {
+		hasMention := value.MentionActorID != nil && strings.TrimSpace(*value.MentionActorID) != ""
+		if err := ValidateOrchestrationCombination(value.RunsInMode, value.ResultsToMode, hasMention); err != nil {
+			return Result{}, err
+		}
+		if input.RunsInMode != nil {
+			if err := validateRunsInRoomTx(ctx, queries, authority.RoomID, value.RunsInMode); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if value.Enabled {
@@ -509,13 +675,18 @@ func (s *Service) applyUpdateTx(
 		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
 		Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
 		Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
-		CronExpression:  optionalNonEmptyText(value.Cadence.CronExpression),
-		ModelOverride:   optionalText(value.ModelOverride),
-		PrecheckCommand: optionalText(value.PrecheckCommand),
-		WaitEventSource: optionalNonEmptyText(value.Cadence.WaitEventSource),
-		WaitEventKey:    optionalNonEmptyText(value.Cadence.WaitEventKey),
-		WaitEventKinds:  value.Cadence.WaitEventKinds,
-		Enabled:         value.Enabled, NextRunAt: optionalTimestamptz(next),
+		CronExpression:          optionalNonEmptyText(value.Cadence.CronExpression),
+		ModelOverride:           optionalText(value.ModelOverride),
+		PrecheckCommand:         optionalText(value.PrecheckCommand),
+		WaitEventSource:         optionalNonEmptyText(value.Cadence.WaitEventSource),
+		WaitEventKey:            optionalNonEmptyText(value.Cadence.WaitEventKey),
+		WaitEventKinds:          value.Cadence.WaitEventKinds,
+		WorkItemID:              optionalText(value.WorkItemID),
+		ReasoningEffortOverride: optionalText(value.ReasoningEffortOverride),
+		MissedRunGraceMinutes:   optionalInt4(value.MissedRunGraceMinutes),
+		RunsInMode:              value.RunsInMode,
+		ResultsToMode:           value.ResultsToMode,
+		Enabled:                 value.Enabled, NextRunAt: optionalTimestamptz(next),
 		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 		ExpectedRevision: current.Revision,
 	})
@@ -591,9 +762,34 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if err := requireTemplateAgentActive(ctx, queries, record); err != nil {
 		return Result{}, err
 	}
-	if _, _, _, err := deliverReminder(ctx, tx, queries, record, false); err != nil {
+	now := s.currentTime()
+	runRecord, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:      record,
+		TriggerKind: RunTriggerManual,
+		Status:      RunStatusRunning,
+		StartedAt:   now,
+	})
+	if err != nil {
 		return Result{}, err
 	}
+	// RunNow intentionally bypasses missed_run_grace_minutes and fires immediately.
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, false, "", false, "", runRecord.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	fireDetail := "triggered manually"
+	if delivery.FallbackNote != "" {
+		fireDetail = formatFireDetail(fireDetail + "; " + delivery.FallbackNote)
+	}
+	if err := recordManualFireOutcomeTx(ctx, queries, record.ID, now, fireDetail); err != nil {
+		return Result{}, err
+	}
+	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, delivery.FallbackNote); err != nil {
+		return Result{}, err
+	}
+	record.LastFireStatus = pgtype.Text{String: "fired", Valid: true}
+	record.LastFireAt = requiredTimestamptz(now)
+	record.LastFireDetail = fireDetail
 	return Result{Value: reminderFromRecord(record), Status: http.StatusOK}, nil
 }
 
@@ -741,6 +937,18 @@ func authorizeInternalQuotaResetMutation(current store.RoomReminder, callerIsAge
 	return nil
 }
 
+func checkMutableRoutineForAuthorityTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	record store.RoomReminder,
+) error {
+	if authority.Archived {
+		return ErrRoomArchived
+	}
+	return guardInternalQuotaResetMutationTx(ctx, queries, authority, record)
+}
+
 // guardInternalQuotaResetMutationTx rejects Agent mutations (update, pause,
 // enable, delete, run) against system-managed quota_reset once_wait Routines
 // while keeping them readable in list/show responses.
@@ -769,7 +977,19 @@ func guardInternalQuotaResetMutationTx(
 }
 
 func touchesProtectedRoutineFields(input UpdateInput) bool {
-	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil
+	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil || input.RunsInMode != nil || input.ResultsToMode != nil
+}
+
+func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput) bool {
+	if touchesProtectedRoutineFields(input) {
+		return true
+	}
+	if input.WorkItemID != nil {
+		if _, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR {
+			return true
+		}
+	}
+	return false
 }
 
 type routineUpdateActorContext struct {

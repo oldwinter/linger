@@ -30,6 +30,35 @@ func (q *Queries) AdvanceConversationWindowProgress(ctx context.Context, arg Adv
 	return result.RowsAffected(), nil
 }
 
+const cancelUndeliveredWakesForWebhookEndpoint = `-- name: CancelUndeliveredWakesForWebhookEndpoint :exec
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE webhook_endpoint_id = $1::text
+      AND tenant_id = $2::text
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status = 'canceled',
+    finished_at = clock_timestamp(),
+    summary = 'canceled: webhook endpoint deleted',
+    updated_at = clock_timestamp()
+FROM deleted
+WHERE routine_runs.id = deleted.routine_run_id
+  AND routine_runs.tenant_id = deleted.tenant_id
+  AND routine_runs.status = 'running'
+`
+
+type CancelUndeliveredWakesForWebhookEndpointParams struct {
+	WebhookEndpointID string `json:"webhook_endpoint_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+func (q *Queries) CancelUndeliveredWakesForWebhookEndpoint(ctx context.Context, arg CancelUndeliveredWakesForWebhookEndpointParams) error {
+	_, err := q.db.Exec(ctx, cancelUndeliveredWakesForWebhookEndpoint, arg.WebhookEndpointID, arg.TenantID)
+	return err
+}
+
 const countRoomConversationMessages = `-- name: CountRoomConversationMessages :one
 SELECT count(*)::bigint FROM messages
 WHERE room_id=$1::text AND message_kind='conversation'
@@ -43,10 +72,22 @@ func (q *Queries) CountRoomConversationMessages(ctx context.Context, roomID stri
 }
 
 const deleteAgentUndeliveredWakes = `-- name: DeleteAgentUndeliveredWakes :exec
-DELETE FROM proactive_pending_wakes
-WHERE tenant_id=$1::text
-  AND agent_actor_id=$2::text
-  AND delivered_at IS NULL
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE tenant_id=$1::text
+      AND agent_actor_id=$2::text
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status='canceled',
+    finished_at=clock_timestamp(),
+    summary='canceled: agent wakes cleared',
+    updated_at=clock_timestamp()
+FROM deleted
+WHERE routine_runs.id=deleted.routine_run_id
+  AND routine_runs.tenant_id=deleted.tenant_id
+  AND routine_runs.status='running'
 `
 
 type DeleteAgentUndeliveredWakesParams struct {
@@ -80,12 +121,54 @@ func (q *Queries) DeletePendingWake(ctx context.Context, id string) error {
 }
 
 const deleteRoomUndeliveredWakes = `-- name: DeleteRoomUndeliveredWakes :exec
-DELETE FROM proactive_pending_wakes WHERE room_id=$1::text AND delivered_at IS NULL
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE room_id=$1::text AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status='canceled',
+    finished_at=clock_timestamp(),
+    summary='canceled: room wakes cleared',
+    updated_at=clock_timestamp()
+FROM deleted
+WHERE routine_runs.id=deleted.routine_run_id
+  AND routine_runs.tenant_id=deleted.tenant_id
+  AND routine_runs.status='running'
 `
 
 func (q *Queries) DeleteRoomUndeliveredWakes(ctx context.Context, roomID string) error {
 	_, err := q.db.Exec(ctx, deleteRoomUndeliveredWakes, roomID)
 	return err
+}
+
+const deleteUndeliveredWakeForRoutineRun = `-- name: DeleteUndeliveredWakeForRoutineRun :execrows
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND fired_routine_id=$3::text
+  AND routine_run_id=$4::text
+  AND delivered_at IS NULL
+`
+
+type DeleteUndeliveredWakeForRoutineRunParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	RoutineID    string `json:"routine_id"`
+	RoutineRunID string `json:"routine_run_id"`
+}
+
+func (q *Queries) DeleteUndeliveredWakeForRoutineRun(ctx context.Context, arg DeleteUndeliveredWakeForRoutineRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUndeliveredWakeForRoutineRun,
+		arg.TenantID,
+		arg.RoomID,
+		arg.RoutineID,
+		arg.RoutineRunID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getAnotherMeDirectRoomAgent = `-- name: GetAnotherMeDirectRoomAgent :one
@@ -231,10 +314,10 @@ func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) 
 
 const insertPendingWake = `-- name: InsertPendingWake :exec
 INSERT INTO proactive_pending_wakes (id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, source, connection_grant,
-                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, deliver_at, urgent, external_trigger)
+                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, routine_run_id, deliver_at, urgent, external_trigger)
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8, $9,
-        $10, $11, $12, $13, $14, $15, $16)
+        $10, $11, $12, $13, $14, $15, $16, $17)
 `
 
 type InsertPendingWakeParams struct {
@@ -251,6 +334,7 @@ type InsertPendingWakeParams struct {
 	WebhookEndpointID       pgtype.Text        `json:"webhook_endpoint_id"`
 	FiredRoutineID          pgtype.Text        `json:"fired_routine_id"`
 	FiredRoutineInstruction pgtype.Text        `json:"fired_routine_instruction"`
+	RoutineRunID            pgtype.Text        `json:"routine_run_id"`
 	DeliverAt               pgtype.Timestamptz `json:"deliver_at"`
 	Urgent                  bool               `json:"urgent"`
 	ExternalTrigger         bool               `json:"external_trigger"`
@@ -271,6 +355,7 @@ func (q *Queries) InsertPendingWake(ctx context.Context, arg InsertPendingWakePa
 		arg.WebhookEndpointID,
 		arg.FiredRoutineID,
 		arg.FiredRoutineInstruction,
+		arg.RoutineRunID,
 		arg.DeliverAt,
 		arg.Urgent,
 		arg.ExternalTrigger,
@@ -374,8 +459,42 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 	return items, nil
 }
 
+const listUndeliveredWakeRoomIDsForWebhookEndpoint = `-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoint :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE webhook_endpoint_id = $1::text
+  AND tenant_id = $2::text
+  AND delivered_at IS NULL
+ORDER BY room_id ASC
+`
+
+type ListUndeliveredWakeRoomIDsForWebhookEndpointParams struct {
+	WebhookEndpointID string `json:"webhook_endpoint_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+func (q *Queries) ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx context.Context, arg ListUndeliveredWakeRoomIDsForWebhookEndpointParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listUndeliveredWakeRoomIDsForWebhookEndpoint, arg.WebhookEndpointID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var room_id string
+		if err := rows.Scan(&room_id); err != nil {
+			return nil, err
+		}
+		items = append(items, room_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUndeliveredWakes = `-- name: ListUndeliveredWakes :many
-SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id, wake.external_trigger
+SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id, wake.external_trigger, wake.routine_run_id
 FROM proactive_pending_wakes wake
 JOIN rooms room
   ON room.id=wake.room_id
@@ -418,6 +537,7 @@ func (q *Queries) ListUndeliveredWakes(ctx context.Context, roomID string) ([]Pr
 			&i.Urgent,
 			&i.WebhookEndpointID,
 			&i.ExternalTrigger,
+			&i.RoutineRunID,
 		); err != nil {
 			return nil, err
 		}

@@ -178,6 +178,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/routines/:routineId", httpapi.DeleteRoutineParams{}, session, a.deleteRoutine),
 		route(http.MethodPatch, "/v0/routines/:routineId", nil, session, a.updateRoutine),
 		route(http.MethodPost, "/v0/routines/:routineId/run", nil, session, a.runRoutine),
+		route(http.MethodGet, "/v0/routines/:routineId/runs", httpapi.ListRoutineRunsParams{}, session, a.listRoutineRuns),
+		route(http.MethodPost, "/v0/routines/:routineId/runs/:runId/cancel", nil, session, a.cancelRoutineRun),
 		route(http.MethodGet, "/v0/session", nil, session, a.getSession),
 		route(http.MethodPost, "/v0/session", nil, session, a.renewSession),
 		route(http.MethodPost, "/v0/shared-room-history/asset", nil, a.readRoomHistoryShareAsset),

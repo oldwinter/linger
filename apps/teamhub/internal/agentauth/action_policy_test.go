@@ -16,8 +16,16 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 176 {
-		t.Fatalf("expected 176 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity) in policy table, got %d", len(all))
+	if len(all) != 179 {
+		t.Fatalf("expected 179 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy) in policy table, got %d", len(all))
+	}
+	if policy, ok := LookupActionPolicy("list_routine_runs"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected list_routine_runs policy: ok=%v policy=%+v", ok, policy)
+	}
+	for _, p1Write := range []string{"cancel_routine_run", "tidy_memory"} {
+		if policy, ok := LookupActionPolicy(p1Write); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", p1Write, ok, policy)
+		}
 	}
 	for _, readAction := range []string{
 		"inbox_needs_you_list", "room_get", "message_pins_list",

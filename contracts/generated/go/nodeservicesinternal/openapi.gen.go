@@ -197,6 +197,30 @@ func (e AgentDebugRuntimeHistorySource) Valid() bool {
 	}
 }
 
+// Defines values for AgentMemoryTidyResponseStatus.
+const (
+	AgentMemoryTidyResponseStatusAlreadyRunning AgentMemoryTidyResponseStatus = "already_running"
+	AgentMemoryTidyResponseStatusNoop           AgentMemoryTidyResponseStatus = "noop"
+	AgentMemoryTidyResponseStatusRateLimited    AgentMemoryTidyResponseStatus = "rate_limited"
+	AgentMemoryTidyResponseStatusStarted        AgentMemoryTidyResponseStatus = "started"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryTidyResponseStatus enum.
+func (e AgentMemoryTidyResponseStatus) Valid() bool {
+	switch e {
+	case AgentMemoryTidyResponseStatusAlreadyRunning:
+		return true
+	case AgentMemoryTidyResponseStatusNoop:
+		return true
+	case AgentMemoryTidyResponseStatusRateLimited:
+		return true
+	case AgentMemoryTidyResponseStatusStarted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BrowserConnectionExtension.
 const (
 	BrowserConnectionExtensionLinger     BrowserConnectionExtension = "linger"
@@ -2979,6 +3003,16 @@ type AgentDebugRuntimeHistorySource string
 
 // AgentId defines model for AgentId.
 type AgentId = string
+
+// AgentMemoryTidyResponse defines model for AgentMemoryTidyResponse.
+type AgentMemoryTidyResponse struct {
+	Message           string                        `json:"message"`
+	RetryAfterSeconds *int                          `json:"retry_after_seconds,omitempty"`
+	Status            AgentMemoryTidyResponseStatus `json:"status"`
+}
+
+// AgentMemoryTidyResponseStatus defines model for AgentMemoryTidyResponse.Status.
+type AgentMemoryTidyResponseStatus string
 
 // AgentReasoningEffort defines model for AgentReasoningEffort.
 type AgentReasoningEffort = string
@@ -7083,6 +7117,9 @@ type ClientInterface interface {
 
 	CancelAgentRun(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// TidyAgentMemoryInternal request
+	TidyAgentMemoryInternal(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// NotifyAgentRegistrationChanged request
 	NotifyAgentRegistrationChanged(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -7902,6 +7939,18 @@ func (c *Client) CancelAgentRunWithBody(ctx context.Context, runId RunId, conten
 
 func (c *Client) CancelAgentRun(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCancelAgentRunRequest(c.Server, runId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) TidyAgentMemoryInternal(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTidyAgentMemoryInternalRequest(c.Server, agentId)
 	if err != nil {
 		return nil, err
 	}
@@ -10100,6 +10149,40 @@ func NewCancelAgentRunRequestWithBody(server string, runId RunId, contentType st
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewTidyAgentMemoryInternalRequest generates requests for TidyAgentMemoryInternal
+func NewTidyAgentMemoryInternalRequest(server string, agentId ManagedAgentId) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "agentId", agentId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/agents/%s/memory:tidy", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
 
 	return req, nil
 }
@@ -12318,6 +12401,9 @@ type ClientWithResponsesInterface interface {
 
 	CancelAgentRunWithResponse(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*CancelAgentRunResponse, error)
 
+	// TidyAgentMemoryInternalWithResponse request
+	TidyAgentMemoryInternalWithResponse(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*TidyAgentMemoryInternalResponse, error)
+
 	// NotifyAgentRegistrationChangedWithResponse request
 	NotifyAgentRegistrationChangedWithResponse(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*NotifyAgentRegistrationChangedResponse, error)
 
@@ -13532,6 +13618,40 @@ func (r CancelAgentRunResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r CancelAgentRunResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type TidyAgentMemoryInternalResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *AgentMemoryTidyResponse
+	JSON401      *Unauthenticated
+	JSON404      *NotFound
+	JSON429      *AgentMemoryTidyResponse
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r TidyAgentMemoryInternalResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TidyAgentMemoryInternalResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TidyAgentMemoryInternalResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -15404,6 +15524,15 @@ func (c *ClientWithResponses) CancelAgentRunWithResponse(ctx context.Context, ru
 		return nil, err
 	}
 	return ParseCancelAgentRunResponse(rsp)
+}
+
+// TidyAgentMemoryInternalWithResponse request returning *TidyAgentMemoryInternalResponse
+func (c *ClientWithResponses) TidyAgentMemoryInternalWithResponse(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*TidyAgentMemoryInternalResponse, error) {
+	rsp, err := c.TidyAgentMemoryInternal(ctx, agentId, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTidyAgentMemoryInternalResponse(rsp)
 }
 
 // NotifyAgentRegistrationChangedWithResponse request returning *NotifyAgentRegistrationChangedResponse
@@ -17375,6 +17504,60 @@ func ParseCancelAgentRunResponse(rsp *http.Response) (*CancelAgentRunResponse, e
 			return nil, err
 		}
 		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseTidyAgentMemoryInternalResponse parses an HTTP response from a TidyAgentMemoryInternalWithResponse call
+func ParseTidyAgentMemoryInternalResponse(rsp *http.Response) (*TidyAgentMemoryInternalResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TidyAgentMemoryInternalResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest AgentMemoryTidyResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest AgentMemoryTidyResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest ServiceUnavailable

@@ -270,14 +270,14 @@ func (s *Service) beginHumanItemCommand(ctx context.Context, accountID, workItem
 }
 
 func itemCommandResult(ctx context.Context, queries *store.Queries, record store.WorkItem, actorID string) (Result[Item], error) {
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actorID)
+	item, err := loadItemForViewer(ctx, queries, record, actorID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	if err := appendChangedEvents(ctx, queries, items[0], actorID); err != nil {
+	if err := appendChangedEvents(ctx, queries, item, actorID); err != nil {
 		return Result[Item]{}, err
 	}
-	return Result[Item]{Value: items[0]}, nil
+	return Result[Item]{Value: item}, nil
 }
 
 func normalizeUpdate(input UpdateInput) (UpdateInput, error) {

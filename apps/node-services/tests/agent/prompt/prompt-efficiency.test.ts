@@ -285,9 +285,7 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
       expect(prefix, tier).toContain("update <id>");
       expect(prefix, tier).toContain("watch-pr");
       expect(prefix, tier).toContain("watch-pr stop");
-      expect(prefix, tier).toContain("webhook create|list|deliveries|check");
       expect(prefix, tier).toContain("LingerX UI");
-      expect(prefix, tier).toContain("agent look-around get|set|run");
       expect(prefix, tier).toContain("--in 30m");
       expect(prefix, tier).toContain("--at <RFC3339>");
       expect(prefix, tier).toContain("--cron");
@@ -299,6 +297,23 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
 
     expect(bundle.prefixes.meta.full).toContain(
       'teamhub automation create --name "<name>" --content "<text>" --in 30m',
+    );
+    expect(bundle.prefixes.meta.full).toContain("teamhub webhook create");
+    expect(bundle.prefixes.meta.full).toContain("teamhub webhook check");
+    expect(bundle.prefixes.meta.full).toContain(
+      'teamhub agent look-around set --focus "<text>"',
+    );
+    expect(bundle.prefixes.meta.full).toContain(
+      "teamhub agent look-around get",
+    );
+    expect(bundle.prefixes.meta.full).toContain(
+      "teamhub agent look-around run",
+    );
+    expect(bundle.prefixes.meta.compact).toContain(
+      "webhook create|list|deliveries|check",
+    );
+    expect(bundle.prefixes.meta.compact).toContain(
+      "agent look-around get|set|run",
     );
 
     const minimal = bundle.prefixes.meta.minimal;

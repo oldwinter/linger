@@ -12,6 +12,14 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 	return loadItemsForViewer(ctx, queries, records, "")
 }
 
+func loadItemForViewer(ctx context.Context, queries *store.Queries, record store.WorkItem, viewerActorID string) (Item, error) {
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, viewerActorID)
+	if err != nil {
+		return Item{}, err
+	}
+	return items[0], nil
+}
+
 func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID string) ([]Item, error) {
 	if len(records) == 0 {
 		return []Item{}, nil
@@ -42,6 +50,38 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 	roomLinks, err := queries.ListWorkItemRoomLinksByItems(ctx, workItemIDs)
 	if err != nil {
 		return nil, err
+	}
+	automationMap := make(map[string][]ActiveAutomationSummary, len(records))
+	if viewerActorID != "" {
+		automationRows, err := queries.ListActiveAutomationsForWorkItems(ctx, store.ListActiveAutomationsForWorkItemsParams{
+			TenantID:      records[0].TenantID,
+			WorkItemIds:   workItemIDs,
+			ViewerActorID: viewerActorID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range automationRows {
+			if !row.WorkItemID.Valid || row.WorkItemID.String == "" {
+				continue
+			}
+			summary := ActiveAutomationSummary{
+				ID:          row.ID,
+				RoomID:      row.RoomID,
+				Name:        row.Name,
+				CadenceKind: row.CadenceKind.String,
+				Enabled:     row.Enabled,
+			}
+			if row.NextRunAt.Valid {
+				next := row.NextRunAt.Time.UTC()
+				summary.NextRunAt = &next
+			}
+			if row.LastFireStatus.Valid {
+				st := row.LastFireStatus.String
+				summary.LastFireStatus = &st
+			}
+			automationMap[row.WorkItemID.String] = append(automationMap[row.WorkItemID.String], summary)
+		}
 	}
 	mandates, err := loadMandates(ctx, queries, workItemIDs)
 	if err != nil {
@@ -124,10 +164,11 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 			ID: record.ID, TenantID: record.TenantID, Number: record.Number, Kind: record.Kind,
 			Title: record.Title, Description: record.Description, Priority: record.Priority,
 			State: record.State, Version: record.Version,
-			ExternalLinks:  DecodeExternalLinks(record.ExternalLinks),
-			Deliverables:   DecodeDeliverables(record.DeliverablesJson),
-			ChildWorkItems: nonNilHierarchyRefs(childRefs[record.ID]),
-			CreatedBy:      actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
+			ExternalLinks:     DecodeExternalLinks(record.ExternalLinks),
+			Deliverables:      DecodeDeliverables(record.DeliverablesJson),
+			ActiveAutomations: automationMap[record.ID],
+			ChildWorkItems:    nonNilHierarchyRefs(childRefs[record.ID]),
+			CreatedBy:         actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
 			ReferencedActors:     nonNilActors(referenceMap[record.ID]),
 			Assignees:            nonNilAssignments(assignmentMap[record.ID]),
 			ExplicitAccessGrants: nonNilAccessGrants(grantMap[record.ID]),

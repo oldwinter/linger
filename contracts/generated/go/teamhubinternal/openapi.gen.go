@@ -2789,6 +2789,27 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoutineResultsToMode.
+const (
+	RoutineResultsToModeNone   RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
+	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+)
+
+// Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
+func (e RoutineResultsToMode) Valid() bool {
+	switch e {
+	case RoutineResultsToModeNone:
+		return true
+	case RoutineResultsToModeRoom:
+		return true
+	case RoutineResultsToModeThread:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RuntimeHumanInteractionCreatedStatus.
 const (
 	RuntimeHumanInteractionCreatedStatusPending RuntimeHumanInteractionCreatedStatus = "pending"
@@ -3650,6 +3671,75 @@ func (e VoiceRecordingReportState) Valid() bool {
 	case VoiceRecordingReportStateAvailable:
 		return true
 	case VoiceRecordingReportStateFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemActiveAutomationCadenceKind.
+const (
+	WorkItemActiveAutomationCadenceKindCron          WorkItemActiveAutomationCadenceKind = "cron"
+	WorkItemActiveAutomationCadenceKindDaily         WorkItemActiveAutomationCadenceKind = "daily"
+	WorkItemActiveAutomationCadenceKindEveryNHours   WorkItemActiveAutomationCadenceKind = "every_n_hours"
+	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
+	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
+	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemActiveAutomationCadenceKind enum.
+func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
+	switch e {
+	case WorkItemActiveAutomationCadenceKindCron:
+		return true
+	case WorkItemActiveAutomationCadenceKindDaily:
+		return true
+	case WorkItemActiveAutomationCadenceKindEveryNHours:
+		return true
+	case WorkItemActiveAutomationCadenceKindEveryNMinutes:
+		return true
+	case WorkItemActiveAutomationCadenceKindOnce:
+		return true
+	case WorkItemActiveAutomationCadenceKindOnceWait:
+		return true
+	case WorkItemActiveAutomationCadenceKindWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemActiveAutomationLastFireStatus.
+const (
+	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
+	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
+	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
+	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
+	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
+	WorkItemActiveAutomationLastFireStatusSkippedOverlap     WorkItemActiveAutomationLastFireStatus = "skipped_overlap"
+	WorkItemActiveAutomationLastFireStatusSkippedPrecheck    WorkItemActiveAutomationLastFireStatus = "skipped_precheck"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemActiveAutomationLastFireStatus enum.
+func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
+	switch e {
+	case WorkItemActiveAutomationLastFireStatusDeadlineTriggered:
+		return true
+	case WorkItemActiveAutomationLastFireStatusEventTriggered:
+		return true
+	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedInactive:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedMissedGrace:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedOverlap:
+		return true
+	case WorkItemActiveAutomationLastFireStatusSkippedPrecheck:
 		return true
 	default:
 		return false
@@ -4742,6 +4832,8 @@ type AgentType string
 
 // AgentWorkItem defines model for AgentWorkItem.
 type AgentWorkItem struct {
+	ActiveAutomations *[]WorkItemActiveAutomation `json:"active_automations,omitempty"`
+
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt     *Timestamp                `json:"archived_at,omitempty"`
 	Assignees      []AgentWorkItemAssignment `json:"assignees"`
@@ -4978,8 +5070,11 @@ type ClaimedAgentLocalRun struct {
 	CancellationRequested *bool `json:"cancellation_requested,omitempty"`
 
 	// ContinuesContext The Context received input before this Run's first input.
-	ContinuesContext bool                      `json:"continues_context"`
-	Inputs           []StoredAgentRuntimeInput `json:"inputs"`
+	ContinuesContext bool `json:"continues_context"`
+
+	// FreshSession When true, this Run originated from a Routine configured with runs_in_mode=fresh_session and must start a clean session without loading or overwriting the Room's saved session checkpoint.
+	FreshSession *bool                     `json:"fresh_session,omitempty"`
+	Inputs       []StoredAgentRuntimeInput `json:"inputs"`
 
 	// ModelOverride Optional per-Run model or tier override from a fired Routine, read atomically when this Local Run was claimed. Omitted when using the Agent's configured model.
 	ModelOverride *string `json:"model_override,omitempty"`
@@ -4993,6 +5088,7 @@ type ClaimedAgentLocalRun struct {
 
 	// RecoveryContext Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery.
 	RecoveryContext *AgentLocalRunRecoveryContext `json:"recovery_context,omitempty"`
+	ResultsToMode   *RoutineResultsToMode         `json:"results_to_mode,omitempty"`
 	RunId           string                        `json:"run_id"`
 }
 
@@ -6802,6 +6898,9 @@ type RequeueAgentLocalRunRequest struct {
 // RoomChannel External messaging channel bridged to this Room.
 type RoomChannel string
 
+// RoutineResultsToMode defines model for RoutineResultsToMode.
+type RoutineResultsToMode string
+
 // RuntimeHumanInteractionCreated defines model for RuntimeHumanInteractionCreated.
 type RuntimeHumanInteractionCreated struct {
 	InteractionId string                               `json:"interaction_id"`
@@ -7599,6 +7698,29 @@ type VoiceRuntimeProviderKeys struct {
 	SonioxApiKey *string `json:"soniox_api_key,omitempty"`
 	XaiApiKey    *string `json:"xai_api_key,omitempty"`
 }
+
+// WorkItemActiveAutomation defines model for WorkItemActiveAutomation.
+type WorkItemActiveAutomation struct {
+	CadenceKind *WorkItemActiveAutomationCadenceKind `json:"cadence_kind,omitempty"`
+	Enabled     bool                                 `json:"enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id                                      `json:"id"`
+	LastFireStatus *WorkItemActiveAutomationLastFireStatus `json:"last_fire_status,omitempty"`
+	Name           string                                  `json:"name"`
+
+	// NextRunAt UTC timestamp in RFC 3339 format with an explicit offset.
+	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+}
+
+// WorkItemActiveAutomationCadenceKind defines model for WorkItemActiveAutomation.CadenceKind.
+type WorkItemActiveAutomationCadenceKind string
+
+// WorkItemActiveAutomationLastFireStatus defines model for WorkItemActiveAutomation.LastFireStatus.
+type WorkItemActiveAutomationLastFireStatus string
 
 // WorkItemCommentCreateRequest Concatenating segment content in order must equal body.
 type WorkItemCommentCreateRequest struct {

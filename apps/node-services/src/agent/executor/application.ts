@@ -55,6 +55,7 @@ import {
   createMemoryClient,
   type AgentMemoryFileStore,
   type AgentMemoryMaintenance,
+  type MemoryTidyResult,
   type MemoryTurnGuard,
 } from "../agent-features/agent-memory/index.js";
 import { createUserMemoryTracker } from "../agent-features/user-memory/index.js";
@@ -329,6 +330,8 @@ export interface ContextAgentManagerApplication {
   readonly runWakes?: RunWakeDispatcher;
   /** Active turn-level Agent Memory guardrail when Agent Memory services are enabled. */
   readonly agentMemoryTurnGuard?: MemoryTurnGuard;
+  /** Manually triggers one Ops-Diff memory consolidation pass for an Agent. */
+  readonly tidyAgentMemory?: (agentId: string) => MemoryTidyResult;
   closeRuntimeHosts(): Promise<void>;
   refreshRuntimeState(
     retryKeys?: readonly string[],
@@ -926,7 +929,11 @@ export const createAgentManagerApplication = (
     },
     ...(runWakes ? { runWakes } : {}),
     ...(agentMemoryServices
-      ? { agentMemoryTurnGuard: agentMemoryServices.memoryTurnGuard }
+      ? {
+          agentMemoryTurnGuard: agentMemoryServices.memoryTurnGuard,
+          tidyAgentMemory: (agentId: string) =>
+            agentMemoryServices.tidy(agentId),
+        }
       : {}),
   };
 };

@@ -177,6 +177,63 @@ routineRun:
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
 
+routineRuns:
+  get:
+    tags: [Routines]
+    operationId: listRoutineRuns
+    summary: List execution history runs for a Routine.
+    description: >-
+      A current participating Human Room member may list persisted execution runs for a
+      Routine in that Room, newest first.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/Cursor"
+      - $ref: "../components/common.yaml#/components/parameters/Limit"
+    responses:
+      "200":
+        description: Routine execution runs, newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineRunPage"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+routineRunCancel:
+  post:
+    tags: [Routines]
+    operationId: cancelRoutineRun
+    summary: Cancel an in-progress Routine execution run.
+    description: >-
+      A current participating Human Room member may cancel a running execution run belonging
+      to this Routine. Returns 409 CONFLICT when the run is no longer running.
+    responses:
+      "200":
+        description: Routine run canceled.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineRun"
+      "202":
+        description: Cancellation requested for an active Routine run still finishing asynchronously.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineRun"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
 roomWatchPrRoutine:
   post:
     tags: [Routines]

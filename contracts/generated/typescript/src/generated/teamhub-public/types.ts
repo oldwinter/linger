@@ -2728,6 +2728,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/routines/{routineId}/runs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List execution history runs for a Routine.
+     * @description A current participating Human Room member may list persisted execution runs for a Routine in that Room, newest first.
+     */
+    get: operations["listRoutineRuns"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/routines/{routineId}/runs/{runId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+        runId: components["parameters"]["RoutineRunId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Cancel an in-progress Routine execution run.
+     * @description A current participating Human Room member may cancel a running execution run belonging to this Routine. Returns 409 CONFLICT when the run is no longer running.
+     */
+    post: operations["cancelRoutineRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/team-md": {
     parameters: {
       query?: never;
@@ -10997,6 +11042,32 @@ export interface components {
       /** @description Optional concise summary of what this deliverable provides. */
       summary?: string;
     };
+    WorkItemActiveAutomation: {
+      id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      name: string;
+      /** @enum {string} */
+      cadence_kind?:
+        | "daily"
+        | "weekly"
+        | "every_n_hours"
+        | "every_n_minutes"
+        | "once"
+        | "cron"
+        | "once_wait";
+      enabled: boolean;
+      next_run_at?: components["schemas"]["Timestamp"];
+      /** @enum {string} */
+      last_fire_status?:
+        | "fired"
+        | "skipped_precheck"
+        | "skipped_overlap"
+        | "skipped_inactive"
+        | "skipped_missed_grace"
+        | "skipped_closed"
+        | "event_triggered"
+        | "deadline_triggered";
+    };
     WorkItemAssignment: {
       actor: components["schemas"]["ActorRef"];
       assigned_by: components["schemas"]["ActorRef"];
@@ -11084,6 +11155,8 @@ export interface components {
       deliverables?: components["schemas"]["WorkItemDeliverable"][];
       /** @description Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item. */
       waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
+      /** @description Active Routines linked via work_item_id that are watching or advancing this Work Item. */
+      active_automations?: components["schemas"]["WorkItemActiveAutomation"][];
       /** @description Present only while state is resolved. */
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
@@ -11250,11 +11323,18 @@ export interface components {
         | "feishu_mail";
     };
     /** @enum {string} */
+    RoutineReasoningEffort: "low" | "medium" | "high" | "xhigh";
+    /** @enum {string} */
+    RoutineRunsInMode: "room" | "new_thread" | "fresh_session";
+    /** @enum {string} */
+    RoutineResultsToMode: "room" | "thread" | "none";
+    /** @enum {string} */
     RoutineFireStatus:
       | "fired"
       | "skipped_precheck"
       | "skipped_overlap"
       | "skipped_inactive"
+      | "skipped_missed_grace"
       | "skipped_closed"
       | "event_triggered"
       | "deadline_triggered";
@@ -11289,6 +11369,13 @@ export interface components {
       listener?: components["schemas"]["RoutineListener"];
       /** @description Optional model or tier override requested when this Routine fires. */
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
+      /** @description Optional same-Tenant Work Item linked to this Routine. */
+      work_item_id?: components["schemas"]["Id"];
+      /** @description Optional overdue grace window in minutes before a missed scheduled run is skipped. */
+      missed_run_grace_minutes?: number;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. */
       precheck_command?: string;
       last_fire_status?: components["schemas"]["RoutineFireStatus"];
@@ -16290,6 +16377,13 @@ export interface components {
       cadence: components["schemas"]["RoutineCadence"];
       /** @description Optional model or tier override requested when this Routine fires. */
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
+      /** @description Optional same-Tenant Work Item linked to this Routine. */
+      work_item_id?: components["schemas"]["Id"];
+      /** @description Optional overdue grace window in minutes before a missed scheduled run is skipped. */
+      missed_run_grace_minutes?: number;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. */
       precheck_command?: string;
       /** @description Defaults to true when omitted. */
@@ -16302,6 +16396,7 @@ export interface components {
       instruction?: string;
       mention_actor_id?: components["schemas"]["Id"];
       model_override?: string;
+      reasoning_effort_override?: components["schemas"]["RoutineReasoningEffort"];
       /** @description Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by. */
       for_duration?: string;
       /**
@@ -16336,9 +16431,62 @@ export interface components {
       cadence?: components["schemas"]["RoutineCadence"];
       /** @description Set a model or tier override, or null to clear it. */
       model_override?: string | null;
+      /**
+       * @description Set a reasoning effort override, or null to clear it.
+       * @enum {string|null}
+       */
+      reasoning_effort_override?: "low" | "medium" | "high" | "xhigh" | null;
+      /** @description Set a linked same-Tenant Work Item ID, or null to clear it. */
+      work_item_id?: string | null;
+      /** @description Set overdue grace window in minutes, or null to clear it. */
+      missed_run_grace_minutes?: number | null;
+      runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
+      results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Set a precheck command, or null to clear it. */
       precheck_command?: string | null;
       enabled?: boolean;
+    };
+    /** @enum {string} */
+    RoutineRunTriggerKind:
+      | "scheduled"
+      | "manual"
+      | "once_wait"
+      | "watch_pr"
+      | "webhook"
+      | "app_listener";
+    /** @enum {string} */
+    RoutineRunStatus:
+      | "running"
+      | "succeeded"
+      | "failed"
+      | "skipped_precheck"
+      | "skipped_overlap"
+      | "skipped_inactive"
+      | "skipped_missed_grace"
+      | "skipped_closed"
+      | "canceled";
+    RoutineRun: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      routine_id: components["schemas"]["Id"];
+      trigger_kind: components["schemas"]["RoutineRunTriggerKind"];
+      status: components["schemas"]["RoutineRunStatus"];
+      started_at: components["schemas"]["Timestamp"];
+      finished_at?: components["schemas"]["Timestamp"];
+      /** @description Timestamp when cancellation was requested for an in-flight execution still finishing asynchronously. */
+      cancellation_requested_at?: components["schemas"]["Timestamp"];
+      summary?: string;
+      error_message?: string;
+      trigger_payload_summary?: string;
+      run_session_id?: string;
+      message_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    RoutineRunPage: {
+      items: components["schemas"]["RoutineRun"][];
+      page: components["schemas"]["PageMeta"];
     };
     /**
      * @description Collaboration pattern declared in the team.md frontmatter. TeamHub matches this value exactly; it does not normalize spelling, spacing, or case.
@@ -18775,6 +18923,8 @@ export interface components {
       pick?: string[];
       /** @description Optional dot-separated JSON path used to extract a stable folding key. */
       subject_from?: string;
+      /** @description Optional case-insensitive substring matched against the serialized webhook payload text. */
+      contains?: string;
     };
     WebhookEndpoint: {
       id: components["schemas"]["WebhookId"];
@@ -18910,11 +19060,23 @@ export interface components {
       token_expires_at?: components["schemas"]["Timestamp"];
       last_error?: string;
     };
+    /** @description Partial patch merged server-side under the endpoint row lock onto the existing filters configuration; omitted fields keep their current values and null clears them. */
+    WebhookFilterPatch: {
+      /** @description Replace where rules, or pass null/empty array to clear them. */
+      where?: components["schemas"]["WebhookWhereRule"][] | null;
+      /** @description Replace pick paths, or pass null/empty array to clear them. */
+      pick?: string[] | null;
+      /** @description Set subject_from path, or pass null to clear it. */
+      subject_from?: string | null;
+      /** @description Set contains substring, or pass null to clear it. */
+      contains?: string | null;
+    };
     WebhookUpdateRequest: {
       name?: string;
       target_room_id?: string | null;
       target_agent_id?: string | null;
       filters?: components["schemas"]["WebhookFilters"];
+      filter_patch?: components["schemas"]["WebhookFilterPatch"];
       rate_limit_per_hour?: number;
       enabled?: boolean;
     };
@@ -18928,6 +19090,10 @@ export interface components {
       http_status: number;
       payload_summary: {
         [key: string]: unknown;
+      };
+      /** @description Non-sensitive lowercase HTTP request headers retained for replay and headers.* filtering. */
+      sanitized_headers?: {
+        [key: string]: string;
       };
       error_code?: string;
       received_at: components["schemas"]["Timestamp"];
@@ -21287,6 +21453,8 @@ export interface components {
       auto_disabled_reason?: string;
       scope_repos: string[];
       scope_channels: string[];
+      /** @description Optional owner focus guidance injected inside an explicit untrusted <owner_focus> fence during read-only sweeps. */
+      focus_prompt?: string;
       /** @enum {string} */
       policy_mode: "read_only_sweep";
       /** Format: date-time */
@@ -21314,6 +21482,10 @@ export interface components {
       featured_suggestions_limit?: number;
       scope_repos?: string[];
       scope_channels?: string[];
+      /** @description Optional owner focus guidance for read-only sweeps (max 1000 characters; pass empty string or set clear_focus_prompt=true to clear). */
+      focus_prompt?: string;
+      /** @description When true, clears the persisted focus_prompt. */
+      clear_focus_prompt?: boolean;
     };
     /** @description Dispatch receipt for an on-demand read-only Look Around sweep. */
     AgentLookAroundRunResponse: {
@@ -24353,6 +24525,7 @@ export interface components {
     AgentId: components["schemas"]["Id"];
     WorkItemId: components["schemas"]["Id"];
     RoutineId: components["schemas"]["Id"];
+    RoutineRunId: components["schemas"]["Id"];
     WorkItemCommentId: components["schemas"]["Id"];
     RoomId: components["schemas"]["Id"];
     MessageId: components["schemas"]["Id"];
@@ -29038,6 +29211,71 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listRoutineRuns: {
+    parameters: {
+      query?: {
+        cursor?: components["parameters"]["Cursor"];
+        limit?: components["parameters"]["Limit"];
+      };
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Routine execution runs, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineRunPage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelRoutineRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+        runId: components["parameters"]["RoutineRunId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Routine run canceled. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineRun"];
+        };
+      };
+      /** @description Cancellation requested for an active Routine run still finishing asynchronously. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineRun"];
         };
       };
       400: components["responses"]["BadRequest"];

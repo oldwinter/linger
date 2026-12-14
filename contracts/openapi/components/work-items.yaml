@@ -122,6 +122,63 @@ components:
           $ref: "./common.yaml#/components/schemas/ActorRef"
         granted_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+    WorkItemActiveAutomation:
+      type: object
+      additionalProperties: false
+      required: [id, room_id, name, enabled]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        cadence_kind:
+          type: string
+          enum:
+            [
+              daily,
+              weekly,
+              every_n_hours,
+              every_n_minutes,
+              once,
+              cron,
+              once_wait,
+            ]
+          x-enum-varnames:
+            - WorkItemActiveAutomationCadenceKindDaily
+            - WorkItemActiveAutomationCadenceKindWeekly
+            - WorkItemActiveAutomationCadenceKindEveryNHours
+            - WorkItemActiveAutomationCadenceKindEveryNMinutes
+            - WorkItemActiveAutomationCadenceKindOnce
+            - WorkItemActiveAutomationCadenceKindCron
+            - WorkItemActiveAutomationCadenceKindOnceWait
+        enabled:
+          type: boolean
+        next_run_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_fire_status:
+          type: string
+          enum:
+            - fired
+            - skipped_precheck
+            - skipped_overlap
+            - skipped_inactive
+            - skipped_missed_grace
+            - skipped_closed
+            - event_triggered
+            - deadline_triggered
+          x-enum-varnames:
+            - WorkItemActiveAutomationLastFireStatusFired
+            - WorkItemActiveAutomationLastFireStatusSkippedPrecheck
+            - WorkItemActiveAutomationLastFireStatusSkippedOverlap
+            - WorkItemActiveAutomationLastFireStatusSkippedInactive
+            - WorkItemActiveAutomationLastFireStatusSkippedMissedGrace
+            - WorkItemActiveAutomationLastFireStatusSkippedClosed
+            - WorkItemActiveAutomationLastFireStatusEventTriggered
+            - WorkItemActiveAutomationLastFireStatusDeadlineTriggered
     WorkItemTaskExecutionSummary:
       type: object
       additionalProperties: false
@@ -255,6 +312,12 @@ components:
         waiting_watchdog_notified_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
           description: Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item.
+        active_automations:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/WorkItemActiveAutomation"
+          description: Active Routines linked via work_item_id that are watching or advancing this Work Item.
         resolution:
           $ref: "#/components/schemas/WorkItemResolution"
           description: Present only while state is resolved.

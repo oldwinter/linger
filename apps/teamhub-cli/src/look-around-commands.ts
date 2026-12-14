@@ -108,6 +108,9 @@ function renderLookAroundConfig(result: Json): string {
   if (result.last_error) {
     rows.push(`Last error: ${line(result.last_error)}`);
   }
+  if (typeof result.focus_prompt === "string" && result.focus_prompt.trim()) {
+    rows.push(`Focus: ${line(result.focus_prompt)}`);
+  }
   rows.push(`Repos: ${repos.length ? repos.join(", ") : "(none)"}`);
   rows.push(`Channels: ${channels.length ? channels.join(", ") : "(none)"}`);
   return rows.join("\n");
@@ -189,7 +192,7 @@ const lookAroundSet: CommandDefinition = {
   description:
     "Update this Agent's (or a Sponsor-owned specialist Agent's) proactive Look Around schedule, cadence, or watched repositories and channels.",
   usage: [
-    "teamhub agent look-around set [--agent-id <actor-id>] [--on|--off] [--preset <weekdays_4h|daily|custom_hours>] [--interval-hours <n>] [--timezone <tz>] [--repo <owner/repo>] [--channel <name>]",
+    "teamhub agent look-around set [--agent-id <actor-id>] [--on|--off] [--preset <weekdays_4h|daily|custom_hours>] [--interval-hours <n>] [--timezone <tz>] [--repo <owner/repo>] [--channel <name>] [--focus <text> | --no-focus]",
   ],
   options: {
     "--agent-id": agentIdOption,
@@ -241,6 +244,14 @@ const lookAroundSet: CommandDefinition = {
       description: "Channel to inspect during sweeps (repeatable).",
       repeatable: true,
     },
+    "--focus": {
+      description:
+        "Optional focus directive guiding what read-only Look Around sweeps prioritize (1-1000 chars).",
+    },
+    "--no-focus": {
+      description: "Clear the saved Look Around focus directive.",
+      boolean: true,
+    },
   },
   inputSchema: {
     type: "object",
@@ -261,6 +272,8 @@ const lookAroundSet: CommandDefinition = {
       featured_suggestions_limit: { type: "integer", minimum: 1, maximum: 10 },
       scope_repos: { type: "array", items: { type: "string" } },
       scope_channels: { type: "array", items: { type: "string" } },
+      focus_prompt: { type: "string", minLength: 1, maxLength: 1000 },
+      clear_focus_prompt: { type: "boolean" },
     },
     additionalProperties: false,
   },
@@ -376,6 +389,44 @@ const lookAroundSet: CommandDefinition = {
     const channels = values(args, "--channel");
     if (channels.length > 0) {
       body.scope_channels = [...channels];
+    }
+
+    const focusRaw = option(args, "--focus");
+    const clearFocus = option(args, "--no-focus") !== undefined;
+    if (focusRaw !== undefined && clearFocus) {
+      throw usageError("Choose --focus or --no-focus, not both.", [
+        inputIssue(
+          "--focus",
+          "conflict",
+          "give only one of --focus, --no-focus.",
+        ),
+      ]);
+    }
+    if (focusRaw !== undefined) {
+      const trimmed = focusRaw.trim();
+      if (!trimmed || [...trimmed].length > 1000) {
+        throw invalidFlag(
+          "--focus",
+          "out_of_range",
+          "must be 1 to 1000 characters.",
+        );
+      }
+      for (const ch of trimmed) {
+        const code = ch.codePointAt(0) ?? 0;
+        if (
+          (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+          code === 0x7f
+        ) {
+          throw invalidFlag(
+            "--focus",
+            "invalid_value",
+            "must not contain control characters.",
+          );
+        }
+      }
+      body.focus_prompt = trimmed;
+    } else if (clearFocus) {
+      body.clear_focus_prompt = true;
     }
 
     if (Object.keys(body).length === 0) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
@@ -221,23 +222,44 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 	}
 	var reasoningEffortOverride string
 	var modelOverride string
+	var freshSession bool
+	var resultsToMode string
 	if owner.ContextKind == "meta" && owner.RoomID.Valid && owner.RoomID.String != "" {
 		override, overrideErr := queries.GetRoomReasoningEffortOverride(ctx, owner.RoomID.String)
 		if overrideErr != nil && !isNoRows(overrideErr) {
 			return ClaimLocalRunResult{}, overrideErr
 		}
 		reasoningEffortOverride = override
-		routineModelOverride, modelErr := resolveRoutineModelOverride(ctx, queries, owner, initial)
-		if modelErr != nil {
-			return ClaimLocalRunResult{}, modelErr
+		routineOverrides, routineErr := resolveRoutineOverrides(ctx, queries, owner, initial)
+		if routineErr != nil {
+			return ClaimLocalRunResult{}, routineErr
 		}
-		modelOverride = routineModelOverride
+		modelOverride = routineOverrides.ModelOverride
+		if routineOverrides.ReasoningEffortOverride != "" {
+			reasoningEffortOverride = routineOverrides.ReasoningEffortOverride
+		}
+		freshSession = routineOverrides.FreshSession
+		resultsToMode = routineOverrides.ResultsToMode
+		if freshSession {
+			continues = false
+			recentMessages = nil
+		}
+		if len(routineOverrides.MessageIDs) > 0 {
+			if linkErr := queries.LinkRoutineRunsToLocalRun(ctx, store.LinkRoutineRunsToLocalRunParams{
+				RunSessionID: run.RunID,
+				TenantID:     owner.TenantID,
+				MessageIds:   routineOverrides.MessageIDs,
+			}); linkErr != nil {
+				return ClaimLocalRunResult{}, linkErr
+			}
+		}
 	}
 	return ClaimLocalRunResult{Run: &ClaimedLocalRun{
 		RunID: run.RunID, AttemptCount: int(run.AttemptCount), Inputs: initial,
 		CancellationRequested: run.CancellationRequested, ContinuesContext: continues,
 		RecentMessages: recentMessages, ReasoningEffortOverride: reasoningEffortOverride,
-		ModelOverride: modelOverride, RecoveryContext: recoveryContext,
+		ModelOverride: modelOverride, FreshSession: freshSession, ResultsToMode: resultsToMode,
+		RecoveryContext: recoveryContext,
 	}}, nil
 }
 
@@ -255,30 +277,41 @@ func promptCauseFromRecovery(origin, cause string) string {
 	}
 }
 
-// resolveRoutineModelOverride resolves the structured model_override for a Meta
-// Local Run whose initial inputs are exclusively fired Routine wakes. Interactive
-// conversation inputs short-circuit in memory without issuing an extra query.
-func resolveRoutineModelOverride(
+type routineRunOverrides struct {
+	ModelOverride           string
+	ReasoningEffortOverride string
+	FreshSession            bool
+	ResultsToMode           string
+	MessageIDs              []string
+}
+
+// resolveRoutineOverrides resolves structured Routine overrides (model,
+// reasoning effort, fresh_session, results_to_mode) for a Meta Local Run whose
+// initial inputs are exclusively fired Routine wakes. Interactive conversation
+// inputs short-circuit in memory without issuing an extra query.
+func resolveRoutineOverrides(
 	ctx context.Context,
 	queries *store.Queries,
 	owner contextRecord,
 	initial []StoredRuntimeInput,
-) (string, error) {
+) (routineRunOverrides, error) {
 	if owner.ContextKind != "meta" {
-		return "", nil
+		return routineRunOverrides{}, nil
 	}
 	messageIDs := routineCandidateMessageIDs(initial)
 	if len(messageIDs) == 0 {
-		return "", nil
+		return routineRunOverrides{}, nil
 	}
 	rows, err := queries.ListMessagesRoutineModelOverrides(ctx, store.ListMessagesRoutineModelOverridesParams{
 		TenantID:   owner.TenantID,
 		MessageIds: messageIDs,
 	})
 	if err != nil {
-		return "", err
+		return routineRunOverrides{}, err
 	}
-	return selectUnanimousRoutineModelOverride(messageIDs, rows), nil
+	out := selectUnanimousRoutineOverrides(messageIDs, rows)
+	out.MessageIDs = messageIDs
+	return out, nil
 }
 
 // routineCandidateMessageIDs returns the message IDs of initial inputs when
@@ -334,25 +367,72 @@ func selectUnanimousRoutineModelOverride(
 	messageIDs []string,
 	rows []store.ListMessagesRoutineModelOverridesRow,
 ) string {
+	return selectUnanimousRoutineOverrides(messageIDs, rows).ModelOverride
+}
+
+func selectUnanimousRoutineOverrides(
+	messageIDs []string,
+	rows []store.ListMessagesRoutineModelOverridesRow,
+) routineRunOverrides {
 	if len(messageIDs) == 0 || len(rows) != len(messageIDs) {
-		return ""
+		return routineRunOverrides{}
 	}
-	resolved := ""
+	modelResolved, modelValid := "", true
+	effortResolved, effortValid := "", true
+	freshSession := true
+	resultsResolved, resultsValid := "", true
+
 	for _, row := range rows {
 		if strings.TrimSpace(row.FiredRoutineID) == "" {
-			return ""
+			return routineRunOverrides{}
 		}
-		override := strings.TrimSpace(row.ModelOverride)
-		if override == "" {
-			return ""
+		model := strings.TrimSpace(row.ModelOverride)
+		if model == "" {
+			modelValid = false
+		} else if modelResolved == "" {
+			modelResolved = model
+		} else if modelResolved != model {
+			modelValid = false
 		}
-		if resolved == "" {
-			resolved = override
-		} else if resolved != override {
-			return ""
+
+		effort := strings.ToLower(strings.TrimSpace(row.ReasoningEffortOverride))
+		if effort == "" {
+			effortValid = false
+		} else if effortResolved == "" {
+			effortResolved = effort
+		} else if effortResolved != effort {
+			effortValid = false
+		}
+
+		runsIn := strings.ToLower(strings.TrimSpace(row.RunsInMode))
+		if runsIn != "fresh_session" {
+			freshSession = false
+		}
+
+		resultsTo := strings.ToLower(strings.TrimSpace(row.ResultsToMode))
+		if resultsTo == "" {
+			resultsTo = "room"
+		}
+		if resultsResolved == "" {
+			resultsResolved = resultsTo
+		} else if resultsResolved != resultsTo {
+			resultsValid = false
 		}
 	}
-	return resolved
+
+	out := routineRunOverrides{
+		FreshSession: freshSession,
+	}
+	if modelValid {
+		out.ModelOverride = modelResolved
+	}
+	if effortValid {
+		out.ReasoningEffortOverride = effortResolved
+	}
+	if resultsValid && resultsResolved != "" && resultsResolved != "room" {
+		out.ResultsToMode = resultsResolved
+	}
+	return out
 }
 
 // continuesContext reports whether the Context received input before this
@@ -445,6 +525,9 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 				commitResult = "upstream_canceled"
 			} else {
 				return FinishLocalRunResult{}, ErrConflict
+			}
+			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, run.RunID, run.Status, run.Terminal); err != nil {
+				return FinishLocalRunResult{}, err
 			}
 			finishedAt = run.FinishedAt.Time
 			converted, err := localRunFromRow(ctx, queries, run)
@@ -550,8 +633,12 @@ func (s *Service) CancelLocalRun(ctx context.Context, input CancelLocalRunInput)
 			return CancelLocalRunResult{}, err
 		}
 		if run.Status == "running" {
-			if err := queries.RequestAgentLocalRunCancellation(ctx, store.RequestAgentLocalRunCancellationParams{ContextKey: input.ContextKey, RunID: input.RunID}); err != nil {
+			changed, err := queries.RequestAgentLocalRunCancellation(ctx, store.RequestAgentLocalRunCancellationParams{ContextKey: input.ContextKey, RunID: input.RunID})
+			if err != nil {
 				return CancelLocalRunResult{}, err
+			}
+			if changed != 1 {
+				return CancelLocalRunResult{Status: "already_terminal"}, nil
 			}
 			return CancelLocalRunResult{Status: "cancel_requested"}, nil
 		}
@@ -564,6 +651,126 @@ func (s *Service) CancelLocalRun(ctx context.Context, input CancelLocalRunInput)
 		return CancelLocalRunResult{Status: "canceled"}, nil
 	})
 	return result, err
+}
+
+// MaxRoutineRunTextRunes matches the RoutineRun OpenAPI maxLength (500 Unicode runes).
+const MaxRoutineRunTextRunes = 500
+
+// TruncateRoutineRunText cleans NUL/invalid UTF-8 bytes and truncates raw by
+// Unicode runes so database writes always preserve valid UTF-8 and obey the
+// RoutineRun OpenAPI 500-rune ceiling.
+func TruncateRoutineRunText(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(raw, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	cleaned = strings.TrimSpace(cleaned)
+	if utf8.RuneCountInString(cleaned) <= maxRunes {
+		return cleaned
+	}
+	return string([]rune(cleaned)[:maxRunes])
+}
+
+// PublicRoutineRunErrorFromTerminal derives the redacted, 500-rune-bounded
+// error_message for routine_runs strictly from ExtractPublicRuntimeFailure.
+// Raw internal terminal.error prose is never surfaced.
+func PublicRoutineRunErrorFromTerminal(status string, rawTerminal json.RawMessage) string {
+	if status != "failed" {
+		return ""
+	}
+	if failure := ExtractPublicRuntimeFailure(rawTerminal); failure != nil {
+		if detail := TruncateRoutineRunText(failure.Detail, MaxRoutineRunTextRunes); detail != "" {
+			return detail
+		}
+		if code := TruncateRoutineRunText(failure.Code, MaxRoutineRunTextRunes); code != "" {
+			return code
+		}
+	}
+	return "execution_failed"
+}
+
+func completeRoutineRunsForTerminalLocalRunTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, runID, status string,
+	rawTerminal json.RawMessage,
+	extraMessageIDs ...string,
+) error {
+	switch status {
+	case "succeeded", "failed", "canceled":
+	default:
+		return nil
+	}
+	var payload struct {
+		Reason  string `json:"reason"`
+		Summary string `json:"summary"`
+	}
+	_ = json.Unmarshal(rawTerminal, &payload)
+	summary := TruncateRoutineRunText(payload.Summary, MaxRoutineRunTextRunes)
+	if summary == "" && status == "canceled" {
+		summary = TruncateRoutineRunText(payload.Reason, MaxRoutineRunTextRunes)
+	}
+	errMsg := PublicRoutineRunErrorFromTerminal(status, rawTerminal)
+	seen := make(map[string]struct{}, len(extraMessageIDs)+2)
+	msgIDs := make([]string, 0, len(extraMessageIDs)+2)
+	addMsgID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		msgIDs = append(msgIDs, id)
+	}
+	for _, id := range extraMessageIDs {
+		addMsgID(id)
+	}
+	if runID != "" {
+		if rows, err := queries.ListAgentLocalRunInputs(ctx, runID); err == nil {
+			initial := make([]StoredRuntimeInput, 0, len(rows))
+			for _, row := range rows {
+				if row.RunRelation != "initial" {
+					continue
+				}
+				if converted, convErr := storedInputFromRunRow(row); convErr == nil {
+					initial = append(initial, converted)
+				}
+			}
+			for _, id := range runInputMessageIDs(initial) {
+				addMsgID(id)
+			}
+		}
+	}
+	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
+		Status:       status,
+		Summary:      summary,
+		ErrorMessage: errMsg,
+		TenantID:     tenantID,
+		RunSessionID: runID,
+		MessageIds:   msgIDs,
+	})
+}
+
+func completeCanceledRoutineRunsForMessagesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, summary string,
+	messageIDs []string,
+) error {
+	if queries == nil || strings.TrimSpace(tenantID) == "" || len(messageIDs) == 0 {
+		return nil
+	}
+	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
+		Status:       "canceled",
+		Summary:      TruncateRoutineRunText(summary, MaxRoutineRunTextRunes),
+		ErrorMessage: "",
+		TenantID:     tenantID,
+		RunSessionID: "",
+		MessageIds:   messageIDs,
+	})
 }
 
 func (s *Service) GetLocalRun(ctx context.Context, contextKey, runID string) (LocalRun, error) {

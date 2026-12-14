@@ -282,6 +282,28 @@ func agentWorkItemModel(item workitem.Item) teamhubinternal.AgentWorkItem {
 	}
 	model.Deliverables = &deliverables
 	model.WaitingWatchdogNotifiedAt = item.WaitingWatchdogNotifiedAt
+	if len(item.ActiveAutomations) > 0 {
+		automations := make([]teamhubinternal.WorkItemActiveAutomation, 0, len(item.ActiveAutomations))
+		for _, auto := range item.ActiveAutomations {
+			entry := teamhubinternal.WorkItemActiveAutomation{
+				Id:        auto.ID,
+				RoomId:    auto.RoomID,
+				Name:      auto.Name,
+				Enabled:   auto.Enabled,
+				NextRunAt: auto.NextRunAt,
+			}
+			if auto.CadenceKind != "" {
+				kind := teamhubinternal.WorkItemActiveAutomationCadenceKind(auto.CadenceKind)
+				entry.CadenceKind = &kind
+			}
+			if auto.LastFireStatus != nil {
+				status := teamhubinternal.WorkItemActiveAutomationLastFireStatus(*auto.LastFireStatus)
+				entry.LastFireStatus = &status
+			}
+			automations = append(automations, entry)
+		}
+		model.ActiveAutomations = &automations
+	}
 	model.OriginRoomId = agentIDPointer(item.OriginRoomID)
 	model.OriginMessageId = agentIDPointer(item.OriginMessageID)
 	model.WorkRoomId = agentIDPointer(item.WorkRoomID)

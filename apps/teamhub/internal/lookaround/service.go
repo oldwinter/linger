@@ -43,6 +43,7 @@ type SweepDispatchRequest struct {
 	ActiveSuggestions    int
 	ScopeRepos           []string
 	ScopeChannels        []string
+	FocusPrompt          string
 	DismissedDedupeKeys  []string
 	Feedback             SweepFeedbackContext
 	TriggeredByActorID   string
@@ -459,31 +460,16 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 	if runner != nil {
 		initialStatus = "running"
 	}
-	saved, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
-		AgentActorID:             auth.ActorID,
-		TenantID:                 tenantID,
-		Enabled:                  current.Enabled,
-		CadencePreset:            current.CadencePreset,
-		IntervalHours:            current.IntervalHours,
-		WeekdaysOnly:             current.WeekdaysOnly,
-		ActiveHoursStart:         current.ActiveHoursStart,
-		ActiveHoursEnd:           current.ActiveHoursEnd,
-		Timezone:                 current.Timezone,
-		MaxDurationSec:           current.MaxDurationSec,
-		MaxActiveSuggestions:     current.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
-		ConsecutiveFailures:      current.ConsecutiveFailures,
-		AutoDisabledAt:           current.AutoDisabledAt,
-		AutoDisabledReason:       current.AutoDisabledReason,
-		ScopeReposJson:           current.ScopeReposJson,
-		ScopeChannelsJson:        current.ScopeChannelsJson,
-		NextRunAt:                nextRun,
-		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
-		LastStatus:               initialStatus,
-		LastError:                "",
-		LastFingerprint:          current.LastFingerprint,
-		UpdatedByActorID:         pgtype.Text{String: auth.CallerActorID, Valid: true},
-	})
+	saved, err := queries.UpsertAgentLookAroundConfig(ctx, upsertParamsFromConfig(
+		current,
+		auth.ActorID,
+		tenantID,
+		nextRun,
+		pgtype.Timestamptz{Time: now, Valid: true},
+		initialStatus,
+		"",
+		auth.CallerActorID,
+	))
 	if err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
@@ -506,6 +492,7 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 		ActiveSuggestions:    activeCount,
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		FocusPrompt:          saved.FocusPrompt.String,
 		DismissedDedupeKeys:  dismissedKeys,
 		Feedback:             feedback,
 		TriggeredByActorID:   auth.CallerActorID,
@@ -910,31 +897,16 @@ func (s *Service) TriggerRunForAgent(
 	if runner != nil {
 		initialStatus = "running"
 	}
-	saved, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
-		AgentActorID:             agentActorID,
-		TenantID:                 auth.TenantID,
-		Enabled:                  current.Enabled,
-		CadencePreset:            current.CadencePreset,
-		IntervalHours:            current.IntervalHours,
-		WeekdaysOnly:             current.WeekdaysOnly,
-		ActiveHoursStart:         current.ActiveHoursStart,
-		ActiveHoursEnd:           current.ActiveHoursEnd,
-		Timezone:                 current.Timezone,
-		MaxDurationSec:           current.MaxDurationSec,
-		MaxActiveSuggestions:     current.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
-		ConsecutiveFailures:      current.ConsecutiveFailures,
-		AutoDisabledAt:           current.AutoDisabledAt,
-		AutoDisabledReason:       current.AutoDisabledReason,
-		ScopeReposJson:           current.ScopeReposJson,
-		ScopeChannelsJson:        current.ScopeChannelsJson,
-		NextRunAt:                nextRun,
-		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
-		LastStatus:               initialStatus,
-		LastError:                "",
-		LastFingerprint:          current.LastFingerprint,
-		UpdatedByActorID:         pgtype.Text{String: auth.AgentActorID, Valid: true},
-	})
+	saved, err := queries.UpsertAgentLookAroundConfig(ctx, upsertParamsFromConfig(
+		current,
+		agentActorID,
+		auth.TenantID,
+		nextRun,
+		pgtype.Timestamptz{Time: now, Valid: true},
+		initialStatus,
+		"",
+		auth.AgentActorID,
+	))
 	if err != nil {
 		return api.AgentLookAroundRunResponse{}, err
 	}
@@ -957,6 +929,7 @@ func (s *Service) TriggerRunForAgent(
 		ActiveSuggestions:    activeCount,
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		FocusPrompt:          saved.FocusPrompt.String,
 		DismissedDedupeKeys:  dismissedKeys,
 		Feedback:             feedback,
 		TriggeredByActorID:   auth.AgentActorID,
@@ -1346,6 +1319,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 				LastStatus:               "auto_disabled",
 				LastError:                row.LastError,
 				LastFingerprint:          row.LastFingerprint,
+				FocusPrompt:              row.FocusPrompt,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1393,6 +1367,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 				LastStatus:               row.LastStatus,
 				LastError:                row.LastError,
 				LastFingerprint:          row.LastFingerprint,
+				FocusPrompt:              row.FocusPrompt,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1427,6 +1402,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 			LastStatus:               "queued",
 			LastError:                "",
 			LastFingerprint:          row.LastFingerprint,
+			FocusPrompt:              row.FocusPrompt,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return 0, err
@@ -1523,6 +1499,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 				LastStatus:               "idle",
 				LastError:                row.LastError,
 				LastFingerprint:          row.LastFingerprint,
+				FocusPrompt:              row.FocusPrompt,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return err
@@ -1562,6 +1539,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 			LastStatus:               "auto_disabled",
 			LastError:                row.LastError,
 			LastFingerprint:          row.LastFingerprint,
+			FocusPrompt:              row.FocusPrompt,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return err
@@ -1614,6 +1592,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 			LastStatus:               "idle",
 			LastError:                row.LastError,
 			LastFingerprint:          row.LastFingerprint,
+			FocusPrompt:              row.FocusPrompt,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return err
@@ -1644,6 +1623,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 		LastStatus:               "running",
 		LastError:                "",
 		LastFingerprint:          row.LastFingerprint,
+		FocusPrompt:              row.FocusPrompt,
 		UpdatedByActorID:         row.UpdatedByActorID,
 	})
 	if err != nil {
@@ -1668,6 +1648,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 		ActiveSuggestions:    int(activeCount),
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		FocusPrompt:          saved.FocusPrompt.String,
 		DismissedDedupeKeys:  dismissedKeys,
 		Feedback:             feedback,
 	}
@@ -1811,6 +1792,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				LastStatus:               "auto_disabled",
 				LastError:                row.LastError,
 				LastFingerprint:          row.LastFingerprint,
+				FocusPrompt:              row.FocusPrompt,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1858,6 +1840,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				LastStatus:               row.LastStatus,
 				LastError:                row.LastError,
 				LastFingerprint:          row.LastFingerprint,
+				FocusPrompt:              row.FocusPrompt,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1892,6 +1875,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 			LastStatus:               status,
 			LastError:                "",
 			LastFingerprint:          row.LastFingerprint,
+			FocusPrompt:              row.FocusPrompt,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		})
 		if err != nil {
@@ -1912,6 +1896,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				ActiveSuggestions:    int(activeCount),
 				ScopeRepos:           decodeStringSlice(row.ScopeReposJson),
 				ScopeChannels:        decodeStringSlice(row.ScopeChannelsJson),
+				FocusPrompt:          row.FocusPrompt.String,
 				DismissedDedupeKeys:  dismissedKeys,
 				Feedback:             feedback,
 			},
@@ -2032,6 +2017,7 @@ func (s *Service) recordRunSuccessIfOwned(ctx context.Context, tenantID, agentAc
 		LastStatus:               "succeeded",
 		LastError:                "",
 		LastFingerprint:          fingerprint,
+		FocusPrompt:              current.FocusPrompt,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2109,6 +2095,7 @@ func (s *Service) recordRunFailureIfOwned(ctx context.Context, tenantID, agentAc
 		LastStatus:               status,
 		LastError:                trimmedErr,
 		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2189,6 +2176,7 @@ func (s *Service) recordRunOfflineIfOwned(ctx context.Context, tenantID, agentAc
 		LastStatus:               "failed",
 		LastError:                trimmedErr,
 		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2251,6 +2239,7 @@ func (s *Service) recordRunSkippedIfOwned(
 		LastStatus:               status,
 		LastError:                "",
 		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2327,6 +2316,7 @@ func (s *Service) releaseInterruptedRunIfOwned(
 		LastStatus:               status,
 		LastError:                restoreError,
 		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2528,7 +2518,11 @@ func (s *Service) applyConfigUpdateTx(
 		}
 		channels = validatedChannels
 	}
-	if !slices.Equal(prevRepos, repos) || !slices.Equal(prevChannels, channels) {
+	focusPrompt, focusErr := resolveFocusPromptPatch(current.FocusPrompt, req.FocusPrompt, req.ClearFocusPrompt)
+	if focusErr != nil {
+		return store.AgentLookAroundConfig{}, focusErr
+	}
+	if !slices.Equal(prevRepos, repos) || !slices.Equal(prevChannels, channels) || focusPrompt != current.FocusPrompt {
 		lastFingerprint = ""
 	}
 	if req.Enabled != nil {
@@ -2589,6 +2583,7 @@ func (s *Service) applyConfigUpdateTx(
 		LastStatus:               lastStatus,
 		LastError:                current.LastError,
 		LastFingerprint:          lastFingerprint,
+		FocusPrompt:              focusPrompt,
 		UpdatedByActorID:         pgtype.Text{String: updatedByActorID, Valid: updatedByActorID != ""},
 	})
 }

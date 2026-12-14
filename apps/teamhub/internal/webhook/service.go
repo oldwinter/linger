@@ -341,8 +341,18 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 	if input.TargetAgentID != nil {
 		ep.TargetAgentID = *input.TargetAgentID
 	}
+	if input.Filters != nil && input.FilterPatch != nil {
+		return Endpoint{}, ErrInvalid
+	}
 	if input.Filters != nil {
 		normalized, err := NormalizeFilterConfig(*input.Filters)
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.Filters = normalized
+	} else if input.FilterPatch != nil {
+		merged := MergeFilterPatch(ep.Filters, *input.FilterPatch)
+		normalized, err := NormalizeFilterConfig(merged)
 		if err != nil {
 			return Endpoint{}, err
 		}
@@ -430,21 +440,64 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	return EndpointWithSecret{Endpoint: ep, Secret: plaintextSecret}, nil
 }
 
-// Delete removes a webhook endpoint and its delivery logs.
+// Delete removes a webhook endpoint, its delivery logs, and atomically settles
+// any undelivered pending wakes (and their linked running routine_runs) inside
+// the same transaction before the endpoint deletion cascades.
 func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) error {
 	hookID = strings.TrimSpace(hookID)
 	if !hookIDPattern.MatchString(hookID) {
 		return ErrNotFound
 	}
-	_, err := store.New(s.pool).DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
+		return err
+	}
+	if _, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
 		ID:           hookID,
 		TenantID:     auth.TenantID,
 		OwnerActorID: auth.OwnerActorID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+
+	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx, store.ListUndeliveredWakeRoomIDsForWebhookEndpointParams{
+		WebhookEndpointID: hookID,
+		TenantID:          auth.TenantID,
+	})
+	if err != nil {
+		return err
+	}
+	for _, roomID := range roomIDs {
+		if err := queries.LockRoomPendingWakes(ctx, roomID); err != nil {
+			return err
+		}
+	}
+	if err := queries.CancelUndeliveredWakesForWebhookEndpoint(ctx, store.CancelUndeliveredWakesForWebhookEndpointParams{
+		WebhookEndpointID: hookID,
+		TenantID:          auth.TenantID,
+	}); err != nil {
+		return err
+	}
+	if _, err := queries.DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ListDeliveries returns recent delivery records (within the 7-day retention
@@ -515,7 +568,8 @@ func (s *Service) Check(ctx context.Context, auth Authority, hookID string, inpu
 		if decErr != nil {
 			return CheckResult{}, decErr
 		}
-		matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
+		sampleHeaders := SanitizeWebhookHeaderMap(input.SampleHeaders)
+		matched, failures, subject, preview := EvaluateFilterCheckWithContext(doc, raw, sampleHeaders, filters)
 		matchedCount := 0
 		if matched {
 			matchedCount = 1
@@ -599,16 +653,30 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 	}
 
 	doc := ExpandPickedSummary(delivery.PayloadSummary)
-	matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
+	safeHeaders := SanitizeWebhookHeaderMap(delivery.SanitizedHeaders)
+	matched, failures, subject, preview := EvaluateFilterCheckWithContext(doc, nil, safeHeaders, filters)
 	if subject == "" && delivery.SubjectKey != "" && filters.SubjectFrom == "" {
 		subject = RedactSubjectKey(delivery.SubjectKey, ep.Filters.SubjectFrom)
 	}
 
-	missingProjected := indeterminateWherePaths(doc, filters.Where)
+	missingProjected := indeterminateWherePaths(doc, safeHeaders, filters.Where)
+	if strings.TrimSpace(filters.Contains) != "" {
+		// Historical webhook deliveries only retain a re-encoded, bounded
+		// payload_summary rather than the raw HTTP body bytes (whitespace, key
+		// order, and escaping are lost), so contains cannot be deterministically
+		// proven or disproven during delivery replay; only sample payload checks
+		// with raw body bytes produce deterministic contains results.
+		missingProjected = append(missingProjected, "$body(contains)")
+	}
 	if len(missingProjected) > 0 {
 		indeterminateSet := make(map[string]struct{}, len(missingProjected))
+		safeMissing := make([]string, 0, len(missingProjected))
 		for _, p := range missingProjected {
 			indeterminateSet[p] = struct{}{}
+			if p == "$body(contains)" {
+				indeterminateSet["$body"] = struct{}{}
+			}
+			safeMissing = append(safeMissing, RedactAgentText(p, ep.ID))
 		}
 		determinateFailures := make([]WhereRuleFailure, 0, len(failures))
 		for _, f := range failures {
@@ -625,7 +693,7 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 			FailedRules:    determinateFailures,
 			SubjectKey:     subject,
 			PickedPreview:  preview,
-			Note:           truncateCheckNote("indeterminate: stored payload_summary is a bounded summary and cannot deterministically evaluate where path(s): " + strings.Join(missingProjected, ", ")),
+			Note:           truncateCheckNote("indeterminate: stored payload_summary is a bounded summary and cannot deterministically evaluate filter(s): " + strings.Join(safeMissing, ", ")),
 		}
 	}
 
@@ -653,6 +721,25 @@ func isPreParseRejectedDelivery(delivery Delivery) bool {
 	}
 }
 
+// MergeFilterPatch applies only the non-nil fields in patch on top of base,
+// preserving existing where/pick/subject_from/contains settings for omitted fields.
+func MergeFilterPatch(base FilterConfig, patch FilterPatch) FilterConfig {
+	merged := base
+	if patch.Where != nil {
+		merged.Where = append([]WhereRule(nil), (*patch.Where)...)
+	}
+	if patch.Contains != nil {
+		merged.Contains = *patch.Contains
+	}
+	if patch.Pick != nil {
+		merged.Pick = append([]string(nil), (*patch.Pick)...)
+	}
+	if patch.SubjectFrom != nil {
+		merged.SubjectFrom = *patch.SubjectFrom
+	}
+	return merged
+}
+
 func truncateCheckNote(note string) string {
 	const maxNoteRunes = 256
 	runes := []rune(note)
@@ -675,6 +762,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{}, ErrNotFound
 	}
 	headers := canonicalizeHeaders(input.Headers)
+	sanitizedHeaders := SanitizeWebhookHeaders(headers)
 	queries := store.New(s.pool)
 	row, err := queries.GetWebhookEndpointByID(ctx, hookID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -692,7 +780,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 
 	if !ep.Enabled {
 		if s.shouldRecordRejectedDelivery(ep.ID, "disabled", now) {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, nil, "webhook_disabled", now)
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 	}
@@ -714,7 +802,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 			code = "timestamp_replay"
 		}
 		if s.shouldRecordRejectedDelivery(ep.ID, "signature_failed:"+code, now) {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, code, now)
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, nil, code, now)
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, sigErr
 	}
@@ -751,7 +839,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		_ = admitTx.Rollback(ctx)
 		admitCommitted = true
 		if s.shouldRecordRejectedDelivery(ep.ID, "disabled", now) {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, nil, "webhook_disabled", now)
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 	}
@@ -759,7 +847,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		_ = admitTx.Rollback(ctx)
 		admitCommitted = true
 		if s.shouldRecordRejectedDelivery(ep.ID, "signature_failed:secret_rotated", now) {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, "secret_rotated", now)
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, nil, "secret_rotated", now)
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, ErrSignatureInvalid
 	}
@@ -776,14 +864,14 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		_ = admitTx.Rollback(ctx)
 		admitCommitted = true
 		if s.shouldRecordRejectedDelivery(ep.ID, "rate_limited", now) {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, "rate_limit_exceeded", now)
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, nil, "rate_limit_exceeded", now)
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "rate_limited"}, ErrRateLimited
 	}
 
 	doc, err := decodeWebhookObject(input.RawBody)
 	if err != nil {
-		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, "invalid_json_object", now); recErr == nil {
+		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, nil, "invalid_json_object", now); recErr == nil {
 			if commitErr := admitTx.Commit(ctx); commitErr == nil {
 				admitCommitted = true
 			}
@@ -791,10 +879,10 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
 	}
 
-	if !MatchWhere(doc, ep.Filters.Where) {
+	if !MatchFilters(doc, input.RawBody, sanitizedHeaders, ep.Filters) {
 		summary := ApplyPick(doc, ep.Filters.Pick)
-		subject := ExtractSubject(doc, ep.Filters.SubjectFrom)
-		if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, "", now); err != nil {
+		subject := extractSafeSubject(doc, ep.Filters.SubjectFrom, ep.ID)
+		if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, sanitizedHeaders, "", now); err != nil {
 			return ReceiveResult{}, err
 		}
 		if err := admitTx.Commit(ctx); err != nil {
@@ -807,7 +895,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	summary := ApplyPick(doc, ep.Filters.Pick)
 	parsed, err := buildEvent(ep, headers, input.RawBody, doc, summary, deliveryID)
 	if err != nil {
-		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now); recErr == nil {
+		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, sanitizedHeaders, "event_build_failed", now); recErr == nil {
 			if commitErr := admitTx.Commit(ctx); commitErr == nil {
 				admitCommitted = true
 			}
@@ -838,7 +926,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	// Reserve the delivery slot atomically before releasing the per-hook lock.
 	// Status "accepted" immediately counts toward both the hourly rate limit and
 	// the dedupe window for any concurrent request racing behind us.
-	if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "accepted", http.StatusAccepted, summary, "", now); err != nil {
+	if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "accepted", http.StatusAccepted, summary, sanitizedHeaders, "", now); err != nil {
 		return ReceiveResult{}, err
 	}
 	if err := admitTx.Commit(ctx); err != nil {
@@ -1059,6 +1147,7 @@ func (s *Service) recordDelivery(
 	deliveryID, eventType, subjectKey, dedupeKey, status string,
 	httpStatus int,
 	summary map[string]any,
+	sanitizedHeaders map[string]string,
 	errorCode string,
 	receivedAt time.Time,
 ) error {
@@ -1069,20 +1158,27 @@ func (s *Service) recordDelivery(
 	if err != nil {
 		encoded = []byte("{}")
 	}
+	encodedHeaders := []byte("{}")
+	if safeHeaders := SanitizeWebhookHeaderMap(sanitizedHeaders); len(safeHeaders) > 0 {
+		if rawHdrs, hdrErr := json.Marshal(safeHeaders); hdrErr == nil {
+			encodedHeaders = rawHdrs
+		}
+	}
 	_, err = queries.InsertWebhookDelivery(ctx, store.InsertWebhookDeliveryParams{
-		ID:             deliveryID,
-		WebhookID:      ep.ID,
-		TenantID:       ep.TenantID,
-		OwnerActorID:   ep.OwnerActorID,
-		Adapter:        string(ep.Adapter),
-		EventType:      truncateString(eventType, 200),
-		SubjectKey:     truncateString(subjectKey, 512),
-		DedupeKey:      truncateString(dedupeKey, 256),
-		Status:         status,
-		HttpStatus:     int32(httpStatus),
-		PayloadSummary: encoded,
-		ErrorCode:      truncateString(errorCode, 128),
-		ReceivedAt:     pgtype.Timestamptz{Time: receivedAt.UTC(), Valid: true},
+		ID:               deliveryID,
+		WebhookID:        ep.ID,
+		TenantID:         ep.TenantID,
+		OwnerActorID:     ep.OwnerActorID,
+		Adapter:          string(ep.Adapter),
+		EventType:        truncateString(eventType, 200),
+		SubjectKey:       truncateString(subjectKey, 512),
+		DedupeKey:        truncateString(dedupeKey, 256),
+		Status:           status,
+		HttpStatus:       int32(httpStatus),
+		PayloadSummary:   encoded,
+		SanitizedHeaders: encodedHeaders,
+		ErrorCode:        truncateString(errorCode, 128),
+		ReceivedAt:       pgtype.Timestamptz{Time: receivedAt.UTC(), Valid: true},
 	})
 	return err
 }
@@ -1184,17 +1280,22 @@ func deliveryFromStore(row store.WebhookDelivery) Delivery {
 	if len(row.PayloadSummary) > 0 {
 		_ = json.Unmarshal(row.PayloadSummary, &summary)
 	}
+	var rawHeaders map[string]string
+	if len(row.SanitizedHeaders) > 0 {
+		_ = json.Unmarshal(row.SanitizedHeaders, &rawHeaders)
+	}
 	return Delivery{
-		ID:             row.ID,
-		WebhookID:      row.WebhookID,
-		Adapter:        Adapter(row.Adapter),
-		EventType:      row.EventType,
-		SubjectKey:     row.SubjectKey,
-		Status:         row.Status,
-		HTTPStatus:     int(row.HttpStatus),
-		PayloadSummary: summary,
-		ErrorCode:      row.ErrorCode,
-		ReceivedAt:     row.ReceivedAt.Time.UTC(),
+		ID:               row.ID,
+		WebhookID:        row.WebhookID,
+		Adapter:          Adapter(row.Adapter),
+		EventType:        row.EventType,
+		SubjectKey:       row.SubjectKey,
+		Status:           row.Status,
+		HTTPStatus:       int(row.HttpStatus),
+		PayloadSummary:   summary,
+		SanitizedHeaders: SanitizeWebhookHeaderMap(rawHeaders),
+		ErrorCode:        row.ErrorCode,
+		ReceivedAt:       row.ReceivedAt.Time.UTC(),
 	}
 }
 

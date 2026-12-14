@@ -569,7 +569,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
         signal,
       });
       this.#prepareReasoningEffortOverride = spec.reasoningEffortOverride;
-      const sessionOptions = this.#requireSessionOptions();
+      const sessionOptions = spec.freshSession
+        ? { ...this.#requireSessionOptions(), ephemeral: true }
+        : this.#requireSessionOptions();
       const estimatedContextBreakdown = buildRunStartEstimatedContextBreakdown(
         sessionOptions,
         this.#contextRunResources,

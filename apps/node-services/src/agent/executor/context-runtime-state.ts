@@ -58,6 +58,10 @@ export interface ClaimedLocalRun {
   readonly reasoningEffortOverride?: string;
   /** Optional per-Run model override from a fired Routine read when this Run was claimed. */
   readonly modelOverride?: string;
+  /** When true, Routine runs in a clean fresh session without loading or overwriting the Room's checkpoint. */
+  readonly freshSession?: boolean;
+  /** Optional Routine result delivery mode (`room`, `thread`, or `none`). */
+  readonly resultsToMode?: "room" | "thread" | "none";
   /** Structured L2 restart-resume metadata when TeamHub scheduled this Run as a recovery. */
   readonly recoveryContext?: RunRecoveryContext;
   runId: string;
@@ -632,6 +636,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : {}),
       ...(result.run.model_override
         ? { modelOverride: result.run.model_override }
+        : {}),
+      ...(result.run.fresh_session ? { freshSession: true } : {}),
+      ...(result.run.results_to_mode
+        ? { resultsToMode: result.run.results_to_mode }
         : {}),
       ...(result.run.recovery_context
         ? {

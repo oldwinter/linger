@@ -46,6 +46,7 @@ import (
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
@@ -193,6 +194,7 @@ type App struct {
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
 	agentRuntimeState              *agentruntimestate.Service
+	memoryTidy                     *agentruntimestate.MemoryTidyCoordinator
 	localModelRuntimeReader        localModelRuntimeReader
 	localModelAgents               localModelAgentController
 	recordLocalSpeech              func(context.Context, agentruntimestate.RecordLocalSpeechInput) (bool, error)
@@ -322,6 +324,9 @@ type Deps struct {
 	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
 	// before waking an Agent.
 	ReminderPrecheckRunner reminder.PrecheckRunner
+	// MemoryTidyTrigger dispatches manual Agent working-memory consolidation
+	// passes; nil defaults to the Node Services internal HTTP endpoint.
+	MemoryTidyTrigger agentruntimestate.MemoryTidyTrigger
 	// LookAroundRunner dispatches read-only proactive Look Around sweeps.
 	LookAroundRunner lookaround.SweepRunner
 	// AntigravityAccountsCaller dispatches owner-authorized read-only
@@ -678,6 +683,22 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)
+	if gateway, ok := a.agentManagement.(roomagent.RunManagement); ok {
+		a.reminders.SetRunCanceler(func(ctx context.Context, req reminder.RunCancelRequest) (string, error) {
+			res, err := gateway.CancelRun(ctx, roomagent.RunCancelCommand{
+				RequestID: idgen.New("req"),
+				RunID:     req.RunID,
+				AgentID:   req.AgentID,
+				RoomID:    req.RoomID,
+			})
+			return res.Status, err
+		})
+	}
+	memoryTidyTrigger := deps.MemoryTidyTrigger
+	if memoryTidyTrigger == nil && strings.TrimSpace(cfg.NodeServicesURL) != "" {
+		memoryTidyTrigger = agentruntimestate.NewHTTPMemoryTidyTrigger(cfg.NodeServicesURL, cfg.NodeServicesInternalToken, nil)
+	}
+	a.memoryTidy = agentruntimestate.NewMemoryTidyCoordinator(memoryTidyTrigger, 0)
 	if deps.ReminderPrecheckRunner != nil {
 		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)
 	} else if cfg.RoutinePrecheck.Enabled {

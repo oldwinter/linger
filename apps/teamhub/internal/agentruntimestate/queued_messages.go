@@ -127,7 +127,7 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 					sawClaimed = true
 				}
 			}
-			if err := cancelEmptyQueuedRuns(ctx, queries, contextKey, touchedQueuedRuns, "promoted_to_steer"); err != nil {
+			if err := cancelEmptyQueuedRuns(ctx, queries, contextKey, touchedQueuedRuns, nil, "promoted_to_steer"); err != nil {
 				return QueuedMessageSteerResult{}, err
 			}
 			if contextChanged {
@@ -211,6 +211,7 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 				return QueuedMessageCancelResult{}, err
 			}
 			touchedQueuedRuns := make(map[string]struct{})
+			capturedMsgIDsByRun := make(map[string][]string)
 			contextChanged := false
 			for _, input := range inputs {
 				if isQueuedPromotableInput(input) {
@@ -222,6 +223,15 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 						return QueuedMessageCancelResult{}, err
 					}
 					if changed > 0 {
+						// Capture linked initial message IDs BEFORE deleting the
+						// agent_local_run_inputs row so unclaimed routine_runs
+						// (which only have message_id and NULL run_session_id)
+						// still settle when the emptied queued LocalRun cancels.
+						if _, alreadyCaptured := capturedMsgIDsByRun[input.LinkedRunID]; !alreadyCaptured {
+							capturedMsgIDsByRun[input.LinkedRunID] = collectInitialMessageIDsForRun(ctx, queries, input.LinkedRunID, messageID)
+						} else {
+							capturedMsgIDsByRun[input.LinkedRunID] = append(capturedMsgIDsByRun[input.LinkedRunID], messageID)
+						}
 						if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
 							ContextKey: contextKey,
 							InputID:    input.InputID,
@@ -246,7 +256,7 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 					sawClaimed = true
 				}
 			}
-			if err := cancelEmptyQueuedRuns(ctx, queries, contextKey, touchedQueuedRuns, "queued_message_canceled"); err != nil {
+			if err := cancelEmptyQueuedRuns(ctx, queries, contextKey, touchedQueuedRuns, capturedMsgIDsByRun, "queued_message_canceled"); err != nil {
 				return QueuedMessageCancelResult{}, err
 			}
 			if contextChanged {
@@ -257,6 +267,14 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 		}
 
 		if canceledCount > 0 {
+			if !sawClaimed {
+				// Even if sibling inputs kept a shared queued LocalRun alive,
+				// messageID itself was withdrawn across every context and will
+				// never run, so settle any running routine_runs bound to it.
+				if err := completeCanceledRoutineRunsForMessagesTx(ctx, queries, tenantID, "queued_message_canceled", []string{messageID}); err != nil {
+					return QueuedMessageCancelResult{}, err
+				}
+			}
 			if err := queries.PublishRoomRunStatusInvalidation(ctx, store.PublishRoomRunStatusInvalidationParams{
 				TenantID: tenantID,
 				RoomID:   roomID,
@@ -270,6 +288,31 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 		}
 		return QueuedMessageCancelResult{Status: "not_queued"}, nil
 	})
+}
+
+func collectInitialMessageIDsForRun(ctx context.Context, queries *store.Queries, runID, fallbackMessageID string) []string {
+	out := make([]string, 0, 4)
+	if fallbackMessageID != "" {
+		out = append(out, fallbackMessageID)
+	}
+	if runID == "" {
+		return out
+	}
+	rows, err := queries.ListAgentLocalRunInputs(ctx, runID)
+	if err != nil {
+		return out
+	}
+	initial := make([]StoredRuntimeInput, 0, len(rows))
+	for _, row := range rows {
+		if row.RunRelation != "initial" {
+			continue
+		}
+		if converted, convErr := storedInputFromRunRow(row); convErr == nil {
+			initial = append(initial, converted)
+		}
+	}
+	out = append(out, runInputMessageIDs(initial)...)
+	return out
 }
 
 func isQueuedPromotableInput(input store.ListAgentRuntimeInputsForMessageInContextRow) bool {
@@ -290,6 +333,7 @@ func cancelEmptyQueuedRuns(
 	queries *store.Queries,
 	contextKey string,
 	runIDs map[string]struct{},
+	capturedMsgIDsByRun map[string][]string,
 	reason string,
 ) error {
 	if len(runIDs) == 0 {
@@ -310,12 +354,26 @@ func cancelEmptyQueuedRuns(
 		if remaining > 0 {
 			continue
 		}
-		if _, err := queries.CancelEmptyQueuedAgentLocalRunSilently(ctx, store.CancelEmptyQueuedAgentLocalRunSilentlyParams{
+		changed, err := queries.CancelEmptyQueuedAgentLocalRunSilently(ctx, store.CancelEmptyQueuedAgentLocalRunSilentlyParams{
 			Terminal:   terminal,
 			RunID:      runID,
 			ContextKey: contextKey,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if changed > 0 {
+			contextRow, ctxErr := queries.GetAgentExecutionContext(ctx, contextKey)
+			if ctxErr != nil {
+				return ctxErr
+			}
+			var captured []string
+			if capturedMsgIDsByRun != nil {
+				captured = capturedMsgIDsByRun[runID]
+			}
+			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, runID, "canceled", terminal, captured...); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

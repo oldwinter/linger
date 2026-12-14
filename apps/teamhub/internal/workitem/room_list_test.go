@@ -142,7 +142,7 @@ func (f *fakeRoomWorkItemsStore) ListVisibleRoomDisplayNamesForHuman(_ context.C
 	return rows, nil
 }
 
-func (f *fakeRoomWorkItemsStore) loadWorkItems(_ context.Context, records []store.WorkItem) ([]Item, error) {
+func (f *fakeRoomWorkItemsStore) loadWorkItems(_ context.Context, records []store.WorkItem, _ string) ([]Item, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	items := make([]Item, 0, len(records))

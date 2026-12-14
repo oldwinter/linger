@@ -90,7 +90,7 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 		http.MethodPost + " /api/agent/v1/web/search",
 		http.MethodPost + " /api/agent/v1/web/open",
 	}
-	routes = append(append(append(append(append(routes, crewReadOnlyAllowlistRoutes...), sidebarReadOnlyAllowlistRoutes...), roomInboxPinsReadOnlyAllowlistRoutes...), wikiPersonalReadOnlyAllowlistRoutes...), studioAlchemyWidgetsReadOnlyAllowlistRoutes...)
+	routes = append(append(append(append(append(routes, crewReadOnlyAllowlistRoutes...), sidebarReadOnlyAllowlistRoutes...), roomInboxPinsReadOnlyAllowlistRoutes...), wikiPersonalReadOnlyAllowlistRoutes...), append(studioAlchemyWidgetsReadOnlyAllowlistRoutes, http.MethodPost+" /api/agent/v1/routines/runs/query")...)
 	set := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		set[r] = struct{}{}

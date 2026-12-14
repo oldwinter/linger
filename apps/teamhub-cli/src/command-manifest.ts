@@ -74,6 +74,7 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "automation update": "allow",
   "automation pause": "allow",
   "automation enable": "allow",
+  "automation cancel-run": "allow",
   "automation delete": "allow",
   "automation watch-pr": "allow",
   "automation watch-pr stop": "allow",
@@ -81,12 +82,14 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "routine update": "allow",
   "routine pause": "allow",
   "routine enable": "allow",
+  "routine cancel-run": "allow",
   "routine delete": "allow",
   "routine watch-pr": "allow",
   "routine watch-pr stop": "allow",
   "agent look-around set": "allow",
   "agent look-around run": "allow",
   "agent suggest": "allow",
+  "memory tidy": "allow",
   "agent avatar set": "allow",
   "agent avatar reset": "allow",
   "proactive shadow-divergence": "allow",
@@ -142,11 +145,33 @@ export function resolveCommandApproval(
   return definition.readOnly ? "allow" : "judge";
 }
 
+export function isPrecheckGuardedCommand(command: readonly string[]): boolean {
+  if (command.length === 0) return false;
+  const domain = command[0]?.toLowerCase();
+  if (domain === "automation" || domain === "routine" || domain === "memory") {
+    return true;
+  }
+  return domain === "agent" && command[1]?.toLowerCase() === "look-around";
+}
+
+export function hasPrecheckFlag(rawArgs: readonly string[]): boolean {
+  for (const arg of rawArgs) {
+    const lower = arg.toLowerCase();
+    if (lower === "--precheck" || lower.startsWith("--precheck=")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveCommandJudgeFlags(
   definition: Pick<CommandDefinition, "command" | "judgeFlags">,
 ): readonly string[] {
   const key = definition.command.join(" ");
   const merged = new Set<string>();
+  if (isPrecheckGuardedCommand(definition.command)) {
+    merged.add("--precheck");
+  }
   if (Object.hasOwn(explicitCommandJudgeFlags, key)) {
     for (const flag of explicitCommandJudgeFlags[key]!) {
       merged.add(flag.toLowerCase());
@@ -160,8 +185,10 @@ export function resolveCommandJudgeFlags(
 
 /**
  * Evaluates effective approval for a concrete CLI invocation (command tokens +
- * argument tokens). Any argument matching a command's `judge_flags` (either as
- * `--flag` or `--flag=...`, in any position) forces `"judge"`.
+ * argument tokens). Any `--precheck` token (either `--precheck` or
+ * `--precheck=...`, in any position) globally forces `"judge"` before any
+ * prefix allow rule applies; any other argument matching a command's
+ * `judge_flags` likewise forces `"judge"`.
  */
 export function resolveCommandApprovalForArgs(
   definition: Pick<
@@ -170,6 +197,9 @@ export function resolveCommandApprovalForArgs(
   >,
   rawArgs: readonly string[],
 ): CommandApproval {
+  if (hasPrecheckFlag(rawArgs)) {
+    return "judge";
+  }
   const base = resolveCommandApproval(definition);
   if (base === "judge") {
     return "judge";

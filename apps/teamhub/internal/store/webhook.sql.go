@@ -222,7 +222,7 @@ const insertWebhookDelivery = `-- name: InsertWebhookDelivery :one
 INSERT INTO webhook_deliveries (
     id, webhook_id, tenant_id, owner_actor_id, adapter, event_type,
     subject_key, dedupe_key, status, http_status, payload_summary,
-    error_code, received_at
+    sanitized_headers, error_code, received_at
 ) VALUES (
     $1::text,
     $2::text,
@@ -235,26 +235,28 @@ INSERT INTO webhook_deliveries (
     $9::text,
     $10::integer,
     $11::jsonb,
-    $12::text,
-    $13::timestamptz
+    $12::jsonb,
+    $13::text,
+    $14::timestamptz
 )
-RETURNING id, webhook_id, tenant_id, owner_actor_id, adapter, event_type, subject_key, dedupe_key, status, http_status, payload_summary, error_code, received_at
+RETURNING id, webhook_id, tenant_id, owner_actor_id, adapter, event_type, subject_key, dedupe_key, status, http_status, payload_summary, error_code, received_at, sanitized_headers
 `
 
 type InsertWebhookDeliveryParams struct {
-	ID             string             `json:"id"`
-	WebhookID      string             `json:"webhook_id"`
-	TenantID       string             `json:"tenant_id"`
-	OwnerActorID   string             `json:"owner_actor_id"`
-	Adapter        string             `json:"adapter"`
-	EventType      string             `json:"event_type"`
-	SubjectKey     string             `json:"subject_key"`
-	DedupeKey      string             `json:"dedupe_key"`
-	Status         string             `json:"status"`
-	HttpStatus     int32              `json:"http_status"`
-	PayloadSummary []byte             `json:"payload_summary"`
-	ErrorCode      string             `json:"error_code"`
-	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+	ID               string             `json:"id"`
+	WebhookID        string             `json:"webhook_id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	Adapter          string             `json:"adapter"`
+	EventType        string             `json:"event_type"`
+	SubjectKey       string             `json:"subject_key"`
+	DedupeKey        string             `json:"dedupe_key"`
+	Status           string             `json:"status"`
+	HttpStatus       int32              `json:"http_status"`
+	PayloadSummary   []byte             `json:"payload_summary"`
+	SanitizedHeaders []byte             `json:"sanitized_headers"`
+	ErrorCode        string             `json:"error_code"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
 }
 
 func (q *Queries) InsertWebhookDelivery(ctx context.Context, arg InsertWebhookDeliveryParams) (WebhookDelivery, error) {
@@ -270,6 +272,7 @@ func (q *Queries) InsertWebhookDelivery(ctx context.Context, arg InsertWebhookDe
 		arg.Status,
 		arg.HttpStatus,
 		arg.PayloadSummary,
+		arg.SanitizedHeaders,
 		arg.ErrorCode,
 		arg.ReceivedAt,
 	)
@@ -288,6 +291,7 @@ func (q *Queries) InsertWebhookDelivery(ctx context.Context, arg InsertWebhookDe
 		&i.PayloadSummary,
 		&i.ErrorCode,
 		&i.ReceivedAt,
+		&i.SanitizedHeaders,
 	)
 	return i, err
 }
@@ -314,7 +318,7 @@ func (q *Queries) IsWebhookEndpointAuthorized(ctx context.Context, arg IsWebhook
 }
 
 const listWebhookDeliveriesForOwner = `-- name: ListWebhookDeliveriesForOwner :many
-SELECT d.id, d.webhook_id, d.tenant_id, d.owner_actor_id, d.adapter, d.event_type, d.subject_key, d.dedupe_key, d.status, d.http_status, d.payload_summary, d.error_code, d.received_at
+SELECT d.id, d.webhook_id, d.tenant_id, d.owner_actor_id, d.adapter, d.event_type, d.subject_key, d.dedupe_key, d.status, d.http_status, d.payload_summary, d.error_code, d.received_at, d.sanitized_headers
 FROM webhook_deliveries d
 JOIN webhook_endpoints e
   ON e.id = d.webhook_id
@@ -360,6 +364,7 @@ func (q *Queries) ListWebhookDeliveriesForOwner(ctx context.Context, arg ListWeb
 			&i.PayloadSummary,
 			&i.ErrorCode,
 			&i.ReceivedAt,
+			&i.SanitizedHeaders,
 		); err != nil {
 			return nil, err
 		}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestTerminalRuntimeFailure(t *testing.T) {
@@ -45,5 +46,50 @@ func TestTerminalRuntimeFailure(t *testing.T) {
 				t.Fatalf("error=%v, valid=%v", err, tc.valid)
 			}
 		})
+	}
+}
+
+func TestPublicRoutineRunErrorFromTerminalAndUTF8Truncation(t *testing.T) {
+	t.Parallel()
+
+	// P1-8: Raw internal terminal.error must NEVER leak into routine_runs.error_message.
+	rawInternal := json.RawMessage(`{"type":"failed","error":"postgres://user:supersecret@db.internal:5432/prod panic stack trace"}`)
+	pub := PublicRoutineRunErrorFromTerminal("failed", rawInternal)
+	if strings.Contains(pub, "supersecret") || strings.Contains(pub, "db.internal") || strings.Contains(pub, "panic") {
+		t.Fatalf("PublicRoutineRunErrorFromTerminal leaked internal error: %q", pub)
+	}
+	if pub == "" {
+		t.Fatal("expected generic non-empty public failure fallback for failed run")
+	}
+
+	// Structured public failure detail must be preserved and truncated by Unicode runes (<= 500),
+	// never corrupting multibyte UTF-8 characters (334 Chinese runes = 1002 bytes).
+	chinese334 := strings.Repeat("\u754c", 334)
+	if got := TruncateRoutineRunText(chinese334, MaxRoutineRunTextRunes); got != chinese334 || !utf8.ValidString(got) {
+		t.Fatalf("334 Chinese runes must fit cleanly within 500 runes and stay valid UTF-8, got len=%d valid=%v", utf8.RuneCountInString(got), utf8.ValidString(got))
+	}
+
+	chinese600 := strings.Repeat("\u754c", 600)
+	truncated := TruncateRoutineRunText(chinese600, MaxRoutineRunTextRunes)
+	if !utf8.ValidString(truncated) {
+		t.Fatal("TruncateRoutineRunText produced invalid UTF-8 on multibyte string")
+	}
+	if gotRunes := utf8.RuneCountInString(truncated); gotRunes > MaxRoutineRunTextRunes {
+		t.Fatalf("TruncateRoutineRunText rune count = %d, want <= %d", gotRunes, MaxRoutineRunTextRunes)
+	}
+
+	// Structured public runtime failure with 500-rune Chinese detail returns valid UTF-8 <= 500 runes.
+	structured := json.RawMessage(`{"type":"failed","error":"secret internal message","failure":{"code":"execution_failed","runtime_type":"codex","detail":"` + chinese334 + `"}}`)
+	pubStructured := PublicRoutineRunErrorFromTerminal("failed", structured)
+	if strings.Contains(pubStructured, "secret internal message") {
+		t.Fatalf("structured failure leaked raw error: %q", pubStructured)
+	}
+	if !utf8.ValidString(pubStructured) || utf8.RuneCountInString(pubStructured) > MaxRoutineRunTextRunes {
+		t.Fatalf("structured failure invalid UTF-8 or >500 runes: valid=%v runes=%d", utf8.ValidString(pubStructured), utf8.RuneCountInString(pubStructured))
+	}
+
+	// Non-failed statuses must return empty error message.
+	if got := PublicRoutineRunErrorFromTerminal("succeeded", rawInternal); got != "" {
+		t.Fatalf("succeeded run returned error message %q, want empty", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -134,18 +135,67 @@ func (a *App) runRoutine(c *gin.Context) {
 	writeReminderResult(c, result)
 }
 
+func (a *App) listRoutineRuns(c *gin.Context) {
+	params := contractParams[httpapi.ListRoutineRunsParams](c)
+	cursor, limit := "", int32(25)
+	if params.Cursor != nil {
+		cursor = *params.Cursor
+	}
+	if params.Limit != nil {
+		limit = int32(*params.Limit)
+	}
+	page, err := a.reminders.ListRunsForHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("routineId"), cursor, limit)
+	if a.writeReminderError(c, "list Routine runs", err) {
+		return
+	}
+	items := make([]httpapi.RoutineRun, 0, len(page.Items))
+	for _, item := range page.Items {
+		items = append(items, publicRoutineRunModel(item))
+	}
+	c.JSON(http.StatusOK, httpapi.RoutineRunPage{
+		Items: items,
+		Page:  pageMeta(page.HasMore, page.NextCursor),
+	})
+}
+
+func (a *App) cancelRoutineRun(c *gin.Context) {
+	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	result, err := a.reminders.CancelRun(c.Request.Context(), caller, c.Param("routineId"), c.Param("runId"), "", nil)
+	if a.writeReminderError(c, "cancel Routine run", err) {
+		return
+	}
+	if result.Status == 0 {
+		result.Status = http.StatusOK
+	}
+	c.JSON(result.Status, publicRoutineRunModel(result.Run))
+}
+
 func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateInput, error) {
 	cadence, err := reminderCadence(request.Cadence)
 	if err != nil {
 		return reminder.CreateInput{}, err
 	}
 	input := reminder.CreateInput{
-		Name:            request.Name,
-		Instruction:     request.Instruction,
-		Cadence:         cadence,
-		ModelOverride:   request.ModelOverride,
-		PrecheckCommand: request.PrecheckCommand,
-		Enabled:         request.Enabled,
+		Name:                  request.Name,
+		Instruction:           request.Instruction,
+		Cadence:               cadence,
+		ModelOverride:         request.ModelOverride,
+		WorkItemID:            request.WorkItemId,
+		MissedRunGraceMinutes: request.MissedRunGraceMinutes,
+		PrecheckCommand:       request.PrecheckCommand,
+		Enabled:               request.Enabled,
+	}
+	if request.ReasoningEffortOverride != nil {
+		effort := string(*request.ReasoningEffortOverride)
+		input.ReasoningEffortOverride = &effort
+	}
+	if request.RunsInMode != nil {
+		mode := string(*request.RunsInMode)
+		input.RunsInMode = &mode
+	}
+	if request.ResultsToMode != nil {
+		mode := string(*request.ResultsToMode)
+		input.ResultsToMode = &mode
 	}
 	if request.MentionActorId != nil {
 		mention := *request.MentionActorId
@@ -180,12 +230,54 @@ func reminderUpdateInput(request httpapi.RoutineUpdateRequest, payload []byte) (
 	} else if ok {
 		input.ModelOverride = &modelOverride
 	}
+	if effortOverride, ok, err := nullableStringPatch(payload, "reasoning_effort_override"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrReasoningEffortInvalid
+	} else if ok {
+		input.ReasoningEffortOverride = &effortOverride
+	}
+	if workItemID, ok, err := nullableStringPatch(payload, "work_item_id"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrWorkItemNotFound
+	} else if ok {
+		input.WorkItemID = &workItemID
+	}
+	if graceMinutes, ok, err := nullableIntPatch(payload, "missed_run_grace_minutes"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrMissedRunGraceInvalid
+	} else if ok {
+		input.MissedRunGraceMinutes = &graceMinutes
+	}
+	if request.RunsInMode != nil {
+		mode := string(*request.RunsInMode)
+		input.RunsInMode = &mode
+	}
+	if request.ResultsToMode != nil {
+		mode := string(*request.ResultsToMode)
+		input.ResultsToMode = &mode
+	}
 	if precheck, ok, err := nullableStringPatch(payload, "precheck_command"); err != nil {
 		return reminder.UpdateInput{}, reminder.ErrPrecheckInvalid
 	} else if ok {
 		input.PrecheckCommand = &precheck
 	}
 	return input, nil
+}
+
+func nullableIntPatch(payload []byte, field string) (*int, bool, error) {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return nil, false, err
+	}
+	raw, found := body[field]
+	if !found {
+		return nil, false, nil
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return nil, true, nil
+	}
+	var value int
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, false, err
+	}
+	return &value, true, nil
 }
 
 func mentionPatch(payload []byte) (*string, bool) {
@@ -275,6 +367,26 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 		override := *value.ModelOverride
 		model.ModelOverride = &override
 	}
+	if value.ReasoningEffortOverride != nil {
+		effort := httpapi.RoutineReasoningEffort(*value.ReasoningEffortOverride)
+		model.ReasoningEffortOverride = &effort
+	}
+	if value.WorkItemID != nil {
+		workItemID := *value.WorkItemID
+		model.WorkItemId = &workItemID
+	}
+	if value.MissedRunGraceMinutes != nil {
+		grace := *value.MissedRunGraceMinutes
+		model.MissedRunGraceMinutes = &grace
+	}
+	if value.RunsInMode != "" {
+		runsIn := httpapi.RoutineRunsInMode(value.RunsInMode)
+		model.RunsInMode = &runsIn
+	}
+	if value.ResultsToMode != "" {
+		resultsTo := httpapi.RoutineResultsToMode(value.ResultsToMode)
+		model.ResultsToMode = &resultsTo
+	}
 	if value.PrecheckCommand != nil {
 		cmd := *value.PrecheckCommand
 		model.PrecheckCommand = &cmd
@@ -346,6 +458,61 @@ func writeReminderResult(c *gin.Context, result reminder.Result) {
 	c.JSON(result.Status, reminderModel(result.Value))
 }
 
+type sanitizedRoutineRunFields struct {
+	Summary               *string
+	ErrorMessage          *string
+	TriggerPayloadSummary *string
+}
+
+func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunFields {
+	var fields sanitizedRoutineRunFields
+	if run.Summary != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+			fields.Summary = &clamped
+		}
+	}
+	if run.ErrorMessage != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+			fields.ErrorMessage = &clamped
+		}
+	}
+	if run.TriggerPayloadSummary != "" {
+		if sanitized := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary); sanitized != "" {
+			fields.TriggerPayloadSummary = &sanitized
+		}
+	}
+	return fields
+}
+
+func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
+	model := httpapi.RoutineRun{
+		Id:          run.ID,
+		TenantId:    run.TenantID,
+		RoomId:      run.RoomID,
+		RoutineId:   run.RoutineID,
+		TriggerKind: httpapi.RoutineRunTriggerKind(run.TriggerKind),
+		Status:      httpapi.RoutineRunStatus(run.Status),
+		StartedAt:   run.StartedAt.UTC(),
+		CreatedAt:   run.CreatedAt.UTC(),
+		UpdatedAt:   run.UpdatedAt.UTC(),
+	}
+	if run.FinishedAt != nil {
+		finished := run.FinishedAt.UTC()
+		model.FinishedAt = &finished
+	}
+	if run.CancellationRequestedAt != nil {
+		requestedAt := run.CancellationRequestedAt.UTC()
+		model.CancellationRequestedAt = &requestedAt
+	}
+	sanitized := sanitizeRoutineRunModelFields(run)
+	model.Summary = sanitized.Summary
+	model.ErrorMessage = sanitized.ErrorMessage
+	model.TriggerPayloadSummary = sanitized.TriggerPayloadSummary
+	model.RunSessionId = run.RunSessionID
+	model.MessageId = run.MessageID
+	return model
+}
+
 func (a *App) writeReminderError(c *gin.Context, action string, err error) bool {
 	if err == nil {
 		return false
@@ -361,12 +528,22 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Watch-PR requires a valid GitHub PR reference (owner/repo#n or URL), max_attempts 1-3, and a future horizon up to 7 days")
 	case errors.Is(err, reminder.ErrModelOverrideInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine model override is invalid")
+	case errors.Is(err, reminder.ErrReasoningEffortInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine reasoning_effort_override must be one of low, medium, high, or xhigh")
+	case errors.Is(err, reminder.ErrMissedRunGraceInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine missed_run_grace_minutes must be between 1 and 10080")
+	case errors.Is(err, reminder.ErrOrchestrationModeInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine runs_in_mode and results_to_mode combination is invalid")
 	case errors.Is(err, reminder.ErrPrecheckInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine precheck command is invalid")
+	case errors.Is(err, reminder.ErrWorkItemNotFound):
+		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Linked Work Item was not found")
 	case errors.Is(err, reminder.ErrInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Reminder input is invalid")
 	case errors.Is(err, reminder.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Reminder was not found")
+	case errors.Is(err, reminder.ErrSystemManaged):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "System-managed quota_reset Routines cannot be modified or canceled")
 	case errors.Is(err, reminder.ErrForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the Routine's Sponsor may change its instruction, precheck command, or target Agent")
 	case errors.Is(err, reminder.ErrAppListener):

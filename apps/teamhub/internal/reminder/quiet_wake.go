@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -69,6 +70,9 @@ type Wake struct {
 	// FiredRoutine is set only by the Routine scheduler; the delivered
 	// Message records it.
 	FiredRoutine *messagecreation.FiredRoutine
+	// RoutineRunID links this pending wake to its exact routine_runs record so
+	// delivery, single-run cancellation, and revocation settle only that run.
+	RoutineRunID string
 	// DeliverAt defers the first delivery attempt until that time; when nil,
 	// event wakes wait EventSettle so simultaneous events share one Run.
 	DeliverAt *time.Time
@@ -128,10 +132,13 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 	if wake.WebhookEndpointID != "" {
 		webhookEndpoint = pgtype.Text{String: wake.WebhookEndpointID, Valid: true}
 	}
-	var firedRoutineID, firedRoutineInstruction pgtype.Text
+	var firedRoutineID, firedRoutineInstruction, routineRunID pgtype.Text
 	if wake.FiredRoutine != nil {
 		firedRoutineID = pgtype.Text{String: wake.FiredRoutine.ID, Valid: true}
 		firedRoutineInstruction = pgtype.Text{String: wake.FiredRoutine.Instruction, Valid: true}
+	}
+	if strings.TrimSpace(wake.RoutineRunID) != "" {
+		routineRunID = pgtype.Text{String: strings.TrimSpace(wake.RoutineRunID), Valid: true}
 	}
 	grant, err := json.Marshal(wake.Grant)
 	if err != nil {
@@ -146,7 +153,7 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 	if err := store.New(tx).InsertPendingWake(ctx, store.InsertPendingWakeParams{
 		ID: id, TenantID: wake.TenantID, RoomID: wake.RoomID, AuthorActorID: wake.Author.ID,
 		ConnectionGrant: grant, LocalComputerID: computer, WebhookEndpointID: webhookEndpoint, AgentActorID: wake.Agent.ID, Body: wake.Body, TrackingItemID: tracking, Source: wake.Source,
-		FiredRoutineID: firedRoutineID, FiredRoutineInstruction: firedRoutineInstruction,
+		FiredRoutineID: firedRoutineID, FiredRoutineInstruction: firedRoutineInstruction, RoutineRunID: routineRunID,
 		DeliverAt: deliverAt, Urgent: wake.Urgent, ExternalTrigger: externalTrigger,
 	}); err != nil {
 		return err
@@ -256,6 +263,20 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 		if !authorized {
 			if err := queries.DeletePendingWake(ctx, item.ID); err != nil {
 				return false, err
+			}
+			if item.RoutineRunID.Valid && strings.TrimSpace(item.RoutineRunID.String) != "" &&
+				item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
+				if _, settleErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
+					Status:       RunStatusCanceled,
+					FinishedAt:   requiredTimestamptz(now),
+					Summary:      "canceled: wake authority revoked",
+					ErrorMessage: "",
+					ID:           item.RoutineRunID.String,
+					RoutineID:    item.FiredRoutineID.String,
+					TenantID:     item.TenantID,
+				}); settleErr != nil && !errors.Is(settleErr, pgx.ErrNoRows) {
+					return false, settleErr
+				}
 			}
 			return false, nil
 		}
@@ -373,6 +394,19 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 	created, err := messagecreation.Create(ctx, queries, draft)
 	if err != nil {
 		return err
+	}
+	if wake.RoutineRunID.Valid && strings.TrimSpace(wake.RoutineRunID.String) != "" {
+		attached, err := queries.AttachRoutineRunMessageIDByID(ctx, store.AttachRoutineRunMessageIDByIDParams{
+			MessageID: created.Message.ID,
+			ID:        wake.RoutineRunID.String,
+			TenantID:  wake.TenantID,
+		})
+		if err != nil {
+			return err
+		}
+		if attached != 1 {
+			return fmt.Errorf("quiet wake %s failed to attach message %s to routine run %s (updated %d rows)", wake.ID, created.Message.ID, wake.RoutineRunID.String, attached)
+		}
 	}
 	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID})
 }

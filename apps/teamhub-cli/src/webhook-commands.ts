@@ -105,11 +105,12 @@ function parseScalar(raw: string): unknown {
 
 /**
  * Parses a shorthand --where predicate:
- * - path:exists / path:!exists
- * - path:in:a,b,c
- * - path!=value
- * - path~substring
- * - path=value
+ * - path:exists / path:!exists (or "path exists" / "path not_exists")
+ * - path:in:a,b,c (or "path in a,b,c")
+ * - path!=value (or "path neq value")
+ * - path~substring (or "path contains substring")
+ * - path=value (or "path eq value")
+ * Supports headers.<lowercase-header> paths (for example "headers.x-github-event eq release").
  */
 export function parseWhereRule(raw: string): Json {
   const expr = raw.trim();
@@ -119,6 +120,39 @@ export function parseWhereRule(raw: string): Json {
       "invalid_format",
       "predicate must not be blank.",
     );
+  }
+  const spacedUnary = /^([A-Za-z0-9_.-]+)\s+(exists|not_exists)$/iu.exec(expr);
+  if (spacedUnary) {
+    return {
+      path: spacedUnary[1]!.trim(),
+      op: spacedUnary[2]!.toLowerCase(),
+    };
+  }
+  const spacedBinary =
+    /^([A-Za-z0-9_.-]+)\s+(eq|neq|contains|in)\s+([\s\S]+)$/iu.exec(expr);
+  if (spacedBinary) {
+    const path = spacedBinary[1]!.trim();
+    const op = spacedBinary[2]!.toLowerCase();
+    const rhs = spacedBinary[3]!.trim();
+    if (op === "in") {
+      const vals = rhs
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .map(parseScalar);
+      if (!vals.length) {
+        throw invalidFlag(
+          "--where",
+          "invalid_format",
+          `expected path in val1,val2; got ${echo(raw)}.`,
+        );
+      }
+      return { path, op: "in", values: vals };
+    }
+    if (op === "contains") {
+      return { path, op: "contains", value: rhs };
+    }
+    return { path, op, value: parseScalar(rhs) };
   }
   if (expr.endsWith(":exists")) {
     const path = expr.slice(0, -":exists".length).trim();
@@ -185,15 +219,44 @@ async function parseFilters(
   const whereFlags = values(args, "--where");
   const pickFlags = values(args, "--pick");
   const subjectFrom = option(args, "--subject-from");
+  const containsRaw = option(args, "--contains");
+  const noContains = option(args, "--no-contains") !== undefined;
+  if (containsRaw !== undefined && noContains) {
+    throw conflictingFlags(["--contains", "--no-contains"]);
+  }
+  let contains: string | undefined;
+  if (containsRaw !== undefined) {
+    const trimmed = containsRaw.trim();
+    if (!trimmed || [...trimmed].length > 512) {
+      throw invalidFlag(
+        "--contains",
+        "out_of_range",
+        "must be 1 to 512 characters.",
+      );
+    }
+    if (trimmed.includes("\0")) {
+      throw invalidFlag(
+        "--contains",
+        "invalid_value",
+        "must not contain NUL bytes.",
+      );
+    }
+    contains = trimmed;
+  }
   const shorthandProvided =
-    whereFlags.length > 0 || pickFlags.length > 0 || subjectFrom !== undefined;
+    whereFlags.length > 0 ||
+    pickFlags.length > 0 ||
+    subjectFrom !== undefined ||
+    contains !== undefined;
 
-  if (jsonProvided && shorthandProvided) {
+  if (jsonProvided && (shorthandProvided || noContains)) {
     throw conflictingFlags([
       option(args, "--filters") !== undefined ? "--filters" : "--filters-file",
       ...(whereFlags.length ? ["--where"] : []),
       ...(pickFlags.length ? ["--pick"] : []),
       ...(subjectFrom !== undefined ? ["--subject-from"] : []),
+      ...(contains !== undefined ? ["--contains"] : []),
+      ...(noContains ? ["--no-contains"] : []),
     ]);
   }
   if (jsonProvided) {
@@ -219,6 +282,7 @@ async function parseFilters(
       ? { pick: pickFlags.map((item) => item.trim()).filter(Boolean) }
       : {}),
     ...(subjectFrom !== undefined ? { subject_from: subjectFrom.trim() } : {}),
+    ...(contains !== undefined ? { contains } : {}),
   };
 }
 
@@ -246,6 +310,7 @@ const webhookFiltersSchema = {
       items: { type: "string", minLength: 1, maxLength: 256 },
     },
     subject_from: { type: "string", minLength: 1, maxLength: 256 },
+    contains: { type: "string", minLength: 1, maxLength: 512 },
   },
   additionalProperties: false,
 };
@@ -336,7 +401,8 @@ function renderEndpoint(endpoint: Json, includeSecretHint = false): string {
     filters &&
     ((Array.isArray(filters.where) && filters.where.length > 0) ||
       (Array.isArray(filters.pick) && filters.pick.length > 0) ||
-      Boolean(filters.subject_from))
+      Boolean(filters.subject_from) ||
+      Boolean(filters.contains))
   ) {
     lines.push(`Filters: ${JSON.stringify(filters)}`);
   }
@@ -348,7 +414,7 @@ function renderEndpoint(endpoint: Json, includeSecretHint = false): string {
 
 const filterOptions = {
   "--where": flag(
-    "Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, or path:!exists. Repeatable.",
+    'Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, path:!exists, or "headers.x-github-event eq release". Repeatable.',
     true,
   ),
   "--pick": flag(
@@ -358,8 +424,13 @@ const filterOptions = {
   "--subject-from": flag(
     "Dot-separated JSON path used to derive a stable folding subject key.",
   ),
+  "--contains": flag(
+    "Optional case-insensitive full-text substring matched against the serialized webhook body (1-512 chars).",
+  ),
   "--filters": {
-    ...flag("Declarative filter JSON object ({where, pick, subject_from})."),
+    ...flag(
+      "Declarative filter JSON object ({where, pick, subject_from, contains}).",
+    ),
     json: "filters",
   },
   "--filters-file": flag("Read filter JSON from a file or - for stdin."),
@@ -584,6 +655,10 @@ const webhookUpdate: CommandDefinition = {
     "--on": { description: "Enable the webhook endpoint.", boolean: true },
     "--off": { description: "Disable the webhook endpoint.", boolean: true },
     ...filterOptions,
+    "--no-contains": {
+      description: "Clear the full-text contains filter.",
+      boolean: true,
+    },
   },
   inputSchema: {
     type: "object",
@@ -595,6 +670,16 @@ const webhookUpdate: CommandDefinition = {
       rate_limit_per_hour: { type: "integer", minimum: 1, maximum: 10000 },
       enabled: { type: "boolean" },
       filters: webhookFiltersSchema,
+      filter_patch: {
+        type: "object",
+        properties: {
+          where: { type: ["array", "null"], items: { type: "object" } },
+          pick: { type: ["array", "null"], items: { type: "string" } },
+          subject_from: { type: ["string", "null"] },
+          contains: { type: ["string", "null"] },
+        },
+        additionalProperties: false,
+      },
     },
     required: ["webhook_id"],
     additionalProperties: false,
@@ -629,6 +714,10 @@ const webhookUpdate: CommandDefinition = {
       1,
       10000,
     );
+    const clearContains = option(args, "--no-contains") !== undefined;
+    const jsonFilterProvided =
+      option(args, "--filters") !== undefined ||
+      option(args, "--filters-file") !== undefined;
     const filters = await parseFilters(args, reader);
     const input: Json = {
       webhook_id: webhookId,
@@ -641,12 +730,20 @@ const webhookUpdate: CommandDefinition = {
         : optional("target_agent_id", targetAgent)),
       ...optional("rate_limit_per_hour", rateLimit),
       ...(on !== off ? { enabled: on } : {}),
-      ...optional("filters", filters),
+      ...(jsonFilterProvided && filters !== undefined ? { filters } : {}),
+      ...(!jsonFilterProvided && (filters !== undefined || clearContains)
+        ? {
+            filter_patch: {
+              ...(filters ?? {}),
+              ...(clearContains ? { contains: null } : {}),
+            },
+          }
+        : {}),
     };
     if (Object.keys(input).length === 1) {
       throw new CliError(
         "usage",
-        "Provide at least one field to update (--name, --target-room, --target-agent, --rate-limit, --on, --off, or filter flags).",
+        "Provide at least one field to update (--name, --target-room, --target-agent, --rate-limit, --on, --off, --no-contains, or filter flags).",
       );
     }
     return { input };
@@ -1044,11 +1141,14 @@ const webhookCheck: CommandDefinition = {
     "--sample-file": flag(
       "Read sample JSON object payload from a local file or - for stdin (at most 64 KiB; mutually exclusive with --payload and --limit).",
     ),
+    "--sample-headers": flag(
+      'Optional JSON object of sample HTTP headers for headers.* rules (e.g. \'{"X-GitHub-Event":"release"}\'; sensitive headers are stripped).',
+    ),
     ...filterOptions,
   },
   examples: [
     "teamhub webhook check wh_0123456789abcdef0123456789abcdef --limit 20",
-    'teamhub webhook check wh_0123456789abcdef0123456789abcdef --payload \'{"action":"opened","pull_request":{"number":42}}\'',
+    'teamhub webhook check wh_0123456789abcdef0123456789abcdef --payload \'{"action":"opened","pull_request":{"number":42}}\' --sample-headers \'{"X-GitHub-Event":"pull_request"}\' --where "headers.x-github-event eq pull_request"',
     "teamhub webhook check wh_0123456789abcdef0123456789abcdef --sample-file ./sample.json --where action=opened --pick pull_request.number",
   ],
   inputSchema: {
@@ -1057,6 +1157,10 @@ const webhookCheck: CommandDefinition = {
       webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
       limit: { type: "integer", minimum: 1, maximum: 100 },
       payload: { type: "object", additionalProperties: true },
+      sample_headers: {
+        type: "object",
+        additionalProperties: { type: "string" },
+      },
       filters: webhookFiltersSchema,
     },
     required: ["webhook_id"],
@@ -1132,6 +1236,7 @@ const webhookCheck: CommandDefinition = {
     const rawLimit = option(args, "--limit");
     const rawPayload = option(args, "--payload");
     const sampleFile = option(args, "--sample-file");
+    const rawSampleHeaders = option(args, "--sample-headers");
     if (rawPayload !== undefined && sampleFile !== undefined) {
       throw conflictingFlags(["--payload", "--sample-file"]);
     }
@@ -1143,6 +1248,50 @@ const webhookCheck: CommandDefinition = {
         "--limit",
         rawPayload !== undefined ? "--payload" : "--sample-file",
       ]);
+    }
+    if (
+      rawSampleHeaders !== undefined &&
+      rawPayload === undefined &&
+      sampleFile === undefined
+    ) {
+      throw missingFlag(["--payload", "--sample-file"]);
+    }
+    let sampleHeaders: Record<string, string> | undefined;
+    if (rawSampleHeaders !== undefined) {
+      const parsedHeaders = parseJsonValue(
+        rawSampleHeaders,
+        "--sample-headers",
+      );
+      if (
+        parsedHeaders === null ||
+        typeof parsedHeaders !== "object" ||
+        Array.isArray(parsedHeaders)
+      ) {
+        throw invalidFlag(
+          "--sample-headers",
+          "invalid_type",
+          "expected a JSON object of header name -> string value.",
+        );
+      }
+      const entries = Object.entries(parsedHeaders as Json);
+      if (entries.length > 64) {
+        throw invalidFlag(
+          "--sample-headers",
+          "out_of_range",
+          "at most 64 sample headers are allowed.",
+        );
+      }
+      sampleHeaders = {};
+      for (const [k, v] of entries) {
+        if (typeof v !== "string") {
+          throw invalidFlag(
+            "--sample-headers",
+            "invalid_type",
+            `header ${echo(k)} value must be a string.`,
+          );
+        }
+        sampleHeaders[k] = v;
+      }
     }
     const limit = parseIntegerFlag(rawLimit, "--limit", 1, 100);
     let payload: Json | undefined;
@@ -1188,6 +1337,7 @@ const webhookCheck: CommandDefinition = {
         webhook_id: webhookId,
         ...optional("limit", limit),
         ...optional("payload", payload),
+        ...optional("sample_headers", sampleHeaders),
         ...optional("filters", filters),
       },
     };

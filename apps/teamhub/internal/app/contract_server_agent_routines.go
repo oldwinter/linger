@@ -32,10 +32,25 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
+	var effortOverride, runsInMode, resultsToMode *string
+	if request.ReasoningEffortOverride != nil {
+		v := string(*request.ReasoningEffortOverride)
+		effortOverride = &v
+	}
+	if request.RunsInMode != nil {
+		v := string(*request.RunsInMode)
+		runsInMode = &v
+	}
+	if request.ResultsToMode != nil {
+		v := string(*request.ResultsToMode)
+		resultsToMode = &v
+	}
 	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
 		result, err := a.reminders.CreateForTargetAgent(c.Request.Context(), authority, targetAgentID, agentauth.IdempotencyKey("create_routine", request.InvocationId), hashRoutineBody(raw), reminder.CreateInput{
 			Name: request.Name, Instruction: request.Instruction, MentionActorID: request.MentionActorId, Cadence: schedule,
-			ModelOverride: request.ModelOverride, PrecheckCommand: request.PrecheckCommand,
+			ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
+			WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
+			RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
 			TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 		})
 		if a.writeAgentRoutineError(c, err) {
@@ -55,7 +70,9 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	}
 	result, err := a.reminders.Create(c.Request.Context(), reminder.AgentCaller(room), room.RoomID, agentauth.IdempotencyKey("create_routine", request.InvocationId), hashRoutineBody(raw), reminder.CreateInput{
 		Name: request.Name, Instruction: request.Instruction, MentionActorID: mention, Cadence: schedule,
-		ModelOverride: request.ModelOverride, PrecheckCommand: request.PrecheckCommand,
+		ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
+		WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
+		RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
 		TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 	})
 	if a.writeAgentRoutineError(c, err) {
@@ -385,8 +402,8 @@ func buildAgentRoutineTriggerOptions(
 		},
 		{
 			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindOnceWait,
-			Description:      "Wait once for an external event or until a fallback deadline (--for, --by, or default 30d TTL).",
-			CliFlags:         []string{"--wait-source", "--wait-key", "--wait-kind", "--for", "--by"},
+			Description:      "Wait once for an external event (including a single GitHub Actions workflow run URL via --wait-run) or until a fallback deadline (--for, --by, or default 30d TTL).",
+			CliFlags:         []string{"--wait-source", "--wait-key", "--wait-kind", "--wait-run", "--wait-conclusion", "--for", "--by"},
 			RequiresTimezone: false,
 		},
 		{
@@ -460,19 +477,31 @@ func buildAgentRoutineTriggerOptions(
 	onceWaitSources := []teamhubagentapi.AgentRoutineOnceWaitSourceOption{
 		{
 			Source:           teamhubagentapi.AgentRoutineOnceWaitSourceOptionSourceGithub,
-			Description:      "GitHub pull request, issue, and CI webhook events; plain once_wait matches raw X-GitHub-Event names (use automation watch-pr for normalized PR/CI events).",
-			KeyFormat:        "owner/repo#number",
+			Description:      "GitHub pull request, issue, deployment, security alert, and Actions workflow run events; plain once_wait matches normalized canonical event kinds (including workflow_finished on owner/repo#run:<runId> with optional conclusion filter) as well as raw X-GitHub-Event names (use automation watch-pr for push-gated PR/CI repair).",
+			KeyFormat:        "owner/repo#number, owner/repo#run:<runId> (or Actions run URL), or owner/repo",
 			WatchPrSupported: true,
 			EventKinds: []teamhubagentapi.AgentRoutineOnceWaitEventKindOption{
-				{Kind: "pull_request", Description: "Pull request lifecycle event (X-GitHub-Event: pull_request)."},
-				{Kind: "pull_request_review", Description: "Pull request review submitted or dismissed (X-GitHub-Event: pull_request_review)."},
-				{Kind: "pull_request_review_comment", Description: "Inline review comment created on a pull request (X-GitHub-Event: pull_request_review_comment)."},
-				{Kind: "issue_comment", Description: "Conversation comment on an issue or pull request (X-GitHub-Event: issue_comment)."},
-				{Kind: "issues", Description: "GitHub issue lifecycle event (X-GitHub-Event: issues)."},
-				{Kind: "check_run", Description: "GitHub check run event (X-GitHub-Event: check_run)."},
-				{Kind: "check_suite", Description: "GitHub check suite event (X-GitHub-Event: check_suite)."},
-				{Kind: "workflow_run", Description: "GitHub Actions workflow run event (X-GitHub-Event: workflow_run)."},
-				{Kind: "status", Description: "Commit status event when payload carries an issue or PR number (X-GitHub-Event: status)."},
+				{Kind: "issue_opened", Description: "GitHub issue opened (X-GitHub-Event: issues, action: opened)."},
+				{Kind: "issue_closed", Description: "GitHub issue closed (X-GitHub-Event: issues, action: closed)."},
+				{Kind: "pr_opened", Description: "Pull request opened or reopened (X-GitHub-Event: pull_request, action: opened/reopened)."},
+				{Kind: "pr_ready", Description: "Draft pull request marked ready for review (X-GitHub-Event: pull_request, action: ready_for_review)."},
+				{Kind: "labeled", Description: "Label applied to a GitHub issue or pull request (action: labeled)."},
+				{Kind: "mentioned", Description: "Actor @mentioned in an issue, PR, or comment body."},
+				{Kind: "review_requested", Description: "Reviewer requested on a pull request (X-GitHub-Event: pull_request, action: review_requested)."},
+				{Kind: "assigned", Description: "Assignee added to an issue or pull request (action: assigned)."},
+				{Kind: "deploy_finished", Description: "Deployment status reached a terminal state (X-GitHub-Event: deployment_status)."},
+				{Kind: "security_alert", Description: "Repository security alert (Dependabot, code scanning, credential scanning, or vulnerability alert)."},
+				{Kind: "workflow_finished", Description: "Single GitHub Actions workflow run completed on owner/repo#run:<runId> (optional conclusion filter via --wait-conclusion failure|success|cancelled|timed_out)."},
+				{Kind: "pull_request", Description: "Raw pull request lifecycle event (X-GitHub-Event: pull_request)."},
+				{Kind: "pull_request_review", Description: "Raw pull request review event (X-GitHub-Event: pull_request_review)."},
+				{Kind: "pull_request_review_comment", Description: "Raw inline review comment event (X-GitHub-Event: pull_request_review_comment)."},
+				{Kind: "issue_comment", Description: "Raw conversation comment event (X-GitHub-Event: issue_comment)."},
+				{Kind: "issues", Description: "Raw GitHub issue lifecycle event (X-GitHub-Event: issues)."},
+				{Kind: "check_run", Description: "Raw GitHub check run event (X-GitHub-Event: check_run)."},
+				{Kind: "check_suite", Description: "Raw GitHub check suite event (X-GitHub-Event: check_suite)."},
+				{Kind: "workflow_run", Description: "Raw GitHub Actions workflow run event (X-GitHub-Event: workflow_run)."},
+				{Kind: "deployment_status", Description: "Raw GitHub deployment status event (X-GitHub-Event: deployment_status)."},
+				{Kind: "status", Description: "Raw commit status event when payload carries an issue or PR number (X-GitHub-Event: status)."},
 			},
 		},
 		{
@@ -623,12 +652,143 @@ func agentRoutineUpdateInput(request teamhubagentapi.AgentUpdateRoutineRequest, 
 	} else if ok {
 		input.ModelOverride = &modelOverride
 	}
+	if effortOverride, ok, err := nullableStringPatch(raw, "reasoning_effort_override"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrReasoningEffortInvalid
+	} else if ok {
+		input.ReasoningEffortOverride = &effortOverride
+	}
+	if workItemID, ok, err := nullableStringPatch(raw, "work_item_id"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrWorkItemNotFound
+	} else if ok {
+		input.WorkItemID = &workItemID
+	}
+	if graceMinutes, ok, err := nullableIntPatch(raw, "missed_run_grace_minutes"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrMissedRunGraceInvalid
+	} else if ok {
+		input.MissedRunGraceMinutes = &graceMinutes
+	}
+	if request.RunsInMode != nil {
+		v := string(*request.RunsInMode)
+		input.RunsInMode = &v
+	}
+	if request.ResultsToMode != nil {
+		v := string(*request.ResultsToMode)
+		input.ResultsToMode = &v
+	}
 	if precheck, ok, err := nullableStringPatch(raw, "precheck_command"); err != nil {
 		return reminder.UpdateInput{}, reminder.ErrPrecheckInvalid
 	} else if ok {
 		input.PrecheckCommand = &precheck
 	}
 	return input, nil
+}
+
+func (a *App) listAgentRoutineRuns(c *gin.Context) {
+	_, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentListRoutineRunsRequest](c)
+	if !ok {
+		return
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, "list_routine_runs")
+	if !ok {
+		return
+	}
+	cursor := valueOrEmpty(request.Cursor)
+	limit := int32(25)
+	if request.Limit != nil {
+		limit = int32(*request.Limit)
+	}
+	var (
+		page reminder.RoutineRunPage
+		err  error
+	)
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		page, err = a.reminders.ListRunsForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, cursor, limit)
+	} else {
+		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
+		if !roomOK {
+			return
+		}
+		page, err = a.reminders.ListRuns(c.Request.Context(), room, request.RoutineId, cursor, limit)
+	}
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	runs := make([]teamhubagentapi.RoutineRun, 0, len(page.Items))
+	for _, item := range page.Items {
+		runs = append(runs, agentRoutineRunModel(item))
+	}
+	resp := teamhubagentapi.AgentListRoutineRunsResponse{
+		Runs:    runs,
+		HasMore: page.HasMore,
+	}
+	if page.NextCursor != "" {
+		next := page.NextCursor
+		resp.NextCursor = &next
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) cancelAgentRoutineRun(c *gin.Context) {
+	raw, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentCancelRoutineRunRequest](c)
+	if !ok {
+		return
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, "cancel_routine_run")
+	if !ok {
+		return
+	}
+	var (
+		result reminder.CancelRunResult
+		err    error
+	)
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		result, err = a.reminders.CancelRunForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, request.RunId, agentauth.IdempotencyKey("cancel_routine_run", request.InvocationId), hashRoutineBody(raw))
+	} else {
+		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
+		if !roomOK {
+			return
+		}
+		result, err = a.reminders.CancelRun(c.Request.Context(), reminder.AgentCaller(room), request.RoutineId, request.RunId, agentauth.IdempotencyKey("cancel_routine_run", request.InvocationId), hashRoutineBody(raw))
+	}
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	status := result.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, teamhubagentapi.AgentCancelRoutineRunResponse{
+		Run: agentRoutineRunModel(result.Run),
+	})
+}
+
+func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
+	model := teamhubagentapi.RoutineRun{
+		Id:          run.ID,
+		TenantId:    run.TenantID,
+		RoomId:      run.RoomID,
+		RoutineId:   run.RoutineID,
+		TriggerKind: teamhubagentapi.RoutineRunTriggerKind(run.TriggerKind),
+		Status:      teamhubagentapi.RoutineRunStatus(run.Status),
+		StartedAt:   run.StartedAt.UTC(),
+		CreatedAt:   run.CreatedAt.UTC(),
+		UpdatedAt:   run.UpdatedAt.UTC(),
+	}
+	if run.FinishedAt != nil {
+		finished := run.FinishedAt.UTC()
+		model.FinishedAt = &finished
+	}
+	if run.CancellationRequestedAt != nil {
+		requestedAt := run.CancellationRequestedAt.UTC()
+		model.CancellationRequestedAt = &requestedAt
+	}
+	fields := sanitizeRoutineRunModelFields(run)
+	model.Summary = fields.Summary
+	model.ErrorMessage = fields.ErrorMessage
+	model.TriggerPayloadSummary = fields.TriggerPayloadSummary
+	model.RunSessionId = run.RunSessionID
+	model.MessageId = run.MessageID
+	return model
 }
 
 func (a *App) runAgentRoutine(c *gin.Context) {
@@ -783,6 +943,26 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 			Path: "model_override", Code: "invalid_model_override",
 			Message: "Use a non-empty model or tier identifier up to 128 characters without whitespace.",
 		}})
+	case errors.Is(err, reminder.ErrReasoningEffortInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine reasoning effort override is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "reasoning_effort_override", Code: "invalid_reasoning_effort",
+			Message: "Use one of low, medium, high, or xhigh.",
+		}})
+	case errors.Is(err, reminder.ErrMissedRunGraceInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine missed-run grace window is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "missed_run_grace_minutes", Code: "invalid_missed_run_grace",
+			Message: "Use an integer number of minutes between 1 and 10080 (7 days).",
+		}})
+	case errors.Is(err, reminder.ErrOrchestrationModeInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine orchestration mode combination is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "runs_in_mode", Code: "invalid_orchestration_mode",
+			Message: "Choose a valid combination of runs_in_mode (room, new_thread, fresh_session) and results_to_mode (room, thread, none); runs_in_mode=new_thread requires results_to_mode=thread.",
+		}})
+	case errors.Is(err, reminder.ErrWorkItemNotFound):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Linked Work Item was not found", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "work_item_id", Code: "work_item_not_found",
+			Message: "Provide an active Work Item ID in the same Tenant that you can access.",
+		}})
 	case errors.Is(err, reminder.ErrPrecheckInvalid):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine precheck command is invalid", []teamhubagentapi.AgentApiErrorIssue{{
 			Path: "precheck_command", Code: "invalid_precheck_command",
@@ -889,6 +1069,20 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	}
 	model.MentionActorId = value.MentionActorID
 	model.ModelOverride = value.ModelOverride
+	if value.ReasoningEffortOverride != nil {
+		effort := teamhubagentapi.RoutineReasoningEffort(*value.ReasoningEffortOverride)
+		model.ReasoningEffortOverride = &effort
+	}
+	model.WorkItemId = value.WorkItemID
+	model.MissedRunGraceMinutes = value.MissedRunGraceMinutes
+	if value.RunsInMode != "" {
+		runsIn := teamhubagentapi.RoutineRunsInMode(value.RunsInMode)
+		model.RunsInMode = &runsIn
+	}
+	if value.ResultsToMode != "" {
+		resultsTo := teamhubagentapi.RoutineResultsToMode(value.ResultsToMode)
+		model.ResultsToMode = &resultsTo
+	}
 	model.PrecheckCommand = value.PrecheckCommand
 	if value.LastFireStatus != nil {
 		status := teamhubagentapi.AgentRoutineLastFireStatus(*value.LastFireStatus)

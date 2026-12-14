@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -36,6 +37,9 @@ var (
 	secretOpenAIKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`)
 	secretStripeKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`)
 	secretPEMPrivatePattern   = regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`)
+	secretWebhookIDPattern    = regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`)
+	secretIngestPathPattern   = regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`)
+	secretWebhookSecPattern   = regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`)
 )
 
 // NormalizeFilterConfig validates and canonicalizes a webhook endpoint's
@@ -51,6 +55,12 @@ func NormalizeFilterConfig(cfg FilterConfig) (FilterConfig, error) {
 			path, err := normalizeFilterPath(rule.Path)
 			if err != nil {
 				return FilterConfig{}, err
+			}
+			if headerName, isHeader := parseHeaderFilterPath(path); isHeader {
+				if headerName == "" || strings.Contains(headerName, ".") {
+					return FilterConfig{}, ErrInvalid
+				}
+				path = "headers." + headerName
 			}
 			op, err := normalizeWhereOp(rule.Op)
 			if err != nil {
@@ -82,6 +92,13 @@ func NormalizeFilterConfig(cfg FilterConfig) (FilterConfig, error) {
 			}
 			out.Where = append(out.Where, normalized)
 		}
+	}
+	if trimmedContains := strings.TrimSpace(cfg.Contains); trimmedContains != "" {
+		if !utf8.ValidString(trimmedContains) || strings.ContainsRune(trimmedContains, '\x00') ||
+			utf8.RuneCountInString(trimmedContains) > MaxContainsRunes {
+			return FilterConfig{}, ErrInvalid
+		}
+		out.Contains = trimmedContains
 	}
 	if len(cfg.Pick) > 0 {
 		out.Pick = make([]string, 0, len(cfg.Pick))
@@ -176,23 +193,187 @@ func LookupPath(doc map[string]any, path string) (any, bool) {
 	return current, true
 }
 
+var strippedExactWebhookHeaders = map[string]bool{
+	"authorization":       true,
+	"proxy-authorization": true,
+	"cookie":              true,
+	"set-cookie":          true,
+	"x-api-key":           true,
+	"x-auth-token":        true,
+	"forwarded":           true,
+	"via":                 true,
+	"true-client-ip":      true,
+	"x-real-ip":           true,
+}
+
+var strippedWebhookHeaderPrefixes = []string{
+	"x-hub-signature",
+	"x-signature",
+	"x-webhook-secret",
+	"x-forwarded-",
+	"cf-",
+}
+
+// IsStrippedWebhookHeader reports whether an HTTP header name must be hard-stripped
+// before exposing headers.* to declarative webhook where filters or dry-run previews.
+func IsStrippedWebhookHeader(rawName string) bool {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if name == "" {
+		return true
+	}
+	if strippedExactWebhookHeaders[name] {
+		return true
+	}
+	for _, prefix := range strippedWebhookHeaderPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return isSensitivePreviewSegment(name)
+}
+
+// SanitizeWebhookHeaders normalizes HTTP header keys to lowercase, hard-strips
+// all credential/signature/proxy headers and secret-bearing values, and bounds
+// both count and value length.
+func SanitizeWebhookHeaders(headers http.Header) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	raw := make(map[string]string, len(headers))
+	for k, vals := range headers {
+		if len(vals) == 0 {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if lower == "" {
+			continue
+		}
+		joined := strings.TrimSpace(strings.Join(vals, ", "))
+		if joined == "" {
+			continue
+		}
+		raw[lower] = joined
+	}
+	return SanitizeWebhookHeaderMap(raw)
+}
+
+// SanitizeWebhookHeaderMap normalizes and hard-strips a string header map
+// (used for inbound requests, stored delivery metadata, and sample headers).
+func SanitizeWebhookHeaderMap(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(raw))
+	normalized := make(map[string]string, len(raw))
+	for k, v := range raw {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if !pathSegmentPattern.MatchString(lower) || IsStrippedWebhookHeader(lower) {
+			continue
+		}
+		cleanedVal := sanitizeHeaderValue(v)
+		if cleanedVal == "" || containsSecretMaterial(cleanedVal) {
+			continue
+		}
+		if _, exists := normalized[lower]; !exists {
+			keys = append(keys, lower)
+		}
+		normalized[lower] = cleanedVal
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	if len(keys) > MaxSanitizedHeaders {
+		keys = keys[:MaxSanitizedHeaders]
+	}
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		out[k] = normalized[k]
+	}
+	return out
+}
+
+func sanitizeHeaderValue(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	cleaned = strings.TrimSpace(cleaned)
+	if utf8.RuneCountInString(cleaned) > MaxSanitizedHeaderValueRunes {
+		cleaned = string([]rune(cleaned)[:MaxSanitizedHeaderValueRunes])
+	}
+	return cleaned
+}
+
+func parseHeaderFilterPath(path string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if !strings.HasPrefix(lower, "headers.") {
+		return "", false
+	}
+	return strings.TrimPrefix(lower, "headers."), true
+}
+
+// MatchContains reports whether the webhook payload (raw body when available,
+// otherwise JSON-encoded doc) contains needle case-insensitively.
+func MatchContains(rawBody []byte, doc map[string]any, needle string) bool {
+	trimmed := strings.TrimSpace(needle)
+	if trimmed == "" {
+		return true
+	}
+	lowerNeedle := strings.ToLower(trimmed)
+	if len(rawBody) > 0 {
+		return strings.Contains(strings.ToLower(string(rawBody)), lowerNeedle)
+	}
+	if doc == nil {
+		return false
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(encoded)), lowerNeedle)
+}
+
 // MatchWhere reports whether doc satisfies every rule in rules (logical AND).
 func MatchWhere(doc map[string]any, rules []WhereRule) bool {
+	return MatchWhereWithHeaders(doc, nil, rules)
+}
+
+// MatchWhereWithHeaders reports whether (doc, sanitizedHeaders) satisfies every
+// rule in rules (logical AND). Rules targeting headers.<name> are evaluated
+// strictly against sanitizedHeaders and never fall back to JSON body fields.
+func MatchWhereWithHeaders(doc map[string]any, sanitizedHeaders map[string]string, rules []WhereRule) bool {
 	for _, rule := range rules {
-		if ok, _ := evalWhereRule(doc, rule); !ok {
+		if ok, _ := evalWhereRuleWithHeaders(doc, sanitizedHeaders, rule); !ok {
 			return false
 		}
 	}
 	return true
 }
 
+// MatchFilters evaluates both declarative where rules (including sanitized
+// headers.*) and optional full-text case-insensitive body contains matching.
+func MatchFilters(doc map[string]any, rawBody []byte, sanitizedHeaders map[string]string, filters FilterConfig) bool {
+	if !MatchWhereWithHeaders(doc, sanitizedHeaders, filters.Where) {
+		return false
+	}
+	return MatchContains(rawBody, doc, filters.Contains)
+}
+
 // EvaluateWhere evaluates every rule in rules against doc using the exact same
 // semantics as MatchWhere and returns the full list of failing rules with safe,
 // concise explanations.
 func EvaluateWhere(doc map[string]any, rules []WhereRule) (bool, []WhereRuleFailure) {
+	return EvaluateWhereWithHeaders(doc, nil, rules)
+}
+
+// EvaluateWhereWithHeaders evaluates every rule in rules against (doc, sanitizedHeaders).
+func EvaluateWhereWithHeaders(doc map[string]any, sanitizedHeaders map[string]string, rules []WhereRule) (bool, []WhereRuleFailure) {
 	failures := make([]WhereRuleFailure, 0)
 	for index, rule := range rules {
-		if ok, reason := evalWhereRule(doc, rule); !ok {
+		if ok, reason := evalWhereRuleWithHeaders(doc, sanitizedHeaders, rule); !ok {
 			failures = append(failures, WhereRuleFailure{
 				RuleIndex: index,
 				Path:      rule.Path,
@@ -204,8 +385,21 @@ func EvaluateWhere(doc map[string]any, rules []WhereRule) (bool, []WhereRuleFail
 	return len(failures) == 0, failures
 }
 
-func evalWhereRule(doc map[string]any, rule WhereRule) (bool, string) {
-	val, found := LookupPath(doc, rule.Path)
+func evalWhereRuleWithHeaders(doc map[string]any, sanitizedHeaders map[string]string, rule WhereRule) (bool, string) {
+	var (
+		val   any
+		found bool
+	)
+	if headerKey, isHeader := parseHeaderFilterPath(rule.Path); isHeader {
+		if sanitizedHeaders != nil && !IsStrippedWebhookHeader(headerKey) {
+			if hv, ok := sanitizedHeaders[headerKey]; ok {
+				val = hv
+				found = true
+			}
+		}
+	} else {
+		val, found = LookupPath(doc, rule.Path)
+	}
 	switch rule.Op {
 	case "exists":
 		if !found {
@@ -328,7 +522,29 @@ const RedactedPreviewValue = "[redacted]"
 // and subject_from evaluation engine without side effects. Both subject_key and
 // preview are always redacted regardless of whether pick is configured.
 func EvaluateFilterCheck(doc map[string]any, filters FilterConfig) (bool, []WhereRuleFailure, string, map[string]any) {
-	matched, failures := EvaluateWhere(doc, filters.Where)
+	return EvaluateFilterCheckWithContext(doc, nil, nil, filters)
+}
+
+// EvaluateFilterCheckWithContext dry-runs filters (including headers.* and
+// full-text contains) against (doc, rawBody, sanitizedHeaders) without side
+// effects. Both subject_key and preview are always recursively redacted.
+func EvaluateFilterCheckWithContext(
+	doc map[string]any,
+	rawBody []byte,
+	sanitizedHeaders map[string]string,
+	filters FilterConfig,
+) (bool, []WhereRuleFailure, string, map[string]any) {
+	safeHeaders := SanitizeWebhookHeaderMap(sanitizedHeaders)
+	matched, failures := EvaluateWhereWithHeaders(doc, safeHeaders, filters.Where)
+	if strings.TrimSpace(filters.Contains) != "" && !MatchContains(rawBody, doc, filters.Contains) {
+		matched = false
+		failures = append(failures, WhereRuleFailure{
+			RuleIndex: len(filters.Where),
+			Path:      "$body",
+			Op:        "contains",
+			Reason:    "payload body did not contain expected substring",
+		})
+	}
 	redactedDoc := RedactPreviewMap(doc)
 	subject := extractRedactedSubject(doc, redactedDoc, filters.SubjectFrom)
 	preview := RedactPreviewMap(ApplyPick(doc, filters.Pick))
@@ -366,20 +582,51 @@ func extractRedactedSubject(doc, redactedDoc map[string]any, subjectFrom string)
 	return RedactSubjectKey(subject, subjectFrom)
 }
 
-// RedactPreviewMap recursively redacts sensitive keys (at any nesting depth or
-// flattened dot-path segment) and secret-like string values before returning a
-// dry-run preview to an Agent caller.
+// IsSensitivePreviewKey reports whether a dot-separated field path or header
+// name references sensitive secret or credential material.
+func IsSensitivePreviewKey(key string) bool {
+	return isSensitivePreviewKey(key)
+}
+
+// extractSafeSubject extracts subject_from for inbound webhook routing and
+// summaries while stripping sensitive paths (such as auth/token/secret/password/
+// cookie/authorization/api_key) and any secret-bearing or real webhook ID values.
+func extractSafeSubject(doc map[string]any, subjectFrom, realHookID string) string {
+	if strings.TrimSpace(subjectFrom) == "" || doc == nil {
+		return ""
+	}
+	if isSensitivePreviewKey(subjectFrom) {
+		return ""
+	}
+	subject := ExtractSubject(doc, subjectFrom)
+	if subject == "" {
+		return ""
+	}
+	if RedactAgentText(subject, realHookID) == RedactedPreviewValue {
+		return ""
+	}
+	return subject
+}
+
+// RedactPreviewMap recursively redacts sensitive keys, secret-bearing map key
+// names (at any nesting depth or flattened dot-path segment), and secret-like
+// string values before returning a preview or summary to an Agent caller.
 func RedactPreviewMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return map[string]any{}
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if isSensitivePreviewKey(k) {
-			out[k] = RedactedPreviewValue
+		safeKey := RedactAgentText(k)
+		if isSensitivePreviewKey(k) || safeKey != k {
+			out[safeKey] = RedactedPreviewValue
 			continue
 		}
-		out[k] = redactPreviewValue(v)
+		redactedVal := redactPreviewValue(v)
+		if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+			continue
+		}
+		out[safeKey] = redactedVal
 	}
 	return out
 }
@@ -395,7 +642,10 @@ func redactPreviewValue(v any) any {
 		}
 		return out
 	case string:
-		if containsSecretMaterial(x) {
+		if containsSecretMaterial(x) ||
+			secretWebhookIDPattern.MatchString(x) ||
+			secretIngestPathPattern.MatchString(x) ||
+			secretWebhookSecPattern.MatchString(x) {
 			return RedactedPreviewValue
 		}
 		return x
@@ -503,18 +753,60 @@ func RedactSensitiveToken(value, secretToken string) string {
 	return value
 }
 
-// RedactSensitiveTokenInMap recursively replaces any string value inside m
-// that contains secretToken (case-insensitively) with RedactedPreviewValue.
+// RedactAgentText redacts any secret material, ingest path, webhook signing
+// secret, or real webhook endpoint ID from arbitrary Agent-visible string
+// fields (such as webhook check notes, failed rule paths, and endpoint names).
+func RedactAgentText(value string, extraSecretTokens ...string) string {
+	if value == "" {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(value, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	for _, token := range extraSecretTokens {
+		if tok := strings.TrimSpace(token); tok != "" {
+			if strings.Contains(strings.ToLower(cleaned), strings.ToLower(tok)) {
+				return RedactedPreviewValue
+			}
+		}
+	}
+	if containsSecretMaterial(cleaned) ||
+		secretWebhookIDPattern.MatchString(cleaned) ||
+		secretIngestPathPattern.MatchString(cleaned) ||
+		secretWebhookSecPattern.MatchString(cleaned) {
+		return RedactedPreviewValue
+	}
+	return cleaned
+}
+
+// RedactSensitiveTokenInMap recursively replaces any map key name or string
+// value inside m that contains secretToken (case-insensitively) or secret
+// material with RedactedPreviewValue.
 func RedactSensitiveTokenInMap(m map[string]any, secretToken string) map[string]any {
-	token := strings.ToLower(strings.TrimSpace(secretToken))
-	if len(m) == 0 || token == "" {
+	if len(m) == 0 {
 		return m
 	}
+	token := strings.ToLower(strings.TrimSpace(secretToken))
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = redactSensitiveTokenValue(v, token)
+		safeKey := redactSensitiveMapKey(k, token)
+		redactedVal := redactSensitiveTokenValue(v, token)
+		if safeKey != k {
+			out[safeKey] = RedactedPreviewValue
+			continue
+		}
+		if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+			continue
+		}
+		out[safeKey] = redactedVal
 	}
 	return out
+}
+
+func redactSensitiveMapKey(key, lowerToken string) string {
+	if lowerToken != "" && strings.Contains(strings.ToLower(key), lowerToken) {
+		return RedactedPreviewValue
+	}
+	return RedactAgentText(key, lowerToken)
 }
 
 func redactSensitiveTokenValue(v any, lowerToken string) any {
@@ -522,7 +814,16 @@ func redactSensitiveTokenValue(v any, lowerToken string) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, elem := range x {
-			out[k] = redactSensitiveTokenValue(elem, lowerToken)
+			safeKey := redactSensitiveMapKey(k, lowerToken)
+			redactedElem := redactSensitiveTokenValue(elem, lowerToken)
+			if safeKey != k {
+				out[safeKey] = RedactedPreviewValue
+				continue
+			}
+			if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
+				continue
+			}
+			out[safeKey] = redactedElem
 		}
 		return out
 	case []any:
@@ -532,10 +833,10 @@ func redactSensitiveTokenValue(v any, lowerToken string) any {
 		}
 		return out
 	case string:
-		if strings.Contains(strings.ToLower(x), lowerToken) {
+		if lowerToken != "" && strings.Contains(strings.ToLower(x), lowerToken) {
 			return RedactedPreviewValue
 		}
-		return x
+		return RedactAgentText(x, lowerToken)
 	default:
 		return v
 	}
@@ -645,7 +946,11 @@ func isTruncatedArrayPlaceholder(arr []any) bool {
 	return ok && s == "[truncated]"
 }
 
-func isRuleIndeterminateInSummary(expanded map[string]any, rule WhereRule) bool {
+func isRuleIndeterminateInSummary(expanded map[string]any, sanitizedHeaders map[string]string, rule WhereRule) bool {
+	if _, isHeader := parseHeaderFilterPath(rule.Path); isHeader {
+		// Pre-01002 stored deliveries did not capture sanitized_headers.
+		return len(sanitizedHeaders) == 0
+	}
 	val, found := LookupPath(expanded, rule.Path)
 	if !found {
 		// Stored webhook_deliveries.payload_summary is always a bounded, potentially
@@ -681,13 +986,13 @@ func isRuleIndeterminateInSummary(expanded map[string]any, rule WhereRule) bool 
 	return false
 }
 
-func indeterminateWherePaths(expanded map[string]any, rules []WhereRule) []string {
+func indeterminateWherePaths(expanded map[string]any, sanitizedHeaders map[string]string, rules []WhereRule) []string {
 	if len(rules) == 0 {
 		return nil
 	}
 	paths := make([]string, 0)
 	for _, rule := range rules {
-		if isRuleIndeterminateInSummary(expanded, rule) && !slices.Contains(paths, rule.Path) {
+		if isRuleIndeterminateInSummary(expanded, sanitizedHeaders, rule) && !slices.Contains(paths, rule.Path) {
 			paths = append(paths, rule.Path)
 		}
 	}

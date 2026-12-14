@@ -317,6 +317,14 @@ func (a *App) claimAgentLocalRun(c *gin.Context) {
 			override := result.Run.ModelOverride
 			response.Run.ModelOverride = &override
 		}
+		if result.Run.FreshSession {
+			fresh := true
+			response.Run.FreshSession = &fresh
+		}
+		if result.Run.ResultsToMode != "" {
+			mode := teamhubinternal.RoutineResultsToMode(result.Run.ResultsToMode)
+			response.Run.ResultsToMode = &mode
+		}
 		if update := result.Run.ProfileUpdate; update != nil {
 			response.Run.ProfileUpdate = &teamhubinternal.AgentProfileUpdate{
 				ConfigurationRevision: update.ConfigurationRevision, Name: update.Name, Instructions: update.Instructions,
