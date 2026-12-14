@@ -46,6 +46,17 @@ func (a *App) decideDecision(c *gin.Context) {
 	if request.AttachmentUploadIds != nil {
 		command.AttachmentUploadIDs = *request.AttachmentUploadIds
 	}
+	if request.ExpectedPayloadDigest != nil {
+		command.ExpectedPayloadDigest = *request.ExpectedPayloadDigest
+	}
+	if request.EditedBody != nil {
+		body := *request.EditedBody
+		command.EditedBody = &body
+	}
+	if request.EditedSubject != nil {
+		subject := *request.EditedSubject
+		command.EditedSubject = &subject
+	}
 	result, err := a.typedCards.DecideDecision(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("decisionId"), command)
 	if a.writeTypedCardError(c, err) {
@@ -74,6 +85,8 @@ func (a *App) writeTypedCardError(c *gin.Context, err error) bool {
 	switch {
 	case errors.Is(err, typedcard.ErrNotFound), errors.Is(err, workitem.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "CARD_SOURCE_NOT_FOUND", "typed card source was not found")
+	case errors.Is(err, typedcard.ErrPayloadDigestMismatch):
+		a.writeError(c, http.StatusConflict, "PAYLOAD_DIGEST_MISMATCH", "the approval payload changed before execution; request a fresh approval")
 	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, workitem.ErrConflict):
 		a.writeError(c, http.StatusConflict, "CARD_CONFLICT", "typed card state conflicts with the request")
 	case errors.Is(err, typedcard.ErrInvalid), errors.Is(err, workitem.ErrInvalid):

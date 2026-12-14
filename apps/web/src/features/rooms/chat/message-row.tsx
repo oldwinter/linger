@@ -110,28 +110,9 @@ import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
-import { useVolatileAirlockRunReceipt } from "@/features/local-jury/volatile-airlock-store";
+import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { MessageMarkdown } from "./message-markdown";
 import * as pointChat from "./point-chat-context-chip";
-
-const AgentMessageAirlockReceiptBadge = lazy(async () => ({
-  default: (await import("@/features/local-jury/airlock-room-feedback"))
-    .AgentMessageAirlockReceiptBadge,
-}));
-
-function AgentMessageAirlockReceiptSlot({
-  messageId,
-}: {
-  readonly messageId: string;
-}) {
-  const receipt = useVolatileAirlockRunReceipt(messageId);
-  if (!receipt) return null;
-  return (
-    <Suspense fallback={null}>
-      <AgentMessageAirlockReceiptBadge messageId={messageId} />
-    </Suspense>
-  );
-}
 import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
 import { MessageReactionPicker } from "./message-reactions/message-reaction-picker";
 import {
@@ -1057,9 +1038,12 @@ function ConversationMessageRow({
             }
           />
         ) : null}
-        {message.author.kind === "agent" &&
-        message.message_kind === "conversation" ? (
-          <AgentMessageAirlockReceiptSlot messageId={message.id} />
+        {isAgent && message.message_kind === "conversation" ? (
+          <AgentMessageReceiptsSlot
+            hasCard={Boolean(card)}
+            messageId={message.id}
+            tenantId={tenantId}
+          />
         ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview

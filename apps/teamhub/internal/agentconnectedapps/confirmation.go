@@ -59,6 +59,7 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 	action.CanvasSourceDigest = canvas.digest
 	card := describeConfirmation(connection, action)
 	card.CanRemember = canRemember
+	card.EditableBody = IsEditableOutboundMessageTool(action.ToolSlug)
 	// A tool without its own card layout shows only its arguments, so they
 	// must fit on the card: the sponsor approves nothing they cannot see.
 	if card.Title == "Run "+action.ToolSlug && len([]rune(jsonText(action.Arguments, math.MaxInt))) > maxCardInput {

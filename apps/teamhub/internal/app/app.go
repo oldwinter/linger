@@ -890,6 +890,10 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.presentationSequences = agentsendmessage.NewPresentationSequenceService(a.pool)
 	a.agentRuntimeState = runtimeState
 	a.typedCards = typedcard.New(a.pool)
+	a.typedCards.SetBackgroundApprovalTTL(a.cfg.BackgroundApprovalTTL)
+	if a.agentConnectedApps != nil {
+		a.typedCards.SetConnectorWriteDraftEditor(a.agentConnectedApps)
+	}
 	a.needsYouInbox = needsyouinbox.New(a.pool, a.typedCards)
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)

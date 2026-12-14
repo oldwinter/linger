@@ -331,6 +331,9 @@ components:
         can_remember:
           type: boolean
           description: Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection.
+        editable_body:
+          type: boolean
+          description: Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution.
     AgentChangeDecisionView:
       type: object
       additionalProperties: false
@@ -733,6 +736,26 @@ components:
           description: >-
             Message attachment uploads a profile_setup_sources "done" answer
             attaches to the Human's message; same rules as message creation.
+        approved_payload_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+          description: >-
+            Server-computed SHA-256 digest of the exact approved payload text
+            and execution parameters bound when the Sponsor decided the card.
+        edited_body_applied:
+          type: boolean
+          description: >-
+            True when the Sponsor edited the outbound draft body or subject
+            in-place before approving and TeamHub rebound the payload digest.
+    DecisionTriggerSource:
+      type: string
+      enum: [foreground, background]
+      x-enum-varnames:
+        [DecisionTriggerSourceForeground, DecisionTriggerSourceBackground]
+      description: >-
+        Whether this approval card was requested from an interactive foreground
+        chat (waits indefinitely) or a background/automation run (auto-expires
+        after the configured background approval TTL).
     DecisionRequestedMessageCard:
       type: object
       additionalProperties: false
@@ -789,6 +812,14 @@ components:
             When a pending card expires; absent for a card that waits until it
             is answered. For an approved runtime_permission, when the approval
             lapses.
+        payload_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+          description: >-
+            Canonical SHA-256 hash over the exact visible payload text and
+            critical execution parameters shown on this approval card.
+        trigger_source:
+          $ref: "#/components/schemas/DecisionTriggerSource"
         answer:
           $ref: "#/components/schemas/DecisionAnswer"
         decided_by:
@@ -1017,3 +1048,23 @@ components:
           uniqueItems: true
           items:
             $ref: "./messages.yaml#/components/schemas/AttachmentUploadToken"
+        expected_payload_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+          description: >-
+            Optional SHA-256 payload digest observed by the client; when set,
+            TeamHub rejects the decision with 409 PAYLOAD_DIGEST_MISMATCH if
+            the card's canonical payload digest no longer matches.
+        edited_body:
+          type: string
+          maxLength: 20000
+          description: >-
+            Optional Sponsor-edited outbound message body for an editable
+            connector_write message approval; TeamHub rewrites the stored call
+            arguments and recomputes the payload digest before execution.
+        edited_subject:
+          type: string
+          maxLength: 500
+          description: >-
+            Optional Sponsor-edited subject or title for an editable
+            connector_write message approval.

@@ -146,17 +146,21 @@ func (s *Service) ConsumeRuntimePermission(ctx context.Context, contextKey, dige
 	}
 	defer tx.Rollback(ctx)
 	var decisionID, tenantID, agentID, messageID string
+	var requestJSON, viewJSON, answerJSON []byte
 	err = tx.QueryRow(ctx, `UPDATE decisions SET status='consumed', finished_at=clock_timestamp()
  WHERE id=(SELECT id FROM decisions
    WHERE kind='runtime_permission' AND request->>'context_key'=$1 AND request->>'action_digest'=$2
      AND status='approved' AND coalesce(answer->>'approval_scope','') IN ('','once') AND expires_at>clock_timestamp()
    ORDER BY decided_at LIMIT 1 FOR UPDATE SKIP LOCKED)
- RETURNING id, tenant_id, requested_by_actor_id, message_id`, contextKey, digest).Scan(&decisionID, &tenantID, &agentID, &messageID)
+ RETURNING id, tenant_id, requested_by_actor_id, message_id, request, view, answer`, contextKey, digest).Scan(&decisionID, &tenantID, &agentID, &messageID, &requestJSON, &viewJSON, &answerJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if lockErr := VerifyDecisionPayloadLock(DecisionKindRuntimePermission, viewJSON, requestJSON, answerJSON); lockErr != nil {
+		return "", lockErr
 	}
 	if err := messagecreation.AdvanceCards(ctx, store.New(tx), tenantID, agentID, []string{messageID}); err != nil {
 		return "", err

@@ -2936,6 +2936,24 @@ func (e DecisionStatus) Valid() bool {
 	}
 }
 
+// Defines values for DecisionTriggerSource.
+const (
+	DecisionTriggerSourceBackground DecisionTriggerSource = "background"
+	DecisionTriggerSourceForeground DecisionTriggerSource = "foreground"
+)
+
+// Valid indicates whether the value is a known member of the DecisionTriggerSource enum.
+func (e DecisionTriggerSource) Valid() bool {
+	switch e {
+	case DecisionTriggerSourceBackground:
+		return true
+	case DecisionTriggerSourceForeground:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DesktopHandoffAction.
 const (
 	DesktopHandoffActionEnd    DesktopHandoffAction = "end"
@@ -16583,6 +16601,9 @@ type ConnectorWriteDecisionView struct {
 	// CanRemember Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection.
 	CanRemember *bool `json:"can_remember,omitempty"`
 
+	// EditableBody Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution.
+	EditableBody *bool `json:"editable_body,omitempty"`
+
 	// Fields Target and key values of a change, in display order.
 	Fields *[]ConnectorConfirmationField `json:"fields,omitempty"`
 
@@ -17461,6 +17482,9 @@ type DecisionAnswer struct {
 	// ApprovalScope Scope of a runtime_permission approval: once (single retry), task (for the current Context lifetime), or always (persistent per-app grant on the Local Computer).
 	ApprovalScope *DecisionApprovalScope `json:"approval_scope,omitempty"`
 
+	// ApprovedPayloadDigest Server-computed SHA-256 digest of the exact approved payload text and execution parameters bound when the Sponsor decided the card.
+	ApprovedPayloadDigest *string `json:"approved_payload_digest,omitempty"`
+
 	// AttachmentUploadIds Message attachment uploads a profile_setup_sources "done" answer attaches to the Human's message; same rules as message creation.
 	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
@@ -17475,6 +17499,9 @@ type DecisionAnswer struct {
 
 	// Decision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny, skipped, or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
 	Decision DecisionAnswerDecision `json:"decision"`
+
+	// EditedBodyApplied True when the Sponsor edited the outbound draft body or subject in-place before approving and TeamHub rebound the payload digest.
+	EditedBodyApplied *bool `json:"edited_body_applied,omitempty"`
 
 	// Links Absolute http(s) URLs a profile_setup_sources "done" answer shares; trimmed and deduplicated by TeamHub.
 	Links *[]string `json:"links,omitempty"`
@@ -17532,10 +17559,19 @@ type DecisionRequest struct {
 	Comment *string `json:"comment,omitempty"`
 
 	// ConnectionId The Connection a connection_auth approval chose; only with its approve.
-	ConnectionId    *Id                     `json:"connection_id,omitempty"`
-	Decision        DecisionRequestDecision `json:"decision"`
-	ExpectedVersion int64                   `json:"expected_version"`
-	Links           *[]string               `json:"links,omitempty"`
+	ConnectionId *Id                     `json:"connection_id,omitempty"`
+	Decision     DecisionRequestDecision `json:"decision"`
+
+	// EditedBody Optional Sponsor-edited outbound message body for an editable connector_write message approval; TeamHub rewrites the stored call arguments and recomputes the payload digest before execution.
+	EditedBody *string `json:"edited_body,omitempty"`
+
+	// EditedSubject Optional Sponsor-edited subject or title for an editable connector_write message approval.
+	EditedSubject *string `json:"edited_subject,omitempty"`
+
+	// ExpectedPayloadDigest Optional SHA-256 payload digest observed by the client; when set, TeamHub rejects the decision with 409 PAYLOAD_DIGEST_MISMATCH if the card's canonical payload digest no longer matches.
+	ExpectedPayloadDigest *string   `json:"expected_payload_digest,omitempty"`
+	ExpectedVersion       int64     `json:"expected_version"`
+	Links                 *[]string `json:"links,omitempty"`
 
 	// Remember Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true.
 	Remember *bool `json:"remember,omitempty"`
@@ -17591,6 +17627,9 @@ type DecisionRequestedMessageCard struct {
 	// Outcome What the run returned or why it did not run, after it finished.
 	Outcome *string `json:"outcome,omitempty"`
 
+	// PayloadDigest Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card.
+	PayloadDigest *string `json:"payload_digest,omitempty"`
+
 	// ProfileSetup The view of an AnotherMe setup decision. A profile_setup_apps card lists the Connected App keys it offers; a profile_setup_sources card has no fields.
 	ProfileSetup *ProfileSetupDecisionView `json:"profile_setup,omitempty"`
 
@@ -17616,12 +17655,18 @@ type DecisionRequestedMessageCard struct {
 	Status DecisionStatus `json:"status"`
 
 	// Title What the card asks; a question card's prompt.
-	Title   string `json:"title"`
-	Version int64  `json:"version"`
+	Title string `json:"title"`
+
+	// TriggerSource Whether this approval card was requested from an interactive foreground chat (waits indefinitely) or a background/automation run (auto-expires after the configured background approval TTL).
+	TriggerSource *DecisionTriggerSource `json:"trigger_source,omitempty"`
+	Version       int64                  `json:"version"`
 }
 
 // DecisionStatus For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
 type DecisionStatus string
+
+// DecisionTriggerSource Whether this approval card was requested from an interactive foreground chat (waits indefinitely) or a background/automation run (auto-expires after the configured background approval TTL).
+type DecisionTriggerSource string
 
 // DesktopHandoffAction defines model for DesktopHandoffAction.
 type DesktopHandoffAction string

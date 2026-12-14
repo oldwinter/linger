@@ -7,6 +7,10 @@ import type {
 } from "@linger/service-kit/channel-bridge";
 import { sha256Hex } from "@linger/service-kit/node";
 
+import {
+  attachPendingApprovalReactionMeta,
+  parsePendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
 import type { InternalIMChannelBinding } from "./teamhub-client.js";
 
 export function isMarkdownFile(filename: string, mediaType?: string): boolean {
@@ -89,7 +93,10 @@ export function parsePendingCardState(
       title: raw.title,
       decisionKind,
     };
-    return approval;
+    return attachPendingApprovalReactionMeta(
+      approval,
+      parsePendingApprovalReactionMeta(raw),
+    );
   }
   if (
     raw.kind === "question" &&

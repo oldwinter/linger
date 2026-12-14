@@ -101,16 +101,17 @@ type Config struct {
 	AirgapMode bool
 	// The optional features: each is assembled from its own group, and one
 	// whose configuration is missing is not built.
-	ExternalApps     ExternalAppsConfig
-	ExternalChannels ExternalChannelsConfig
-	PermissionReview PermissionReviewConfig
-	Voice            VoiceConfig
-	Mobile           MobileConfig
-	RoomDocument     RoomDocumentConfig
-	LocalMedia       LocalMediaConfig
-	RoutinePrecheck  RoutinePrecheckConfig
-	Enterprise       EnterpriseConfig
-	Companion        CompanionConfig
+	ExternalApps          ExternalAppsConfig
+	ExternalChannels      ExternalChannelsConfig
+	PermissionReview      PermissionReviewConfig
+	Voice                 VoiceConfig
+	Mobile                MobileConfig
+	RoomDocument          RoomDocumentConfig
+	LocalMedia            LocalMediaConfig
+	RoutinePrecheck       RoutinePrecheckConfig
+	BackgroundApprovalTTL time.Duration
+	Enterprise            EnterpriseConfig
+	Companion             CompanionConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -296,6 +297,9 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyRoutinePrecheck(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := applyBackgroundApprovalTTL(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := applyEnterpriseEnvironment(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -435,7 +439,8 @@ func Default() Config {
 			Enabled: true,
 			Timeout: DefaultRoutinePrecheckTimeout,
 		},
-		Enterprise: defaultEnterpriseConfig(),
+		BackgroundApprovalTTL: DefaultBackgroundApprovalTTL,
+		Enterprise:            defaultEnterpriseConfig(),
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
 			// only recovers a notification lost while River's LISTEN connection
@@ -592,6 +597,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.RoutinePrecheck.Timeout <= 0 || cfg.RoutinePrecheck.Timeout > MaxRoutinePrecheckTimeout {
 		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
+	}
+	if err := validateBackgroundApprovalTTL(cfg); err != nil {
+		return err
 	}
 	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {
 		return err

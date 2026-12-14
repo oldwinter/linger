@@ -286,7 +286,27 @@ func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
 	if request.Answers != nil {
 		cmd.Answers = *request.Answers
 	}
-	if a.writeIMChannelError(c, "decide IM channel card", a.imChannels.DecideCard(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), cmd)) {
+	if request.ExpectedPayloadDigest != nil {
+		cmd.ExpectedPayloadDigest = strings.TrimSpace(*request.ExpectedPayloadDigest)
+	}
+	var senderExternalID, source string
+	if request.SenderExternalId != nil {
+		senderExternalID = strings.TrimSpace(*request.SenderExternalId)
+	}
+	if request.Source != nil {
+		source = strings.TrimSpace(string(*request.Source))
+	}
+	var err error
+	if senderExternalID != "" || source != "" || cmd.ExpectedPayloadDigest != "" {
+		err = a.imChannels.DecideCardVerified(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), imchannel.VerifiedDecisionInput{
+			SenderExternalID: senderExternalID,
+			Source:           source,
+			Command:          cmd,
+		})
+	} else {
+		err = a.imChannels.DecideCard(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), cmd)
+	}
+	if a.writeIMChannelError(c, "decide IM channel card", err) {
 		return
 	}
 	c.Status(http.StatusNoContent)

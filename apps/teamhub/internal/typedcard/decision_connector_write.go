@@ -30,6 +30,9 @@ type ConnectorWriteView struct {
 	// CanRemember is true when approving this card may also offer
 	// "Always allow <App>" for future non-destructive workspace writes.
 	CanRemember bool `json:"can_remember,omitempty"`
+	// EditableBody is true when the Sponsor may edit the outbound message body
+	// or subject in-place before sending, re-hashing the approved payload.
+	EditableBody bool `json:"editable_body,omitempty"`
 }
 
 // ConnectorWriteMessage is the mail or chat message a write sends, exactly
@@ -78,7 +81,7 @@ func reusePendingConnectorWrite(
 	var pending CreateResult
 	err := tx.QueryRow(ctx, `SELECT message_id, id FROM decisions
  WHERE tenant_id=$1 AND requested_by_actor_id=$2 AND decider_actor_id=$3 AND kind='connector_write' AND request->>'action_digest'=$4
- AND room_id=$5 AND status='pending' AND expires_at>clock_timestamp()
+ AND room_id=$5 AND status='pending' AND (expires_at IS NULL OR expires_at>clock_timestamp())
  AND alter_ego_task_id IS NOT DISTINCT FROM $6
  ORDER BY created_at DESC LIMIT 1`, tenantID, agentActorID, deciderActorID, actionDigest, roomID, optionalText(alterEgoTaskID)).Scan(&pending.MessageID, &pending.DecisionID)
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -112,6 +112,12 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 	input.Action.Digest = digest
 
 	consumed, err := s.Cards.ConsumeRuntimePermission(ctx, input.ContextKey, digest)
+	if errors.Is(err, typedcard.ErrPayloadDigestMismatch) {
+		return Outcome{
+			Decision: DecisionDeny,
+			Message:  "PAYLOAD_DIGEST_MISMATCH: the approved action payload changed before execution, so this call was rejected. Request a fresh approval.",
+		}, nil
+	}
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -594,6 +600,12 @@ func (s *Service) reviewComputerApp(ctx context.Context, input ReviewInput, a au
 	// Single-use ("once") or legacy approvals without approval_scope allow
 	// only this exact retried action and do not promote to task-wide approval.
 	consumed, err := s.Cards.ConsumeRuntimePermission(ctx, input.ContextKey, digest)
+	if errors.Is(err, typedcard.ErrPayloadDigestMismatch) {
+		return Outcome{
+			Decision: DecisionDeny,
+			Message:  "PAYLOAD_DIGEST_MISMATCH: the approved action payload changed before execution, so this call was rejected. Request a fresh approval.",
+		}, nil
+	}
 	if err != nil {
 		return Outcome{}, err
 	}
