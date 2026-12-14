@@ -20,7 +20,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 // skillPackageClient fetches Skill packages from TeamHub. A package is at most
@@ -89,9 +88,7 @@ func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.
 	if retryable, _ := payload["retryable"].(bool); !retryable {
 		code, _ := payload["code"].(string)
 		message, _ := payload["message"].(string)
-		if failure, ok := d.preAdmissionFailure(command.RuntimeType, code, message); ok {
-			payload["failure"] = failure
-		}
+		d.attachPreAdmissionFailure(payload, command.RuntimeType, code, message)
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type: protocol.EventOperationFailed, Stage: "operation_admission", SentAt: time.Now().UTC(),
@@ -104,13 +101,20 @@ func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.
 	return stream.Send(ctx, persisted)
 }
 
+var supportedWireRuntimeTypes = map[string]struct{}{
+	"codex":       {},
+	"claude":      {},
+	"pi":          {},
+	"antigravity": {},
+	"gemini":      {},
+	"cursor":      {},
+	"opencode":    {},
+	"hermes":      {},
+}
+
 func isSupportedWireRuntimeType(runtimeType string) bool {
-	switch runtimeType {
-	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
-		return true
-	default:
-		return false
-	}
+	_, ok := supportedWireRuntimeTypes[runtimeType]
+	return ok
 }
 
 func (d *Daemon) reportedRuntimeVersion(runtimeType string) string {
@@ -138,9 +142,16 @@ func (d *Daemon) reportedRuntimeVersion(runtimeType string) string {
 	return ""
 }
 
-// preAdmissionFailure builds a schema-valid RuntimeExecutionFailure for a
-// non-retryable operation.failed emitted before operation.accepted when the
-// connected Agent Service opted into runtime_failure_detail.
+// attachPreAdmissionFailure populates payload["failure"] with a schema-valid
+// RuntimeExecutionFailure for a non-retryable operation.failed emitted before
+// operation.accepted when the connected Agent Service opted into
+// runtime_failure_detail.
+func (d *Daemon) attachPreAdmissionFailure(payload map[string]any, runtimeType, code, message string) {
+	if failure, ok := d.preAdmissionFailure(runtimeType, code, message); ok {
+		payload["failure"] = failure
+	}
+}
+
 func (d *Daemon) preAdmissionFailure(runtimeType, code, message string) (provider.RuntimeExecutionFailure, bool) {
 	if d == nil || !d.runtimeFailureDetail.Load() || !isSupportedWireRuntimeType(runtimeType) {
 		return provider.RuntimeExecutionFailure{}, false
@@ -151,16 +162,10 @@ func (d *Daemon) preAdmissionFailure(runtimeType, code, message string) (provide
 	} else if code != "" && code != operationCodeExecutionFailed && !strings.Contains(raw, code) {
 		raw = code + ": " + raw
 	}
-	failure := provider.ClassifyExecutionFailure(
-		runtimeType,
-		d.reportedRuntimeVersion(runtimeType),
-		"failed",
-		"execution_failed",
-		native.RuntimeFailureDiagnostics{},
-	)
-	failure.Detail = provider.FormatFailureDetail(raw, native.RuntimeFailureDiagnostics{})
+	version := d.reportedRuntimeVersion(runtimeType)
+	failure := provider.NewPreAdmissionExecutionFailure(runtimeType, version, raw)
 	if failure.Detail == "" && code != "" {
-		failure.Detail = provider.FormatFailureDetail(code, native.RuntimeFailureDiagnostics{})
+		failure = provider.NewPreAdmissionExecutionFailure(runtimeType, version, code)
 	}
 	return failure, true
 }

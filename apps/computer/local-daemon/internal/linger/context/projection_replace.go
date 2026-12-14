@@ -8,14 +8,6 @@ import (
 	"time"
 )
 
-var windowsReplaceRetryDelays = []time.Duration{
-	20 * time.Millisecond,
-	40 * time.Millisecond,
-	80 * time.Millisecond,
-	120 * time.Millisecond,
-	200 * time.Millisecond,
-}
-
 type projectionReplaceOps struct {
 	stat        func(name string) (os.FileInfo, error)
 	chmod       func(name string, mode os.FileMode) error

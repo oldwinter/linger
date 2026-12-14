@@ -52,6 +52,15 @@ func ClassifyExecutionFailure(runtimeType, version, status, failureCode string, 
 	return failure
 }
 
+// NewPreAdmissionExecutionFailure builds a redacted execution_failed record
+// for failures emitted before operation.accepted, reusing the standard version
+// parser and detail redactor.
+func NewPreAdmissionExecutionFailure(runtimeType, version, rawDetail string) RuntimeExecutionFailure {
+	failure := ClassifyExecutionFailure(runtimeType, version, "failed", "execution_failed", native.RuntimeFailureDiagnostics{})
+	failure.Detail = FormatFailureDetail(rawDetail, native.RuntimeFailureDiagnostics{})
+	return failure
+}
+
 func diagnosticFailureCode(diagnostics native.RuntimeFailureDiagnostics) string {
 	if code := diagnostics.FailureCode(); code != "" {
 		return code

@@ -1,7 +1,6 @@
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { displayText } from "@linger/service-kit";
 import {
-  OPERATION_OUTCOME_UNKNOWN,
   RunnerOperationInputError,
   RunnerGatewayError,
   type RunnerCapacityPermit,
@@ -10,12 +9,12 @@ import { codexAgentInstructions } from "../codex-agent-instructions.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
-import {
-  LocalComputerOfflineError,
-  LocalRuntimeAdmissionUnavailableError,
-} from "./local-computer-management.js";
-import { AgentRunnerDesiredStateError } from "./agent-runner-desired-state.js";
+import { LocalComputerOfflineError } from "./local-computer-management.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
+import {
+  localRunFailure,
+  mapRemoteRunStartError,
+} from "./remote-run-failure.js";
 import { toContextRunContext, toRemoteRunResult } from "./remote-run-wire.js";
 import type {
   AgentInput,
@@ -31,14 +30,11 @@ import type {
   RuntimeSession,
 } from "../executor/provider.js";
 import {
-  formatRuntimeFailureDetail,
   RuntimeExecutionError,
   StreamingAgentRun,
-  ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,
   ProviderRunYieldedError,
   ProviderRunInterruptedError,
-  ProviderRunStartError,
   runtimeSessionStartsFresh,
   type ProviderCompactOptions,
   type ProviderCompactResult,
@@ -611,17 +607,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         if (signal.aborted || spec.preemptSignal?.aborted) {
           throw error;
         }
-        if (error instanceof LocalRuntimeAdmissionUnavailableError) {
-          throw new ProviderRunAdmissionUnavailableError({ cause: error });
-        }
-        if (error instanceof AgentRunnerDesiredStateError) {
-          throw new ProviderRunStartError(
-            "definitely_not_started",
-            error.message,
-            { cause: error },
-          );
-        }
-        throw localRunFailure(error, false, this.#runtime.type);
+        throw mapRemoteRunStartError(error, this.#runtime.type);
       }
       if (spec.runContext.cancellationRequested) {
         await this.#cancel(operation, "Durable user cancellation");
@@ -1344,94 +1330,6 @@ class RemoteAgentRun implements AgentRun {
     }
   }
 }
-
-const localRunFailure = (
-  error: unknown,
-  executionStarted: boolean,
-  runtimeType?: RuntimeExecutionFailure["runtime_type"],
-): unknown => {
-  if (!(error instanceof RunnerOperationError)) return error;
-  // The Computer refused the start before any native execution: the Agent
-  // cannot run there until its Runner or Runtime is turned back on.
-  if (
-    !executionStarted &&
-    (error.code === "RUNNER_STOPPED" || error.code === "RUNTIME_NOT_ENABLED")
-  ) {
-    const detail = formatRuntimeFailureDetail(error.message);
-    return new RuntimeExecutionError(
-      {
-        code: "computer_unavailable",
-        ...(runtimeType ? { runtime_type: runtimeType } : {}),
-        ...(detail ? { detail } : {}),
-      },
-      { cause: error },
-    );
-  }
-  if (error.code === "RUNTIME_CLEANUP_UNCONFIRMED") {
-    return new ProviderRunCleanupError({ cause: error });
-  }
-  // These fail run.start at admission, before any native execution; a
-  // retryable View fetch failure (a source changed after the snapshot) is
-  // retried by a new attempt that snapshots the View again.
-  if (
-    !executionStarted &&
-    (error.code === "EXECUTION_NOT_ADMITTED" ||
-      error.code === "CONTEXT_VIEW_FAILED") &&
-    error.retryable
-  ) {
-    return new ProviderRunStartError("definitely_not_started", error.message, {
-      cause: error,
-    });
-  }
-  // A restarted Daemon, an update/host restart interruption, and a start the
-  // Computer never confirmed all leave the native outcome unknown: the Run was
-  // interrupted, not refused or moved away.
-  if (
-    error.code === "cancelled" ||
-    error.code === "DAEMON_RESTARTED" ||
-    error.code === "host_restart" ||
-    error.code === "update_install" ||
-    error.code === OPERATION_OUTCOME_UNKNOWN
-  ) {
-    return new ProviderRunInterruptedError(error.message, { cause: error });
-  }
-  if (error.code === "runner_event_invalid") {
-    const detail = formatRuntimeFailureDetail(
-      error.message ? `${error.code}: ${error.message}` : error.code,
-    );
-    return new RuntimeExecutionError(
-      {
-        code: "protocol_incompatible",
-        ...(runtimeType ? { runtime_type: runtimeType } : {}),
-        ...(detail ? { detail } : {}),
-      },
-      { cause: error },
-    );
-  }
-  if (
-    error.code === "RUNTIME_EXECUTION_FAILED" ||
-    error.code === "CONTEXT_VIEW_FAILED" ||
-    error.code === "CONTEXT_RECOVERY_REQUIRED" ||
-    error.code === "SKILL_PACKAGE_UNAVAILABLE"
-  ) {
-    const rawDetail =
-      error.code === "RUNTIME_EXECUTION_FAILED"
-        ? error.message || error.code
-        : error.message
-          ? `${error.code}: ${error.message}`
-          : error.code;
-    const detail = formatRuntimeFailureDetail(rawDetail);
-    return new RuntimeExecutionError(
-      {
-        code: "execution_failed",
-        ...(runtimeType ? { runtime_type: runtimeType } : {}),
-        ...(detail ? { detail } : {}),
-      },
-      { cause: error },
-    );
-  }
-  return error;
-};
 
 const mapRunEvents = async function* (
   iterator: AsyncIterator<WireRunEvent>,

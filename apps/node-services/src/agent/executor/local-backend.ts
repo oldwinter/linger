@@ -17,7 +17,7 @@ import type {
   ContextViewSkill,
   ContextViewSnapshot,
 } from "../runner-gateway/context-view-content.js";
-import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
+import { isAgentRunnerDesiredStateError } from "../runner-gateway/remote-run-failure.js";
 import {
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
@@ -855,7 +855,7 @@ async function activateLocalContextRuntime(
           options.gateway.readReadyLocalAgentRunnerRevision(runnerOptions);
           return true;
         } catch (error) {
-          if (error instanceof AgentRunnerDesiredStateError) {
+          if (isAgentRunnerDesiredStateError(error)) {
             return false;
           }
           // Offline, handshake-in-progress, or transient admission errors are

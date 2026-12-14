@@ -59,6 +59,15 @@ func validatePlatformMappings(mappings []Mapping) error {
 	}
 	return nil
 }
+
+var windowsReplaceRetryDelays = []time.Duration{
+	20 * time.Millisecond,
+	40 * time.Millisecond,
+	80 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+}
+
 func isWindowsTransientReplaceError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }

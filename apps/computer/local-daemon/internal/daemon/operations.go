@@ -353,9 +353,7 @@ func (d *Daemon) finishFailure(ctx context.Context, stream transport.Stream, com
 		"code": code, "message": message, "retryable": false,
 	}
 	if code == operationCodeExecutionFailed {
-		if failure, ok := d.preAdmissionFailure(command.RuntimeType, code, message); ok {
-			payload["failure"] = failure
-		}
+		d.attachPreAdmissionFailure(payload, command.RuntimeType, code, message)
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type:    protocol.EventOperationFailed,
