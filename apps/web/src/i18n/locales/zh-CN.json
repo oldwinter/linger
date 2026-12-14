@@ -4265,6 +4265,16 @@
     "snoozing": "正在暂缓…",
     "takeALook": "看一眼"
   },
+  "decisionAnswerReceipt": {
+    "answered": "已回复",
+    "expandMore": "展开其余 {count} 项",
+    "noAnswer": "未作答",
+    "noteLabel": "补充：",
+    "receiptLabel": "你的回答回执",
+    "receiptLabelByActor": "{name} 的回答回执",
+    "selectedCount": "已选 {count} 项",
+    "showLess": "收起"
+  },
   "desktopIMessage": {
     "add": "添加",
     "addManually": "改为手动添加号码",

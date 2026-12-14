@@ -145,7 +145,7 @@ import {
 } from "./message-reactions/reaction-state";
 import { applySearchTermHighlight } from "./search-term-highlight";
 import { settledCardNotice } from "../cards/card-notice";
-import { CardNoticeRows } from "./card-notice-rows";
+import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import type { PendingMessageFailure } from "./pending-message-failure";
 import { ReplyContext } from "./reply-context";
 import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
@@ -380,20 +380,15 @@ function CardSettlementTransition({
       )}
       key="notice"
     >
-      <CardNotice notice={notice} props={props} />
+      <SettledCardNotice
+        focused={props.focused}
+        focusNonce={props.focusNonce}
+        message={props.message}
+        notice={notice}
+        tenantId={props.tenantId}
+      />
     </div>
   );
-}
-
-/** A settled card's system line. */
-function CardNotice({
-  notice,
-  props,
-}: {
-  notice: NonNullable<ReturnType<typeof settledCardNotice>>;
-  props: MessageRowProps;
-}) {
-  return <CardNoticeRows notice={notice} tenantId={props.tenantId} />;
 }
 
 const EMPTY_MESSAGE_MENTIONS: TeamHubActorRef[] = [];

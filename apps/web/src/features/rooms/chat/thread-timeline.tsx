@@ -1,4 +1,9 @@
-import { Fragment, type PropsWithChildren, type ReactNode } from "react";
+import {
+  Fragment,
+  useMemo,
+  type PropsWithChildren,
+  type ReactNode,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
@@ -6,6 +11,11 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { chatMessages } from "./chat.messages";
+import {
+  consecutiveAnswerReceiptGroups,
+  type AnswerReceiptRun,
+} from "./decision-answer-receipt";
+import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
 
 import {
   formatMessageTime,
@@ -21,6 +31,7 @@ export function ThreadTimeline({
   agentWorking,
   canLoadEarlier,
   children,
+  currentActorId,
   hasPending,
   isError = false,
   loadingEarlier,
@@ -36,6 +47,7 @@ export function ThreadTimeline({
 }: PropsWithChildren<{
   agentWorking: boolean;
   canLoadEarlier: boolean;
+  currentActorId?: string;
   hasPending: boolean;
   isError?: boolean;
   loadingEarlier: boolean;
@@ -54,6 +66,21 @@ export function ThreadTimeline({
   timeline: ReturnType<typeof useRoomTimelineScroll>;
 }>) {
   const t = useT();
+  const answerReceiptAt = useMemo(() => {
+    const runs = consecutiveAnswerReceiptGroups(replies, {
+      currentActorId,
+      t,
+    });
+    const covered = new Set<number>();
+    const starts = new Map<number, AnswerReceiptRun>();
+    for (const run of runs) {
+      starts.set(run.start, run);
+      for (let index = run.start + 1; index <= run.end; index += 1) {
+        covered.add(index);
+      }
+    }
+    return { covered, starts };
+  }, [currentActorId, replies, t]);
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
@@ -121,11 +148,23 @@ export function ThreadTimeline({
         ) : null}
         <div className="space-y-1">
           {replies.map((message, index) => {
+            if (answerReceiptAt.covered.has(index)) return null;
             const previous = replies[index - 1];
             const startsConversation = messageStartsConversation(
               message,
               previous,
             );
+            const receiptRun = answerReceiptAt.starts.get(index);
+            if (receiptRun) {
+              return (
+                <Fragment key={message.id}>
+                  {startsConversation ? (
+                    <ConversationTime at={message.created_at} />
+                  ) : null}
+                  <DecisionAnswerReceiptBubble receipt={receiptRun.receipt} />
+                </Fragment>
+              );
+            }
             return (
               <Fragment key={message.id}>
                 {startsConversation ? (

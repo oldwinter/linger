@@ -573,6 +573,7 @@ function ThreadPanelContent({
       <ThreadTimeline
         agentWorking={threadAgentWorking}
         canLoadEarlier={messagesQuery.hasNextPage}
+        currentActorId={currentActorId}
         hasPending={conversation.pendingMessages.length > 0}
         isError={messagesQuery.isError}
         loadingEarlier={messagesQuery.isFetchingNextPage}

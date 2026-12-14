@@ -1329,11 +1329,10 @@ describe("ThreadPanel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Ship it" })).toBeNull(),
     );
-    // Settled, the card reads as a system line with the chosen answer.
     await vi.waitFor(() =>
-      expect(
-        screen.getByText(/answered “Ship the release\?” with “Ship it”/),
-      ).toBeVisible(),
+      expect(screen.getByRole("note")).toHaveTextContent(
+        /Ship the release\?.*Answered.*Ship it/,
+      ),
     );
   });
 
