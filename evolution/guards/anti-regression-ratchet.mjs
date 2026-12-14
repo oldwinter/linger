@@ -31,6 +31,10 @@ import {
   checkWebProxyOpenApiPrefixParity,
 } from "./wave2-automation-privacy-ratchet.mjs";
 import {
+  checkMobileDeepLinkRouteParity,
+  checkTeamHubCrossHumanAuthAndEnterpriseRbac,
+} from "./wave2-deeplink-auth-ratchet.mjs";
+import {
   checkAutomationRunSecretRedactionCompleteness,
   checkDaemonLineageReaperSafetyInvariants,
   checkEnterpriseRegexCrossStackParity,
@@ -949,6 +953,8 @@ export function runAllAntiRegressionRatchets(
     checkEnterpriseRegexCrossStackParity(repoRoot, baseline),
     checkAutomationRunSecretRedactionCompleteness(repoRoot, baseline),
     checkDaemonLineageReaperSafetyInvariants(repoRoot, baseline),
+    checkMobileDeepLinkRouteParity(repoRoot, baseline),
+    checkTeamHubCrossHumanAuthAndEnterpriseRbac(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
