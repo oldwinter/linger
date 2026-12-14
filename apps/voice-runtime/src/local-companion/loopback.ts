@@ -7,6 +7,7 @@ export type VoiceCompanionErrorCode =
   | "forbidden"
   | "not_found"
   | "conflict"
+  | "resource_exhausted"
   | "path_traversal_rejected"
   | "privacy_non_loopback_endpoint"
   | "reference_audio_invalid_wav"
@@ -33,6 +34,7 @@ const defaultStatusByCode: Readonly<Record<VoiceCompanionErrorCode, number>> = {
   forbidden: 403,
   not_found: 404,
   conflict: 409,
+  resource_exhausted: 429,
   path_traversal_rejected: 400,
   privacy_non_loopback_endpoint: 403,
   reference_audio_invalid_wav: 400,
