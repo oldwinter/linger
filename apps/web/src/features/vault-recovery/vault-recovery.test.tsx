@@ -656,37 +656,37 @@ describe("VaultRecoveryPage", () => {
     let releaseRestore!: () => void;
 
     const baseSync = client.syncNow;
-    client.syncNow = vi.fn(
-      async (tenantId) =>
+    client.syncNow = vi.fn<VaultMirrorClient["syncNow"]>(
+      (tenantId) =>
         new Promise((resolve) => {
           releaseSync = () => void baseSync(tenantId).then(resolve);
         }),
     );
     const baseCreate = client.createSnapshot;
-    client.createSnapshot = vi.fn(
-      async (tenantId, req) =>
+    client.createSnapshot = vi.fn<VaultMirrorClient["createSnapshot"]>(
+      (tenantId, req) =>
         new Promise((resolve) => {
           releaseCreate = () => void baseCreate(tenantId, req).then(resolve);
         }),
     );
     const baseUpdate = client.updateSnapshot;
-    client.updateSnapshot = vi.fn(
-      async (tenantId, snapId, patch) =>
+    client.updateSnapshot = vi.fn<VaultMirrorClient["updateSnapshot"]>(
+      (tenantId, snapId, patch) =>
         new Promise((resolve) => {
           releasePin = () =>
             void baseUpdate(tenantId, snapId, patch).then(resolve);
         }),
     );
     const baseDelete = client.deleteSnapshot;
-    client.deleteSnapshot = vi.fn(
-      async (tenantId, snapId) =>
-        new Promise<void>((resolve) => {
+    client.deleteSnapshot = vi.fn<VaultMirrorClient["deleteSnapshot"]>(
+      (tenantId, snapId) =>
+        new Promise((resolve) => {
           releaseDelete = () => void baseDelete(tenantId, snapId).then(resolve);
         }),
     );
     const baseRestore = client.restoreSnapshot;
-    client.restoreSnapshot = vi.fn(
-      async (tenantId, snapId, req) =>
+    client.restoreSnapshot = vi.fn<VaultMirrorClient["restoreSnapshot"]>(
+      (tenantId, snapId, req) =>
         new Promise((resolve) => {
           releaseRestore = () =>
             void baseRestore(tenantId, snapId, req).then(resolve);
