@@ -1,9 +1,9 @@
 -- name: InsertPendingWake :exec
 INSERT INTO proactive_pending_wakes (id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, source, connection_grant,
-                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, deliver_at, urgent, external_trigger)
+                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, routine_run_id, deliver_at, urgent, external_trigger)
 VALUES (sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(author_actor_id),
         sqlc.arg(agent_actor_id), sqlc.arg(body), sqlc.narg(tracking_item_id), sqlc.arg(source), sqlc.arg(connection_grant),
-        sqlc.narg(local_computer_id), sqlc.narg(webhook_endpoint_id), sqlc.narg(fired_routine_id), sqlc.narg(fired_routine_instruction), sqlc.narg(deliver_at), sqlc.arg(urgent), sqlc.arg(external_trigger));
+        sqlc.narg(local_computer_id), sqlc.narg(webhook_endpoint_id), sqlc.narg(fired_routine_id), sqlc.narg(fired_routine_instruction), sqlc.narg(routine_run_id), sqlc.narg(deliver_at), sqlc.arg(urgent), sqlc.arg(external_trigger));
 
 -- name: LockRoomPendingWakes :exec
 -- Serializes delivery for one Room so wakes go out once and in order.
@@ -134,17 +134,43 @@ ORDER BY due_at NULLS LAST, id;
 DELETE FROM proactive_pending_wakes WHERE id=sqlc.arg(id)::text AND delivered_at IS NULL;
 
 -- name: DeleteRoomUndeliveredWakes :exec
-DELETE FROM proactive_pending_wakes WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL;
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status='canceled',
+    finished_at=clock_timestamp(),
+    summary='canceled: room wakes cleared',
+    updated_at=clock_timestamp()
+FROM deleted
+WHERE routine_runs.id=deleted.routine_run_id
+  AND routine_runs.tenant_id=deleted.tenant_id
+  AND routine_runs.status='running';
 
 -- name: DeleteAgentUndeliveredWakes :exec
-DELETE FROM proactive_pending_wakes
-WHERE tenant_id=sqlc.arg(tenant_id)::text
-  AND agent_actor_id=sqlc.arg(agent_actor_id)::text
-  AND delivered_at IS NULL;
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE tenant_id=sqlc.arg(tenant_id)::text
+      AND agent_actor_id=sqlc.arg(agent_actor_id)::text
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status='canceled',
+    finished_at=clock_timestamp(),
+    summary='canceled: agent wakes cleared',
+    updated_at=clock_timestamp()
+FROM deleted
+WHERE routine_runs.id=deleted.routine_run_id
+  AND routine_runs.tenant_id=deleted.tenant_id
+  AND routine_runs.status='running';
 
--- name: DeleteUndeliveredWakesForRoutine :execrows
+-- name: DeleteUndeliveredWakeForRoutineRun :execrows
 DELETE FROM proactive_pending_wakes
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND room_id=sqlc.arg(room_id)::text
   AND fired_routine_id=sqlc.arg(routine_id)::text
+  AND routine_run_id=sqlc.arg(routine_run_id)::text
   AND delivered_at IS NULL;

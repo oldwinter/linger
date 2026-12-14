@@ -330,6 +330,9 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 	if err != nil {
 		return normalizedCreateInput{}, err
 	}
+	if input.ResultsToMode == nil && runsInMode == RunsInNewThread {
+		resultsToMode = ResultsToThread
+	}
 	hasMention := input.MentionActorID != nil && strings.TrimSpace(*input.MentionActorID) != ""
 	if err := ValidateOrchestrationCombination(runsInMode, resultsToMode, hasMention); err != nil {
 		return normalizedCreateInput{}, err
@@ -556,15 +559,7 @@ func (s *Service) applyUpdateTx(
 		value.Name = normalized.name
 	}
 	if input.Instruction != nil {
-		if existingState, ok := ParseWatchPRState(current.Instruction); ok {
-			encoded, encErr := EncodeWatchPRInstruction(normalized.instruction, existingState)
-			if encErr != nil {
-				return Result{}, encErr
-			}
-			value.Instruction = encoded
-		} else {
-			value.Instruction = normalized.instruction
-		}
+		value.Instruction = normalized.instruction
 	}
 	if input.Cadence != nil {
 		value.Cadence = normalized.cadence
@@ -583,6 +578,30 @@ func (s *Service) applyUpdateTx(
 		if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, value.WorkItemID); err != nil {
 			return Result{}, err
 		}
+	}
+	if existingState, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && (input.Instruction != nil || input.WorkItemID != nil) {
+		nextState := existingState
+		if value.WorkItemID != nil {
+			nextState.WorkItemID = *value.WorkItemID
+		} else {
+			nextState.WorkItemID = ""
+		}
+		var visibleInstruction string
+		if input.Instruction != nil {
+			visibleInstruction = normalized.instruction
+		} else {
+			currentVisible := strings.TrimSpace(StripWatchPRState(current.Instruction))
+			if currentVisible == strings.TrimSpace(DefaultWatchPRInstruction(existingState)) {
+				visibleInstruction = DefaultWatchPRInstruction(nextState)
+			} else {
+				visibleInstruction = currentVisible
+			}
+		}
+		encoded, encErr := EncodeWatchPRInstruction(visibleInstruction, nextState)
+		if encErr != nil {
+			return Result{}, encErr
+		}
+		value.Instruction = encoded
 	}
 	if input.MissedRunGraceMinutes != nil {
 		value.MissedRunGraceMinutes = normalized.missedRunGraceMinutes
@@ -724,8 +743,17 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 		return Result{}, err
 	}
 	now := s.currentTime()
+	runRecord, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:      record,
+		TriggerKind: RunTriggerManual,
+		Status:      RunStatusRunning,
+		StartedAt:   now,
+	})
+	if err != nil {
+		return Result{}, err
+	}
 	// RunNow intentionally bypasses missed_run_grace_minutes and fires immediately.
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, false, "", false, "")
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, false, "", false, "", runRecord.ID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -736,21 +764,7 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if err := recordManualFireOutcomeTx(ctx, queries, record.ID, now, fireDetail); err != nil {
 		return Result{}, err
 	}
-	runStatus := RunStatusRunning
-	var finishedAt *time.Time
-	if !delivery.WokeAgent {
-		runStatus = RunStatusSucceeded
-		finishedAt = &now
-	}
-	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
-		Record:      record,
-		TriggerKind: RunTriggerManual,
-		Status:      runStatus,
-		StartedAt:   now,
-		FinishedAt:  finishedAt,
-		Summary:     delivery.FallbackNote,
-		MessageID:   delivery.MessageID,
-	}); err != nil {
+	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, delivery.FallbackNote); err != nil {
 		return Result{}, err
 	}
 	record.LastFireStatus = pgtype.Text{String: "fired", Valid: true}

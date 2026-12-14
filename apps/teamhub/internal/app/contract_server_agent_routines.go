@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -775,16 +776,22 @@ func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
 		model.FinishedAt = &finished
 	}
 	if run.Summary != "" {
-		summary := run.Summary
-		model.Summary = &summary
+		summary := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes)
+		if summary != "" {
+			model.Summary = &summary
+		}
 	}
 	if run.ErrorMessage != "" {
-		errMsg := run.ErrorMessage
-		model.ErrorMessage = &errMsg
+		errMsg := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes)
+		if errMsg != "" {
+			model.ErrorMessage = &errMsg
+		}
 	}
 	if run.TriggerPayloadSummary != "" {
-		triggerSummary := run.TriggerPayloadSummary
-		model.TriggerPayloadSummary = &triggerSummary
+		triggerSummary := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary)
+		if triggerSummary != "" {
+			model.TriggerPayloadSummary = &triggerSummary
+		}
 	}
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
@@ -956,7 +963,7 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 	case errors.Is(err, reminder.ErrOrchestrationModeInvalid):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine orchestration mode combination is invalid", []teamhubagentapi.AgentApiErrorIssue{{
 			Path: "runs_in_mode", Code: "invalid_orchestration_mode",
-			Message: "Choose a valid combination of runs_in_mode (room, new_thread, fresh_session) and results_to_mode (room, thread, none).",
+			Message: "Choose a valid combination of runs_in_mode (room, new_thread, fresh_session) and results_to_mode (room, thread, none); runs_in_mode=new_thread requires results_to_mode=thread.",
 		}})
 	case errors.Is(err, reminder.ErrWorkItemNotFound):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Linked Work Item was not found", []teamhubagentapi.AgentApiErrorIssue{{

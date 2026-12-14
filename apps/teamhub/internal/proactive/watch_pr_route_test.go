@@ -1,6 +1,9 @@
 package proactive
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestNormalizeWatchPREventMappings(t *testing.T) {
 	t.Parallel()
@@ -190,5 +193,36 @@ func TestNormalizeWatchPREventMappings(t *testing.T) {
 				t.Fatalf("actorID=%q, want %q", got.ActorID, tc.wantActorID)
 			}
 		})
+	}
+}
+
+func TestBuildOnceWaitEventsMapsPullRequestOpenedAndReopenedToPROpened(t *testing.T) {
+	t.Parallel()
+
+	owner := Owner{TenantID: "tenant_1", ActorID: "actor_owner"}
+	for _, action := range []string{"opened", "reopened"} {
+		ev := Event{
+			Source: SourceGitHub,
+			Kind:   "pull_request",
+			GitHub: &GitHubRef{
+				Owner:  "oldwinter",
+				Repo:   "linger",
+				Number: 42,
+				Action: action,
+			},
+		}
+		waits := BuildOnceWaitEvents(owner, ev)
+		if len(waits) == 0 {
+			t.Fatalf("action=%q produced no once-wait events", action)
+		}
+		found := false
+		for _, w := range waits {
+			if slices.Contains(w.EventKinds, "pr_opened") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("action=%q expected canonical event kind pr_opened, got %+v", action, waits)
+		}
 	}
 }

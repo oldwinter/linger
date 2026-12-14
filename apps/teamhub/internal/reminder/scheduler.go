@@ -105,7 +105,17 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	// No active Agent speaks for this copy: skip the occurrence, keep the schedule.
 	if status != "active" {
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-			ID: record.ID, LastFireStatus: "skipped_inactive", LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+			ID: record.ID, LastFireStatus: RunStatusSkippedInactive, LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: triggerKind,
+			Status:      RunStatusSkippedInactive,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     "bound agent is inactive",
 		}); err != nil {
 			return ScheduleResult{}, false, err
 		}
@@ -262,6 +272,11 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		fireDetail = "deadline reached without matching event"
 		extraContext = "[Once-wait deadline reached without matching event]\n"
 		if watchState, ok := ParseWatchPRState(record.Instruction); ok {
+			if record.WorkItemID.Valid {
+				watchState.WorkItemID = record.WorkItemID.String
+			} else {
+				watchState.WorkItemID = ""
+			}
 			watchState.PausedReason = WatchPRPausedDeadlineReached
 			watchState.AwaitingPush = false
 			if updatedInstruction, encErr := EncodeWatchPRInstruction(record.Instruction, watchState); encErr == nil {
@@ -280,7 +295,17 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if precheckOutput != "" {
 		extraContext += formatPrecheckOutputContext(precheckOutput)
 	}
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, true, extraContext, false, "")
+	runRecord, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:      record,
+		TriggerKind: triggerKind,
+		Status:      RunStatusRunning,
+		StartedAt:   now,
+		Summary:     fireDetail,
+	})
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, true, extraContext, false, "", runRecord.ID)
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
@@ -296,21 +321,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}); err != nil {
 		return ScheduleResult{}, false, err
 	}
-	runStatus := RunStatusRunning
-	var finishedAt *time.Time
-	if !delivery.WokeAgent {
-		runStatus = RunStatusSucceeded
-		finishedAt = &now
-	}
-	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
-		Record:      record,
-		TriggerKind: triggerKind,
-		Status:      runStatus,
-		StartedAt:   now,
-		FinishedAt:  finishedAt,
-		Summary:     fireDetail,
-		MessageID:   delivery.MessageID,
-	}); err != nil {
+	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, fireDetail); err != nil {
 		return ScheduleResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -359,8 +370,9 @@ func isPreviousOccurrenceUnfinished(state store.GetRoutineLatestOccurrenceStateR
 }
 
 // skipOccurrence moves past an occurrence that failed on its last attempt
-// without delivering it, so the occurrences after it still run.
-func (s *Service) skipOccurrence(ctx context.Context, reminderID string, dueAt time.Time) (bool, error) {
+// without delivering it, recording a failed run history row in the same
+// transaction so later occurrences still run and operators have full history.
+func (s *Service) skipOccurrence(ctx context.Context, reminderID string, dueAt time.Time, lastErr error) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -376,7 +388,23 @@ func (s *Service) skipOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return false, err
 	}
-	if _, err := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, s.currentTime()); err != nil {
+	now := s.currentTime()
+	if _, err := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, now); err != nil {
+		return false, err
+	}
+	errSummary := "delivery_retries_exhausted"
+	if lastErr != nil && errors.Is(lastErr, context.DeadlineExceeded) {
+		errSummary = "timeout"
+	}
+	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:       record,
+		TriggerKind:  scheduledTriggerKind(record),
+		Status:       RunStatusFailed,
+		StartedAt:    now,
+		FinishedAt:   &now,
+		Summary:      "scheduled delivery retries exhausted",
+		ErrorMessage: errSummary,
+	}); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)
@@ -489,7 +517,7 @@ type deliveryResult struct {
 	FallbackNote   string
 }
 
-func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID string) (deliveryResult, error) {
+func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID, routineRunID string) (deliveryResult, error) {
 	creator, err := loadReminderCreator(ctx, queries, record)
 	if err != nil {
 		return deliveryResult{}, err
@@ -559,7 +587,7 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 				Source: source, TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Agent: *mention,
 				Body: scheduleLabel(record.Name) + bodyInstruction, TrackingItemID: record.TrackingItemID.String,
 				WebhookEndpointID: webhookEndpointID, ExternalTrigger: externalTrigger,
-				FiredRoutine: origin,
+				FiredRoutine: origin, RoutineRunID: routineRunID,
 			}); err != nil {
 				return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 			}

@@ -654,4 +654,47 @@ describe("Automation P1 CLI commands", () => {
     expect(search("memory tidy")).toContain("memory tidy");
     expect(search("automation runs")).toContain("automation runs");
   });
+
+  it("folds --wait-kind workflow_finished with --wait-conclusion into strict single conclusion filter and rejects conflicts", async () => {
+    const createCmd = command("automation create");
+    const folded = (
+      await createCmd.normalize(
+        makeArgs({
+          "--name": "CI failure only",
+          "--content": "Investigate failure",
+          "--wait-run":
+            "https://github.com/oldwinter/linger/actions/runs/987654",
+          "--wait-kind": "workflow_finished",
+          "--wait-conclusion": "failure",
+        }),
+        reader,
+      )
+    ).input;
+    expect(
+      (folded.schedule as { wait_event_kinds?: string[] }).wait_event_kinds,
+    ).toEqual(["workflow_finished:failure"]);
+
+    await expect(
+      createCmd.normalize(
+        makeArgs({
+          "--name": "Conflict",
+          "--content": "Conflict",
+          "--wait-run":
+            "https://github.com/oldwinter/linger/actions/runs/987654",
+          "--wait-kind": "workflow_finished:success",
+          "--wait-conclusion": "failure",
+        }),
+        reader,
+      ),
+    ).rejects.toMatchObject({
+      message: "--wait-conclusion has an invalid value.",
+      details: {
+        issues: [
+          expect.objectContaining({
+            message: expect.stringContaining("conflicts with"),
+          }),
+        ],
+      },
+    });
+  });
 });

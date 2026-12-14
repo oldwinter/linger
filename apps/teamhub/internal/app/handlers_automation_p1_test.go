@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -259,4 +261,134 @@ type fakeTidyAuthorizer struct {
 
 func (f fakeTidyAuthorizer) Authorize(context.Context, string, string) (agentauth.Authorization, error) {
 	return f.auth, f.err
+}
+
+func TestRoutineRunModelSanitizesPayloadAndClampsUTF8Runes(t *testing.T) {
+	realHookID := "wh_0123456789abcdef0123456789abcdef"
+	secret := "whsec_SuperSecret99999"
+	chinese600 := strings.Repeat("\u754c", 600)
+	run := reminder.RoutineRun{
+		ID:                    "rrun_1",
+		TenantID:              "ten_1",
+		RoutineID:             "rem_1",
+		RoomID:                "room_1",
+		Status:                reminder.RunStatusFailed,
+		TriggerKind:           "webhook",
+		TriggerPayloadSummary: `{"hook_id":"` + realHookID + `","url":"https://x.test/hooks/v1/` + realHookID + `","secret":"` + secret + `"}`,
+		Summary:               chinese600,
+		ErrorMessage:          chinese600,
+		StartedAt:             time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+	}
+
+	// P2-3: RoutineRun JSON round-trip must preserve TenantID for idempotent cancel replay.
+	rawRun, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal RoutineRun: %v", err)
+	}
+	var roundTripped reminder.RoutineRun
+	if err := json.Unmarshal(rawRun, &roundTripped); err != nil {
+		t.Fatalf("unmarshal RoutineRun: %v", err)
+	}
+	if roundTripped.TenantID != "ten_1" {
+		t.Fatalf("RoutineRun JSON round-trip lost TenantID: got %q, want ten_1", roundTripped.TenantID)
+	}
+
+	// P1-7 & P1-8: agentRoutineRunModel must redact secrets/real hook IDs and clamp to <=500 valid UTF-8 runes.
+	model := agentRoutineRunModel(run)
+	if model.TriggerPayloadSummary == nil {
+		t.Fatal("expected non-nil TriggerPayloadSummary")
+	}
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret} {
+		if strings.Contains(*model.TriggerPayloadSummary, forbidden) {
+			t.Fatalf("agentRoutineRunModel leaked %q in TriggerPayloadSummary: %s", forbidden, *model.TriggerPayloadSummary)
+		}
+	}
+	if model.ErrorMessage == nil || !utf8.ValidString(*model.ErrorMessage) || utf8.RuneCountInString(*model.ErrorMessage) > agentruntimestate.MaxRoutineRunTextRunes {
+		t.Fatalf("ErrorMessage invalid UTF-8 or >500 runes: %+v", model.ErrorMessage)
+	}
+	if model.Summary == nil || !utf8.ValidString(*model.Summary) || utf8.RuneCountInString(*model.Summary) > agentruntimestate.MaxRoutineRunTextRunes {
+		t.Fatalf("Summary invalid UTF-8 or >500 runes: %+v", model.Summary)
+	}
+}
+
+func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
+	realHookID := "wh_0123456789abcdef0123456789abcdef"
+	secret := "whsec_ExposedSecret12345"
+	bearer := "Bearer tok_exposed_987654321"
+	a := &App{cfg: config.Config{SigningKey: "test-signing-key-32-bytes-01234567"}}
+	auth := webhook.Authority{TenantID: "ten_1", OwnerActorID: "act_owner"}
+
+	ep := webhook.Endpoint{
+		ID:        realHookID,
+		Name:      "Prod https://api.example/hooks/v1/" + realHookID + " " + secret,
+		Adapter:   webhook.AdapterStandard,
+		Enabled:   true,
+		CreatedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+	}
+	checkResult := webhook.CheckResult{
+		Endpoint:       ep,
+		Mode:           "sample",
+		TotalCount:     1,
+		UnmatchedCount: 1,
+		Items: []webhook.CheckItem{
+			{
+				Matched:    false,
+				SubjectKey: "hook:" + realHookID + ":" + bearer,
+				Note:       "failed at /hooks/v1/" + realHookID + " with " + secret,
+				FailedRules: []webhook.WhereRuleFailure{
+					{
+						RuleIndex: 0,
+						Path:      "headers." + realHookID,
+						Op:        "eq",
+						Reason:    "expected " + bearer + " not " + secret,
+					},
+				},
+				PickedPreview: map[string]any{
+					"authorization": bearer,
+					"hook_url":      "https://api.example/hooks/v1/" + realHookID,
+				},
+			},
+		},
+	}
+
+	model, err := a.agentWebhookCheckModel(auth, checkResult)
+	if err != nil {
+		t.Fatalf("agentWebhookCheckModel: %v", err)
+	}
+	raw, err := json.Marshal(model)
+	if err != nil {
+		t.Fatalf("marshal agentWebhookCheckModel: %v", err)
+	}
+	out := string(raw)
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret, "tok_exposed_987654321"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("agentWebhookCheckModel leaked %q in: %s", forbidden, out)
+		}
+	}
+	if model.WebhookId == realHookID || !strings.HasPrefix(model.WebhookId, "wh_") {
+		t.Fatalf("WebhookId = %q, want opaque handle != %q", model.WebhookId, realHookID)
+	}
+
+	epModel, err := a.agentWebhookEndpointModel(auth, ep)
+	if err != nil {
+		t.Fatalf("agentWebhookEndpointModel: %v", err)
+	}
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret} {
+		if strings.Contains(epModel.Name, forbidden) {
+			t.Fatalf("agentWebhookEndpointModel.Name leaked %q: %q", forbidden, epModel.Name)
+		}
+	}
+}
+
+func TestReadOnlySweepAllowsRoutinesGetAndBlocksMutations(t *testing.T) {
+	if !readOnlySweepAllowedRoute(http.MethodPost, "/api/agent/v1/routines/get", "/api/agent/v1/routines/get") {
+		t.Fatal("POST /api/agent/v1/routines/get must be allowed in read-only sweep")
+	}
+	if readOnlySweepAllowedRoute(http.MethodPost, "/api/agent/v1/routines/update", "/api/agent/v1/routines/update") {
+		t.Fatal("POST /api/agent/v1/routines/update must remain blocked in read-only sweep")
+	}
+	if readOnlySweepAllowedRoute(http.MethodPost, "/api/agent/v1/routines/runs/cancel", "/api/agent/v1/routines/runs/cancel") {
+		t.Fatal("POST /api/agent/v1/routines/runs/cancel must remain blocked in read-only sweep")
+	}
 }

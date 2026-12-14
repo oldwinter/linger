@@ -638,7 +638,8 @@ WHERE wi.archived_at IS NULL
         AND (
             rr.work_item_id = wi.id
             OR (
-                rr.cadence_kind = 'once_wait'
+                rr.work_item_id IS NULL
+                AND rr.cadence_kind = 'once_wait'
                 AND (
                     rr.wait_event_key = wi.id
                     OR (

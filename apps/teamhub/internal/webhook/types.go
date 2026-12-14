@@ -160,12 +160,21 @@ type CreateInput struct {
 	Enabled          *bool
 }
 
+// FilterPatch updates individual FilterConfig fields while preserving omitted ones.
+type FilterPatch struct {
+	Where       *[]WhereRule
+	Contains    *string
+	Pick        *[]string
+	SubjectFrom *string
+}
+
 // UpdateInput defines mutable fields for updating an existing webhook endpoint.
 type UpdateInput struct {
 	Name             *string
 	TargetRoomID     **string
 	TargetAgentID    **string
 	Filters          *FilterConfig
+	FilterPatch      *FilterPatch
 	RateLimitPerHour *int
 	Enabled          *bool
 }

@@ -4319,6 +4319,7 @@ const (
 	RoutineRunStatusFailed             RoutineRunStatus = "failed"
 	RoutineRunStatusRunning            RoutineRunStatus = "running"
 	RoutineRunStatusSkippedClosed      RoutineRunStatus = "skipped_closed"
+	RoutineRunStatusSkippedInactive    RoutineRunStatus = "skipped_inactive"
 	RoutineRunStatusSkippedMissedGrace RoutineRunStatus = "skipped_missed_grace"
 	RoutineRunStatusSkippedOverlap     RoutineRunStatus = "skipped_overlap"
 	RoutineRunStatusSkippedPrecheck    RoutineRunStatus = "skipped_precheck"
@@ -4335,6 +4336,8 @@ func (e RoutineRunStatus) Valid() bool {
 	case RoutineRunStatusRunning:
 		return true
 	case RoutineRunStatusSkippedClosed:
+		return true
+	case RoutineRunStatusSkippedInactive:
 		return true
 	case RoutineRunStatusSkippedMissedGrace:
 		return true

@@ -23,8 +23,58 @@ func closeContextInputsForMembershipRevocation(ctx context.Context, queries *sto
 	if err != nil {
 		return err
 	}
-	if _, err := queries.SettleAgentContextInputsForMembershipRevocation(ctx, contextKey); err != nil {
+	settledInputs, err := queries.SettleAgentContextInputsForMembershipRevocation(ctx, contextKey)
+	if err != nil {
 		return err
 	}
+	if len(settledInputs) > 0 {
+		contextRow, ctxErr := queries.GetAgentExecutionContext(ctx, contextKey)
+		if ctxErr != nil {
+			return ctxErr
+		}
+		msgIDs := revokedSteeringInputMessageIDs(settledInputs)
+		if len(msgIDs) > 0 {
+			if err := queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
+				Status:       "canceled",
+				Summary:      "room_membership_revoked",
+				ErrorMessage: "",
+				TenantID:     contextRow.TenantID,
+				RunSessionID: "",
+				MessageIds:   msgIDs,
+			}); err != nil {
+				return err
+			}
+		}
+	}
 	return scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated)
+}
+
+func revokedSteeringInputMessageIDs(rows []store.SettleAgentContextInputsForMembershipRevocationRow) []string {
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]string, 0, len(rows))
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, row := range rows {
+		if row.SourceMessageID.Valid {
+			add(row.SourceMessageID.String)
+		}
+		var payload struct {
+			InvocationMessageIDs []string `json:"invocationMessageIds"`
+		}
+		if json.Unmarshal(row.Payload, &payload) == nil {
+			for _, id := range payload.InvocationMessageIDs {
+				add(id)
+			}
+		}
+	}
+	return out
 }

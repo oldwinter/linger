@@ -2523,6 +2523,7 @@ type ProactivePendingWake struct {
 	Urgent                  bool               `json:"urgent"`
 	WebhookEndpointID       pgtype.Text        `json:"webhook_endpoint_id"`
 	ExternalTrigger         bool               `json:"external_trigger"`
+	RoutineRunID            pgtype.Text        `json:"routine_run_id"`
 }
 
 type ProactivePotentialItem struct {

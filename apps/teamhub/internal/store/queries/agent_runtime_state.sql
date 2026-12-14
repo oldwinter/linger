@@ -1458,9 +1458,23 @@ WHERE enrollment_id=sqlc.arg(enrollment_id)::text
   AND exchanged_at IS NULL
 RETURNING *;
 
--- name: RequestAgentLocalRunCancellation :exec
+-- name: RequestAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
 WHERE context_key=sqlc.arg(context_key)::text AND run_id=sqlc.arg(run_id)::text AND status='running';
+
+-- name: ClaimAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
+WHERE context_key=sqlc.arg(context_key)::text
+  AND run_id=sqlc.arg(run_id)::text
+  AND status='running'
+  AND NOT cancellation_requested;
+
+-- name: ResetAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=false,updated_at=clock_timestamp()
+WHERE context_key=sqlc.arg(context_key)::text
+  AND run_id=sqlc.arg(run_id)::text
+  AND status='running'
+  AND cancellation_requested;
 
 -- name: ListUnconfirmedAgentRuntimeRunInputs :many
 SELECT input_id FROM agent_runtime_inputs

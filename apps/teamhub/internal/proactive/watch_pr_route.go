@@ -244,7 +244,7 @@ func ResolveGitHubCanonicalEventKinds(event Event) []string {
 		}
 	case "pull_request":
 		switch action {
-		case "opened":
+		case "opened", "reopened":
 			add("pr_opened")
 		case "ready_for_review":
 			add("pr_ready")

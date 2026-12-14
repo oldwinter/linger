@@ -26,6 +26,7 @@ const BOOLEAN_FLAGS = new Set([
   "--no-missed-run-grace",
   "--no-focus",
   "--no-contains",
+  "--auto-color",
 ]);
 
 const PROSE_STOP_WORDS = new Set([
@@ -55,10 +56,44 @@ const PROSE_STOP_WORDS = new Set([
   "with",
 ]);
 
+/**
+ * Multi-token subcommand parents where the token immediately following the
+ * parent selects the leaf action (e.g. `teamhub agent look-around set`,
+ * `teamhub agent avatar list`, `teamhub automation watch-pr stop`).
+ */
+const NESTED_SUBCOMMAND_PARENTS: Readonly<Record<string, readonly string[]>> = {
+  "agent look-around": ["get", "list", "set", "run", "suggest"],
+  "agent avatar": ["list", "set", "reset"],
+  "automation watch-pr": ["stop"],
+  "routine watch-pr": ["stop"],
+};
+
+/**
+ * Deliberate shorthand prose mentions in prompt overview text that name a
+ * command without its required flags or use `--help` discovery syntax. Every
+ * other extracted command MUST pass real `parseDomainCommand` parsing.
+ */
+const ALLOWED_PROSE_COMMAND_SHORTHANDS = new Set([
+  "teamhub agent create",
+  "teamhub agent update",
+  "teamhub agent dispatch",
+  "teamhub agent dispatch --agent-id <actor-id>",
+  "teamhub agent dispatch --help",
+  "teamhub agent create --help",
+  "teamhub agent look-around --help",
+]);
+
+const ALLOWED_PIPE_INVENTORIES = new Set([
+  "teamhub webhook create|list|deliveries|check",
+  "teamhub agent look-around get|set|run",
+  "teamhub agent look-around set|run",
+]);
+
 interface ExtractedPromptCommands {
   readonly commands: readonly string[];
   readonly skippedBareDomains: readonly string[];
   readonly skippedInventories: readonly string[];
+  readonly skippedShorthands: readonly string[];
 }
 
 function isHorizontalSpace(ch: string | undefined): boolean {
@@ -78,7 +113,8 @@ function isCommandBoundaryChar(ch: string | undefined): boolean {
 }
 
 /**
- * Dynamically extracts every concrete `teamhub automation|routine|webhook|capabilities ...`
+ * Dynamically extracts every concrete
+ * `teamhub automation|routine|webhook|agent|memory|capabilities ...`
  * command invocation from rendered prompt prose without adding or mutating flags.
  * Optional bracketed groups such as `[--for 2h]` produce both the base invocation
  * (optional omitted) and the expanded invocation (optional unwrapped).
@@ -89,9 +125,10 @@ function extractPromptTeamHubCommands(
   const commands: string[] = [];
   const skippedBareDomains: string[] = [];
   const skippedInventories: string[] = [];
+  const skippedShorthands: string[] = [];
 
   const headerPattern =
-    /\bteamhub\s+(automation|routine|webhook|capabilities|memory)\b/gu;
+    /\bteamhub\s+(automation|routine|webhook|agent|memory|capabilities)\b/gu;
 
   for (const match of promptText.matchAll(headerPattern)) {
     const start = match.index;
@@ -120,21 +157,25 @@ function extractPromptTeamHubCommands(
       const ch = promptText[pos];
       if (isCommandBoundaryChar(ch)) break;
 
-      // Stop on sentence-ending period.
+      // Stop on sentence-ending period or slash-separated prose list (`create / update / avatar`).
       if (
-        ch === "." &&
+        (ch === "." || ch === "/") &&
         (promptText[pos + 1] === undefined || /\s/u.test(promptText[pos + 1]!))
       ) {
         break;
       }
 
-      // Optional bracketed segment like `[--for 2h]`.
+      // Optional bracketed segment like `[--for 2h]` or `[--file <path> | --figure <name>]`.
       if (ch === "[" && !expectingFlagValue) {
         const closeIdx = promptText.indexOf("]", pos + 1);
         if (closeIdx === -1) break;
         const inner = promptText.slice(pos + 1, closeIdx).trim();
         if (inner.length > 0) {
-          optionalGroups.push(inner);
+          // For mutually exclusive syntax `[--a <x> | --b <y>]`, take the first branch.
+          const firstBranch = inner.split(/\s+\|\s+/u)[0]!.trim();
+          if (firstBranch.length > 0) {
+            optionalGroups.push(firstBranch);
+          }
         }
         pos = closeIdx + 1;
         continue;
@@ -182,6 +223,25 @@ function extractPromptTeamHubCommands(
         continue;
       }
 
+      // Check for a nested subcommand level such as `agent look-around set|run`
+      // or `agent avatar list`.
+      if (!expectingFlagValue && baseParts.length === 3) {
+        const parentKey = `${baseParts[1]} ${baseParts[2]}`;
+        const children = NESTED_SUBCOMMAND_PARENTS[parentKey];
+        if (children) {
+          if (rawToken.includes("|")) {
+            skippedInventories.push(`teamhub ${parentKey} ${rawToken}`);
+            isPipeInventory = true;
+            break;
+          }
+          if (children.includes(rawToken)) {
+            baseParts.push(rawToken);
+            if (hitTrailingStop) break;
+            continue;
+          }
+        }
+      }
+
       if (expectingFlagValue) {
         baseParts.push(rawToken);
         expectingFlagValue = false;
@@ -204,8 +264,7 @@ function extractPromptTeamHubCommands(
       const looksLikePositional =
         (rawToken.startsWith("<") && rawToken.endsWith(">")) ||
         rawToken.includes("/") ||
-        rawToken.includes("#") ||
-        (baseParts[2] === "watch-pr" && rawToken === "stop");
+        rawToken.includes("#");
       if (!looksLikePositional) {
         break;
       }
@@ -217,13 +276,33 @@ function extractPromptTeamHubCommands(
     if (isPipeInventory || !subcommandRead) continue;
 
     const baseCmd = baseParts.join(" ");
-    commands.push(baseCmd);
+    if (
+      optionalGroups.length === 0 &&
+      ALLOWED_PROSE_COMMAND_SHORTHANDS.has(baseCmd)
+    ) {
+      skippedShorthands.push(baseCmd);
+      continue;
+    }
+
+    // Some commands require at least one optional flag to be meaningful when
+    // rendered as `teamhub agent avatar set [...]` or `teamhub agent look-around set [...]`.
+    const requiresOptionGroup =
+      baseCmd === "teamhub agent avatar set" ||
+      baseCmd === "teamhub agent look-around set";
+    if (!requiresOptionGroup) {
+      commands.push(baseCmd);
+    }
     if (optionalGroups.length > 0) {
       commands.push(`${baseCmd} ${optionalGroups.join(" ")}`);
     }
   }
 
-  return { commands, skippedBareDomains, skippedInventories };
+  return {
+    commands,
+    skippedBareDomains,
+    skippedInventories,
+    skippedShorthands,
+  };
 }
 
 /**
@@ -265,6 +344,7 @@ function tokenizePromptCommand(commandLine: string): string[] {
     return token
       .replace(/<name>/gu, "Check PR")
       .replace(/<text>/gu, "Check status")
+      .replace(/<brief>/gu, "Handle follow-up")
       .replace(/<query>/gu, "automation")
       .replace(/<RFC3339>/gu, "2027-01-01T00:00:00Z")
       .replace(/<5-field>/gu, "*/10 * * * *")
@@ -273,7 +353,9 @@ function tokenizePromptCommand(commandLine: string): string[] {
       .replace(/<id>/gu, "routine_1")
       .replace(/<run-id>/gu, "rrun_1")
       .replace(/<actor-id>/gu, "actor_specialist")
-      .replace(/<hook-id>/gu, "wh_0123456789abcdef0123456789abcdef");
+      .replace(/<hook-id>/gu, "wh_0123456789abcdef0123456789abcdef")
+      .replace(/<image-path>/gu, "./avatar.png")
+      .replace(/<#RRGGBB>/gu, "#2255aa");
   };
 
   return tokens.map(materialize);
@@ -297,7 +379,7 @@ async function assertValidTeamHubCommand(
 }
 
 describe("agent prompt CLI command examples", () => {
-  it("dynamically extracts and validates every automation/routine/webhook/capabilities command from all rendered meta prompts across tiers, roles, rooms, and POSIX/Windows dialects", async () => {
+  it("dynamically extracts and validates every automation/routine/webhook/agent/memory/capabilities command from all rendered meta prompts across tiers, roles, rooms, and POSIX/Windows dialects", async () => {
     const dialects: readonly ShellDialect[] = [
       "posix",
       "windows",
@@ -336,16 +418,16 @@ describe("agent prompt CLI command examples", () => {
           `bundle:${shellDialect}:${tier} must contain at least one extracted command`,
         ).toBeGreaterThan(0);
 
-        // Only expected bare domain mentions or pipe inventories may be skipped.
         for (const bare of extracted.skippedBareDomains) {
           expect(bare, `bundle:${shellDialect}:${tier}`).toBe(
             "teamhub automation",
           );
         }
         for (const inv of extracted.skippedInventories) {
-          expect(inv, `bundle:${shellDialect}:${tier}`).toBe(
-            "teamhub webhook create|list|deliveries|check",
-          );
+          expect(
+            ALLOWED_PIPE_INVENTORIES.has(inv),
+            `bundle:${shellDialect}:${tier} unexpected pipe inventory: ${inv}`,
+          ).toBe(true);
         }
 
         for (const cmd of extracted.commands) {
@@ -395,9 +477,10 @@ describe("agent prompt CLI command examples", () => {
               expect(bare, label).toBe("teamhub automation");
             }
             for (const inv of extracted.skippedInventories) {
-              expect(inv, label).toBe(
-                "teamhub webhook create|list|deliveries|check",
-              );
+              expect(
+                ALLOWED_PIPE_INVENTORIES.has(inv),
+                `${label} unexpected pipe inventory: ${inv}`,
+              ).toBe(true);
             }
 
             for (const cmd of extracted.commands) {
@@ -409,33 +492,43 @@ describe("agent prompt CLI command examples", () => {
       }
     }
 
-    // Confirm every renderer actually exercised the expected real examples (no silent empty match).
+    // Confirm every renderer actually extracted and parsed the real prompt examples
+    // covering ALL new P1 flags and commands (zero hardcoded bypass lists).
     const fullCommands = [...(validatedByTier.get("meta-instructions") ?? [])];
-    expect(
-      fullCommands.some((c) => c.startsWith("teamhub automation update <id>")),
-    ).toBe(true);
-    expect(
-      fullCommands.some((c) =>
-        c.startsWith("teamhub automation create --target-agent-id <actor-id>"),
-      ),
-    ).toBe(true);
-    expect(
-      fullCommands.some((c) => c === "teamhub automation trigger-options"),
-    ).toBe(true);
-    expect(
-      fullCommands.some(
-        (c) => c === "teamhub automation watch-pr owner/repo#n --for 2h",
-      ),
-    ).toBe(true);
-    expect(fullCommands.some((c) => c === "teamhub automation runs <id>")).toBe(
-      true,
-    );
-    expect(
-      fullCommands.some(
-        (c) => c === "teamhub automation cancel-run <id> --run <run-id>",
-      ),
-    ).toBe(true);
-    expect(fullCommands.some((c) => c === "teamhub memory tidy")).toBe(true);
+    for (const requiredToken of [
+      "teamhub automation trigger-options",
+      "teamhub automation create",
+      "--work-item",
+      "--effort",
+      "--missed-run-grace",
+      "--runs-in",
+      "--results-to",
+      "--wait-run",
+      "--wait-conclusion",
+      "--no-work-item",
+      "--no-effort",
+      "--no-missed-run-grace",
+      "teamhub automation watch-pr owner/repo#n",
+      "teamhub automation watch-pr stop owner/repo#n",
+      "teamhub automation runs <id>",
+      "teamhub automation cancel-run <id> --run <run-id>",
+      "teamhub webhook create",
+      "teamhub webhook check <hook-id>",
+      "--where",
+      "--contains",
+      "--sample-headers",
+      "teamhub agent list",
+      "teamhub agent look-around get",
+      "teamhub agent look-around run",
+      "teamhub agent look-around set --focus",
+      "teamhub agent look-around set --no-focus",
+      "teamhub memory tidy",
+    ]) {
+      expect(
+        fullCommands.some((c) => c.includes(requiredToken)),
+        `expected dynamically extracted meta-instructions commands to include ${requiredToken}; extracted:\n${fullCommands.join("\n")}`,
+      ).toBe(true);
+    }
 
     const compactCommands = [
       ...(validatedByTier.get("compact-meta-instructions") ?? []),
@@ -449,22 +542,7 @@ describe("agent prompt CLI command examples", () => {
       compactCommands.some((c) => c === "teamhub automation trigger-options"),
     ).toBe(true);
     expect(compactCommands.some((c) => c === "teamhub memory tidy")).toBe(true);
-
-    // Explicitly validate new P1 orchestration, webhook, look-around focus, and memory tidy commands.
-    for (const p1Cmd of [
-      'teamhub automation create --name "Deploy wait" --content "Check CI" --work-item wi_1 --effort high --missed-run-grace 30 --runs-in fresh_session --results-to none --wait-run https://github.com/oldwinter/linger/actions/runs/123 --wait-conclusion failure --for 4h',
-      "teamhub automation update routine_1 --no-work-item --no-effort --no-missed-run-grace --runs-in new_thread --results-to thread",
-      "teamhub automation runs routine_1 --limit 10",
-      "teamhub automation cancel-run routine_1 --run rrun_1",
-      "teamhub automation watch-pr oldwinter/linger#42 --for 2h --work-item wi_1 --effort xhigh",
-      'teamhub webhook create --name "Releases" --adapter github --where "headers.x-github-event eq release" --contains v1',
-      'teamhub webhook check wh_0123456789abcdef0123456789abcdef --payload \'{"action":"published"}\' --sample-headers \'{"X-GitHub-Event":"release"}\' --where "headers.x-github-event eq release" --contains published',
-      'teamhub agent look-around set --focus "Prioritize P0 blockers"',
-      "teamhub agent look-around set --no-focus",
-      "teamhub memory tidy",
-    ]) {
-      await assertValidTeamHubCommand(p1Cmd, "p1-cli-example");
-    }
+    expect(compactCommands.some((c) => c === "teamhub agent list")).toBe(true);
 
     const minimalCommands = [
       ...(validatedByTier.get("minimal-meta-instructions") ?? []),

@@ -7,9 +7,11 @@ package store
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const settleAgentContextInputsForMembershipRevocation = `-- name: SettleAgentContextInputsForMembershipRevocation :execrows
+const settleAgentContextInputsForMembershipRevocation = `-- name: SettleAgentContextInputsForMembershipRevocation :many
 UPDATE agent_runtime_inputs input
 SET status='handled',
     selection_result=jsonb_build_object(
@@ -19,12 +21,30 @@ SET status='handled',
     updated_at=clock_timestamp()
 WHERE input.context_key=$1::text
   AND input.status='steering'
+RETURNING input.source_message_id, input.payload
 `
 
-func (q *Queries) SettleAgentContextInputsForMembershipRevocation(ctx context.Context, contextKey string) (int64, error) {
-	result, err := q.db.Exec(ctx, settleAgentContextInputsForMembershipRevocation, contextKey)
+type SettleAgentContextInputsForMembershipRevocationRow struct {
+	SourceMessageID pgtype.Text `json:"source_message_id"`
+	Payload         []byte      `json:"payload"`
+}
+
+func (q *Queries) SettleAgentContextInputsForMembershipRevocation(ctx context.Context, contextKey string) ([]SettleAgentContextInputsForMembershipRevocationRow, error) {
+	rows, err := q.db.Query(ctx, settleAgentContextInputsForMembershipRevocation, contextKey)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	items := []SettleAgentContextInputsForMembershipRevocationRow{}
+	for rows.Next() {
+		var i SettleAgentContextInputsForMembershipRevocationRow
+		if err := rows.Scan(&i.SourceMessageID, &i.Payload); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

@@ -310,12 +310,22 @@ func cancelEmptyQueuedRuns(
 		if remaining > 0 {
 			continue
 		}
-		if _, err := queries.CancelEmptyQueuedAgentLocalRunSilently(ctx, store.CancelEmptyQueuedAgentLocalRunSilentlyParams{
+		changed, err := queries.CancelEmptyQueuedAgentLocalRunSilently(ctx, store.CancelEmptyQueuedAgentLocalRunSilentlyParams{
 			Terminal:   terminal,
 			RunID:      runID,
 			ContextKey: contextKey,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if changed > 0 {
+			contextRow, ctxErr := queries.GetAgentExecutionContext(ctx, contextKey)
+			if ctxErr != nil {
+				return ctxErr
+			}
+			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, runID, "canceled", terminal); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

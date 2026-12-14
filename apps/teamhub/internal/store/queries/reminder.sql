@@ -911,6 +911,27 @@ WHERE id = sqlc.arg(id)::text
   AND status = 'running'
 RETURNING *;
 
+-- name: FinalizeRoutineRunDelivery :one
+UPDATE routine_runs
+SET status = sqlc.arg(status)::text,
+    finished_at = sqlc.narg(finished_at)::timestamptz,
+    summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    message_id = COALESCE(sqlc.narg(message_id)::text, message_id),
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+RETURNING *;
+
+-- name: AttachRoutineRunMessageIDByID :exec
+UPDATE routine_runs
+SET message_id = sqlc.arg(message_id)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'running'
+  AND message_id IS NULL;
+
 -- name: AttachRoutineRunMessageID :exec
 UPDATE routine_runs
 SET message_id = sqlc.arg(message_id)::text,
@@ -932,6 +953,9 @@ WHERE id = (
 SELECT run.run_id,
        run.context_key,
        run.status,
+       run.cancellation_requested,
+       run.terminal,
+       ctx.agent_actor_id,
        ctx.agent_management_id,
        coalesce(ctx.room_id, '')::text AS context_room_id
 FROM agent_local_runs run
@@ -962,6 +986,125 @@ WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY run.created_at DESC, run.run_id DESC
 LIMIT 1;
 
+-- name: ListMetaContextKeysForRoutineCancel :many
+-- Returns every Meta execution context key that holds or may ingest a routine
+-- run's trigger message or local run, sorted ascending for deadlock-free locking.
+SELECT DISTINCT context_key
+FROM (
+    SELECT run.context_key
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+      AND sqlc.narg(run_session_id)::text IS NOT NULL
+      AND run.run_id = sqlc.narg(run_session_id)::text
+    UNION
+    SELECT inp.context_key
+    FROM agent_runtime_inputs inp
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = inp.context_key
+    WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+      AND sqlc.narg(message_id)::text IS NOT NULL
+      AND (
+        inp.source_message_id = sqlc.narg(message_id)::text
+        OR (
+          jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+          AND (inp.payload->'invocationMessageIds') ? sqlc.narg(message_id)::text
+        )
+      )
+    UNION
+    SELECT ctx.context_key
+    FROM messages msg
+    JOIN rooms r
+      ON r.id = msg.room_id
+     AND r.tenant_id = msg.tenant_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.tenant_id = msg.tenant_id
+     AND ctx.context_kind = 'meta'
+     AND ctx.terminal_reason IS NULL
+     AND ctx.room_id = coalesce(r.parent_room_id, r.id)
+    WHERE msg.tenant_id = sqlc.arg(tenant_id)::text
+      AND sqlc.narg(message_id)::text IS NOT NULL
+      AND msg.id = sqlc.narg(message_id)::text
+) candidates
+ORDER BY context_key ASC;
+
+-- name: LockAgentExecutionContextsForUpdate :many
+SELECT context_key, tenant_id, agent_actor_id, agent_management_id, coalesce(room_id, '')::text AS room_id
+FROM agent_execution_contexts
+WHERE context_key = ANY(sqlc.arg(context_keys)::text[])
+ORDER BY context_key ASC
+FOR UPDATE;
+
+-- name: ListRoutineMessageInputsInContext :many
+SELECT inp.input_id,
+       inp.status AS input_status,
+       coalesce(run.run_id, '')::text AS linked_run_id,
+       coalesce(run.status, '')::text AS linked_run_status
+FROM agent_runtime_inputs inp
+LEFT JOIN agent_local_run_inputs rel
+  ON rel.context_key = inp.context_key
+ AND rel.input_id = inp.input_id
+ AND rel.relation = 'initial'
+LEFT JOIN agent_local_runs run
+  ON run.run_id = rel.run_id
+ AND run.context_key = rel.context_key
+WHERE inp.context_key = sqlc.arg(context_key)::text
+  AND (
+    inp.source_message_id = sqlc.arg(message_id)::text
+    OR (
+      jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+      AND (inp.payload->'invocationMessageIds') ? sqlc.arg(message_id)::text
+    )
+  )
+ORDER BY inp.input_sequence, inp.input_id;
+
+-- name: CancelRoutineQueuedLocalRun :execrows
+UPDATE agent_local_runs
+SET status = 'canceled',
+    terminal = sqlc.arg(terminal)::jsonb,
+    queue_ahead = NULL,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = sqlc.arg(run_id)::text
+  AND context_key = sqlc.arg(context_key)::text
+  AND status = 'queued';
+
+-- name: CancelRoutineQueuedRunInputs :execrows
+UPDATE agent_runtime_inputs
+SET local_run_id = NULL,
+    selection_result = '{"selected":"routine_cancel","effective":"canceled"}'::jsonb,
+    updated_at = clock_timestamp()
+WHERE context_key = sqlc.arg(context_key)::text
+  AND input_id IN (
+      SELECT input_id
+      FROM agent_local_run_inputs
+      WHERE run_id = sqlc.arg(run_id)::text
+        AND context_key = sqlc.arg(context_key)::text
+  );
+
+-- name: CancelRoutineMessageForRoomAgents :execrows
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+SELECT message.tenant_id, message.room_id, membership.actor_id, message.id
+FROM messages message
+JOIN active_room_members membership
+  ON membership.room_id = coalesce((SELECT parent_room_id FROM rooms WHERE id = message.room_id), message.room_id)
+JOIN actors agent
+  ON agent.id = membership.actor_id
+ AND agent.tenant_id = message.tenant_id
+ AND agent.kind = 'agent'
+WHERE message.id = sqlc.arg(message_id)::text
+  AND message.tenant_id = sqlc.arg(tenant_id)::text
+ON CONFLICT DO NOTHING;
+
+-- name: RoutineRunMessageExists :one
+SELECT EXISTS (
+    SELECT 1
+    FROM messages
+    WHERE id = sqlc.arg(message_id)::text
+      AND tenant_id = sqlc.arg(tenant_id)::text
+)::boolean;
+
 -- name: ListActiveAutomationsForWorkItems :many
 SELECT rr.id, rr.work_item_id, rr.room_id, rr.name, rr.cadence_kind,
        rr.enabled, rr.next_run_at, rr.last_fire_status
@@ -970,7 +1113,12 @@ JOIN rooms room
   ON room.id = rr.room_id
  AND room.tenant_id = rr.tenant_id
  AND room.deleted_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(rr.room_id)
+ AND membership.tenant_id = rr.tenant_id
+ AND membership.actor_id = sqlc.arg(viewer_actor_id)::text
 WHERE rr.tenant_id = sqlc.arg(tenant_id)::text
   AND rr.enabled = true
   AND rr.work_item_id = ANY(sqlc.arg(work_item_ids)::text[])
+  AND room_actor_participating(rr.room_id, sqlc.arg(viewer_actor_id)::text)
 ORDER BY rr.created_at DESC, rr.id DESC;

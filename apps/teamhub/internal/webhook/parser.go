@@ -102,7 +102,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	}
 
 	headerLines := []string{
-		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
+		"Webhook: " + sanitizeLine(RedactAgentText(endpoint.Name, endpoint.ID), MaxNameRunes),
 		"Adapter: github",
 	}
 	untrustedLines := []string{
@@ -171,11 +171,11 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	if rawBodyText != "" {
 		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeUntrusted(rawBodyText, maxExcerptRunes))
 	}
-	effectiveSummaryMap := summaryMap
+	effectiveSummaryMap := RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID)
 	if isWorkflowRun {
-		effectiveSummaryMap = escapeBracketTokensInMap(summaryMap)
+		effectiveSummaryMap = escapeBracketTokensInMap(effectiveSummaryMap)
 	}
-	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, effectiveSummaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), effectiveSummaryMap)
 
 	headSHA := sanitizeLine(firstNonEmptyString(
 		stringAt(doc, "pull_request.head.sha"),
@@ -265,7 +265,7 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	actor := classifyLinearWebhookActor(doc)
 
 	headerLines := []string{
-		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
+		"Webhook: " + sanitizeLine(RedactAgentText(endpoint.Name, endpoint.ID), MaxNameRunes),
 		"Adapter: linear",
 	}
 	untrustedLines := []string{
@@ -286,7 +286,7 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	if body := firstNonEmptyString(stringAt(doc, "data.body"), stringAt(doc, "data.description")); body != "" {
 		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
 	}
-	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
@@ -358,7 +358,7 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte,
 	providerDelivery = sanitizeLine(providerDelivery, maxDeliveryIDRunes)
 
 	headerLines := []string{
-		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
+		"Webhook: " + sanitizeLine(RedactAgentText(endpoint.Name, endpoint.ID), MaxNameRunes),
 		"Adapter: " + sanitizeLine(string(endpoint.Adapter), 32),
 	}
 	untrustedLines := []string{
@@ -370,7 +370,7 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte,
 	if subjectOverride != "" {
 		untrustedLines = append(untrustedLines, "Subject: "+sanitizeLine(subjectOverride, 256))
 	}
-	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 	actor := &proactive.EventActor{
 		Kind:        proactive.EventActorAutomated,
 		DisplayName: string(endpoint.Adapter) + " webhook",
@@ -447,6 +447,17 @@ func formatFencedWebhookSummary(headerLines, untrustedLines []string, summaryMap
 		return headerText + openTag + innerText + truncatedClose
 	}
 	return headerText + openTag + innerText + closeSuffix
+}
+
+func redactUntrustedLines(lines []string, realHookID string) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = RedactSensitiveToken(line, realHookID)
+	}
+	return out
 }
 
 func extractGitHubRepo(doc map[string]any) (string, string) {

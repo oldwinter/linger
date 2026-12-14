@@ -100,8 +100,26 @@ func onceWaitEventKinds(event OnceWaitEvent) []string {
 	return out
 }
 
+func extractAllowedWorkflowConclusions(allowed []string) map[string]struct{} {
+	var conclusions map[string]struct{}
+	for _, entry := range allowed {
+		norm := strings.ToLower(strings.TrimSpace(entry))
+		if !strings.HasPrefix(norm, "workflow_finished:") {
+			continue
+		}
+		if c := NormalizeWorkflowConclusion(strings.TrimPrefix(norm, "workflow_finished:")); c != "" {
+			if conclusions == nil {
+				conclusions = make(map[string]struct{}, 2)
+			}
+			conclusions[c] = struct{}{}
+		}
+	}
+	return conclusions
+}
+
 func matchesOnceWaitCandidate(allowed []string, instruction string, event OnceWaitEvent) bool {
 	kinds := onceWaitEventKinds(event)
+	requiredConclusions := extractAllowedWorkflowConclusions(allowed)
 	if len(allowed) > 0 {
 		matchedKind := false
 		for _, kind := range kinds {
@@ -114,11 +132,19 @@ func matchesOnceWaitCandidate(allowed []string, instruction string, event OnceWa
 			return false
 		}
 	}
+	// If allowed contains any explicit workflow_finished:<conclusion> filter,
+	// enforce it as a strict AND predicate on workflow_finished events even if
+	// a legacy row also contains bare "workflow_finished".
+	if len(requiredConclusions) > 0 && matchesWaitEventKind(kinds, "workflow_finished") {
+		if _, ok := requiredConclusions[NormalizeWorkflowConclusion(event.Conclusion)]; !ok {
+			return false
+		}
+	}
 	// If the trusted Routine instruction explicitly declares a reserved
 	// [conclusion=<value>] filter for a workflow_finished wait, require the
 	// structured event.Conclusion to match (never inspect untrusted summary text).
 	if required := extractTrustedInstructionConclusion(instruction); required != "" {
-		if matchesWaitEventKind(kinds, "workflow_finished") || matchesWaitEventKind(allowed, "workflow_finished") {
+		if matchesWaitEventKind(kinds, "workflow_finished") || matchesWaitEventKind(allowed, "workflow_finished") || len(requiredConclusions) > 0 {
 			if NormalizeWorkflowConclusion(event.Conclusion) != required {
 				return false
 			}
@@ -256,6 +282,12 @@ func matchesWaitEventKind(allowed []string, eventKind string) bool {
 	if normalized == "" {
 		return false
 	}
+	requiredConclusions := extractAllowedWorkflowConclusions(allowed)
+	if len(requiredConclusions) > 0 && normalized == "workflow_finished" {
+		// Explicit workflow_finished:<conclusion> filters strictly narrow
+		// workflow_finished so bare "workflow_finished" cannot match via OR.
+		return false
+	}
 	for _, entry := range allowed {
 		if strings.ToLower(strings.TrimSpace(entry)) == normalized {
 			return true
@@ -327,38 +359,45 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	if source == "webhook" {
 		triggerKind = RunTriggerWebhook
 	}
-	payloadSummary := sanitizeOnceWaitPayloadSummary(event)
+	payloadSummary := projectOnceWaitTriggerPayloadSummary(event)
 	if status != "active" {
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:                finished,
+			TriggerKind:           triggerKind,
+			Status:                RunStatusSkippedInactive,
+			StartedAt:             now,
+			FinishedAt:            &now,
+			Summary:               "bound agent is inactive",
+			TriggerPayloadSummary: payloadSummary,
+		}); err != nil {
+			return OnceWaitTriggerResult{}, false, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return OnceWaitTriggerResult{}, false, err
 		}
 		return OnceWaitTriggerResult{}, false, nil
 	}
-	extra := formatOnceWaitEventContext(event, now)
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, finished, true, extra, true, event.WebhookEndpointID)
+	runRecord, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record:                finished,
+		TriggerKind:           triggerKind,
+		Status:                RunStatusRunning,
+		StartedAt:             now,
+		Summary:               fireDetail,
+		TriggerPayloadSummary: payloadSummary,
+	})
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, err
 	}
-	runStatus := RunStatusRunning
-	var finishedAt *time.Time
-	if !delivery.WokeAgent {
-		runStatus = RunStatusSucceeded
-		finishedAt = &now
+	extra := formatOnceWaitEventContext(event, now)
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, finished, true, extra, true, event.WebhookEndpointID, runRecord.ID)
+	if err != nil {
+		return OnceWaitTriggerResult{}, false, err
 	}
 	runSummary := fireDetail
 	if delivery.FallbackNote != "" {
 		runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 	}
-	if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
-		Record:                finished,
-		TriggerKind:           triggerKind,
-		Status:                runStatus,
-		StartedAt:             now,
-		FinishedAt:            finishedAt,
-		Summary:               runSummary,
-		TriggerPayloadSummary: payloadSummary,
-		MessageID:             delivery.MessageID,
-	}); err != nil {
+	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); err != nil {
 		return OnceWaitTriggerResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -370,20 +409,6 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		MessageID: delivery.MessageID,
 		RoomSeq:   delivery.RoomSeq,
 	}, true, nil
-}
-
-func sanitizeOnceWaitPayloadSummary(event OnceWaitEvent) string {
-	summary := strings.TrimSpace(fence.NeutralizeTags(event.Summary))
-	if NormalizeWorkflowConclusion(event.Conclusion) != "" || matchesWaitEventKind(onceWaitEventKinds(event), "workflow_finished") {
-		summary = EscapeBracketTokens(summary)
-		if c := NormalizeWorkflowConclusion(event.Conclusion); c != "" {
-			if summary != "" {
-				summary += " "
-			}
-			summary += "[conclusion=" + c + "]"
-		}
-	}
-	return truncateRunText(summary, maxRunPayloadSummaryRunes)
 }
 
 func sanitizeOnceWaitHeaderField(raw string) string {

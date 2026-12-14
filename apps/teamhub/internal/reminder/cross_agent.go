@@ -217,25 +217,6 @@ func prepareCrossAgentTargetDirectRoomWriteTx(
 	return direct, idempotency.Record{}, false, nil
 }
 
-func resolveCrossAgentTargetDirectRoomIDBestEffort(
-	ctx context.Context,
-	queries *store.Queries,
-	auth agentauth.Authorization,
-	targetAgentActorID string,
-) (string, bool) {
-	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
-	if err != nil {
-		return "", false
-	}
-	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
-		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
-	})
-	if err != nil || direct.DeletionStartedAt.Valid {
-		return "", false
-	}
-	return direct.ID, true
-}
-
 // CreateForTargetAgent provisions a Routine in the target specialist Agent's
 // Direct Room with the shared Sponsor, mentioning targetAgentActorID.
 //

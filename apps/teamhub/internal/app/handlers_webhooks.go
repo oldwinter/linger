@@ -865,11 +865,15 @@ func (a *App) agentWebhookEndpointModel(auth webhook.Authority, ep webhook.Endpo
 	if err != nil {
 		return teamhubapi.WebhookEndpoint{}, err
 	}
+	realHookID := ""
+	if ep.ID != "" && ep.ID != agentID {
+		realHookID = ep.ID
+	}
 	return teamhubapi.WebhookEndpoint{
 		Id:               agentID,
 		TenantId:         ep.TenantID,
 		OwnerActorId:     ep.OwnerActorID,
-		Name:             ep.Name,
+		Name:             webhook.RedactAgentText(ep.Name, realHookID),
 		IngestPath:       agentWebhookUIOnlyHint,
 		TargetRoomId:     ep.TargetRoomID,
 		TargetAgentId:    ep.TargetAgentID,
@@ -1043,9 +1047,9 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 		for _, failure := range item.FailedRules {
 			failedRules = append(failedRules, teamhubapi.AgentWebhookCheckRuleFailure{
 				RuleIndex: failure.RuleIndex,
-				Path:      failure.Path,
+				Path:      webhook.RedactAgentText(failure.Path, realHookID),
 				Op:        teamhubapi.WebhookWhereOp(failure.Op),
-				Reason:    failure.Reason,
+				Reason:    webhook.RedactAgentText(failure.Reason, realHookID),
 			})
 		}
 		preview := webhook.RedactSensitiveTokenInMap(webhook.RedactPreviewMap(item.PickedPreview), realHookID)
@@ -1068,18 +1072,18 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 			entry.ReceivedAt = &ts
 		}
 		if item.SubjectKey != "" {
-			subj := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...), realHookID)
+			subj := webhook.RedactAgentText(webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...), realHookID)
 			entry.SubjectKey = &subj
 		}
 		if item.Note != "" {
-			note := item.Note
+			note := webhook.RedactAgentText(item.Note, realHookID)
 			entry.Note = &note
 		}
 		items = append(items, entry)
 	}
 	return teamhubapi.AgentWebhookCheckResponse{
 		WebhookId:          agentHookID,
-		WebhookName:        result.Endpoint.Name,
+		WebhookName:        webhook.RedactAgentText(result.Endpoint.Name, realHookID),
 		Adapter:            teamhubapi.WebhookAdapter(result.Endpoint.Adapter),
 		Enabled:            result.Endpoint.Enabled,
 		Mode:               teamhubapi.AgentWebhookCheckResponseMode(result.Mode),

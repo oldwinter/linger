@@ -412,9 +412,36 @@ export function createAutomationCommandDefinitions(
       if (conclusion !== undefined && source !== "github") {
         throw conflictingFlags(["--wait-source", "--wait-conclusion"]);
       }
-      const kinds = [...waitKinds];
+      const kinds: string[] = [];
+      for (const rawKind of waitKinds) {
+        const normalized = rawKind.trim().toLowerCase();
+        if (!normalized) continue;
+        if (conclusion !== undefined) {
+          if (normalized === "workflow_finished") {
+            // Fold bare workflow_finished into the conclusion-constrained kind
+            // instead of producing an OR pair that matches any conclusion.
+            continue;
+          }
+          if (
+            normalized.startsWith("workflow_finished:") &&
+            normalized !== `workflow_finished:${conclusion}`
+          ) {
+            throw invalidFlag(
+              "--wait-conclusion",
+              "invalid_value",
+              `conflicts with --wait-kind ${echo(rawKind)}; specify a matching workflow conclusion.`,
+            );
+          }
+        }
+        if (!kinds.includes(normalized)) {
+          kinds.push(normalized);
+        }
+      }
       if (conclusion !== undefined) {
-        kinds.push(`workflow_finished:${conclusion}`);
+        const scoped = `workflow_finished:${conclusion}`;
+        if (!kinds.includes(scoped)) {
+          kinds.push(scoped);
+        }
       } else if (waitRun !== undefined && kinds.length === 0) {
         kinds.push("workflow_finished");
       }

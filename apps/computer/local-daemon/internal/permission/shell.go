@@ -216,10 +216,14 @@ func RunAloneMessage(confirm string) string {
 }
 
 // teamhubCommand returns the longest allowed command path the words start
-// with, or nil. When the matched command has conditional judge_flags (such as
-// --precheck on automation/routine create/update), any matching argument token
-// returns nil so the invocation falls through to the permission reviewer.
+// with, or nil. Before any command prefix is allowed, any `--precheck` token
+// (either `--precheck` or `--precheck=...`, in any position) globally returns
+// nil so the invocation falls through to the permission reviewer; conditional
+// judge_flags on the matched command are also enforced.
 func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
+	if len(words) > 1 && teamhubArgsHavePrecheckFlag(words[1:]) {
+		return nil
+	}
 	if len(words) > 1 && isMutatingTeamHubHerdrCorePath(words[1:]) {
 		return nil
 	}
@@ -240,6 +244,16 @@ func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
 		return nil
 	}
 	return match
+}
+
+func teamhubArgsHavePrecheckFlag(args []string) bool {
+	for _, arg := range args {
+		lower := strings.ToLower(arg)
+		if lower == "--precheck" || strings.HasPrefix(lower, "--precheck=") {
+			return true
+		}
+	}
+	return false
 }
 
 func teamhubArgsHaveJudgedFlag(args, judgeFlags []string) bool {

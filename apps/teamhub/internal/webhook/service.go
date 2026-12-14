@@ -347,6 +347,13 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 			return Endpoint{}, err
 		}
 		ep.Filters = normalized
+	} else if input.FilterPatch != nil {
+		merged := MergeFilterPatch(ep.Filters, *input.FilterPatch)
+		normalized, err := NormalizeFilterConfig(merged)
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.Filters = normalized
 	}
 	if input.RateLimitPerHour != nil {
 		if *input.RateLimitPerHour < MinRateLimitPerHour || *input.RateLimitPerHour > MaxRateLimitPerHour {
@@ -607,18 +614,23 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 	}
 
 	missingProjected := indeterminateWherePaths(doc, safeHeaders, filters.Where)
-	if strings.TrimSpace(filters.Contains) != "" && !MatchContains(nil, doc, filters.Contains) {
-		// Stored payload_summary is bounded/projected, so absence of a contains
-		// substring in the summary cannot prove absence in the raw inbound body.
+	if strings.TrimSpace(filters.Contains) != "" {
+		// Historical webhook deliveries only retain a re-encoded, bounded
+		// payload_summary rather than the raw HTTP body bytes (whitespace, key
+		// order, and escaping are lost), so contains cannot be deterministically
+		// proven or disproven during delivery replay; only sample payload checks
+		// with raw body bytes produce deterministic contains results.
 		missingProjected = append(missingProjected, "$body(contains)")
 	}
 	if len(missingProjected) > 0 {
 		indeterminateSet := make(map[string]struct{}, len(missingProjected))
+		safeMissing := make([]string, 0, len(missingProjected))
 		for _, p := range missingProjected {
 			indeterminateSet[p] = struct{}{}
 			if p == "$body(contains)" {
 				indeterminateSet["$body"] = struct{}{}
 			}
+			safeMissing = append(safeMissing, RedactAgentText(p, ep.ID))
 		}
 		determinateFailures := make([]WhereRuleFailure, 0, len(failures))
 		for _, f := range failures {
@@ -635,7 +647,7 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 			FailedRules:    determinateFailures,
 			SubjectKey:     subject,
 			PickedPreview:  preview,
-			Note:           truncateCheckNote("indeterminate: stored payload_summary is a bounded summary and cannot deterministically evaluate filter(s): " + strings.Join(missingProjected, ", ")),
+			Note:           truncateCheckNote("indeterminate: stored payload_summary is a bounded summary and cannot deterministically evaluate filter(s): " + strings.Join(safeMissing, ", ")),
 		}
 	}
 
@@ -661,6 +673,25 @@ func isPreParseRejectedDelivery(delivery Delivery) bool {
 	default:
 		return false
 	}
+}
+
+// MergeFilterPatch applies only the non-nil fields in patch on top of base,
+// preserving existing where/pick/subject_from/contains settings for omitted fields.
+func MergeFilterPatch(base FilterConfig, patch FilterPatch) FilterConfig {
+	merged := base
+	if patch.Where != nil {
+		merged.Where = append([]WhereRule(nil), (*patch.Where)...)
+	}
+	if patch.Contains != nil {
+		merged.Contains = *patch.Contains
+	}
+	if patch.Pick != nil {
+		merged.Pick = append([]string(nil), (*patch.Pick)...)
+	}
+	if patch.SubjectFrom != nil {
+		merged.SubjectFrom = *patch.SubjectFrom
+	}
+	return merged
 }
 
 func truncateCheckNote(note string) string {

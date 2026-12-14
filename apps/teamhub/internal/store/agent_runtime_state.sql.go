@@ -381,6 +381,27 @@ func (q *Queries) ClaimAgentLocalRun(ctx context.Context, arg ClaimAgentLocalRun
 	return i, err
 }
 
+const claimAgentLocalRunCancellation = `-- name: ClaimAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
+WHERE context_key=$1::text
+  AND run_id=$2::text
+  AND status='running'
+  AND NOT cancellation_requested
+`
+
+type ClaimAgentLocalRunCancellationParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) ClaimAgentLocalRunCancellation(ctx context.Context, arg ClaimAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const completeAgentRuntimeSteerInput = `-- name: CompleteAgentRuntimeSteerInput :execrows
 UPDATE agent_runtime_inputs
 SET status='handled',selection_result=$1::jsonb,
@@ -5544,7 +5565,7 @@ func (q *Queries) ReplaceAgentServiceEpoch(ctx context.Context) error {
 	return err
 }
 
-const requestAgentLocalRunCancellation = `-- name: RequestAgentLocalRunCancellation :exec
+const requestAgentLocalRunCancellation = `-- name: RequestAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
 WHERE context_key=$1::text AND run_id=$2::text AND status='running'
 `
@@ -5554,9 +5575,12 @@ type RequestAgentLocalRunCancellationParams struct {
 	RunID      string `json:"run_id"`
 }
 
-func (q *Queries) RequestAgentLocalRunCancellation(ctx context.Context, arg RequestAgentLocalRunCancellationParams) error {
-	_, err := q.db.Exec(ctx, requestAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
-	return err
+func (q *Queries) RequestAgentLocalRunCancellation(ctx context.Context, arg RequestAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, requestAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const requeueAgentLocalRun = `-- name: RequeueAgentLocalRun :execrows
@@ -5580,6 +5604,27 @@ type RequeueAgentLocalRunParams struct {
 
 func (q *Queries) RequeueAgentLocalRun(ctx context.Context, arg RequeueAgentLocalRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, requeueAgentLocalRun, arg.RunID, arg.ContextKey, arg.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetAgentLocalRunCancellation = `-- name: ResetAgentLocalRunCancellation :execrows
+UPDATE agent_local_runs SET cancellation_requested=false,updated_at=clock_timestamp()
+WHERE context_key=$1::text
+  AND run_id=$2::text
+  AND status='running'
+  AND cancellation_requested
+`
+
+type ResetAgentLocalRunCancellationParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) ResetAgentLocalRunCancellation(ctx context.Context, arg ResetAgentLocalRunCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resetAgentLocalRunCancellation, arg.ContextKey, arg.RunID)
 	if err != nil {
 		return 0, err
 	}

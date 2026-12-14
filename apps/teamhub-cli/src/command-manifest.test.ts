@@ -426,4 +426,38 @@ describe("command manifest", () => {
       }
     }
   });
+
+  it("globally escalates --precheck on every automation, routine, memory, and look-around command before prefix allow", () => {
+    const guardedPaths: readonly (readonly string[])[] = [
+      ["automation", "cancel-run"],
+      ["automation", "runs"],
+      ["automation", "pause"],
+      ["routine", "runs"],
+      ["routine", "cancel-run"],
+      ["memory", "tidy"],
+      ["agent", "look-around", "set"],
+      ["agent", "look-around", "run"],
+    ];
+
+    for (const parts of guardedPaths) {
+      const entry = find(...parts);
+      expect(entry?.approval, parts.join(" ")).toBe("allow");
+      expect(entry?.judge_flags, parts.join(" ")).toContain("--precheck");
+
+      const def = commandDefinitions.find(
+        (item) => item.command.join(" ") === parts.join(" "),
+      )!;
+      for (const args of [
+        ["--precheck=sample"],
+        ["--precheck", "id"],
+        ["routine_1", "--PRECHECK=sample"],
+        ["routine_1", "--", "--precheck=sample"],
+      ]) {
+        expect(
+          resolveCommandApprovalForArgs(def, args),
+          `${parts.join(" ")} ${args.join(" ")}`,
+        ).toBe("judge");
+      }
+    }
+  });
 });

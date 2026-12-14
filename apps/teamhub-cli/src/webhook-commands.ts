@@ -705,6 +705,9 @@ const webhookUpdate: CommandDefinition = {
       10000,
     );
     const clearContains = option(args, "--no-contains") !== undefined;
+    const jsonFilterProvided =
+      option(args, "--filters") !== undefined ||
+      option(args, "--filters-file") !== undefined;
     const filters = await parseFilters(args, reader);
     const input: Json = {
       webhook_id: webhookId,
@@ -717,9 +720,14 @@ const webhookUpdate: CommandDefinition = {
         : optional("target_agent_id", targetAgent)),
       ...optional("rate_limit_per_hour", rateLimit),
       ...(on !== off ? { enabled: on } : {}),
-      ...optional("filters", filters),
-      ...(clearContains && filters === undefined
-        ? { __clear_contains: true }
+      ...(jsonFilterProvided && filters !== undefined ? { filters } : {}),
+      ...(!jsonFilterProvided && (filters !== undefined || clearContains)
+        ? {
+            __filter_patch: {
+              ...(filters ?? {}),
+              ...(clearContains ? { __clear_contains: true } : {}),
+            },
+          }
         : {}),
     };
     if (Object.keys(input).length === 1) {
@@ -731,19 +739,36 @@ const webhookUpdate: CommandDefinition = {
     return { input };
   },
   prepare: async (input, context) => {
-    if (input.__clear_contains !== true) return input;
-    const { __clear_contains: _ignored, ...rest } = input;
+    if (
+      !input.__filter_patch ||
+      typeof input.__filter_patch !== "object" ||
+      Array.isArray(input.__filter_patch)
+    ) {
+      return input;
+    }
+    const { __filter_patch: rawPatch, ...rest } = input;
+    const patch = rawPatch as Json;
     const existing = await teamHubData(
       context.client.api.POST("/api/agent/v1/webhooks/get", {
         body: { webhook_id: String(rest.webhook_id) } as never,
       }),
     );
-    const existingFilters =
+    const mergedFilters: Json =
       existing.filters && typeof existing.filters === "object"
         ? { ...(existing.filters as Json) }
         : {};
-    delete existingFilters.contains;
-    return { ...rest, filters: existingFilters };
+    if (Object.hasOwn(patch, "where")) mergedFilters.where = patch.where;
+    if (Object.hasOwn(patch, "pick")) mergedFilters.pick = patch.pick;
+    if (Object.hasOwn(patch, "subject_from")) {
+      mergedFilters.subject_from = patch.subject_from;
+    }
+    if (Object.hasOwn(patch, "contains")) {
+      mergedFilters.contains = patch.contains;
+    }
+    if (patch.__clear_contains === true) {
+      delete mergedFilters.contains;
+    }
+    return { ...rest, filters: mergedFilters };
   },
   execute: async (input, context) =>
     await teamHubData(

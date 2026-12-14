@@ -37,6 +37,9 @@ var (
 	secretOpenAIKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`)
 	secretStripeKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`)
 	secretPEMPrivatePattern   = regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`)
+	secretWebhookIDPattern    = regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`)
+	secretIngestPathPattern   = regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`)
+	secretWebhookSecPattern   = regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`)
 )
 
 // NormalizeFilterConfig validates and canonicalizes a webhook endpoint's
@@ -714,6 +717,31 @@ func RedactSensitiveToken(value, secretToken string) string {
 		return RedactedPreviewValue
 	}
 	return value
+}
+
+// RedactAgentText redacts any secret material, ingest path, webhook signing
+// secret, or real webhook endpoint ID from arbitrary Agent-visible string
+// fields (such as webhook check notes, failed rule paths, and endpoint names).
+func RedactAgentText(value string, extraSecretTokens ...string) string {
+	if value == "" {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(value, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	for _, token := range extraSecretTokens {
+		if tok := strings.TrimSpace(token); tok != "" {
+			if strings.Contains(strings.ToLower(cleaned), strings.ToLower(tok)) {
+				return RedactedPreviewValue
+			}
+		}
+	}
+	if containsSecretMaterial(cleaned) ||
+		secretWebhookIDPattern.MatchString(cleaned) ||
+		secretIngestPathPattern.MatchString(cleaned) ||
+		secretWebhookSecPattern.MatchString(cleaned) {
+		return RedactedPreviewValue
+	}
+	return cleaned
 }
 
 // RedactSensitiveTokenInMap recursively replaces any string value inside m

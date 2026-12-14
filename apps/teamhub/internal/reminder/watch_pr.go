@@ -506,24 +506,44 @@ func (s *Service) fireWatchPRByEvent(
 	if !ok {
 		return OnceWaitTriggerResult{}, false, false, nil
 	}
+	// First-class work_item_id FK on room_reminders is the single source of truth.
+	if record.WorkItemID.Valid {
+		state.WorkItemID = record.WorkItemID.String
+	} else {
+		state.WorkItemID = ""
+	}
 	status, err := templateAgentStatus(ctx, queries, record)
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, false, err
 	}
 	now := s.currentTime()
 	if status != "active" {
-		if _, err := queries.UpdateWatchPRReminderOnEvent(ctx, store.UpdateWatchPRReminderOnEventParams{
+		updatedInactive, err := queries.UpdateWatchPRReminderOnEvent(ctx, store.UpdateWatchPRReminderOnEventParams{
 			Instruction:    record.Instruction,
 			Enabled:        false,
-			LastFireStatus: "skipped_inactive",
+			LastFireStatus: RunStatusSkippedInactive,
 			LastFireAt:     requiredTimestamptz(now),
 			LastFireDetail: "",
 			ID:             record.ID,
 			TenantID:       event.TenantID,
 			WaitEventKey:   prSubject,
 			OwnerActorID:   event.OwnerActorID,
-		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return OnceWaitTriggerResult{}, false, false, err
+		}
+		if err == nil {
+			if _, runErr := recordRoutineRunTx(ctx, queries, routineRunInsert{
+				Record:                updatedInactive,
+				TriggerKind:           RunTriggerWatchPR,
+				Status:                RunStatusSkippedInactive,
+				StartedAt:             now,
+				FinishedAt:            &now,
+				Summary:               "bound agent is inactive",
+				TriggerPayloadSummary: projectWatchPRTriggerPayloadSummary(watchEv, WatchPRTransition{NextState: state}),
+			}); runErr != nil {
+				return OnceWaitTriggerResult{}, false, false, runErr
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return OnceWaitTriggerResult{}, false, false, err
@@ -581,37 +601,42 @@ func (s *Service) fireWatchPRByEvent(
 		seq       int64
 		messageID string
 	)
-	runStatus := RunStatusSkippedClosed
-	finishedAt := &now
 	runSummary := formatFireDetail(transition.Reason)
+	payloadSummary := projectWatchPRTriggerPayloadSummary(watchEv, transition)
 	if transition.WakeAgent {
+		runRecord, runErr := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:                updated,
+			TriggerKind:           RunTriggerWatchPR,
+			Status:                RunStatusRunning,
+			StartedAt:             now,
+			Summary:               runSummary,
+			TriggerPayloadSummary: payloadSummary,
+		})
+		if runErr != nil {
+			return OnceWaitTriggerResult{}, false, false, runErr
+		}
 		extra := FormatWatchPRWakeContext(watchEv, transition, now)
-		delivery, delErr := deliverReminderDetailed(ctx, tx, queries, updated, true, extra, true, watchEv.WebhookEndpoint)
+		delivery, delErr := deliverReminderDetailed(ctx, tx, queries, updated, true, extra, true, watchEv.WebhookEndpoint, runRecord.ID)
 		if delErr != nil {
 			return OnceWaitTriggerResult{}, false, false, delErr
 		}
 		seq = delivery.RoomSeq
 		messageID = delivery.MessageID
-		if delivery.WokeAgent {
-			runStatus = RunStatusRunning
-			finishedAt = nil
-		} else {
-			runStatus = RunStatusSucceeded
-		}
 		if delivery.FallbackNote != "" {
 			runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 		}
-	}
-	if transition.WakeAgent || !transition.KeepWatching {
+		if finErr := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); finErr != nil {
+			return OnceWaitTriggerResult{}, false, false, finErr
+		}
+	} else if !transition.KeepWatching {
 		if _, runErr := recordRoutineRunTx(ctx, queries, routineRunInsert{
 			Record:                updated,
 			TriggerKind:           RunTriggerWatchPR,
-			Status:                runStatus,
+			Status:                RunStatusSkippedClosed,
 			StartedAt:             now,
-			FinishedAt:            finishedAt,
+			FinishedAt:            &now,
 			Summary:               runSummary,
-			TriggerPayloadSummary: truncateRunText(watchEv.Summary, maxRunPayloadSummaryRunes),
-			MessageID:             messageID,
+			TriggerPayloadSummary: payloadSummary,
 		}); runErr != nil {
 			return OnceWaitTriggerResult{}, false, false, runErr
 		}

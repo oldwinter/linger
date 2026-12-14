@@ -9,21 +9,15 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-)
-
-const (
-	maxRunSummaryRunes        = 1000
-	maxRunErrorRunes          = 1000
-	maxRunPayloadSummaryRunes = 1000
 )
 
 type routineRunInsert struct {
@@ -89,14 +83,6 @@ func validateRunsInRoomTx(ctx context.Context, queries *store.Queries, roomID, r
 	return nil
 }
 
-func truncateRunText(raw string, limit int) string {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\x00", "")
-	if utf8.RuneCountInString(cleaned) <= limit {
-		return cleaned
-	}
-	return string([]rune(cleaned)[:limit])
-}
-
 func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineRunInsert) (store.RoutineRun, error) {
 	startedAt := in.StartedAt.UTC()
 	if startedAt.IsZero() {
@@ -113,10 +99,35 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 		FinishedAt:            optionalTimestamptz(in.FinishedAt),
 		Summary:               truncateRunText(in.Summary, maxRunSummaryRunes),
 		ErrorMessage:          truncateRunText(in.ErrorMessage, maxRunErrorRunes),
-		TriggerPayloadSummary: truncateRunText(in.TriggerPayloadSummary, maxRunPayloadSummaryRunes),
+		TriggerPayloadSummary: SanitizeTriggerPayloadSummary(in.TriggerPayloadSummary),
 		RunSessionID:          optionalNonEmptyText(in.RunSessionID),
 		MessageID:             optionalNonEmptyText(in.MessageID),
 	})
+}
+
+func finalizeRoutineRunDeliveryTx(
+	ctx context.Context,
+	queries *store.Queries,
+	run store.RoutineRun,
+	delivery deliveryResult,
+	now time.Time,
+	summary string,
+) error {
+	runStatus := RunStatusRunning
+	var finishedAt *time.Time
+	if !delivery.WokeAgent {
+		runStatus = RunStatusSucceeded
+		finishedAt = &now
+	}
+	_, err := queries.FinalizeRoutineRunDelivery(ctx, store.FinalizeRoutineRunDeliveryParams{
+		Status:     runStatus,
+		FinishedAt: optionalTimestamptz(finishedAt),
+		Summary:    truncateRunText(summary, maxRunSummaryRunes),
+		MessageID:  optionalNonEmptyText(delivery.MessageID),
+		ID:         run.ID,
+		TenantID:   run.TenantID,
+	})
+	return err
 }
 
 // ListRuns returns a cursor-paginated history of executions for one Routine
@@ -229,11 +240,23 @@ func (s *Service) listRoutineRuns(
 	return page, nil
 }
 
+type cancelRunAuthFn func(ctx context.Context, tx pgx.Tx, queries *store.Queries, replayKey idempotency.Key, requestHash []byte) (Authority, idempotency.Record, bool, error)
+
+type cancelRunPhase1Outcome struct {
+	done               bool
+	result             CancelRunResult
+	needExternalCancel bool
+	cancelReq          RunCancelRequest
+	authority          Authority
+	routineID          string
+	runID              string
+}
+
 // CancelRun cancels a currently running execution of routineID within the
-// caller's authorized Room boundary. When an underlying Agent Local Run is
-// active, TeamHub requests live cancellation outside the database transaction
-// before committing the canceled state and never fakes success if the run has
-// already finished or live cancellation failed.
+// caller's authorized Room boundary. Authorization, mutability checks (such as
+// archived Rooms), idempotency reservation, and atomic cancel-intent claiming
+// all commit inside Phase 1 before any external RunCanceler call executes
+// outside DB locks; Phase 2 then reconciles against the true DB terminal state.
 func (s *Service) CancelRun(
 	ctx context.Context,
 	caller Caller,
@@ -245,68 +268,29 @@ func (s *Service) CancelRun(
 	if routineID == "" || runID == "" {
 		return CancelRunResult{}, ErrInvalid
 	}
-	// Pre-flight live cancellation outside any DB lock when an active Local Run
-	// exists and a RunCanceler hook is configured.
-	preCancelOutcome, err := s.preCancelLiveRunForCaller(ctx, caller, routineID, runID)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	queries := store.New(tx)
-
 	replayKey := caller.replayKey("cancelRoutineRun:"+routineID+":"+runID, key)
-	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
-		return CancelRunResult{}, err
-	}
-	stored, replayed, err := idempotency.Lookup(ctx, tx, replayKey, requestHash)
-	if errors.Is(err, idempotency.ErrConflict) {
-		return CancelRunResult{}, ErrIdempotencyConflict
-	}
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	roomID, err := caller.routineRoom(ctx, queries, routineID)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	authority, err := caller.authorize(ctx, tx, queries, roomID)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	if replayed {
-		return cancelRunReplayOf(stored, tx.Commit(ctx))
-	}
-	current, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{
-		ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
-	})
-	if err != nil {
-		return CancelRunResult{}, notFound(err)
-	}
-	result, commitErr, applyErr := s.applyCancelRunTx(ctx, queries, authority, current, runID, preCancelOutcome)
-	if commitErr {
-		if cerr := tx.Commit(ctx); cerr != nil {
-			return CancelRunResult{}, cerr
+	authFn := func(ctx context.Context, tx pgx.Tx, queries *store.Queries, rKey idempotency.Key, reqHash []byte) (Authority, idempotency.Record, bool, error) {
+		if err := idempotency.Lock(ctx, tx, rKey); err != nil {
+			return Authority{}, idempotency.Record{}, false, err
 		}
-		return CancelRunResult{}, applyErr
+		stored, replayed, err := idempotency.Lookup(ctx, tx, rKey, reqHash)
+		if errors.Is(err, idempotency.ErrConflict) {
+			return Authority{}, idempotency.Record{}, false, ErrIdempotencyConflict
+		}
+		if err != nil {
+			return Authority{}, idempotency.Record{}, false, err
+		}
+		roomID, err := caller.routineRoom(ctx, queries, routineID)
+		if err != nil {
+			return Authority{}, idempotency.Record{}, false, err
+		}
+		authority, err := caller.authorize(ctx, tx, queries, roomID)
+		if err != nil {
+			return Authority{}, idempotency.Record{}, false, err
+		}
+		return authority, stored, replayed, nil
 	}
-	if applyErr != nil {
-		return CancelRunResult{}, applyErr
-	}
-	body, err := json.Marshal(result.Run)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	if err := idempotency.Save(ctx, tx, replayKey, requestHash, idempotency.Record{
-		ResourceID: result.Run.ID, Status: result.Status, Body: body,
-	}); err != nil {
-		return CancelRunResult{}, err
-	}
-	return result, tx.Commit(ctx)
+	return s.cancelRunTwoPhase(ctx, authFn, routineID, runID, replayKey, requestHash)
 }
 
 // CancelRunForTargetAgent cancels a currently running execution of routineID
@@ -326,259 +310,609 @@ func (s *Service) CancelRunForTargetAgent(
 	if routineID == "" || runID == "" {
 		return CancelRunResult{}, ErrInvalid
 	}
-	preCancelOutcome, err := s.preCancelLiveRunForTargetAgent(ctx, auth, resolvedTargetID, routineID, runID)
+	replayKey := idempotency.AgentKey(auth.AgentActorID, "cancelRoutineRun:target:"+resolvedTargetID+":"+routineID+":"+runID, key)
+	authFn := func(ctx context.Context, tx pgx.Tx, queries *store.Queries, rKey idempotency.Key, reqHash []byte) (Authority, idempotency.Record, bool, error) {
+		direct, stored, replayed, err := prepareCrossAgentTargetDirectRoomWriteTx(ctx, tx, queries, auth, resolvedTargetID, rKey, reqHash)
+		if err != nil {
+			return Authority{}, idempotency.Record{}, false, err
+		}
+		return Authority{
+			TenantID:  auth.TenantID,
+			RoomID:    direct.ID,
+			ActorID:   auth.AgentActorID,
+			Archived:  direct.ArchivedAt.Valid,
+			Principal: auth.Principal,
+		}, stored, replayed, nil
+	}
+	return s.cancelRunTwoPhase(ctx, authFn, routineID, runID, replayKey, requestHash)
+}
+
+func (s *Service) cancelRunTwoPhase(
+	ctx context.Context,
+	authFn cancelRunAuthFn,
+	routineID, runID string,
+	replayKey idempotency.Key,
+	requestHash []byte,
+) (CancelRunResult, error) {
+	phase1, err := s.cancelRunPhase1Tx(ctx, authFn, routineID, runID, replayKey, requestHash)
 	if err != nil {
 		return CancelRunResult{}, err
 	}
+	if phase1.done || !phase1.needExternalCancel {
+		return phase1.result, nil
+	}
 
+	canceler := s.getRunCanceler()
+	if canceler == nil {
+		return s.finalizeExternalCancelTx(ctx, phase1, replayKey, "")
+	}
+	outcome, cancelErr := canceler(ctx, phase1.cancelReq)
+	if cancelErr != nil {
+		s.abortExternalCancelClaim(ctx, phase1.cancelReq, replayKey)
+		return CancelRunResult{}, cancelErr
+	}
+	return s.finalizeExternalCancelTx(ctx, phase1, replayKey, outcome)
+}
+
+func (s *Service) cancelRunPhase1Tx(
+	ctx context.Context,
+	authFn cancelRunAuthFn,
+	routineID, runID string,
+	replayKey idempotency.Key,
+	requestHash []byte,
+) (cancelRunPhase1Outcome, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return CancelRunResult{}, err
+		return cancelRunPhase1Outcome{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 
-	replayKey := idempotency.AgentKey(auth.AgentActorID, "cancelRoutineRun:target:"+resolvedTargetID+":"+routineID+":"+runID, key)
-	direct, stored, replayed, err := prepareCrossAgentTargetDirectRoomWriteTx(ctx, tx, queries, auth, resolvedTargetID, replayKey, requestHash)
+	authority, stored, replayed, err := authFn(ctx, tx, queries, replayKey, requestHash)
 	if err != nil {
-		return CancelRunResult{}, err
+		return cancelRunPhase1Outcome{}, err
 	}
 	if replayed {
-		return cancelRunReplayOf(stored, tx.Commit(ctx))
+		if stored.Reserved {
+			return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run cancellation is already in progress", ErrConflict)
+		}
+		res, replayErr := cancelRunReplayOf(stored, authority.TenantID, tx.Commit(ctx))
+		return cancelRunPhase1Outcome{done: true, result: res}, replayErr
 	}
+
 	current, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{
-		ID: routineID, TenantID: auth.TenantID, RoomID: direct.ID,
+		ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 	})
 	if err != nil {
-		return CancelRunResult{}, notFound(err)
+		return cancelRunPhase1Outcome{}, notFound(err)
 	}
-	targetAuthority := Authority{
-		TenantID:  auth.TenantID,
-		RoomID:    direct.ID,
-		ActorID:   auth.AgentActorID,
-		Principal: auth.Principal,
-	}
-	result, commitErr, applyErr := s.applyCancelRunTx(ctx, queries, targetAuthority, current, runID, preCancelOutcome)
-	if commitErr {
-		if cerr := tx.Commit(ctx); cerr != nil {
-			return CancelRunResult{}, cerr
-		}
-		return CancelRunResult{}, applyErr
-	}
-	if applyErr != nil {
-		return CancelRunResult{}, applyErr
-	}
-	body, err := json.Marshal(result.Run)
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	if err := idempotency.Save(ctx, tx, replayKey, requestHash, idempotency.Record{
-		ResourceID: result.Run.ID, Status: result.Status, Body: body,
-	}); err != nil {
-		return CancelRunResult{}, err
-	}
-	return result, tx.Commit(ctx)
-}
-
-func (s *Service) preCancelLiveRunForCaller(ctx context.Context, caller Caller, routineID, runID string) (string, error) {
-	canceler := s.getRunCanceler()
-	if canceler == nil {
-		return "", nil
-	}
-	queries := store.New(s.pool)
-	roomID, roomErr := caller.routineRoom(ctx, queries, routineID)
-	if roomErr != nil {
-		// Let the authoritative write transaction report the exact error.
-		return "", nil //nolint:nilerr // pre-cancel lookup is best-effort; authoritative tx enforces permissions and not-found
-	}
-	var tenantID string
-	if caller.isAgent() {
-		if caller.agent.RoomID != roomID {
-			return "", nil
-		}
-		tenantID = caller.agent.TenantID
-	} else {
-		auth, authErr := s.HumanRoomAuthority(ctx, caller.accountID, roomID)
-		if authErr != nil {
-			return "", nil //nolint:nilerr // authoritative tx returns exact human room authority error
-		}
-		tenantID = auth.TenantID
-	}
-	return s.invokeLiveRunCancelerIfRunning(ctx, queries, canceler, tenantID, roomID, routineID, runID)
-}
-
-func (s *Service) preCancelLiveRunForTargetAgent(
-	ctx context.Context,
-	auth agentauth.Authorization,
-	targetAgentActorID, routineID, runID string,
-) (string, error) {
-	canceler := s.getRunCanceler()
-	if canceler == nil {
-		return "", nil
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	queries := store.New(tx)
-	directRoomID, ok := resolveCrossAgentTargetDirectRoomIDBestEffort(ctx, queries, auth, targetAgentActorID)
-	if !ok {
-		return "", nil
-	}
-	_ = tx.Rollback(ctx)
-	return s.invokeLiveRunCancelerIfRunning(ctx, store.New(s.pool), canceler, auth.TenantID, directRoomID, routineID, runID)
-}
-
-func (s *Service) invokeLiveRunCancelerIfRunning(
-	ctx context.Context,
-	queries *store.Queries,
-	canceler RunCanceler,
-	tenantID, roomID, routineID, runID string,
-) (string, error) {
-	run, runErr := queries.GetRoutineRun(ctx, store.GetRoutineRunParams{
-		ID: runID, RoutineID: routineID, TenantID: tenantID, RoomID: roomID,
-	})
-	if runErr != nil || run.Status != RunStatusRunning {
-		return "", nil //nolint:nilerr // authoritative tx reports exact not-found or non-running status error
-	}
-	localRun, err := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
-		TenantID:     tenantID,
-		RunSessionID: run.RunSessionID,
-		MessageID:    run.MessageID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if localRun.Status != "running" {
-		return "", nil
-	}
-	status, cancelErr := canceler(ctx, RunCancelRequest{
-		RunID:      localRun.RunID,
-		ContextKey: localRun.ContextKey,
-		AgentID:    localRun.AgentManagementID,
-		RoomID:     localRun.ContextRoomID,
-	})
-	if cancelErr != nil {
-		return "", cancelErr
-	}
-	return status, nil
-}
-
-// applyCancelRunTx validates and commits a RoutineRun cancellation inside the
-// caller's locked transaction. commitErr is true when the underlying local run
-// already finished and routine_runs was synchronized to its true terminal state
-// before returning ErrConflict.
-func (s *Service) applyCancelRunTx(
-	ctx context.Context,
-	queries *store.Queries,
-	authority Authority,
-	current store.RoomReminder,
-	runID string,
-	preCancelOutcome string,
-) (CancelRunResult, bool, error) {
 	if err := checkMutableRoutineForAuthorityTx(ctx, queries, authority, current); err != nil {
-		return CancelRunResult{}, false, err
+		return cancelRunPhase1Outcome{}, err
 	}
-	run, err := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
+
+	// Read routine_runs without locking it yet so we preserve the canonical lock
+	// order across the whole system:
+	//   proactive_pending_wakes -> agent_execution_contexts -> agent_local_runs -> routine_runs
+	run, err := queries.GetRoutineRun(ctx, store.GetRoutineRunParams{
 		ID: runID, RoutineID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 	})
 	if err != nil {
-		return CancelRunResult{}, false, notFound(err)
+		return cancelRunPhase1Outcome{}, notFound(err)
 	}
 	if run.Status != RunStatusRunning {
-		return CancelRunResult{}, false, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, run.Status)
+		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, run.Status)
 	}
-	now := s.currentTime()
-	summary := "canceled by operator"
-	cancelStatus := "canceled"
 
-	// 1. If the run was still waiting in the quiet-wake queue, remove the
-	// undelivered wake before any Agent session starts.
+	now := s.currentTime()
+
+	// 1. Quiet-wake queue path: lock Room wakes before deleting only this exact
+	// routine_run_id so sibling queued wakes of the same Routine stay intact.
 	if !run.MessageID.Valid || strings.TrimSpace(run.MessageID.String) == "" {
-		deleted, delErr := queries.DeleteUndeliveredWakesForRoutine(ctx, store.DeleteUndeliveredWakesForRoutineParams{
-			TenantID:  authority.TenantID,
-			RoomID:    authority.RoomID,
-			RoutineID: current.ID,
+		if err := queries.LockRoomPendingWakes(ctx, authority.RoomID); err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+		deleted, delErr := queries.DeleteUndeliveredWakeForRoutineRun(ctx, store.DeleteUndeliveredWakeForRoutineRunParams{
+			TenantID:     authority.TenantID,
+			RoomID:       authority.RoomID,
+			RoutineID:    current.ID,
+			RoutineRunID: run.ID,
 		})
 		if delErr != nil {
-			return CancelRunResult{}, false, delErr
+			return cancelRunPhase1Outcome{}, delErr
 		}
 		if deleted > 0 {
-			summary = "canceled before quiet-wake delivery"
+			res, settleErr := s.commitRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, run.ID, "", "canceled", "canceled before quiet-wake delivery", now, replayKey, requestHash, false)
+			return cancelRunPhase1Outcome{done: true, result: res}, settleErr
+		}
+		// Re-read in case quiet-wake delivery committed while we awaited the wake lock.
+		run, err = queries.GetRoutineRun(ctx, store.GetRoutineRunParams{
+			ID: runID, RoutineID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+		})
+		if err != nil {
+			return cancelRunPhase1Outcome{}, notFound(err)
+		}
+		if run.Status != RunStatusRunning {
+			return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, run.Status)
 		}
 	}
 
-	// 2. Check any associated Agent Local Run so we never fake cancellation of an
-	// already-settled run and always propagate cancellation to active/queued runs.
-	var runSessionID string
+	// 2. Lock every candidate Meta execution context in ascending context_key
+	// order BEFORE reading/mutating agent_local_runs or locking routine_runs.
+	contextKeys, err := queries.ListMetaContextKeysForRoutineCancel(ctx, store.ListMetaContextKeysForRoutineCancelParams{
+		TenantID:     authority.TenantID,
+		RunSessionID: run.RunSessionID,
+		MessageID:    run.MessageID,
+	})
+	if err != nil {
+		return cancelRunPhase1Outcome{}, err
+	}
+	var lockedContexts []store.LockAgentExecutionContextsForUpdateRow
+	if len(contextKeys) > 0 {
+		lockedContexts, err = queries.LockAgentExecutionContextsForUpdate(ctx, contextKeys)
+		if err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+	}
+
 	localRun, localErr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
 		TenantID:     authority.TenantID,
 		RunSessionID: run.RunSessionID,
 		MessageID:    run.MessageID,
 	})
 	if localErr != nil && !errors.Is(localErr, pgx.ErrNoRows) {
-		return CancelRunResult{}, false, localErr
+		return cancelRunPhase1Outcome{}, localErr
 	}
-	if localErr == nil {
-		runSessionID = localRun.RunID
-		switch localRun.Status {
-		case "succeeded", "failed":
-			// Never fake a cancel when the underlying Agent Local Run already completed.
-			if _, syncErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
-				Status:       localRun.Status,
-				FinishedAt:   requiredTimestamptz(now),
-				Summary:      "underlying run already finished as " + localRun.Status,
-				ErrorMessage: "",
-				ID:           run.ID,
-				RoutineID:    current.ID,
-				TenantID:     authority.TenantID,
-			}); syncErr != nil && !errors.Is(syncErr, pgx.ErrNoRows) {
-				return CancelRunResult{}, false, syncErr
+
+	// 3. No LocalRun materialized yet (e.g. direct message not yet ingested, or bare run).
+	if errors.Is(localErr, pgx.ErrNoRows) {
+		summary := "canceled by operator"
+		if run.MessageID.Valid && strings.TrimSpace(run.MessageID.String) != "" {
+			if err := withdrawPreLocalRunRoutineMessageTx(ctx, queries, authority.TenantID, run.MessageID.String, lockedContexts); err != nil {
+				return cancelRunPhase1Outcome{}, err
 			}
-			return CancelRunResult{}, true, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, localRun.Status)
-		case "canceled":
-			summary = "underlying run canceled"
-			cancelStatus = "canceled"
-		case "queued", "running":
-			if reqErr := queries.RequestAgentLocalRunCancellation(ctx, store.RequestAgentLocalRunCancellationParams{
-				ContextKey: localRun.ContextKey,
+			summary = "canceled before agent run started"
+		}
+		res, settleErr := s.commitRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, run.ID, "", "canceled", summary, now, replayKey, requestHash, false)
+		return cancelRunPhase1Outcome{done: true, result: res}, settleErr
+	}
+
+	// 4. LocalRun exists: decide strictly under the held Context lock.
+	switch localRun.Status {
+	case "succeeded", "failed":
+		if err := syncAlreadyFinishedRoutineRunTx(ctx, queries, authority, current.ID, run.ID, localRun.Status, localRun.Terminal, now); err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return cancelRunPhase1Outcome{}, cerr
+		}
+		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, localRun.Status)
+
+	case "canceled":
+		res, settleErr := s.commitRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, run.ID, localRun.RunID, "canceled", "underlying run canceled", now, replayKey, requestHash, false)
+		return cancelRunPhase1Outcome{done: true, result: res}, settleErr
+
+	case "queued":
+		if err := cancelQueuedLocalRunForRoutineTx(ctx, queries, authority.TenantID, run, localRun); err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+		res, settleErr := s.commitRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, run.ID, localRun.RunID, "canceled", "canceled while queued", now, replayKey, requestHash, false)
+		return cancelRunPhase1Outcome{done: true, result: res}, settleErr
+
+	case "running":
+		claimed, claimErr := queries.ClaimAgentLocalRunCancellation(ctx, store.ClaimAgentLocalRunCancellationParams{
+			ContextKey: localRun.ContextKey,
+			RunID:      localRun.RunID,
+		})
+		if claimErr != nil {
+			return cancelRunPhase1Outcome{}, claimErr
+		}
+		if claimed != 1 {
+			return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run cancellation is already in progress", ErrConflict)
+		}
+		lockedRun, lockErr := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
+			ID: run.ID, RoutineID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+		})
+		if lockErr != nil {
+			return cancelRunPhase1Outcome{}, notFound(lockErr)
+		}
+		if lockedRun.Status != RunStatusRunning {
+			return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, lockedRun.Status)
+		}
+		if s.getRunCanceler() == nil {
+			res, settleErr := s.finishLockedRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, lockedRun, localRun.RunID, "cancel_requested", "cancellation requested for active run", now, replayKey, requestHash, false)
+			return cancelRunPhase1Outcome{done: true, result: res}, settleErr
+		}
+		if err := idempotency.Reserve(ctx, tx, replayKey, requestHash, idempotency.Record{
+			ResourceID: lockedRun.ID,
+			Status:     http.StatusAccepted,
+		}); err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return cancelRunPhase1Outcome{}, err
+		}
+		return cancelRunPhase1Outcome{
+			needExternalCancel: true,
+			cancelReq: RunCancelRequest{
 				RunID:      localRun.RunID,
-			}); reqErr != nil {
-				return CancelRunResult{}, false, reqErr
+				ContextKey: localRun.ContextKey,
+				AgentID:    localRun.AgentManagementID,
+				RoomID:     localRun.ContextRoomID,
+			},
+			authority: authority,
+			routineID: current.ID,
+			runID:     lockedRun.ID,
+		}, nil
+	default:
+		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: unexpected local run status %s", ErrConflict, localRun.Status)
+	}
+}
+
+func withdrawPreLocalRunRoutineMessageTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, messageID string,
+	lockedContexts []store.LockAgentExecutionContextsForUpdateRow,
+) error {
+	var withdrawn int64
+	for _, ctxRow := range lockedContexts {
+		inputs, err := queries.ListRoutineMessageInputsInContext(ctx, store.ListRoutineMessageInputsInContextParams{
+			ContextKey: ctxRow.ContextKey,
+			MessageID:  messageID,
+		})
+		if err != nil {
+			return err
+		}
+		contextChanged := false
+		for _, inp := range inputs {
+			if inp.InputStatus == "steering" || inp.LinkedRunStatus == "running" {
+				return fmt.Errorf("%w: routine message is already executing", ErrConflict)
 			}
-			if preCancelOutcome != "" {
-				cancelStatus = preCancelOutcome
-				summary = "canceled (runtime " + preCancelOutcome + ")"
-			} else {
-				cancelStatus = "cancel_requested"
-				summary = "cancellation requested for active run"
+			if inp.InputStatus == "handled" {
+				changed, err := queries.MarkQueuedInboxInputCanceled(ctx, store.MarkQueuedInboxInputCanceledParams{
+					ContextKey: ctxRow.ContextKey,
+					InputID:    inp.InputID,
+				})
+				if err != nil {
+					return err
+				}
+				if changed > 0 {
+					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
+						ContextKey: ctxRow.ContextKey,
+						InputID:    inp.InputID,
+					}); err != nil {
+						return err
+					}
+					withdrawn += changed
+					contextChanged = true
+				}
+			}
+		}
+		if contextChanged {
+			if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, ctxRow.ContextKey); err != nil {
+				return err
 			}
 		}
 	}
+	canceledAgents, err := queries.CancelRoutineMessageForRoomAgents(ctx, store.CancelRoutineMessageForRoomAgentsParams{
+		MessageID: messageID,
+		TenantID:  tenantID,
+	})
+	if err != nil {
+		return err
+	}
+	if canceledAgents == 0 && withdrawn == 0 {
+		exists, err := queries.RoutineRunMessageExists(ctx, store.RoutineRunMessageExistsParams{
+			MessageID: messageID,
+			TenantID:  tenantID,
+		})
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: routine trigger message is no longer pending", ErrConflict)
+		}
+	}
+	return nil
+}
 
+func cancelQueuedLocalRunForRoutineTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	run store.RoutineRun,
+	localRun store.GetRoutineRunActiveLocalRunRow,
+) error {
+	queuedTerminal := []byte(`{"type":"canceled","reason":"routine_run_canceled"}`)
+	var (
+		withdrawnInputs int64
+		terminatedRuns  int64
+	)
+	if run.MessageID.Valid && strings.TrimSpace(run.MessageID.String) != "" {
+		messageID := strings.TrimSpace(run.MessageID.String)
+		inputs, err := queries.ListRoutineMessageInputsInContext(ctx, store.ListRoutineMessageInputsInContextParams{
+			ContextKey: localRun.ContextKey,
+			MessageID:  messageID,
+		})
+		if err != nil {
+			return err
+		}
+		for _, inp := range inputs {
+			if inp.InputStatus == "steering" || inp.LinkedRunStatus == "running" {
+				return fmt.Errorf("%w: routine run already transitioned to running", ErrConflict)
+			}
+			if inp.InputStatus == "handled" && (inp.LinkedRunID == "" || inp.LinkedRunStatus == "queued") {
+				changed, err := queries.MarkQueuedInboxInputCanceled(ctx, store.MarkQueuedInboxInputCanceledParams{
+					ContextKey: localRun.ContextKey,
+					InputID:    inp.InputID,
+				})
+				if err != nil {
+					return err
+				}
+				if changed > 0 {
+					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
+						ContextKey: localRun.ContextKey,
+						InputID:    inp.InputID,
+					}); err != nil {
+						return err
+					}
+					withdrawnInputs += changed
+				}
+			}
+		}
+		if _, err := queries.CancelRoutineMessageForRoomAgents(ctx, store.CancelRoutineMessageForRoomAgentsParams{
+			MessageID: messageID,
+			TenantID:  tenantID,
+		}); err != nil {
+			return err
+		}
+		remaining, err := queries.CountAgentLocalRunInputs(ctx, localRun.RunID)
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			rows, err := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
+				Terminal:   queuedTerminal,
+				RunID:      localRun.RunID,
+				ContextKey: localRun.ContextKey,
+			})
+			if err != nil {
+				return err
+			}
+			terminatedRuns += rows
+		}
+	} else {
+		rows, err := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
+			Terminal:   queuedTerminal,
+			RunID:      localRun.RunID,
+			ContextKey: localRun.ContextKey,
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return fmt.Errorf("%w: queued local run was no longer cancelable", ErrConflict)
+		}
+		terminatedRuns = rows
+		if _, err := queries.CancelRoutineQueuedRunInputs(ctx, store.CancelRoutineQueuedRunInputsParams{
+			ContextKey: localRun.ContextKey,
+			RunID:      localRun.RunID,
+		}); err != nil {
+			return err
+		}
+	}
+	if withdrawnInputs == 0 && terminatedRuns == 0 {
+		return fmt.Errorf("%w: queued routine input could not be withdrawn", ErrConflict)
+	}
+	if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, localRun.ContextKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+func syncAlreadyFinishedRoutineRunTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	routineID, runID, localStatus string,
+	localTerminal []byte,
+	now time.Time,
+) error {
+	lockedRun, err := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
+		ID: runID, RoutineID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+	})
+	if err != nil {
+		return notFound(err)
+	}
+	if lockedRun.Status != RunStatusRunning {
+		return nil
+	}
+	errMsg := agentruntimestate.PublicRoutineRunErrorFromTerminal(localStatus, localTerminal)
+	if _, syncErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
+		Status:       localStatus,
+		FinishedAt:   requiredTimestamptz(now),
+		Summary:      truncateRunText("underlying run already finished as "+localStatus, maxRunSummaryRunes),
+		ErrorMessage: truncateRunText(errMsg, maxRunErrorRunes),
+		ID:           lockedRun.ID,
+		RoutineID:    routineID,
+		TenantID:     authority.TenantID,
+	}); syncErr != nil && !errors.Is(syncErr, pgx.ErrNoRows) {
+		return syncErr
+	}
+	return nil
+}
+
+func (s *Service) abortExternalCancelClaim(ctx context.Context, req RunCancelRequest, replayKey idempotency.Key) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	_ = idempotency.Lock(ctx, tx, replayKey)
+	_ = idempotency.DeleteReserved(ctx, tx, replayKey)
+	if req.ContextKey != "" {
+		_, _ = queries.LockAgentExecutionContextsForUpdate(ctx, []string{req.ContextKey})
+		_, _ = queries.ResetAgentLocalRunCancellation(ctx, store.ResetAgentLocalRunCancellationParams{
+			ContextKey: req.ContextKey,
+			RunID:      req.RunID,
+		})
+	}
+	_ = tx.Commit(ctx)
+}
+
+func (s *Service) finalizeExternalCancelTx(
+	ctx context.Context,
+	phase1 cancelRunPhase1Outcome,
+	replayKey idempotency.Key,
+	externalOutcome string,
+) (CancelRunResult, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CancelRunResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
+		return CancelRunResult{}, err
+	}
+	if phase1.cancelReq.ContextKey != "" {
+		if _, err := queries.LockAgentExecutionContextsForUpdate(ctx, []string{phase1.cancelReq.ContextKey}); err != nil {
+			return CancelRunResult{}, err
+		}
+	}
+
+	now := s.currentTime()
+	latestLocal, localErr := queries.GetAgentLocalRun(ctx, store.GetAgentLocalRunParams{
+		ContextKey: phase1.cancelReq.ContextKey,
+		RunID:      phase1.cancelReq.RunID,
+	})
+	if localErr != nil && !errors.Is(localErr, pgx.ErrNoRows) {
+		return CancelRunResult{}, localErr
+	}
+	if localErr == nil && (latestLocal.Status == "succeeded" || latestLocal.Status == "failed") {
+		if err := syncAlreadyFinishedRoutineRunTx(ctx, queries, phase1.authority, phase1.routineID, phase1.runID, latestLocal.Status, latestLocal.Terminal, now); err != nil {
+			return CancelRunResult{}, err
+		}
+		if err := idempotency.DeleteReserved(ctx, tx, replayKey); err != nil {
+			return CancelRunResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CancelRunResult{}, err
+		}
+		return CancelRunResult{}, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, latestLocal.Status)
+	}
+
+	lockedRun, err := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
+		ID: phase1.runID, RoutineID: phase1.routineID, TenantID: phase1.authority.TenantID, RoomID: phase1.authority.RoomID,
+	})
+	if err != nil {
+		return CancelRunResult{}, notFound(err)
+	}
+	switch lockedRun.Status {
+	case RunStatusSucceeded, RunStatusFailed:
+		if err := idempotency.DeleteReserved(ctx, tx, replayKey); err != nil {
+			return CancelRunResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CancelRunResult{}, err
+		}
+		return CancelRunResult{}, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, lockedRun.Status)
+	case RunStatusCanceled:
+		// Respect existing terminal canceled record without overwriting it.
+		result := CancelRunResult{
+			Run:    routineRunFromRecord(lockedRun),
+			Status: http.StatusOK,
+		}
+		body, err := json.Marshal(result.Run)
+		if err != nil {
+			return CancelRunResult{}, err
+		}
+		if err := idempotency.Complete(ctx, tx, replayKey, idempotency.Record{
+			ResourceID: result.Run.ID, Status: result.Status, Body: body,
+		}); err != nil && !errors.Is(err, idempotency.ErrNotPending) {
+			return CancelRunResult{}, err
+		}
+		return result, tx.Commit(ctx)
+	case RunStatusRunning:
+		cancelStatus := "cancel_requested"
+		summary := "cancellation requested for active run"
+		if localErr == nil && latestLocal.Status == "canceled" {
+			cancelStatus = "canceled"
+			summary = "underlying run canceled"
+		} else if externalOutcome != "" {
+			cancelStatus = externalOutcome
+			summary = "canceled (runtime " + externalOutcome + ")"
+		}
+		return s.finishLockedRoutineRunCanceledTx(ctx, tx, queries, phase1.authority, phase1.routineID, lockedRun, phase1.cancelReq.RunID, cancelStatus, summary, now, replayKey, nil, true)
+	default:
+		if err := idempotency.DeleteReserved(ctx, tx, replayKey); err != nil {
+			return CancelRunResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CancelRunResult{}, err
+		}
+		return CancelRunResult{}, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, lockedRun.Status)
+	}
+}
+
+func (s *Service) commitRoutineRunCanceledTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	authority Authority,
+	routineID, runID, runSessionID, cancelStatus, summary string,
+	now time.Time,
+	replayKey idempotency.Key,
+	requestHash []byte,
+	completeReserved bool,
+) (CancelRunResult, error) {
+	lockedRun, err := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
+		ID: runID, RoutineID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+	})
+	if err != nil {
+		return CancelRunResult{}, notFound(err)
+	}
+	if lockedRun.Status != RunStatusRunning {
+		return CancelRunResult{}, fmt.Errorf("%w: routine run is %s, not running", ErrConflict, lockedRun.Status)
+	}
+	return s.finishLockedRoutineRunCanceledTx(ctx, tx, queries, authority, routineID, lockedRun, runSessionID, cancelStatus, summary, now, replayKey, requestHash, completeReserved)
+}
+
+func (s *Service) finishLockedRoutineRunCanceledTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	authority Authority,
+	routineID string,
+	lockedRun store.RoutineRun,
+	runSessionID, cancelStatus, summary string,
+	now time.Time,
+	replayKey idempotency.Key,
+	requestHash []byte,
+	completeReserved bool,
+) (CancelRunResult, error) {
 	updated, err := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
 		Status:       RunStatusCanceled,
 		FinishedAt:   requiredTimestamptz(now),
-		Summary:      summary,
+		Summary:      truncateRunText(summary, maxRunSummaryRunes),
 		ErrorMessage: "",
-		ID:           run.ID,
-		RoutineID:    current.ID,
+		ID:           lockedRun.ID,
+		RoutineID:    routineID,
 		TenantID:     authority.TenantID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CancelRunResult{}, false, ErrConflict
+		return CancelRunResult{}, ErrConflict
 	}
 	if err != nil {
-		return CancelRunResult{}, false, err
+		return CancelRunResult{}, err
 	}
 
 	auditPayload := map[string]any{
-		"kind":          "routine.run_canceled",
-		"routine_id":    current.ID,
+		"kind":          "routine.changed",
+		"change_kind":   "run_canceled",
+		"routine_id":    routineID,
 		"run_id":        updated.ID,
 		"cancel_status": cancelStatus,
 	}
@@ -588,35 +922,58 @@ func (s *Service) applyCancelRunTx(
 	if _, err := roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID:   authority.TenantID,
 		RoomID:     authority.RoomID,
-		EventType:  "routine.run_canceled",
+		EventType:  "routine.changed",
 		ActorID:    authority.ActorID,
-		ResourceID: updated.ID,
+		ResourceID: routineID,
 		Payload:    auditPayload,
 	}); err != nil {
-		return CancelRunResult{}, false, err
+		return CancelRunResult{}, err
 	}
 	slog.InfoContext(ctx, "routine.run_canceled",
 		"tenant_id", authority.TenantID,
 		"room_id", authority.RoomID,
-		"routine_id", current.ID,
+		"routine_id", routineID,
 		"run_id", updated.ID,
 		"actor_id", authority.ActorID,
 		"run_session_id", runSessionID,
 		"cancel_status", cancelStatus,
 	)
-	return CancelRunResult{
+
+	result := CancelRunResult{
 		Run:    routineRunFromRecord(updated),
 		Status: http.StatusOK,
-	}, false, nil
+	}
+	body, err := json.Marshal(result.Run)
+	if err != nil {
+		return CancelRunResult{}, err
+	}
+	rec := idempotency.Record{
+		ResourceID: result.Run.ID,
+		Status:     result.Status,
+		Body:       body,
+	}
+	if completeReserved {
+		if err := idempotency.Complete(ctx, tx, replayKey, rec); err != nil && !errors.Is(err, idempotency.ErrNotPending) {
+			return CancelRunResult{}, err
+		}
+	} else {
+		if err := idempotency.Save(ctx, tx, replayKey, requestHash, rec); err != nil {
+			return CancelRunResult{}, err
+		}
+	}
+	return result, tx.Commit(ctx)
 }
 
-func cancelRunReplayOf(record idempotency.Record, commitErr error) (CancelRunResult, error) {
+func cancelRunReplayOf(record idempotency.Record, tenantID string, commitErr error) (CancelRunResult, error) {
 	if commitErr != nil {
 		return CancelRunResult{}, commitErr
 	}
 	var run RoutineRun
 	if err := json.Unmarshal(record.Body, &run); err != nil {
 		return CancelRunResult{}, err
+	}
+	if run.TenantID == "" {
+		run.TenantID = tenantID
 	}
 	return CancelRunResult{Run: run, Status: record.Status, Replay: true}, nil
 }

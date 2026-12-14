@@ -16442,6 +16442,7 @@ export interface components {
       | "failed"
       | "skipped_precheck"
       | "skipped_overlap"
+      | "skipped_inactive"
       | "skipped_missed_grace"
       | "skipped_closed"
       | "canceled";

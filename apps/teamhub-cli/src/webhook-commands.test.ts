@@ -846,4 +846,80 @@ describe("webhook CLI commands", () => {
       expect(parsed.items[0]?.subject_key).toBe("[redacted]");
     }
   });
+
+  it("merges --contains update per field without wiping existing where, pick, or subject_from", async () => {
+    const { root, env } = await setupRoom("room");
+    const hookId = "wh_abcdef0123456789abcdef0123456789";
+    const existingEndpoint = {
+      id: hookId,
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human",
+      name: "Prod Alerts",
+      ingest_path: "Copy from LingerX UI",
+      adapter: "standard",
+      secret_epoch: 1,
+      filters: {
+        where: [{ path: "env", op: "eq", value: "prod" }],
+        pick: ["service", "message"],
+        subject_from: "service",
+        contains: "old-needle",
+      },
+      rate_limit_per_hour: 200,
+      enabled: true,
+      created_by_actor_id: "actor_agent",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-02T00:00:00Z",
+    };
+
+    const requests: Array<{ url: string; body: unknown }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, body });
+      if (url.endsWith("/webhooks/get")) {
+        return Response.json(existingEndpoint);
+      }
+      if (url.endsWith("/webhooks/updates")) {
+        return Response.json({
+          ...existingEndpoint,
+          filters: (body as { filters?: unknown }).filters,
+        });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+
+    const stderr: string[] = [];
+    const code = await runCli(
+      ["webhook", "update", hookId, "--contains", "OOMKilled"],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: () => {},
+        stderr: (chunk) => {
+          stderr.push(chunk);
+        },
+      },
+    );
+    expect(code, stderr.join("")).toBe(0);
+    expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
+      "/api/agent/v1/webhooks/get",
+      "/api/agent/v1/webhooks/updates",
+    ]);
+    expect(requests[1]?.body).toEqual({
+      webhook_id: hookId,
+      filters: {
+        where: [{ path: "env", op: "eq", value: "prod" }],
+        pick: ["service", "message"],
+        subject_from: "service",
+        contains: "OOMKilled",
+      },
+    });
+  });
 });

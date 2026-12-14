@@ -35,17 +35,14 @@ func TestTeamHubAllowedCommandsParsesAndEnforcesPrecheckJudgeFlags(t *testing.T)
 	if _, exists := byPath["automation run"]; exists {
 		t.Fatal("judged command automation run must not appear in allowed commands")
 	}
-	for _, key := range []string{"automation create", "automation update", "routine create", "routine update"} {
+	for _, key := range []string{"automation create", "automation update", "routine create", "routine update", "automation pause"} {
 		cmd, ok := byPath[key]
 		if !ok {
 			t.Fatalf("missing allowed command %q", key)
 		}
 		if !slices.Contains(cmd.JudgeFlags, "--precheck") {
-			t.Fatalf("%q JudgeFlags=%v want --precheck (including defense-in-depth default)", key, cmd.JudgeFlags)
+			t.Fatalf("%q JudgeFlags=%v want --precheck (including global precheck guard)", key, cmd.JudgeFlags)
 		}
-	}
-	if len(byPath["automation pause"].JudgeFlags) != 0 {
-		t.Fatalf("automation pause unexpected JudgeFlags=%v", byPath["automation pause"].JudgeFlags)
 	}
 
 	// Malformed judge_flags must fail closed.
@@ -130,6 +127,15 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		`teamhub routine update --precheck="id" routine_1`,
 		`teamhub automation create --name "Check" --work-item wi_1 --effort high --runs-in fresh_session --results-to none --in 10m --content "Go" --precheck "git status"`,
 		`teamhub automation update routine_1 --effort xhigh --precheck="git status"`,
+		// P2-11: Global precheck guard MUST judge --precheck on EVERY automation/routine/memory/look-around subcommand.
+		`teamhub automation cancel-run routine_1 --run rrun_1 --precheck=sample`,
+		`teamhub automation runs routine_1 --precheck=sample`,
+		`teamhub automation pause routine_1 --precheck "id"`,
+		`teamhub automation watch-pr "oldwinter/linger#42" --precheck=sample`,
+		`teamhub routine runs routine_1 --precheck=sample`,
+		`teamhub routine cancel-run routine_1 --run rrun_1 --precheck="id"`,
+		`teamhub memory tidy --precheck=sample`,
+		`teamhub agent look-around set --on --precheck=sample`,
 		`teamhub webhook create --name "Release" --adapter github --where "headers.x-github-event eq release" --contains v1`,
 		`teamhub webhook update wh_0123456789abcdef0123456789abcdef --contains v2`,
 	}
@@ -164,6 +170,7 @@ func TestRuntimePrefixAllowRulesExcludeConditionalJudgeFlagCommands(t *testing.T
 		{Path: []string{"automation", "watch-pr"}},
 		{Path: []string{"agent", "look-around", "set"}},
 		{Path: []string{"memory", "tidy"}},
+		{Path: []string{"message", "read"}},
 	}
 
 	claudeRules := ClaudeAllowRules(commands)
@@ -174,10 +181,16 @@ func TestRuntimePrefixAllowRulesExcludeConditionalJudgeFlagCommands(t *testing.T
 		"teamhub automation update",
 		"teamhub routine create",
 		"teamhub routine update",
+		"teamhub automation pause",
+		"teamhub automation runs",
+		"teamhub automation cancel-run",
+		"teamhub automation watch-pr",
+		"teamhub agent look-around set",
+		"teamhub memory tidy",
 	} {
 		for _, rule := range claudeRules {
 			if strings.Contains(rule, forbidden) {
-				t.Errorf("ClaudeAllowRules emitted unsafe prefix rule %q for flag-conditional command", rule)
+				t.Errorf("ClaudeAllowRules emitted unsafe prefix rule %q for precheck-guarded command", rule)
 			}
 		}
 	}
@@ -186,29 +199,24 @@ func TestRuntimePrefixAllowRulesExcludeConditionalJudgeFlagCommands(t *testing.T
 		`["teamhub","automation","update"]`,
 		`["teamhub","routine","create"]`,
 		`["teamhub","routine","update"]`,
+		`["teamhub","automation","pause"]`,
+		`["teamhub","automation","runs"]`,
+		`["teamhub","automation","cancel-run"]`,
+		`["teamhub","automation","watch-pr"]`,
+		`["teamhub","agent","look-around","set"]`,
+		`["teamhub","memory","tidy"]`,
 	} {
 		if strings.Contains(codexRules, forbiddenCodex) {
-			t.Errorf("CodexRules emitted unsafe prefix rule %s for flag-conditional command", forbiddenCodex)
+			t.Errorf("CodexRules emitted unsafe prefix rule %s for precheck-guarded command", forbiddenCodex)
 		}
 	}
 
-	if !slices.Contains(claudeRules, "Bash(teamhub automation pause:*)") {
-		t.Errorf("expected unconditional allow rule for automation pause, got %v", claudeRules)
+	// Non-precheck-guarded read commands still receive unconditional prefix allow rules.
+	if !slices.Contains(claudeRules, "Bash(teamhub message read:*)") {
+		t.Errorf("expected unconditional allow rule for message read, got %v", claudeRules)
 	}
-	if !slices.Contains(claudeRules, "Bash(teamhub automation runs:*)") {
-		t.Errorf("expected unconditional allow rule for automation runs, got %v", claudeRules)
-	}
-	if !slices.Contains(claudeRules, "Bash(teamhub automation cancel-run:*)") {
-		t.Errorf("expected unconditional allow rule for automation cancel-run, got %v", claudeRules)
-	}
-	if !slices.Contains(claudeRules, "Bash(teamhub memory tidy:*)") {
-		t.Errorf("expected unconditional allow rule for memory tidy, got %v", claudeRules)
-	}
-	if !strings.Contains(codexRules, `["teamhub","automation","watch-pr"]`) {
-		t.Errorf("expected unconditional Codex rule for automation watch-pr, got:\n%s", codexRules)
-	}
-	if !strings.Contains(codexRules, `["teamhub","memory","tidy"]`) {
-		t.Errorf("expected unconditional Codex rule for memory tidy, got:\n%s", codexRules)
+	if !strings.Contains(codexRules, `["teamhub","message","read"]`) {
+		t.Errorf("expected unconditional Codex rule for message read, got:\n%s", codexRules)
 	}
 }
 

@@ -163,8 +163,8 @@ func ValidateOrchestrationCombination(runsInMode, resultsToMode string, hasMenti
 	if runsInMode == RunsInFreshSession && resultsToMode == ResultsToThread {
 		return fmt.Errorf("%w: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread", ErrOrchestrationModeInvalid)
 	}
-	if runsInMode == RunsInNewThread && resultsToMode == ResultsToNone {
-		return fmt.Errorf("%w: runs_in_mode=new_thread cannot be combined with results_to_mode=none", ErrOrchestrationModeInvalid)
+	if runsInMode == RunsInNewThread && resultsToMode != ResultsToThread {
+		return fmt.Errorf("%w: runs_in_mode=new_thread requires results_to_mode=thread (results_to_mode=%s is not supported)", ErrOrchestrationModeInvalid, resultsToMode)
 	}
 	return nil
 }
@@ -242,6 +242,23 @@ func normalizeWaitEventKinds(kinds []string) ([]string, error) {
 		if !slices.Contains(result, normalized) {
 			result = append(result, normalized)
 		}
+	}
+	hasWorkflowConclusionFilter := false
+	for _, kind := range result {
+		if strings.HasPrefix(kind, "workflow_finished:") && NormalizeWorkflowConclusion(strings.TrimPrefix(kind, "workflow_finished:")) != "" {
+			hasWorkflowConclusionFilter = true
+			break
+		}
+	}
+	if hasWorkflowConclusionFilter {
+		filtered := make([]string, 0, len(result))
+		for _, kind := range result {
+			if kind == "workflow_finished" {
+				continue
+			}
+			filtered = append(filtered, kind)
+		}
+		result = filtered
 	}
 	slices.Sort(result)
 	return result, nil

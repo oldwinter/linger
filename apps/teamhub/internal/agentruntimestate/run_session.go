@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
@@ -525,6 +526,9 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 			} else {
 				return FinishLocalRunResult{}, ErrConflict
 			}
+			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, run.RunID, run.Status, run.Terminal); err != nil {
+				return FinishLocalRunResult{}, err
+			}
 			finishedAt = run.FinishedAt.Time
 			converted, err := localRunFromRow(ctx, queries, run)
 			if err != nil {
@@ -555,9 +559,6 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 			return FinishLocalRunResult{}, ErrConflict
 		}
 		if err := expireRuntimeHumanInteractions(ctx, queries, input.RunID, contextRow.TenantID, contextRow.AgentActorID); err != nil {
-			return FinishLocalRunResult{}, err
-		}
-		if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, input.RunID, stop.status, input.Terminal); err != nil {
 			return FinishLocalRunResult{}, err
 		}
 		var session *RuntimeSession
@@ -621,8 +622,7 @@ func observeRunTerminalCommit(ctx context.Context, runID, status, result string,
 
 func (s *Service) CancelLocalRun(ctx context.Context, input CancelLocalRunInput) (CancelLocalRunResult, error) {
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (CancelLocalRunResult, error) {
-		contextRow, err := lockContext(ctx, queries, input.ContextKey)
-		if err != nil {
+		if _, err := lockContext(ctx, queries, input.ContextKey); err != nil {
 			return CancelLocalRunResult{}, err
 		}
 		run, err := queries.GetAgentLocalRun(ctx, store.GetAgentLocalRunParams{ContextKey: input.ContextKey, RunID: input.RunID})
@@ -633,8 +633,12 @@ func (s *Service) CancelLocalRun(ctx context.Context, input CancelLocalRunInput)
 			return CancelLocalRunResult{}, err
 		}
 		if run.Status == "running" {
-			if err := queries.RequestAgentLocalRunCancellation(ctx, store.RequestAgentLocalRunCancellationParams{ContextKey: input.ContextKey, RunID: input.RunID}); err != nil {
+			changed, err := queries.RequestAgentLocalRunCancellation(ctx, store.RequestAgentLocalRunCancellationParams{ContextKey: input.ContextKey, RunID: input.RunID})
+			if err != nil {
 				return CancelLocalRunResult{}, err
+			}
+			if changed != 1 {
+				return CancelLocalRunResult{Status: "already_terminal"}, nil
 			}
 			return CancelLocalRunResult{Status: "cancel_requested"}, nil
 		}
@@ -644,12 +648,46 @@ func (s *Service) CancelLocalRun(ctx context.Context, input CancelLocalRunInput)
 		if err := cancelQueuedRun(ctx, queries, input.RunID); err != nil {
 			return CancelLocalRunResult{}, err
 		}
-		if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, input.RunID, "canceled", json.RawMessage(`{"type":"canceled","reason":"canceled while queued"}`)); err != nil {
-			return CancelLocalRunResult{}, err
-		}
 		return CancelLocalRunResult{Status: "canceled"}, nil
 	})
 	return result, err
+}
+
+// MaxRoutineRunTextRunes matches the RoutineRun OpenAPI maxLength (500 Unicode runes).
+const MaxRoutineRunTextRunes = 500
+
+// TruncateRoutineRunText cleans NUL/invalid UTF-8 bytes and truncates raw by
+// Unicode runes so database writes always preserve valid UTF-8 and obey the
+// RoutineRun OpenAPI 500-rune ceiling.
+func TruncateRoutineRunText(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(raw, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	cleaned = strings.TrimSpace(cleaned)
+	if utf8.RuneCountInString(cleaned) <= maxRunes {
+		return cleaned
+	}
+	return string([]rune(cleaned)[:maxRunes])
+}
+
+// PublicRoutineRunErrorFromTerminal derives the redacted, 500-rune-bounded
+// error_message for routine_runs strictly from ExtractPublicRuntimeFailure.
+// Raw internal terminal.error prose is never surfaced.
+func PublicRoutineRunErrorFromTerminal(status string, rawTerminal json.RawMessage) string {
+	if status != "failed" {
+		return ""
+	}
+	if failure := ExtractPublicRuntimeFailure(rawTerminal); failure != nil {
+		if detail := TruncateRoutineRunText(failure.Detail, MaxRoutineRunTextRunes); detail != "" {
+			return detail
+		}
+		if code := TruncateRoutineRunText(failure.Code, MaxRoutineRunTextRunes); code != "" {
+			return code
+		}
+	}
+	return "execution_failed"
 }
 
 func completeRoutineRunsForTerminalLocalRunTx(
@@ -664,33 +702,15 @@ func completeRoutineRunsForTerminalLocalRunTx(
 		return nil
 	}
 	var payload struct {
-		Error   string `json:"error"`
 		Reason  string `json:"reason"`
 		Summary string `json:"summary"`
-		Failure *struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"failure"`
 	}
 	_ = json.Unmarshal(rawTerminal, &payload)
-	summary := strings.TrimSpace(payload.Summary)
-	if summary == "" && strings.TrimSpace(payload.Reason) != "" {
-		summary = strings.TrimSpace(payload.Reason)
+	summary := TruncateRoutineRunText(payload.Summary, MaxRoutineRunTextRunes)
+	if summary == "" && status == "canceled" {
+		summary = TruncateRoutineRunText(payload.Reason, MaxRoutineRunTextRunes)
 	}
-	errMsg := strings.TrimSpace(payload.Error)
-	if payload.Failure != nil {
-		if msg := strings.TrimSpace(payload.Failure.Message); msg != "" {
-			errMsg = msg
-		} else if code := strings.TrimSpace(payload.Failure.Code); code != "" && errMsg == "" {
-			errMsg = code
-		}
-	}
-	if len(summary) > 1000 {
-		summary = summary[:1000]
-	}
-	if len(errMsg) > 1000 {
-		errMsg = errMsg[:1000]
-	}
+	errMsg := PublicRoutineRunErrorFromTerminal(status, rawTerminal)
 	var msgIDs []string
 	if rows, err := queries.ListAgentLocalRunInputs(ctx, runID); err == nil {
 		initial := make([]StoredRuntimeInput, 0, len(rows))

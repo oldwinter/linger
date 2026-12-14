@@ -42,7 +42,7 @@ func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, fi
 	if hasMore {
 		records = records[:filter.Limit]
 	}
-	items, err := loadItems(ctx, queries, records)
+	items, err := loadItemsForViewer(ctx, queries, records, actor.ID)
 	if err != nil {
 		return Page{}, err
 	}
@@ -68,7 +68,7 @@ func (s *Service) GetForAgent(ctx context.Context, agentManagementID, workItemID
 	if err != nil {
 		return Item{}, err
 	}
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
 	if err != nil {
 		return Item{}, err
 	}
@@ -178,7 +178,7 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 			return Result[Item]{}, err
 		}
 	}
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
 	if err != nil {
 		return Result[Item]{}, err
 	}

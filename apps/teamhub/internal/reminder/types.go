@@ -162,6 +162,7 @@ const (
 	RunStatusFailed             = "failed"
 	RunStatusSkippedPrecheck    = "skipped_precheck"
 	RunStatusSkippedOverlap     = "skipped_overlap"
+	RunStatusSkippedInactive    = "skipped_inactive"
 	RunStatusSkippedMissedGrace = "skipped_missed_grace"
 	RunStatusSkippedClosed      = "skipped_closed"
 	RunStatusCanceled           = "canceled"
@@ -185,7 +186,7 @@ type RunCanceler func(ctx context.Context, req RunCancelRequest) (string, error)
 // execution attempt of a Routine.
 type RoutineRun struct {
 	ID                    string     `json:"id"`
-	TenantID              string     `json:"-"`
+	TenantID              string     `json:"tenant_id,omitempty"`
 	RoomID                string     `json:"room_id"`
 	RoutineID             string     `json:"routine_id"`
 	TriggerKind           string     `json:"trigger_kind"`

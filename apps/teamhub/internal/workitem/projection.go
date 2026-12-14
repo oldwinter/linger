@@ -43,34 +43,37 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 	if err != nil {
 		return nil, err
 	}
-	automationRows, err := queries.ListActiveAutomationsForWorkItems(ctx, store.ListActiveAutomationsForWorkItemsParams{
-		TenantID:    records[0].TenantID,
-		WorkItemIds: workItemIDs,
-	})
-	if err != nil {
-		return nil, err
-	}
 	automationMap := make(map[string][]ActiveAutomationSummary, len(records))
-	for _, row := range automationRows {
-		if !row.WorkItemID.Valid || row.WorkItemID.String == "" {
-			continue
+	if viewerActorID != "" {
+		automationRows, err := queries.ListActiveAutomationsForWorkItems(ctx, store.ListActiveAutomationsForWorkItemsParams{
+			TenantID:      records[0].TenantID,
+			WorkItemIds:   workItemIDs,
+			ViewerActorID: viewerActorID,
+		})
+		if err != nil {
+			return nil, err
 		}
-		summary := ActiveAutomationSummary{
-			ID:          row.ID,
-			RoomID:      row.RoomID,
-			Name:        row.Name,
-			CadenceKind: row.CadenceKind.String,
-			Enabled:     row.Enabled,
+		for _, row := range automationRows {
+			if !row.WorkItemID.Valid || row.WorkItemID.String == "" {
+				continue
+			}
+			summary := ActiveAutomationSummary{
+				ID:          row.ID,
+				RoomID:      row.RoomID,
+				Name:        row.Name,
+				CadenceKind: row.CadenceKind.String,
+				Enabled:     row.Enabled,
+			}
+			if row.NextRunAt.Valid {
+				next := row.NextRunAt.Time.UTC()
+				summary.NextRunAt = &next
+			}
+			if row.LastFireStatus.Valid {
+				st := row.LastFireStatus.String
+				summary.LastFireStatus = &st
+			}
+			automationMap[row.WorkItemID.String] = append(automationMap[row.WorkItemID.String], summary)
 		}
-		if row.NextRunAt.Valid {
-			next := row.NextRunAt.Time.UTC()
-			summary.NextRunAt = &next
-		}
-		if row.LastFireStatus.Valid {
-			st := row.LastFireStatus.String
-			summary.LastFireStatus = &st
-		}
-		automationMap[row.WorkItemID.String] = append(automationMap[row.WorkItemID.String], summary)
 	}
 	mandates, err := loadMandates(ctx, queries, workItemIDs)
 	if err != nil {

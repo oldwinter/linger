@@ -100,6 +100,108 @@ func (q *Queries) AttachRoutineRunMessageID(ctx context.Context, arg AttachRouti
 	return err
 }
 
+const attachRoutineRunMessageIDByID = `-- name: AttachRoutineRunMessageIDByID :exec
+UPDATE routine_runs
+SET message_id = $1::text,
+    updated_at = clock_timestamp()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+  AND status = 'running'
+  AND message_id IS NULL
+`
+
+type AttachRoutineRunMessageIDByIDParams struct {
+	MessageID string `json:"message_id"`
+	ID        string `json:"id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) AttachRoutineRunMessageIDByID(ctx context.Context, arg AttachRoutineRunMessageIDByIDParams) error {
+	_, err := q.db.Exec(ctx, attachRoutineRunMessageIDByID, arg.MessageID, arg.ID, arg.TenantID)
+	return err
+}
+
+const cancelRoutineMessageForRoomAgents = `-- name: CancelRoutineMessageForRoomAgents :execrows
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+SELECT message.tenant_id, message.room_id, membership.actor_id, message.id
+FROM messages message
+JOIN active_room_members membership
+  ON membership.room_id = coalesce((SELECT parent_room_id FROM rooms WHERE id = message.room_id), message.room_id)
+JOIN actors agent
+  ON agent.id = membership.actor_id
+ AND agent.tenant_id = message.tenant_id
+ AND agent.kind = 'agent'
+WHERE message.id = $1::text
+  AND message.tenant_id = $2::text
+ON CONFLICT DO NOTHING
+`
+
+type CancelRoutineMessageForRoomAgentsParams struct {
+	MessageID string `json:"message_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) CancelRoutineMessageForRoomAgents(ctx context.Context, arg CancelRoutineMessageForRoomAgentsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelRoutineMessageForRoomAgents, arg.MessageID, arg.TenantID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const cancelRoutineQueuedLocalRun = `-- name: CancelRoutineQueuedLocalRun :execrows
+UPDATE agent_local_runs
+SET status = 'canceled',
+    terminal = $1::jsonb,
+    queue_ahead = NULL,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = $2::text
+  AND context_key = $3::text
+  AND status = 'queued'
+`
+
+type CancelRoutineQueuedLocalRunParams struct {
+	Terminal   []byte `json:"terminal"`
+	RunID      string `json:"run_id"`
+	ContextKey string `json:"context_key"`
+}
+
+func (q *Queries) CancelRoutineQueuedLocalRun(ctx context.Context, arg CancelRoutineQueuedLocalRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelRoutineQueuedLocalRun, arg.Terminal, arg.RunID, arg.ContextKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const cancelRoutineQueuedRunInputs = `-- name: CancelRoutineQueuedRunInputs :execrows
+UPDATE agent_runtime_inputs
+SET local_run_id = NULL,
+    selection_result = '{"selected":"routine_cancel","effective":"canceled"}'::jsonb,
+    updated_at = clock_timestamp()
+WHERE context_key = $1::text
+  AND input_id IN (
+      SELECT input_id
+      FROM agent_local_run_inputs
+      WHERE run_id = $2::text
+        AND context_key = $1::text
+  )
+`
+
+type CancelRoutineQueuedRunInputsParams struct {
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+}
+
+func (q *Queries) CancelRoutineQueuedRunInputs(ctx context.Context, arg CancelRoutineQueuedRunInputsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelRoutineQueuedRunInputs, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countRoomReminders = `-- name: CountRoomReminders :one
 SELECT count(*)::bigint
 FROM room_reminders
@@ -463,6 +565,58 @@ func (q *Queries) DeleteTrackingItemRoomReminders(ctx context.Context, arg Delet
 		return nil, err
 	}
 	return items, nil
+}
+
+const finalizeRoutineRunDelivery = `-- name: FinalizeRoutineRunDelivery :one
+UPDATE routine_runs
+SET status = $1::text,
+    finished_at = $2::timestamptz,
+    summary = CASE WHEN $3::text <> '' THEN $3::text ELSE summary END,
+    message_id = COALESCE($4::text, message_id),
+    updated_at = clock_timestamp()
+WHERE id = $5::text
+  AND tenant_id = $6::text
+  AND status = 'running'
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at
+`
+
+type FinalizeRoutineRunDeliveryParams struct {
+	Status     string             `json:"status"`
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	Summary    string             `json:"summary"`
+	MessageID  pgtype.Text        `json:"message_id"`
+	ID         string             `json:"id"`
+	TenantID   string             `json:"tenant_id"`
+}
+
+func (q *Queries) FinalizeRoutineRunDelivery(ctx context.Context, arg FinalizeRoutineRunDeliveryParams) (RoutineRun, error) {
+	row := q.db.QueryRow(ctx, finalizeRoutineRunDelivery,
+		arg.Status,
+		arg.FinishedAt,
+		arg.Summary,
+		arg.MessageID,
+		arg.ID,
+		arg.TenantID,
+	)
+	var i RoutineRun
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.RoutineID,
+		&i.TriggerKind,
+		&i.Status,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.Summary,
+		&i.ErrorMessage,
+		&i.TriggerPayloadSummary,
+		&i.RunSessionID,
+		&i.MessageID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const finishActiveQuotaResetRemindersForTask = `-- name: FinishActiveQuotaResetRemindersForTask :execrows
@@ -1080,6 +1234,9 @@ const getRoutineRunActiveLocalRun = `-- name: GetRoutineRunActiveLocalRun :one
 SELECT run.run_id,
        run.context_key,
        run.status,
+       run.cancellation_requested,
+       run.terminal,
+       ctx.agent_actor_id,
        ctx.agent_management_id,
        coalesce(ctx.room_id, '')::text AS context_room_id
 FROM agent_local_runs run
@@ -1118,11 +1275,14 @@ type GetRoutineRunActiveLocalRunParams struct {
 }
 
 type GetRoutineRunActiveLocalRunRow struct {
-	RunID             string `json:"run_id"`
-	ContextKey        string `json:"context_key"`
-	Status            string `json:"status"`
-	AgentManagementID string `json:"agent_management_id"`
-	ContextRoomID     string `json:"context_room_id"`
+	RunID                 string `json:"run_id"`
+	ContextKey            string `json:"context_key"`
+	Status                string `json:"status"`
+	CancellationRequested bool   `json:"cancellation_requested"`
+	Terminal              []byte `json:"terminal"`
+	AgentActorID          string `json:"agent_actor_id"`
+	AgentManagementID     string `json:"agent_management_id"`
+	ContextRoomID         string `json:"context_room_id"`
 }
 
 // Finds the underlying agent_local_runs record (if any) associated with a
@@ -1134,6 +1294,9 @@ func (q *Queries) GetRoutineRunActiveLocalRun(ctx context.Context, arg GetRoutin
 		&i.RunID,
 		&i.ContextKey,
 		&i.Status,
+		&i.CancellationRequested,
+		&i.Terminal,
+		&i.AgentActorID,
 		&i.AgentManagementID,
 		&i.ContextRoomID,
 	)
@@ -1238,15 +1401,21 @@ JOIN rooms room
   ON room.id = rr.room_id
  AND room.tenant_id = rr.tenant_id
  AND room.deleted_at IS NULL
-WHERE rr.tenant_id = $1::text
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(rr.room_id)
+ AND membership.tenant_id = rr.tenant_id
+ AND membership.actor_id = $1::text
+WHERE rr.tenant_id = $2::text
   AND rr.enabled = true
-  AND rr.work_item_id = ANY($2::text[])
+  AND rr.work_item_id = ANY($3::text[])
+  AND room_actor_participating(rr.room_id, $1::text)
 ORDER BY rr.created_at DESC, rr.id DESC
 `
 
 type ListActiveAutomationsForWorkItemsParams struct {
-	TenantID    string   `json:"tenant_id"`
-	WorkItemIds []string `json:"work_item_ids"`
+	ViewerActorID string   `json:"viewer_actor_id"`
+	TenantID      string   `json:"tenant_id"`
+	WorkItemIds   []string `json:"work_item_ids"`
 }
 
 type ListActiveAutomationsForWorkItemsRow struct {
@@ -1261,7 +1430,7 @@ type ListActiveAutomationsForWorkItemsRow struct {
 }
 
 func (q *Queries) ListActiveAutomationsForWorkItems(ctx context.Context, arg ListActiveAutomationsForWorkItemsParams) ([]ListActiveAutomationsForWorkItemsRow, error) {
-	rows, err := q.db.Query(ctx, listActiveAutomationsForWorkItems, arg.TenantID, arg.WorkItemIds)
+	rows, err := q.db.Query(ctx, listActiveAutomationsForWorkItems, arg.ViewerActorID, arg.TenantID, arg.WorkItemIds)
 	if err != nil {
 		return nil, err
 	}
@@ -1707,6 +1876,76 @@ func (q *Queries) ListMatchingOnceWaitReminders(ctx context.Context, arg ListMat
 	return items, nil
 }
 
+const listMetaContextKeysForRoutineCancel = `-- name: ListMetaContextKeysForRoutineCancel :many
+SELECT DISTINCT context_key
+FROM (
+    SELECT run.context_key
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND $2::text IS NOT NULL
+      AND run.run_id = $2::text
+    UNION
+    SELECT inp.context_key
+    FROM agent_runtime_inputs inp
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = inp.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND $3::text IS NOT NULL
+      AND (
+        inp.source_message_id = $3::text
+        OR (
+          jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+          AND (inp.payload->'invocationMessageIds') ? $3::text
+        )
+      )
+    UNION
+    SELECT ctx.context_key
+    FROM messages msg
+    JOIN rooms r
+      ON r.id = msg.room_id
+     AND r.tenant_id = msg.tenant_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.tenant_id = msg.tenant_id
+     AND ctx.context_kind = 'meta'
+     AND ctx.terminal_reason IS NULL
+     AND ctx.room_id = coalesce(r.parent_room_id, r.id)
+    WHERE msg.tenant_id = $1::text
+      AND $3::text IS NOT NULL
+      AND msg.id = $3::text
+) candidates
+ORDER BY context_key ASC
+`
+
+type ListMetaContextKeysForRoutineCancelParams struct {
+	TenantID     string      `json:"tenant_id"`
+	RunSessionID pgtype.Text `json:"run_session_id"`
+	MessageID    pgtype.Text `json:"message_id"`
+}
+
+// Returns every Meta execution context key that holds or may ingest a routine
+// run's trigger message or local run, sorted ascending for deadlock-free locking.
+func (q *Queries) ListMetaContextKeysForRoutineCancel(ctx context.Context, arg ListMetaContextKeysForRoutineCancelParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listMetaContextKeysForRoutineCancel, arg.TenantID, arg.RunSessionID, arg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var context_key string
+		if err := rows.Scan(&context_key); err != nil {
+			return nil, err
+		}
+		items = append(items, context_key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOverdueRoomReminderOccurrences = `-- name: ListOverdueRoomReminderOccurrences :many
 SELECT reminder.id, reminder.next_run_at
 FROM room_reminders reminder
@@ -1863,6 +2102,67 @@ func (q *Queries) ListRoomReminders(ctx context.Context, arg ListRoomRemindersPa
 			&i.MissedRunGraceMinutes,
 			&i.RunsInMode,
 			&i.ResultsToMode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoutineMessageInputsInContext = `-- name: ListRoutineMessageInputsInContext :many
+SELECT inp.input_id,
+       inp.status AS input_status,
+       coalesce(run.run_id, '')::text AS linked_run_id,
+       coalesce(run.status, '')::text AS linked_run_status
+FROM agent_runtime_inputs inp
+LEFT JOIN agent_local_run_inputs rel
+  ON rel.context_key = inp.context_key
+ AND rel.input_id = inp.input_id
+ AND rel.relation = 'initial'
+LEFT JOIN agent_local_runs run
+  ON run.run_id = rel.run_id
+ AND run.context_key = rel.context_key
+WHERE inp.context_key = $1::text
+  AND (
+    inp.source_message_id = $2::text
+    OR (
+      jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+      AND (inp.payload->'invocationMessageIds') ? $2::text
+    )
+  )
+ORDER BY inp.input_sequence, inp.input_id
+`
+
+type ListRoutineMessageInputsInContextParams struct {
+	ContextKey string `json:"context_key"`
+	MessageID  string `json:"message_id"`
+}
+
+type ListRoutineMessageInputsInContextRow struct {
+	InputID         string `json:"input_id"`
+	InputStatus     string `json:"input_status"`
+	LinkedRunID     string `json:"linked_run_id"`
+	LinkedRunStatus string `json:"linked_run_status"`
+}
+
+func (q *Queries) ListRoutineMessageInputsInContext(ctx context.Context, arg ListRoutineMessageInputsInContextParams) ([]ListRoutineMessageInputsInContextRow, error) {
+	rows, err := q.db.Query(ctx, listRoutineMessageInputsInContext, arg.ContextKey, arg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoutineMessageInputsInContextRow{}
+	for rows.Next() {
+		var i ListRoutineMessageInputsInContextRow
+		if err := rows.Scan(
+			&i.InputID,
+			&i.InputStatus,
+			&i.LinkedRunID,
+			&i.LinkedRunStatus,
 		); err != nil {
 			return nil, err
 		}
@@ -2248,6 +2548,48 @@ func (q *Queries) LockActiveOnceWaitReminderBySourceKey(ctx context.Context, arg
 		&i.ResultsToMode,
 	)
 	return i, err
+}
+
+const lockAgentExecutionContextsForUpdate = `-- name: LockAgentExecutionContextsForUpdate :many
+SELECT context_key, tenant_id, agent_actor_id, agent_management_id, coalesce(room_id, '')::text AS room_id
+FROM agent_execution_contexts
+WHERE context_key = ANY($1::text[])
+ORDER BY context_key ASC
+FOR UPDATE
+`
+
+type LockAgentExecutionContextsForUpdateRow struct {
+	ContextKey        string `json:"context_key"`
+	TenantID          string `json:"tenant_id"`
+	AgentActorID      string `json:"agent_actor_id"`
+	AgentManagementID string `json:"agent_management_id"`
+	RoomID            string `json:"room_id"`
+}
+
+func (q *Queries) LockAgentExecutionContextsForUpdate(ctx context.Context, contextKeys []string) ([]LockAgentExecutionContextsForUpdateRow, error) {
+	rows, err := q.db.Query(ctx, lockAgentExecutionContextsForUpdate, contextKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockAgentExecutionContextsForUpdateRow{}
+	for rows.Next() {
+		var i LockAgentExecutionContextsForUpdateRow
+		if err := rows.Scan(
+			&i.ContextKey,
+			&i.TenantID,
+			&i.AgentActorID,
+			&i.AgentManagementID,
+			&i.RoomID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockDueRoomReminderOccurrence = `-- name: LockDueRoomReminderOccurrence :one
@@ -2771,6 +3113,27 @@ func (q *Queries) ResolveReminderHumanRoomAuthority(ctx context.Context, arg Res
 		&i.RoomArchived,
 	)
 	return i, err
+}
+
+const routineRunMessageExists = `-- name: RoutineRunMessageExists :one
+SELECT EXISTS (
+    SELECT 1
+    FROM messages
+    WHERE id = $1::text
+      AND tenant_id = $2::text
+)::boolean
+`
+
+type RoutineRunMessageExistsParams struct {
+	MessageID string `json:"message_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) RoutineRunMessageExists(ctx context.Context, arg RoutineRunMessageExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, routineRunMessageExists, arg.MessageID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const stopWatchPRReminder = `-- name: StopWatchPRReminder :one

@@ -127,7 +127,7 @@ func TestHeadersWhereFilterDoesNotReadAttackerBodyAndSupportsContains(t *testing
 		t.Fatalf("authorization leaked into preview: %+v", preview)
 	}
 
-	// Historical replay with persisted SanitizedHeaders evaluates headers.* deterministically.
+	// Historical replay with persisted SanitizedHeaders evaluates headers.* deterministically when contains is absent.
 	ep := Endpoint{ID: "wh_0123456789abcdef", Adapter: AdapterGitHub}
 	withHeaders := Delivery{
 		ID:               "whd_1",
@@ -136,15 +136,37 @@ func TestHeadersWhereFilterDoesNotReadAttackerBodyAndSupportsContains(t *testing
 		PayloadSummary:   map[string]any{"action": "published", "message": "CRITICAL Out Of Memory"},
 		SanitizedHeaders: map[string]string{"x-github-event": "release"},
 	}
-	item := EvaluateDeliveryCheck(ep, withHeaders, filters)
+	headersOnlyFilters := FilterConfig{
+		Where: filters.Where,
+		Pick:  filters.Pick,
+	}
+	item := EvaluateDeliveryCheck(ep, withHeaders, headersOnlyFilters)
 	if item.Indeterminate || !item.Matched {
-		t.Fatalf("expected deterministic match on delivery with sanitized_headers, got %+v", item)
+		t.Fatalf("expected deterministic match on delivery with sanitized_headers and no contains, got %+v", item)
+	}
+
+	// P2-7: Historical replay with `contains` MUST be marked indeterminate because
+	// stored payload_summary is re-encoded/bounded and drops raw whitespace/formatting
+	// (e.g. `{"a": "foo"}` vs `{"a":"foo"}`).
+	containsItem := EvaluateDeliveryCheck(ep, withHeaders, filters)
+	if !containsItem.Indeterminate || containsItem.Matched {
+		t.Fatalf("expected indeterminate on historical delivery when contains filter is set, got %+v", containsItem)
+	}
+	whitespaceReplay := Delivery{
+		ID:             "whd_ws",
+		Status:         "routed_proactive",
+		ReceivedAt:     time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		PayloadSummary: map[string]any{"a": "foo"},
+	}
+	wsItem := EvaluateDeliveryCheck(ep, whitespaceReplay, FilterConfig{Contains: `"a": "foo"`})
+	if !wsItem.Indeterminate || wsItem.Matched {
+		t.Fatalf("expected indeterminate for whitespace-sensitive contains on historical replay, got %+v", wsItem)
 	}
 
 	// Legacy delivery without SanitizedHeaders marks headers.* indeterminate.
 	legacy := withHeaders
 	legacy.SanitizedHeaders = nil
-	legacyItem := EvaluateDeliveryCheck(ep, legacy, filters)
+	legacyItem := EvaluateDeliveryCheck(ep, legacy, headersOnlyFilters)
 	if !legacyItem.Indeterminate {
 		t.Fatalf("expected indeterminate on legacy delivery lacking sanitized_headers, got %+v", legacyItem)
 	}
@@ -356,5 +378,58 @@ func TestWorkflowRunUntrustedFieldsEscapeBracketsAgainstConclusionSpoofing(t *te
 		if !slices.Contains(ow.EventKinds, "workflow_finished:success") {
 			t.Fatalf("expected workflow_finished:success in EventKinds: %+v", ow.EventKinds)
 		}
+	}
+}
+
+func TestParseEventDoesNotLeakEndpointIDOrSecretsAndMergeFilterPatchPreservesFields(t *testing.T) {
+	t.Parallel()
+
+	realHookID := "wh_0123456789abcdef0123456789abcdef"
+	secret := "whsec_VerySecretSigningKey98765"
+	bearer := "Bearer super_secret_token_9999999"
+
+	ep := Endpoint{
+		ID:           realHookID,
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		Name:         "Alerts https://api.example/hooks/v1/" + realHookID + " " + secret,
+		Adapter:      AdapterStandard,
+	}
+	payload := `{"service":"billing","authorization":"` + bearer + `","nested":{"api_key":"sk-1234567890123456789012345","note":"hook ` + realHookID + `"}}`
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	ev, err := ParseEvent(ep, http.Header{}, []byte(payload), doc, ApplyPick(doc, nil), "whd_secret_1")
+	if err != nil {
+		t.Fatalf("ParseEvent: %v", err)
+	}
+	// P1-7 & P2-8: ParseEvent summary must NEVER leak raw realHookID, /hooks/v1/, signing secret, or picked secrets.
+	for _, forbidden := range []string{realHookID, "/hooks/v1/", secret, "super_secret_token_9999999", "sk-1234567890123456789012345"} {
+		if strings.Contains(ev.Summary, forbidden) {
+			t.Fatalf("ParseEvent summary leaked %q:\n%s", forbidden, ev.Summary)
+		}
+	}
+
+	// P2-9: MergeFilterPatch updating only `contains` must preserve existing where, pick, and subject_from.
+	existing := FilterConfig{
+		Where:       []WhereRule{{Path: "env", Op: "eq", Value: "prod"}},
+		Pick:        []string{"service", "message"},
+		SubjectFrom: "service",
+		Contains:    "old",
+	}
+	newContains := "panic"
+	merged := MergeFilterPatch(existing, FilterPatch{Contains: &newContains})
+	if merged.Contains != "panic" {
+		t.Fatalf("merged.Contains = %q, want panic", merged.Contains)
+	}
+	if len(merged.Where) != 1 || merged.Where[0].Path != "env" || merged.Where[0].Value != "prod" {
+		t.Fatalf("merged.Where was clobbered: %+v", merged.Where)
+	}
+	if !slices.Equal(merged.Pick, []string{"service", "message"}) {
+		t.Fatalf("merged.Pick was clobbered: %+v", merged.Pick)
+	}
+	if merged.SubjectFrom != "service" {
+		t.Fatalf("merged.SubjectFrom was clobbered: %q", merged.SubjectFrom)
 	}
 }

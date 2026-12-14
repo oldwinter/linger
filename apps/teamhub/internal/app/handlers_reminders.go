@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -471,16 +472,22 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 		model.FinishedAt = &finished
 	}
 	if run.Summary != "" {
-		summary := run.Summary
-		model.Summary = &summary
+		summary := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes)
+		if summary != "" {
+			model.Summary = &summary
+		}
 	}
 	if run.ErrorMessage != "" {
-		errMsg := run.ErrorMessage
-		model.ErrorMessage = &errMsg
+		errMsg := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes)
+		if errMsg != "" {
+			model.ErrorMessage = &errMsg
+		}
 	}
 	if run.TriggerPayloadSummary != "" {
-		triggerSummary := run.TriggerPayloadSummary
-		model.TriggerPayloadSummary = &triggerSummary
+		triggerSummary := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary)
+		if triggerSummary != "" {
+			model.TriggerPayloadSummary = &triggerSummary
+		}
 	}
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID

@@ -20,7 +20,7 @@ type roomWorkItemsStore interface {
 	GetOwnedActiveAgentForRoomWorkItems(ctx context.Context, arg store.GetOwnedActiveAgentForRoomWorkItemsParams) (string, error)
 	ListWorkItemsForRoom(ctx context.Context, arg store.ListWorkItemsForRoomParams) ([]store.WorkItem, error)
 	ListVisibleRoomDisplayNamesForHuman(ctx context.Context, arg store.ListVisibleRoomDisplayNamesForHumanParams) ([]store.ListVisibleRoomDisplayNamesForHumanRow, error)
-	loadWorkItems(ctx context.Context, records []store.WorkItem) ([]Item, error)
+	loadWorkItems(ctx context.Context, records []store.WorkItem, viewerActorID string) ([]Item, error)
 }
 
 type storeRoomWorkItemsAdapter struct {
@@ -47,8 +47,8 @@ func (a storeRoomWorkItemsAdapter) ListVisibleRoomDisplayNamesForHuman(ctx conte
 	return a.queries.ListVisibleRoomDisplayNamesForHuman(ctx, arg)
 }
 
-func (a storeRoomWorkItemsAdapter) loadWorkItems(ctx context.Context, records []store.WorkItem) ([]Item, error) {
-	return loadItems(ctx, a.queries, records)
+func (a storeRoomWorkItemsAdapter) loadWorkItems(ctx context.Context, records []store.WorkItem, viewerActorID string) ([]Item, error) {
+	return loadItemsForViewer(ctx, a.queries, records, viewerActorID)
 }
 
 type roomPageCursor struct {
@@ -144,7 +144,7 @@ func listForRoomWithStore(
 	if hasMore {
 		records = records[:filter.Limit]
 	}
-	items, err := reader.loadWorkItems(ctx, records)
+	items, err := reader.loadWorkItems(ctx, records, caller.ID)
 	if err != nil {
 		return Page{}, err
 	}
