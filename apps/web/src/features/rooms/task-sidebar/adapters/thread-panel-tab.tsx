@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useSearchParams } from "react-router";
+import { useLocation, useSearchParams } from "react-router";
 
 import type {
   TeamHubActorRef,
@@ -7,6 +7,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { ThreadPanel } from "../../chat/thread-panel";
+import { readSourceJumpNonce } from "../../source-jump";
 
 export function ThreadPanelTab({
   accountId,
@@ -27,6 +28,7 @@ export function ThreadPanelTab({
   rootMentions?: TeamHubActorRef[];
   tenantId: string;
 }) {
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const [threadRoomId, setThreadRoomId] = useState(
     anchorMessage.thread?.room_id,
@@ -37,6 +39,9 @@ export function ThreadPanelTab({
     : null;
   const linkedMessageHighlight = activeThreadLink
     ? searchParams.get("highlight") || null
+    : null;
+  const linkedJumpNonce = activeThreadLink
+    ? readSourceJumpNonce(location.state)
     : null;
   // Activity observes this conversation's Run Status Query, including while its tab
   // is hidden. Keep only that source mounted so its existing SSE stays alive.
@@ -57,6 +62,7 @@ export function ThreadPanelTab({
       {hidden && !keepMounted ? null : (
         <ThreadPanel
           accountId={accountId}
+          linkedJumpNonce={linkedJumpNonce}
           linkedMessageHighlight={linkedMessageHighlight}
           linkedMessageId={linkedMessageId}
           mentionOptions={mentionOptions}

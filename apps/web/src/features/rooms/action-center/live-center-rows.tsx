@@ -13,7 +13,6 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import type { KeyboardEvent, ReactNode } from "react";
-import { Link } from "react-router";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -35,8 +34,10 @@ import {
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
+import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { SourceJumpLink } from "../source-jump-link";
 import { RuntimeFailureDiagnosticsDetails } from "../runtime-status/failure-diagnostics-card";
 import { AgentTaskDecisionCard } from "../task-sidebar/agent-task-sidebar/agent-task-decision-card";
 import {
@@ -80,20 +81,50 @@ export function roomChatHref(
   return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`;
 }
 
-export function decisionMessageHref(
+export function roomMessageHref(
   tenantId: string,
-  decision: TeamHubNeedsYouDecisionItem,
-  roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
+  roomId: string,
+  messageId?: string,
+  roomsById?: ReadonlyMap<string, TeamHubRoomListItem>,
+  threadRootId?: string,
 ): string {
-  const targetRoom = roomsById.get(decision.room_id);
+  const decodedRoomId = safeDecodeURIComponent(roomId);
+  const decodedMessageId = messageId
+    ? safeDecodeURIComponent(messageId)
+    : undefined;
+  const decodedThreadRootId = threadRootId
+    ? safeDecodeURIComponent(threadRootId)
+    : undefined;
+  const targetRoom = roomsById?.get(decodedRoomId);
   if (
     targetRoom?.kind === "thread" &&
     targetRoom.parent_room_id &&
     targetRoom.root_message_id
   ) {
-    return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.parent_room_id)}/chat?thread=${encodeURIComponent(targetRoom.root_message_id)}&message=${encodeURIComponent(decision.message_id)}`;
+    const params = new URLSearchParams();
+    params.set("thread", targetRoom.root_message_id);
+    if (decodedMessageId) params.set("message", decodedMessageId);
+    return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.parent_room_id)}/chat?${params.toString()}`;
   }
-  return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(decision.room_id)}/chat?message=${encodeURIComponent(decision.message_id)}`;
+  const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(decodedRoomId)}/chat`;
+  if (!decodedThreadRootId && !decodedMessageId) return base;
+  const params = new URLSearchParams();
+  if (decodedThreadRootId) params.set("thread", decodedThreadRootId);
+  if (decodedMessageId) params.set("message", decodedMessageId);
+  return `${base}?${params.toString()}`;
+}
+
+export function decisionMessageHref(
+  tenantId: string,
+  decision: TeamHubNeedsYouDecisionItem,
+  roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
+): string {
+  return roomMessageHref(
+    tenantId,
+    decision.room_id,
+    decision.message_id,
+    roomsById,
+  );
 }
 
 export function LiveCenterSectionHeader({
@@ -206,7 +237,7 @@ export function LiveCenterWorkItemRow({
   onCloseItem?: () => void;
   onDecisionSubmitted?: () => void;
   onDoneItem?: () => void;
-  onJumpToRoom?: (roomId: string) => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void;
   onOpen: () => void;
   onResume?: () => void;
@@ -399,7 +430,15 @@ export function LiveCenterWorkItemRow({
             <button
               aria-label={t(m.openChatAria, { name: roomName ?? item.title })}
               className={LIVE_CENTER_HOVER_ICON_BTN}
-              onClick={() => onJumpToRoom(roomId)}
+              onClick={() => {
+                const targetMessageId =
+                  primaryDecision?.room_id === roomId
+                    ? primaryDecision.message_id
+                    : roomId === item.origin_room_id
+                      ? item.origin_message_id
+                      : undefined;
+                onJumpToRoom(roomId, targetMessageId);
+              }}
               title={t(m.openChatAction)}
               type="button"
             >
@@ -514,15 +553,15 @@ export function LiveCenterDecisionCard({
             <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
           ) : null}
 
-          <Link
+          <SourceJumpLink
             aria-label={t(m.openChatAria, { name: decision.room_name })}
             className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             to={href}
           >
             <span>{t(m.openChatAction)}</span>
             <Icon icon={ArrowUpRight01Icon} size={11} />
-          </Link>
+          </SourceJumpLink>
         </div>
       </div>
 
@@ -647,17 +686,17 @@ export function LiveCenterRunningTaskRow({
               <span>{t(m.openTaskDetails)}</span>
             </button>
           ) : null}
-          <Link
+          <SourceJumpLink
             aria-label={t(m.openChatAria, {
               name: originRoomName ?? task.origin_room_id,
             })}
             className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             to={liveCenterRoomChatPath(tenantId, task.origin_room_id)}
           >
             <span>{t(m.openChatAction)}</span>
             <Icon icon={ArrowUpRight01Icon} size={11} />
-          </Link>
+          </SourceJumpLink>
         </div>
       </div>
     </div>
@@ -739,15 +778,15 @@ export function LiveCenterActiveRoomRow({
             <span>{stopping ? t(m.stoppingRun) : t(m.stopRun)}</span>
           </button>
         ) : null}
-        <Link
+        <SourceJumpLink
           aria-label={t(m.openChatAria, { name })}
           className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
-          onClick={onNavigate}
+          onNavigate={onNavigate}
           to={roomChatHref(tenantId, room)}
         >
           <span>{t(m.openChatAction)}</span>
           <Icon icon={ArrowUpRight01Icon} size={11} />
-        </Link>
+        </SourceJumpLink>
       </div>
 
       {threads.length > 0 ? (
@@ -792,15 +831,15 @@ export function LiveCenterActiveRoomRow({
                       </span>
                     </button>
                   ) : null}
-                  <Link
+                  <SourceJumpLink
                     aria-label={t(m.openChatAria, { name: threadName })}
                     className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
-                    onClick={onNavigate}
+                    onNavigate={onNavigate}
                     to={roomChatHref(tenantId, thread)}
                   >
                     <span>{t(m.openRoom)}</span>
                     <Icon icon={ArrowRight01Icon} size={10} />
-                  </Link>
+                  </SourceJumpLink>
                 </div>
               </li>
             );
@@ -901,15 +940,15 @@ export function LiveCenterAttentionRoomRow({
             <span>{marking ? t(m.markingAsRead) : t(m.markAsRead)}</span>
           </button>
         ) : null}
-        <Link
+        <SourceJumpLink
           aria-label={t(m.openChatAria, { name })}
           className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
-          onClick={onNavigate}
+          onNavigate={onNavigate}
           to={href}
         >
           <span>{t(m.openChatAction)}</span>
           <Icon icon={ArrowUpRight01Icon} size={11} />
-        </Link>
+        </SourceJumpLink>
       </div>
 
       {threads.length > 0 ? (
@@ -952,15 +991,15 @@ export function LiveCenterAttentionRoomRow({
                         </span>
                       </button>
                     ) : null}
-                    <Link
+                    <SourceJumpLink
                       aria-label={t(m.openChatAria, { name: childName })}
                       className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
-                      onClick={onNavigate}
+                      onNavigate={onNavigate}
                       to={childHref}
                     >
                       <span>{t(m.openRoom)}</span>
                       <Icon icon={ArrowRight01Icon} size={10} />
-                    </Link>
+                    </SourceJumpLink>
                   </div>
                 </div>
                 {child.failedRun ? (
@@ -996,6 +1035,63 @@ interface TrackingSourceTarget {
   label: string;
 }
 
+const TRACKING_WIKI_COLLECTIONS = new Set([
+  "adrs",
+  "clients",
+  "contacts",
+  "ideas",
+  "projects",
+  "runbooks",
+  "topics",
+]);
+
+function extractCalendarDate(raw: string): string | undefined {
+  const match = /\b(\d{4}-\d{2}-\d{2})\b/.exec(raw);
+  if (!match?.[1]) return undefined;
+  const candidate = match[1];
+  const [year, month, day] = candidate.split("-").map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return candidate;
+}
+
+function libraryDayHref(tenantId: string, date?: string): string {
+  const base = `/t/${encodeURIComponent(tenantId)}/library/day`;
+  return date ? `${base}?date=${encodeURIComponent(date)}` : base;
+}
+
+function safeSameTenantInternalPath(
+  raw: string,
+  tenantId: string,
+): string | null {
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("..")) {
+    return null;
+  }
+  const encodedTenant = encodeURIComponent(tenantId);
+  const rawPrefix = `/t/${tenantId}/`;
+  const encodedPrefix = `/t/${encodedTenant}/`;
+  if (raw.startsWith(rawPrefix)) {
+    return `${encodedPrefix}${raw.slice(rawPrefix.length)}`;
+  }
+  if (raw.startsWith(encodedPrefix)) {
+    return raw;
+  }
+  if (raw.startsWith("/rooms/")) {
+    return `/t/${encodedTenant}${raw}`;
+  }
+  return null;
+}
+
 export function resolveTrackingItemSourceLink(
   sourceRef: string | undefined,
   tenantId: string,
@@ -1005,30 +1101,161 @@ export function resolveTrackingItemSourceLink(
   if (!raw) return null;
 
   const teamHubRoomMatch =
-    /^teamhub:\/\/rooms\/([^/?#]+)(?:\/messages\/([^/?#]+))?/.exec(raw);
+    /^teamhub:\/\/rooms?\/([^/?#]+)(?:\/(?:messages?|msg)\/([^/?#]+)|\/(?:messages?|chat))?(?:\?([^#]*))?(?:#(.*))?$/i.exec(
+      raw,
+    );
   if (teamHubRoomMatch?.[1]) {
-    const roomId = teamHubRoomMatch[1];
-    const messageId = teamHubRoomMatch[2];
+    const roomId = safeDecodeURIComponent(teamHubRoomMatch[1]);
+    const query = teamHubRoomMatch[3]
+      ? new URLSearchParams(teamHubRoomMatch[3])
+      : null;
+    const messageId =
+      teamHubRoomMatch[2] ||
+      query?.get("message") ||
+      query?.get("msg") ||
+      query?.get("m") ||
+      undefined;
+    const threadId = query?.get("thread") || undefined;
     const targetRoom = roomsById?.get(roomId);
     const label = targetRoom ? roomDisplayName(targetRoom) : raw;
-    const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`;
     return {
       external: false,
-      href: messageId
-        ? `${base}?message=${encodeURIComponent(messageId)}`
-        : base,
+      href: roomMessageHref(tenantId, roomId, messageId, roomsById, threadId),
       label,
     };
   }
 
-  const shortRoomMatch = /^room:([^/?#]+)$/.exec(raw);
+  const documentMatch =
+    /^(?:teamhub:\/\/documents\/|document:\/\/)([^/?#]+)(?:\/versions\/([^/?#]+))?/i.exec(
+      raw,
+    );
+  if (documentMatch?.[1]) {
+    const documentId = safeDecodeURIComponent(documentMatch[1]);
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(documentId)}`,
+      label: raw,
+    };
+  }
+
+  const workItemMatch =
+    /^(?:teamhub:\/\/work-items\/|work[_-]item:)([^/?#]+)$/i.exec(raw);
+  if (workItemMatch?.[1]) {
+    const workItemId = safeDecodeURIComponent(workItemMatch[1]);
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(workItemId)}`,
+      label: raw,
+    };
+  }
+
+  const teamHubPocketNoteMatch =
+    /^teamhub:\/\/pocket-notes\/(\d{4}-\d{2}-\d{2})/i.exec(raw);
+  if (teamHubPocketNoteMatch?.[1]) {
+    const date = extractCalendarDate(teamHubPocketNoteMatch[1]);
+    return {
+      external: false,
+      href: libraryDayHref(tenantId, date),
+      label: raw,
+    };
+  }
+
+  const teamHubMemoryMatch =
+    /^teamhub:\/\/memory\/(daily|weekly)(?:\/([^/?#]+))?/i.exec(raw);
+  if (teamHubMemoryMatch?.[1]) {
+    if (teamHubMemoryMatch[1].toLowerCase() === "weekly") {
+      return {
+        external: false,
+        href: `/t/${encodeURIComponent(tenantId)}/library/week`,
+        label: raw,
+      };
+    }
+    const date = extractCalendarDate(teamHubMemoryMatch[2] ?? raw);
+    return {
+      external: false,
+      href: libraryDayHref(tenantId, date),
+      label: raw,
+    };
+  }
+
+  const shortRoomMatch =
+    /^room:([^/?#:]+)(?:(?:\/(?:messages?|msg)\/|:messages?:|:msg:|#)([^/?#&]+))?(?:\?([^#]*))?$/i.exec(
+      raw,
+    );
   if (shortRoomMatch?.[1]) {
-    const roomId = shortRoomMatch[1];
+    const roomId = safeDecodeURIComponent(shortRoomMatch[1]);
+    const query = shortRoomMatch[3]
+      ? new URLSearchParams(shortRoomMatch[3])
+      : null;
+    const messageId =
+      shortRoomMatch[2] ||
+      query?.get("message") ||
+      query?.get("msg") ||
+      undefined;
+    const threadId = query?.get("thread") || undefined;
     const targetRoom = roomsById?.get(roomId);
     return {
       external: false,
-      href: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+      href: roomMessageHref(tenantId, roomId, messageId, roomsById, threadId),
       label: targetRoom ? roomDisplayName(targetRoom) : raw,
+    };
+  }
+
+  const slashRoomMessageMatch = /^([^/?#]+)\/([^/?#]+)$/.exec(raw);
+  if (slashRoomMessageMatch?.[1] && slashRoomMessageMatch[2]) {
+    const first = safeDecodeURIComponent(slashRoomMessageMatch[1]);
+    const second = safeDecodeURIComponent(slashRoomMessageMatch[2]);
+    const matchedKnownRoom = roomsById?.has(first);
+    const looksLikeRoomMsg =
+      /^room[_-]/i.test(first) && /^(?:msg|message)[_-]/i.test(second);
+    if (matchedKnownRoom || looksLikeRoomMsg) {
+      const targetRoom = roomsById?.get(first);
+      return {
+        external: false,
+        href: roomMessageHref(tenantId, first, second, roomsById),
+        label: targetRoom ? roomDisplayName(targetRoom) : raw,
+      };
+    }
+  }
+
+  const evidenceSessionMatch =
+    /^(?:[^/?#]+\/)?evidence\/(\d{4}-\d{2}-\d{2})\/sessions\/(.+?)(?:\.md)?$/i.exec(
+      raw,
+    );
+  if (evidenceSessionMatch?.[1] && evidenceSessionMatch[2]) {
+    const date = extractCalendarDate(evidenceSessionMatch[1]);
+    const sessionTarget = safeDecodeURIComponent(evidenceSessionMatch[2]);
+    if (
+      sessionTarget.toLowerCase() === "pocket-note" ||
+      sessionTarget.toLowerCase().startsWith("recordings/")
+    ) {
+      return {
+        external: false,
+        href: libraryDayHref(tenantId, date),
+        label: raw,
+      };
+    }
+    const targetRoom = roomsById?.get(sessionTarget);
+    if (targetRoom || /^room[_-]/i.test(sessionTarget)) {
+      return {
+        external: false,
+        href: roomMessageHref(tenantId, sessionTarget, undefined, roomsById),
+        label: targetRoom ? roomDisplayName(targetRoom) : raw,
+      };
+    }
+    return {
+      external: false,
+      href: libraryDayHref(tenantId, date),
+      label: raw,
+    };
+  }
+
+  const internalPath = safeSameTenantInternalPath(raw, tenantId);
+  if (internalPath) {
+    return {
+      external: false,
+      href: internalPath,
+      label: raw,
     };
   }
 
@@ -1047,6 +1274,16 @@ export function resolveTrackingItemSourceLink(
     }
   }
 
+  const meetingIdMatch = /^meeting:([^/?#]+)$/i.exec(raw);
+  if (meetingIdMatch?.[1]) {
+    const meetingId = safeDecodeURIComponent(meetingIdMatch[1]);
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/library/meetings?entry=${encodeURIComponent(meetingId)}`,
+      label: raw,
+    };
+  }
+
   if (/^Meetings\//i.test(raw)) {
     return {
       external: false,
@@ -1056,19 +1293,35 @@ export function resolveTrackingItemSourceLink(
   }
 
   if (
-    /^(?:pocket_note:|Pocket Notes\/|memory\/pocket-notes\/|Daily\/)/i.test(raw)
+    /^(?:pocket_note:|Pocket Notes\/|memory\/pocket-notes\/|Daily\/|memory:daily_report:)/i.test(
+      raw,
+    )
   ) {
     return {
       external: false,
-      href: `/t/${encodeURIComponent(tenantId)}/library/day`,
+      href: libraryDayHref(tenantId, extractCalendarDate(raw)),
       label: raw,
     };
   }
 
-  if (/^Weekly\//i.test(raw)) {
+  if (/^(?:Weekly\/|memory:weekly_report:)/i.test(raw)) {
     return {
       external: false,
       href: `/t/${encodeURIComponent(tenantId)}/library/week`,
+      label: raw,
+    };
+  }
+
+  const wikiMatch = /^wiki(?:[:/]([a-z-]+))?(?:\/.*)?$/i.exec(raw);
+  if (wikiMatch) {
+    const collection = wikiMatch[1]?.toLowerCase();
+    const base = `/t/${encodeURIComponent(tenantId)}/library/wiki`;
+    return {
+      external: false,
+      href:
+        collection && TRACKING_WIKI_COLLECTIONS.has(collection)
+          ? `${base}/${encodeURIComponent(collection)}`
+          : base,
       label: raw,
     };
   }
@@ -1209,18 +1462,18 @@ export function LiveCenterDueTrackingRow({
                 <Icon icon={ArrowUpRight01Icon} size={12} />
               </a>
             ) : (
-              <Link
+              <SourceJumpLink
                 aria-label={t(m.trackingOpenSourceAria, {
                   content: item.content,
                 })}
                 className={trackingSourceLinkClass}
-                onClick={onNavigate}
+                onNavigate={onNavigate}
                 title={sourceLink.label}
                 to={sourceLink.href}
               >
                 <span className="truncate">{t(m.trackingOpenSource)}</span>
                 <Icon icon={ArrowRight01Icon} size={12} />
-              </Link>
+              </SourceJumpLink>
             )
           ) : null}
         </div>

@@ -479,6 +479,7 @@
     "upNextLookFailed": "无法启动巡检。",
     "viewAll": "全部",
     "viewLive": "进行中",
+    "viewMoreItems": "查看其余 {count} 项",
     "viewNeedsYou": "待你处理",
     "viewRunningTab": "查看运行中",
     "viewSchedule": "自动化",

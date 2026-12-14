@@ -124,6 +124,8 @@ const ignoreProfile = () => undefined;
 
 interface ThreadPanelProps {
   accountId: string;
+  /** Monotonic nonce bumped on repeated explicit source jumps to the same reply. */
+  linkedJumpNonce?: number | null;
   /** Keyword matched by global search to highlight in the linked reply. */
   linkedMessageHighlight?: string | null;
   /** Reply ID targeted by a `?thread=...&message=...` deep link. */
@@ -143,6 +145,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
 function ThreadPanelContent({
   accountId,
+  linkedJumpNonce = null,
   linkedMessageHighlight = null,
   linkedMessageId = null,
   mentionOptions = emptyActors,
@@ -399,6 +402,7 @@ function ThreadPanelContent({
   }, [linkedInThread, linkedMessageId, messagesQuery]);
   const timeline = useRoomTimelineScroll({
     firstMessageId: replies[0]?.id,
+    linkedJumpNonce,
     linkedMessageId,
     linkedMessageReady: linkedInThread,
     messageCount: threadMessages.length,
@@ -481,6 +485,11 @@ function ThreadPanelContent({
           focusHighlight={
             linkedMessageId && message.id === linkedMessageId
               ? linkedMessageHighlight
+              : undefined
+          }
+          focusNonce={
+            linkedMessageId && message.id === linkedMessageId
+              ? linkedJumpNonce
               : undefined
           }
           isAuthorMember={rowContext.memberIds.has(message.author.id)}

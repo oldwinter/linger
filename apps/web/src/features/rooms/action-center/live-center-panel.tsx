@@ -28,7 +28,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
-import { useNavigate } from "react-router";
+import { createPath, useLocation, useNavigate } from "react-router";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -36,6 +36,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouHerdrTerminalItem,
   TeamHubRoomListItem,
+  TeamHubRoutine,
   TeamHubTenantAgent,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -46,7 +47,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
-import { tenantAgentsQueryOptions } from "../room-queries";
+import { tenantRoutinesQueryOptions } from "../../routines/routines-queries";
+import {
+  tenantAgentsQueryOptions,
+  tenantRoutinesQueryKey,
+} from "../room-queries";
 import { openFailedRunActivityTab } from "../runtime-status/failure-diagnostics-card";
 import {
   AgentTaskItemDetail,
@@ -56,6 +61,7 @@ import {
   AGENT_SIDEBAR_GROUP_ORDER,
   type AgentSidebarGroupId,
 } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
+import { createSourceJumpState } from "../source-jump";
 import { openPanelTab } from "../task-sidebar/panel-tab-store";
 import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
 import type {
@@ -69,7 +75,10 @@ import {
 } from "../working-now";
 import type { ActionCenterTab } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
-import { LiveCenterAutomationsSection } from "./live-center-automations";
+import {
+  LiveCenterAutomationsSection,
+  selectLiveCenterAutomations,
+} from "./live-center-automations";
 import {
   LIVE_CENTER_DESKTOP_HEADER_CLASS,
   LIVE_CENTER_SIDEBAR_SHELL_CLASS,
@@ -81,6 +90,8 @@ import {
   LiveCenterFilterPopover,
   LiveCenterLoadingSkeleton,
   LiveCenterRecentlyCompletedSection,
+  LiveCenterTabBar,
+  type LiveCenterTabItem,
 } from "./live-center-controls";
 import {
   GROUP_LABEL_MESSAGES,
@@ -103,11 +114,10 @@ import { LiveCenterNetworkStrip } from "./live-center-network-strip";
 import {
   LiveCenterFilterChip,
   LiveCenterWorkItemRow,
+  roomMessageHref,
 } from "./live-center-rows";
 import {
-  LIVE_CENTER_LIVE_DOT,
   LIVE_CENTER_TOOLBAR_ICON_BTN,
-  liveCenterRoomChatPath,
   sidebarMessages as tm,
   useDesktopComputer,
 } from "./live-center-ui";
@@ -203,6 +213,7 @@ export function LiveCenterPanel({
 }: LiveCenterPanelProps) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const location = useLocation();
   const navigate = useNavigate();
   const generatedTitleId = useId();
   const titleId = externalTitleId ?? generatedTitleId;
@@ -244,7 +255,6 @@ export function LiveCenterPanel({
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
-  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const rowRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const lastOpenedItemIdRef = useRef<string | null>(null);
 
@@ -338,6 +348,24 @@ export function LiveCenterPanel({
       queryKey: ["teamhub", tenantId, "agents"] as const,
       retry: false,
       staleTime: 60_000,
+    },
+    queryClient ?? detachedQueryClient,
+  );
+
+  const routinesQuery = useQuery(
+    {
+      ...(canFetch && runtime
+        ? tenantRoutinesQueryOptions(runtime.client, tenantId)
+        : {
+            queryFn: async () => ({
+              items: [] as TeamHubRoutine[],
+              page: { has_more: false },
+            }),
+            queryKey: tenantRoutinesQueryKey(tenantId),
+          }),
+      enabled: canFetch,
+      retry: false,
+      staleTime: 30_000,
     },
     queryClient ?? detachedQueryClient,
   );
@@ -497,11 +525,20 @@ export function LiveCenterPanel({
   }, [mode, onClose, onNavigate]);
 
   const handleJumpToRoom = useCallback(
-    (roomId: string) => {
+    (roomId: string, messageId?: string) => {
       handleExplicitJump();
-      void navigate(liveCenterRoomChatPath(tenantId, roomId));
+      const targetHref = roomMessageHref(
+        tenantId,
+        roomId,
+        messageId,
+        roomsById,
+      );
+      void navigate(targetHref, {
+        replace: createPath(location) === targetHref,
+        state: createSourceJumpState(),
+      });
     },
-    [handleExplicitJump, navigate, tenantId],
+    [handleExplicitJump, location, navigate, roomsById, tenantId],
   );
 
   const handleOpenRoomTerminals = useCallback(
@@ -525,10 +562,13 @@ export function LiveCenterPanel({
       }
       handleExplicitJump();
       if (targetHref) {
-        void navigate(targetHref);
+        void navigate(targetHref, {
+          replace: createPath(location) === targetHref,
+          state: createSourceJumpState(),
+        });
       }
     },
-    [accountId, handleExplicitJump, navigate, tenantId],
+    [accountId, handleExplicitJump, location, navigate, tenantId],
   );
 
   const toggleGroupCollapsed = useCallback((groupId: AgentSidebarGroupId) => {
@@ -577,12 +617,19 @@ export function LiveCenterPanel({
     [visibleRowOrder],
   );
 
-  const tabs: ReadonlyArray<{
-    count?: number;
-    id: LiveCenterView;
-    label: string;
-    liveDot?: boolean;
-  }> = [
+  const automationsCount = useMemo(
+    () =>
+      selectLiveCenterAutomations({
+        agentActorId: null,
+        nowMs,
+        query: "",
+        rooms,
+        routines: routinesQuery.data?.items,
+      }).length,
+    [nowMs, rooms, routinesQuery.data?.items],
+  );
+
+  const tabs: readonly LiveCenterTabItem[] = [
     { count: model.counts.totalOpen, id: "all", label: t(m.viewAll) },
     { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
     {
@@ -591,28 +638,8 @@ export function LiveCenterPanel({
       label: t(m.viewLive),
       liveDot: model.summary.runningCount > 0,
     },
-    { id: "schedule", label: t(m.viewSchedule) },
+    { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
   ];
-
-  const handleTabKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
-    index: number,
-  ) => {
-    let nextIndex: number | undefined;
-    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
-    else if (event.key === "ArrowLeft")
-      nextIndex = (index - 1 + tabs.length) % tabs.length;
-    else if (event.key === "Home") nextIndex = 0;
-    else if (event.key === "End") nextIndex = tabs.length - 1;
-    if (nextIndex === undefined) return;
-    event.preventDefault();
-    const nextTab = tabs[nextIndex];
-    if (!nextTab) return;
-    setView(nextTab.id);
-    const button = tabButtonRefs.current[nextIndex];
-    button?.focus();
-    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  };
 
   const subtitleText =
     model.counts.needsYou > 0 && model.counts.live > 0
@@ -1076,57 +1103,12 @@ export function LiveCenterPanel({
               ) : null}
             </div>
 
-            <div
-              aria-label={t(m.tabsLabel)}
-              className="flex items-center gap-0.5 rounded-lg bg-app-surface-soft p-0.5"
-              role="tablist"
-            >
-              {tabs.map((tab, index) => {
-                const selected = view === tab.id;
-                return (
-                  <button
-                    aria-selected={selected}
-                    className={cn(
-                      "inline-flex h-7 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                      selected
-                        ? "bg-card text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid={`live-center-tab-${tab.id}`}
-                    id={`${titleId}-tab-${tab.id}`}
-                    key={tab.id}
-                    onClick={() => setView(tab.id)}
-                    onKeyDown={(event) => handleTabKeyDown(event, index)}
-                    ref={(node) => {
-                      tabButtonRefs.current[index] = node;
-                    }}
-                    role="tab"
-                    tabIndex={selected ? 0 : -1}
-                    type="button"
-                  >
-                    {tab.liveDot ? (
-                      <span
-                        aria-hidden="true"
-                        className={LIVE_CENTER_LIVE_DOT}
-                      />
-                    ) : null}
-                    <span className="truncate">{tab.label}</span>
-                    {tab.count !== undefined && tab.count > 0 ? (
-                      <span
-                        className={cn(
-                          "shrink-0 text-[10px] tabular-nums",
-                          selected
-                            ? "text-muted-foreground"
-                            : "text-muted-foreground/75",
-                        )}
-                      >
-                        {tab.count}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+            <LiveCenterTabBar
+              onSelectView={setView}
+              tabs={tabs}
+              titleId={titleId}
+              view={view}
+            />
 
             {filterActive ? (
               <div className="flex flex-wrap items-center gap-1">
@@ -1269,6 +1251,7 @@ export function LiveCenterPanel({
                   compact
                   nowMs={nowMs}
                   onJumpToRoom={handleJumpToRoom}
+                  onViewAll={() => setView("schedule")}
                   query={filter.query}
                   rooms={rooms}
                   tenantId={tenantId}
@@ -1279,6 +1262,7 @@ export function LiveCenterPanel({
                   agentOptions={upNextAgentOptions}
                   compact
                   onPromoted={handleOpenItem}
+                  onViewAll={() => setView("schedule")}
                   query={filter.query}
                   tenantId={tenantId}
                 />

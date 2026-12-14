@@ -38,6 +38,7 @@ import {
   MessageReferenceCitationsSlot,
   saveToHelperMenuItem,
 } from "@/features/helpers/helper-citations-slot";
+import { focusPulseAttributes } from "../source-jump";
 import { useCanTearOffMessage } from "./use-can-tear-off-room";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -46,11 +47,11 @@ import { showToast } from "@/components/ui/toast-store";
 import { FileTypeIcon } from "@/features/library/workspace-file-icon";
 import { documentFileName } from "@/features/library/document-display-name";
 import { isDocumentCardSegment } from "@/features/teamhub/teamhub-message-content";
-import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type {
-  TeamHubDocumentPreviewTarget,
-  TeamHubMessagePresentation,
-  TeamHubPresentedAttachment,
+import {
+  useOptionalTeamHubRuntime,
+  type TeamHubDocumentPreviewTarget,
+  type TeamHubMessagePresentation,
+  type TeamHubPresentedAttachment,
 } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
@@ -61,12 +62,10 @@ import type {
   TeamHubMessageSegment,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
-
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
-
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
 import {
   knownRoomMessageCard,
@@ -248,6 +247,7 @@ interface MessageRowProps {
   focused?: boolean;
   /** Keyword the global search matched; shown as selected text while focused. */
   focusHighlight?: string | null;
+  focusNonce?: number | null;
   workspaceAgentIds: ReadonlySet<string>;
 }
 
@@ -437,6 +437,7 @@ function ConversationMessageRow({
   selectedAsContext = false,
   focused = false,
   focusHighlight,
+  focusNonce,
   workspaceAgentIds,
 }: MessageRowProps) {
   const t = useT();
@@ -865,7 +866,7 @@ function ConversationMessageRow({
       data-current-actor={isOwn}
       data-group-start={showAuthor}
       data-has-reply={onReply ? "true" : undefined}
-      data-focused-message={focused || undefined}
+      {...focusPulseAttributes(focused, focusNonce)}
       data-message-author={authorName}
       data-message-id={message.id}
       data-message-kind={message.message_kind}

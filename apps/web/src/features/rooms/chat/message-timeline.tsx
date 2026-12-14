@@ -185,6 +185,8 @@ interface MessageTimelineProps {
   tenantId: string;
   focusedMessageId?: string | null;
   focusedMessageHighlight?: string | null;
+  focusedMessageNonce?: number | null;
+  linkedSourceHighlight?: string | null;
   /** Index of the first unread Message; the divider renders above it. */
   unreadDividerIndex?: number;
   unreadDividerRef?: RefObject<HTMLDivElement | null>;
@@ -250,6 +252,8 @@ export function MessageTimeline({
   tenantId,
   focusedMessageId,
   focusedMessageHighlight,
+  focusedMessageNonce,
+  linkedSourceHighlight,
   unreadDividerIndex,
   unreadDividerRef,
   workspaceAgentIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
@@ -555,6 +559,9 @@ export function MessageTimeline({
         focusHighlight={
           message.id === focusedMessageId ? focusedMessageHighlight : undefined
         }
+        focusNonce={
+          message.id === focusedMessageId ? focusedMessageNonce : undefined
+        }
         workspaceAgentIds={workspaceAgentIds}
       />
     );
@@ -585,6 +592,8 @@ export function MessageTimeline({
           directAgentPeer={directAgentPeer}
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
+          focusHighlight={linkedSourceHighlight}
+          focusNonce={focusedMessageNonce}
           loadingDocumentIds={loadingDocumentIds}
           linkedSource={linkedSource}
           messageFilePreview={messageFilePreview}
@@ -836,6 +845,8 @@ function LinkedSourceMessagePanel({
   directAgentPeer,
   documentTitles,
   documentMetadata,
+  focusHighlight,
+  focusNonce,
   loadingDocumentIds,
   linkedSource,
   messageFilePreview,
@@ -862,6 +873,8 @@ function LinkedSourceMessagePanel({
   directAgentPeer?: TeamHubActorRef;
   documentTitles: Readonly<Record<string, string>>;
   documentMetadata: Readonly<Record<string, DocumentCardMetadata>>;
+  focusHighlight?: string | null;
+  focusNonce?: number | null;
   loadingDocumentIds: ReadonlySet<string>;
   linkedSource: LinkedSourceMessage;
   messageFilePreview: "enabled" | "disabled";
@@ -945,6 +958,9 @@ function LinkedSourceMessagePanel({
             directAgentPeer={directAgentPeer}
             documentTitles={documentTitles}
             documentMetadata={documentMetadata}
+            focused
+            focusHighlight={focusHighlight}
+            focusNonce={focusNonce}
             loadingDocumentIds={loadingDocumentIds}
             messageFilePreview={messageFilePreview}
             message={linkedSource.message}

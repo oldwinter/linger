@@ -42,6 +42,7 @@ export function useRoomChatTimelineActions(
   {
     actorItems,
     client,
+    linkedInTimeline,
     linkedMessage,
     linkedMessageId,
     members,
@@ -269,6 +270,7 @@ export function useRoomChatTimelineActions(
       initialScrollReady &&
       hasNextPage &&
       !isFetchingNextPage &&
+      !(linkedMessageId && !linkedInTimeline) &&
       timelineViewport &&
       timelineViewport.clientHeight > 0 &&
       timelineViewport.scrollHeight <= timelineViewport.clientHeight
@@ -279,6 +281,8 @@ export function useRoomChatTimelineActions(
     hasNextPage,
     initialScrollReady,
     isFetchingNextPage,
+    linkedInTimeline,
+    linkedMessageId,
     loadOlderNearTop,
     orderedMessages.length,
     timelineViewport,

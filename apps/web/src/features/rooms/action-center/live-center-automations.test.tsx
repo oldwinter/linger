@@ -729,4 +729,221 @@ describe("LiveCenterAutomationsSection", () => {
       screen.queryByTestId("live-center-routine-rt-early-matched"),
     ).toBeNull();
   });
+
+  it("displays the Schedule tab count consistently across tabs, omits zero, and links truncated All-view previews to the full Schedule tab", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const atlasActor = {
+      display_name: "Atlas",
+      id: "actor-atlas",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const activeRoom = makeRoom(
+      tenantId,
+      owner,
+      "room-codex",
+      "Codex",
+      "actor-codex",
+    );
+    const atlasRoom = makeRoom(
+      tenantId,
+      owner,
+      "room-atlas",
+      "Atlas",
+      "actor-atlas",
+    );
+    const archivedRoom: TeamHubRoomListItem = {
+      ...makeRoom(tenantId, owner, "room-archived", "Archived", "actor-old"),
+      archived_at: "2026-12-01T00:00:00Z",
+    };
+
+    const tenActiveRoutines: TeamHubRoutine[] = Array.from(
+      { length: 10 },
+      (_, idx) =>
+        makeRoutine(tenantId, owner.id, {
+          enabled: idx < 8,
+          id: `rt-live-${idx + 1}`,
+          name: `Automation ${idx + 1}`,
+          next_run_at: `2026-12-13T${String(idx + 1).padStart(2, "0")}:00:00Z`,
+          room_id: idx < 7 ? "room-codex" : "room-atlas",
+        }),
+    );
+    const completedOneShot = makeRoutine(tenantId, owner.id, {
+      cadence: {
+        kind: "once",
+        run_at: "2026-12-01T00:00:00Z",
+        timezone: "UTC",
+      },
+      enabled: false,
+      id: "rt-completed-once",
+      last_fire_status: "fired",
+      name: "Completed one-shot",
+      next_run_at: undefined,
+      room_id: "room-codex",
+    });
+    const archivedRoomRoutine = makeRoutine(tenantId, owner.id, {
+      id: "rt-archived-room",
+      name: "Archived room routine",
+      room_id: "room-archived",
+    });
+
+    let routinesPayload: TeamHubRoutine[] = [];
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor }, { actor: atlasActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: routinesPayload,
+        page: { has_more: false },
+      }));
+
+    // 1. Zero automations: Schedule tab hides the count badge (consistent with other tabs).
+    const emptyQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const emptyView = render(
+      <QueryClientProvider client={emptyQueryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={owner.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[activeRoom, atlasRoom, archivedRoom]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("live-center-tab-schedule")).toHaveTextContent(
+        /^Schedule$/,
+      ),
+    );
+    emptyView.unmount();
+
+    // 2. Ten visible automations (+ completed one-shot + archived room routine excluded).
+    routinesPayload = [
+      ...tenActiveRoutines,
+      completedOneShot,
+      archivedRoomRoutine,
+    ];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={owner.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[activeRoom, atlasRoom, archivedRoom]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const scheduleTab = screen.getByTestId("live-center-tab-schedule");
+    await waitFor(() => expect(scheduleTab).toHaveTextContent("Schedule10"));
+
+    // All view shows 6 preview items with header count 10 and a "View 4 more" jump button.
+    const automationsSection = await screen.findByTestId(
+      "live-center-automations-section",
+    );
+    expect(within(automationsSection).getByText("10")).toBeVisible();
+    expect(within(automationsSection).getAllByRole("listitem")).toHaveLength(6);
+    const viewMoreBtn = screen.getByTestId("live-center-automations-view-all");
+    expect(viewMoreBtn).toHaveTextContent("View 4 more");
+
+    // Switching to Needs you or Live tabs preserves the Schedule tab count of 10.
+    fireEvent.click(screen.getByTestId("live-center-tab-needs-you"));
+    expect(scheduleTab).toHaveTextContent("Schedule10");
+    fireEvent.click(screen.getByTestId("live-center-tab-live"));
+    expect(scheduleTab).toHaveTextContent("Schedule10");
+
+    // Filtering narrows section entries while keeping the top tab badge at workspace total (10).
+    fireEvent.click(screen.getByTestId("live-center-tab-all"));
+    fireEvent.change(screen.getByTestId("live-center-search"), {
+      target: { value: "Atlas" },
+    });
+    expect(scheduleTab).toHaveTextContent("Schedule10");
+    expect(
+      within(
+        screen.getByTestId("live-center-automations-section"),
+      ).getAllByRole("listitem"),
+    ).toHaveLength(3);
+    expect(
+      screen.queryByTestId("live-center-automations-view-all"),
+    ).not.toBeInTheDocument();
+
+    // Clearing search restores the preview button; clicking it opens the full Schedule tab (all 10 items).
+    fireEvent.change(screen.getByTestId("live-center-search"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByTestId("live-center-automations-view-all"));
+    expect(scheduleTab).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(
+        screen.getByTestId("live-center-automations-section"),
+      ).getAllByRole("listitem"),
+    ).toHaveLength(10);
+    expect(
+      screen.queryByTestId("live-center-automations-view-all"),
+    ).not.toBeInTheDocument();
+
+    // Verify zh-CN localization of the tab count and preview button.
+    await setLanguage("zh-CN");
+    fireEvent.click(screen.getByTestId("live-center-tab-all"));
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={owner.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[activeRoom, atlasRoom, archivedRoom]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTestId("live-center-tab-schedule")).toHaveTextContent(
+      `${zhCN.actionCenter.viewSchedule}10`,
+    );
+    expect(
+      screen.getByTestId("live-center-automations-view-all"),
+    ).toHaveTextContent(
+      zhCN.actionCenter.viewMoreItems.replace("{count}", "4"),
+    );
+  });
 });

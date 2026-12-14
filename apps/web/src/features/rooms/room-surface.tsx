@@ -111,6 +111,7 @@ import {
 import { selectAutoOpenMessageFile } from "./auto-open-message-file";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 import { stepOutPath } from "./step-out";
+import { readSourceJumpNonce } from "./source-jump";
 import {
   useRoomPanelSidebar,
   useRequestedRoomTool,
@@ -562,6 +563,8 @@ function RoomSurfaceContent({
         .find((message) => message.id === messageId)?.raw_message,
     [messageHistory.pages],
   );
+  const routerLocation = useLocation();
+  const sourceJumpNonce = readSourceJumpNonce(routerLocation.state);
   const {
     clearThreadSearchParams,
     closePanel,
@@ -582,6 +585,7 @@ function RoomSurfaceContent({
     scope,
     searchParams,
     setSearchParams,
+    sourceJumpNonce,
   });
   const activePanelTabId = useMemo(() => {
     void panelTabRevision;
@@ -687,6 +691,7 @@ function RoomSurfaceContent({
     searchParams.get("panel"),
     taskPanelAgentPeer?.id,
     openPanelTabFromRoom,
+    sourceJumpNonce,
   );
 
   const autoRestoreTaskPanelRef = useRef<string | null>(null);
