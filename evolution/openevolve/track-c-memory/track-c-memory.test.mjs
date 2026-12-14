@@ -206,7 +206,7 @@ test("evaluate_stage1 rejects syntax errors, forbidden imports, CJK source, slow
     const seedCode = readFileSync(SEED_PATH, "utf8");
     const slowSeed = seedCode.replace(
       "export function rankMemoryDocuments(documents, query, options = {}) {",
-      "export function rankMemoryDocuments(documents, query, options = {}) {\n  if (Array.isArray(documents) && documents.length >= 20) { let s = 0; for (let k = 0; k < 80_000_000; k += 1) s = (s + (k ^ 31)) | 0; if (s === -999999999) return []; }",
+      "const __slowLock = new Int32Array(new SharedArrayBuffer(4));\nexport function rankMemoryDocuments(documents, query, options = {}) {\n  if (Array.isArray(documents) && documents.length >= 20) Atomics.wait(__slowLock, 0, 0, 55);",
     );
     const cases = [
       {
