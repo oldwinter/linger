@@ -5,6 +5,14 @@ import { open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  isAbsolutePlatformPath,
+  isCaseInsensitivePlatform,
+  isWindowsDeviceNamespacePath,
+  stripWindowsExtendedPrefix,
+} from "./local-models-storage.js";
+import { HOME_SENSITIVE_SUBPATHS } from "./workspace-grants.js";
+
 export const MAX_DROP_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_DROP_TOTAL_BYTES = 50 * 1024 * 1024;
 export const MAX_DROP_FILES = 5;
@@ -163,8 +171,13 @@ function normalizePathForCompare(
   filePath: string,
   platform: NodeJS.Platform,
 ): string {
-  const normalized = path.resolve(filePath);
-  return platform === "darwin" || platform === "win32"
+  const stripped =
+    platform === "win32" ? stripWindowsExtendedPrefix(filePath) : filePath;
+  const normalized =
+    platform === "win32" && isAbsolutePlatformPath(stripped, "win32")
+      ? path.win32.normalize(stripped)
+      : path.resolve(stripped);
+  return isCaseInsensitivePlatform(platform)
     ? normalized.toLowerCase()
     : normalized;
 }
@@ -177,15 +190,15 @@ function isInsideOrEqual(
   const normCandidate = normalizePathForCompare(candidate, platform);
   const normRoot = normalizePathForCompare(blockedRoot, platform);
   if (normCandidate === normRoot) return true;
-  const prefix = normRoot.endsWith(path.sep)
-    ? normRoot
-    : `${normRoot}${path.sep}`;
+  const sep = platform === "win32" ? path.win32.sep : path.sep;
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
   return normCandidate.startsWith(prefix);
 }
 
 /**
  * Validates a dropped local file before reading or uploading: rejects symlinks,
- * directories, files larger than 20 MB, and sensitive credential/app locations.
+ * directories, files larger than 20 MB, Win32 device namespace paths, and
+ * sensitive credential/app locations aligned with workspace-grant guards.
  */
 export function validateDropFilePath(
   filePath: string,
@@ -194,6 +207,7 @@ export function validateDropFilePath(
     readonly userDataDir?: string;
     readonly maxBytes?: number;
     readonly platform?: NodeJS.Platform;
+    readonly env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): DropFileValidationResult {
   const platform = options.platform ?? process.platform;
@@ -204,6 +218,7 @@ export function validateDropFilePath(
     typeof filePath !== "string" ||
     filePath.length === 0 ||
     filePath.includes("\0") ||
+    (platform === "win32" && isWindowsDeviceNamespacePath(filePath)) ||
     !path.isAbsolute(filePath)
   ) {
     return { ok: false, reason: "unsafe_path" };
@@ -229,26 +244,46 @@ export function validateDropFilePath(
   } catch {
     return { ok: false, reason: "unreadable" };
   }
+  if (platform === "win32" && isWindowsDeviceNamespacePath(resolvedPath)) {
+    return { ok: false, reason: "unsafe_path" };
+  }
 
+  const platformPath = platform === "win32" ? path.win32 : path;
   const blockedRoots: string[] = [
-    path.join(homeDir, ".lingerx"),
-    path.join(homeDir, ".orca"),
-    path.join(homeDir, "Library", "Application Support", "LingerX"),
-    path.join(homeDir, "Library", "Keychains"),
-    path.join(homeDir, ".ssh"),
-    path.join(homeDir, ".aws"),
-    path.join(homeDir, ".gnupg"),
-    path.join(homeDir, ".kube"),
-    path.join(homeDir, ".docker"),
-    path.join(homeDir, ".config", "gcloud"),
+    ...HOME_SENSITIVE_SUBPATHS.map((sub) =>
+      path.join(homeDir, ...sub.split("/")),
+    ),
     path.join(homeDir, ".netrc"),
     path.join(homeDir, ".npmrc"),
     path.join(homeDir, ".pypirc"),
     path.join(homeDir, ".git-credentials"),
     "/Applications/LingerX.app",
+    "/System",
     "/etc/shadow",
+    "/private/etc/shadow",
     "/etc/master.passwd",
+    "/private/etc/master.passwd",
+    "/var/db",
+    "/private/var/db",
+    "/var/root",
+    "/private/var/root",
   ];
+  const env =
+    options.env ?? (options.homeDir === undefined ? process.env : undefined);
+  if (env?.LINGER_HOME) {
+    blockedRoots.push(env.LINGER_HOME);
+  }
+  if (platform === "win32" && env) {
+    for (const appRoot of [env.APPDATA, env.LOCALAPPDATA]) {
+      if (appRoot && isAbsolutePlatformPath(appRoot, "win32")) {
+        blockedRoots.push(
+          platformPath.join(appRoot, "Linger"),
+          platformPath.join(appRoot, "LingerX"),
+          platformPath.join(appRoot, "SimplexAI"),
+        );
+      }
+    }
+  }
   if (options.userDataDir) {
     blockedRoots.push(options.userDataDir);
   }

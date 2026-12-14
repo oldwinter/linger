@@ -887,12 +887,87 @@ describe("workspace-inspector", () => {
     }
   });
 
-  it("normalizes Windows drive and directory casing in workspaceIdForRealPath while keeping POSIX case-sensitive (#952)", () => {
-    expect(workspaceIdForRealPath("C:\\Code\\Linger", "win32")).toBe(
-      workspaceIdForRealPath("c:\\code\\linger", "win32"),
+  it("normalizes Windows drive, separator, trailing-slash, and extended/UNC prefixes in workspaceIdForRealPath while keeping POSIX case-sensitive (#952, #1188)", () => {
+    const repoId = workspaceIdForRealPath("C:\\Repo", "win32");
+    expect(workspaceIdForRealPath("C:/Repo", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("C:\\Repo\\", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("C:\\Repo\\\\", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("\\\\?\\C:\\Repo", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("\\\\?\\C:\\Repo\\", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("//?/C:/Repo/", "win32")).toBe(repoId);
+    expect(workspaceIdForRealPath("c:\\repo", "win32")).toBe(repoId);
+
+    // Drive roots preserve trailing backslash canonically.
+    const driveRootId = workspaceIdForRealPath("C:\\", "win32");
+    expect(workspaceIdForRealPath("C:/", "win32")).toBe(driveRootId);
+    expect(workspaceIdForRealPath("\\\\?\\C:\\", "win32")).toBe(driveRootId);
+    expect(workspaceIdForRealPath("c:\\", "win32")).toBe(driveRootId);
+
+    // Extended UNC and standard UNC spellings normalize to the same ID.
+    const uncRepoId = workspaceIdForRealPath(
+      "\\\\server\\share\\repo",
+      "win32",
     );
+    expect(
+      workspaceIdForRealPath("\\\\?\\UNC\\server\\share\\repo", "win32"),
+    ).toBe(uncRepoId);
+    expect(
+      workspaceIdForRealPath("\\\\?\\UNC\\SERVER\\Share\\Repo\\", "win32"),
+    ).toBe(uncRepoId);
+    expect(workspaceIdForRealPath("//?/UNC/server/share/repo/", "win32")).toBe(
+      uncRepoId,
+    );
+    expect(workspaceIdForRealPath("\\\\server/share/repo/", "win32")).toBe(
+      uncRepoId,
+    );
+
+    const uncRootId = workspaceIdForRealPath("\\\\server\\share", "win32");
+    expect(workspaceIdForRealPath("\\\\server\\share\\", "win32")).toBe(
+      uncRootId,
+    );
+    expect(workspaceIdForRealPath("\\\\?\\UNC\\server\\share", "win32")).toBe(
+      uncRootId,
+    );
+
+    // POSIX platforms remain case-sensitive.
     expect(workspaceIdForRealPath("/Users/Alice/Linger", "darwin")).not.toBe(
       workspaceIdForRealPath("/users/alice/linger", "darwin"),
     );
+    expect(workspaceIdForRealPath("/home/Alice/Linger", "linux")).not.toBe(
+      workspaceIdForRealPath("/home/alice/linger", "linux"),
+    );
+  });
+
+  it("blocks Win32 extended and device namespace roots in isDisallowedAutoWorkspaceRoot (#1188)", () => {
+    for (const blocked of [
+      "\\\\?\\C:\\Windows\\System32",
+      "\\\\?\\C:\\",
+      "\\\\?\\C:\\Users",
+      "\\\\.\\C:\\Windows",
+      "\\\\.\\C:\\Users\\alice\\.ssh",
+      "//./C:/Windows",
+      "//?/C:/Windows/System32",
+      "//?/C:/",
+      "//?/C:/Users",
+      "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows",
+      "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Windows",
+      "\\\\.\\PhysicalDrive0",
+      "\\\\.\\pipe\\docker_engine",
+      "\\\\?\\C:",
+      "\\\\?\\UNC\\server\\share",
+      "\\\\?\\UNC\\.\\C:\\Windows",
+      "\\??\\C:\\Windows",
+      "C:\\Users\\alice\\..\\..\\Windows",
+    ]) {
+      expect(isDisallowedAutoWorkspaceRoot(blocked), blocked).toBe(true);
+    }
+
+    for (const allowed of [
+      "C:\\Users\\alice\\code\\linger",
+      "\\\\?\\C:\\Users\\alice\\code\\linger",
+      "\\\\?\\UNC\\server\\share\\repo",
+    ]) {
+      expect(isDisallowedAutoWorkspaceRoot(allowed), allowed).toBe(false);
+    }
   });
 });

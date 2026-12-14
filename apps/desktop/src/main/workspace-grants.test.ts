@@ -285,13 +285,134 @@ describe("WorkspaceGrantsModule", () => {
       validateWorkspaceGrantPath("C:\\Users\\Alice\\LingerX", winOpts),
     ).not.toThrow();
 
-    // Containment helper rejects NUL bytes and relative paths.
+    // Containment helper rejects NUL bytes, relative paths, and Win32 device paths;
+    // folds case on darwin/win32 while staying case-sensitive on linux.
     expect(isWithinWorkspaceGrant("/foo/bar", "/foo/bar/a\0b", "linux")).toBe(
       false,
     );
     expect(isWithinWorkspaceGrant("foo/bar", "foo/bar/baz", "linux")).toBe(
       false,
     );
+    expect(isWithinWorkspaceGrant("/foo/bar", "/foo/BAR/baz", "linux")).toBe(
+      false,
+    );
+    expect(isWithinWorkspaceGrant("/foo/bar", "/foo/BAR/baz", "darwin")).toBe(
+      true,
+    );
+    expect(
+      isWithinWorkspaceGrant("C:\\Windows", "\\\\.\\C:\\Windows", "win32"),
+    ).toBe(false);
+  });
+
+  it("blocks Win32 device namespace prefixes, extended prefixes, and macOS APFS case-folded sensitive roots (#1188)", () => {
+    const winOpts = {
+      platform: "win32" as const,
+      homeDir: "C:\\Users\\alice",
+      env: {
+        SystemRoot: "C:\\Windows",
+        SystemDrive: "C:",
+        APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+      },
+      tempDir: "C:\\Users\\alice\\AppData\\Local\\Temp",
+    };
+    for (const blocked of [
+      "\\\\.\\C:\\Windows",
+      "\\\\.\\C:\\Users\\alice\\.ssh",
+      "\\\\.\\C:\\Users\\alice\\AppData\\Roaming\\LingerX",
+      "\\\\.\\C:\\Users\\alice\\Projects\\demo",
+      "//./C:/Windows",
+      "//./C:/Users/alice/.ssh",
+      "\\\\.\\PhysicalDrive0",
+      "\\\\.\\pipe\\docker_engine",
+      "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows",
+      "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Windows",
+      "\\\\?\\UNC\\.\\C:\\Windows",
+      "\\??\\C:\\Windows",
+      "\\\\?\\C:\\",
+      "\\\\?\\C:\\Windows",
+      "//?/C:/Windows",
+      "\\\\?\\C:\\Users\\alice\\.ssh",
+      "\\\\?\\C:\\Users\\alice\\AppData\\Roaming\\LingerX",
+      "\\\\?\\UNC\\fileserver\\share",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(blocked, winOpts),
+        blocked,
+      ).toThrow(/Refusing to grant/i);
+    }
+
+    for (const allowed of [
+      "C:\\Users\\alice\\Projects\\demo",
+      "\\\\?\\C:\\Users\\alice\\Projects\\demo",
+      "\\\\?\\UNC\\fileserver\\share\\repo",
+      "\\\\fileserver\\share\\repo",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(allowed, winOpts),
+        allowed,
+      ).not.toThrow();
+    }
+
+    const darwinOpts = {
+      platform: "darwin" as const,
+      homeDir: "/Users/alice",
+      env: { LINGER_HOME: "/Users/alice/.custom-linger" },
+      tempDir: "/var/folders/xx/tmp",
+    };
+    for (const blocked of [
+      "/system/library",
+      "/applications",
+      "/Users/alice/library/keychains",
+      "/Users/alice/library/application support/lingerx",
+      "/Users/alice/.SSH",
+      "/users/alice",
+      "/users/alice/",
+      "/Users/alice/LIBRARY",
+      "/Users/alice/library/application support",
+      "/Users/alice/.ORCA",
+      "/Users/alice/.CUSTOM-LINGER",
+      "/PRIVATE/ETC/ssh",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(blocked, darwinOpts),
+        blocked,
+      ).toThrow(/Refusing to grant/i);
+    }
+
+    for (const allowed of [
+      "/Users/alice/Projects/demo",
+      "/Users/alice/LingerX",
+      "/Users/alice/.ssh-docs",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(allowed, darwinOpts),
+        allowed,
+      ).not.toThrow();
+    }
+
+    // Linux keeps case-sensitive containment while still blocking exact sensitive roots.
+    const linuxOpts = {
+      platform: "linux" as const,
+      homeDir: "/home/alice",
+      env: {},
+      tempDir: "/tmp",
+    };
+    for (const blocked of [
+      "/etc",
+      "/home/alice",
+      "/home/alice/.ssh",
+      "/home/alice/.orca",
+      "/home/alice/.lingerx",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(blocked, linuxOpts),
+        blocked,
+      ).toThrow(/Refusing to grant/i);
+    }
+    expect(() =>
+      validateWorkspaceGrantPath("/home/alice/Projects/demo", linuxOpts),
+    ).not.toThrow();
   });
 
   it.skipIf(process.platform === "win32")(
