@@ -76,5 +76,22 @@
   "node_services_recovery_coordinator_legacy_gaps": [
     "recovery-coordinator:cleanup-error-fail-queued-run",
     "recovery-coordinator:resolve-activation-mode-try-boundary"
+  ],
+  "teamhub_taint_and_global_rbac_legacy_gaps": [
+    "action-policy:get_webhook",
+    "action-policy:list_webhook_deliveries",
+    "action-policy:list_webhooks",
+    "agent-messages:external-non-owner-guard",
+    "agent-skills:publish-external-non-owner-guard",
+    "agentauth:legacy-header-omission-non-stage1-taint",
+    "enterprise-rbac:local-runtime-modules-write",
+    "enterprise-rbac:mobile-relays-global-write"
+  ],
+  "daemon_cli_mobile_confinement_legacy_gaps": [
+    "daemon-permission:git-dash-c-workspace-confinement",
+    "mobile-android:voice-biometric-lock-guard",
+    "mobile-android:voice-pack-resume-intent-auth",
+    "mobile-corebridge:voice-prepare-session-biometric-lock",
+    "teamhub-cli:save-asset-realpath-symlink-guard"
   ]
 }

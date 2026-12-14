@@ -54,6 +54,10 @@ import {
   checkReadOnlyGitAndPrecheckConfinement,
   checkVoiceMeetingCoachIsolationBoundary,
 } from "./wave2-security-ratchet.mjs";
+import {
+  checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary,
+  checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac,
+} from "./wave2-taint-rbac-confinement-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -967,6 +971,11 @@ export function runAllAntiRegressionRatchets(
     checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(repoRoot),
     checkMobilePushIntentAndCoreBridgePathBoundary(repoRoot, baseline),
     checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary(repoRoot, baseline),
+    checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(repoRoot, baseline),
+    checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
+      repoRoot,
+      baseline,
+    ),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
