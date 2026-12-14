@@ -34,14 +34,7 @@ func closeContextInputsForMembershipRevocation(ctx context.Context, queries *sto
 		}
 		msgIDs := revokedSteeringInputMessageIDs(settledInputs)
 		if len(msgIDs) > 0 {
-			if err := queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
-				Status:       "canceled",
-				Summary:      "room_membership_revoked",
-				ErrorMessage: "",
-				TenantID:     contextRow.TenantID,
-				RunSessionID: "",
-				MessageIds:   msgIDs,
-			}); err != nil {
+			if err := completeCanceledRoutineRunsForMessagesTx(ctx, queries, contextRow.TenantID, "room_membership_revoked", msgIDs); err != nil {
 				return err
 			}
 		}

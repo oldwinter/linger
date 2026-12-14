@@ -271,14 +271,7 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 				// Even if sibling inputs kept a shared queued LocalRun alive,
 				// messageID itself was withdrawn across every context and will
 				// never run, so settle any running routine_runs bound to it.
-				if err := queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
-					Status:       "canceled",
-					Summary:      "queued_message_canceled",
-					ErrorMessage: "",
-					TenantID:     tenantID,
-					RunSessionID: "",
-					MessageIds:   []string{messageID},
-				}); err != nil {
+				if err := completeCanceledRoutineRunsForMessagesTx(ctx, queries, tenantID, "queued_message_canceled", []string{messageID}); err != nil {
 					return QueuedMessageCancelResult{}, err
 				}
 			}

@@ -754,6 +754,25 @@ func completeRoutineRunsForTerminalLocalRunTx(
 	})
 }
 
+func completeCanceledRoutineRunsForMessagesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, summary string,
+	messageIDs []string,
+) error {
+	if queries == nil || strings.TrimSpace(tenantID) == "" || len(messageIDs) == 0 {
+		return nil
+	}
+	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
+		Status:       "canceled",
+		Summary:      TruncateRoutineRunText(summary, MaxRoutineRunTextRunes),
+		ErrorMessage: "",
+		TenantID:     tenantID,
+		RunSessionID: "",
+		MessageIds:   messageIDs,
+	})
+}
+
 func (s *Service) GetLocalRun(ctx context.Context, contextKey, runID string) (LocalRun, error) {
 	if s == nil || s.pool == nil || contextKey == "" || runID == "" {
 		return LocalRun{}, ErrInvalid
