@@ -388,4 +388,86 @@ describe("LiveCenterUpNextSection", () => {
     );
     await waitFor(() => expect(lookNowBtn).not.toBeDisabled());
   });
+
+  it("hides Look now, Start, and Dismiss for non-manageable colleague Agents and skips config fetches for them", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const configFetchedIds: string[] = [];
+    const runTargets: string[] = [];
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ params }) => {
+          configFetchedIds.push(params.agentId!);
+          return {
+            enabled: true,
+            interval_hours: 4,
+            last_status: "idle",
+          };
+        },
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        ({ params }) => ({
+          active_count: 1,
+          featured_suggestions_limit: 3,
+          items: [
+            {
+              created_at: "2026-12-12T10:00:00Z",
+              id: `sug-${params.agentId}`,
+              status: "open",
+              summary: "Workspace suggestion",
+              title: `Suggestion from ${params.agentId}`,
+            },
+          ],
+          max_active_suggestions: 10,
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+        ({ params }) => {
+          runTargets.push(params.agentId!);
+          return { status: "queued" };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterUpNextSection
+            agentActorId={null}
+            agentOptions={[
+              { ...agentOptions[0]!, canManage: false },
+              { ...agentOptions[1]!, canManage: false },
+            ]}
+            query=""
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const codexCard = await screen.findByTestId(
+      "live-center-suggestion-sug-actor-codex",
+    );
+    expect(
+      within(codexCard).queryByRole("button", { name: "Start" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(codexCard).queryByRole("button", { name: /Dismiss/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Look now" }),
+    ).not.toBeInTheDocument();
+    expect(configFetchedIds).toEqual([]);
+    expect(runTargets).toEqual([]);
+  });
 });

@@ -36,9 +36,15 @@ import {
 const MAX_SUGGESTION_AGENTS = 10;
 const MAX_COMPACT_SUGGESTIONS = 4;
 
+export interface LiveCenterUpNextAgentOption extends LiveCenterAgentOption {
+  /** Whether the signed-in user owns this Agent and can run, start, or dismiss Look Around items. Defaults to true when omitted. */
+  canManage?: boolean;
+}
+
 interface AggregatedSuggestion {
   readonly agentActorId: string;
   readonly agentName: string;
+  readonly canManage: boolean;
   readonly id: string;
   readonly summary?: string;
   readonly title: string;
@@ -48,11 +54,11 @@ interface AggregatedSuggestion {
  * Cross-agent Up Next (Look Around) proactive suggestions stream.
  * Surfaces open suggestions across Agents with 1-click Start (promote to Work
  * Item and open inline) and Dismiss (30-day blacklist), plus a calm Look Now
- * trigger when at least one Agent has Look Around enabled.
+ * trigger when at least one manageable Agent has Look Around enabled.
  */
 export interface LiveCenterUpNextSectionProps {
   agentActorId: string | null;
-  agentOptions: readonly LiveCenterAgentOption[];
+  agentOptions: readonly LiveCenterUpNextAgentOption[];
   compact?: boolean;
   onPromoted?: (workItemId: string) => void;
   query: string;
@@ -127,7 +133,7 @@ function LiveCenterUpNextSectionConnected({
   const targetAgents = useMemo(() => {
     const safeAgents = Array.isArray(agentOptions)
       ? agentOptions.filter(
-          (agent): agent is LiveCenterAgentOption =>
+          (agent): agent is LiveCenterUpNextAgentOption =>
             Boolean(agent) &&
             typeof agent.actorId === "string" &&
             agent.actorId.length > 0,
@@ -136,12 +142,17 @@ function LiveCenterUpNextSectionConnected({
     const filtered = agentActorId
       ? safeAgents.filter((agent) => agent.actorId === agentActorId)
       : safeAgents;
-    return filtered.slice(0, MAX_SUGGESTION_AGENTS);
+    const prioritized = [...filtered].sort((left, right) => {
+      const leftManageable = left.canManage !== false ? 0 : 1;
+      const rightManageable = right.canManage !== false ? 0 : 1;
+      return leftManageable - rightManageable;
+    });
+    return prioritized.slice(0, MAX_SUGGESTION_AGENTS);
   }, [agentActorId, agentOptions]);
 
   const configQueries = useQueries({
     queries: targetAgents.map((agent) => ({
-      enabled: canFetch,
+      enabled: canFetch && agent.canManage !== false,
       queryFn: () =>
         teamHubData(
           runtime!.client.api.GET(
@@ -269,20 +280,33 @@ function LiveCenterUpNextSectionConnected({
   });
 
   const handlePromote = (entry: AggregatedSuggestion) => {
-    if (!runtime || !acquireSuggestionLock(suggestionKey(entry))) return;
+    if (
+      !entry.canManage ||
+      !runtime ||
+      !acquireSuggestionLock(suggestionKey(entry))
+    ) {
+      return;
+    }
     promoteSuggestion.mutate(entry);
   };
 
   const handleDismiss = (entry: AggregatedSuggestion) => {
-    if (!runtime || !acquireSuggestionLock(suggestionKey(entry))) return;
+    if (
+      !entry.canManage ||
+      !runtime ||
+      !acquireSuggestionLock(suggestionKey(entry))
+    ) {
+      return;
+    }
     dismissSuggestion.mutate(entry);
   };
 
   const enabledAgentIds = useMemo(() => {
     const ids: string[] = [];
     for (let index = 0; index < targetAgents.length; index += 1) {
-      if (configQueries[index]?.data?.enabled) {
-        ids.push(targetAgents[index]!.actorId);
+      const agent = targetAgents[index]!;
+      if (agent.canManage !== false && configQueries[index]?.data?.enabled) {
+        ids.push(agent.actorId);
       }
     }
     return ids;
@@ -290,10 +314,11 @@ function LiveCenterUpNextSectionConnected({
 
   const anyLooking =
     lookingNow ||
-    configQueries.some(
-      (result) =>
-        result.data?.last_status === "running" ||
-        result.data?.last_status === "queued",
+    targetAgents.some(
+      (agent, index) =>
+        agent.canManage !== false &&
+        (configQueries[index]?.data?.last_status === "running" ||
+          configQueries[index]?.data?.last_status === "queued"),
     );
 
   const handleLookNow = async () => {
@@ -377,6 +402,7 @@ function LiveCenterUpNextSectionConnected({
         list.push({
           agentActorId: agent.actorId,
           agentName,
+          canManage: agent.canManage !== false,
           id,
           summary,
           title,
@@ -466,28 +492,30 @@ function LiveCenterUpNextSectionConnected({
                     </p>
                   ) : null}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    className={LIVE_CENTER_SUGGESTION_START_BTN}
-                    disabled={isBusy}
-                    onClick={() => handlePromote(entry)}
-                    type="button"
-                  >
-                    <Icon icon={PlayIcon} size={10} />
-                    <span>{t(tm.upNextStart)}</span>
-                  </button>
-                  <button
-                    aria-label={`${t(tm.upNextDismiss)} ${entry.title}`}
-                    className={LIVE_CENTER_SUGGESTION_MUTED_BTN}
-                    data-voice-close="true"
-                    disabled={isBusy}
-                    onClick={() => handleDismiss(entry)}
-                    type="button"
-                  >
-                    <Icon icon={Cancel01Icon} size={11} />
-                    <span>{t(tm.upNextDismiss)}</span>
-                  </button>
-                </div>
+                {entry.canManage ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      className={LIVE_CENTER_SUGGESTION_START_BTN}
+                      disabled={isBusy}
+                      onClick={() => handlePromote(entry)}
+                      type="button"
+                    >
+                      <Icon icon={PlayIcon} size={10} />
+                      <span>{t(tm.upNextStart)}</span>
+                    </button>
+                    <button
+                      aria-label={`${t(tm.upNextDismiss)} ${entry.title}`}
+                      className={LIVE_CENTER_SUGGESTION_MUTED_BTN}
+                      data-voice-close="true"
+                      disabled={isBusy}
+                      onClick={() => handleDismiss(entry)}
+                      type="button"
+                    >
+                      <Icon icon={Cancel01Icon} size={11} />
+                      <span>{t(tm.upNextDismiss)}</span>
+                    </button>
+                  </div>
+                ) : null}
               </div>
             );
           })}

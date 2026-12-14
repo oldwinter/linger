@@ -19,7 +19,10 @@ afterEach(() => {
   resetLanguageForTest();
 });
 
-function renderSection(runtime = createTestTeamHubRuntime()) {
+function renderSection(
+  runtime = createTestTeamHubRuntime(),
+  options: { canEdit?: boolean } = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -31,6 +34,7 @@ function renderSection(runtime = createTestTeamHubRuntime()) {
           <TeamHubRuntimeProvider runtime={runtime}>
             <AgentLookAroundSection
               agentId="actor-agent-codex"
+              canEdit={options.canEdit}
               tenantId="tenant-northstar"
             />
           </TeamHubRuntimeProvider>
@@ -645,5 +649,245 @@ describe("AgentLookAroundSection", () => {
     await waitFor(() =>
       expect(dismissSpy).toHaveBeenCalledWith("suggestion-open"),
     );
+  });
+
+  it("omits interval_hours for fixed cadence presets and syncs explicit weekdays_only across daily, weekdays_4h, and custom_hours", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let currentConfig: Record<string, unknown> = {
+      agent_actor_id: "actor-agent-codex",
+      enabled: true,
+      cadence_preset: "daily",
+      interval_hours: 24,
+      weekdays_only: false,
+      active_hours_start: 8,
+      active_hours_end: 20,
+      timezone: "UTC",
+      max_duration_sec: 600,
+      max_active_suggestions: 5,
+      featured_suggestions_limit: 3,
+      consecutive_failures: 0,
+      scope_repos: [],
+      scope_channels: [],
+      policy_mode: "read_only_sweep",
+      last_status: "idle",
+    };
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        () => currentConfig,
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ body }) => {
+          const payload = body as Record<string, unknown>;
+          patchBodies.push(payload);
+          const preset =
+            (payload.cadence_preset as string | undefined) ??
+            (currentConfig.cadence_preset as string);
+          const nextInterval =
+            preset === "weekdays_4h"
+              ? 4
+              : preset === "daily"
+                ? 24
+                : ((payload.interval_hours as number | undefined) ??
+                  (currentConfig.interval_hours as number));
+          currentConfig = {
+            ...currentConfig,
+            ...payload,
+            cadence_preset: preset,
+            interval_hours: nextInterval,
+          };
+          return currentConfig;
+        },
+      );
+
+    renderSection(runtime);
+
+    // Loaded with daily (interval_hours: 24, weekdays_only: false).
+    const weekdaysCheckbox = await screen.findByRole("checkbox", {
+      name: "Weekdays only (Mon–Fri)",
+    });
+    expect(weekdaysCheckbox).not.toBeChecked();
+
+    // Switch daily -> weekdays_4h: interval_hours MUST NOT be sent so stale 24 never overwrites preset.
+    fireEvent.click(screen.getByRole("combobox", { name: "Cadence" }));
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Every 4 hours (weekdays)",
+      }),
+    );
+    expect(
+      screen.queryByRole("checkbox", { name: "Weekdays only (Mon–Fri)" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    expect(await screen.findByText("Schedule saved.")).toBeVisible();
+    expect(patchBodies[0]).toMatchObject({
+      cadence_preset: "weekdays_4h",
+      weekdays_only: true,
+    });
+    expect("interval_hours" in patchBodies[0]!).toBe(false);
+
+    // Switch weekdays_4h -> daily: weekdays_only resets to false and interval_hours is omitted.
+    fireEvent.click(screen.getByRole("combobox", { name: "Cadence" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Daily" }));
+    const dailyWeekdays = screen.getByRole("checkbox", {
+      name: "Weekdays only (Mon–Fri)",
+    });
+    expect(dailyWeekdays).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toMatchObject({
+      cadence_preset: "daily",
+      weekdays_only: false,
+    });
+    expect("interval_hours" in patchBodies[1]!).toBe(false);
+
+    // Switch to custom_hours: sends explicit interval_hours and allows toggling weekdays_only.
+    fireEvent.click(screen.getByRole("combobox", { name: "Cadence" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Custom interval" }),
+    );
+    const intervalInput = screen.getByLabelText("Interval (hours)");
+    fireEvent.change(intervalInput, { target: { value: "6" } });
+    const customWeekdays = screen.getByRole("checkbox", {
+      name: "Weekdays only (Mon–Fri)",
+    });
+    expect(customWeekdays).not.toBeChecked();
+    fireEvent.click(customWeekdays);
+    expect(customWeekdays).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    await waitFor(() => expect(patchBodies).toHaveLength(3));
+    expect(patchBodies[2]).toMatchObject({
+      cadence_preset: "custom_hours",
+      interval_hours: 6,
+      weekdays_only: true,
+    });
+  });
+
+  it("renders read-only controls with localized hint and blocks all write mutations when canEdit is false", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchSpy = vi.fn();
+    const runSpy = vi.fn();
+    const promoteSpy = vi.fn();
+    const snoozeSpy = vi.fn();
+    const dismissSpy = vi.fn();
+
+    runtime.server
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        () => {
+          patchSpy();
+          return new Response(null, { status: 403 });
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+        () => {
+          runSpy();
+          return new Response(null, { status: 403 });
+        },
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [
+            {
+              id: "sug-readonly-1",
+              agent_actor_id: "actor-agent-codex",
+              title: "Review workspace PR #1202",
+              summary: "Colleagues can inspect without mutating",
+              rationale: "",
+              category: "pr_review" as const,
+              priority: "high" as const,
+              dedupe_key: "pr:1202",
+              source_url: "https://github.com/oldwinter/linger/pull/1202",
+              status: "open" as const,
+              created_at: "2026-12-10T08:00:00Z",
+              updated_at: "2026-12-10T08:00:00Z",
+            },
+          ],
+          active_count: 1,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote",
+        () => {
+          promoteSpy();
+          return new Response(null, { status: 403 });
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze",
+        () => {
+          snoozeSpy();
+          return new Response(null, { status: 403 });
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss",
+        () => {
+          dismissSpy();
+          return new Response(null, { status: 403 });
+        },
+      );
+
+    renderSection(runtime, { canEdit: false });
+
+    expect(
+      await screen.findByText(
+        "View-only: only this Agent's owner can change Look Around settings, run sweeps, or act on suggestions.",
+      ),
+    ).toBeVisible();
+    expect(await screen.findByText("Review workspace PR #1202")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open source" })).toBeVisible();
+
+    const runButton = screen.getByRole("button", { name: "Run sweep now" });
+    const toggle = screen.getByRole("switch", {
+      name: "Enable Look Around sweeps",
+    });
+    const saveButton = screen.getByRole("button", { name: "Save schedule" });
+    const cadenceSelect = screen.getByRole("combobox", { name: "Cadence" });
+    const timezoneInput = screen.getByLabelText("Timezone");
+
+    expect(runButton).toBeDisabled();
+    expect(toggle).toBeDisabled();
+    expect(saveButton).toBeDisabled();
+    expect(cadenceSelect).toBeDisabled();
+    expect(timezoneInput).toBeDisabled();
+
+    // Suggestion mutation controls are hidden for non-owners.
+    expect(
+      screen.queryByRole("button", { name: "Create Work Item" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Snooze 24h" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Dismiss" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(runButton);
+    fireEvent.click(toggle);
+    fireEvent.click(saveButton);
+    expect(patchSpy).not.toHaveBeenCalled();
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(promoteSpy).not.toHaveBeenCalled();
+    expect(snoozeSpy).not.toHaveBeenCalled();
+    expect(dismissSpy).not.toHaveBeenCalled();
   });
 });

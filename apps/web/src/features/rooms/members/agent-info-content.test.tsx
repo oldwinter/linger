@@ -156,11 +156,42 @@ describe("Agent Info", () => {
     ).toBeVisible();
   });
 
-  it("opens the Look Around tab with read-only sweep settings and Suggestions Queue", async () => {
+  it("opens the Look Around tab read-only for non-owners and editable for owners", async () => {
     await setup();
     fireEvent.click(await screen.findByRole("tab", { name: "Look Around" }));
     expect(await screen.findByText("Hard read-only")).toBeVisible();
     expect(screen.getByText("Suggestions Queue")).toBeVisible();
+    expect(
+      await screen.findByText(
+        "View-only: only this Agent's owner can change Look Around settings, run sweeps, or act on suggestions.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("switch", { name: "Enable Look Around sweeps" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Save schedule" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Run sweep now" }),
+    ).toBeDisabled();
+  });
+
+  it("enables Look Around mutation controls when the viewer owns the Agent", async () => {
+    await setup({ onEditIdentity: vi.fn() });
+    fireEvent.click(await screen.findByRole("tab", { name: "Look Around" }));
+    expect(
+      await screen.findByRole("switch", { name: "Enable Look Around sweeps" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Save schedule" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Run sweep now" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.queryByText(/only this Agent's owner/i),
+    ).not.toBeInTheDocument();
   });
 
   it("shows Connectors directly without a collapsible section", async () => {

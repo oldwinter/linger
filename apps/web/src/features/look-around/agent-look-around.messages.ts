@@ -9,6 +9,8 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   sectionDescription:
     "Run scheduled or on-demand read-only sweeps across repositories and channels. Every sweep enforces code-level read-only policy and writes proposals to the Suggestions Queue.",
   readOnlyBadge: "Hard read-only",
+  ownerOnlyHint:
+    "View-only: only this Agent's owner can change Look Around settings, run sweeps, or act on suggestions.",
   loading: "Loading Look Around configuration...",
   loadError: "Could not load Look Around configuration.",
   enabledLabel: "Scheduled sweeps",
@@ -28,6 +30,7 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   presetDaily: "Daily",
   presetCustomHours: "Custom interval",
   intervalHoursLabel: "Interval (hours)",
+  weekdaysOnlyLabel: "Weekdays only (Mon–Fri)",
   windowStartLabel: "Window start (hour)",
   windowEndLabel: "Window end (hour)",
   timezoneLabel: "Timezone",
