@@ -816,6 +816,57 @@ describe("Room Chat replied Run", () => {
     },
   );
 
+  it("does not render the removed mid-flight steer bar during an active Run while keeping normal send and stop working", async () => {
+    const scenario = repliedRunScenario();
+    const cancel = vi.fn<TestRouteHandler>(() => ({
+      agent_actor_id: "actor-codex",
+      message_ids: ["message-1"],
+      run_id: "run-replied",
+      status: "cancel_requested",
+    }));
+    scenario.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/runs/{runId}/cancel",
+      cancel,
+    );
+    const queryClient = await loadedRoomChatQueryClient(scenario.runtime);
+    await act(async () => {
+      await renderRoomChat(scenario.runtime, queryClient);
+    });
+
+    expect(
+      await screen.findByTestId("agent-streaming-status-dock"),
+    ).toBeVisible();
+    const stopButton = await screen.findByRole("button", {
+      name: "Stop Codex's task",
+    });
+    expect(stopButton).toBeVisible();
+
+    expect(screen.queryByTestId("mid-flight-steer-bar")).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "Mid-flight Steer" }),
+    ).toBeNull();
+    expect(screen.queryByText("Lead with conclusion")).toBeNull();
+    expect(screen.queryByText("Keep it shorter")).toBeNull();
+    expect(screen.queryByText("Pause to add context")).toBeNull();
+
+    const editor = await screen.findByLabelText("Message Room");
+    fireEvent.change(editor, { target: { value: "Normal follow-up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(scenario.createMessage).toHaveBeenCalledOnce());
+    expect(scenario.createMessage.mock.calls[0]?.[0]).toMatchObject({
+      body: "Normal follow-up",
+    });
+
+    fireEvent.click(stopButton);
+    await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(cancel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: { roomId: "room-all", runId: "run-replied" },
+      }),
+    );
+  });
+
   it("creates a Work Item issue from a Message draft", async () => {
     const runtime = createTestTeamHubRuntime();
     const raw =
