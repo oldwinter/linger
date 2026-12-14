@@ -156,6 +156,7 @@ func startConnectStdio(ctx context.Context, executable, session string, extraEnv
 		args = append(args, "--session", session)
 	}
 	cmd := exec.Command(executable, args...)
+	hideSubprocessWindow(cmd)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}

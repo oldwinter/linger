@@ -31,7 +31,9 @@ func HideWindow(cmd *exec.Cmd) {
 		cmd.SysProcAttr = new(syscall.SysProcAttr)
 	}
 	cmd.SysProcAttr.HideWindow = true
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_CONSOLE
+	if cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+		cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_CONSOLE
+	}
 }
 func preparePlatform(cmd *exec.Cmd) { HideWindow(cmd) }
 func (r *platformResource) create(cmd *exec.Cmd, options runOptions) error {

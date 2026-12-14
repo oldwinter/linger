@@ -367,6 +367,11 @@
         "LINGER_AIR_GAPPED",
         "VITE_LINGERX_ENABLE_PUBLIC_RADIO_DIRECTORY"
       ]
+    },
+    "child-resource-guard": {
+      "owner": "code-default",
+      "description": "Optional Local Computer Daemon per-Operation child memory/CPU resource guard controls: LINGERX_CHILD_RESOURCE_GUARD selects off, conservative, or balanced (default); GOMEMLIMIT and GOMAXPROCS are inspected so user-configured Go runtime limits on child toolchains are preserved rather than overwritten. Not part of .env.",
+      "names": ["GOMAXPROCS", "GOMEMLIMIT", "LINGERX_CHILD_RESOURCE_GUARD"]
     }
   }
 }
