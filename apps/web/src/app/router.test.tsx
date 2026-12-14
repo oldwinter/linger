@@ -839,6 +839,64 @@ describe("Web app route contract", () => {
       unmount();
     }
   });
+
+  it("skips redundant /t/:tenantId loader revalidation on same-tenant sibling navigation when auth caches are warm, and revalidates when session clears or tenant changes", () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const routes = createAppRoutes(queryClient, runtime);
+    const tenantRoute = routes.find((route) => route.path === "/t/:tenantId");
+    const shouldRevalidate = tenantRoute?.shouldRevalidate;
+    expect(typeof shouldRevalidate).toBe("function");
+
+    const invoke = (
+      currentTenantId: string,
+      nextTenantId: string,
+      formMethod?: "GET" | "POST",
+    ) =>
+      shouldRevalidate!({
+        actionResult: undefined,
+        actionStatus: undefined,
+        currentParams: { tenantId: currentTenantId },
+        currentUrl: new URL(`http://localhost/t/${currentTenantId}/library`),
+        defaultShouldRevalidate: true,
+        formAction: undefined,
+        formData: undefined,
+        formEncType: undefined,
+        formMethod,
+        json: undefined,
+        nextParams: { tenantId: nextTenantId },
+        nextUrl: new URL(
+          `http://localhost/t/${nextTenantId}/rooms/room-all/chat`,
+        ),
+        text: undefined,
+      });
+
+    // Cold caches must revalidate so auth redirects and bootstrap run.
+    expect(invoke(tenantId, tenantId)).toBe(true);
+
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      authenticated: true,
+      identity: runtime.seed.identity,
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
+    queryClient.setQueryData(
+      teamHubTenantQueryKey(tenantId),
+      runtime.seed.tenant,
+    );
+
+    // Same tenant with warm auth/identity/tenant caches avoids an extra async loading tick.
+    expect(invoke(tenantId, tenantId)).toBe(false);
+
+    // Cross-tenant navigation, form submission, or cleared session must still revalidate.
+    expect(invoke(tenantId, "tenant-other")).toBe(true);
+    expect(invoke(tenantId, tenantId, "POST")).toBe(true);
+
+    queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+    expect(invoke(tenantId, tenantId)).toBe(true);
+  });
 });
 
 function routePaths() {

@@ -46,6 +46,10 @@ import {
   preloadRoomChat,
   waitForPendingRoomChatPreloads,
 } from "@/features/rooms/room-chat-loader";
+import {
+  loadRoomSurfaceRoute,
+  waitForPendingRoomSurfacePreloads,
+} from "@/features/rooms/room-surface-loader";
 import { routeLayoutKey } from "@/features/rooms/route-layout-key";
 import { RoomChatLoading } from "@/features/rooms/room-chat-loading";
 import { shellExtrasMessages } from "@/features/rooms/shell-extras.messages";
@@ -88,6 +92,7 @@ function lazySecondaryRoute(key: SecondaryRouteKey) {
 export async function waitForPendingRoomPreloads(): Promise<void> {
   await Promise.all([
     waitForPendingRoomShellPreloads(),
+    waitForPendingRoomSurfacePreloads(),
     waitForPendingRoomChatPreloads(),
   ]);
 }
@@ -314,10 +319,7 @@ export function createAppRoutes(
           path: "rooms/:roomId/step-out",
         },
         {
-          lazy: async () => ({
-            Component: (await import("@/features/rooms/room-surface"))
-              .RoomSurface,
-          }),
+          lazy: loadRoomSurfaceRoute,
           errorElement: <RoomRouteErrorSurface queryClient={queryClient} />,
           loader: ({ params }) => {
             const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
@@ -592,6 +594,28 @@ export function createAppRoutes(
         return null;
       }),
       path: "/t/:tenantId",
+      shouldRevalidate: ({
+        currentParams,
+        defaultShouldRevalidate,
+        formMethod,
+        nextParams,
+      }) => {
+        if (
+          formMethod === undefined &&
+          currentParams.tenantId !== undefined &&
+          currentParams.tenantId === nextParams.tenantId &&
+          queryClient.getQueryData(teamHubSessionQueryKey) !== undefined &&
+          queryClient.getQueryData(
+            teamHubIdentityQueryOptions(client).queryKey,
+          ) !== undefined &&
+          queryClient.getQueryData(
+            teamHubTenantQueryOptions(client, currentParams.tenantId).queryKey,
+          ) !== undefined
+        ) {
+          return false;
+        }
+        return defaultShouldRevalidate;
+      },
     },
     {
       element: <NotFoundRoute />,

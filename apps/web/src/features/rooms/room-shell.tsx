@@ -356,19 +356,31 @@ function RoomShellReady({
     },
     [navigate, onRoomRoute, resolveRoomReturnPath],
   );
-  // Clear Live Center when navigating away from the Rooms workbench to a full
-  // page route (Library, Dashboard, Settings, etc.), while preserving it when
-  // arriving on /rooms/* from openActionCenter().
-  const prevOnRoomRouteRef = useRef(onRoomRoute);
-  useEffect(() => {
-    const wasOnRoomRoute = prevOnRoomRouteRef.current;
-    prevOnRoomRouteRef.current = onRoomRoute;
-    if (wasOnRoomRoute && !onRoomRoute) {
+  // Clear Live Center synchronously when navigating away from the Rooms
+  // workbench (or between non-Room routes) so leaving /rooms never paints a
+  // stale Live Center frame or flashes the Room list before the next route
+  // commits, while preserving open state when arriving on /rooms/* from
+  // openActionCenter().
+  const [actionCenterRouteSync, setActionCenterRouteSync] = useState(() => ({
+    onRoomRoute,
+    pathname: location.pathname,
+  }));
+  if (
+    actionCenterRouteSync.onRoomRoute !== onRoomRoute ||
+    actionCenterRouteSync.pathname !== location.pathname
+  ) {
+    const leftRooms = actionCenterRouteSync.onRoomRoute && !onRoomRoute;
+    const movedBetweenNonRoomRoutes =
+      !actionCenterRouteSync.onRoomRoute &&
+      !onRoomRoute &&
+      actionCenterRouteSync.pathname !== location.pathname;
+    setActionCenterRouteSync({ onRoomRoute, pathname: location.pathname });
+    if ((leftRooms || movedBetweenNonRoomRoutes) && actionCenterState.open) {
       setActionCenterState((current) =>
         current.open ? { ...current, open: false, tab: undefined } : current,
       );
     }
-  }, [onRoomRoute]);
+  }
   // Support explicit ?sidebar=activity deep links when arriving on a room route.
   const lastDeepLinkKeyRef = useRef(`${location.pathname}${location.search}`);
   useEffect(() => {

@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -123,23 +124,80 @@ import {
   TerminalRailButton,
 } from "./primary-navigation/terminal-rail-button";
 import { navigationMessages } from "./room-navigation.messages";
+import { usePrefetchPanelAfterPaint } from "./chat/use-prefetch-panel-after-paint";
+import { preloadRoomChat } from "./room-chat-loader";
+import { preloadRoomSurface } from "./room-surface-loader";
 import { useRoomActivity } from "./use-room-activity";
 import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
 
-const RoomSecondaryNavigation = lazy(async () => ({
-  default: (await import("./room-secondary-navigation"))
-    .RoomSecondaryNavigation,
+let loadedRoomSecondaryNavigation:
+  | typeof import("./room-secondary-navigation").RoomSecondaryNavigation
+  | undefined;
+let roomSecondaryNavigationModule:
+  | Promise<typeof import("./room-secondary-navigation")>
+  | undefined;
+function loadRoomSecondaryNavigation() {
+  roomSecondaryNavigationModule ??= import("./room-secondary-navigation").then(
+    (module) => {
+      loadedRoomSecondaryNavigation = module.RoomSecondaryNavigation;
+      return module;
+    },
+    (error: unknown) => {
+      roomSecondaryNavigationModule = undefined;
+      throw error;
+    },
+  );
+  return roomSecondaryNavigationModule;
+}
+const LazyRoomSecondaryNavigation = lazy(async () => ({
+  default: (await loadRoomSecondaryNavigation()).RoomSecondaryNavigation,
 }));
+function InlineRoomSecondaryNavigation(
+  props: Parameters<
+    typeof import("./room-secondary-navigation").RoomSecondaryNavigation
+  >[0],
+) {
+  const [Navigation] = useState(
+    () => loadedRoomSecondaryNavigation ?? LazyRoomSecondaryNavigation,
+  );
+  return <Navigation {...props} />;
+}
 
 const ActionCenterDrawer = lazy(async () => ({
   default: (await import("./action-center/action-center-drawer"))
     .ActionCenterDrawer,
 }));
 
-const loadLiveCenterPanel = () => import("./action-center/live-center-panel");
-const LiveCenterPanel = lazy(async () => ({
+let loadedLiveCenterPanel:
+  | typeof import("./action-center/live-center-panel").LiveCenterPanel
+  | undefined;
+let liveCenterPanelModule:
+  | Promise<typeof import("./action-center/live-center-panel")>
+  | undefined;
+function loadLiveCenterPanel() {
+  liveCenterPanelModule ??= import("./action-center/live-center-panel").then(
+    (module) => {
+      loadedLiveCenterPanel = module.LiveCenterPanel;
+      return module;
+    },
+    (error: unknown) => {
+      liveCenterPanelModule = undefined;
+      throw error;
+    },
+  );
+  return liveCenterPanelModule;
+}
+const LazyLiveCenterPanel = lazy(async () => ({
   default: (await loadLiveCenterPanel()).LiveCenterPanel,
 }));
+function InlineLiveCenterPanel(
+  props: Parameters<
+    typeof import("./action-center/live-center-panel").LiveCenterPanel
+  >[0],
+) {
+  const [Panel] = useState(() => loadedLiveCenterPanel ?? LazyLiveCenterPanel);
+  return <Panel {...props} />;
+}
 
 const PrimaryNavCustomizerDialog = lazy(async () => ({
   default: (await import("./primary-navigation/primary-nav-customizer-dialog"))
@@ -304,9 +362,23 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/rooms`) ||
     effectivePathname.startsWith(`${encodedTenantPrefix}/rooms`);
   const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
+  // When hosted inside RoomShell in Expert mode, off-room Live Center opens
+  // navigate back to /rooms/* and render inline in the secondary sidebar rather
+  // than flashing the full-screen overlay drawer while the route transitions.
+  const usesInlineActionCenterOnRooms =
+    !simpleChat && Boolean(onOpenActionCenter);
   const inlineActionCenter =
     actionCenterOpen && roomNavigationVisible && !simpleChat;
-  const overlayActionCenter = actionCenterOpen && !inlineActionCenter;
+  const overlayActionCenter =
+    actionCenterOpen && !inlineActionCenter && !usesInlineActionCenterOnRooms;
+  const prefetchLiveCenter = useCallback(() => {
+    void loadLiveCenterPanel().catch(() => {});
+    if (!roomNavigationVisible) {
+      void preloadRoomSurface();
+      void preloadRoomChat();
+    }
+  }, [roomNavigationVisible]);
+  usePrefetchPanelAfterPaint(!inert, prefetchLiveCenter);
   const expandLeftSidebar = useCallback(() => {
     if (canCollapseRoomList && listCollapsed) setListCollapsed(false);
     onExpandAutoCollapsedList?.();
@@ -355,9 +427,9 @@ export function RoomNavigation({
   }, [onOpenActionCenter, openActionCenter]);
   // Ensure opening Live Center inline (from rail click, Cmd+., Desktop
   // /__action-center, or returning from another full-page view) always reveals
-  // the left sidebar if it had been collapsed.
+  // the left sidebar before paint if it had been collapsed.
   const prevInlineActionCenterRef = useRef(inlineActionCenter);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wasInline = prevInlineActionCenterRef.current;
     prevInlineActionCenterRef.current = inlineActionCenter;
     if (!wasInline && inlineActionCenter) {
@@ -368,64 +440,79 @@ export function RoomNavigation({
     (canCollapseRoomList && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
     roomNavigationVisible && !effectiveListCollapsed;
-  const [secondaryMounted, setSecondaryMounted] = useState(
-    secondaryNavigationVisible,
-  );
-  const [secondaryExpanded, setSecondaryExpanded] = useState(
-    secondaryNavigationVisible,
-  );
-  const prevRouteHasRoomsRef = useRef(roomNavigationVisible);
-  useEffect(() => {
-    const stayedInRooms = prevRouteHasRoomsRef.current && roomNavigationVisible;
-    prevRouteHasRoomsRef.current = roomNavigationVisible;
+  const [secondaryTransition, setSecondaryTransition] = useState(() => ({
+    expanded: secondaryNavigationVisible,
+    mounted: secondaryNavigationVisible,
+    prevRoomVisible: roomNavigationVisible,
+    prevVisible: secondaryNavigationVisible,
+  }));
+  if (
+    secondaryTransition.prevRoomVisible !== roomNavigationVisible ||
+    secondaryTransition.prevVisible !== secondaryNavigationVisible
+  ) {
+    const stayedInRooms =
+      secondaryTransition.prevRoomVisible && roomNavigationVisible;
     const reduceMotion =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
     if (!roomNavigationVisible) {
-      setSecondaryExpanded(false);
-      setSecondaryMounted(false);
-      return;
-    }
-
-    if (secondaryNavigationVisible) {
-      if (!secondaryMounted) {
-        setSecondaryMounted(true);
-        if (!stayedInRooms || reduceMotion) {
-          setSecondaryExpanded(true);
-        } else {
-          setSecondaryExpanded(false);
-        }
-        return;
-      }
-      if (secondaryExpanded) return;
-      if (!stayedInRooms || reduceMotion) {
-        setSecondaryExpanded(true);
-        return;
-      }
-      const frame = window.requestAnimationFrame(() => {
-        setSecondaryExpanded(true);
+      setSecondaryTransition({
+        expanded: false,
+        mounted: false,
+        prevRoomVisible: false,
+        prevVisible: false,
       });
-      return () => window.cancelAnimationFrame(frame);
+    } else if (secondaryNavigationVisible) {
+      const animateExpand =
+        stayedInRooms && !reduceMotion && !secondaryTransition.mounted;
+      setSecondaryTransition({
+        expanded: !animateExpand,
+        mounted: true,
+        prevRoomVisible: true,
+        prevVisible: true,
+      });
+    } else {
+      setSecondaryTransition({
+        expanded: false,
+        mounted: stayedInRooms && !reduceMotion && secondaryTransition.mounted,
+        prevRoomVisible: true,
+        prevVisible: false,
+      });
     }
-
-    setSecondaryExpanded(false);
-    if (!secondaryMounted) return;
-    if (reduceMotion) {
-      setSecondaryMounted(false);
+  }
+  const secondaryMounted = roomNavigationVisible && secondaryTransition.mounted;
+  const secondaryExpanded =
+    roomNavigationVisible && secondaryTransition.expanded;
+  useEffect(() => {
+    if (!roomNavigationVisible) return;
+    if (secondaryNavigationVisible) {
+      if (secondaryTransition.mounted && !secondaryTransition.expanded) {
+        const frame = window.requestAnimationFrame(() => {
+          setSecondaryTransition((current) =>
+            current.prevRoomVisible && current.prevVisible && !current.expanded
+              ? { ...current, expanded: true }
+              : current,
+          );
+        });
+        return () => window.cancelAnimationFrame(frame);
+      }
       return;
     }
-    const timer = window.setTimeout(
-      () => setSecondaryMounted(false),
-      SECONDARY_NAV_TRANSITION_MS + 80,
-    );
+    if (!secondaryTransition.mounted) return;
+    const timer = window.setTimeout(() => {
+      setSecondaryTransition((current) =>
+        !current.prevVisible && current.mounted
+          ? { ...current, expanded: false, mounted: false }
+          : current,
+      );
+    }, SECONDARY_NAV_TRANSITION_MS + 80);
     return () => window.clearTimeout(timer);
   }, [
     roomNavigationVisible,
-    secondaryExpanded,
-    secondaryMounted,
     secondaryNavigationVisible,
+    secondaryTransition.expanded,
+    secondaryTransition.mounted,
   ]);
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
@@ -908,7 +995,9 @@ export function RoomNavigation({
             expandLeftSidebar();
             return;
           }
-          if (actionCenterOpen) closeActionCenter();
+          if (actionCenterOpen && !(inlineActionCenter && onOpenActionCenter)) {
+            closeActionCenter();
+          }
           onCloseMobile();
           if (target) void navigate(target);
         },
@@ -939,6 +1028,7 @@ export function RoomNavigation({
     navZones.hiddenItems,
     navigate,
     onCloseMobile,
+    onOpenActionCenter,
     roomNavigationVisible,
     routeTargetFor,
     runningTasks.length,
@@ -1049,7 +1139,7 @@ export function RoomNavigation({
     if (id === "action-center") {
       return (
         <RailActionCenterButton
-          active={actionCenterOpen}
+          active={inlineActionCenter || overlayActionCenter}
           dragging={isDragging}
           dropPosition={dropPosition}
           expanded={railExpanded}
@@ -1061,7 +1151,7 @@ export function RoomNavigation({
           onDragOver={(event) => handleItemDragOver(event, id, zone)}
           onDragStart={(event) => handleItemDragStart(event, id)}
           onDrop={(event) => handleItemDrop(event, id, zone)}
-          onPrefetch={() => void loadLiveCenterPanel()}
+          onPrefetch={prefetchLiveCenter}
           ref={actionCenterButtonRef}
           runningCount={actionCenterSummary.runningCount}
         />
@@ -1110,7 +1200,9 @@ export function RoomNavigation({
             if (!wasInLiveCenter) onCloseMobile();
             return;
           }
-          if (actionCenterOpen) closeActionCenter();
+          if (actionCenterOpen && !(inlineActionCenter && onOpenActionCenter)) {
+            closeActionCenter();
+          }
           onCloseMobile();
         }}
         temporary={options.temporary}
@@ -1677,7 +1769,11 @@ export function RoomNavigation({
                 event.propertyName === "margin-left" &&
                 !secondaryNavigationVisible
               ) {
-                setSecondaryMounted(false);
+                setSecondaryTransition((current) =>
+                  !current.prevVisible && current.mounted
+                    ? { ...current, expanded: false, mounted: false }
+                    : current,
+                );
               }
             }}
           >
@@ -1693,7 +1789,7 @@ export function RoomNavigation({
                   desktopHeader={desktopShell}
                   resetKey={`${tenant.id}:${effectiveActionCenterTabRequest?.seq ?? 0}`}
                 >
-                  <LiveCenterPanel
+                  <InlineLiveCenterPanel
                     accountId={accountId}
                     activeRoomId={effectiveRoomId}
                     currentActorId={actorId}
@@ -1715,7 +1811,7 @@ export function RoomNavigation({
                   />
                 </LiveCenterErrorBoundary>
               ) : (
-                <RoomSecondaryNavigation
+                <InlineRoomSecondaryNavigation
                   accountId={accountId}
                   activeRoomId={effectiveRoomId}
                   activityHealthy={activityHealthy}
