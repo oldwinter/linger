@@ -350,7 +350,7 @@ export function HerdrCoreWorkbench({
   const templatesQuery = useQuery({
     queryKey: ["herdr-core", "templates", computerId, client.transportMode],
     queryFn: ({ signal }) => client.listTemplates(signal),
-    enabled: isAvailable,
+    enabled: isAvailable && (directOpen || launchOpen),
     retry: false,
   });
 
