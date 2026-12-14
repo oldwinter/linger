@@ -426,6 +426,15 @@ func TestDedupeKeyBindsToSignedPayloadAgainstUnsignedHeaderSpoofing(t *testing.T
 		if s1.DedupeKey == "" || s1.DedupeKey != s2.DedupeKey {
 			t.Fatalf("Standard fallback dedupe key empty or unstable: %q vs %q", s1.DedupeKey, s2.DedupeKey)
 		}
+		if s1.Event.Webhook == nil || s2.Event.Webhook == nil {
+			t.Fatalf("expected WebhookRef on generic standard events")
+		}
+		if s1.Event.Webhook.DedupeKey != s1.DedupeKey || s1.Event.Webhook.DedupeKey != s2.Event.Webhook.DedupeKey {
+			t.Fatalf("WebhookRef.DedupeKey not preserved across retries: %q vs %q (want %q)", s1.Event.Webhook.DedupeKey, s2.Event.Webhook.DedupeKey, s1.DedupeKey)
+		}
+		if s1.Event.State != s2.Event.State || s1.Event.Webhook.DeliveryID != s2.Event.Webhook.DeliveryID {
+			t.Fatalf("generic webhook without external ID must not vary State/DeliveryID per request: (%q,%q) vs (%q,%q)", s1.Event.State, s1.Event.Webhook.DeliveryID, s2.Event.State, s2.Event.Webhook.DeliveryID)
+		}
 
 		sentryEp := Endpoint{ID: "wh_sen_1", TenantID: "t1", OwnerActorID: "o1", Name: "Sentry", Adapter: AdapterSentry}
 		r1, err := buildEvent(sentryEp, http.Header{"Request-ID": []string{"req-1"}}, raw, doc, ApplyPick(doc, nil), "whd_1")
@@ -438,6 +447,9 @@ func TestDedupeKeyBindsToSignedPayloadAgainstUnsignedHeaderSpoofing(t *testing.T
 		}
 		if r1.DedupeKey == "" || r1.DedupeKey != r2.DedupeKey {
 			t.Fatalf("Sentry dedupe key allowed unsigned Request-ID spoofing: %q vs %q", r1.DedupeKey, r2.DedupeKey)
+		}
+		if r1.Event.Webhook == nil || r2.Event.Webhook == nil || r1.Event.Webhook.DedupeKey != r2.Event.Webhook.DedupeKey {
+			t.Fatalf("Sentry WebhookRef.DedupeKey diverged across unsigned Request-IDs")
 		}
 	})
 }

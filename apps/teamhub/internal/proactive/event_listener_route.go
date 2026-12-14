@@ -142,6 +142,9 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 		out.Events = []string{"new_mail"}
 		if event.Mail != nil {
 			out.Title = strings.TrimSpace(event.Mail.Subject)
+			if out.ActorEmail == "" && strings.TrimSpace(event.Mail.From) != "" {
+				out.ActorEmail = strings.TrimSpace(event.Mail.From)
+			}
 			if out.Subject == "" {
 				out.Subject = firstNonEmpty(event.Mail.ThreadID, event.Mail.MessageID)
 			}
@@ -194,12 +197,20 @@ func extractBareWebhookSubject(ref *WebhookRef, webhookEndpointID string) string
 	if deliveryID := strings.TrimSpace(ref.DeliveryID); deliveryID != "" && strings.EqualFold(candidate, deliveryID) {
 		return ""
 	}
+	if dedupeKey := strings.TrimSpace(ref.DedupeKey); dedupeKey != "" && strings.EqualFold(candidate, dedupeKey) {
+		return ""
+	}
 	return candidate
 }
 
 func deriveStableProactiveEventID(event Event) string {
-	if event.Webhook != nil && strings.TrimSpace(event.Webhook.DeliveryID) != "" {
-		return "delivery:" + strings.TrimSpace(event.Webhook.DeliveryID)
+	if event.Webhook != nil {
+		if dedupeKey := strings.TrimSpace(event.Webhook.DedupeKey); dedupeKey != "" {
+			return "webhook:" + dedupeKey
+		}
+		if deliveryID := strings.TrimSpace(event.Webhook.DeliveryID); deliveryID != "" {
+			return "delivery:" + deliveryID
+		}
 	}
 	if state := strings.TrimSpace(event.State); state != "" {
 		ext := strings.TrimSpace(event.ExternalID)

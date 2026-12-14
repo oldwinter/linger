@@ -117,6 +117,7 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 		RunSessionID:          optionalNonEmptyText(in.RunSessionID),
 		MessageID:             optionalNonEmptyText(in.MessageID),
 		FoldKey:               optionalNonEmptyText(in.FoldKey),
+		RoutineRevision:       pgtype.Int8{Int64: in.Record.Revision, Valid: in.Record.Revision > 0},
 	})
 }
 

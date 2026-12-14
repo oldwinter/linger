@@ -743,7 +743,7 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 				}
 				continue
 			}
-			if eventMatchesActorToken(candidate, ev) {
+			if eventMatchesActorToken(ruleSource, candidate, ev) {
 				matchedFrom = true
 				break
 			}
@@ -755,7 +755,7 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 
 	if len(rule.Except) > 0 {
 		for _, excluded := range rule.Except {
-			if eventMatchesActorToken(excluded, ev) {
+			if eventMatchesActorToken(ruleSource, excluded, ev) {
 				return false
 			}
 		}
@@ -850,18 +850,65 @@ func eventMatchesSubject(want string, ev EventListenerEvent) bool {
 	return false
 }
 
-func eventMatchesActorToken(token string, ev EventListenerEvent) bool {
+func isMailEventSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "gmail", "outlook", "feishu_mail":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCanonicalEmailAddress(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if parsed, err := mail.ParseAddress(trimmed); err == nil {
+		addr := strings.ToLower(strings.TrimSpace(parsed.Address))
+		if addr != "" && strings.Contains(addr, "@") {
+			return addr, true
+		}
+		return "", false
+	}
+	if strings.Contains(trimmed, "@") && !strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+		return strings.ToLower(trimmed), true
+	}
+	return "", false
+}
+
+func eventMatchesActorToken(source, token string, ev EventListenerEvent) bool {
 	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(token), "@"))
 	if want == "" {
 		return false
 	}
-	candidates := []string{ev.ActorHandle, ev.ActorID, ev.ActorEmail, ev.ActorDisplayName}
-	if parsed, err := mail.ParseAddress(strings.TrimSpace(ev.ActorEmail)); err == nil && strings.TrimSpace(parsed.Address) != "" {
-		candidates = append(candidates, parsed.Address)
+	wantEmail, wantIsEmail := parseCanonicalEmailAddress(token)
+	if isMailEventSource(source) {
+		// Mail matching strictly compares parsed email addresses and verified
+		// provider IDs; unverified display names never participate.
+		if wantIsEmail {
+			for _, rawEmail := range []string{ev.ActorEmail, ev.ActorHandle} {
+				if addr, ok := parseCanonicalEmailAddress(rawEmail); ok && addr == wantEmail {
+					return true
+				}
+			}
+		}
+		actorID := strings.ToLower(strings.TrimSpace(ev.ActorID))
+		return actorID != "" && actorID == want
+	}
+	// Never match ev.ActorDisplayName: display names are unverified and spoofable.
+	candidates := make([]string, 0, 3)
+	if handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ev.ActorHandle), "@")); handle != "" {
+		candidates = append(candidates, handle)
+	}
+	if actorID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ev.ActorID), "@")); actorID != "" {
+		candidates = append(candidates, actorID)
+	}
+	if addr, ok := parseCanonicalEmailAddress(ev.ActorEmail); ok {
+		candidates = append(candidates, addr)
 	}
 	for _, candidate := range candidates {
-		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(candidate), "@"))
-		if norm != "" && norm == want {
+		if candidate == want || (wantIsEmail && candidate == wantEmail) {
 			return true
 		}
 	}
@@ -908,8 +955,32 @@ func matchesOwnerExternalIdentity(source string, ev EventListenerEvent, identiti
 			}
 			continue
 		}
+		if isMailEventSource(source) {
+			evActorID := strings.ToLower(strings.TrimSpace(ev.ActorID))
+			if evActorID != "" {
+				for _, idToken := range []string{ident.RemoteUserID, pkToken} {
+					if norm := strings.ToLower(strings.TrimSpace(idToken)); norm != "" && norm == evActorID {
+						return true
+					}
+				}
+			}
+			evEmails := make([]string, 0, 2)
+			for _, rawEmail := range []string{ev.ActorEmail, ev.ActorHandle} {
+				if addr, ok := parseCanonicalEmailAddress(rawEmail); ok {
+					evEmails = append(evEmails, addr)
+				}
+			}
+			if len(evEmails) > 0 {
+				for _, ownerToken := range []string{ident.RemoteUserID, ident.IdentityLabel, pkToken} {
+					if ownerAddr, ok := parseCanonicalEmailAddress(ownerToken); ok && slices.Contains(evEmails, ownerAddr) {
+						return true
+					}
+				}
+			}
+			continue
+		}
 		for _, ownerToken := range []string{ident.RemoteUserID, ident.IdentityLabel, pkToken} {
-			if ownerToken != "" && eventMatchesActorToken(ownerToken, ev) {
+			if ownerToken != "" && eventMatchesActorToken(source, ownerToken, ev) {
 				return true
 			}
 		}
@@ -932,7 +1003,7 @@ func matchesKnownBotIdentity(source string, ev EventListenerEvent, identities []
 				}
 				continue
 			}
-			if eventMatchesActorToken(botToken, ev) {
+			if eventMatchesActorToken(source, botToken, ev) {
 				return true
 			}
 		}

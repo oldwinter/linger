@@ -191,7 +191,8 @@ CREATE INDEX IF NOT EXISTS idx_room_reminders_event_listener_tenant
 
 ALTER TABLE public.routine_runs
     ADD COLUMN IF NOT EXISTS folded_event_count integer NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS fold_key text NULL;
+    ADD COLUMN IF NOT EXISTS fold_key text NULL,
+    ADD COLUMN IF NOT EXISTS routine_revision bigint NULL;
 
 ALTER TABLE public.routine_runs
     DROP CONSTRAINT IF EXISTS routine_runs_trigger_kind_check,
@@ -211,10 +212,14 @@ ALTER TABLE public.routine_runs
     DROP CONSTRAINT IF EXISTS routine_runs_fold_key_check,
     ADD CONSTRAINT routine_runs_fold_key_check CHECK (
         fold_key IS NULL OR (char_length(fold_key) BETWEEN 1 AND 512)
+    ) NOT VALID,
+    DROP CONSTRAINT IF EXISTS routine_runs_routine_revision_check,
+    ADD CONSTRAINT routine_runs_routine_revision_check CHECK (
+        routine_revision IS NULL OR routine_revision >= 1
     ) NOT VALID;
 
 CREATE INDEX IF NOT EXISTS idx_routine_runs_running_fold_key
-    ON public.routine_runs (routine_id, fold_key)
+    ON public.routine_runs (routine_id, fold_key, routine_revision)
     WHERE status = 'running' AND fold_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS public.routine_run_messages (
@@ -237,6 +242,12 @@ CREATE TABLE IF NOT EXISTS public.routine_event_listener_receipts (
     stable_event_id text NOT NULL CHECK (char_length(stable_event_id) BETWEEN 1 AND 512),
     routine_run_id text NULL REFERENCES public.routine_runs(id) ON DELETE SET NULL,
     folded boolean NOT NULL DEFAULT false,
+    disposition text NOT NULL DEFAULT 'delivered' CHECK (disposition IN (
+        'delivered',
+        'folded',
+        'skipped_inactive',
+        'skipped_overlap'
+    )),
     created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (routine_id, source_scope, stable_event_id)
 );
@@ -401,11 +412,12 @@ BEGIN
   END IF;
  END IF;
 
- -- Fold-key isolation for event_listener routine runs: messages belonging to a
- -- keyed routine run only coalesce with a queued local run holding that exact
- -- (routine_run_id, fold_key), and unkeyed inputs never coalesce into a keyed
- -- routine local run.
- IF v_msg_fold_key IS NOT NULL THEN
+ -- Routine-run isolation for tracked routine runs (keyed and unkeyed):
+ -- messages belonging to a routine_run_id only coalesce with a queued local
+ -- run holding that exact routine_run_id (and matching fold_key via IS NOT
+ -- DISTINCT FROM), and non-routine inputs never coalesce into a routine run's
+ -- queued local run.
+ IF v_msg_routine_run_id IS NOT NULL THEN
   SELECT run.run_id, run.external_taint INTO v_candidate, v_candidate_taint
   FROM agent_local_runs run
   WHERE run.context_key=p_context AND run.status='queued' AND NOT run.cancellation_requested
@@ -417,7 +429,7 @@ BEGIN
      AND existing_rrm.tenant_id=v_tenant_id
     WHERE relation.run_id=run.run_id
       AND existing_rrm.routine_run_id=v_msg_routine_run_id
-      AND existing_rrm.fold_key=v_msg_fold_key
+      AND existing_rrm.fold_key IS NOT DISTINCT FROM v_msg_fold_key
    )
    AND NOT EXISTS (
     SELECT 1 FROM agent_local_run_inputs relation
@@ -441,7 +453,7 @@ BEGIN
     JOIN routine_run_messages existing_rrm
       ON existing_rrm.message_id=input.source_message_id
      AND existing_rrm.tenant_id=v_tenant_id
-    WHERE relation.run_id=v_candidate AND existing_rrm.fold_key IS NOT NULL
+    WHERE relation.run_id=v_candidate
   ) THEN
    v_candidate := NULL;
    v_candidate_taint := NULL;
@@ -800,6 +812,7 @@ ALTER TABLE public.webhook_deliveries
 DROP INDEX IF EXISTS public.idx_routine_runs_running_fold_key;
 
 ALTER TABLE public.routine_runs
+    DROP CONSTRAINT IF EXISTS routine_runs_routine_revision_check,
     DROP CONSTRAINT IF EXISTS routine_runs_fold_key_check,
     DROP CONSTRAINT IF EXISTS routine_runs_folded_event_count_check,
     DROP CONSTRAINT IF EXISTS routine_runs_trigger_kind_check,
@@ -811,6 +824,7 @@ ALTER TABLE public.routine_runs
         'webhook',
         'app_listener'
     )) NOT VALID,
+    DROP COLUMN IF EXISTS routine_revision,
     DROP COLUMN IF EXISTS fold_key,
     DROP COLUMN IF EXISTS folded_event_count;
 

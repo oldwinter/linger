@@ -96,6 +96,37 @@ function stdinTwice(name: string): CliError {
     inputIssue(name, "conflict", "give - to only one file flag."),
   ]);
 }
+function hasRemainingPositional(
+  args: readonly string[],
+  startIndex: number,
+  definitions: Readonly<Record<string, CommandOption>>,
+): boolean {
+  for (let index = startIndex; index < args.length; index++) {
+    const token = args[index]!;
+    if (token === "--") return index + 1 < args.length;
+    if (!token.startsWith("-")) return true;
+    const separator = token.indexOf("=");
+    if (separator >= 0) continue;
+    const definition = Object.hasOwn(definitions, token)
+      ? definitions[token]
+      : undefined;
+    if (!definition || definition.boolean) continue;
+    const next = args[index + 1];
+    if (next === undefined) continue;
+    if (definition.optionalValue) {
+      if (
+        !next.startsWith("-") &&
+        (definition.optionalValueMatches === undefined ||
+          definition.optionalValueMatches(next))
+      ) {
+        index++;
+      }
+      continue;
+    }
+    index++;
+  }
+  return false;
+}
 export function parseArguments(
   args: readonly string[],
   definitions: Readonly<Record<string, CommandOption>>,
@@ -145,7 +176,14 @@ export function parseArguments(
       ]);
     if (definition.optionalValue && !definition.boolean && separator < 0) {
       const next = args[index + 1];
-      if (next === undefined || next.startsWith("-")) {
+      const treatAsBare =
+        next === undefined ||
+        next.startsWith("-") ||
+        (definition.optionalValueMatches !== undefined &&
+          !definition.optionalValueMatches(next) &&
+          positionals.length === 0 &&
+          !hasRemainingPositional(args, index + 2, definitions));
+      if (treatAsBare) {
         if (bareFlags.has(name)) throw repeatedFlag(name);
         bareFlags.add(name);
         ordered.push({ name, value: "", bare: true });

@@ -1,6 +1,7 @@
 package proactive
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -310,5 +311,149 @@ func TestBuildEventListenerEventsGitHubRepoCIWorkflowAltSubjectsAndDirtySync(t *
 	}
 	if !slices.Contains(dirtyEvents, "pr_pushed") || !slices.Contains(dirtyEvents, "pr_conflicted") {
 		t.Fatalf("expected synchronize+dirty to emit both pr_pushed and pr_conflicted, got %v", dirtyEvents)
+	}
+}
+
+func TestCoalesceEventsLosslessChunkingPreserves22ndUniqueMatch(t *testing.T) {
+	t.Parallel()
+
+	owner := Owner{TenantID: "tenant_1", ActorID: "actor_owner"}
+	grant := &reminder.GrantReference{
+		ID:           "grant_burst",
+		Revision:     1,
+		ConnectionID: "conn_burst",
+		AgentActorID: "actor_agent",
+		TenantID:     "tenant_1",
+	}
+	baseTime := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	// Build 25 distinct events on the same thread where ONLY event #22 matches
+	// the listener rule (`github.comment from=bob contains=critical-22`).
+	events := make([]Event, 0, 25)
+	for i := 1; i <= 25; i++ {
+		ts := baseTime.Add(time.Duration(i) * time.Second)
+		handle := "alice"
+		body := fmt.Sprintf("routine chatter #%d", i)
+		if i == 22 {
+			handle = "bob"
+			body = "please investigate critical-22 right away"
+		}
+		events = append(events, Event{
+			Grant:        grant,
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_owner",
+			Source:       SourceGitHub,
+			ExternalID:   "acme/linger#42",
+			State:        fmt.Sprintf("comment:%d", i),
+			Kind:         "issue_comment",
+			OccursAt:     &ts,
+			Actor:        &EventActor{Kind: EventActorHuman, ID: fmt.Sprintf("%d", i), Handle: handle},
+			GitHub: &GitHubRef{
+				Owner:       "acme",
+				Repo:        "linger",
+				Number:      42,
+				Action:      "created",
+				CommentID:   fmt.Sprintf("%d", i),
+				CommentBody: body,
+			},
+			Summary: body,
+		})
+	}
+
+	chunks := CoalesceEvents(events)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 lossless chunks for 25 same-thread events (21 + 4), got %d", len(chunks))
+	}
+	if len(chunks[0].FollowUps) != maxCoalescedFollowUps {
+		t.Fatalf("chunk[0] FollowUps = %d, want %d", len(chunks[0].FollowUps), maxCoalescedFollowUps)
+	}
+	if len(chunks[1].FollowUps) != 3 {
+		t.Fatalf("chunk[1] FollowUps = %d, want 3 (events #23..#25)", len(chunks[1].FollowUps))
+	}
+	for ci, chunk := range chunks {
+		for _, fu := range chunk.FollowUps {
+			if fu.Kind == "coalesced_overflow" {
+				t.Fatalf("chunk[%d] must never emit coalesced_overflow: %+v", ci, fu)
+			}
+		}
+	}
+
+	rule, err := reminder.ParseEventRuleDSL("github.comment from=bob contains=critical-22")
+	if err != nil {
+		t.Fatalf("ParseEventRuleDSL: %v", err)
+	}
+
+	totalExpanded := 0
+	matched22 := 0
+	for _, chunk := range chunks {
+		for _, ev := range BuildEventListenerEvents(owner, chunk) {
+			totalExpanded++
+			if reminder.MatchEventRule(rule, ev, nil) {
+				matched22++
+			}
+		}
+	}
+	if totalExpanded != 25 {
+		t.Fatalf("total expanded events = %d, want 25 (zero drops)", totalExpanded)
+	}
+	if matched22 != 1 {
+		t.Fatalf("expected event #22 to match exactly once across chunks, got %d", matched22)
+	}
+
+	// Verify incremental enqueue-style pairwise merging never drops event #22:
+	// merging events #1..#21 yields 1 chunk; merging #22 onto that full chunk
+	// returns 2 chunks so mergeIntoPendingProactiveEventJobTx starts a fresh job.
+	accum := events[0]
+	for i := 1; i < 21; i++ {
+		step := CoalesceEvents([]Event{accum, events[i]})
+		if len(step) != 1 {
+			t.Fatalf("event #%d unexpectedly split before cap: got %d chunks", i+1, len(step))
+		}
+		accum = step[0]
+	}
+	overflowStep := CoalesceEvents([]Event{accum, events[21]})
+	if len(overflowStep) != 2 {
+		t.Fatalf("merging event #22 onto full 21-event chunk must split into 2 chunks, got %d", len(overflowStep))
+	}
+	if overflowStep[1].Actor == nil || overflowStep[1].Actor.Handle != "bob" || overflowStep[1].Summary != "please investigate critical-22 right away" {
+		t.Fatalf("chunk[1] lost event #22 metadata: %+v", overflowStep[1])
+	}
+}
+
+func TestDeriveStableProactiveEventIDPrefersWebhookDedupeKey(t *testing.T) {
+	t.Parallel()
+
+	owner := Owner{TenantID: "tenant_1", ActorID: "actor_owner"}
+	attempt1 := Event{
+		TenantID:          "tenant_1",
+		OwnerActorID:      "actor_owner",
+		WebhookEndpointID: "wh_0123456789abcdef",
+		Source:            SourceWebhook,
+		ExternalID:        "wh_0123456789abcdef:std:abc123",
+		State:             "std:abc123",
+		Kind:              "deploy.failed",
+		Summary:           "Deploy failed",
+		Webhook: &WebhookRef{
+			WebhookID:  "wh_0123456789abcdef",
+			Adapter:    "standard",
+			DeliveryID: "whd_attempt_1",
+			DedupeKey:  "std:abc123",
+		},
+	}
+	attempt2 := attempt1
+	attempt2.Webhook = &WebhookRef{
+		WebhookID:  "wh_0123456789abcdef",
+		Adapter:    "standard",
+		DeliveryID: "whd_attempt_2",
+		DedupeKey:  "std:abc123",
+	}
+
+	ev1, ok1 := BuildEventListenerEvent(owner, attempt1)
+	ev2, ok2 := BuildEventListenerEvent(owner, attempt2)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both webhook attempts to project: ok1=%v ok2=%v", ok1, ok2)
+	}
+	if ev1.EventID != "webhook:std:abc123" || ev1.EventID != ev2.EventID {
+		t.Fatalf("expected stable signed dedupe EventID across retries, got %q vs %q", ev1.EventID, ev2.EventID)
 	}
 }

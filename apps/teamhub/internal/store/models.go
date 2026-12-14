@@ -2889,6 +2889,7 @@ type RoutineEventListenerReceipt struct {
 	StableEventID string             `json:"stable_event_id"`
 	RoutineRunID  pgtype.Text        `json:"routine_run_id"`
 	Folded        bool               `json:"folded"`
+	Disposition   string             `json:"disposition"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -2911,6 +2912,7 @@ type RoutineRun struct {
 	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 	FoldedEventCount        int32              `json:"folded_event_count"`
 	FoldKey                 pgtype.Text        `json:"fold_key"`
+	RoutineRevision         pgtype.Int8        `json:"routine_revision"`
 }
 
 type RoutineRunMessage struct {

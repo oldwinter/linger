@@ -16,7 +16,42 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-const maxPendingWakeBodyRunes = 19500
+const (
+	maxPendingWakeBodyRunes = 19500
+
+	eventListenerDispositionDelivered       = "delivered"
+	eventListenerDispositionFolded          = "folded"
+	eventListenerDispositionSkippedInactive = "skipped_inactive"
+	eventListenerDispositionSkippedOverlap  = "skipped_overlap"
+)
+
+// verifyEventListenerCreatorMatchesOwnerTx enforces that converting a Routine
+// into an event_listener binds event_owner_actor_id only to the Routine's own
+// Human creator or the active Human Sponsor of its active creator Agent,
+// matching ListActiveEventListenerReminders / LockActiveEventListenerReminder.
+func verifyEventListenerCreatorMatchesOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, createdByActorID, ownerActorID string,
+) error {
+	if createdByActorID == ownerActorID {
+		return nil
+	}
+	sponsor, err := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{
+		AgentActorID: createdByActorID,
+		TenantID:     tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: only the routine creator or the active Sponsor of its creator Agent can convert this routine into an event listener", ErrForbidden)
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sponsor.SponsorHumanActorID) != ownerActorID {
+		return fmt.Errorf("%w: only the routine creator or the matching Sponsor of its creator Agent can convert this routine into an event listener", ErrForbidden)
+	}
+	return nil
+}
 
 func isEventAuthorityRevoked(err error) bool {
 	return errors.Is(err, ErrGrantRevoked) ||
@@ -269,11 +304,27 @@ func (s *Service) fireOrFoldEventListener(
 			StableEventID: stableEventID,
 		})
 		if errors.Is(recErr, pgx.ErrNoRows) {
-			return EventListenerTriggerResult{
+			existing, getErr := queries.GetRoutineEventListenerReceipt(ctx, store.GetRoutineEventListenerReceiptParams{
+				RoutineID:     record.ID,
+				SourceScope:   sourceScope,
+				StableEventID: stableEventID,
+			})
+			if getErr != nil {
+				return EventListenerTriggerResult{}, false, getErr
+			}
+			replayed := EventListenerTriggerResult{
 				RoutineID:        record.ID,
 				RoomID:           record.RoomID,
 				AlreadyProcessed: true,
-			}, true, nil
+			}
+			switch existing.Disposition {
+			case eventListenerDispositionSkippedOverlap:
+				replayed.Skipped = true
+				replayed.FoldCapReached = true
+			case eventListenerDispositionSkippedInactive:
+				replayed.Skipped = true
+			}
+			return replayed, true, nil
 		}
 		if recErr != nil {
 			return EventListenerTriggerResult{}, false, recErr
@@ -281,13 +332,14 @@ func (s *Service) fireOrFoldEventListener(
 		hasReceipt = true
 	}
 
-	updateReceipt := func(runID string, folded bool) error {
+	updateReceipt := func(runID string, folded bool, disposition string) error {
 		if !hasReceipt {
 			return nil
 		}
 		return queries.UpdateRoutineEventListenerReceipt(ctx, store.UpdateRoutineEventListenerReceiptParams{
 			RoutineRunID:  optionalNonEmptyText(runID),
 			Folded:        folded,
+			Disposition:   disposition,
 			RoutineID:     record.ID,
 			SourceScope:   sourceScope,
 			StableEventID: stableEventID,
@@ -318,7 +370,7 @@ func (s *Service) fireOrFoldEventListener(
 		if err != nil {
 			return EventListenerTriggerResult{}, false, err
 		}
-		if err := updateReceipt(skipRun.ID, false); err != nil {
+		if err := updateReceipt(skipRun.ID, false, eventListenerDispositionSkippedInactive); err != nil {
 			return EventListenerTriggerResult{}, false, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -333,14 +385,18 @@ func (s *Service) fireOrFoldEventListener(
 	}
 
 	// 3. In-flight Event Folding: check for an active foldable execution sharing
-	// the same (routine_id, fold_key).
+	// the same (routine_id, fold_key, routine_revision).
 	if foldKey != "" {
 		res, foldedOrCapped, foldErr := s.tryFoldIntoRunningRunTx(ctx, tx, queries, record, event, matchedRule, foldKey, payloadSummary, now)
 		if foldErr != nil {
 			return EventListenerTriggerResult{}, false, foldErr
 		}
 		if foldedOrCapped {
-			if err := updateReceipt(res.RunID, res.Folded); err != nil {
+			disposition := eventListenerDispositionFolded
+			if res.Skipped {
+				disposition = eventListenerDispositionSkippedOverlap
+			}
+			if err := updateReceipt(res.RunID, res.Folded, disposition); err != nil {
 				return EventListenerTriggerResult{}, false, err
 			}
 			if err := tx.Commit(ctx); err != nil {
@@ -385,7 +441,7 @@ func (s *Service) fireOrFoldEventListener(
 	if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "event_triggered", now, runSummary); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
-	if err := updateReceipt(runRecord.ID, false); err != nil {
+	if err := updateReceipt(runRecord.ID, false, eventListenerDispositionDelivered); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -414,17 +470,20 @@ func (s *Service) tryFoldIntoRunningRunTx(
 	now time.Time,
 ) (EventListenerTriggerResult, bool, error) {
 	// Read unlocked first so we preserve canonical lock ordering across all
-	// candidate running runs:
+	// candidate running runs matching this exact routine delivery revision:
 	//   proactive_pending_wakes -> agent_execution_contexts (asc)
 	//   -> agent_local_runs -> routine_runs.
 	candidates, err := queries.ListRunningRoutineRunsByFoldKey(ctx, store.ListRunningRoutineRunsByFoldKeyParams{
-		RoutineID: record.ID,
-		TenantID:  record.TenantID,
-		FoldKey:   foldKey,
+		RoutineID:       record.ID,
+		TenantID:        record.TenantID,
+		FoldKey:         foldKey,
+		RoutineRevision: record.Revision,
 	})
 	if err != nil || len(candidates) == 0 {
 		return EventListenerTriggerResult{}, false, err
 	}
+	currentMention, _ := resolveFireMention(ctx, queries, record)
+	expectedWakeInstruction := wakeInstruction(record)
 
 	needsWakeLock := false
 	contextKeySet := make(map[string]struct{})
@@ -495,11 +554,17 @@ func (s *Service) tryFoldIntoRunningRunTx(
 				if !authorized {
 					continue
 				}
+				// Verify the queued wake still matches the current routine
+				// delivery target and instruction before folding into it.
+				if currentMention == nil || wake.AgentActorID != currentMention.ID || wake.FiredRoutineInstruction.String != expectedWakeInstruction {
+					continue
+				}
 				lockedRun, foundLocked, lockErr := lockRoutineRunRowTx(ctx, queries, record, candidate.ID)
 				if lockErr != nil {
 					return EventListenerTriggerResult{}, false, lockErr
 				}
-				if !foundLocked || lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid {
+				if !foundLocked || lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid ||
+					!lockedRun.RoutineRevision.Valid || lockedRun.RoutineRevision.Int64 != record.Revision {
 					continue
 				}
 				if int(lockedRun.FoldedEventCount) >= MaxFoldedEventsPerRun {
@@ -524,10 +589,11 @@ func (s *Service) tryFoldIntoRunningRunTx(
 				}
 				fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 				updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-					Summary:   truncateRunText(fireDetail, maxRunSummaryRunes),
-					ID:        lockedRun.ID,
-					RoutineID: record.ID,
-					TenantID:  record.TenantID,
+					Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
+					ID:              lockedRun.ID,
+					RoutineID:       record.ID,
+					TenantID:        record.TenantID,
+					RoutineRevision: record.Revision,
 				})
 				if errors.Is(incErr, pgx.ErrNoRows) {
 					reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)
@@ -555,6 +621,11 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		}
 
 		// Path B: Delivered trigger message (or active RunSessionID).
+		// Only fold into an active agent execution when the current target Agent
+		// still resolves and matches the queued LocalRun's Agent.
+		if currentMention == nil {
+			continue
+		}
 		localRun, hasLocalRun, localErr := getRoutineRunActiveLocalRunTx(
 			ctx,
 			queries,
@@ -567,6 +638,9 @@ func (s *Service) tryFoldIntoRunningRunTx(
 			return EventListenerTriggerResult{}, false, localErr
 		}
 		if hasLocalRun {
+			if localRun.AgentActorID != currentMention.ID {
+				continue
+			}
 			localRow, foundLocal, err := lockRoutineLocalRunTx(ctx, queries, localRun)
 			if err != nil {
 				return EventListenerTriggerResult{}, false, err
@@ -607,7 +681,8 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		if lockErr != nil {
 			return EventListenerTriggerResult{}, false, lockErr
 		}
-		if !foundLocked || lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid {
+		if !foundLocked || lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid ||
+			!lockedRun.RoutineRevision.Valid || lockedRun.RoutineRevision.Int64 != record.Revision {
 			continue
 		}
 		msgIDs, msgErr := collectRoutineRunMessageIDsTx(ctx, queries, record.TenantID, lockedRun)
@@ -640,10 +715,11 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		nextCount := int(lockedRun.FoldedEventCount) + 1
 		fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 		updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-			Summary:   truncateRunText(fireDetail, maxRunSummaryRunes),
-			ID:        lockedRun.ID,
-			RoutineID: record.ID,
-			TenantID:  record.TenantID,
+			Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
+			ID:              lockedRun.ID,
+			RoutineID:       record.ID,
+			TenantID:        record.TenantID,
+			RoutineRevision: record.Revision,
 		})
 		if errors.Is(incErr, pgx.ErrNoRows) {
 			reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)
@@ -672,7 +748,7 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		// execution's Room/Thread and record it in routine_run_messages with
 		// (updatedRun.ID, foldKey) so place_agent_inbox_input coalesces it into
 		// that exact queued LocalRun and CancelRun withdraws it atomically.
-		msgID, err := deliverFoldedEventFollowUpTx(ctx, queries, record, updatedRun.ID, foldKey, targetRoomID, replyToID, event, matchedRule, now, int(updatedRun.FoldedEventCount))
+		msgID, err := deliverFoldedEventFollowUpTx(ctx, queries, record, currentMention, updatedRun.ID, foldKey, targetRoomID, replyToID, event, matchedRule, now, int(updatedRun.FoldedEventCount))
 		if err != nil {
 			return EventListenerTriggerResult{}, false, err
 		}
@@ -710,6 +786,7 @@ func recordFoldSkipTx(
 		RoutineID:          record.ID,
 		TenantID:           record.TenantID,
 		FoldKey:            foldKey,
+		RoutineRevision:    record.Revision,
 		ActiveRunStartedAt: running.StartedAt,
 	})
 	if err != nil {
@@ -751,6 +828,7 @@ func deliverFoldedEventFollowUpTx(
 	ctx context.Context,
 	queries *store.Queries,
 	record store.RoomReminder,
+	mention *store.Actor,
 	routineRunID string,
 	foldKey string,
 	targetRoomID string,
@@ -764,7 +842,6 @@ func deliverFoldedEventFollowUpTx(
 	if err != nil {
 		return "", err
 	}
-	mention, _ := resolveFireMention(ctx, queries, record)
 	author, err := routineMessageAuthor(ctx, queries, record, creator, mention)
 	if err != nil {
 		return "", err

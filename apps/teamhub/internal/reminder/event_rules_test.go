@@ -524,3 +524,177 @@ func TestParseScheduleEventListenerRejectsMixedFields(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for padded cadence kind, got %v", err)
 	}
 }
+
+func TestMatchEventRuleMailSenderAndSelfRejectDisplayNameSpoofing(t *testing.T) {
+	t.Parallel()
+
+	ownerIdentities := []OwnerExternalIdentity{
+		{
+			Provider:      "gmail",
+			RemoteUserID:  "gmail_owner_42",
+			IdentityLabel: "Alice Owner <alice@acme.com>",
+			PrincipalKey:  "gmail:alice@acme.com",
+		},
+		{
+			Provider:      "outlook",
+			RemoteUserID:  "outlook_owner_99",
+			IdentityLabel: "Alice Owner",
+			PrincipalKey:  "outlook:alice@acme.com",
+		},
+	}
+
+	fromCEORule, err := ParseEventRuleDSL("gmail.new_mail from=ceo@acme.com")
+	if err != nil {
+		t.Fatalf("parse fromCEORule: %v", err)
+	}
+	exceptSpamRule, err := ParseEventRuleDSL("gmail.new_mail except=spam@evil.com")
+	if err != nil {
+		t.Fatalf("parse exceptSpamRule: %v", err)
+	}
+	anyGmailRule, err := ParseEventRuleDSL("gmail.new_mail")
+	if err != nil {
+		t.Fatalf("parse anyGmailRule: %v", err)
+	}
+	anyOutlookRule, err := ParseEventRuleDSL("outlook.new_mail")
+	if err != nil {
+		t.Fatalf("parse anyOutlookRule: %v", err)
+	}
+
+	// 1. Spoofed display name impersonating ceo@acme.com MUST NOT match from=ceo@acme.com.
+	for _, spoofed := range []EventListenerEvent{
+		{
+			Source:           "gmail",
+			Event:            "new_mail",
+			ActorKind:        "human",
+			ActorDisplayName: "ceo@acme.com",
+			ActorEmail:       "attacker@evil.com",
+		},
+		{
+			Source:           "gmail",
+			Event:            "new_mail",
+			ActorKind:        "human",
+			ActorDisplayName: "ceo@acme.com",
+			ActorEmail:       `"ceo@acme.com" <attacker@evil.com>`,
+		},
+	} {
+		if MatchEventRule(fromCEORule, spoofed, ownerIdentities) {
+			t.Fatalf("display-name spoofed mail falsely matched from=ceo@acme.com: %+v", spoofed)
+		}
+	}
+
+	// 2. Real sender with display name and mixed-case address MUST match from=ceo@acme.com.
+	realCEO := EventListenerEvent{
+		Source:           "gmail",
+		Event:            "new_mail",
+		ActorKind:        "human",
+		ActorDisplayName: "Big Boss",
+		ActorEmail:       `Big Boss <CEO@Acme.COM>`,
+	}
+	if !MatchEventRule(fromCEORule, realCEO, ownerIdentities) {
+		t.Fatal("real CEO mail with display name failed to match from=ceo@acme.com")
+	}
+
+	// 3. Spoofed display name matching except=spam@evil.com MUST NOT exclude a legitimate sender,
+	// whereas a real spam@evil.com address with innocent display name MUST be excluded.
+	legitWithSpoofedDisplay := EventListenerEvent{
+		Source:           "gmail",
+		Event:            "new_mail",
+		ActorKind:        "human",
+		ActorDisplayName: "spam@evil.com",
+		ActorEmail:       "partner@trusted.com",
+	}
+	if !MatchEventRule(exceptSpamRule, legitWithSpoofedDisplay, ownerIdentities) {
+		t.Fatal("legitimate sender with spoofed display name was falsely excluded by except=spam@evil.com")
+	}
+	realSpammer := EventListenerEvent{
+		Source:           "gmail",
+		Event:            "new_mail",
+		ActorKind:        "human",
+		ActorDisplayName: "Trusted Partner",
+		ActorEmail:       `Trusted Partner <SPAM@EVIL.COM>`,
+	}
+	if MatchEventRule(exceptSpamRule, realSpammer, ownerIdentities) {
+		t.Fatal("real spam@evil.com sender bypassed except=spam@evil.com via display name")
+	}
+
+	// 4. Spoofed display names matching owner's email, name, or provider user ID MUST NOT be
+	// mistaken for self (so external emails are not silently dropped by anti-self-trigger).
+	for _, tc := range []struct {
+		rule EventRule
+		ev   EventListenerEvent
+	}{
+		{
+			rule: anyGmailRule,
+			ev: EventListenerEvent{
+				Source:           "gmail",
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "alice@acme.com",
+				ActorEmail:       "client@external.com",
+			},
+		},
+		{
+			rule: anyGmailRule,
+			ev: EventListenerEvent{
+				Source:           "gmail",
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "gmail_owner_42",
+				ActorEmail:       "client@external.com",
+			},
+		},
+		{
+			rule: anyOutlookRule,
+			ev: EventListenerEvent{
+				Source:           "outlook",
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "Alice Owner",
+				ActorEmail:       "client@external.com",
+			},
+		},
+	} {
+		if !MatchEventRule(tc.rule, tc.ev, ownerIdentities) {
+			t.Fatalf("external sender with owner-like display name was falsely treated as self: %+v", tc.ev)
+		}
+	}
+
+	// 5. Genuine self-sent mail (by parsed email address OR verified provider ActorID) MUST be blocked as self.
+	for _, selfEv := range []EventListenerEvent{
+		{
+			Source:           "gmail",
+			Event:            "new_mail",
+			ActorKind:        "human",
+			ActorDisplayName: "Different Display Name",
+			ActorEmail:       `"Different Display Name" <ALICE@ACME.COM>`,
+		},
+		{
+			Source:           "gmail",
+			Event:            "new_mail",
+			ActorKind:        "human",
+			ActorID:          "gmail_owner_42",
+			ActorDisplayName: "Alias",
+			ActorEmail:       "alias@otherdomain.com",
+		},
+	} {
+		if MatchEventRule(anyGmailRule, selfEv, ownerIdentities) {
+			t.Fatalf("owner's own mail was not blocked by anti-self-trigger: %+v", selfEv)
+		}
+	}
+
+	// 6. Display name spoofing on non-mail sources (Slack) also never matches from=.
+	slackRule, err := ParseEventRuleDSL("slack.mention from=alice")
+	if err != nil {
+		t.Fatalf("parse slackRule: %v", err)
+	}
+	if MatchEventRule(slackRule, EventListenerEvent{
+		Source:           "slack",
+		Event:            "mention",
+		ActorKind:        "human",
+		ActorID:          "U_ATTACKER",
+		ActorHandle:      "attacker",
+		ActorDisplayName: "alice",
+	}, nil) {
+		t.Fatal("Slack display name must not spoof from=alice")
+	}
+}

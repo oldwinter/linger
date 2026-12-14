@@ -146,6 +146,7 @@ components:
               once,
               cron,
               once_wait,
+              event_listener,
             ]
           x-enum-varnames:
             - WorkItemActiveAutomationCadenceKindDaily
@@ -155,6 +156,7 @@ components:
             - WorkItemActiveAutomationCadenceKindOnce
             - WorkItemActiveAutomationCadenceKindCron
             - WorkItemActiveAutomationCadenceKindOnceWait
+            - WorkItemActiveAutomationCadenceKindEventListener
         enabled:
           type: boolean
         next_run_at:

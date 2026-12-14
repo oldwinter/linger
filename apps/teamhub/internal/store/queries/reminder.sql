@@ -962,7 +962,7 @@ FOR KEY SHARE OF wi;
 INSERT INTO routine_runs (
     id, tenant_id, room_id, routine_id, trigger_kind, status,
     started_at, finished_at, summary, error_message,
-    trigger_payload_summary, run_session_id, message_id, fold_key
+    trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision
 ) VALUES (
     sqlc.arg(id)::text,
     sqlc.arg(tenant_id)::text,
@@ -977,7 +977,8 @@ INSERT INTO routine_runs (
     sqlc.arg(trigger_payload_summary)::text,
     sqlc.narg(run_session_id)::text,
     sqlc.narg(message_id)::text,
-    sqlc.narg(fold_key)::text
+    sqlc.narg(fold_key)::text,
+    sqlc.narg(routine_revision)::bigint
 )
 RETURNING *;
 
@@ -1446,14 +1447,16 @@ WHERE reminder.id = sqlc.arg(id)::text
 FOR NO KEY UPDATE OF reminder;
 
 -- name: ListRunningRoutineRunsByFoldKey :many
--- Lists newest running routine_runs rows for one (routine_id, fold_key)
--- without locking so the caller can acquire canonical locks (wakes, contexts,
--- local runs, then routine_runs FOR NO KEY UPDATE) in strict deadlock-free order.
+-- Lists newest running routine_runs rows for one (routine_id, fold_key,
+-- routine_revision) without locking so the caller can acquire canonical locks
+-- (wakes, contexts, local runs, then routine_runs FOR NO KEY UPDATE) in strict
+-- deadlock-free order.
 SELECT *
 FROM routine_runs
 WHERE routine_id = sqlc.arg(routine_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND fold_key = sqlc.arg(fold_key)::text
+  AND routine_revision = sqlc.arg(routine_revision)::bigint
   AND status = 'running'
 ORDER BY started_at DESC, id DESC
 LIMIT 10;
@@ -1520,10 +1523,18 @@ INSERT INTO routine_event_listener_receipts (
 ON CONFLICT (routine_id, source_scope, stable_event_id) DO NOTHING
 RETURNING routine_id;
 
+-- name: GetRoutineEventListenerReceipt :one
+SELECT routine_run_id, folded, disposition
+FROM routine_event_listener_receipts
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND source_scope = sqlc.arg(source_scope)::text
+  AND stable_event_id = sqlc.arg(stable_event_id)::text;
+
 -- name: UpdateRoutineEventListenerReceipt :exec
 UPDATE routine_event_listener_receipts
 SET routine_run_id = sqlc.narg(routine_run_id)::text,
-    folded = sqlc.arg(folded)::boolean
+    folded = sqlc.arg(folded)::boolean,
+    disposition = sqlc.arg(disposition)::text
 WHERE routine_id = sqlc.arg(routine_id)::text
   AND source_scope = sqlc.arg(source_scope)::text
   AND stable_event_id = sqlc.arg(stable_event_id)::text;
@@ -1535,13 +1546,15 @@ SELECT EXISTS (
     WHERE routine_id = sqlc.arg(routine_id)::text
       AND tenant_id = sqlc.arg(tenant_id)::text
       AND fold_key = sqlc.arg(fold_key)::text
+      AND routine_revision = sqlc.arg(routine_revision)::bigint
       AND status = 'skipped_overlap'
       AND started_at >= sqlc.arg(active_run_started_at)::timestamptz
 )::boolean;
 
 -- name: IncrementRoutineRunFoldedEventCount :one
 -- Atomically increments folded_event_count on an active, non-canceling running
--- routine_runs row while enforcing the hard cap of 20 folded follow-up events.
+-- routine_runs row matching routine_revision while enforcing the hard cap of
+-- 20 folded follow-up events.
 UPDATE routine_runs
 SET folded_event_count = folded_event_count + 1,
     summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
@@ -1549,6 +1562,7 @@ SET folded_event_count = folded_event_count + 1,
 WHERE id = sqlc.arg(id)::text
   AND routine_id = sqlc.arg(routine_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
+  AND routine_revision = sqlc.arg(routine_revision)::bigint
   AND status = 'running'
   AND cancellation_requested_at IS NULL
   AND folded_event_count < 20

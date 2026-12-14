@@ -122,6 +122,7 @@ type WebhookRef struct {
 	SubjectKey  string `json:"subject_key,omitempty"`
 	BareSubject string `json:"bare_subject,omitempty"`
 	DeliveryID  string `json:"delivery_id,omitempty"`
+	DedupeKey   string `json:"dedupe_key,omitempty"`
 }
 
 // EventActorKind classifies who or what produced an outside proactive event.
@@ -850,6 +851,7 @@ type WebhookEventInput struct {
 	EventType         string
 	SubjectKey        string
 	DeliveryID        string
+	DedupeKey         string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -862,7 +864,9 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 	if hookID == "" {
 		return Event{}, ErrInvalidEvent
 	}
-	externalID := strings.TrimSpace(input.DeliveryID)
+	deliveryID := strings.TrimSpace(input.DeliveryID)
+	dedupeKey := strings.TrimSpace(input.DedupeKey)
+	externalID := firstNonEmpty(deliveryID, dedupeKey)
 	bareSubject := strings.TrimSpace(input.SubjectKey)
 	var subjectNorm string
 	if bareSubject != "" {
@@ -883,7 +887,7 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 	}
 	state := strings.TrimSpace(input.State)
 	if state == "" {
-		state = strings.TrimSpace(input.DeliveryID)
+		state = firstNonEmpty(dedupeKey, deliveryID)
 	}
 	return Event{
 		WebhookEndpointID: hookID,
@@ -902,7 +906,8 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 			EventType:   kind,
 			SubjectKey:  subjectNorm,
 			BareSubject: bareSubject,
-			DeliveryID:  strings.TrimSpace(input.DeliveryID),
+			DeliveryID:  deliveryID,
+			DedupeKey:   dedupeKey,
 		},
 	}, nil
 }

@@ -34,11 +34,14 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 		"idx_room_reminders_event_listener_tenant",
 		"ADD COLUMN IF NOT EXISTS folded_event_count integer NOT NULL DEFAULT 0",
 		"ADD COLUMN IF NOT EXISTS fold_key text NULL",
+		"ADD COLUMN IF NOT EXISTS routine_revision bigint NULL",
 		"folded_event_count BETWEEN 0 AND 20",
 		"idx_routine_runs_running_fold_key",
 		"CREATE TABLE IF NOT EXISTS public.routine_run_messages",
 		"CREATE TABLE IF NOT EXISTS public.routine_event_listener_receipts",
+		"disposition text NOT NULL DEFAULT 'delivered'",
 		"CREATE OR REPLACE FUNCTION place_agent_inbox_input",
+		"IF v_msg_routine_run_id IS NOT NULL THEN",
 		"'routed_event_listener'",
 		"NOT VALID",
 	} {
@@ -74,6 +77,7 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 		"VALIDATE CONSTRAINT routine_runs_trigger_kind_check",
 		"VALIDATE CONSTRAINT routine_runs_folded_event_count_check",
 		"VALIDATE CONSTRAINT routine_runs_fold_key_check",
+		"VALIDATE CONSTRAINT routine_runs_routine_revision_check",
 		"VALIDATE CONSTRAINT webhook_deliveries_status_check",
 	} {
 		if !strings.Contains(validateUp, needle) {
@@ -86,6 +90,7 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 		"DROP TABLE IF EXISTS public.routine_event_listener_receipts",
 		"DROP TABLE IF EXISTS public.routine_run_messages",
 		"DROP INDEX IF EXISTS public.idx_routine_runs_running_fold_key",
+		"DROP COLUMN IF EXISTS routine_revision",
 		"DROP COLUMN IF EXISTS fold_key",
 		"DROP COLUMN IF EXISTS folded_event_count",
 		"DROP INDEX IF EXISTS public.idx_room_reminders_event_listener_tenant",

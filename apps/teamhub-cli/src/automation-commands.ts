@@ -30,7 +30,10 @@ import {
   renderTriggerOptions,
   triggerOptionsOutputSchema,
 } from "./automation-trigger-options.js";
-import { parseEventRulesDsl } from "./event-rule-parser.js";
+import {
+  looksLikeEventRuleDsl,
+  parseEventRulesDsl,
+} from "./event-rule-parser.js";
 import { resolveRelativeRfc3339 } from "./relative-time.js";
 
 type Json = Record<string, unknown>;
@@ -911,6 +914,9 @@ export function createAutomationCommandDefinitions(
             'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR). Bare --on without a rule is a deprecated alias for --enable.',
           repeatable: true,
           optionalValue: true,
+          optionalValueMatches: (value) =>
+            looksLikeEventRuleDsl(value) ||
+            !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(value),
         },
         "--daily": flag("Daily local time as HH:MM."),
         "--weekly": flag("Weekly local time as HH:MM."),

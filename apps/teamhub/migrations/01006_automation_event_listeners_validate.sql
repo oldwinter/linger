@@ -12,7 +12,8 @@ ALTER TABLE public.room_reminders
 ALTER TABLE public.routine_runs
     VALIDATE CONSTRAINT routine_runs_trigger_kind_check,
     VALIDATE CONSTRAINT routine_runs_folded_event_count_check,
-    VALIDATE CONSTRAINT routine_runs_fold_key_check;
+    VALIDATE CONSTRAINT routine_runs_fold_key_check,
+    VALIDATE CONSTRAINT routine_runs_routine_revision_check;
 
 ALTER TABLE public.webhook_deliveries
     VALIDATE CONSTRAINT webhook_deliveries_status_check;

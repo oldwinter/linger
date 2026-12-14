@@ -483,11 +483,20 @@ export async function commandSchema(
     cli: {
       usage: item.usage,
       arguments: item.arguments ?? [],
-      // `json` only tells help which flag carries the JSON fields.
+      // `json` and `optionalValueMatches` are parser/help metadata only.
       options: Object.fromEntries(
         Object.entries(
           commandOptions(item) as Record<string, CommandOption>,
-        ).map(([name, { json: _json, ...option }]) => [name, option]),
+        ).map(
+          ([
+            name,
+            {
+              json: _json,
+              optionalValueMatches: _optionalValueMatches,
+              ...option
+            },
+          ]) => [name, option],
+        ),
       ),
       notes: item.notes ?? [],
     },

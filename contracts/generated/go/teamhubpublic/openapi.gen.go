@@ -13557,6 +13557,7 @@ func (e WikiSyncLinkFormat) Valid() bool {
 const (
 	WorkItemActiveAutomationCadenceKindCron          WorkItemActiveAutomationCadenceKind = "cron"
 	WorkItemActiveAutomationCadenceKindDaily         WorkItemActiveAutomationCadenceKind = "daily"
+	WorkItemActiveAutomationCadenceKindEventListener WorkItemActiveAutomationCadenceKind = "event_listener"
 	WorkItemActiveAutomationCadenceKindEveryNHours   WorkItemActiveAutomationCadenceKind = "every_n_hours"
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
@@ -13570,6 +13571,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 	case WorkItemActiveAutomationCadenceKindCron:
 		return true
 	case WorkItemActiveAutomationCadenceKindDaily:
+		return true
+	case WorkItemActiveAutomationCadenceKindEventListener:
 		return true
 	case WorkItemActiveAutomationCadenceKindEveryNHours:
 		return true

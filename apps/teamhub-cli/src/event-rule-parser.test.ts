@@ -284,11 +284,114 @@ describe("automation create/update --on CLI & rendering", () => {
     });
     expect(bareBeforeFlag.warnings?.[0]).toContain("--enable");
 
+    // P2-R2-6: Bare --on written BEFORE the sole positional routine ID must
+    // preserve the routine ID as positional instead of swallowing it as a rule.
+    const bareBeforeId = await normalize([
+      "automation",
+      "update",
+      "--on",
+      "routine_1",
+    ]);
+    expect(bareBeforeId.body.input).toEqual({
+      routine_id: "routine_1",
+      enabled: true,
+    });
+    expect(bareBeforeId.warnings?.[0]).toContain("--enable");
+
+    const bareBeforeIdWithOtherFlag = await normalize([
+      "routine",
+      "update",
+      "--on",
+      "routine_1",
+      "--name",
+      "Renamed Before ID",
+      "--expected-revision",
+      "5",
+    ]);
+    expect(bareBeforeIdWithOtherFlag.body.input).toEqual({
+      routine_id: "routine_1",
+      name: "Renamed Before ID",
+      enabled: true,
+      expected_revision: 5,
+    });
+    expect(bareBeforeIdWithOtherFlag.warnings?.[0]).toContain("--enable");
+
+    const flagThenBareBeforeId = await normalize([
+      "automation",
+      "update",
+      "--name",
+      "Flag First",
+      "--on",
+      "routine_1",
+    ]);
+    expect(flagThenBareBeforeId.body.input).toEqual({
+      routine_id: "routine_1",
+      name: "Flag First",
+      enabled: true,
+    });
+    expect(flagThenBareBeforeId.warnings?.[0]).toContain("--enable");
+
+    // Rule-shaped --on BEFORE or AFTER the routine ID continues to parse as event_listener rules.
+    const ruleBeforeId = await normalize([
+      "automation",
+      "update",
+      "--on",
+      "github.pr_opened in=acme/app",
+      "routine_1",
+    ]);
+    expect(ruleBeforeId.body.input).toEqual({
+      routine_id: "routine_1",
+      schedule: {
+        kind: "event_listener",
+        event_rules: [
+          { source: "github", event: "pr_opened", in: ["acme/app"] },
+        ],
+      },
+    });
+    expect(ruleBeforeId.warnings).toBeUndefined();
+
+    const multiRulesBeforeId = await normalize([
+      "automation",
+      "update",
+      "--on",
+      "webhook.call",
+      "--on",
+      "linear.issue_created in=ENG",
+      "routine_1",
+    ]);
+    expect(multiRulesBeforeId.body.input).toEqual({
+      routine_id: "routine_1",
+      schedule: {
+        kind: "event_listener",
+        event_rules: [
+          { source: "webhook", event: "call" },
+          { source: "linear", event: "issue_created", in: ["eng"] },
+        ],
+      },
+    });
+    expect(multiRulesBeforeId.warnings).toBeUndefined();
+
+    const ruleAfterId = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--on",
+      "github.pr_opened in=acme/app",
+    ]);
+    expect(ruleAfterId.body.input).toEqual(ruleBeforeId.body.input);
+    expect(ruleAfterId.warnings).toBeUndefined();
+
     for (const conflict of [
       ["automation", "update", "routine_1", "--on", "--off"],
       ["automation", "update", "routine_1", "--on", "--enable"],
       ["automation", "update", "routine_1", "--on", "--on", "webhook.call"],
       ["automation", "update", "routine_1", "--on", "--on"],
+      ["automation", "update", "--on", "routine_1", "--off"],
+      ["automation", "update", "--on", "routine_1", "--enable"],
+      ["automation", "update", "--on", "routine_1", "--on", "webhook.call"],
+      ["automation", "update", "routine_1", "--on", "notarule"],
+      ["automation", "update", "--on", "notarule", "routine_1"],
+      ["automation", "update", "--on", "webhook.call"],
     ]) {
       await expect(normalize(conflict), conflict.join(" ")).rejects.toThrow();
     }

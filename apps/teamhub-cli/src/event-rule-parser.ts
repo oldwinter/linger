@@ -274,6 +274,19 @@ function normalizeActorList(
 }
 
 /**
+ * Reports whether `raw` begins with `<source>.<event>` rule syntax (used to
+ * distinguish `--on <rule>` from a bare deprecated `--on` toggle written before
+ * a sole positional routine ID such as `automation update --on routine_1`).
+ */
+export function looksLikeEventRuleDsl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const head = trimmed.split(/\s+/u, 1)[0] ?? "";
+  const dotIdx = head.indexOf(".");
+  return !head.includes("=") && dotIdx > 0 && dotIdx < head.length - 1;
+}
+
+/**
  * Parses one quote-aware `--on` rule string into a canonical `EventRule`:
  * `<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]`.
  */

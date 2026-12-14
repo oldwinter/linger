@@ -567,7 +567,7 @@ SET status = $1::text,
 WHERE id = $5::text
   AND tenant_id = $6::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 `
 
 type FinalizeRoutineRunDeliveryParams struct {
@@ -608,6 +608,7 @@ func (q *Queries) FinalizeRoutineRunDelivery(ctx context.Context, arg FinalizeRo
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -1158,6 +1159,33 @@ func (q *Queries) GetRoomReminderRoomID(ctx context.Context, id string) (string,
 	return room_id, err
 }
 
+const getRoutineEventListenerReceipt = `-- name: GetRoutineEventListenerReceipt :one
+SELECT routine_run_id, folded, disposition
+FROM routine_event_listener_receipts
+WHERE routine_id = $1::text
+  AND source_scope = $2::text
+  AND stable_event_id = $3::text
+`
+
+type GetRoutineEventListenerReceiptParams struct {
+	RoutineID     string `json:"routine_id"`
+	SourceScope   string `json:"source_scope"`
+	StableEventID string `json:"stable_event_id"`
+}
+
+type GetRoutineEventListenerReceiptRow struct {
+	RoutineRunID pgtype.Text `json:"routine_run_id"`
+	Folded       bool        `json:"folded"`
+	Disposition  string      `json:"disposition"`
+}
+
+func (q *Queries) GetRoutineEventListenerReceipt(ctx context.Context, arg GetRoutineEventListenerReceiptParams) (GetRoutineEventListenerReceiptRow, error) {
+	row := q.db.QueryRow(ctx, getRoutineEventListenerReceipt, arg.RoutineID, arg.SourceScope, arg.StableEventID)
+	var i GetRoutineEventListenerReceiptRow
+	err := row.Scan(&i.RoutineRunID, &i.Folded, &i.Disposition)
+	return i, err
+}
+
 const getRoutineLatestOccurrenceState = `-- name: GetRoutineLatestOccurrenceState :one
 WITH latest_wake AS (
     SELECT wake.created_at
@@ -1249,7 +1277,7 @@ func (q *Queries) GetRoutineLatestOccurrenceState(ctx context.Context, arg GetRo
 }
 
 const getRoutineRun = `-- name: GetRoutineRun :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
@@ -1291,6 +1319,7 @@ func (q *Queries) GetRoutineRun(ctx context.Context, arg GetRoutineRunParams) (R
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -1402,8 +1431,9 @@ SELECT EXISTS (
     WHERE routine_id = $1::text
       AND tenant_id = $2::text
       AND fold_key = $3::text
+      AND routine_revision = $4::bigint
       AND status = 'skipped_overlap'
-      AND started_at >= $4::timestamptz
+      AND started_at >= $5::timestamptz
 )::boolean
 `
 
@@ -1411,6 +1441,7 @@ type HasFoldCapSkipForActiveRunParams struct {
 	RoutineID          string             `json:"routine_id"`
 	TenantID           string             `json:"tenant_id"`
 	FoldKey            string             `json:"fold_key"`
+	RoutineRevision    int64              `json:"routine_revision"`
 	ActiveRunStartedAt pgtype.Timestamptz `json:"active_run_started_at"`
 }
 
@@ -1419,6 +1450,7 @@ func (q *Queries) HasFoldCapSkipForActiveRun(ctx context.Context, arg HasFoldCap
 		arg.RoutineID,
 		arg.TenantID,
 		arg.FoldKey,
+		arg.RoutineRevision,
 		arg.ActiveRunStartedAt,
 	)
 	var column_1 bool
@@ -1434,27 +1466,31 @@ SET folded_event_count = folded_event_count + 1,
 WHERE id = $2::text
   AND routine_id = $3::text
   AND tenant_id = $4::text
+  AND routine_revision = $5::bigint
   AND status = 'running'
   AND cancellation_requested_at IS NULL
   AND folded_event_count < 20
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 `
 
 type IncrementRoutineRunFoldedEventCountParams struct {
-	Summary   string `json:"summary"`
-	ID        string `json:"id"`
-	RoutineID string `json:"routine_id"`
-	TenantID  string `json:"tenant_id"`
+	Summary         string `json:"summary"`
+	ID              string `json:"id"`
+	RoutineID       string `json:"routine_id"`
+	TenantID        string `json:"tenant_id"`
+	RoutineRevision int64  `json:"routine_revision"`
 }
 
 // Atomically increments folded_event_count on an active, non-canceling running
-// routine_runs row while enforcing the hard cap of 20 folded follow-up events.
+// routine_runs row matching routine_revision while enforcing the hard cap of
+// 20 folded follow-up events.
 func (q *Queries) IncrementRoutineRunFoldedEventCount(ctx context.Context, arg IncrementRoutineRunFoldedEventCountParams) (RoutineRun, error) {
 	row := q.db.QueryRow(ctx, incrementRoutineRunFoldedEventCount,
 		arg.Summary,
 		arg.ID,
 		arg.RoutineID,
 		arg.TenantID,
+		arg.RoutineRevision,
 	)
 	var i RoutineRun
 	err := row.Scan(
@@ -1476,6 +1512,7 @@ func (q *Queries) IncrementRoutineRunFoldedEventCount(ctx context.Context, arg I
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -1516,7 +1553,7 @@ const insertRoutineRun = `-- name: InsertRoutineRun :one
 INSERT INTO routine_runs (
     id, tenant_id, room_id, routine_id, trigger_kind, status,
     started_at, finished_at, summary, error_message,
-    trigger_payload_summary, run_session_id, message_id, fold_key
+    trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision
 ) VALUES (
     $1::text,
     $2::text,
@@ -1531,9 +1568,10 @@ INSERT INTO routine_runs (
     $11::text,
     $12::text,
     $13::text,
-    $14::text
+    $14::text,
+    $15::bigint
 )
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 `
 
 type InsertRoutineRunParams struct {
@@ -1551,6 +1589,7 @@ type InsertRoutineRunParams struct {
 	RunSessionID          pgtype.Text        `json:"run_session_id"`
 	MessageID             pgtype.Text        `json:"message_id"`
 	FoldKey               pgtype.Text        `json:"fold_key"`
+	RoutineRevision       pgtype.Int8        `json:"routine_revision"`
 }
 
 func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunParams) (RoutineRun, error) {
@@ -1569,6 +1608,7 @@ func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunPara
 		arg.RunSessionID,
 		arg.MessageID,
 		arg.FoldKey,
+		arg.RoutineRevision,
 	)
 	var i RoutineRun
 	err := row.Scan(
@@ -1590,6 +1630,7 @@ func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunPara
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -2819,7 +2860,7 @@ func (q *Queries) ListRoutineRunMessageIDs(ctx context.Context, arg ListRoutineR
 }
 
 const listRoutineRuns = `-- name: ListRoutineRuns :many
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
@@ -2876,6 +2917,7 @@ func (q *Queries) ListRoutineRuns(ctx context.Context, arg ListRoutineRunsParams
 			&i.UpdatedAt,
 			&i.FoldedEventCount,
 			&i.FoldKey,
+			&i.RoutineRevision,
 		); err != nil {
 			return nil, err
 		}
@@ -2888,27 +2930,35 @@ func (q *Queries) ListRoutineRuns(ctx context.Context, arg ListRoutineRunsParams
 }
 
 const listRunningRoutineRunsByFoldKey = `-- name: ListRunningRoutineRunsByFoldKey :many
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
   AND fold_key = $3::text
+  AND routine_revision = $4::bigint
   AND status = 'running'
 ORDER BY started_at DESC, id DESC
 LIMIT 10
 `
 
 type ListRunningRoutineRunsByFoldKeyParams struct {
-	RoutineID string `json:"routine_id"`
-	TenantID  string `json:"tenant_id"`
-	FoldKey   string `json:"fold_key"`
+	RoutineID       string `json:"routine_id"`
+	TenantID        string `json:"tenant_id"`
+	FoldKey         string `json:"fold_key"`
+	RoutineRevision int64  `json:"routine_revision"`
 }
 
-// Lists newest running routine_runs rows for one (routine_id, fold_key)
-// without locking so the caller can acquire canonical locks (wakes, contexts,
-// local runs, then routine_runs FOR NO KEY UPDATE) in strict deadlock-free order.
+// Lists newest running routine_runs rows for one (routine_id, fold_key,
+// routine_revision) without locking so the caller can acquire canonical locks
+// (wakes, contexts, local runs, then routine_runs FOR NO KEY UPDATE) in strict
+// deadlock-free order.
 func (q *Queries) ListRunningRoutineRunsByFoldKey(ctx context.Context, arg ListRunningRoutineRunsByFoldKeyParams) ([]RoutineRun, error) {
-	rows, err := q.db.Query(ctx, listRunningRoutineRunsByFoldKey, arg.RoutineID, arg.TenantID, arg.FoldKey)
+	rows, err := q.db.Query(ctx, listRunningRoutineRunsByFoldKey,
+		arg.RoutineID,
+		arg.TenantID,
+		arg.FoldKey,
+		arg.RoutineRevision,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2935,6 +2985,7 @@ func (q *Queries) ListRunningRoutineRunsByFoldKey(ctx context.Context, arg ListR
 			&i.UpdatedAt,
 			&i.FoldedEventCount,
 			&i.FoldKey,
+			&i.RoutineRevision,
 		); err != nil {
 			return nil, err
 		}
@@ -3614,7 +3665,7 @@ func (q *Queries) LockRoutineLocalRunForUpdate(ctx context.Context, arg LockRout
 }
 
 const lockRoutineRunForUpdate = `-- name: LockRoutineRunForUpdate :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
@@ -3657,6 +3708,7 @@ func (q *Queries) LockRoutineRunForUpdate(ctx context.Context, arg LockRoutineRu
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -3744,7 +3796,7 @@ WHERE id = $3::text
   AND routine_id = $4::text
   AND tenant_id = $5::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 `
 
 type MarkRoutineRunCancellationRequestedParams struct {
@@ -3783,6 +3835,7 @@ func (q *Queries) MarkRoutineRunCancellationRequested(ctx context.Context, arg M
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }
@@ -4518,15 +4571,17 @@ func (q *Queries) UpdateRoomReminderInstruction(ctx context.Context, arg UpdateR
 const updateRoutineEventListenerReceipt = `-- name: UpdateRoutineEventListenerReceipt :exec
 UPDATE routine_event_listener_receipts
 SET routine_run_id = $1::text,
-    folded = $2::boolean
-WHERE routine_id = $3::text
-  AND source_scope = $4::text
-  AND stable_event_id = $5::text
+    folded = $2::boolean,
+    disposition = $3::text
+WHERE routine_id = $4::text
+  AND source_scope = $5::text
+  AND stable_event_id = $6::text
 `
 
 type UpdateRoutineEventListenerReceiptParams struct {
 	RoutineRunID  pgtype.Text `json:"routine_run_id"`
 	Folded        bool        `json:"folded"`
+	Disposition   string      `json:"disposition"`
 	RoutineID     string      `json:"routine_id"`
 	SourceScope   string      `json:"source_scope"`
 	StableEventID string      `json:"stable_event_id"`
@@ -4536,6 +4591,7 @@ func (q *Queries) UpdateRoutineEventListenerReceipt(ctx context.Context, arg Upd
 	_, err := q.db.Exec(ctx, updateRoutineEventListenerReceipt,
 		arg.RoutineRunID,
 		arg.Folded,
+		arg.Disposition,
 		arg.RoutineID,
 		arg.SourceScope,
 		arg.StableEventID,
@@ -4554,7 +4610,7 @@ WHERE id = $5::text
   AND routine_id = $6::text
   AND tenant_id = $7::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision
 `
 
 type UpdateRoutineRunTerminalParams struct {
@@ -4597,6 +4653,7 @@ func (q *Queries) UpdateRoutineRunTerminal(ctx context.Context, arg UpdateRoutin
 		&i.UpdatedAt,
 		&i.FoldedEventCount,
 		&i.FoldKey,
+		&i.RoutineRevision,
 	)
 	return i, err
 }

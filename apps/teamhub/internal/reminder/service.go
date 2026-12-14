@@ -601,6 +601,14 @@ func (s *Service) applyUpdateTx(
 		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
+	} else if input.Cadence != nil && normalized.cadence.Kind == "event_listener" {
+		callerOwnerID, ownerErr := resolveEventListenerOwnerTx(ctx, queries, authority)
+		if ownerErr != nil {
+			return Result{}, ownerErr
+		}
+		if err := verifyEventListenerCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, callerOwnerID); err != nil {
+			return Result{}, err
+		}
 	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
@@ -609,9 +617,16 @@ func (s *Service) applyUpdateTx(
 	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil) {
 		return Result{}, ErrAppListener
 	}
-	if _, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && input.Cadence != nil {
+	if existingState, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && input.Cadence != nil {
 		if normalized.cadence.Kind != "once_wait" || normalized.cadence.WaitEventSource != "github" {
 			return Result{}, fmt.Errorf("%w: watch-pr routines cannot switch cadence; stop the watch-pr and create a new routine instead", ErrWatchPRInvalid)
+		}
+		stateSubject, subjErr := NormalizePRSubject(existingState.PRSubject)
+		if subjErr != nil {
+			return Result{}, fmt.Errorf("%w: watch-pr state has invalid PR subject", ErrWatchPRInvalid)
+		}
+		if normalized.cadence.WaitEventKey != stateSubject {
+			return Result{}, fmt.Errorf("%w: watch-pr routines cannot change target PR wait key; stop the watch-pr and create a new routine instead", ErrWatchPRInvalid)
 		}
 	}
 	protectedAuthorized := false
@@ -734,6 +749,9 @@ func (s *Service) applyUpdateTx(
 			eventOwnerActorID, ownerErr = resolveEventListenerOwnerTx(ctx, queries, authority)
 			if ownerErr != nil {
 				return Result{}, ownerErr
+			}
+			if err := verifyEventListenerCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, eventOwnerActorID); err != nil {
+				return Result{}, err
 			}
 		}
 	}
