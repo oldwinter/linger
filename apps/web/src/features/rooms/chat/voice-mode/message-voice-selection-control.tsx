@@ -8,6 +8,7 @@ import {
   readMeasuredPopoverSize,
   sameSelectionPopoverPlacement,
   SELECTION_POPOVER_BUTTON_CLASS,
+  SELECTION_POPOVER_ICON_CLASS,
   SELECTION_POPOVER_LAYER_CLASS,
   SELECTION_POPOVER_SURFACE_CLASS,
   type SelectionPopoverPlacement,
@@ -202,7 +203,7 @@ export function MessageVoiceSelectionControl({
           type="button"
         >
           <Icon
-            className="shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+            className={SELECTION_POPOVER_ICON_CLASS}
             icon={QuoteDownIcon}
             size={14}
           />

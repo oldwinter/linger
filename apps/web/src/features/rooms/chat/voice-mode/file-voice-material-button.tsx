@@ -2,6 +2,7 @@ import { QuoteDownIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import {
   SELECTION_POPOVER_BUTTON_CLASS,
+  SELECTION_POPOVER_ICON_CLASS,
   SELECTION_POPOVER_STATIC_SURFACE_CLASS,
 } from "../selection-popover-placement";
 import { useOptionalVoiceMaterials } from "./voice-materials-context";
@@ -61,7 +62,7 @@ export function FileVoiceMaterialButton({
             />
           ) : (
             <Icon
-              className="shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+              className={SELECTION_POPOVER_ICON_CLASS}
               icon={QuoteDownIcon}
               size={14}
             />

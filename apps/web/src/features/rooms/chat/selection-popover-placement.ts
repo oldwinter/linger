@@ -45,6 +45,9 @@ export const SELECTION_POPOVER_SURFACE_CLASS = `app-floating-enter ${SELECTION_P
 export const SELECTION_POPOVER_BUTTON_CLASS =
   "group ui-button-compact inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-xs font-medium text-foreground transition-[color,background-color,transform] duration-150 hover:bg-accent active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 disabled:pointer-events-none disabled:opacity-50";
 
+export const SELECTION_POPOVER_ICON_CLASS =
+  "shrink-0 text-muted-foreground transition-colors group-hover:text-foreground";
+
 export const DEFAULT_SELECTION_POPOVER_SIZE: SelectionPopoverSize = {
   width: 148,
   height: 34,
