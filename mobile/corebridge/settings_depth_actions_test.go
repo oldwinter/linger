@@ -682,6 +682,38 @@ func TestSettingsDepthDemoModeFullLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("unexpected demo push state after configure: %+v", pushState)
 	}
 
+	// 6b. Push configure must reject plaintext HTTP, embedded credentials, query/fragment, and control chars.
+	for _, badURL := range []string{
+		"http://push.example.invalid",
+		"http://127.0.0.1:8080",
+		"https://alice:hunter2@push.example.invalid",
+		"https://push.example.invalid?token=leak999",
+		"https://push.example.invalid\r\n",
+	} {
+		badResp, _, badJSON, badErr := dispatchSettingsDepthJSON(t, rt, "push.configure", map[string]any{
+			"enabled":     true,
+			"service_url": badURL,
+		})
+		if badErr == nil || badResp.OK || badResp.Code != "INVALID_PAYLOAD" {
+			t.Fatalf("push.configure(%q) = (ok=%v code=%q err=%v), want INVALID_PAYLOAD failure", badURL, badResp.OK, badResp.Code, badErr)
+		}
+		if strings.Contains(badJSON, "hunter2") || strings.Contains(badJSON, "leak999") {
+			t.Fatalf("SECURITY VIOLATION: push.configure(%q) echoed secret in response: %s", badURL, badJSON)
+		}
+	}
+	// Verify stored demo push_service_url remained intact after rejected attempts.
+	checkResp, checkRaw, _, checkErr := dispatchSettingsDepthJSON(t, rt, "settings.push.get", nil)
+	if checkErr != nil || !checkResp.OK {
+		t.Fatalf("settings.push.get after invalid configure failed: err=%v resp=%+v", checkErr, checkResp)
+	}
+	var afterPush SettingsPushStateDTO
+	if err := json.Unmarshal(checkRaw, &afterPush); err != nil {
+		t.Fatalf("decode settings.push.get: %v", err)
+	}
+	if afterPush.PushServiceURL != "https://relay.heylinger.com" {
+		t.Fatalf("demo PushServiceURL mutated after rejected configure: %q", afterPush.PushServiceURL)
+	}
+
 	// Concurrent reads/writes under -race detector.
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
@@ -700,4 +732,38 @@ func TestSettingsDepthDemoModeFullLifecycleAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestSettingsDepthPushConfigureRejectsInvalidServiceURLRealHost(t *testing.T) {
+	rt, _ := startConnectedSettingsDepthRuntime(t)
+	for _, badURL := range []string{
+		"http://push.example.invalid",
+		"http://127.0.0.1:8080",
+		"https://alice:hunter2@push.example.invalid",
+		"https://push.example.invalid?token=leak999",
+		"https://push.example.invalid\r\n",
+	} {
+		resp, _, fullJSON, err := dispatchSettingsDepthJSON(t, rt, "push.configure", map[string]any{
+			"enabled":      true,
+			"service_url":  badURL,
+			"manual_token": "ExpoPushToken[should_not_persist_1234]",
+		})
+		if err == nil || resp.OK || resp.Code != "INVALID_PAYLOAD" {
+			t.Fatalf("real-host push.configure(%q) = (ok=%v code=%q err=%v), want INVALID_PAYLOAD failure", badURL, resp.OK, resp.Code, err)
+		}
+		if strings.Contains(fullJSON, "hunter2") || strings.Contains(fullJSON, "leak999") || strings.Contains(fullJSON, "should_not_persist_1234") {
+			t.Fatalf("SECURITY VIOLATION: real-host push.configure(%q) leaked secret: %s", badURL, fullJSON)
+		}
+	}
+	checkResp, checkRaw, _, checkErr := dispatchSettingsDepthJSON(t, rt, "settings.push.get", nil)
+	if checkErr != nil || !checkResp.OK {
+		t.Fatalf("settings.push.get failed: err=%v resp=%+v", checkErr, checkResp)
+	}
+	var st SettingsPushStateDTO
+	if err := json.Unmarshal(checkRaw, &st); err != nil {
+		t.Fatalf("decode settings.push.get: %v", err)
+	}
+	if st.Status.TokenPreview != "" || st.PushEnabled {
+		t.Fatalf("rejected push.configure unexpectedly mutated real-host state: %+v", st)
+	}
 }

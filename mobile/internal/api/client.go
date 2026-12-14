@@ -437,11 +437,26 @@ func sameOriginURL(reqURL *url.URL, rawBase string) bool {
 	return ok1 && ok2 && s1 == s2 && h1 == h2
 }
 
-func validateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
+func checkURLControlChars(rawURL string, rejectSpace bool) error {
 	for i := 0; i < len(rawURL); i++ {
-		if rawURL[i] <= 0x20 || rawURL[i] == 0x7f {
+		c := rawURL[i]
+		if c < 0x20 || c == 0x7f || (rejectSpace && c == 0x20) {
 			return fmt.Errorf("api: invalid URL %q: contains control or whitespace characters", redactSensitiveErrorText(rawURL))
 		}
+	}
+	return nil
+}
+
+// ValidateEndpointPolicy enforces HTTPS (unless allowPlainHTTP is true) and
+// rejects control/whitespace characters, embedded credentials, missing hosts,
+// and query/fragment components.
+func ValidateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
+	return validateEndpointPolicy(rawURL, allowPlainHTTP)
+}
+
+func validateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
+	if err := checkURLControlChars(rawURL, true); err != nil {
+		return err
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -453,6 +468,9 @@ func validateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
 	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return errors.New("api: endpoint URL must specify a host")
 	}
+	if strings.ContainsAny(u.Host, "\\@") {
+		return errors.New("api: endpoint URL has malformed host authority")
+	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("api: endpoint base URL must not contain query or fragment")
 	}
@@ -461,7 +479,7 @@ func validateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
 		return nil
 	case "http":
 		if !allowPlainHTTP {
-			return fmt.Errorf("%w (%s)", ErrPlainHTTPDisallowed, rawURL)
+			return fmt.Errorf("%w (%s)", ErrPlainHTTPDisallowed, redactSensitiveErrorText(rawURL))
 		}
 		return nil
 	default:

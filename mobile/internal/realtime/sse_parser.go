@@ -5,9 +5,23 @@ package realtime
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"strings"
 )
+
+const (
+	// MaxSSELineBytes caps a single SSE line (2 MiB).
+	MaxSSELineBytes = 2 << 20
+	// MaxSSEEventBytes caps cumulative data payload bytes across multi-line
+	// `data:` fields within a single SSE event frame (4 MiB) to prevent
+	// unbounded memory growth and OOM on mobile devices.
+	MaxSSEEventBytes = 4 << 20
+)
+
+// ErrSSEEventTooLarge is returned by ReadSSE when a single SSE event's
+// cumulative data payload exceeds MaxSSEEventBytes.
+var ErrSSEEventTooLarge = errors.New("realtime: SSE event payload exceeds safety limit")
 
 // SSEEvent is a parsed Server-Sent Event frame (or comment heartbeat).
 type SSEEvent struct {
@@ -23,31 +37,37 @@ type SSEEvent struct {
 func ReadSSE(r io.Reader, onEvent func(SSEEvent) bool) error {
 	scanner := bufio.NewScanner(r)
 	// Allow up to 2 MiB per SSE event line for large message/presentation payloads.
-	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxSSELineBytes)
 
 	var (
 		evType   string
 		evID     string
 		evRetry  string
-		dataBuf  []string
+		dataBuf  strings.Builder
+		hasData  bool
 		hasField bool
 	)
 
+	resetFrame := func() {
+		evType = ""
+		evID = ""
+		evRetry = ""
+		dataBuf.Reset()
+		hasData = false
+		hasField = false
+	}
+
 	flush := func() bool {
-		if !hasField && len(dataBuf) == 0 {
+		if !hasField && !hasData {
 			return true
 		}
 		ev := SSEEvent{
 			Event: evType,
 			ID:    evID,
-			Data:  strings.Join(dataBuf, "\n"),
+			Data:  dataBuf.String(),
 			Retry: evRetry,
 		}
-		evType = ""
-		evID = ""
-		evRetry = ""
-		dataBuf = dataBuf[:0]
-		hasField = false
+		resetFrame()
 		return onEvent(ev)
 	}
 
@@ -78,7 +98,19 @@ func ReadSSE(r io.Reader, onEvent func(SSEEvent) bool) error {
 			evType = value
 			hasField = true
 		case "data":
-			dataBuf = append(dataBuf, value)
+			addBytes := len(value)
+			if hasData {
+				addBytes++ // joining newline byte
+			}
+			if dataBuf.Len()+addBytes > MaxSSEEventBytes {
+				resetFrame()
+				return ErrSSEEventTooLarge
+			}
+			if hasData {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(value)
+			hasData = true
 			hasField = true
 		case "id":
 			evID = value

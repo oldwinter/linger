@@ -409,28 +409,20 @@ func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool
 				m.callbacks.OnResync(body.Reason)
 			}
 		case "session.expired", "SESSION_EXPIRED":
-			var body struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+			code, msg, ok := parseStructuredSessionExpired(frame.Data)
+			if !ok {
+				code, msg = parseSessionExpiredFallback(frame.Data)
 			}
-			_ = json.Unmarshal([]byte(frame.Data), &body)
-			if body.Code == "" {
-				body.Code = "SESSION_EXPIRED"
-			}
-			if body.Message == "" {
-				body.Message = "session expired"
-			}
-			sessionExpiredErr = fmt.Errorf("realtime: %s: %s", body.Code, body.Message)
+			sessionExpiredErr = fmt.Errorf("realtime: %s: %s", code, msg)
 			if m.callbacks.OnSessionExpired != nil {
-				m.callbacks.OnSessionExpired(body.Code, body.Message)
+				m.callbacks.OnSessionExpired(code, msg)
 			}
 			return false
-		default:
-			// Also detect raw SESSION_EXPIRED payloads delivered under generic event names.
-			if strings.Contains(frame.Data, "SESSION_EXPIRED") {
-				sessionExpiredErr = errors.New("realtime: SESSION_EXPIRED")
+		case "", "error":
+			if code, msg, ok := parseStructuredSessionExpired(frame.Data); ok {
+				sessionExpiredErr = fmt.Errorf("realtime: %s: %s", code, msg)
 				if m.callbacks.OnSessionExpired != nil {
-					m.callbacks.OnSessionExpired("SESSION_EXPIRED", "session expired")
+					m.callbacks.OnSessionExpired(code, msg)
 				}
 				return false
 			}
@@ -443,6 +435,71 @@ func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool
 	}
 	wasHealthy := receivedFrame || time.Since(connectedAt) >= m.healthyResetAfter
 	return wasHealthy, false, readErr
+}
+
+func parseStructuredSessionExpired(raw string) (code, message string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed[0] != '{' {
+		return "", "", false
+	}
+	var body struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+		return "", "", false
+	}
+	if strings.EqualFold(strings.TrimSpace(body.Code), "SESSION_EXPIRED") {
+		msg := strings.TrimSpace(body.Message)
+		if msg == "" {
+			msg = "session expired"
+		}
+		return "SESSION_EXPIRED", msg, true
+	}
+	if body.Error != nil && strings.EqualFold(strings.TrimSpace(body.Error.Code), "SESSION_EXPIRED") {
+		msg := strings.TrimSpace(body.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(body.Message)
+		}
+		if msg == "" {
+			msg = "session expired"
+		}
+		return "SESSION_EXPIRED", msg, true
+	}
+	return "", "", false
+}
+
+func parseSessionExpiredFallback(raw string) (code, message string) {
+	var body struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal([]byte(raw), &body)
+	code = strings.TrimSpace(body.Code)
+	message = strings.TrimSpace(body.Message)
+	if body.Error != nil {
+		if code == "" {
+			code = strings.TrimSpace(body.Error.Code)
+		}
+		if message == "" {
+			message = strings.TrimSpace(body.Error.Message)
+		}
+	}
+	if code == "" {
+		code = "SESSION_EXPIRED"
+	}
+	if message == "" {
+		message = "session expired"
+	}
+	return code, message
 }
 
 // deliverRoomEventWithBackfill enforces strict contiguous room_seq ordering.

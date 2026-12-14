@@ -1,16 +1,12 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 const (
@@ -90,12 +86,7 @@ func RequestLiveActivityGrant(
 	httpClient *http.Client,
 	serviceURL, token, platform, hostID, language string,
 ) (PushGrantResponse, error) {
-	base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
-	if base == "" {
-		base = DefaultPushServiceURL
-	}
-	allowLoopbackHTTP := httpClient != nil && isLoopbackServiceURL(base)
-	if err := validateEndpointPolicy(base, allowLoopbackHTTP); err != nil {
+	if err := ValidatePushServiceURL(serviceURL, httpClient != nil); err != nil {
 		return PushGrantResponse{}, err
 	}
 	tok := strings.TrimSpace(token)
@@ -132,61 +123,12 @@ func RequestLiveActivityGrant(
 		}
 	}
 
-	body := map[string]string{
+	return postPushGrant(ctx, httpClient, serviceURL, map[string]string{
 		"token":    tok,
 		"platform": plat,
 		"host_id":  host,
 		"language": strings.TrimSpace(language),
-	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return PushGrantResponse{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/push/grants", bytes.NewReader(payload))
-	if err != nil {
-		return PushGrantResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-
-	client := &http.Client{
-		Timeout:       15 * time.Second,
-		CheckRedirect: disallowRedirects,
-	}
-	if httpClient != nil {
-		cloned := *httpClient
-		if cloned.Timeout <= 0 {
-			cloned.Timeout = 15 * time.Second
-		}
-		cloned.CheckRedirect = disallowRedirects
-		client = &cloned
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return PushGrantResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	const maxPushGrantBytes int64 = 64 * 1024
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPushGrantBytes+1))
-	if err != nil {
-		return PushGrantResponse{}, err
-	}
-	if int64(len(raw)) > maxPushGrantBytes {
-		return PushGrantResponse{}, errors.New("api: push grant response exceeds safety limit")
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PushGrantResponse{}, parseAPIError(resp.StatusCode, raw)
-	}
-	var out PushGrantResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return PushGrantResponse{}, fmt.Errorf("api: decode live activity grant response: %w", err)
-	}
-	if strings.TrimSpace(out.Grant) == "" {
-		return PushGrantResponse{}, errors.New("api: push service returned empty live activity grant")
-	}
-	return out, nil
+	})
 }
 
 // PutPhoneLiveActivityGrant registers a sealed Live Activity push-to-start,

@@ -176,11 +176,21 @@ var (
 	redactCompanionRe = regexp.MustCompile(`\blmc_[A-Za-z0-9_-]{8,}\b`)
 	redactURLCredRe   = regexp.MustCompile(`\b(https?|wss?)://[^/\s:@]+:[^/\s@]+@`)
 	redactParamCredRe = regexp.MustCompile(`(?i)([?&](?:token|access_token|api_key|apikey|password|secret|code)=)[^&\s"']+`)
+	redactExpoPushRe  = regexp.MustCompile(`\bExpo(?:nent)?PushToken\[[^\]\s"']+\]`)
+	redactAPNsPushRe  = regexp.MustCompile(`(?i)\b(?:apns-la|apns):[0-9a-f]{32,256}\b`)
+	redactFCMPushRe   = regexp.MustCompile(`(?i)\bfcm:[A-Za-z0-9_\-:.]{8,}\b`)
 )
 
+// RedactSensitiveErrorText scrubs bearer tokens, session cookies, companion
+// tokens, push device tokens, embedded URL credentials, and sensitive query
+// parameters from error diagnostics before surfacing them in APIError or UI banners.
+func RedactSensitiveErrorText(s string) string {
+	return redactSensitiveErrorText(s)
+}
+
 // redactSensitiveErrorText scrubs bearer tokens, session cookies, companion
-// tokens, embedded URL credentials, and sensitive query parameters from error
-// diagnostics before surfacing them in APIError or UI banners.
+// tokens, push device tokens, embedded URL credentials, and sensitive query
+// parameters from error diagnostics before surfacing them in APIError or UI banners.
 func redactSensitiveErrorText(s string) string {
 	if s == "" {
 		return ""
@@ -190,6 +200,9 @@ func redactSensitiveErrorText(s string) string {
 	s = redactCompanionRe.ReplaceAllString(s, "[REDACTED]")
 	s = redactURLCredRe.ReplaceAllString(s, "${1}://[REDACTED]@")
 	s = redactParamCredRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = redactExpoPushRe.ReplaceAllString(s, "[REDACTED]")
+	s = redactAPNsPushRe.ReplaceAllString(s, "[REDACTED]")
+	s = redactFCMPushRe.ReplaceAllString(s, "[REDACTED]")
 	return s
 }
 
