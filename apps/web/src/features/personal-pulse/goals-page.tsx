@@ -53,6 +53,10 @@ import {
 
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
 
+const safeText = (value: unknown) => (typeof value === "string" ? value : "");
+const safeList = <T,>(v: readonly T[] | null | undefined): T[] =>
+  Array.isArray(v) ? v.filter(Boolean) : [];
+
 function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   return (
     value === "daily" ||
@@ -122,7 +126,7 @@ function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
   return { label: m.goalLinkedStatusOpen, tone: "neutral" as PillTone };
 }
 
-function healthBadgeTone(health: PersonalGoalHealth): PillTone {
+function healthBadgeTone(health: PersonalGoalHealth | undefined): PillTone {
   switch (health) {
     case "on_track":
     case "achieved":
@@ -132,6 +136,7 @@ function healthBadgeTone(health: PersonalGoalHealth): PillTone {
     case "waiting_on_you":
       return "danger";
     case "paused":
+    default:
       return "neutral";
   }
 }
@@ -209,7 +214,7 @@ export function GoalsPage() {
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
   const goals = useMemo(
-    () => (Array.isArray(goalsQuery.data?.items) ? goalsQuery.data.items : []),
+    () => safeList(goalsQuery.data?.items),
     [goalsQuery.data?.items],
   );
   const rawSummary = goalsQuery.data?.summary;
@@ -424,11 +429,9 @@ export function GoalsPage() {
             <div className="flex flex-col gap-2.5">
               {goals.map((goal) => {
                 const active = goal.id === selectedGoal.id;
-                const checkpoints = Array.isArray(goal.checkpoints)
-                  ? goal.checkpoints
-                  : [];
+                const checkpoints = safeList(goal.checkpoints);
                 const verifiedCount = checkpoints.filter(
-                  (c) => c?.verified,
+                  (c) => c.verified,
                 ).length;
                 return (
                   <button
@@ -749,54 +752,57 @@ function GoalInspectorPanel({
     useState<PersonalGoalCheckpoint["kind"]>("local_evidence");
   const [steerInput, setSteerInput] = useState("");
   const checkpoints = useMemo(
-    () => (Array.isArray(goal.checkpoints) ? goal.checkpoints : []),
+    () => safeList(goal.checkpoints),
     [goal.checkpoints],
   );
   const boundaries = goal.boundaries ?? {};
   const [editingBrief, setEditingBrief] = useState(false);
-  const [editTitle, setEditTitle] = useState(goal.title ?? "");
-  const [editOutcome, setEditOutcome] = useState(goal.outcome ?? "");
+  const [editTitle, setEditTitle] = useState(safeText(goal.title));
+  const [editOutcome, setEditOutcome] = useState(safeText(goal.outcome));
   const [editCadence, setEditCadence] = useState<PersonalGoalCadence>(
     goal.cadence ?? "weekly",
   );
-  const [editTargetDate, setEditTargetDate] = useState(goal.target_date ?? "");
+  const [editTargetDate, setEditTargetDate] = useState(
+    safeText(goal.target_date),
+  );
   const [editWritePolicy, setEditWritePolicy] = useState(
-    boundaries.write_policy ?? "",
+    safeText(boundaries.write_policy),
   );
   const [editBudgetCap, setEditBudgetCap] = useState(
-    boundaries.budget_cap ?? "",
+    safeText(boundaries.budget_cap),
   );
   const [editQuietHours, setEditQuietHours] = useState(
-    boundaries.quiet_hours ?? "",
+    safeText(boundaries.quiet_hours),
   );
-  const [editNotes, setEditNotes] = useState(boundaries.notes ?? "");
+  const [editNotes, setEditNotes] = useState(safeText(boundaries.notes));
   const isMutating = isSaving || isDeleting;
   const reasonMsg = healthReasonMessage(goal.health_reason);
 
   const linkedSummaries = useMemo(
-    () => (Array.isArray(goal.linked_work_items) ? goal.linked_work_items : []),
+    () => safeList(goal.linked_work_items),
     [goal.linked_work_items],
   );
   const linkedById = useMemo(
     () => new Map(linkedSummaries.map((wi) => [wi.id, wi])),
     [linkedSummaries],
   );
-  const fallbackLinkedIds = useMemo(() => {
-    const ids = Array.isArray(goal.linked_work_item_ids)
-      ? goal.linked_work_item_ids
-      : [];
-    return ids.filter((id) => !linkedById.has(id));
-  }, [goal.linked_work_item_ids, linkedById]);
+  const fallbackLinkedIds = useMemo(
+    () =>
+      safeList(goal.linked_work_item_ids).filter(
+        (id): id is string => typeof id === "string" && !linkedById.has(id),
+      ),
+    [goal.linked_work_item_ids, linkedById],
+  );
 
   function openBriefEditor() {
-    setEditTitle(goal.title ?? "");
-    setEditOutcome(goal.outcome ?? "");
+    setEditTitle(safeText(goal.title));
+    setEditOutcome(safeText(goal.outcome));
     setEditCadence(goal.cadence ?? "weekly");
-    setEditTargetDate(goal.target_date ?? "");
-    setEditWritePolicy(boundaries.write_policy ?? "");
-    setEditBudgetCap(boundaries.budget_cap ?? "");
-    setEditQuietHours(boundaries.quiet_hours ?? "");
-    setEditNotes(boundaries.notes ?? "");
+    setEditTargetDate(safeText(goal.target_date));
+    setEditWritePolicy(safeText(boundaries.write_policy));
+    setEditBudgetCap(safeText(boundaries.budget_cap));
+    setEditQuietHours(safeText(boundaries.quiet_hours));
+    setEditNotes(safeText(boundaries.notes));
     setEditingBrief(true);
   }
 

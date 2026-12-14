@@ -1974,7 +1974,10 @@ export function RoomSecondaryNavigation({
                     );
                   }
                   const peer = room.direct_peer!;
-                  const name = peer.display_name;
+                  const name =
+                    typeof peer.display_name === "string"
+                      ? peer.display_name
+                      : "";
                   const displayName = actorDisplayName(peer, t);
                   const isWorking = runningRooms.has(room.id);
                   const agentComputer = layout.identity(peer.id);
@@ -3113,7 +3116,11 @@ function AnotherMeCard({
 }) {
   const t = useT();
   const { resolved: resolvedTheme } = useTheme();
-  const name = room.direct_peer?.display_name ?? "Another Me";
+  const name =
+    typeof room.direct_peer?.display_name === "string" &&
+    room.direct_peer.display_name
+      ? room.direct_peer.display_name
+      : "Another Me";
   const quiet = useAnotherMeQuiet(accountId);
   const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
   const brand = agentAvatarAppearance(
@@ -3436,9 +3443,13 @@ function AnotherMeCard({
                 );
                 const isSideChatFailed =
                   !sideChatRunning && Boolean(failedRoomIds?.has(sideChat.id));
-                const sideChatHasUnread = sideChat.unread_message_count > 0;
+                const sideChatHasUnread =
+                  (sideChat.unread_message_count ?? 0) > 0;
                 const sideChatTitle =
-                  sideChat.title.trim() || t(sideChatMessages.newSideChat);
+                  (typeof sideChat.title === "string"
+                    ? sideChat.title
+                    : ""
+                  ).trim() || t(sideChatMessages.newSideChat);
                 const sideChatIso = sideChatActivityIso(sideChat);
                 const sideChatTime = formatRelativeActivityTime(
                   sideChatIso,

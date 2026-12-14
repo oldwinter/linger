@@ -161,7 +161,8 @@ function stripUiReducer(
         archivedMenuRoomId: null,
         contextMenu: null,
         rename: {
-          draft: action.target.title,
+          draft:
+            typeof action.target.title === "string" ? action.target.title : "",
           roomId: action.roomId,
           target: action.target,
         },
@@ -625,7 +626,12 @@ export function SideChatStrip({
           dispatch({
             kind: "begin-rename",
             roomId: currentRoom.id,
-            target: { id: item.id, title: item.title },
+            target: {
+              id: item.id,
+              title:
+                (typeof item.title === "string" ? item.title : "").trim() ||
+                t(sideChatMessages.newSideChat),
+            },
           }),
         testId: "side-chat-context-rename",
       },
@@ -638,7 +644,12 @@ export function SideChatStrip({
           dispatch({
             directRoomId,
             kind: "open-recap",
-            target: { id: item.id, title: item.title },
+            target: {
+              id: item.id,
+              title:
+                (typeof item.title === "string" ? item.title : "").trim() ||
+                t(sideChatMessages.newSideChat),
+            },
           }),
         testId: "side-chat-context-recap",
       },
@@ -851,36 +862,41 @@ export function SideChatStrip({
                 className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
                 data-testid="side-chat-archived-menu"
               >
-                {archivedItems.map((item) => (
-                  <div
-                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
-                    key={item.id}
-                  >
-                    <button
-                      className="min-w-0 flex-1 truncate text-left text-foreground"
-                      onClick={() => {
-                        dispatch({ kind: "close-archived" });
-                        void navigate(roomChatHref(tenantId, item.id));
-                      }}
-                      title={item.title}
-                      type="button"
+                {archivedItems.map((item) => {
+                  const itemTitle =
+                    (typeof item.title === "string" ? item.title : "").trim() ||
+                    t(sideChatMessages.newSideChat);
+                  return (
+                    <div
+                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
+                      key={item.id}
                     >
-                      {item.title}
-                    </button>
-                    <Button
-                      className="!h-6 !rounded-md !px-2 text-2xs"
-                      disabled={mutating}
-                      onClick={() => {
-                        dispatch({ kind: "close-archived" });
-                        restoreSideChat(item.id);
-                      }}
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {t(sideChatMessages.restoreAction)}
-                    </Button>
-                  </div>
-                ))}
+                      <button
+                        className="min-w-0 flex-1 truncate text-left text-foreground"
+                        onClick={() => {
+                          dispatch({ kind: "close-archived" });
+                          void navigate(roomChatHref(tenantId, item.id));
+                        }}
+                        title={itemTitle}
+                        type="button"
+                      >
+                        {itemTitle}
+                      </button>
+                      <Button
+                        className="!h-6 !rounded-md !px-2 text-2xs"
+                        disabled={mutating}
+                        onClick={() => {
+                          dispatch({ kind: "close-archived" });
+                          restoreSideChat(item.id);
+                        }}
+                        size="compact"
+                        tone="ghost"
+                      >
+                        {t(sideChatMessages.restoreAction)}
+                      </Button>
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
           </div>
@@ -1166,7 +1182,9 @@ function SideChatContextPressureRing({
       typeof client.api?.GET === "function",
     ),
   });
-  const entry = query.data?.items[0];
+  const entry = Array.isArray(query.data?.items)
+    ? query.data.items[0]
+    : undefined;
   const occupancyPct =
     entry?.availability === "exact"
       ? (entry.last_usage?.occupancy_pct ?? null)
@@ -1224,8 +1242,11 @@ function SideChatTabPill({
   tenantId: string;
 }) {
   const t = useT();
-  const unread = !active ? item.unread_message_count : 0;
+  const unread = !active ? (item.unread_message_count ?? 0) : 0;
   const canClose = !archived && Boolean(onClose);
+  const displayTitle =
+    (typeof item.title === "string" ? item.title : "").trim() ||
+    t(sideChatMessages.newSideChat);
 
   return (
     <div
@@ -1260,7 +1281,7 @@ function SideChatTabPill({
             event.preventDefault();
           }
         }}
-        title={item.title}
+        title={displayTitle}
         type="button"
       >
         <span
@@ -1276,7 +1297,7 @@ function SideChatTabPill({
               : "bg-muted-foreground/40",
           )}
         />
-        <span className="max-w-36 truncate">{item.title}</span>
+        <span className="max-w-36 truncate">{displayTitle}</span>
         {!archived ? (
           <SideChatContextPressureRing
             directRoomId={directRoomId}
@@ -1302,7 +1323,7 @@ function SideChatTabPill({
 
       {canClose ? (
         <button
-          aria-label={t(sideChatMessages.closeTabAria, { title: item.title })}
+          aria-label={t(sideChatMessages.closeTabAria, { title: displayTitle })}
           className={cn(
             "inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-[opacity,background-color,color] duration-150 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 sm:size-7 pointer-coarse:size-9",
             active

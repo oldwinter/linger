@@ -16,10 +16,45 @@ import type {
   MainRunSteerableInfo,
   OpenBtwCabinInput,
 } from "../room-connectivity";
+import { PANEL_SIDEBAR_OVERLAY_BREAKPOINT } from "../task-sidebar/panel-width";
 import { useBtwCabinShortcut } from "./btw-side-cabin-shortcut";
 
+/** Minimum `.app-room-layout` width (px) to keep `<main>` >= 480px beside inline /btw (400px). */
+export const BTW_INLINE_MIN_LAYOUT_WIDTH = 880;
 /** Minimum `.app-room-layout` width (px) to keep `<main>` >= 480px beside both /btw (400px) and PanelSidebar (430px). */
 const BTW_AND_PANEL_MIN_LAYOUT_WIDTH = 1310;
+
+/**
+ * Overlay `/btw Side Cabin` whenever the viewport sits below the right-panel
+ * overlay breakpoint (1120px, where the left Room list does not auto-collapse)
+ * or the live `.app-room-layout` container cannot keep `<main>` >= 480px beside
+ * the docked 400px cabin.
+ */
+export function shouldOverlayBtwCabin({
+  layoutWidth,
+  viewportWidth,
+}: {
+  layoutWidth?: number;
+  viewportWidth?: number;
+}): boolean {
+  if (
+    viewportWidth !== undefined &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth > 0 &&
+    viewportWidth < PANEL_SIDEBAR_OVERLAY_BREAKPOINT
+  ) {
+    return true;
+  }
+  if (
+    layoutWidth !== undefined &&
+    Number.isFinite(layoutWidth) &&
+    layoutWidth > 0 &&
+    layoutWidth < BTW_INLINE_MIN_LAYOUT_WIDTH
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function useRoomBtwCabin({
   closePanel,
@@ -63,6 +98,42 @@ export function useRoomBtwCabin({
 
   const btwCabinActive = canOpenBtwCabin && btwCabinState.open;
 
+  const readOverlayRequired = useCallback(() => {
+    const viewportWidth =
+      typeof window === "undefined" ? undefined : window.innerWidth;
+    const layoutWidth = roomLayoutRef.current?.clientWidth;
+    return shouldOverlayBtwCabin({ layoutWidth, viewportWidth });
+  }, [roomLayoutRef]);
+
+  const [narrowOverlay, setNarrowOverlay] = useState<boolean>(() =>
+    shouldOverlayBtwCabin({
+      viewportWidth:
+        typeof window === "undefined" ? undefined : window.innerWidth,
+    }),
+  );
+
+  useEffect(() => {
+    const syncOverlay = () => {
+      setNarrowOverlay(readOverlayRequired());
+    };
+    syncOverlay();
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", syncOverlay);
+    }
+    const layoutEl = roomLayoutRef.current;
+    let observer: ResizeObserver | undefined;
+    if (layoutEl && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(syncOverlay);
+      observer.observe(layoutEl);
+    }
+    return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", syncOverlay);
+      }
+      observer?.disconnect();
+    };
+  }, [btwCabinActive, readOverlayRequired, roomLayoutRef]);
+
   const canCoexistWithPanel = useCallback(() => {
     const layoutWidth = roomLayoutRef.current?.clientWidth ?? 0;
     return layoutWidth >= BTW_AND_PANEL_MIN_LAYOUT_WIDTH;
@@ -87,6 +158,7 @@ export function useRoomBtwCabin({
         if (panelOpen) closePanel();
         if (legacyProfileOpen) closeProfile();
       }
+      setNarrowOverlay(readOverlayRequired());
       btwOpenRef.current = true;
       setBtwCabinState((current) => ({
         open: true,
@@ -102,6 +174,7 @@ export function useRoomBtwCabin({
       closeProfile,
       legacyProfileOpen,
       panelOpen,
+      readOverlayRequired,
     ],
   );
 
@@ -176,10 +249,13 @@ export function useRoomBtwCabin({
 
   const btwAgentMembers = useMemo(
     () =>
-      members
-        .filter((member) => member.actor.kind === "agent")
+      (Array.isArray(members) ? members : [])
+        .filter((member) => member?.actor?.kind === "agent" && member.actor.id)
         .map((member) => ({
-          displayName: member.actor.display_name,
+          displayName:
+            typeof member.actor.display_name === "string"
+              ? member.actor.display_name
+              : "",
           id: member.actor.id,
         })),
     [members],
@@ -188,7 +264,11 @@ export function useRoomBtwCabin({
     () =>
       room.kind === "direct" && room.direct_peer?.kind === "agent"
         ? {
-            displayName: peerName ?? room.direct_peer.display_name,
+            displayName:
+              peerName ??
+              (typeof room.direct_peer.display_name === "string"
+                ? room.direct_peer.display_name
+                : ""),
             id: room.direct_peer.id,
           }
         : undefined,
@@ -205,6 +285,7 @@ export function useRoomBtwCabin({
     initialPrompt: btwCabinState.initialPrompt,
     mainRunSteerable,
     open: openBtwCabin,
+    overlay: narrowOverlay,
     registerComposerFocuser,
     reportMainRunSteerable,
     targetAgentActorId: btwCabinState.targetAgentActorId,

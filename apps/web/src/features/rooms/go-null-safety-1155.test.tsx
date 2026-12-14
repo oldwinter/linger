@@ -4,14 +4,33 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { GoalsPage } from "@/features/personal-pulse/goals-page";
+import {
+  actorDisplayName,
+  agentDisplayName,
+} from "@/features/teamhub/starter-agent-text";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubSideChatSummary } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRoomListItem,
+  TeamHubSideChatSummary,
+} from "@/features/teamhub/teamhub-types";
 import { createVoiceCompanionClient } from "@/features/voice-companion/api";
 import { VoiceCompanionPage } from "@/features/voice-companion/voice-companion-page";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { agentRow, duplicateActors } from "./living-ui/layout";
+import {
+  agentRow,
+  duplicateActors,
+  groupByHost,
+  sidebarRoster,
+} from "./living-ui/layout";
+import { RoomSecondaryNavigation } from "./room-secondary-navigation";
 import { SidebarSideChatList } from "./side-chat/sidebar-side-chat-tree";
+import {
+  filterVisibleSideChats,
+  indexActiveSideChats,
+  summarizeParentSideChats,
+} from "./side-chat/sidebar-side-chats";
 
 afterEach(() => {
   cleanup();
@@ -52,6 +71,167 @@ describe("Go null-safety resilience across RoomShell, Briefing, and Goals (#1155
     expect(duplicates.has("actor-dup-2")).toBe(true);
     expect(duplicates.has("actor-null-1")).toBe(false);
     expect(duplicates.has("actor-null-2")).toBe(false);
+
+    expect(sidebarRoster(null, new Map())).toEqual([]);
+    expect(duplicateActors(null).size).toBe(0);
+    expect(groupByHost(null, () => undefined)).toEqual([]);
+  });
+
+  it("coerces Go null display_name safely in actorDisplayName and renders RoomSecondaryNavigation without crashing ActorAvatar", async () => {
+    expect(agentDisplayName(null, translate)).toBe("");
+    expect(
+      actorDisplayName(
+        { display_name: null as unknown as string, kind: "agent" },
+        translate,
+      ),
+    ).toBe("");
+    expect(
+      actorDisplayName(
+        { display_name: null as unknown as string, kind: "human" },
+        translate,
+      ),
+    ).toBe("");
+
+    const runtime = createTestTeamHubRuntime();
+    const tenant = {
+      created_at: "2026-12-10T00:00:00Z",
+      id: "tenant-null-peer",
+      name: "Null Peer Tenant",
+    };
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agent-availability", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+        items: [
+          {
+            created_at: "2026-12-14T08:00:00Z",
+            id: "sc-another-me-null-title",
+            run_state: "idle",
+            side_chat_of_room_id: "room-another-me",
+            tenant_id: tenant.id,
+            title: null as unknown as string,
+            unread_message_count: null as unknown as number,
+            updated_at: "2026-12-14T08:05:00Z",
+          },
+        ],
+      }));
+
+    const anotherMeRoom: TeamHubRoomListItem = {
+      created_at: "2026-12-14T07:00:00Z",
+      created_by: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human",
+        tenant_id: tenant.id,
+      },
+      description: "",
+      direct_peer: {
+        display_name: null as unknown as string,
+        id: "actor-another-me",
+        kind: "agent",
+        tenant_id: tenant.id,
+      },
+      direct_peer_active: true,
+      id: "room-another-me",
+      kind: "direct",
+      latest_room_seq: 1,
+      name: "Another Me",
+      read_through_room_seq: 1,
+      tenant_id: tenant.id,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+      updated_at: "2026-12-14T08:00:00Z",
+    };
+
+    const nullPeerDirectRoom: TeamHubRoomListItem = {
+      created_at: "2026-12-14T07:30:00Z",
+      created_by: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human",
+        tenant_id: tenant.id,
+      },
+      description: "",
+      direct_peer: {
+        display_name: null as unknown as string,
+        id: "actor-agent-null-name",
+        kind: "agent",
+        tenant_id: tenant.id,
+      },
+      direct_peer_active: true,
+      id: "room-dm-null-peer",
+      kind: "direct",
+      latest_room_seq: 1,
+      name: "Direct Agent",
+      read_through_room_seq: 1,
+      tenant_id: tenant.id,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+      updated_at: "2026-12-14T08:01:00Z",
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${tenant.id}/rooms/room-dm-null-peer/chat`]}
+          >
+            <RoomSecondaryNavigation
+              activeRoomId="room-dm-null-peer"
+              actorId="actor-jenny"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[anotherMeRoom, nullPeerDirectRoom]}
+              tenant={tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId(
+        "sidebar-side-chat-row-sc-another-me-null-title",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Side Chat")).toBeVisible();
+  });
+
+  it("tolerates Go null slices in side-chat indexing and rollup helpers", () => {
+    const emptyIndex = indexActiveSideChats(null);
+    expect(emptyIndex.byParentRoomId.size).toBe(0);
+    expect(emptyIndex.parentBySideChatId.size).toBe(0);
+
+    const rollup = summarizeParentSideChats({
+      failedRoomIds: new Set(),
+      runningRoomIds: new Set(),
+      sideChats: null as unknown as TeamHubSideChatSummary[],
+    });
+    expect(rollup.activeCount).toBe(0);
+    expect(rollup.unreadCount).toBe(0);
+
+    expect(
+      filterVisibleSideChats({
+        mode: "unread",
+        runningRoomIds: new Set(),
+        sideChats: null as unknown as TeamHubSideChatSummary[],
+      }),
+    ).toEqual([]);
   });
 
   it("renders SidebarSideChatList safely when sideChat.title is Go null", () => {

@@ -357,9 +357,10 @@ function RoomSurfaceContent({
   const closeDepartedProfile = useCallback(() => {
     setSearchParams((current) => roomProfileSearchParams(current));
   }, [setSearchParams]);
+  const memberItems = Array.isArray(members?.items) ? members.items : [];
   useCloseDepartedProfile(
     searchParams.get("profile"),
-    members.items.map((member) => member.actor.id),
+    memberItems.map((member) => member.actor.id),
     closeDepartedProfile,
   );
   const { data: messageHistory } = useSuspenseInfiniteQuery(
@@ -375,10 +376,13 @@ function RoomSurfaceContent({
   const { data: tenantAgentAvailability } = useQuery(
     tenantAgentAvailabilityQueryOptions(client, tenantId),
   );
-  const actorItems = actors?.items ?? EMPTY_ACTORS;
-  const tenantAgentItems = tenantAgents?.items ?? EMPTY_TENANT_AGENTS;
-  const availabilityItems =
-    tenantAgentAvailability?.items ?? EMPTY_AVAILABILITY;
+  const actorItems = Array.isArray(actors?.items) ? actors.items : EMPTY_ACTORS;
+  const tenantAgentItems = Array.isArray(tenantAgents?.items)
+    ? tenantAgents.items
+    : EMPTY_TENANT_AGENTS;
+  const availabilityItems = Array.isArray(tenantAgentAvailability?.items)
+    ? tenantAgentAvailability.items
+    : EMPTY_AVAILABILITY;
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [panelLoadingRevealed, setPanelLoadingRevealed] = useState(false);
   const revealPanelLoading = useCallback(
@@ -456,9 +460,17 @@ function RoomSurfaceContent({
   )?.display_name;
   // Deleted Agents leave the active actors catalog; fall back to direct_peer so
   // the header, delete dialog, and sidebar always agree on the Direct Room name.
-  const peerName = livePeerName || room.direct_peer?.display_name;
+  const peerName =
+    (typeof livePeerName === "string" && livePeerName) ||
+    (typeof room.direct_peer?.display_name === "string" &&
+      room.direct_peer.display_name) ||
+    undefined;
   const roomTitle =
-    isMainDirectRoom && peerName ? agentDisplayName(peerName, t) : room.name;
+    isMainDirectRoom && peerName
+      ? agentDisplayName(peerName, t)
+      : typeof room.name === "string"
+        ? room.name
+        : "";
   const presentationRoom =
     roomTitle === room.name ? room : { ...room, name: roomTitle };
   const createSideChatMutation = useMutation({
@@ -510,7 +522,7 @@ function RoomSurfaceContent({
     () => shell?.openRoomSearch?.({ id: roomId, name: roomTitle }),
     Boolean(shell?.openRoomSearch),
   );
-  const currentActorIsOwner = members.items.some(
+  const currentActorIsOwner = memberItems.some(
     (member) => member.actor.id === currentActorId && member.role === "owner",
   );
   const canDeleteDeletedAgentRoom =
@@ -584,7 +596,7 @@ function RoomSurfaceContent({
     closePanel,
     closeProfile,
     legacyProfileOpen: Boolean(legacyProfileActor),
-    members: members.items,
+    members: memberItems,
     panelOpen,
     peerName,
     room,
@@ -975,7 +987,11 @@ function RoomSurfaceContent({
                   insertComposerDraft={insertComposerDraft}
                   mainRunSteerable={btwCabin.mainRunSteerable}
                   onClose={btwCabin.close}
-                  overlay={panelLayoutActive || Boolean(legacyProfileActor)}
+                  overlay={
+                    panelLayoutActive ||
+                    Boolean(legacyProfileActor) ||
+                    btwCabin.overlay
+                  }
                   parentRoomId={roomId}
                   tenantId={tenantId}
                 />
@@ -1207,7 +1223,9 @@ function RoomHeader({
       ? [
           {
             children: archivedSideChats.map((item) => ({
-              label: item.title,
+              label:
+                (typeof item.title === "string" ? item.title : "").trim() ||
+                t(sideChatMessages.newSideChat),
               onSelect: () => {
                 void navigate(
                   `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.id)}/chat`,

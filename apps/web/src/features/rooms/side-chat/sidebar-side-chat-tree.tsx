@@ -134,7 +134,9 @@ export function SidebarSideChatList({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  const safeSideChats = Array.isArray(sideChats) ? sideChats : [];
+  const safeSideChats = Array.isArray(sideChats)
+    ? sideChats.filter((item): item is TeamHubSideChatSummary => Boolean(item))
+    : [];
   if (safeSideChats.length === 0) return null;
 
   return (
