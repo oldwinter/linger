@@ -112,8 +112,10 @@ function walkFilesByExt(absDir, exts) {
       if (
         entry.name === ".git" ||
         entry.name === "build" ||
+        entry.name === "dist" ||
         entry.name === "node_modules" ||
-        entry.name === "Tests"
+        entry.name === "Tests" ||
+        entry.name === "__tests__"
       ) {
         continue;
       }
@@ -122,7 +124,8 @@ function walkFilesByExt(absDir, exts) {
         walk(abs);
       } else if (
         exts.some((ext) => entry.name.endsWith(ext)) &&
-        !/(?:Test|Tests|_test)\.[^.]+$/.test(entry.name)
+        !/(?:Test|Tests|_test)\.[^.]+$/.test(entry.name) &&
+        !/\.(?:test|spec)\.[^.]+$/i.test(entry.name)
       ) {
         results.push(abs);
       }
@@ -166,10 +169,11 @@ function extractGoDeepLinkRoutes(strippedGo) {
 
 function extractEmittedDeepLinkHosts(strippedSource) {
   const hosts = new Set();
-  const stringLitRe = /(?:"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/g;
+  const stringLitRe =
+    /(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`)/g;
   let sm;
   while ((sm = stringLitRe.exec(strippedSource)) !== null) {
-    const literal = sm[1] ?? sm[2] ?? "";
+    const literal = sm[1] ?? sm[2] ?? sm[3] ?? "";
     const uriRe = /(?:lingerx|linger):\/\/([A-Za-z0-9_-]+)(?:[/?#]|$)/gi;
     let um;
     while ((um = uriRe.exec(literal)) !== null) {
@@ -302,12 +306,13 @@ export function checkMobileDeepLinkRouteParity(
     },
     {
       platform: "desktop",
-      files: [
-        "apps/desktop/src/main/companion/pairing.ts",
-        "apps/desktop/src/main/pinned-cards.ts",
-      ]
-        .map((rel) => path.join(repoRoot, rel))
-        .filter((abs) => fs.existsSync(abs)),
+      files: walkFilesByExt(path.join(repoRoot, "apps/desktop/src/main"), [
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".js",
+        ".mjs",
+      ]),
     },
   ];
 
@@ -418,13 +423,119 @@ function authFnBindsAnotherMeSponsor(fnBody, credPkgCombined) {
   return false;
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractRawPathRegion(fnBody, fallbackParam = "path") {
+  const sigMatch =
+    /\bfunc\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(\s*([A-Za-z_]\w*)\s+string\b/.exec(
+      fnBody,
+    );
+  const paramName = sigMatch ? sigMatch[1] : fallbackParam;
+  const cutRe =
+    /\bstrings\.(?:CutPrefix|TrimPrefix)\s*\([^,\n]+,\s*"\/v[01]\/tenants\/"\s*\)/;
+  const cutMatch = cutRe.exec(fnBody);
+  if (cutMatch) {
+    return {
+      paramName,
+      rawRegion: fnBody.slice(0, cutMatch.index),
+      hasTenantCut: true,
+      postCutRegion: fnBody.slice(cutMatch.index),
+    };
+  }
+  return {
+    paramName,
+    rawRegion: fnBody,
+    hasTenantCut: false,
+    postCutRegion: "",
+  };
+}
+
+function rawRegionMatchesGlobalPrefix(
+  rawRegion,
+  paramName,
+  prefixToken,
+  isBlockHandler = false,
+) {
+  if (!rawRegion || !paramName) return false;
+  const cleanPrefix = prefixToken.replace(/^"+|"+$/g, "").replace(/\/+$/, "");
+  const escapedVar = escapeRegExp(paramName);
+  const escapedPrefix = escapeRegExp(cleanPrefix);
+  const hasPrefixRe = new RegExp(
+    `\\bstrings\\.HasPrefix\\s*\\(\\s*${escapedVar}\\s*,\\s*"${escapedPrefix}\\/?"\\s*\\)`,
+  );
+  const eqRe = new RegExp(
+    `(?:\\b${escapedVar}\\s*==\\s*"${escapedPrefix}\\/?"|"${escapedPrefix}\\/?"\\s*==\\s*${escapedVar}\\b)`,
+  );
+  let matched = hasPrefixRe.test(rawRegion) || eqRe.test(rawRegion);
+  if (!matched) {
+    const switchRe = new RegExp(`\\bswitch\\s+${escapedVar}\\s*\\{`, "g");
+    let sw;
+    while ((sw = switchRe.exec(rawRegion)) !== null) {
+      const swBody = readBalancedBraces(rawRegion, sw.index + sw[0].length - 1);
+      if (
+        swBody &&
+        new RegExp(`\\bcase\\b[^:\\n]*"${escapedPrefix}\\/?"`).test(swBody)
+      ) {
+        matched = true;
+        break;
+      }
+    }
+  }
+  if (!matched) return false;
+  if (isBlockHandler) {
+    return /\breturn\s+false\b|\bAbort\s*\(/.test(rawRegion);
+  }
+  return (
+    /\breturn\s+true\b/.test(rawRegion) ||
+    new RegExp(`\\breturn\\b[^\\n]*${escapedPrefix}`).test(rawRegion)
+  );
+}
+
+function extractRouteWriteHandlerName(routeLine) {
+  const matches = [...routeLine.matchAll(/\ba\.([A-Za-z_]\w*)\b/g)]
+    .map((m) => m[1])
+    .filter((name) => name !== "requireOrgRole");
+  return matches.length > 0 ? matches[matches.length - 1] : null;
+}
+
+function handlerBodyHasEnterpriseRbac(handlerName, handlerSource) {
+  if (!handlerName || !handlerSource) return false;
+  const fnBody = readGoFnBlock(handlerSource, handlerName);
+  if (!fnBody) return false;
+  const rbacRe = /\b(?:requireOrgRole|RoleOwner|RoleAdmin)\b/;
+  if (rbacRe.test(fnBody)) return true;
+  const callRe = /\b(?:a\.)?([A-Za-z_]\w*)\s*\(/g;
+  let cm;
+  while ((cm = callRe.exec(fnBody)) !== null) {
+    const callee = cm[1];
+    if (callee === handlerName) continue;
+    const calleeBody = readGoFnBlock(handlerSource, callee);
+    if (calleeBody && rbacRe.test(calleeBody)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function routeSurfaceGuardedByEnterpriseRbac({
   prefixToken,
-  enterpriseGuardSource,
+  enterpriseGuardRegions,
   routesPublicSource,
   handlerSource,
 }) {
-  if (enterpriseGuardSource && enterpriseGuardSource.includes(prefixToken)) {
+  if (
+    enterpriseGuardRegions &&
+    enterpriseGuardRegions.some((region) =>
+      rawRegionMatchesGlobalPrefix(
+        region.rawRegion,
+        region.paramName,
+        prefixToken,
+        region.isBlockHandler,
+      ),
+    )
+  ) {
     return true;
   }
   if (routesPublicSource) {
@@ -442,20 +553,19 @@ function routeSurfaceGuardedByEnterpriseRbac({
     );
     if (
       writeLines.length > 0 &&
-      writeLines.every(
-        (line) =>
+      writeLines.every((line) => {
+        const hasRouteMiddleware =
           /\brequireOrgRole\s*\(/.test(line) ||
-          roleAliases.some((alias) => new RegExp(`\\b${alias}\\b`).test(line)),
-      )
+          roleAliases.some((alias) =>
+            new RegExp(`\\b${escapeRegExp(alias)}\\b`).test(line),
+          );
+        if (hasRouteMiddleware) return true;
+        const handlerName = extractRouteWriteHandlerName(line);
+        return handlerBodyHasEnterpriseRbac(handlerName, handlerSource);
+      })
     ) {
       return true;
     }
-  }
-  if (
-    handlerSource &&
-    /\b(?:requireOrgRole|RoleOwner|RoleAdmin)\b/.test(handlerSource)
-  ) {
-    return true;
   }
   return false;
 }
@@ -511,16 +621,19 @@ export function checkTeamHubCrossHumanAuthAndEnterpriseRbac(
     loaded.enterprise,
     "isTenantAdminMutationPath",
   );
+  const adminPathParts = adminPathFn ? extractRawPathRegion(adminPathFn) : null;
   if (
     !loaded.enterprise.includes("isAuditorPermittedPath(") ||
     !loaded.enterprise.includes("isTenantAdminMutationPath(") ||
     !adminPathFn ||
-    !adminPathFn.includes('"/webhooks"') ||
-    !adminPathFn.includes('"/system-model-routes"') ||
-    !adminPathFn.includes('"/mcp-servers"')
+    !adminPathParts?.hasTenantCut ||
+    !adminPathParts.postCutRegion.includes('"/webhooks"') ||
+    !adminPathParts.postCutRegion.includes('"/system-model-routes"') ||
+    !adminPathParts.postCutRegion.includes('"/mcp-servers"') ||
+    !adminPathParts.postCutRegion.includes('"/restart-resume-settings"')
   ) {
     violations.push(
-      `[${guardId}] ${rels.enterprise} must retain auditor scoping and tenant-admin mutation guards for /webhooks, /system-model-routes, and /mcp-servers (#1320).`,
+      `[${guardId}] ${rels.enterprise} must retain auditor scoping and tenant-admin mutation guards for /webhooks, /system-model-routes, /mcp-servers, and /restart-resume-settings (#1320 / #1238 / #1363).`,
     );
   }
 
@@ -616,13 +729,48 @@ export function checkTeamHubCrossHumanAuthAndEnterpriseRbac(
     }
   }
 
-  // 4. #1320 Deployment-global secret/config write RBAC for Enterprise member.
-  const enterpriseGuardChunks = [adminPathFn ?? ""];
+  // 4. #1320 / #1363 Deployment-global secret/config write RBAC for Enterprise member.
+  // Only pre-CutPrefix raw-path checks (against the unstripped path parameter,
+  // never tenant-relative `rest`) or per-route/per-handler RBAC count.
+  const enterpriseGuardRegions = [];
+  const seenHelperNames = new Set();
+  const collectHelperRawRegions = (sourceText) => {
+    const helperCallRe = /\b(is[A-Z][A-Za-z0-9_]*)\s*\(/g;
+    let hm;
+    while ((hm = helperCallRe.exec(sourceText)) !== null) {
+      const helperName = hm[1];
+      if (seenHelperNames.has(helperName)) continue;
+      seenHelperNames.add(helperName);
+      const helperBody = readGoFnBlock(loaded.enterprise, helperName);
+      if (helperBody) {
+        const parts = extractRawPathRegion(helperBody);
+        enterpriseGuardRegions.push({
+          paramName: parts.paramName,
+          rawRegion: parts.rawRegion,
+          isBlockHandler: false,
+        });
+        collectHelperRawRegions(parts.rawRegion);
+      }
+    }
+  };
+  if (adminPathParts) {
+    seenHelperNames.add("isTenantAdminMutationPath");
+    enterpriseGuardRegions.push({
+      paramName: adminPathParts.paramName,
+      rawRegion: adminPathParts.rawRegion,
+      isBlockHandler: false,
+    });
+    collectHelperRawRegions(adminPathParts.rawRegion);
+  }
   const enforceFn = readGoFnBlock(
     loaded.enterprise,
     "enforceEnterprisePublicRouteAccess",
   );
   if (enforceFn) {
+    const pathDeclMatch = /\b([A-Za-z_]\w*)\s*:=\s*[^\n]*\.URL\.Path\b/.exec(
+      enforceFn,
+    );
+    const enforcePathVar = pathDeclMatch ? pathDeclMatch[1] : "path";
     const memberBlockMatch = /\bif\s+[^{]*RoleMember[^{]*\{/.exec(enforceFn);
     if (memberBlockMatch) {
       const memberBlock = readBalancedBraces(
@@ -630,17 +778,15 @@ export function checkTeamHubCrossHumanAuthAndEnterpriseRbac(
         memberBlockMatch.index + memberBlockMatch[0].length - 1,
       );
       if (memberBlock) {
-        enterpriseGuardChunks.push(memberBlock);
-        const helperCallRe = /\b(is[A-Z][A-Za-z0-9_]*)\s*\(/g;
-        let hm;
-        while ((hm = helperCallRe.exec(memberBlock)) !== null) {
-          const helperBody = readGoFnBlock(loaded.enterprise, hm[1]);
-          if (helperBody) enterpriseGuardChunks.push(helperBody);
-        }
+        enterpriseGuardRegions.push({
+          paramName: enforcePathVar,
+          rawRegion: memberBlock,
+          isBlockHandler: true,
+        });
+        collectHelperRawRegions(memberBlock);
       }
     }
   }
-  const enterpriseGuardSource = enterpriseGuardChunks.join("\n");
   const optionalHandlerSource = (rel) => {
     const abs = path.join(repoRoot, rel);
     return fs.existsSync(abs)
@@ -667,7 +813,7 @@ export function checkTeamHubCrossHumanAuthAndEnterpriseRbac(
   for (const item of globalAdminChecks) {
     const covered = routeSurfaceGuardedByEnterpriseRbac({
       prefixToken: item.prefixToken,
-      enterpriseGuardSource,
+      enterpriseGuardRegions,
       routesPublicSource: loaded.routesPublic,
       handlerSource: optionalHandlerSource(item.handlerRel),
     });

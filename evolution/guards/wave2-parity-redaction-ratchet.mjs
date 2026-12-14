@@ -385,11 +385,15 @@ function translateGoRegexToJs(goPattern) {
   if (flagMatch) {
     const rawFlags = flagMatch[1];
     const enabled = rawFlags.split("-")[0];
+    // Fail closed on Go RE2 ungreedy (?U) rather than miscompiling quantifiers.
+    if (enabled.includes("U")) return null;
     if (enabled.includes("i")) flags += "i";
     if (enabled.includes("s")) flags += "s";
     if (enabled.includes("m")) flags += "m";
     body = body.slice(flagMatch[0].length);
   }
+  // Translate Go RE2 named capture groups (?P<name>...) to JS (?<name>...).
+  body = body.replace(/\(\?P<([A-Za-z_]\w*)>/g, "(?<$1>");
   try {
     return new RegExp(body, flags);
   } catch {
@@ -426,17 +430,16 @@ function evaluatePemRedactionCoverage(strippedRunsSanitize) {
 
   let fullOutput = PEM_TEST_FULL_VECTOR;
   let truncatedOutput = PEM_TEST_TRUNCATED_VECTOR;
-  let hadUncompilableMultilineHint = false;
+  let uncompilablePatternCount = 0;
 
+  // Fail closed whenever a Go PEM regex cannot be compiled and executed in JS:
+  // never fall back to substring heuristics that can hide truncated-PEM leaks (#1363).
   for (const item of compiled) {
     if (item.re) {
       fullOutput = fullOutput.replace(item.re, "[REDACTED]");
       truncatedOutput = truncatedOutput.replace(item.re, "[REDACTED]");
-    } else if (
-      /(?:\(\?[a-z]*s[a-z]*\)|\[\\s\\S\])/i.test(item.raw) &&
-      /end\b/i.test(item.raw)
-    ) {
-      hadUncompilableMultilineHint = true;
+    } else {
+      uncompilablePatternCount += 1;
     }
   }
 
@@ -463,17 +466,16 @@ function evaluatePemRedactionCoverage(strippedRunsSanitize) {
   }
 
   const coversFull =
-    hadUncompilableMultilineHint ||
     helperCoversFull ||
     (!fullOutput.includes(PEM_TEST_FULL_SECRET) &&
       !fullOutput.includes("-----END RSA PRIVATE KEY-----"));
   const coversTruncated =
-    hadUncompilableMultilineHint ||
     helperCoversTruncated ||
     !truncatedOutput.includes(PEM_TEST_TRUNCATED_SECRET);
 
   return {
     patternCount: patterns.length,
+    uncompilablePatternCount,
     coversFull,
     coversTruncated,
   };

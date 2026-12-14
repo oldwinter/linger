@@ -134,7 +134,12 @@ func isTenantAdminMutationPath(path string) bool {
   if strings.HasPrefix(path, "/v0/web-search/") || path == "/v0/external-apps/provider-key" || strings.HasPrefix(path, "/v0/voice-provider-keys/") {
     return true
   }
-  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers")
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
 }
 `,
     "apps/teamhub/internal/app/routes_public.go": `package app
@@ -242,6 +247,29 @@ func Parse(raw string) (Link, error) {
     );
   });
 
+  test("Guard 31 recursively scans apps/desktop/src/main and single-quoted URIs while skipping *.test.ts (#1363)", () => {
+    withTempRepo(
+      makeDeepLinkFixtures({
+        "apps/desktop/src/main/notifications.ts": `export const ghostLink = 'lingerx://ghost_route?id=1';\n`,
+        "apps/desktop/src/main/notifications.test.ts": `export const ignoredFixture = "lingerx://ignored_test_route";\n`,
+      }),
+      (dir) => {
+        const res = checkMobileDeepLinkRouteParity(dir, {
+          mobile_deeplink_route_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes("lingerx://ghost_route")),
+          res.violations.join("\n"),
+        );
+        assert.ok(
+          !res.violations.some((v) => v.includes("ignored_test_route")),
+          res.violations.join("\n"),
+        );
+      },
+    );
+  });
+
   test("Guard 32 catches regressions in core RBAC and unguarded auth/policy/global-write paths (#1316/#1317/#1320)", () => {
     withTempRepo(
       makeTeamHubAuthFixtures({
@@ -278,7 +306,12 @@ func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal)
   return true
 }
 func isTenantAdminMutationPath(path string) bool {
-  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers")
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
 }
 `,
       }),
@@ -356,7 +389,12 @@ func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal)
   return true
 }
 func isTenantAdminMutationPath(path string) bool {
-  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers")
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
 }
 `,
         "apps/teamhub/internal/app/routes_public.go": `package app
@@ -388,6 +426,164 @@ func (a *App) publicRoutes() []contractRoute {
         });
         assert.equal(res.ok, true, res.violations.join("\n"));
         assert.equal(res.ratchetDownCandidates.length, 10);
+      },
+    );
+  });
+
+  test("Guard 32 rejects post-CutPrefix dead rest checks, deleted /restart-resume-settings, and uncalled RoleAdmin helpers (#1363)", () => {
+    // PoC 1: Putting /v0/web-search after strings.CutPrefix(path, "/v0/tenants/") on `rest` is unreachable dead code.
+    withTempRepo(
+      makeTeamHubAuthFixtures({
+        "apps/teamhub/internal/app/feature_enterprise.go": `package app
+func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal) bool {
+  if pr.OrgRole == ent.RoleAuditor {
+    if !isAuditorPermittedPath(path, method) { return false }
+  }
+  if pr.OrgRole == ent.RoleMember && !isReadOnly {
+    if isTenantAdminMutationPath(path) { return false }
+  }
+  return true
+}
+func isTenantAdminMutationPath(path string) bool {
+  if path == "/v0/external-apps/provider-key" || strings.HasPrefix(path, "/v0/voice-provider-keys/") {
+    return true
+  }
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/v0/web-search") || strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
+}
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(dir, {
+          teamhub_auth_rbac_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "enterprise-rbac:web-search-global-write",
+        ]);
+        assert.equal(res.ratchetDownCandidates.length, 0);
+      },
+    );
+
+    // PoC 2: Removing /restart-resume-settings from isTenantAdminMutationPath must fail core RBAC lock.
+    withTempRepo(
+      makeTeamHubAuthFixtures({
+        "apps/teamhub/internal/app/feature_enterprise.go": `package app
+func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal) bool {
+  if pr.OrgRole == ent.RoleAuditor {
+    if !isAuditorPermittedPath(path, method) { return false }
+  }
+  if pr.OrgRole == ent.RoleMember && !isReadOnly {
+    if isTenantAdminMutationPath(path) { return false }
+  }
+  return true
+}
+func isTenantAdminMutationPath(path string) bool {
+  if strings.HasPrefix(path, "/v0/web-search/") || path == "/v0/external-apps/provider-key" || strings.HasPrefix(path, "/v0/voice-provider-keys/") {
+    return true
+  }
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers")
+}
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(dir, {
+          teamhub_auth_rbac_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes("/restart-resume-settings")),
+          res.violations.join("\n"),
+        );
+      },
+    );
+
+    // PoC 3: Uncalled dead RoleAdmin helper in voice_provider_keys.go must NOT satisfy Guard 32.
+    withTempRepo(
+      makeTeamHubAuthFixtures({
+        "apps/teamhub/internal/app/feature_enterprise.go": `package app
+func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal) bool {
+  if pr.OrgRole == ent.RoleAuditor {
+    if !isAuditorPermittedPath(path, method) { return false }
+  }
+  if pr.OrgRole == ent.RoleMember && !isReadOnly {
+    if isTenantAdminMutationPath(path) { return false }
+  }
+  return true
+}
+func isTenantAdminMutationPath(path string) bool {
+  if strings.HasPrefix(path, "/v0/web-search/") || path == "/v0/external-apps/provider-key" {
+    return true
+  }
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
+}
+`,
+        "apps/teamhub/internal/app/voice_provider_keys.go": `package app
+func unusedAdminStub() { _ = ent.RoleAdmin }
+func (a *App) saveVoiceProviderKey(ctx *gin.Context) {}
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(dir, {
+          teamhub_auth_rbac_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "enterprise-rbac:voice-provider-keys",
+        ]);
+      },
+    );
+
+    // Positive control: handler directly calling an RBAC helper in the same file passes cleanly.
+    withTempRepo(
+      makeTeamHubAuthFixtures({
+        "apps/teamhub/internal/app/feature_enterprise.go": `package app
+func (a *App) enforceEnterprisePublicRouteAccess(ctx *gin.Context, pr principal) bool {
+  if pr.OrgRole == ent.RoleAuditor {
+    if !isAuditorPermittedPath(path, method) { return false }
+  }
+  if pr.OrgRole == ent.RoleMember && !isReadOnly {
+    if isTenantAdminMutationPath(path) { return false }
+  }
+  return true
+}
+func isTenantAdminMutationPath(path string) bool {
+  if strings.HasPrefix(path, "/v0/web-search/") || path == "/v0/external-apps/provider-key" {
+    return true
+  }
+  trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
+  if !ok { return false }
+  _, rest, ok := strings.Cut(trimmed, "/")
+  if !ok { return false }
+  rest = "/" + rest
+  return strings.HasPrefix(rest, "/webhooks") || strings.HasPrefix(rest, "/system-model-routes") || strings.HasPrefix(rest, "/mcp-servers") || strings.HasPrefix(rest, "/restart-resume-settings")
+}
+`,
+        "apps/teamhub/internal/app/voice_provider_keys.go": `package app
+func (a *App) checkVoiceKeyAdmin(ctx *gin.Context) bool { return pr.OrgRole == ent.RoleAdmin }
+func (a *App) saveVoiceProviderKey(ctx *gin.Context) { if !a.checkVoiceKeyAdmin(ctx) { return } }
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(dir, {
+          teamhub_auth_rbac_legacy_gaps: [],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, []);
       },
     );
   });
