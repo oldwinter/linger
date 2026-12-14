@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // IPResolver resolves hostnames to IP addresses for IMDS SSRF validation.
@@ -38,13 +39,6 @@ var (
 	linkLocalPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("fe80::/10"),
-	}
-	alwaysBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("224.0.0.0/4"),
-		netip.MustParsePrefix("ff00::/8"),
-		netip.MustParsePrefix("255.255.255.255/32"),
 	}
 )
 
@@ -110,12 +104,20 @@ func ValidateNodeURL(rawURL string) (*url.URL, error) {
 		}
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
-	if imdsHostnames[lowerHost] {
+	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, &PoolError{
 			Code:       ErrCodeSSRFBlocked,
 			Message:    fmt.Sprintf("cloud metadata host %q is blocked", host),
 			HTTPStatus: http.StatusForbidden,
 			Err:        fmt.Errorf("%w: %w", ErrSSRFBlocked, ErrIMDSBlocked),
+		}
+	}
+	if netaddr.IsNonCanonicalNumericHost(host) {
+		return nil, &PoolError{
+			Code:       ErrCodeSSRFBlocked,
+			Message:    fmt.Sprintf("non-canonical numeric host %q is blocked", host),
+			HTTPStatus: http.StatusForbidden,
+			Err:        ErrSSRFBlocked,
 		}
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
@@ -188,14 +190,12 @@ func ValidateNodeIP(addr netip.Addr) error {
 			}
 		}
 	}
-	for _, prefix := range alwaysBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return &PoolError{
-				Code:       ErrCodeSSRFBlocked,
-				Message:    fmt.Sprintf("address %s is blocked", addr),
-				HTTPStatus: http.StatusForbidden,
-				Err:        ErrSSRFBlocked,
-			}
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
+		return &PoolError{
+			Code:       ErrCodeSSRFBlocked,
+			Message:    fmt.Sprintf("address %s is blocked", addr),
+			HTTPStatus: http.StatusForbidden,
+			Err:        ErrSSRFBlocked,
 		}
 	}
 	return nil
@@ -218,8 +218,11 @@ func (d *nodeSSRFDialer) dialPoolNode(ctx context.Context, network, addr string)
 		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if imdsHostnames[lowerHost] {
+	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
+	}
+	if netaddr.IsNonCanonicalNumericHost(host) {
+		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 
 	var candidates []netip.Addr

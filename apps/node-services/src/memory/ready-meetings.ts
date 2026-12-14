@@ -36,6 +36,7 @@ export async function queryReadyMeetings(
         SELECT 1 FROM memory_source.hidden_meetings hidden
         WHERE hidden.tenant_id = finalized_meetings.tenant_id
           AND hidden.capture_session_id = finalized_meetings.id
+          AND (hidden.owner_actor_id IS NULL OR hidden.owner_actor_id = ${ownerActorId})
       )
     ORDER BY started_at DESC, id
   `;

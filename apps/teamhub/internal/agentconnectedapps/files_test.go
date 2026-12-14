@@ -75,3 +75,22 @@ func TestValidateFileUploadTargetURLBlocksSSRF(t *testing.T) {
 		t.Fatalf("valid public HTTPS upload URL rejected: %v", err)
 	}
 }
+
+func TestFileTransferClientEnforcesDialTimeSSRFGuard(t *testing.T) {
+	if fileTransferClient.Transport == nil {
+		t.Fatal("fileTransferClient.Transport must use netaddr SSRF-guarded transport, not default nil")
+	}
+	hitLoopback := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitLoopback = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	if err := transferFile(t.Context(), fileTransferClient, server.URL+"/upload", "text/plain", []byte("synthetic-staged-bytes")); err == nil {
+		t.Fatal("expected fileTransferClient to block loopback upload at dial time")
+	}
+	if hitLoopback {
+		t.Fatal("fileTransferClient unexpectedly connected to loopback server")
+	}
+}

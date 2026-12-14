@@ -1018,3 +1018,41 @@ func TestSSRFBlocksZonedIPv6InInferencePool(t *testing.T) {
 		t.Fatalf("newSafeNodeHTTPClient zoned IPv6 err=%v, want ErrSSRFBlocked", err)
 	}
 }
+
+func TestSSRFIPv6SpecialPrefixParityInInferencePool(t *testing.T) {
+	t.Parallel()
+
+	vectors := []struct {
+		name   string
+		rawURL string
+		addr   string
+	}{
+		{"nat64_well_known_imds", "http://[64:ff9b::169.254.169.254]/v1/models", "64:ff9b::169.254.169.254"},
+		{"nat64_local_use_imds", "http://[64:ff9b:1::a9fe:a9fe]/v1/models", "64:ff9b:1::a9fe:a9fe"},
+		{"6to4_imds", "http://[2002:a9fe:a9fe::1]/v1/models", "2002:a9fe:a9fe::1"},
+		{"site_local", "http://[fec0::1]/v1/models", "fec0::1"},
+		{"teredo", "http://[2001::1]/v1/models", "2001::1"},
+		{"zoned_nat64", "http://[64:ff9b::7f00:1%25en0]/v1/models", "64:ff9b::7f00:1%en0"},
+	}
+	for _, tc := range vectors {
+		if _, err := ValidateNodeURL(tc.rawURL); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateNodeURL(%s) = %v, want ErrSSRFBlocked", tc.name, err)
+		}
+		if err := ValidateNodeIP(netip.MustParseAddr(tc.addr)); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateNodeIP(%s) = %v, want ErrSSRFBlocked", tc.name, err)
+		}
+	}
+
+	// Ordinary RFC1918, ULA, and loopback LAN pool nodes remain permitted.
+	for _, lanURL := range []string{
+		"http://192.168.1.50:8000/v1",
+		"http://10.0.0.12:11434/v1",
+		"http://[fd12:3456:789a::1]:8000/v1",
+		"http://127.0.0.1:11434/v1",
+		"http://[::1]:11434/v1",
+	} {
+		if _, err := ValidateNodeURL(lanURL); err != nil {
+			t.Errorf("ValidateNodeURL(%q) unexpectedly blocked LAN node: %v", lanURL, err)
+		}
+	}
+}

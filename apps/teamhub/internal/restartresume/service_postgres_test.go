@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/url"
@@ -486,7 +487,7 @@ func TestManualQuitHintSuppressionAndManualResumeIdempotency(t *testing.T) {
 	f.seedMetaRun("local-run-mq", "msg-mq", "running", "foreground", "default", nil, started, started, started, "epoch-q1")
 
 	// Desktop reports structured manual_quit hint before shutdown.
-	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.computerID, restartresume.ShutdownHintManualQuit); err != nil {
+	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, f.computerID, restartresume.ShutdownHintManualQuit); err != nil {
 		t.Fatalf("RecordShutdownHint: %v", err)
 	}
 
@@ -825,5 +826,171 @@ func TestDocumentRunAutoResumeUnclaimableExclusionAnd24hExpiry(t *testing.T) {
 	}
 	if expRow.RecoveryState != restartresume.StateExpired || expRow.SuppressionReason.String != restartresume.SuppressionExpired {
 		t.Fatalf("expected >24h stale CTA to transition to expired, got %+v", expRow)
+	}
+}
+
+func TestShutdownHintOwnershipAndNoWildcardSabotage(t *testing.T) {
+	f := newFixture(t, -1, -1)
+	ctx := t.Context()
+
+	// Seed a second human (attacker) and a second victim computer.
+	attackerAcct := "acct_rr_attacker"
+	attackerActor := "actor_human_attacker"
+	victimComp2 := "comp_rr_2"
+	f.mustExec(`INSERT INTO accounts (id, email, password_hash) VALUES ($1, $2, 'hash')`, attackerAcct, attackerAcct+"@example.test")
+	f.mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name, account_id) VALUES ($1, $2, 'human', 'Attacker', $3)`, attackerActor, f.tenantID, attackerAcct)
+	f.mustExec(`INSERT INTO local_computers (computer_id, display_name, status, owner_tenant_id, owner_actor_id, last_seen_at) VALUES ($1, 'Victim Mac 2', 'online', $2, $3, clock_timestamp())`, victimComp2, f.tenantID, f.humanActorID)
+
+	// 1. Empty computer_id must be rejected with ErrInvalid.
+	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, "", restartresume.ShutdownHintManualQuit); !errors.Is(err, restartresume.ErrInvalid) {
+		t.Fatalf("empty computer_id err = %v, want ErrInvalid", err)
+	}
+	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, "comp\x00bad", restartresume.ShutdownHintManualQuit); !errors.Is(err, restartresume.ErrInvalid) {
+		t.Fatalf("NUL computer_id err = %v, want ErrInvalid", err)
+	}
+
+	// 2. Attacker cannot record a shutdown hint targeting Victim's computer.
+	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, attackerActor, f.computerID, restartresume.ShutdownHintManualQuit); !errors.Is(err, restartresume.ErrNotFound) {
+		t.Fatalf("cross-user RecordShutdownHint err = %v, want ErrNotFound", err)
+	}
+
+	// 3. Even if a legacy blank-computer_id hint exists in DB, it must NEVER act as a wildcard.
+	f.mustExec(`INSERT INTO restart_resume_shutdown_hints (id, tenant_id, computer_id, cause, reported_at, expires_at) VALUES ('rshint-legacy-blank', $1, '', 'manual_quit', clock_timestamp(), clock_timestamp() + interval '24 hours')`, f.tenantID)
+	f.mustExec(`INSERT INTO agent_service_epochs (epoch) VALUES ('epoch-wc1')`)
+	started := f.now.Add(-1 * time.Minute)
+	f.seedMetaRun("local-run-wc", "msg-wc", "running", "foreground", "default", nil, started, started, started, "epoch-wc1")
+	if _, err := f.runtimeState.StartEpoch(ctx, "epoch-wc2"); err != nil {
+		t.Fatalf("StartEpoch: %v", err)
+	}
+	queries := store.New(f.pool)
+	rec, err := queries.GetRestartRecoveryBySourceRunID(ctx, "local-run-wc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.InterruptedCause == restartresume.CauseManualQuit || rec.RecoveryState == restartresume.StateSuppressedManualQuit {
+		t.Fatalf("blank computer_id hint acted as wildcard: state=%s cause=%s", rec.RecoveryState, rec.InterruptedCause)
+	}
+}
+
+func TestManualResumeEnforcesAllSixSafetyInvariantsAndRejectsControlChars(t *testing.T) {
+	f := newFixture(t, -1, -1)
+	ctx := t.Context()
+
+	// 0. NUL / control chars in request_id return ErrInvalid instead of PG 22021.
+	tRecent := f.now.Add(-2 * time.Minute)
+	f.seedMetaRun("run-nul-check", "msg-nul-check", "failed", "foreground", "default", nil, tRecent, tRecent, tRecent, "")
+	if _, err := f.svc.ManualResumeRun(ctx, f.tenantID, f.roomID, "run-nul-check", "req\x00evil"); !errors.Is(err, restartresume.ErrInvalid) {
+		t.Fatalf("NUL request_id err = %v, want ErrInvalid", err)
+	}
+
+	assertNotResumable := func(name, roomID, runID string) {
+		t.Helper()
+		res, err := f.svc.ManualResumeRun(ctx, f.tenantID, roomID, runID, "req-"+name)
+		if err != nil {
+			t.Fatalf("%s: ManualResumeRun unexpected err = %v", name, err)
+		}
+		if res.Status != "not_resumable" || res.ResumedRunID != "" {
+			t.Fatalf("%s: ManualResumeRun = %+v, want status=not_resumable with empty resumed_run_id", name, res)
+		}
+	}
+
+	// 1. Already replied run must not be manually resumed.
+	repKey, repRoom, repAgent, _ := f.addSecondaryMetaContext("replied", "codex", "gpt-5.3-codex")
+	f.seedRunInContext(repKey, repRoom, "run-replied", "msg-replied-in", "foreground", false, tRecent, tRecent)
+	f.mustExec(`INSERT INTO messages (id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES ('msg-replied-out', $1, $2, $3, 'Done!', '[{"type":"text","content":"Done!"}]'::jsonb, 'conversation', 'run-replied', $4)`,
+		f.tenantID, repRoom, repAgent, tRecent.Add(5*time.Second))
+	assertNotResumable("already_replied", repRoom, "run-replied")
+
+	// 2. Open non-native pending decision card must block manual resume.
+	decKey, decRoom, decAgent, _ := f.addSecondaryMetaContext("opendec", "codex", "gpt-5.3-codex")
+	f.seedRunInContext(decKey, decRoom, "run-open-dec", "msg-open-dec-in", "foreground", false, tRecent, tRecent)
+	f.mustExec(`INSERT INTO messages (id, tenant_id, room_id, author_actor_id, body, segments, message_kind) VALUES ('msg-open-dec-card', $1, $2, $3, 'Approve action', '[{"type":"text","content":"Approve action"}]'::jsonb, 'conversation')`,
+		f.tenantID, decRoom, decAgent)
+	f.mustExec(`INSERT INTO message_cards (message_id, tenant_id, room_id, decision_owner_actor_id, card_type, intent) VALUES ('msg-open-dec-card', $1, $2, $3, 'personal_notice', 'decision_requested')`,
+		f.tenantID, decRoom, f.humanActorID)
+	f.mustExec(`INSERT INTO decisions (id, tenant_id, room_id, message_id, kind, requested_by_actor_id, decider_actor_id, status, request, view) VALUES ('dec-manual-open', $1, $2, 'msg-open-dec-card', 'connector_write', $3, $4, 'pending', '{}'::jsonb, '{}'::jsonb)`,
+		f.tenantID, decRoom, decAgent, f.humanActorID)
+	assertNotResumable("open_non_native_decision", decRoom, "run-open-dec")
+
+	// 3. Superseded by newer run must block manual resume.
+	supKey, supRoom, _, _ := f.addSecondaryMetaContext("superseded", "codex", "gpt-5.3-codex")
+	tOlder := f.now.Add(-5 * time.Minute)
+	f.seedRunInContext(supKey, supRoom, "run-sup-old", "msg-sup-old", "foreground", false, tOlder, tOlder)
+	f.mustExec(`INSERT INTO agent_local_runs (run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id, visibility_kind, context_kind, context_id, policy_mode) VALUES ('run-sup-new', $1, 'succeeded', '{"type":"succeeded"}'::jsonb, $2, $2, $2, $2, 1, $3, 'foreground', 'room', $3, 'default')`,
+		supKey, tRecent, supRoom)
+	assertNotResumable("superseded_by_newer_run", supRoom, "run-sup-old")
+
+	// 4. Non-eligible background visibilities must block manual resume.
+	for _, vis := range []string{"background_routine", "background_proactive", "background_check"} {
+		bgKey, bgRoom, _, _ := f.addSecondaryMetaContext("bg_"+vis, "codex", "gpt-5.3-codex")
+		f.seedRunInContext(bgKey, bgRoom, "run-"+vis, "msg-"+vis, vis, false, tRecent, tRecent)
+		assertNotResumable(vis, bgRoom, "run-"+vis)
+	}
+
+	// 5. alter_ego Task execution context must block manual resume.
+	aeKey := "alter_ego:" + f.agentManagementID + ":task_rr_1"
+	f.mustExec(`INSERT INTO agent_execution_contexts (context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES ($1, $2, $3, $4, 'alter_ego', 'active', $5, 'ep_agent_1', 'collaboration')`,
+		aeKey, f.tenantID, f.agentActorID, f.agentManagementID, f.roomID)
+	f.seedRunInContext(aeKey, f.roomID, "run-alter-ego", "msg-alter-ego", "foreground", false, tRecent, tRecent)
+	assertNotResumable("alter_ego_context", f.roomID, "run-alter-ego")
+
+	// 6. Expired (>24h ManualCTARetention, e.g. 30 days old) run must block manual resume.
+	expKey, expRoom, _, _ := f.addSecondaryMetaContext("expired30d", "codex", "gpt-5.3-codex")
+	t30d := f.now.Add(-30 * 24 * time.Hour)
+	f.seedRunInContext(expKey, expRoom, "run-30d-old", "msg-30d-old", "foreground", false, t30d, t30d)
+	assertNotResumable("expired_30d", expRoom, "run-30d-old")
+}
+
+func TestMultiHopProjectionCauseAndMaxAttemptsFloor(t *testing.T) {
+	f := newFixture(t, -1, -1)
+	ctx := t.Context()
+
+	t1 := f.now.Add(-5 * time.Minute)
+	t2 := f.now.Add(-2 * time.Minute)
+
+	// R1 failed with manual_quit and was auto-resumed at attempt 2 as R2.
+	f.seedMetaRun("run-hop-1", "msg-hop-1", "failed", "foreground", "default", nil, t1, t1, t1, "")
+	f.mustExec(`INSERT INTO agent_local_runs (run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id, visibility_kind, context_kind, context_id, policy_mode) VALUES ('run-hop-2', $1, 'failed', '{"type":"failed","error":"update_install"}'::jsonb, $2, $2, $2, $2, 1, $3, 'foreground', 'room', $3, 'default')`,
+		f.contextKey, t2, f.roomID)
+	// Lower tenant max_auto_attempts to 1 after attempt 2 already happened.
+	f.mustExec(`INSERT INTO restart_resume_settings (tenant_id, enabled, staleness_window_minutes, max_auto_attempts, max_concurrent_resumes, resume_after_manual_quit) VALUES ($1, false, 20, 1, 2, false)`, f.tenantID)
+
+	// Record R1 -> R2 (attempt 2, origin auto_restart, cause manual_quit)
+	// and R2's own failure (cause update_install, suppressed_disabled).
+	f.mustExec(`INSERT INTO agent_run_restart_recoveries (source_run_id, root_run_id, context_key, tenant_id, status_room_id, interrupted_cause, last_activity_at, attempt_number, recovery_state, resumed_run_id, recovery_origin) VALUES ('run-hop-1', 'run-hop-1', $1, $2, $3, 'manual_quit', $4, 2, 'resumed', 'run-hop-2', 'auto_restart')`,
+		f.contextKey, f.tenantID, f.roomID, t1)
+	f.mustExec(`INSERT INTO agent_run_restart_recoveries (source_run_id, root_run_id, context_key, tenant_id, status_room_id, interrupted_cause, last_activity_at, attempt_number, recovery_state, suppression_reason) VALUES ('run-hop-2', 'run-hop-1', $1, $2, $3, 'update_install', $4, 2, 'suppressed_disabled', 'disabled')`,
+		f.contextKey, f.tenantID, f.roomID, t2)
+
+	queries := store.New(f.pool)
+
+	listRows, err := queries.ListRestartRecoveryProjectionsByRunIDs(ctx, []string{"run-hop-2"})
+	if err != nil || len(listRows) != 1 {
+		t.Fatalf("ListRestartRecoveryProjectionsByRunIDs: rows=%v err=%v", listRows, err)
+	}
+	if listRows[0].RecoveryInterruptedCause != restartresume.CauseUpdateInstall {
+		t.Fatalf("list projection leaked ancestor cause: got %q, want %q", listRows[0].RecoveryInterruptedCause, restartresume.CauseUpdateInstall)
+	}
+	if listRows[0].RecoveryAttemptNumber != 2 || listRows[0].RecoveryMaxAttempts != 2 {
+		t.Fatalf("list projection emitted attempt/max = %d/%d, want 2/2", listRows[0].RecoveryAttemptNumber, listRows[0].RecoveryMaxAttempts)
+	}
+
+	singleRow, err := queries.GetRestartRecoveryProjectionForRun(ctx, "run-hop-2")
+	if err != nil {
+		t.Fatalf("GetRestartRecoveryProjectionForRun: %v", err)
+	}
+	if singleRow.RecoveryInterruptedCause != restartresume.CauseUpdateInstall {
+		t.Fatalf("single projection leaked ancestor cause: got %q, want %q", singleRow.RecoveryInterruptedCause, restartresume.CauseUpdateInstall)
+	}
+	if singleRow.RecoveryAttemptNumber != 2 || singleRow.RecoveryMaxAttempts != 2 {
+		t.Fatalf("single projection emitted attempt/max = %d/%d, want 2/2", singleRow.RecoveryAttemptNumber, singleRow.RecoveryMaxAttempts)
+	}
+
+	resumedRow, err := queries.GetRestartRecoveryByResumedRunID(ctx, "run-hop-2")
+	if err != nil {
+		t.Fatalf("GetRestartRecoveryByResumedRunID: %v", err)
+	}
+	if resumedRow.MaxAutoAttempts < resumedRow.AttemptNumber {
+		t.Fatalf("GetRestartRecoveryByResumedRunID emitted attempt=%d > max=%d", resumedRow.AttemptNumber, resumedRow.MaxAutoAttempts)
 	}
 }

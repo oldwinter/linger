@@ -1,3 +1,24 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import type { LookupFunction } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { isAirgapEnvEnabled } from "@linger/service-kit/airgap";
+import {
+  airgapStatePathForHome,
+  readAirgapStateFileSync,
+} from "@linger/service-kit/airgap-state";
+import {
+  isCanonicalIpLiteral,
+  isPublicIpAddress,
+  normalizeHost,
+  validatePublicHostSyntax,
+} from "@linger/service-kit/netaddr";
+import {
+  generateFenceNonce,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 import rehypeParse from "rehype-parse";
 import rehypeRemark from "rehype-remark";
 import remarkGfm from "remark-gfm";
@@ -14,6 +35,22 @@ const maxURLBytes = 2048;
 // the page is reported truncated.
 const maxPageBytes = 5 * 1024 * 1024;
 const fetchTimeoutMs = 30000;
+const maxRedirectHops = 5;
+
+const extraBlockedMetadataHosts = new Set([
+  "metadata",
+  "instance-data",
+  "metadata.tencentyun.com",
+]);
+
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
+export interface DirectOpenContext extends Pick<
+  CommandExecutionContext,
+  "fetch" | "env"
+> {
+  readonly lookup?: (hostname: string) => Promise<readonly string[]>;
+}
 
 export interface WebPage {
   url: string;
@@ -74,40 +111,337 @@ const droppedRoles = new Set([
 const unreadable = (message: string) =>
   new CliError("page_unreadable", message);
 
-/** True for an absolute http or https URL within the contract's bound. */
-export function webURL(value: string): boolean {
-  if (!value || Buffer.byteLength(value) > maxURLBytes) return false;
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
+const blockedTargetMessage =
+  "This URL is blocked by outbound network policy (private, loopback, metadata, reserved, or credentialed targets are not allowed).";
+
+function isSafePublicWebHost(host: string): boolean {
+  if (validatePublicHostSyntax(host) !== undefined) return false;
+  const normalized = normalizeHost(host);
+  if (
+    !normalized ||
+    extraBlockedMetadataHosts.has(normalized) ||
+    normalized.endsWith(".localdomain")
+  ) {
     return false;
   }
+  return true;
 }
 
 /**
- * Opens a page from this computer, so it reaches what the user's own browser
- * reaches, and converts HTML to Markdown cut at the same length TeamHub uses.
+ * True for an absolute public http or https URL within the contract's bound,
+ * without embedded credentials, control characters, loopback/private/LAN/IMDS
+ * hosts, reserved IPv6 tunneling/NAT64/site-local/zoned addresses, or
+ * non-canonical numeric IP literals.
  */
-export async function openDirect(
-  url: string,
-  context: Pick<CommandExecutionContext, "fetch">,
-): Promise<WebPage> {
-  let response: Response;
+export function webURL(value: string): boolean {
+  if (!value || Buffer.byteLength(value) > maxURLBytes) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  const schemeSep = value.indexOf("://");
+  if (schemeSep < 0) return false;
+  const afterScheme = value.slice(schemeSep + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/u);
+  const rawAuthority =
+    authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (
+    !rawAuthority ||
+    rawAuthority.includes("\\") ||
+    rawAuthority.includes("@")
+  ) {
+    return false;
+  }
+  let parsed: URL;
   try {
-    response = await (context.fetch ?? globalThis.fetch)(url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(fetchTimeoutMs),
-      headers: {
-        accept:
-          "text/html,application/xhtml+xml,text/plain;q=0.9,text/markdown;q=0.9,*/*;q=0.1",
-        "user-agent": "Mozilla/5.0 (compatible; teamhub-cli)",
-      },
-    });
+    parsed = new URL(value);
   } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username !== "" || parsed.password !== "") return false;
+
+  let rawHost = rawAuthority;
+  if (rawHost.startsWith("[")) {
+    const closeBracket = rawHost.indexOf("]");
+    if (closeBracket < 0) return false;
+    rawHost = rawHost.slice(0, closeBracket + 1);
+  } else {
+    const colon = rawHost.indexOf(":");
+    if (colon >= 0) rawHost = rawHost.slice(0, colon);
+  }
+  return isSafePublicWebHost(rawHost) && isSafePublicWebHost(parsed.hostname);
+}
+
+function isDirectFetchAirgapBlocked(
+  env: NodeJS.ProcessEnv | undefined,
+): boolean {
+  const effectiveEnv = env ?? process.env;
+  if (isAirgapEnvEnabled(effectiveEnv)) {
+    return true;
+  }
+  const lingerHome = effectiveEnv.LINGER_HOME?.trim();
+  const homeDir =
+    lingerHome ||
+    (env === undefined
+      ? path.join(os.homedir(), ".linger")
+      : effectiveEnv.HOME?.trim()
+        ? path.join(effectiveEnv.HOME.trim(), ".linger")
+        : undefined);
+  const statePath = airgapStatePathForHome(homeDir);
+  if (!statePath) return false;
+  return readAirgapStateFileSync(statePath)?.enabled === true;
+}
+
+async function resolvePublicHostIPs(
+  hostname: string,
+  lookupOverride?: (host: string) => Promise<readonly string[]>,
+): Promise<readonly string[]> {
+  if (!isSafePublicWebHost(hostname)) {
+    throw unreadable(blockedTargetMessage);
+  }
+  const normalized = normalizeHost(hostname);
+  if (isCanonicalIpLiteral(normalized)) {
+    if (!isPublicIpAddress(normalized)) {
+      throw unreadable(blockedTargetMessage);
+    }
+    return [normalized];
+  }
+  let addresses: readonly string[];
+  try {
+    if (lookupOverride) {
+      addresses = await lookupOverride(normalized);
+    } else {
+      const records = await dnsLookup(normalized, {
+        all: true,
+        verbatim: true,
+      });
+      addresses = records.map((record) => record.address);
+    }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
     throw unreadable(
       "The page could not be reached from this computer. Check the URL, or try a provider backend with --backend (teamhub web list shows the ready ones).",
     );
+  }
+  if (addresses.length === 0) {
+    throw unreadable(blockedTargetMessage);
+  }
+  const ipv4: string[] = [];
+  const ipv6: string[] = [];
+  for (const rawAddr of addresses) {
+    if (!isPublicIpAddress(rawAddr)) {
+      throw unreadable(blockedTargetMessage);
+    }
+    const clean = normalizeHost(rawAddr);
+    if (clean.includes(":")) ipv6.push(clean);
+    else ipv4.push(clean);
+  }
+  return [...ipv4, ...ipv6];
+}
+
+function safeNodeFetch(
+  targetURL: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  lookupOverride?: (host: string) => Promise<readonly string[]>,
+): Promise<Response> {
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    const parsed = new URL(targetURL);
+    const transport = parsed.protocol === "https:" ? https : http;
+    const safeLookup: LookupFunction = (hostname, options, callback) => {
+      void (async () => {
+        try {
+          const addresses = await resolvePublicHostIPs(
+            hostname,
+            lookupOverride,
+          );
+          if (options && typeof options === "object" && options.all) {
+            callback(
+              null,
+              addresses.map((address) => ({
+                address,
+                family: address.includes(":") ? 6 : 4,
+              })),
+            );
+          } else {
+            const first = addresses[0]!;
+            callback(null, first, first.includes(":") ? 6 : 4);
+          }
+        } catch (error) {
+          callback(
+            error instanceof Error ? error : new Error(String(error)),
+            "",
+            0,
+          );
+        }
+      })();
+    };
+
+    const req = transport.request(
+      parsed,
+      {
+        method: "GET",
+        headers,
+        agent: false,
+        lookup: safeLookup,
+        signal,
+      },
+      (res) => {
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(key, item);
+          } else {
+            responseHeaders.set(key, value);
+          }
+        }
+        const status = res.statusCode ?? 500;
+        const body =
+          status === 204 || status === 304 || redirectStatuses.has(status)
+            ? null
+            : new ReadableStream<Uint8Array>({
+                start(controller) {
+                  res.on("data", (chunk: Buffer | Uint8Array) => {
+                    controller.enqueue(
+                      chunk instanceof Uint8Array
+                        ? chunk
+                        : new Uint8Array(chunk),
+                    );
+                  });
+                  res.on("end", () => controller.close());
+                  res.on("error", (err) => controller.error(err));
+                },
+                cancel() {
+                  res.destroy();
+                },
+              });
+        if (body === null) {
+          res.resume();
+        }
+        resolveResponse(
+          new Response(body, {
+            status,
+            headers: responseHeaders,
+          }),
+        );
+      },
+    );
+    req.on("error", (error) => {
+      rejectResponse(error);
+    });
+    req.end();
+  });
+}
+
+function fenceDirectWebPage(page: WebPage): WebPage {
+  const nonce = generateFenceNonce();
+  return {
+    ...page,
+    ...(page.title
+      ? {
+          title: wrapUntrustedData(page.title, {
+            nonce,
+            source: "web_open",
+          }),
+        }
+      : {}),
+    markdown: wrapUntrustedData(page.markdown, {
+      nonce,
+      source: "web_open",
+    }),
+  };
+}
+
+/**
+ * Opens a public page from this computer with SSRF, DNS-rebinding, redirect,
+ * Air-Gapped Mode, and prompt-injection fencing guards, and converts HTML to
+ * Markdown cut at the same length TeamHub uses.
+ */
+export async function openDirect(
+  url: string,
+  context: DirectOpenContext,
+): Promise<WebPage> {
+  if (isDirectFetchAirgapBlocked(context.env)) {
+    throw new CliError(
+      "forbidden",
+      "Direct web page opening is blocked while Air-Gapped Mode is enabled.",
+    );
+  }
+  const requestHeaders = {
+    accept:
+      "text/html,application/xhtml+xml,text/plain;q=0.9,text/markdown;q=0.9,*/*;q=0.1",
+    "user-agent": "Mozilla/5.0 (compatible; teamhub-cli)",
+  };
+  const customFetch =
+    context.fetch && context.fetch !== globalThis.fetch
+      ? context.fetch
+      : undefined;
+
+  let currentURL = url;
+  let response: Response | undefined;
+  for (let hop = 0; hop <= maxRedirectHops; hop += 1) {
+    if (!webURL(currentURL)) {
+      throw unreadable(blockedTargetMessage);
+    }
+    if (customFetch && context.lookup) {
+      await resolvePublicHostIPs(new URL(currentURL).hostname, context.lookup);
+    }
+    try {
+      response = customFetch
+        ? await customFetch(currentURL, {
+            redirect: "manual",
+            signal: AbortSignal.timeout(fetchTimeoutMs),
+            headers: requestHeaders,
+          })
+        : await safeNodeFetch(
+            currentURL,
+            requestHeaders,
+            AbortSignal.timeout(fetchTimeoutMs),
+            context.lookup,
+          );
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      throw unreadable(
+        "The page could not be reached from this computer. Check the URL, or try a provider backend with --backend (teamhub web list shows the ready ones).",
+      );
+    }
+    if (redirectStatuses.has(response.status)) {
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get("location")?.trim();
+      if (!location) {
+        throw unreadable(
+          `The site answered HTTP ${response.status} without a redirect target.`,
+        );
+      }
+      if (hop >= maxRedirectHops) {
+        throw unreadable(
+          "The page redirected too many times. Check the URL, or try a provider backend with --backend.",
+        );
+      }
+      let nextURL: string;
+      try {
+        nextURL = new URL(location, currentURL).href;
+      } catch {
+        throw unreadable(blockedTargetMessage);
+      }
+      if (!webURL(nextURL)) {
+        throw unreadable(blockedTargetMessage);
+      }
+      currentURL = nextURL;
+      continue;
+    }
+    break;
+  }
+  if (!response) {
+    throw unreadable(
+      "The page could not be reached from this computer. Check the URL, or try a provider backend with --backend (teamhub web list shows the ready ones).",
+    );
+  }
+  if (response.url && !webURL(response.url)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw unreadable(blockedTargetMessage);
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
@@ -134,7 +468,8 @@ export async function openDirect(
   }
   const { bytes, cut } = await readPage(response);
   const text = decode(bytes, contentType, html || mediaType === "");
-  const finalURL = webURL(response.url) ? response.url : url;
+  const finalURL =
+    response.url && webURL(response.url) ? response.url : currentURL;
   const page =
     html || (mediaType === "" && /^\s*<(?:!doctype|html)/iu.test(text))
       ? await htmlToMarkdown(text, finalURL)
@@ -144,7 +479,7 @@ export async function openDirect(
       "The page has no readable text; it may need JavaScript. Try a provider backend with --backend.",
     );
   const characters = Array.from(page.markdown);
-  return {
+  return fenceDirectWebPage({
     url: finalURL,
     ...(page.title ? { title: page.title } : {}),
     markdown:
@@ -152,7 +487,7 @@ export async function openDirect(
         ? characters.slice(0, maxMarkdownCharacters).join("")
         : page.markdown,
     truncated: cut || characters.length > maxMarkdownCharacters,
-  };
+  });
 }
 
 async function readPage(

@@ -136,6 +136,9 @@ describe("Meetings virtual browser", () => {
     expect(sql).toContain(
       "memory_source.human_can_read_document(?, tenant_id, transcript_document_id)",
     );
+    expect(sql).toContain(
+      "AND (hidden.owner_actor_id IS NULL OR hidden.owner_actor_id = ?)",
+    );
   });
   it("maps committed summary across midnight without copying or changing the Session", async () => {
     await publishSummary();

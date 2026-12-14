@@ -520,7 +520,11 @@ func (s *Service) ManualResumeRun(ctx context.Context, tenantID, roomID, sourceR
 	trimmedReq := strings.TrimSpace(requestID)
 	trimmedRoom := strings.TrimSpace(roomID)
 	trimmedTenant := strings.TrimSpace(tenantID)
-	if s == nil || s.pool == nil || trimmedRun == "" || trimmedReq == "" || len(trimmedReq) > 256 || trimmedRoom == "" || trimmedTenant == "" {
+	if s == nil || s.pool == nil ||
+		!isValidIdentifierToken(sourceRunID, 256) ||
+		!isValidIdentifierToken(requestID, 256) ||
+		trimmedRoom == "" ||
+		trimmedTenant == "" {
 		return ManualResumeResult{}, ErrInvalid
 	}
 
@@ -591,13 +595,58 @@ func (s *Service) ManualResumeRun(ctx context.Context, tenantID, roomID, sourceR
 	cause, recoverable := ClassifyTerminalInterrupt(snap.Terminal, snap.StartedAt.Valid)
 	if !recoverable ||
 		snap.Status != "failed" ||
+		(snap.ExecContextKind != "meta" && snap.ExecContextKind != "document") ||
 		snap.TerminatedAt.Valid ||
 		snap.TaskArchiveSuspended ||
 		snap.RegistrationStatus != "active" ||
 		(snap.ExecContextKind == "meta" && !snap.RoomAuthorized) ||
 		(snap.ExecContextKind == "document" && !snap.DocumentRunClaimable) ||
 		!snap.HasInitialInputs ||
-		snap.HasCanceledRoomMessages {
+		snap.SupersededByNewerRun ||
+		snap.HasCanceledRoomMessages ||
+		snap.HasOpenNonNativeDecision ||
+		!isEligibleVisibility(snap.ExecContextKind, snap.ResolvedVisibilityKind, snap.ServesChat) {
+		return ManualResumeResult{
+			SourceRunID:  trimmedRun,
+			Status:       "not_resumable",
+			AgentActorID: snap.AgentActorID,
+		}, nil
+	}
+
+	replied, err := lookupReplyDelivered(ctx, queries, snap.ContextKey, snap.RunID)
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	if replied {
+		return ManualResumeResult{
+			SourceRunID:  trimmedRun,
+			Status:       "not_resumable",
+			AgentActorID: snap.AgentActorID,
+		}, nil
+	}
+
+	lastActivity := ComputeLastActivityAt(
+		optionalTimePtr(snap.FinishedAt),
+		optionalTimePtr(snap.LastStatusEventCreatedAt),
+		nil,
+		optionalTimePtr(snap.StartedAt),
+		snap.CreatedAt.Time.UTC(),
+	)
+	effectiveCause := cause
+	if recErr == nil {
+		if existingRec.InterruptedCause != "" {
+			effectiveCause = existingRec.InterruptedCause
+		}
+		if existingRec.LastActivityAt.Valid {
+			lastActivity = existingRec.LastActivityAt.Time.UTC()
+		}
+	}
+	now, err := s.databaseNow(ctx, queries)
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	if (recErr == nil && existingRec.RecoveryState == StateExpired) ||
+		(!lastActivity.IsZero() && now.Sub(lastActivity.UTC()) > ManualCTARetention) {
 		return ManualResumeResult{
 			SourceRunID:  trimmedRun,
 			Status:       "not_resumable",
@@ -610,18 +659,6 @@ func (s *Service) ManualResumeRun(ctx context.Context, tenantID, roomID, sourceR
 		return ManualResumeResult{}, err
 	}
 
-	lastActivity := ComputeLastActivityAt(
-		optionalTimePtr(snap.FinishedAt),
-		optionalTimePtr(snap.LastStatusEventCreatedAt),
-		nil,
-		optionalTimePtr(snap.StartedAt),
-		snap.CreatedAt.Time.UTC(),
-	)
-	effectiveCause := cause
-	if recErr == nil && existingRec.InterruptedCause != "" {
-		effectiveCause = existingRec.InterruptedCause
-		lastActivity = existingRec.LastActivityAt.Time.UTC()
-	}
 	statusRoomID := snap.StatusRoomID
 	if !statusRoomID.Valid && snap.ExecContextKind == "meta" && snap.ExecRoomID.Valid {
 		statusRoomID = snap.ExecRoomID

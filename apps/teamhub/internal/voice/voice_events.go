@@ -107,11 +107,13 @@ func (s *Service) ReadVoiceEventPage(ctx context.Context, login store.GetActiveS
 	return page, nil
 }
 
-// HideMeeting removes a meeting from the Space's Meetings only. The Capture,
-// its Documents and what Memory already took in are kept. It reports whether
-// the meeting existed.
-func (s *Service) HideMeeting(ctx context.Context, tenantID, captureSessionID string) (bool, error) {
+// HideMeeting removes a meeting from the calling Human's own Meetings only. The
+// Capture, its Documents and what Memory already took in are kept. It reports
+// whether the meeting existed and was accessible to ownerActorID.
+func (s *Service) HideMeeting(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (bool, error) {
 	return s.queries.HideMeeting(ctx, store.HideMeetingParams{
-		CaptureSessionID: captureSessionID, TenantID: tenantID,
+		CaptureSessionID: captureSessionID,
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
 	})
 }

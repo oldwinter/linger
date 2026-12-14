@@ -460,6 +460,13 @@ JOIN public.room_members membership
 WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
   AND capture.status = 'finalized'
   AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+        AND hidden.capture_session_id = capture.id
+  )
   AND capture.created_at >= sqlc.arg(start_at)::timestamptz
   AND capture.created_at < sqlc.arg(end_at)::timestamptz
 ORDER BY capture.created_at DESC, capture.id DESC
@@ -501,6 +508,13 @@ FROM (
     WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
       AND capture.status = 'finalized'
       AND capture.hidden_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.hidden_meetings hidden
+          WHERE hidden.tenant_id = capture.tenant_id
+            AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+            AND hidden.capture_session_id = capture.id
+      )
       AND capture.created_at >= sqlc.arg(since_at)::timestamptz
 ) events
 GROUP BY activity_date

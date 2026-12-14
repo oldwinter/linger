@@ -19,6 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -111,6 +113,50 @@ func TestRestartResumeHandlersTenantIsolationAndUnavailable(t *testing.T) {
 	}
 }
 
+func TestRestartResumeEnterpriseRBACAndRequestIDValidation(t *testing.T) {
+	t.Parallel()
+
+	// Tenant admin mutation path matcher covers v1 restart-resume-settings
+	// without falsely classifying per-user shutdown-hint as admin-only.
+	if !isTenantAdminMutationPath("/v1/tenants/ten_ent/restart-resume-settings") {
+		t.Fatal("expected /v1/tenants/:id/restart-resume-settings to be a tenant admin mutation path")
+	}
+	if isTenantAdminMutationPath("/v1/tenants/ten_ent/restart-resume-shutdown-hint") {
+		t.Fatal("did not expect shutdown-hint to be classified as tenant admin mutation path")
+	}
+
+	// Defense-in-depth RBAC in updateRestartResumeSettings blocks enterprise member.
+	entApp := &App{cfg: config.Config{Enterprise: config.EnterpriseConfig{Mode: true}}}
+	c, rec := restartResumeTestCtx(http.MethodPut, "/v1/tenants/ten_ent/restart-resume-settings", []byte(`{"enabled":false}`), "ten_ent", "acct_m", "actor_m", gin.Params{{Key: "tenantId", Value: "ten_ent"}})
+	p := currentPrincipal(c)
+	p.OrgRole = ent.RoleMember
+	c.Set(principalKey, p)
+	entApp.updateRestartResumeSettings(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("enterprise member PUT restart-resume-settings status = %d, want 403 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Owner passes RBAC (proceeds to service availability check).
+	c, rec = restartResumeTestCtx(http.MethodPut, "/v1/tenants/ten_ent/restart-resume-settings", []byte(`{"enabled":false}`), "ten_ent", "acct_o", "actor_o", gin.Params{{Key: "tenantId", Value: "ten_ent"}})
+	p = currentPrincipal(c)
+	p.OrgRole = ent.RoleOwner
+	c.Set(principalKey, p)
+	entApp.updateRestartResumeSettings(c)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("enterprise owner PUT restart-resume-settings status = %d, want 503 (past RBAC)", rec.Code)
+	}
+
+	// validResumeRequestID rejects NUL bytes and control characters (preventing PG 22021 HTTP 500).
+	for _, bad := range []string{"", "   ", "req\x00evil", "\x00", "req\nid", "req\rid", "req\x7fid", strings.Repeat("a", 257)} {
+		if validResumeRequestID(bad) {
+			t.Errorf("validResumeRequestID(%q) = true, want false", bad)
+		}
+	}
+	if !validResumeRequestID("req-valid-123") {
+		t.Error("validResumeRequestID(valid) = false, want true")
+	}
+}
+
 func TestRestartResumeHandlersEndToEndPostgres(t *testing.T) {
 	pool := setupRestartResumeHandlerPool(t)
 	ctx := t.Context()
@@ -188,11 +234,35 @@ func TestRestartResumeHandlersEndToEndPostgres(t *testing.T) {
 		t.Fatalf("unexpected updated settings: %+v", updated)
 	}
 
-	// 3. POST shutdown hint records valid cause and rejects unknown cause.
-	c, rec = restartResumeTestCtx(http.MethodPost, "/v1/tenants/"+tenantID+"/restart-resume-shutdown-hint", []byte(`{"cause":"bogus"}`), tenantID, accountID, humanActorID, gin.Params{{Key: "tenantId", Value: tenantID}})
+	// 3. POST shutdown hint records valid cause and rejects unknown cause, blank computer_id, and cross-user computer_id.
+	c, rec = restartResumeTestCtx(http.MethodPost, "/v1/tenants/"+tenantID+"/restart-resume-shutdown-hint", []byte(`{"cause":"bogus","computer_id":"`+computerID+`"}`), tenantID, accountID, humanActorID, gin.Params{{Key: "tenantId", Value: tenantID}})
 	application.reportRestartResumeShutdownHint(c)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid shutdown hint = %d, want 400", rec.Code)
+	}
+
+	// Blank or missing computer_id wildcard must be rejected with 400.
+	for _, wildcardBody := range [][]byte{
+		[]byte(`{"cause":"manual_quit"}`),
+		[]byte(`{"cause":"manual_quit","computer_id":""}`),
+		[]byte(`{"cause":"manual_quit","computer_id":"   "}`),
+	} {
+		c, rec = restartResumeTestCtx(http.MethodPost, "/v1/tenants/"+tenantID+"/restart-resume-shutdown-hint", wildcardBody, tenantID, accountID, humanActorID, gin.Params{{Key: "tenantId", Value: tenantID}})
+		application.reportRestartResumeShutdownHint(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("blank computer_id shutdown hint (%s) = %d, want 400", string(wildcardBody), rec.Code)
+		}
+	}
+
+	// Another user in the same tenant cannot forge a shutdown hint targeting Victim's computer.
+	attackerAccount := "acct_http_attacker"
+	attackerActor := "actor_http_attacker"
+	mustExec(`INSERT INTO accounts (id, email, password_hash) VALUES ($1, $2, 'hash')`, attackerAccount, attackerAccount+"@example.test")
+	mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name, account_id) VALUES ($1, $2, 'human', 'Attacker', $3)`, attackerActor, tenantID, attackerAccount)
+	c, rec = restartResumeTestCtx(http.MethodPost, "/v1/tenants/"+tenantID+"/restart-resume-shutdown-hint", []byte(`{"cause":"manual_quit","computer_id":"`+computerID+`"}`), tenantID, attackerAccount, attackerActor, gin.Params{{Key: "tenantId", Value: tenantID}})
+	application.reportRestartResumeShutdownHint(c)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-user shutdown hint = %d, want 404 (%s)", rec.Code, rec.Body.String())
 	}
 
 	c, rec = restartResumeTestCtx(http.MethodPost, "/v1/tenants/"+tenantID+"/restart-resume-shutdown-hint", []byte(`{"cause":"manual_quit","computer_id":"`+computerID+`"}`), tenantID, accountID, humanActorID, gin.Params{{Key: "tenantId", Value: tenantID}})
@@ -219,11 +289,13 @@ func TestRestartResumeHandlersEndToEndPostgres(t *testing.T) {
 		contextKey, payload, "room:"+roomID, t0)
 	mustExec(`INSERT INTO agent_local_run_inputs (run_id, context_key, input_id, relation, ordinal) VALUES ('run-http-1', $1, 'inp-http-1', 'initial', 0)`, contextKey)
 
-	// Missing request_id returns 400.
-	c, rec = restartResumeTestCtx(http.MethodPost, "/v1/rooms/"+roomID+"/runs/run-http-1/resume", []byte(`{}`), tenantID, accountID, humanActorID, gin.Params{{Key: "roomId", Value: roomID}, {Key: "runId", Value: "run-http-1"}})
-	application.resumeRoomRun(c)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("missing request_id status = %d, want 400", rec.Code)
+	// Missing or NUL-byte request_id returns 400 (never Postgres 22021 HTTP 500).
+	for _, badReq := range [][]byte{[]byte(`{}`), []byte(`{"request_id":"req\u0000bad"}`)} {
+		c, rec = restartResumeTestCtx(http.MethodPost, "/v1/rooms/"+roomID+"/runs/run-http-1/resume", badReq, tenantID, accountID, humanActorID, gin.Params{{Key: "roomId", Value: roomID}, {Key: "runId", Value: "run-http-1"}})
+		application.resumeRoomRun(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad request_id (%s) status = %d, want 400 (%s)", string(badReq), rec.Code, rec.Body.String())
+		}
 	}
 
 	// Valid manual resume succeeds with status="resumed".

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // IPResolver resolves hostnames to IP addresses for SSRF validation.
@@ -64,31 +65,6 @@ var (
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("fe80::/10"),
 	}
-	alwaysBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("224.0.0.0/4"),
-		netip.MustParsePrefix("ff00::/8"),
-		netip.MustParsePrefix("255.255.255.255/32"),
-	}
-	privateLANPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("192.168.0.0/16"),
-		netip.MustParsePrefix("127.0.0.0/8"),
-		netip.MustParsePrefix("::1/128"),
-		netip.MustParsePrefix("fc00::/7"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-	}
-	nonPublicReservedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("2001:db8::/32"),
-	}
 )
 
 // ValidateEndpointURL validates that rawURL uses an allowed HTTP(S) scheme,
@@ -124,8 +100,11 @@ func ValidateEndpointURL(rawURL string, policy SSRFPolicy) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
-	if imdsHostnames[lowerHost] {
+	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
+	}
+	if netaddr.IsNonCanonicalNumericHost(host) {
+		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if err := ValidateIP(addr, policy); err != nil {
@@ -136,7 +115,8 @@ func ValidateEndpointURL(rawURL string, policy SSRFPolicy) (*url.URL, error) {
 }
 
 // ValidateIP checks whether addr is permitted by policy. Cloud IMDS endpoints,
-// link-local addresses, unspecified addresses, and multicast ranges are always
+// link-local addresses, unspecified addresses, multicast ranges, and special
+// translated/tunneled IPv6 ranges (NAT64, 6to4, Teredo, site-local) are always
 // blocked regardless of AllowPrivateLANIssuer.
 func ValidateIP(addr netip.Addr, policy SSRFPolicy) error {
 	if !addr.IsValid() {
@@ -167,22 +147,11 @@ func ValidateIP(addr netip.Addr, policy SSRFPolicy) error {
 			return fmt.Errorf("%w: %w: link-local address %s", ErrSSRFBlocked, ErrIMDSBlocked, addr)
 		}
 	}
-	for _, prefix := range alwaysBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return fmt.Errorf("%w: disallowed address %s", ErrSSRFBlocked, addr)
-		}
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
+		return fmt.Errorf("%w: disallowed address %s", ErrSSRFBlocked, addr)
 	}
-	if !policy.AllowPrivateLANIssuer {
-		for _, prefix := range privateLANPrefixes {
-			if prefix.Contains(addr) {
-				return fmt.Errorf("%w: %w: %s", ErrSSRFBlocked, ErrPrivateLANBlocked, addr)
-			}
-		}
-		for _, prefix := range nonPublicReservedPrefixes {
-			if prefix.Contains(addr) {
-				return fmt.Errorf("%w: %w: %s", ErrSSRFBlocked, ErrPrivateLANBlocked, addr)
-			}
-		}
+	if !policy.AllowPrivateLANIssuer && !netaddr.IsPublicIP(addr) {
+		return fmt.Errorf("%w: %w: %s", ErrSSRFBlocked, ErrPrivateLANBlocked, addr)
 	}
 	return nil
 }
@@ -205,8 +174,11 @@ func (d *ssrfDialer) dialOIDC(ctx context.Context, network, addr string) (net.Co
 		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if imdsHostnames[lowerHost] {
+	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
+	}
+	if netaddr.IsNonCanonicalNumericHost(host) {
+		return nil, fmt.Errorf("%w: non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 
 	var candidates []netip.Addr

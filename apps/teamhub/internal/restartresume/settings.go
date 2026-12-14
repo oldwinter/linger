@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -91,12 +93,18 @@ func (s *Service) UpdateSettings(ctx context.Context, tenantID string, update Se
 
 // RecordShutdownHint persists a structured Desktop shutdown cause marker before
 // local host teardown so the next StartEpoch or FinishLocalRun classifies
-// interrupted work accurately without prose parsing.
-func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, computerID, cause string) (ShutdownHint, error) {
+// interrupted work accurately without prose parsing. computerID must be
+// non-empty and actively owned by ownerActorID in tenantID.
+func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, ownerActorID, computerID, cause string) (ShutdownHint, error) {
 	trimmedTenant := strings.TrimSpace(tenantID)
+	trimmedOwner := strings.TrimSpace(ownerActorID)
 	trimmedComputer := strings.TrimSpace(computerID)
 	trimmedCause := strings.TrimSpace(cause)
-	if s == nil || s.pool == nil || trimmedTenant == "" || len(trimmedComputer) > 64 {
+	if s == nil || s.pool == nil ||
+		trimmedTenant == "" ||
+		trimmedOwner == "" ||
+		!isValidIdentifierToken(computerID, 64) ||
+		trimmedComputer == "" {
 		return ShutdownHint{}, ErrInvalid
 	}
 	var ttl time.Duration
@@ -117,12 +125,16 @@ func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, computerID, 
 		now = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	}
 	row, err := queries.InsertRestartResumeShutdownHint(ctx, store.InsertRestartResumeShutdownHintParams{
-		ID:         ids.Prefixed("rshint-"),
-		TenantID:   trimmedTenant,
-		ComputerID: trimmedComputer,
-		Cause:      trimmedCause,
-		ExpiresAt:  pgtype.Timestamptz{Time: now.Time.UTC().Add(ttl), Valid: true},
+		ID:           ids.Prefixed("rshint-"),
+		TenantID:     trimmedTenant,
+		OwnerActorID: trimmedOwner,
+		ComputerID:   trimmedComputer,
+		Cause:        trimmedCause,
+		ExpiresAt:    pgtype.Timestamptz{Time: now.Time.UTC().Add(ttl), Valid: true},
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ShutdownHint{}, ErrNotFound
+	}
 	if err != nil {
 		return ShutdownHint{}, err
 	}
@@ -134,6 +146,19 @@ func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, computerID, 
 		ReportedAt: row.ReportedAt.Time.UTC(),
 		ExpiresAt:  row.ExpiresAt.Time.UTC(),
 	}, nil
+}
+
+func isValidIdentifierToken(raw string, maxLen int) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(raw) > maxLen || !utf8.ValidString(raw) {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateSettings(cfg Settings) error {

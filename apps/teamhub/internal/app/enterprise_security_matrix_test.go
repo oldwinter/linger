@@ -342,10 +342,11 @@ func TestEnterpriseFourRoleRBACMatrixAndAuditChain(t *testing.T) {
 	assertForbidden("auditor_sse_stream", "auditor", http.MethodGet, "/v0/events", nil)
 	assertForbidden("auditor_list_agents", "auditor", http.MethodGet, "/v0/tenants/"+h.tenantID+"/agents", nil)
 
-	// 7. Member cannot mutate tenant-shared MCP, system model routes, or webhooks.
+	// 7. Member cannot mutate tenant-shared MCP, system model routes, webhooks, or restart-resume settings.
 	assertForbidden("member_shared_mcp", "member", http.MethodPost, "/v0/tenants/"+h.tenantID+"/mcp-servers", map[string]any{"name": "shared", "transport": "streamable_http"})
 	assertForbidden("member_sys_model_route", "member", http.MethodPut, "/v0/tenants/"+h.tenantID+"/system-model-routes/memory", map[string]any{"mode": "auto"})
 	assertForbidden("member_webhook", "member", http.MethodPost, "/v0/tenants/"+h.tenantID+"/webhooks", map[string]any{"name": "hook"})
+	assertForbidden("member_restart_resume_settings", "member", http.MethodPut, "/v1/tenants/"+h.tenantID+"/restart-resume-settings", map[string]any{"enabled": false})
 
 	// 8. Verify every RBAC denial entered the SHA-256 audit chain and verifies offline!
 	deniedRec := h.do("auditor", http.MethodGet, base+"/audit-events?action=rbac.access_denied&limit=200", nil)

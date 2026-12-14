@@ -166,7 +166,9 @@ FROM restart_resume_shutdown_hints
 WHERE tenant_id = $1::text
   AND consumed_at IS NULL
   AND expires_at > clock_timestamp()
-  AND (computer_id = '' OR $2::text = '' OR computer_id = $2::text)
+  AND computer_id <> ''
+  AND $2::text <> ''
+  AND computer_id = $2::text
   AND $3::timestamptz <= reported_at + interval '5 seconds'
   AND reported_at >= $3::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
@@ -230,7 +232,9 @@ WHERE tenant_id = $1::text
   AND cause = 'manual_quit'
   AND consumed_at IS NULL
   AND expires_at > clock_timestamp()
-  AND (computer_id = '' OR $2::text = '' OR computer_id = $2::text)
+  AND computer_id <> ''
+  AND $2::text <> ''
+  AND computer_id = $2::text
   AND $3::timestamptz <= reported_at + interval '5 seconds'
   AND reported_at >= $3::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
@@ -263,7 +267,7 @@ SELECT r.source_run_id, r.root_run_id, r.context_key, r.tenant_id, r.status_room
        r.interrupted_cause, r.last_activity_at, r.attempt_number, r.recovery_state,
        r.suppression_reason, r.next_eligible_at, r.resumed_run_id, r.recovery_origin,
        r.manual_request_id, r.created_at, r.updated_at,
-       COALESCE(s.max_auto_attempts, 2)::integer AS max_auto_attempts
+       GREATEST(r.attempt_number, COALESCE(s.max_auto_attempts, 2))::integer AS max_auto_attempts
 FROM agent_run_restart_recoveries r
 LEFT JOIN restart_resume_settings s ON s.tenant_id = r.tenant_id
 WHERE r.resumed_run_id = $1::text
@@ -378,12 +382,12 @@ SELECT run.run_id::text AS run_id,
            ''
        )::text AS recovery_suppression_reason,
        COALESCE(
-           NULLIF(as_resumed.interrupted_cause, ''),
            CASE
                WHEN as_source.source_run_id IS NOT NULL
                 AND run.status = 'failed'
                THEN NULLIF(as_source.interrupted_cause, '')
            END,
+           NULLIF(as_resumed.interrupted_cause, ''),
            ''
        )::text AS recovery_interrupted_cause,
        COALESCE(
@@ -398,7 +402,7 @@ SELECT run.run_id::text AS run_id,
            CASE
                WHEN as_resumed.recovery_origin = 'auto_restart'
                 AND as_resumed.attempt_number > 0
-               THEN COALESCE(resumed_settings.max_auto_attempts, 2)
+               THEN GREATEST(as_resumed.attempt_number, COALESCE(resumed_settings.max_auto_attempts, 2))
            END,
            0
        )::integer AS recovery_max_attempts
@@ -674,32 +678,40 @@ func (q *Queries) GetRestartResumeSettings(ctx context.Context, tenantID string)
 const insertRestartResumeShutdownHint = `-- name: InsertRestartResumeShutdownHint :one
 INSERT INTO restart_resume_shutdown_hints (
     id, tenant_id, computer_id, cause, reported_at, expires_at
-) VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    $4::text,
-    clock_timestamp(),
-    $5::timestamptz
 )
+SELECT
+    $1::text,
+    lc.owner_tenant_id,
+    lc.computer_id,
+    $2::text,
+    clock_timestamp(),
+    $3::timestamptz
+FROM local_computers lc
+WHERE lc.computer_id = $4::text
+  AND lc.owner_tenant_id = $5::text
+  AND lc.owner_actor_id = $6::text
+  AND lc.removed_at IS NULL
+  AND lc.status <> 'removed'
 RETURNING id, tenant_id, computer_id, cause, reported_at, expires_at, consumed_at
 `
 
 type InsertRestartResumeShutdownHintParams struct {
-	ID         string             `json:"id"`
-	TenantID   string             `json:"tenant_id"`
-	ComputerID string             `json:"computer_id"`
-	Cause      string             `json:"cause"`
-	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	ID           string             `json:"id"`
+	Cause        string             `json:"cause"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	ComputerID   string             `json:"computer_id"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
 }
 
 func (q *Queries) InsertRestartResumeShutdownHint(ctx context.Context, arg InsertRestartResumeShutdownHintParams) (RestartResumeShutdownHint, error) {
 	row := q.db.QueryRow(ctx, insertRestartResumeShutdownHint,
 		arg.ID,
-		arg.TenantID,
-		arg.ComputerID,
 		arg.Cause,
 		arg.ExpiresAt,
+		arg.ComputerID,
+		arg.TenantID,
+		arg.OwnerActorID,
 	)
 	var i RestartResumeShutdownHint
 	err := row.Scan(
@@ -942,12 +954,12 @@ SELECT target.run_id::text AS run_id,
            ''
        )::text AS recovery_suppression_reason,
        COALESCE(
-           NULLIF(as_resumed.interrupted_cause, ''),
            CASE
                WHEN as_source.source_run_id IS NOT NULL
                 AND run.status = 'failed'
                THEN NULLIF(as_source.interrupted_cause, '')
            END,
+           NULLIF(as_resumed.interrupted_cause, ''),
            ''
        )::text AS recovery_interrupted_cause,
        COALESCE(
@@ -962,7 +974,7 @@ SELECT target.run_id::text AS run_id,
            CASE
                WHEN as_resumed.recovery_origin = 'auto_restart'
                 AND as_resumed.attempt_number > 0
-               THEN COALESCE(resumed_settings.max_auto_attempts, 2)
+               THEN GREATEST(as_resumed.attempt_number, COALESCE(resumed_settings.max_auto_attempts, 2))
            END,
            0
        )::integer AS recovery_max_attempts

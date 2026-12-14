@@ -198,12 +198,29 @@ describe("teamhub web open", () => {
       await f.run(["web", "open", "https://news.example/a", "--json"]),
     ).toBe(0);
     expect(f.calls.map((call) => call.url)).toEqual(["https://news.example/a"]);
-    expect(JSON.parse(f.output.join(""))).toEqual({
-      url: "https://news.example/a",
-      title: "Launch notes",
-      truncated: false,
-      markdown: "# Launch\n\nRead [more](https://news.example/b).\n\n- One",
-    });
+    const opened = JSON.parse(f.output.join("")) as {
+      url: string;
+      title: string;
+      truncated: boolean;
+      markdown: string;
+    };
+    expect(opened.url).toBe("https://news.example/a");
+    expect(opened.truncated).toBe(false);
+    const titleMatch =
+      /^<untrusted_data nonce="([0-9a-f]{16})" source="web_open">\n([\s\S]*)\n<\/untrusted_data>$/u.exec(
+        opened.title,
+      );
+    const mdMatch =
+      /^<untrusted_data nonce="([0-9a-f]{16})" source="web_open">\n([\s\S]*)\n<\/untrusted_data>$/u.exec(
+        opened.markdown,
+      );
+    expect(titleMatch).not.toBeNull();
+    expect(mdMatch).not.toBeNull();
+    expect(titleMatch![1]).toBe(mdMatch![1]);
+    expect(titleMatch![2]).toBe("Launch notes");
+    expect(mdMatch![2]).toBe(
+      "# Launch\n\nRead [more](https://news.example/b).\n\n- One",
+    );
   });
   it("cuts long pages and saves to a new file without overwriting", async () => {
     const f = await fixture(() =>
@@ -225,9 +242,13 @@ describe("teamhub web open", () => {
       truncated: true,
       path: path.join(f.cwd, "log.md"),
     });
-    expect((await readFile(path.join(f.cwd, "log.md"), "utf8")).length).toBe(
-      20000,
-    );
+    const saved = await readFile(path.join(f.cwd, "log.md"), "utf8");
+    const savedMatch =
+      /^<untrusted_data nonce="[0-9a-f]{16}" source="web_open">\n([\s\S]*)\n<\/untrusted_data>$/u.exec(
+        saved,
+      );
+    expect(savedMatch).not.toBeNull();
+    expect(savedMatch![1]!.length).toBe(20000);
     await writeFile(path.join(f.cwd, "taken.md"), "keep");
     f.calls.length = 0;
     expect(
