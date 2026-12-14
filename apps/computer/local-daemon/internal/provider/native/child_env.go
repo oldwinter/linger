@@ -96,6 +96,7 @@ func childEnvironment(env map[string]string) []string {
 		kept["NO_PROXY"] = "*"
 		kept["no_proxy"] = "*"
 	}
+	ApplyChildResourceGuardEnv(kept)
 	return renderEnvironment(kept)
 }
 

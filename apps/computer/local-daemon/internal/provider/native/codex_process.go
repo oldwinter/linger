@@ -78,8 +78,9 @@ type codexProcess struct {
 	effort        string
 	// authPrint and skillPrint are the account and the delivered Skills the
 	// app-server loaded at launch.
-	authPrint  string
-	skillPrint string
+	authPrint   string
+	skillPrint  string
+	lineageOpID string
 
 	stdoutDone chan struct{}
 	waitDone   chan struct{}
@@ -188,7 +189,8 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		modelProvider:   codexNormalizeModelProvider(profile.CodexModelProvider),
 		dir:             spec.Dir, model: spec.Model, effort: spec.Effort,
 		authPrint: authPrint, skillPrint: skillPrint,
-		stdoutDone: make(chan struct{}), waitDone: make(chan struct{}),
+		lineageOpID: lineageOpIDFromEnvMap(profile.Env),
+		stdoutDone:  make(chan struct{}), waitDone: make(chan struct{}),
 		front: front,
 	}
 	proc.res.bind(key, profile)
@@ -317,6 +319,9 @@ func (p *codexProcess) stopTree() bool {
 	p.mu.Unlock()
 	p.reapWithGrace()
 	gone := p.groupGone()
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.dir)
+	}
 	return p.confirmIf(p.isReaped() && gone && codexCleanupExcused(cleanupErr), logger)
 }
 

@@ -30,7 +30,10 @@ type Options struct {
 }
 
 type taskDispatchLease struct {
+	taskID       string
+	tenantID     string
 	computerID   string
+	agentActorID string
 	isLocalModel bool
 	dispatchedAt time.Time
 }
@@ -38,15 +41,16 @@ type taskDispatchLease struct {
 // Service coordinates L2 Restart-Resume Recovery across Room Meta chats,
 // user-triggered Document Runs, and the shared Delegated Task gate.
 type Service struct {
-	pool            *pgxpool.Pool
-	logger          *slog.Logger
-	settleWindow    time.Duration
-	staggerMin      time.Duration
-	staggerMax      time.Duration
-	sweepBatchLimit int32
-	nowFn           func() time.Time
-	customNowFn     func() time.Time
-	jitterFn        func() float64
+	pool                 *pgxpool.Pool
+	logger               *slog.Logger
+	settleWindow         time.Duration
+	staggerMin           time.Duration
+	staggerMax           time.Duration
+	sweepBatchLimit      int32
+	nowFn                func() time.Time
+	customNowFn          func() time.Time
+	jitterFn             func() float64
+	activeTaskReconciler func(ctx context.Context, taskIDs []string) (map[string]bool, error)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -59,7 +63,7 @@ type Service struct {
 	pendingCompSweeps    map[string]struct{}
 	lastCompSweepAt      map[string]time.Time
 	pendingWorkSweep     bool
-	activeTaskDispatches []taskDispatchLease
+	activeTaskDispatches map[string]taskDispatchLease
 }
 
 // New builds an L2 Restart-Resume Recovery Service backed by pool.
@@ -110,21 +114,22 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 		jitterFn = rand.Float64
 	}
 	return &Service{
-		pool:               pool,
-		logger:             logger,
-		settleWindow:       settle,
-		staggerMin:         staggerMin,
-		staggerMax:         staggerMax,
-		sweepBatchLimit:    batchLimit,
-		nowFn:              nowFn,
-		customNowFn:        opts.Now,
-		jitterFn:           jitterFn,
-		ctx:                ctx,
-		cancel:             cancel,
-		computerOnlineAt:   make(map[string]time.Time),
-		lastDispatchByComp: make(map[string]time.Time),
-		pendingCompSweeps:  make(map[string]struct{}),
-		lastCompSweepAt:    make(map[string]time.Time),
+		pool:                 pool,
+		logger:               logger,
+		settleWindow:         settle,
+		staggerMin:           staggerMin,
+		staggerMax:           staggerMax,
+		sweepBatchLimit:      batchLimit,
+		nowFn:                nowFn,
+		customNowFn:          opts.Now,
+		jitterFn:             jitterFn,
+		ctx:                  ctx,
+		cancel:               cancel,
+		computerOnlineAt:     make(map[string]time.Time),
+		lastDispatchByComp:   make(map[string]time.Time),
+		pendingCompSweeps:    make(map[string]struct{}),
+		lastCompSweepAt:      make(map[string]time.Time),
+		activeTaskDispatches: make(map[string]taskDispatchLease),
 	}
 }
 
@@ -148,7 +153,7 @@ func (s *Service) OnEpochStarted() {
 	}
 	s.mu.Lock()
 	clear(s.computerOnlineAt)
-	s.activeTaskDispatches = nil
+	clear(s.activeTaskDispatches)
 	s.mu.Unlock()
 }
 
@@ -198,16 +203,32 @@ func (s *Service) OnComputerOnline(tenantID, computerID string) bool {
 }
 
 // OnAgentWorkSettled notifies the scheduler that an active Run settled so
-// deferred concurrency-capped recoveries can claim the freed slot.
+// deferred concurrency-capped recoveries can claim a freed slot. Tracked
+// Delegated Task leases are reconciled by exact task ID against live DB state
+// for matching (tenantID, agentActorID) instead of popping unrelated tasks.
 func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error {
-	if s == nil || s.pool == nil {
+	if s == nil {
+		return nil
+	}
+	trimmedTenant := strings.TrimSpace(tenantID)
+	trimmedActor := strings.TrimSpace(agentActorID)
+	if trimmedActor != "" {
+		s.mu.Lock()
+		var matchingTaskIDs []string
+		for taskID, lease := range s.activeTaskDispatches {
+			if lease.agentActorID == trimmedActor && (trimmedTenant == "" || lease.tenantID == "" || lease.tenantID == trimmedTenant) {
+				matchingTaskIDs = append(matchingTaskIDs, taskID)
+			}
+		}
+		s.mu.Unlock()
+		if len(matchingTaskIDs) > 0 {
+			s.reconcileTrackedTaskDispatches(ctx, s.nowFn(), matchingTaskIDs)
+		}
+	}
+	if s.pool == nil {
 		return nil
 	}
 	s.mu.Lock()
-	s.pruneExpiredTaskLeasesLocked(s.nowFn())
-	if len(s.activeTaskDispatches) > 0 {
-		s.activeTaskDispatches = s.activeTaskDispatches[1:]
-	}
 	if s.closed || s.isShuttingDown() || s.pendingWorkSweep {
 		s.mu.Unlock()
 		return nil

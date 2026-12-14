@@ -89,6 +89,7 @@ import { isGoogleDirectOutcome } from "./runner-google-direct.js";
 import { isRoutinePrecheckOutcome } from "./runner-routine-precheck.js";
 import { isLookAroundProbeOutcome } from "./runner-look-around-probe.js";
 import { buildWelcomeServiceFeatures } from "./runner-service-features.js";
+import { observeHostHeartbeat } from "./host-admission.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -153,6 +154,7 @@ export class RunnerConnections {
       | "operations"
       | "preparation"
       | "queue"
+      | "hostAdmission"
     >,
   ) {
     this.#startedAtMs = context.now();
@@ -722,6 +724,7 @@ export class RunnerConnections {
         connection.draining = envelope.draining;
         this.owners.operations().wakeCapacityWaiters();
       }
+      observeHostHeartbeat(this.owners, connection.runnerId, envelope);
       if (connection.operationReconciled) {
         const now = Date.now();
         try {
@@ -1492,6 +1495,7 @@ export class RunnerConnections {
       this.owners
         .queue()
         .rejectWaiters(connection.runnerId, new LocalComputerOfflineError());
+      this.owners.hostAdmission().clearComputer(connection.runnerId);
       void this.context.computerRegistry
         ?.touch(connection.runnerId, {
           status: "offline",

@@ -861,6 +861,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
 		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
 	}
+	environment = injectOperationLineageEnv(environment, spec)
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
@@ -1297,6 +1298,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				}
 			}
 		}
+		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()
 	return execution, nil

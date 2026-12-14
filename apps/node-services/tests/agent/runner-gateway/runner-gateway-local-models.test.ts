@@ -238,6 +238,7 @@ describe("Runner Gateway local models", () => {
     "runner_draining",
     "model_invoke_failure_code",
     "local_health_tuning",
+    "host_memory_pressure",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

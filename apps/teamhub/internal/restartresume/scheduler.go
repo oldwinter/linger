@@ -14,7 +14,10 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
-const taskLeaseFallbackTTL = 2 * time.Minute
+// taskLeaseFallbackTTL is only used as a safety fallback when DB state cannot
+// be queried to reconcile tracked Delegated Task leases. When PostgreSQL is
+// reachable, leases stay held for the entire real running lifetime of the task.
+const taskLeaseFallbackTTL = 30 * time.Minute
 
 // Sweep expires stale >24h manual CTAs and dispatches due scheduled L2
 // recoveries across all Computers subject to priority, concurrency caps, and
@@ -340,8 +343,8 @@ func (s *Service) loadConcurrencyBudget(ctx context.Context, queries *store.Quer
 		isLocal := IsLocalModelTarget(row.LocalRuntimeType, row.RuntimeModel, agentruntimestate.IsLocalPiModel)
 		budget.record(row.ComputerID, isLocal)
 	}
+	s.reconcileTrackedTaskDispatches(ctx, now, nil)
 	s.mu.Lock()
-	s.pruneExpiredTaskLeasesLocked(now)
 	for _, lease := range s.activeTaskDispatches {
 		budget.record(lease.computerID, lease.isLocalModel)
 	}
@@ -349,17 +352,101 @@ func (s *Service) loadConcurrencyBudget(ctx context.Context, queries *store.Quer
 	return budget, nil
 }
 
-func (s *Service) pruneExpiredTaskLeasesLocked(now time.Time) {
-	if len(s.activeTaskDispatches) == 0 {
+func (s *Service) reconcileTrackedTaskDispatches(ctx context.Context, now time.Time, filterTaskIDs []string) {
+	if s == nil {
 		return
 	}
-	kept := s.activeTaskDispatches[:0]
-	for _, lease := range s.activeTaskDispatches {
-		if now.Sub(lease.dispatchedAt) < taskLeaseFallbackTTL {
-			kept = append(kept, lease)
+	s.mu.Lock()
+	if len(s.activeTaskDispatches) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	var candidateIDs []string
+	if len(filterTaskIDs) > 0 {
+		candidateIDs = make([]string, 0, len(filterTaskIDs))
+		for _, id := range filterTaskIDs {
+			if _, ok := s.activeTaskDispatches[id]; ok {
+				candidateIDs = append(candidateIDs, id)
+			}
+		}
+	} else {
+		candidateIDs = make([]string, 0, len(s.activeTaskDispatches))
+		for id := range s.activeTaskDispatches {
+			candidateIDs = append(candidateIDs, id)
 		}
 	}
-	s.activeTaskDispatches = kept
+	s.mu.Unlock()
+	if len(candidateIDs) == 0 {
+		return
+	}
+
+	activeInDB, ok := s.lookupActiveTasks(ctx, candidateIDs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ok {
+		for _, id := range candidateIDs {
+			if !activeInDB[id] {
+				delete(s.activeTaskDispatches, id)
+			}
+		}
+		return
+	}
+	// DB unavailable: fall back to the conservative safety TTL without dropping
+	// recently dispatched long-running tasks prematurely.
+	for _, id := range candidateIDs {
+		lease, exists := s.activeTaskDispatches[id]
+		if exists && now.Sub(lease.dispatchedAt) >= taskLeaseFallbackTTL {
+			delete(s.activeTaskDispatches, id)
+		}
+	}
+}
+
+func (s *Service) lookupActiveTasks(ctx context.Context, taskIDs []string) (map[string]bool, bool) {
+	if len(taskIDs) == 0 {
+		return map[string]bool{}, true
+	}
+	if s.activeTaskReconciler != nil {
+		active, err := s.activeTaskReconciler(ctx, taskIDs)
+		if err != nil {
+			return nil, false
+		}
+		return active, true
+	}
+	if s.pool == nil {
+		return nil, false
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT wi.id::text
+		FROM public.work_items wi
+		WHERE wi.id = ANY($1::text[])
+		  AND wi.archived_at IS NULL
+		  AND (
+			wi.task_execution_status = 'running'
+			OR EXISTS (
+			  SELECT 1
+			  FROM public.agent_execution_contexts ctx
+			  JOIN public.agent_local_runs run ON run.context_key = ctx.context_key
+			  WHERE ctx.task_id = wi.id
+				AND run.status IN ('queued', 'running')
+			)
+		  )
+	`, taskIDs)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	active := make(map[string]bool, len(taskIDs))
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, false
+		}
+		active[id] = true
+	}
+	if rows.Err() != nil {
+		return nil, false
+	}
+	return active, true
 }
 
 func (s *Service) withinComputerOnlineSettle(computerID string, now time.Time) bool {
@@ -529,20 +616,46 @@ func (s *Service) EvaluateTaskCandidate(
 }
 
 // NoteTaskDispatched records one Delegated Task auto-resume in the shared
-// concurrency and per-Computer stagger budget.
-func (s *Service) NoteTaskDispatched(computerID string, isLocalModel bool, now time.Time) {
+// concurrency and per-Computer stagger budget keyed by exact task ID.
+func (s *Service) NoteTaskDispatched(rec taskexecution.InterruptTaskDispatchRecord) {
 	if s == nil {
 		return
 	}
+	now := rec.DispatchedAt.UTC()
 	if now.IsZero() {
-		now = s.nowFn()
+		now = s.nowFn().UTC()
+	}
+	taskID := strings.TrimSpace(rec.TaskID)
+	s.mu.Lock()
+	if rec.ComputerID != "" {
+		s.lastDispatchByComp[rec.ComputerID] = now
+	}
+	if taskID != "" {
+		if s.activeTaskDispatches == nil {
+			s.activeTaskDispatches = make(map[string]taskDispatchLease)
+		}
+		s.activeTaskDispatches[taskID] = taskDispatchLease{
+			taskID:       taskID,
+			tenantID:     strings.TrimSpace(rec.TenantID),
+			computerID:   strings.TrimSpace(rec.ComputerID),
+			agentActorID: strings.TrimSpace(rec.AgentActorID),
+			isLocalModel: rec.IsLocalModel,
+			dispatchedAt: now,
+		}
+	}
+	s.mu.Unlock()
+}
+
+// NoteTaskSettled explicitly releases the tracked concurrency lease for taskID.
+func (s *Service) NoteTaskSettled(taskID string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(taskID)
+	if trimmed == "" {
+		return
 	}
 	s.mu.Lock()
-	s.lastDispatchByComp[computerID] = now.UTC()
-	s.activeTaskDispatches = append(s.activeTaskDispatches, taskDispatchLease{
-		computerID:   computerID,
-		isLocalModel: isLocalModel,
-		dispatchedAt: now.UTC(),
-	})
+	delete(s.activeTaskDispatches, trimmed)
 	s.mu.Unlock()
 }

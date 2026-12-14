@@ -63,6 +63,7 @@ import type { RunnerLocalModelsKit } from "./runner-local-models-kit.js";
 import type { RunnerLocalSpeech } from "./runner-local-speech.js";
 import type { RunnerLocalTts } from "./runner-local-tts.js";
 import type { ModelQueue } from "./model-queue.js";
+import type { HostAdmissionController } from "./host-admission.js";
 import type { RunnerModelInvocation } from "./runner-model-invocation.js";
 import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import type { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
@@ -464,6 +465,7 @@ export interface RunnerGatewayControllers {
   readonly compaction: () => RunnerSessionCompaction;
   readonly modelInvocation: () => RunnerModelInvocation;
   readonly queue: () => ModelQueue;
+  readonly hostAdmission: () => HostAdmissionController;
   readonly computerTools: () => RunnerComputerTools;
   readonly herdrCore: () => RunnerHerdrCore;
   readonly localModels: () => RunnerLocalModels;

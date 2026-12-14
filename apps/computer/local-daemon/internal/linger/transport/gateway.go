@@ -36,6 +36,29 @@ const defaultWriteTimeout = 10 * time.Second
 const defaultPingInterval = 10 * time.Second
 const defaultReadTimeout = 30 * time.Second
 
+// Loopback connections share the host with heavy Agent builds and GC pauses, so
+// give local gateways a wider liveness window while keeping the 10s Ping cadence.
+const defaultLoopbackReadTimeout = 60 * time.Second
+
+func isLoopbackGatewayHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
+}
+
+func resolveGatewayReadTimeout(configured time.Duration, host string) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if isLoopbackGatewayHost(host) {
+		return defaultLoopbackReadTimeout
+	}
+	return defaultReadTimeout
+}
+
 type GatewayControlPlane struct {
 	URL           string
 	BearerToken   string
@@ -100,10 +123,7 @@ func (p GatewayControlPlane) Connect(ctx context.Context, hello Hello) (Stream, 
 	if pingInterval <= 0 {
 		pingInterval = defaultPingInterval
 	}
-	readTimeout := p.ReadTimeout
-	if readTimeout <= 0 {
-		readTimeout = defaultReadTimeout
-	}
+	readTimeout := resolveGatewayReadTimeout(p.ReadTimeout, parsed.Hostname())
 	stream := &gatewayStream{
 		activity: networkactivity.NewSocket(socket.RemoteAddr(), parsed.Hostname()),
 		socket:   socket, hello: hello, writeMu: &sync.Mutex{}, writeTimeout: writeTimeout,
@@ -514,9 +534,13 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		}
 	case event.Type == protocol.EventRunnerHeartbeat:
 		var payload struct {
-			ActiveOperationIDs []string              `json:"active_operation_ids"`
-			ManagedServices    []wire.ManagedService `json:"managed_services"`
-			Draining           *bool                 `json:"draining,omitempty"`
+			ActiveOperationIDs    []string              `json:"active_operation_ids"`
+			ManagedServices       []wire.ManagedService `json:"managed_services"`
+			Draining              *bool                 `json:"draining,omitempty"`
+			HostMemoryPressure    string                `json:"host_memory_pressure,omitempty"`
+			HostSwapUsedBytes     *uint64               `json:"host_swap_used_bytes,omitempty"`
+			HostRAMTotalBytes     *uint64               `json:"host_ram_total_bytes,omitempty"`
+			HostRAMAvailableBytes *uint64               `json:"host_ram_available_bytes,omitempty"`
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return fmt.Errorf("decode Runner heartbeat payload: %w", err)
@@ -528,7 +552,11 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerHeartbeat, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			ActiveOperationIDs: payload.ActiveOperationIDs, ManagedServices: payload.ManagedServices,
-			Draining: payload.Draining,
+			Draining:              payload.Draining,
+			HostMemoryPressure:    payload.HostMemoryPressure,
+			HostSwapUsedBytes:     payload.HostSwapUsedBytes,
+			HostRamTotalBytes:     payload.HostRAMTotalBytes,
+			HostRamAvailableBytes: payload.HostRAMAvailableBytes,
 		}
 	case replyShapes[event.Type] != nil:
 		frame, err := replyFrame(event)

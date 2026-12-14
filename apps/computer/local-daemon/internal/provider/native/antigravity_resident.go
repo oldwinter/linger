@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -46,14 +47,17 @@ func cleanAntigravityRuntimeHome(home string) string {
 	return filepath.Clean(trimmed)
 }
 
-// antigravityShapeEnv drops the temp variables: reused turns inherit the
-// spawning turn's temp directory, so they never decide reuse.
+// antigravityShapeEnv drops transient per-Operation variables (temp dirs and
+// lineage tags): reused turns inherit the spawning turn's environment.
 func antigravityShapeEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
 		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+			continue
+		}
+		if process.IsLineageEnvKey(name) {
 			continue
 		}
 		out = append(out, entry)

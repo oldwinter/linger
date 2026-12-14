@@ -399,6 +399,12 @@ type Daemon struct {
 	// runnerDraining holds whether the current Agent Service declared
 	// serviceFeatureRunnerDraining in its welcome.
 	runnerDraining atomic.Bool
+	// hostMemoryPressureFeature holds whether the current Agent Service declared
+	// serviceFeatureHostMemoryPressure in its welcome.
+	hostMemoryPressureFeature atomic.Bool
+	lastHostMemoryPressure    atomic.Value // string ("normal" | "warning" | "critical")
+	idleEvictInFlight         atomic.Bool
+	sampleHostMemory          func() telemetry.HostMemorySnapshot
 	// routinePrecheck holds whether the current Agent Service declared
 	// serviceFeatureRoutinePrecheck in its welcome.
 	routinePrecheck atomic.Bool

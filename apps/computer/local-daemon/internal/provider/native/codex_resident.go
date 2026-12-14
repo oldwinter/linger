@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // codexResidents holds at most one parked app-server per resident key. A
@@ -45,6 +47,9 @@ func codexEnvDigest(env map[string]string) string {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
 		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+			continue
+		}
+		if process.IsLineageEnvKey(name) {
 			continue
 		}
 		binary.BigEndian.PutUint64(size[:], uint64(len(entry)))
