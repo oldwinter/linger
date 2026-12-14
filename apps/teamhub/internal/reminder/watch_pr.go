@@ -140,12 +140,18 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 		return normalizedWatchPRUpsert{}, err
 	}
 	rawInstruction := strings.TrimSpace(input.Instruction)
+	if hasInvalidRoutineText(rawInstruction) {
+		return normalizedWatchPRUpsert{}, ErrInvalid
+	}
 	if rawInstruction == "" {
 		rawInstruction = DefaultWatchPRInstruction(state)
 	}
 	instruction, err := EncodeWatchPRInstruction(rawInstruction, state)
 	if err != nil {
 		return normalizedWatchPRUpsert{}, err
+	}
+	if hasInvalidRoutineText(timezone) {
+		return normalizedWatchPRUpsert{}, ErrInvalid
 	}
 	cadence, err := validateCadence(Cadence{
 		Kind:            "once_wait",
@@ -162,6 +168,9 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 	if input.MentionActorID != nil {
 		trimmed := strings.TrimSpace(*input.MentionActorID)
 		if trimmed != "" {
+			if !isValidRoutineID(trimmed) {
+				return normalizedWatchPRUpsert{}, ErrInvalid
+			}
 			mention = &trimmed
 		}
 	}

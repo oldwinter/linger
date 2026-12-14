@@ -94,6 +94,7 @@ func (a *App) getLocalComputerComputeMesh(c *gin.Context) {
 
 	if online {
 		if result, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "mesh_status", nil); liveErr == nil {
+			a.reconcileComputeMeshGameMode(c, computer, cfg, result)
 			c.Header("Cache-Control", "no-store")
 			c.JSON(http.StatusOK, result)
 			return
@@ -157,12 +158,28 @@ func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 		return
 	}
 	if online {
-		if result, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "set_game_mode", map[string]any{
+		result, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "set_game_mode", map[string]any{
 			"enabled": req.Enabled,
-		}); liveErr == nil {
+		})
+		if liveErr == nil {
 			c.JSON(http.StatusOK, result)
 			return
 		}
+		if a.logger != nil {
+			a.logger.Warn("local_ai_lab.daemon_sync_failed", "action", "set_game_mode", "computer_id", computer.ComputerID, "error", liveErr)
+		}
+		if !errors.Is(liveErr, errLocalAiNodeServicesNotConfigured) {
+			a.writeError(c, http.StatusServiceUnavailable, "COMPUTE_MESH_DAEMON_SYNC_FAILED", "Game Mode setting saved, but failed to sync to the online Local Computer daemon.")
+			return
+		}
+		c.Header("X-Mesh-Daemon-Synced", "false")
+		c.JSON(http.StatusOK, map[string]any{
+			"enabled":       req.Enabled,
+			"state":         gameModeStateForEnabled(req.Enabled),
+			"active_action": "none",
+			"daemon_synced": false,
+		})
+		return
 	}
 	c.JSON(http.StatusOK, map[string]any{
 		"enabled":       req.Enabled,
@@ -717,7 +734,10 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 			if clfStatus, exists := airlock["classifier_status"]; exists {
 				overview["classifier_status"] = clfStatus
 			}
-			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, effectiveCfg, airlock)
+			if syncErr := a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, effectiveCfg, airlock); syncErr != nil {
+				overview["daemon_sync_error"] = syncErr.Error()
+				c.Header("X-Airlock-Daemon-Synced", "false")
+			}
 		}
 	}
 
@@ -1384,8 +1404,8 @@ func (a *App) reconcileDaemonAirlockConfig(
 	computer agentruntimestate.LocalComputer,
 	cfg localailab.PrivacyRouterConfig,
 	airlock map[string]any,
-) {
-	a.reconcileEnterpriseDaemonAirlockConfig(ctx, computer, cfg, airlock)
+) error {
+	return a.reconcileEnterpriseDaemonAirlockConfig(ctx, computer, cfg, airlock)
 }
 
 func privacyPoliciesDiffer(want, got localailab.PrivacyPolicyState) bool {

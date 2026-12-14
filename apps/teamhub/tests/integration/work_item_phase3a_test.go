@@ -169,6 +169,20 @@ func TestWorkItemHierarchyDeliverablesAndCloseGuard(t *testing.T) {
 	}
 
 	// 8. Exercise Agent Business API /api/agent/v1/work-items/* (create, list, get, update, close).
+	// First verify that without access to parent, the Agent cannot attach a child or read parent's title (#1318).
+	unauthParentStatus, unauthParentBody := postAgentInRoom(t, env, issued.AccessToken, roomID, "/api/agent/v1/work-items", map[string]any{
+		"invocation_id":       mcpFileInvocationID("p3a-agent-wi-unauth-parent"),
+		"title":               "Unauthorized sub-item",
+		"parent_work_item_id": parent.ID,
+	})
+	if unauthParentStatus != http.StatusNotFound || strings.Contains(string(unauthParentBody), "Parent rollout tracker") {
+		t.Fatalf("expected 404 without parent title leak for unauthorized parent, got status=%d body=%s", unauthParentStatus, unauthParentBody)
+	}
+	// Grant the Agent explicit access to parent before attaching a legitimate child.
+	grantStatus, _, grantBody := env.request(alice, http.MethodPut, "/v0/work-items/"+parent.ID+"/access-grants/actor_acme_official", nil, "p3a-grant-agent-parent")
+	if grantStatus != http.StatusOK && grantStatus != http.StatusCreated && grantStatus != http.StatusNoContent {
+		t.Fatalf("grant agent access to parent status=%d body=%s", grantStatus, grantBody)
+	}
 	agentCreateStatus, agentCreateBody := postAgentInRoom(t, env, issued.AccessToken, roomID, "/api/agent/v1/work-items", map[string]any{
 		"invocation_id":       mcpFileInvocationID("p3a-agent-wi-create"),
 		"title":               "Agent-managed sub-item",

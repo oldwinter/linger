@@ -62,12 +62,16 @@ function gameModeActionLabel(
   t: Translate,
 ): string | null {
   switch (action) {
+    case "pause_background_models":
     case "paused_background":
     case "pause_background":
       return t(m.gameModeActionPausedBackground);
+    case "migrate_to_peer":
     case "rerouted_to_peer":
     case "reroute_to_peer":
       return t(m.gameModeActionRerouted);
+    case "resume_after_cooldown":
+      return t(m.gameModeActionResumedAfterCooldown);
     case "unloaded_models":
     case "unload_models":
       return t(m.gameModeActionUnloaded);

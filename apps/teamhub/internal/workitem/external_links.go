@@ -112,6 +112,9 @@ func NormalizeWakeSource(value string) (string, error) {
 }
 
 func hasControlChar(value string, allowNewlineAndTab bool) bool {
+	if !utf8.ValidString(value) {
+		return true
+	}
 	for _, r := range value {
 		if r == 0x7f {
 			return true

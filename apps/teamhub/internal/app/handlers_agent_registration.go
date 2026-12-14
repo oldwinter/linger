@@ -44,7 +44,7 @@ func (a *App) listTenantAgents(c *gin.Context) {
 		page.Purpose = purpose
 	}
 	if query := strings.TrimSpace(c.Query("q")); query != "" {
-		if !utf8.ValidString(query) || utf8.RuneCountInString(query) > 120 {
+		if !utf8.ValidString(query) || strings.ContainsRune(query, '\x00') || utf8.RuneCountInString(query) > 120 {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "search query is invalid")
 			return
 		}
@@ -90,21 +90,23 @@ func (a *App) writeTenantAgentDirectoryError(c *gin.Context, err error) bool {
 }
 
 // validAgentName reports whether an Agent name fits the contract
-// character bound.
+// character bound and contains no NUL bytes.
 func validAgentName(name string) bool {
 	name = strings.TrimSpace(name)
 	return name != "" &&
 		utf8.ValidString(name) &&
+		!strings.ContainsRune(name, '\x00') &&
 		utf8.RuneCountInString(name) <= agentregistry.MaxNameRunes
 }
 
 // validAgentText reports whether an Agent name and instructions fit
-// the contract character bounds.
+// the contract character bounds and contain no NUL bytes.
 func validAgentText(name, instructions string) bool {
 	instructions = strings.TrimSpace(instructions)
 	return validAgentName(name) &&
 		instructions != "" &&
 		utf8.ValidString(instructions) &&
+		!strings.ContainsRune(instructions, '\x00') &&
 		utf8.RuneCountInString(instructions) <= agentregistry.MaxInstructionsRunes
 }
 
@@ -135,7 +137,7 @@ func (a *App) createTenantAgent(c *gin.Context) {
 	}
 	if request.HelperRule != nil {
 		rule := strings.TrimSpace(*request.HelperRule)
-		if !utf8.ValidString(rule) || utf8.RuneCountInString(rule) > 500 {
+		if !utf8.ValidString(rule) || strings.ContainsRune(rule, '\x00') || utf8.RuneCountInString(rule) > 500 {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper rule must be at most 500 characters")
 			return
 		}
@@ -235,7 +237,7 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 	}
 	if request.HelperRule != nil {
 		rule := strings.TrimSpace(*request.HelperRule)
-		if !utf8.ValidString(rule) || utf8.RuneCountInString(rule) > 500 {
+		if !utf8.ValidString(rule) || strings.ContainsRune(rule, '\x00') || utf8.RuneCountInString(rule) > 500 {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper rule must be at most 500 characters")
 			return
 		}
@@ -259,6 +261,7 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 	}
 	if request.Instructions != nil && (strings.TrimSpace(*request.Instructions) == "" ||
 		!utf8.ValidString(*request.Instructions) ||
+		strings.ContainsRune(*request.Instructions, '\x00') ||
 		utf8.RuneCountInString(*request.Instructions) > agentregistry.MaxInstructionsRunes) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent instructions must contain between 1 and 50000 characters")
 		return

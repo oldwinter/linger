@@ -439,10 +439,12 @@ func (c *LocalAiController) snapshotAirlockConfigLocked() (string, storedAirlock
 	if len(c.regexRules) > 0 {
 		regexSnap = append([]privacy.OrgRegexRule(nil), c.regexRules...)
 	}
+	gmEnabled := c.gameMode.Status().Enabled
 	return c.stateDir, storedAirlockConfig{
-		Schema:     airlockConfigSchema,
-		Policy:     policySnap,
-		Glossary:   glossarySnap,
-		RegexRules: regexSnap,
+		Schema:          airlockConfigSchema,
+		Policy:          policySnap,
+		Glossary:        glossarySnap,
+		RegexRules:      regexSnap,
+		GameModeEnabled: &gmEnabled,
 	}
 }

@@ -82,13 +82,18 @@ func (a *App) deleteRoomMember(c *gin.Context) {
 }
 
 func (a *App) updateRoom(c *gin.Context) {
+	roomID := c.Param("roomId")
+	if !isValidAgentIdentifier(roomID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room_id is invalid")
+		return
+	}
 	var request httpapi.RoomUpdateRequest
 	if decodeJSON(c, &request) != nil || (request.Name == nil && request.Description == nil) ||
 		!validRoomText(request.Name, request.Description) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room name and description are invalid")
 		return
 	}
-	room, err := a.collaboration.UpdateRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), request)
+	room, err := a.collaboration.UpdateRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, request)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "room was not found")

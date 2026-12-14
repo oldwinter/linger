@@ -297,6 +297,7 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
   benchmarkRecTitle: "Peer Hardware Recommendation",
   benchmarkRecEmpty:
     "No matching peer configurations submitted for this hardware class yet.",
+  benchmarkRecHeuristicBadge: "Heuristic estimate from hardware specs",
   benchmarkRecSamples: "{count} peer runs",
   benchmarkRecBestQuant: "Quant",
   benchmarkRecEngine: "Engine",
@@ -304,6 +305,10 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
   benchmarkRecContext: "Context",
   benchmarkRecKv: "KV Cache",
   benchmarkRecMedianP90: "Peer median {median} · p90 {p90} tok/s",
+  benchmarkSlotsCount: {
+    one: "{count} slot",
+    other: "{count} slots",
+  },
   benchmarkLeaderboardTitle: "Silicon Hardware Leaderboard",
   benchmarkLeaderboardEmpty: "No anonymized benchmark submissions yet.",
   benchmarkLeaderboardFilterAll: "All Silicon",

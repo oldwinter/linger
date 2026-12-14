@@ -691,75 +691,96 @@ export function BenchmarkLeaderboardPanel({
       ) : null}
 
       {/* Peer Hardware Recommendation Strip */}
-      <div
-        className="mt-4 min-w-0 rounded-lg border border-border/70 bg-muted/20 p-3"
-        data-benchmark-recommendations=""
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-medium text-foreground">
-            {t(m.benchmarkRecTitle)}
-          </h3>
-          {rec && (rec.sample_count ?? 0) > 0 ? (
-            <span className="text-[11px] tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
-              {t(m.benchmarkRecSamples, { count: rec.sample_count })} ·{" "}
-              {t(m.benchmarkRecMedianP90, {
-                median: formatRate(rec.median_decode_tok_s, language),
-                p90: formatRate(rec.p90_decode_tok_s, language),
-              })}
-            </span>
-          ) : null}
-        </div>
-        {rec && (rec.sample_count ?? 0) > 0 ? (
-          <div className="mt-2 grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-5">
-            <div className="min-w-0">
-              <div className="text-[10px] text-muted-foreground">
-                {t(m.benchmarkRecBestQuant)}
-              </div>
-              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                {rec.best_quant || t(m.unavailableValue)}
-              </div>
+      {(() => {
+        const hasSampledRec = Boolean(rec && (rec.sample_count ?? 0) > 0);
+        const isHeuristicRec = Boolean(
+          rec &&
+          !hasSampledRec &&
+          rec.match_scope === "fallback_heuristic" &&
+          (rec.best_quant ||
+            rec.recommended_engine ||
+            (rec.recommended_slots ?? 0) > 0),
+        );
+        const showRecommendation = hasSampledRec || isHeuristicRec;
+        return (
+          <div
+            className="mt-4 min-w-0 rounded-lg border border-border/70 bg-muted/20 p-3"
+            data-benchmark-recommendations=""
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-foreground">
+                {t(m.benchmarkRecTitle)}
+              </h3>
+              {hasSampledRec && rec ? (
+                <span className="text-[11px] tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
+                  {t(m.benchmarkRecSamples, { count: rec.sample_count })} ·{" "}
+                  {t(m.benchmarkRecMedianP90, {
+                    median: formatRate(rec.median_decode_tok_s, language),
+                    p90: formatRate(rec.p90_decode_tok_s, language),
+                  })}
+                </span>
+              ) : isHeuristicRec ? (
+                <span
+                  className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]"
+                  data-benchmark-rec-heuristic=""
+                >
+                  {t(m.benchmarkRecHeuristicBadge)}
+                </span>
+              ) : null}
             </div>
-            <div className="min-w-0">
-              <div className="text-[10px] text-muted-foreground">
-                {t(m.benchmarkRecEngine)}
+            {showRecommendation && rec ? (
+              <div className="mt-2 grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-5">
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground">
+                    {t(m.benchmarkRecBestQuant)}
+                  </div>
+                  <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                    {rec.best_quant || t(m.unavailableValue)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground">
+                    {t(m.benchmarkRecEngine)}
+                  </div>
+                  <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                    {rec.recommended_engine || t(m.unavailableValue)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground">
+                    {t(m.benchmarkRecSlots)}
+                  </div>
+                  <div className="font-mono font-medium text-foreground">
+                    {rec.recommended_slots || t(m.unavailableValue)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground">
+                    {t(m.benchmarkRecContext)}
+                  </div>
+                  <div className="font-mono font-medium text-foreground">
+                    {rec.recommended_context_window
+                      ? formatInteger(rec.recommended_context_window, language)
+                      : t(m.unavailableValue)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground">
+                    {t(m.benchmarkRecKv)}
+                  </div>
+                  <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                    {rec.recommended_kv_quant || t(m.unavailableValue)}
+                  </div>
+                </div>
               </div>
-              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                {rec.recommended_engine || t(m.unavailableValue)}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] text-muted-foreground">
-                {t(m.benchmarkRecSlots)}
-              </div>
-              <div className="font-mono font-medium text-foreground">
-                {rec.recommended_slots || t(m.unavailableValue)}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] text-muted-foreground">
-                {t(m.benchmarkRecContext)}
-              </div>
-              <div className="font-mono font-medium text-foreground">
-                {rec.recommended_context_window
-                  ? formatInteger(rec.recommended_context_window, language)
-                  : t(m.unavailableValue)}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] text-muted-foreground">
-                {t(m.benchmarkRecKv)}
-              </div>
-              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                {rec.recommended_kv_quant || t(m.unavailableValue)}
-              </div>
-            </div>
+            ) : (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t(m.benchmarkRecEmpty)}
+              </p>
+            )}
           </div>
-        ) : (
-          <p className="mt-1 text-xs text-muted-foreground">
-            {t(m.benchmarkRecEmpty)}
-          </p>
-        )}
-      </div>
+        );
+      })()}
 
       {/* Hardware Leaderboard Table */}
       <div className="mt-4 min-w-0" data-benchmark-leaderboard="">
@@ -871,7 +892,9 @@ export function BenchmarkLeaderboardPanel({
                         </div>
                         <div className="font-mono text-[11px] text-muted-foreground">
                           {entry.submission.quant || t(m.unavailableValue)} ·{" "}
-                          {entry.submission.slots ?? 0}s
+                          {t(m.benchmarkSlotsCount, {
+                            count: entry.submission.slots ?? 0,
+                          })}
                         </div>
                       </td>
                       <td className="py-2 pr-3 text-right font-mono font-medium text-foreground">

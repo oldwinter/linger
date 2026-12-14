@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -83,7 +85,11 @@ func (s *Service) ResolveMemoryTidyTarget(
 	callerSponsorActorID = strings.TrimSpace(callerSponsorActorID)
 	roomID = strings.TrimSpace(roomID)
 	targetAgentActorID = strings.TrimSpace(targetAgentActorID)
-	if tenantID == "" || callerAgentActorID == "" {
+	if tenantID == "" || callerAgentActorID == "" ||
+		hasInvalidMemoryTidyID(tenantID) || hasInvalidMemoryTidyID(callerAgentActorID) ||
+		(callerSponsorActorID != "" && hasInvalidMemoryTidyID(callerSponsorActorID)) ||
+		(roomID != "" && hasInvalidMemoryTidyID(roomID)) ||
+		(targetAgentActorID != "" && hasInvalidMemoryTidyID(targetAgentActorID)) {
 		return MemoryTidyTarget{}, ErrInvalid
 	}
 	var db store.DBTX
@@ -173,6 +179,18 @@ func (s *Service) ResolveMemoryTidyTarget(
 		AgentActorID:      reg.ActorID,
 		AgentManagementID: managementID,
 	}, nil
+}
+
+func hasInvalidMemoryTidyID(value string) bool {
+	if !utf8.ValidString(value) || len(value) > 128 {
+		return true
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // MemoryTidyCoordinator enforces per-Agent concurrent deduplication and

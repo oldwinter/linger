@@ -32,6 +32,9 @@ func New(pool *pgxpool.Pool) *Service {
 // ListForHuman returns a page of Work Items visible to the signed-in Human in the Tenant.
 func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, filter ListFilter) (Page, error) {
 	if filter.Limit < 1 || filter.Limit > 200 || len(filter.Cursor) > 512 ||
+		containsInvalidText(filter.AssigneeActorID) || containsInvalidText(filter.OriginRoomID) ||
+		containsInvalidText(filter.WorkRoomID) || containsInvalidText(filter.GoalID) ||
+		containsInvalidText(filter.ParentWorkItemID) ||
 		!validOptional(filter.Scope, "personal", "tenant") ||
 		!validOptional(filter.Kind, "issue", "task") ||
 		!validOptional(filter.State, "open", "in_progress", "waiting", "resolved") ||
@@ -78,6 +81,9 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 }
 
 func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string) (Item, error) {
+	if containsInvalidText(workItemID) {
+		return Item{}, ErrInvalid
+	}
 	queries := store.New(s.pool)
 	record, err := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{ID: workItemID, AccountID: accountID})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -129,6 +135,11 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
+	if normalized.ParentWorkItemID != "" {
+		if err := queries.LockWorkItemHierarchy(ctx, tenantID); err != nil {
+			return Result[Item]{}, err
+		}
+	}
 	if err := tenantmembership.Lock(ctx, queries, tenantID); err != nil {
 		return Result[Item]{}, err
 	}
@@ -156,7 +167,7 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
 		return Result[Item]{}, err
 	}
-	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
+	record, err := insertWorkItemInTx(ctx, queries, actor, normalized)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -202,6 +213,11 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 		return Item{}, ErrUnavailable
 	}
 	queries := store.New(tx)
+	if normalized.ParentWorkItemID != "" {
+		if err := queries.LockWorkItemHierarchy(ctx, tenantID); err != nil {
+			return Item{}, err
+		}
+	}
 	if err := tenantmembership.Lock(ctx, queries, tenantID); err != nil {
 		return Item{}, err
 	}
@@ -221,7 +237,7 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
 		return Item{}, err
 	}
-	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
+	record, err := insertWorkItemInTx(ctx, queries, actor, normalized)
 	if err != nil {
 		return Item{}, err
 	}
@@ -254,10 +270,11 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 func insertWorkItemInTx(
 	ctx context.Context,
 	queries *store.Queries,
-	tenantID, actorID string,
+	actor store.Actor,
 	normalized CreateInput,
 ) (store.WorkItem, error) {
-	if err := validateParentWorkItemInTx(ctx, queries, tenantID, "", normalized.ParentWorkItemID); err != nil {
+	tenantID := actor.TenantID
+	if err := validateParentWorkItemInTx(ctx, queries, actor, "", normalized.ParentWorkItemID); err != nil {
 		return store.WorkItem{}, err
 	}
 	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
@@ -280,7 +297,7 @@ func insertWorkItemInTx(
 		Title:            normalized.Title,
 		Description:      normalized.Description,
 		Priority:         normalized.Priority,
-		CreatedByActorID: actorID,
+		CreatedByActorID: actor.ID,
 		ExternalLinks:    externalLinksJSON,
 		GoalID:           optionalText(normalized.GoalID),
 		ParentWorkItemID: optionalText(normalized.ParentWorkItemID),
@@ -366,6 +383,10 @@ func requireActiveAgent(ctx context.Context, queries *store.Queries, tenantID, a
 	return nil
 }
 
+func containsInvalidText(value string) bool {
+	return !utf8.ValidString(value) || strings.ContainsRune(value, '\x00')
+}
+
 func normalizeCreate(input CreateInput) (CreateInput, error) {
 	input.Title = strings.TrimSpace(input.Title)
 	input.GoalID = strings.TrimSpace(input.GoalID)
@@ -373,7 +394,10 @@ func normalizeCreate(input CreateInput) (CreateInput, error) {
 	if input.Priority == "" {
 		input.Priority = "medium"
 	}
-	if !validRequired(input.Kind, "issue", "task") || !validRequired(input.Priority, "low", "medium", "high", "urgent") ||
+	if containsInvalidText(input.Title) || containsInvalidText(input.Description) ||
+		containsInvalidText(input.GoalID) || containsInvalidText(input.ParentWorkItemID) ||
+		containsInvalidText(input.OriginRoomID) ||
+		!validRequired(input.Kind, "issue", "task") || !validRequired(input.Priority, "low", "medium", "high", "urgent") ||
 		input.Title == "" || utf8.RuneCountInString(input.Title) > 240 || utf8.RuneCountInString(input.Description) > 50000 {
 		return CreateInput{}, ErrInvalid
 	}
@@ -403,7 +427,7 @@ func normalizedActorIDs(ids []string) ([]string, error) {
 	}
 	result := append([]string(nil), ids...)
 	for _, id := range result {
-		if id == "" {
+		if id == "" || containsInvalidText(id) {
 			return nil, ErrInvalid
 		}
 	}

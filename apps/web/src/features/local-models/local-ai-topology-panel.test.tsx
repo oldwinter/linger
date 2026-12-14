@@ -96,6 +96,7 @@ function renderTopology(
   options?: {
     readonly defaultOpen?: boolean;
     readonly status?: ModelSourceStatus;
+    readonly view?: LocalModelsView;
   },
 ) {
   const queryClient = new QueryClient({
@@ -118,7 +119,7 @@ function renderTopology(
               }
             }
             tenantId="tenant-1"
-            view={sampleLocalModelsView()}
+            view={options?.view ?? sampleLocalModelsView()}
           />
         </MemoryRouter>
       </TeamHubRuntimeProvider>
@@ -314,5 +315,29 @@ describe("LocalAiTopologyPanel", () => {
     expect(
       await screen.findByText(zhCN.localAiTopology.privacyUnavailable),
     ).toBeVisible();
+  });
+
+  it("gates GET /local-gateway behind ownerDiagnosticsEnabled for non-owner members (#1199)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let gatewayRequests = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway",
+      () => {
+        gatewayRequests += 1;
+        return teamHubErrorResponse(403, "FORBIDDEN", "Owner only");
+      },
+    );
+
+    renderTopology(runtime, {
+      defaultOpen: true,
+      view: {
+        ...sampleLocalModelsView(),
+        viewer_is_owner: false,
+      },
+    });
+
+    expect(await screen.findByText("Interactive Chat Agents")).toBeVisible();
+    expect(gatewayRequests).toBe(0);
   });
 });

@@ -258,24 +258,58 @@ func (a *App) buildDaemonPrivacyPolicyPayload(
 	tenantID string,
 	cfg localailab.PrivacyRouterConfig,
 ) map[string]any {
-	effectiveCfg, orgRegexRules, enterpriseMeta := a.mergeEnterprisePrivacyRouterConfig(ctx, tenantID, cfg)
-	payload := buildPrivacyPolicyControlPayload(effectiveCfg.Policy, orgRegexRules)
-	if len(enterpriseMeta) > 0 && len(orgRegexRules) == 0 {
-		payload["regex_rules"] = []policy.RegexRule{}
-	}
-	return payload
+	effectiveCfg, _, _ := a.mergeEnterprisePrivacyRouterConfig(ctx, tenantID, cfg)
+	return buildPrivacyPolicyControlPayload(effectiveCfg.Policy)
 }
 
-func buildPrivacyPolicyControlPayload(state localailab.PrivacyPolicyState, orgRegexRules []policy.RegexRule) map[string]any {
-	payload := map[string]any{
+func buildPrivacyPolicyControlPayload(state localailab.PrivacyPolicyState) map[string]any {
+	return map[string]any{
 		"mode":                       state.Mode,
 		"block_categories":           state.BlockCategories,
 		"max_high_risk_before_block": state.MaxHighRiskBeforeBlock,
 		"local_classifier_enabled":   state.LocalClassifierEnabled,
 		"classifier_engine":          state.ClassifierEngine,
 	}
-	if len(orgRegexRules) > 0 {
-		payload["regex_rules"] = orgRegexRules
+}
+
+func buildDaemonOrgPolicyControlPayload(
+	version string,
+	org policy.OrgSecurityPolicy,
+	tenantID, actorID string,
+) map[string]any {
+	rules := org.PrivacyOrgRegexRules
+	if rules == nil {
+		rules = []policy.RegexRule{}
+	}
+	reqCats := org.PrivacyRequiredBlockCategories
+	if reqCats == nil {
+		reqCats = []string{}
+	}
+	glossary := org.PrivacyOrgGlossary
+	if glossary == nil {
+		glossary = []policy.GlossaryEntry{}
+	}
+	payload := map[string]any{
+		"version":                           version,
+		"locked":                            org.PrivacyAirlockLocked,
+		"min_mode":                          string(org.PrivacyMinMode),
+		"required_block_categories":         reqCats,
+		"org_glossary":                      glossary,
+		"regex_rules":                       rules,
+		"disallow_cloud_override":           org.PrivacyDisallowCloudOverride,
+		"network_mode":                      string(org.NetworkMode),
+		"privacy_airlock_locked":            org.PrivacyAirlockLocked,
+		"privacy_min_mode":                  string(org.PrivacyMinMode),
+		"privacy_required_block_categories": reqCats,
+		"privacy_org_glossary":              glossary,
+		"privacy_org_regex_rules":           rules,
+		"privacy_disallow_cloud_override":   org.PrivacyDisallowCloudOverride,
+	}
+	if strings.TrimSpace(tenantID) != "" {
+		payload["tenant_id"] = strings.TrimSpace(tenantID)
+	}
+	if strings.TrimSpace(actorID) != "" {
+		payload["actor_id"] = strings.TrimSpace(actorID)
 	}
 	return payload
 }
@@ -285,24 +319,81 @@ func (a *App) reconcileEnterpriseDaemonAirlockConfig(
 	computer agentruntimestate.LocalComputer,
 	cfg localailab.PrivacyRouterConfig,
 	airlock map[string]any,
-) {
+) error {
 	if len(airlock) == 0 {
-		return
+		return nil
 	}
-	effectiveCfg, orgRegexRules, _ := a.mergeEnterprisePrivacyRouterConfig(ctx, computer.Owner.TenantID, cfg)
 	const syncTimeout = 4 * time.Second
+	var firstSyncErr error
+
+	effectiveCfg := cfg
+	if a.cfg.Enterprise.Mode && a.enterprise != nil && strings.TrimSpace(computer.Owner.TenantID) != "" {
+		var orgRegexRules []policy.RegexRule
+		var enterpriseMeta map[string]any
+		effectiveCfg, orgRegexRules, enterpriseMeta = a.mergeEnterprisePrivacyRouterConfig(ctx, computer.Owner.TenantID, cfg)
+		orgLocked := len(enterpriseMeta) > 0
+		liveOrgPolicy, hasLiveOrgPolicy := extractLiveOrgPolicyMap(airlock)
+		if !orgLocked {
+			if hasLiveOrgPolicy {
+				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+				if _, err := a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_org_policy", map[string]any{"clear": true}); err != nil {
+					if a.logger != nil {
+						a.logger.Warn("enterprise_policy.daemon_sync_failed", "action", "update_org_policy", "computer_id", computer.ComputerID, "error", err)
+					}
+					firstSyncErr = err
+				}
+				cancel()
+			}
+		} else {
+			domainOrg, orgVersion := a.loadDaemonOrgSecurityBaseline(ctx, computer.Owner.TenantID, orgRegexRules, enterpriseMeta)
+			liveOrgRules, hasLiveOrgRulesField := extractLiveOrgAirlockRegexRules(liveOrgPolicy)
+			liveVersion := ""
+			if rawVer, ok := liveOrgPolicy["version"].(string); ok {
+				liveVersion = strings.TrimSpace(rawVer)
+			}
+			liveRuleCount := -1
+			if rawCount, ok := liveOrgPolicy["org_regex_rule_count"].(float64); ok {
+				liveRuleCount = int(rawCount)
+			} else if rawCount, ok := liveOrgPolicy["org_regex_rule_count"].(int); ok {
+				liveRuleCount = rawCount
+			}
+			orgRegexDiffers := false
+			if hasLiveOrgRulesField {
+				orgRegexDiffers = privacyRegexRulesDiffer(domainOrg.PrivacyOrgRegexRules, liveOrgRules)
+			} else if liveRuleCount >= 0 {
+				orgRegexDiffers = liveRuleCount != len(canonicalizePrivacyRegexRules(domainOrg.PrivacyOrgRegexRules))
+			} else if len(canonicalizePrivacyRegexRules(domainOrg.PrivacyOrgRegexRules)) > 0 {
+				orgRegexDiffers = true
+			}
+			versionDiffers := orgVersion != "" && liveVersion != orgVersion
+			if !hasLiveOrgPolicy || orgRegexDiffers || versionDiffers {
+				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+				orgPayload := buildDaemonOrgPolicyControlPayload(orgVersion, domainOrg, computer.Owner.TenantID, computer.Owner.OwnerActorID)
+				if _, err := a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_org_policy", orgPayload); err != nil {
+					if a.logger != nil {
+						a.logger.Warn("enterprise_policy.daemon_sync_failed", "action", "update_org_policy", "computer_id", computer.ComputerID, "error", err)
+					}
+					firstSyncErr = err
+				}
+				cancel()
+			}
+		}
+	}
+
 	if rawPolicy, ok := airlock["policy"]; ok && rawPolicy != nil {
 		var livePolicy localailab.PrivacyPolicyState
 		if encoded, err := json.Marshal(rawPolicy); err == nil && json.Unmarshal(encoded, &livePolicy) == nil {
-			liveRegexRules := extractLiveAirlockRegexRules(airlock)
-			regexDiffers := privacyRegexRulesDiffer(orgRegexRules, liveRegexRules)
-			if privacyPoliciesDiffer(effectiveCfg.Policy, livePolicy) || regexDiffers {
+			if privacyPoliciesDiffer(effectiveCfg.Policy, livePolicy) {
 				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
-				syncPayload := buildPrivacyPolicyControlPayload(effectiveCfg.Policy, orgRegexRules)
-				if regexDiffers && len(orgRegexRules) == 0 {
-					syncPayload["regex_rules"] = []policy.RegexRule{}
+				syncPayload := buildPrivacyPolicyControlPayload(effectiveCfg.Policy)
+				if _, err := a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_policy", syncPayload); err != nil {
+					if a.logger != nil {
+						a.logger.Warn("local_ai_lab.daemon_sync_failed", "action", "update_policy", "computer_id", computer.ComputerID, "error", err)
+					}
+					if firstSyncErr == nil {
+						firstSyncErr = err
+					}
 				}
-				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_policy", syncPayload)
 				cancel()
 			}
 		}
@@ -312,42 +403,81 @@ func (a *App) reconcileEnterpriseDaemonAirlockConfig(
 		if encoded, err := json.Marshal(rawGlossary); err == nil && json.Unmarshal(encoded, &liveGlossary) == nil {
 			if privacyGlossariesDiffer(effectiveCfg.Glossary, liveGlossary) {
 				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
-				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_glossary", map[string]any{
+				if _, err := a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_glossary", map[string]any{
 					"entries": effectiveCfg.Glossary,
-				})
+				}); err != nil {
+					if a.logger != nil {
+						a.logger.Warn("local_ai_lab.daemon_sync_failed", "action", "update_glossary", "computer_id", computer.ComputerID, "error", err)
+					}
+					if firstSyncErr == nil {
+						firstSyncErr = err
+					}
+				}
 				cancel()
 			}
 		}
 	}
+	return firstSyncErr
 }
 
-func extractLiveAirlockRegexRules(airlock map[string]any) []policy.RegexRule {
+func (a *App) loadDaemonOrgSecurityBaseline(
+	ctx context.Context,
+	tenantID string,
+	fallbackRegexRules []policy.RegexRule,
+	enterpriseMeta map[string]any,
+) (policy.OrgSecurityPolicy, string) {
+	orgVersion, _ := enterpriseMeta["org_policy_version"].(string)
+	if a.enterprise != nil {
+		if secPol, err := a.enterprise.GetSecurityPolicy(ctx, tenantID); err == nil {
+			if domainOrg, convErr := ent.ToOrgSecurityPolicy(secPol); convErr == nil {
+				if orgVersion == "" && secPol.PolicyVersion > 0 {
+					orgVersion = strings.TrimSpace(domainOrg.Version)
+				}
+				return domainOrg, orgVersion
+			}
+		}
+	}
+	lockedFlag, _ := enterpriseMeta["privacy_airlock_locked"].(bool)
+	disallowCloud, _ := enterpriseMeta["privacy_disallow_cloud_override"].(bool)
+	return policy.OrgSecurityPolicy{
+		Version:                      orgVersion,
+		PrivacyAirlockLocked:         lockedFlag,
+		PrivacyOrgRegexRules:         append([]policy.RegexRule(nil), fallbackRegexRules...),
+		PrivacyDisallowCloudOverride: disallowCloud,
+	}, orgVersion
+}
+
+func extractLiveOrgPolicyMap(airlock map[string]any) (map[string]any, bool) {
 	if len(airlock) == 0 {
-		return nil
+		return nil, false
 	}
-	raw := airlock["regex_rules"]
-	if raw == nil {
-		if polMap, ok := airlock["policy"].(map[string]any); ok {
-			raw = polMap["regex_rules"]
-		}
+	orgMap, ok := airlock["org_policy"].(map[string]any)
+	if !ok || len(orgMap) == 0 {
+		return nil, false
 	}
-	if raw == nil {
-		if orgMap, ok := airlock["org_policy"].(map[string]any); ok {
-			raw = orgMap["regex_rules"]
-		}
+	if locked, hasLocked := orgMap["org_policy_locked"].(bool); hasLocked && !locked {
+		return orgMap, false
 	}
-	if raw == nil {
-		return nil
+	return orgMap, true
+}
+
+func extractLiveOrgAirlockRegexRules(orgMap map[string]any) ([]policy.RegexRule, bool) {
+	if len(orgMap) == 0 {
+		return nil, false
+	}
+	raw, exists := orgMap["regex_rules"]
+	if !exists || raw == nil {
+		return nil, false
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var rules []policy.RegexRule
 	if err := json.Unmarshal(encoded, &rules); err != nil {
-		return nil
+		return nil, false
 	}
-	return rules
+	return rules, true
 }
 
 func canonicalizePrivacyRegexRules(rules []policy.RegexRule) []policy.RegexRule {

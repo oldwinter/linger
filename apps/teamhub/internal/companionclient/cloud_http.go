@@ -667,7 +667,7 @@ func mapTransportError(err error) error {
 		errors.Is(err, airgap.ErrBlocked) {
 		return fmt.Errorf("%w: %w", ErrAirGapped, err)
 	}
-	return err
+	return fmt.Errorf("%w: %w", ErrCloudUpstream, err)
 }
 
 func sanitizeURLPath(rawURL string) string {

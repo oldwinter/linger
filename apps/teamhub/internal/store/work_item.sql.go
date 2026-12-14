@@ -632,7 +632,7 @@ WHERE wi.id=$1::text
         AND caller.account_id=$2::text
         AND caller.kind='human'
   )
-FOR UPDATE OF wi
+FOR NO KEY UPDATE OF wi
 `
 
 type GetWorkItemForHumanForUpdateParams struct {
@@ -1093,6 +1093,64 @@ func (q *Queries) ListUnresolvedChildWorkItems(ctx context.Context, arg ListUnre
 	return items, nil
 }
 
+const listVisibleChildWorkItemSummariesByParentsForAgent = `-- name: ListVisibleChildWorkItemSummariesByParentsForAgent :many
+SELECT wi.parent_work_item_id::text AS parent_work_item_id, wi.id, wi.number, wi.title, wi.state, wi.resolution
+FROM work_items wi
+WHERE wi.tenant_id = $1::text
+  AND wi.parent_work_item_id = ANY($2::text[])
+  AND wi.archived_at IS NULL
+  AND (
+      wi.created_by_actor_id = $3::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = $3::text)
+  )
+ORDER BY wi.number ASC, wi.id ASC
+`
+
+type ListVisibleChildWorkItemSummariesByParentsForAgentParams struct {
+	TenantID     string   `json:"tenant_id"`
+	ParentIds    []string `json:"parent_ids"`
+	AgentActorID string   `json:"agent_actor_id"`
+}
+
+type ListVisibleChildWorkItemSummariesByParentsForAgentRow struct {
+	ParentWorkItemID string      `json:"parent_work_item_id"`
+	ID               string      `json:"id"`
+	Number           int64       `json:"number"`
+	Title            string      `json:"title"`
+	State            string      `json:"state"`
+	Resolution       pgtype.Text `json:"resolution"`
+}
+
+func (q *Queries) ListVisibleChildWorkItemSummariesByParentsForAgent(ctx context.Context, arg ListVisibleChildWorkItemSummariesByParentsForAgentParams) ([]ListVisibleChildWorkItemSummariesByParentsForAgentRow, error) {
+	rows, err := q.db.Query(ctx, listVisibleChildWorkItemSummariesByParentsForAgent, arg.TenantID, arg.ParentIds, arg.AgentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListVisibleChildWorkItemSummariesByParentsForAgentRow{}
+	for rows.Next() {
+		var i ListVisibleChildWorkItemSummariesByParentsForAgentRow
+		if err := rows.Scan(
+			&i.ParentWorkItemID,
+			&i.ID,
+			&i.Number,
+			&i.Title,
+			&i.State,
+			&i.Resolution,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listVisibleRoomDisplayNamesForHuman = `-- name: ListVisibleRoomDisplayNamesForHuman :many
 SELECT r.id,
        CASE
@@ -1139,6 +1197,61 @@ func (q *Queries) ListVisibleRoomDisplayNamesForHuman(ctx context.Context, arg L
 	for rows.Next() {
 		var i ListVisibleRoomDisplayNamesForHumanRow
 		if err := rows.Scan(&i.ID, &i.DisplayName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listVisibleWorkItemSummariesByIDsForAgent = `-- name: ListVisibleWorkItemSummariesByIDsForAgent :many
+SELECT wi.id, wi.number, wi.title, wi.state, wi.resolution
+FROM work_items wi
+WHERE wi.tenant_id = $1::text
+  AND wi.id = ANY($2::text[])
+  AND (
+      wi.created_by_actor_id = $3::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = $3::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = $3::text)
+  )
+ORDER BY wi.number ASC, wi.id ASC
+`
+
+type ListVisibleWorkItemSummariesByIDsForAgentParams struct {
+	TenantID     string   `json:"tenant_id"`
+	WorkItemIds  []string `json:"work_item_ids"`
+	AgentActorID string   `json:"agent_actor_id"`
+}
+
+type ListVisibleWorkItemSummariesByIDsForAgentRow struct {
+	ID         string      `json:"id"`
+	Number     int64       `json:"number"`
+	Title      string      `json:"title"`
+	State      string      `json:"state"`
+	Resolution pgtype.Text `json:"resolution"`
+}
+
+func (q *Queries) ListVisibleWorkItemSummariesByIDsForAgent(ctx context.Context, arg ListVisibleWorkItemSummariesByIDsForAgentParams) ([]ListVisibleWorkItemSummariesByIDsForAgentRow, error) {
+	rows, err := q.db.Query(ctx, listVisibleWorkItemSummariesByIDsForAgent, arg.TenantID, arg.WorkItemIds, arg.AgentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListVisibleWorkItemSummariesByIDsForAgentRow{}
+	for rows.Next() {
+		var i ListVisibleWorkItemSummariesByIDsForAgentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Title,
+			&i.State,
+			&i.Resolution,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1909,6 +2022,17 @@ func (q *Queries) LockWorkItemForWaitingWatchdog(ctx context.Context, id string)
 		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
+}
+
+const lockWorkItemHierarchy = `-- name: LockWorkItemHierarchy :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('work_item_hierarchy:' || $1::text, 0)
+)
+`
+
+func (q *Queries) LockWorkItemHierarchy(ctx context.Context, tenantID string) error {
+	_, err := q.db.Exec(ctx, lockWorkItemHierarchy, tenantID)
+	return err
 }
 
 const markWorkItemWaitingWatchdogNotified = `-- name: MarkWorkItemWaitingWatchdogNotified :one

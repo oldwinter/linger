@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
@@ -107,6 +108,9 @@ func (s *Service) UpdateSecurityPolicy(ctx context.Context, tenantID string, in 
 	}
 	if candidate.CustomRules == nil {
 		candidate.CustomRules = map[string]any{}
+	}
+	if err := validateSecurityPolicyNoNULBytes(candidate); err != nil {
+		return SecurityPolicy{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
 	orgDomainPolicy, err := ToOrgSecurityPolicy(candidate)
@@ -585,4 +589,65 @@ func customRuleRegexRules(rules map[string]any, key string) ([]policy.RegexRule,
 		out = []policy.RegexRule{}
 	}
 	return out, nil
+}
+
+func validateSecurityPolicyNoNULBytes(pol SecurityPolicy) error {
+	for _, s := range pol.AllowedModelProviders {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, '\x00') {
+			return errors.New("allowed_model_providers must not contain NUL bytes or invalid UTF-8")
+		}
+	}
+	for _, s := range pol.AllowedEgressCIDRs {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, '\x00') {
+			return errors.New("allowed_egress_cidrs must not contain NUL bytes or invalid UTF-8")
+		}
+	}
+	for _, s := range pol.AllowedMCPServers {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, '\x00') {
+			return errors.New("allowed_mcp_servers must not contain NUL bytes or invalid UTF-8")
+		}
+	}
+	for _, s := range pol.LockedFields {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, '\x00') {
+			return errors.New("locked_fields must not contain NUL bytes or invalid UTF-8")
+		}
+	}
+	if err := validateAnyNoNULBytes(pol.CustomRules, 0); err != nil {
+		return fmt.Errorf("custom_rules: %w", err)
+	}
+	return nil
+}
+
+func validateAnyNoNULBytes(val any, depth int) error {
+	if depth > 32 {
+		return errors.New("nesting depth exceeded")
+	}
+	switch v := val.(type) {
+	case string:
+		if !utf8.ValidString(v) || strings.ContainsRune(v, '\x00') {
+			return errors.New("must not contain NUL bytes or invalid UTF-8")
+		}
+	case []any:
+		for _, elem := range v {
+			if err := validateAnyNoNULBytes(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	case []string:
+		for _, elem := range v {
+			if !utf8.ValidString(elem) || strings.ContainsRune(elem, '\x00') {
+				return errors.New("must not contain NUL bytes or invalid UTF-8")
+			}
+		}
+	case map[string]any:
+		for k, elem := range v {
+			if !utf8.ValidString(k) || strings.ContainsRune(k, '\x00') {
+				return errors.New("key must not contain NUL bytes or invalid UTF-8")
+			}
+			if err := validateAnyNoNULBytes(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

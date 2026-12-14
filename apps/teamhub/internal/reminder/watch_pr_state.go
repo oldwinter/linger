@@ -490,7 +490,7 @@ func ParseWatchPRState(instruction string) (WatchPRState, bool) {
 // versioned JSON envelope without nesting duplicate markers.
 func EncodeWatchPRInstruction(baseInstruction string, state WatchPRState) (string, error) {
 	base := strings.TrimSpace(StripWatchPRState(baseInstruction))
-	if base == "" {
+	if base == "" || hasInvalidRoutineText(base) {
 		return "", ErrInvalid
 	}
 	canonical, err := NormalizePRSubject(state.PRSubject)

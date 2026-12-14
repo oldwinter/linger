@@ -2,6 +2,8 @@ package app
 
 import (
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -34,6 +36,10 @@ func (a *App) searchTenantMessages(c *gin.Context) {
 	roomID := ""
 	if params.RoomId != nil {
 		roomID = *params.RoomId
+		if !utf8.ValidString(roomID) || strings.ContainsRune(roomID, '\x00') {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room_id is invalid")
+			return
+		}
 	}
 	page, err := a.collaboration.SearchMessages(c.Request.Context(), accountID, tenantID, query, roomID, collaboration.Page{Cursor: cursor, Limit: limit})
 	if a.writeSearchTimeout(c, err) {

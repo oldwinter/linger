@@ -3150,6 +3150,7 @@
     "gameModeActionNone": "暂无让路动作",
     "gameModeActionPausedBackground": "已暂停后台任务",
     "gameModeActionRerouted": "已切换至其他节点",
+    "gameModeActionResumedAfterCooldown": "冷却后已恢复",
     "gameModeActionUnloaded": "已卸载本地模型",
     "gameModeActiveBannerTitle": "自动让路已触发",
     "gameModeCooldown": "剩余冷却时间：{seconds} 秒",
@@ -13102,6 +13103,7 @@
     "benchmarkRecContext": "上下文长度",
     "benchmarkRecEmpty": "该硬件类别暂无匹配的社区推荐配置。",
     "benchmarkRecEngine": "推理引擎",
+    "benchmarkRecHeuristicBadge": "基于硬件规格启发式估算",
     "benchmarkRecKv": "KV 缓存",
     "benchmarkRecMedianP90": "同级中位 {median} · p90 {p90} tok/s",
     "benchmarkRecSamples": "{count} 次同级实测",
@@ -13112,6 +13114,9 @@
     "benchmarkRunAction": "运行基准测试",
     "benchmarkRunningAction": "测试运行中…",
     "benchmarkSchemaLabel": "JSON {pct}%",
+    "benchmarkSlotsCount": {
+      "other": "{count} 并发槽位"
+    },
     "benchmarkSubmitAction": "提交到排行榜",
     "benchmarkSubmitSuccess": "已提交 · 综合超越同级 {overall}%",
     "benchmarkSubmittedBadge": "已提交",

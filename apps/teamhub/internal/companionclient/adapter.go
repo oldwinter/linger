@@ -135,6 +135,7 @@ func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID
 	}
 	incoming := make([]SyncFile, 0)
 	incomingLive := make(map[string][]byte)
+	hasAgentDeletions := false
 	for _, f := range files {
 		if !strings.HasPrefix(f.Path, "agents-bundle/") {
 			continue
@@ -149,7 +150,11 @@ func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID
 			UpdatedAt: f.UpdatedAt,
 			Deleted:   f.Deleted,
 		})
-		if !f.Deleted {
+		if f.Deleted {
+			if strings.HasPrefix(rel, "agents/") {
+				hasAgentDeletions = true
+			}
+		} else {
 			incomingLive[rel] = f.Content
 		}
 	}
@@ -157,8 +162,9 @@ func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID
 		return nil
 	}
 
+	completeIncomingBundle := isCompleteAgentBundleMap(incomingLive)
 	merged := make(map[string][]byte, len(incomingLive))
-	if !isCompleteAgentBundleMap(incomingLive) {
+	if !completeIncomingBundle {
 		baseline, err := a.Collect(ctx, tenantID, accountID)
 		if err != nil {
 			return fmt.Errorf("collect local agent bundle baseline for incremental apply: %w", err)
@@ -228,6 +234,7 @@ func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID
 	}
 	opts := agentpackage.DefaultImportOptions()
 	opts.ConflictPolicy = agentpackage.ConflictPolicyOverwrite
+	opts.PruneAbsentGeneralAgents = completeIncomingBundle || hasAgentDeletions
 	_, err := a.bridge.ImportForSponsor(ctx, accountID, tenantID, buf.Bytes(), opts)
 	return err
 }

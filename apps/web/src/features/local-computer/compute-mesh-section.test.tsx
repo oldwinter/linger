@@ -188,4 +188,36 @@ describe("ComputeMeshSection", () => {
     expect(screen.getByText(zhCN.computeMesh.gameModeTitle)).toBeVisible();
     expect(screen.getByText(zhCN.computeMesh.peersEmpty)).toBeVisible();
   });
+
+  it("maps real Daemon YieldActionKind enums to localized labels instead of raw snake_case", async () => {
+    for (const [action, expected] of [
+      ["pause_background_models", "Background jobs paused"],
+      ["migrate_to_peer", "Rerouted to peer"],
+      ["resume_after_cooldown", "Resumed after cooldown"],
+    ] as const) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/local-computers/{computerId}/compute-mesh",
+        () => ({
+          computer_id: `comp-${action}`,
+          peers: [],
+          game_mode: {
+            enabled: true,
+            state: "yielding",
+            active_action: action,
+            trigger_process: "EldenRing",
+          },
+          is_local_fallback: true,
+          online: true,
+          supported: true,
+        }),
+      );
+
+      const { unmount } = renderSection(`comp-${action}`, runtime, true);
+      expect(await screen.findByText(expected)).toBeVisible();
+      expect(screen.queryByText(action)).not.toBeInTheDocument();
+      unmount();
+    }
+  });
 });

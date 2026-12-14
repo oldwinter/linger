@@ -74,7 +74,7 @@ WHERE wi.id=sqlc.arg(id)::text
         AND caller.account_id=sqlc.arg(account_id)::text
         AND caller.kind='human'
   )
-FOR UPDATE OF wi;
+FOR NO KEY UPDATE OF wi;
 
 -- name: ListWorkItemsForHuman :many
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
@@ -531,6 +531,11 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text AND (
 )
 ORDER BY id FOR NO KEY UPDATE;
 
+-- name: LockWorkItemHierarchy :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('work_item_hierarchy:' || sqlc.arg(tenant_id)::text, 0)
+);
+
 -- name: GetWorkItemParentRow :one
 SELECT id, tenant_id, number, title, state, parent_work_item_id, archived_at
 FROM work_items
@@ -560,6 +565,20 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND id = ANY(sqlc.arg(work_item_ids)::text[])
 ORDER BY number ASC, id ASC;
 
+-- name: ListVisibleWorkItemSummariesByIDsForAgent :many
+SELECT wi.id, wi.number, wi.title, wi.state, wi.resolution
+FROM work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.id = ANY(sqlc.arg(work_item_ids)::text[])
+  AND (
+      wi.created_by_actor_id = sqlc.arg(agent_actor_id)::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
+  )
+ORDER BY wi.number ASC, wi.id ASC;
+
 -- name: ListChildWorkItemSummariesByParents :many
 SELECT parent_work_item_id::text AS parent_work_item_id, id, number, title, state, resolution
 FROM work_items
@@ -567,6 +586,21 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND parent_work_item_id = ANY(sqlc.arg(parent_ids)::text[])
   AND archived_at IS NULL
 ORDER BY number ASC, id ASC;
+
+-- name: ListVisibleChildWorkItemSummariesByParentsForAgent :many
+SELECT wi.parent_work_item_id::text AS parent_work_item_id, wi.id, wi.number, wi.title, wi.state, wi.resolution
+FROM work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.parent_work_item_id = ANY(sqlc.arg(parent_ids)::text[])
+  AND wi.archived_at IS NULL
+  AND (
+      wi.created_by_actor_id = sqlc.arg(agent_actor_id)::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
+  )
+ORDER BY wi.number ASC, wi.id ASC;
 
 -- name: ListOpenBlockingDecisionsForWorkItem :many
 SELECT DISTINCT d.id, d.kind, d.status, d.room_id

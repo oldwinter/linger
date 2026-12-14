@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -432,7 +433,8 @@ func (s *Service) ListVersions(ctx context.Context, input ListVersionsInput) (Pa
 
 func (s *Service) Search(ctx context.Context, input SearchInput) (Page[Document], error) {
 	query, ok := keywordsearch.Normalize(input.Query, keywordsearch.HumanQueryChars)
-	if input.AccountID == "" || !ok || input.Limit < 1 || input.Limit > 100 {
+	if input.AccountID == "" || !ok || input.Limit < 1 || input.Limit > 100 ||
+		strings.ContainsRune(input.TenantID, '\x00') || strings.ContainsRune(input.Cursor, '\x00') {
 		return Page[Document]{}, ErrInvalidInput
 	}
 	input.Query = query

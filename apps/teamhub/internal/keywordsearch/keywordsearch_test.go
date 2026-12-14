@@ -17,6 +17,8 @@ func TestNormalizeCountsCharacters(t *testing.T) {
 	}{
 		{"  Kraken Plan ", "Kraken Plan", true},
 		{"   ", "", false},
+		{"bad\x00doc", "", false},
+		{"bad\xffutf8", "", false},
 		{strings.Repeat("€", HumanQueryChars), strings.Repeat("€", HumanQueryChars), true},
 		{strings.Repeat("€", HumanQueryChars+1), "", false},
 	} {

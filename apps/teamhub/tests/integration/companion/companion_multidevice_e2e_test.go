@@ -62,7 +62,7 @@ func (b *e2eRealAgentPackageBridge) ExportBundleForSponsor(_ context.Context, _,
 	})
 }
 
-func (b *e2eRealAgentPackageBridge) ImportForSponsor(_ context.Context, _, _ string, archiveBytes []byte, _ agentpackage.ImportOptions) (agentpackage.ImportOutcome, error) {
+func (b *e2eRealAgentPackageBridge) ImportForSponsor(_ context.Context, _, _ string, archiveBytes []byte, opts agentpackage.ImportOptions) (agentpackage.ImportOutcome, error) {
 	parsed, err := agentpackage.ParseAndValidateUpload(archiveBytes, "", agentpackage.DefaultLimits())
 	if err != nil {
 		return agentpackage.ImportOutcome{}, err
@@ -75,9 +75,10 @@ func (b *e2eRealAgentPackageBridge) ImportForSponsor(_ context.Context, _, _ str
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	next := make(map[string]agentpackage.ExportSource, len(parsed.Bundle.Agents))
+	incomingSlugs := make(map[string]bool, len(parsed.Bundle.Agents))
 	for _, pkg := range parsed.Bundle.Agents {
-		next[pkg.Slug] = agentpackage.ExportSource{
+		incomingSlugs[pkg.Slug] = true
+		b.agents[pkg.Slug] = agentpackage.ExportSource{
 			Name:           pkg.Manifest.Agent.Name,
 			Description:    pkg.Manifest.Agent.Description,
 			AgentType:      pkg.Manifest.Agent.AgentType,
@@ -86,7 +87,16 @@ func (b *e2eRealAgentPackageBridge) ImportForSponsor(_ context.Context, _, _ str
 			MemoryMarkdown: pkg.MemoryMarkdown,
 		}
 	}
-	b.agents = next
+	// Mirror production agentpackage.Service.ImportForSponsor: only prune absent
+	// General Agents when opts.PruneAbsentGeneralAgents is set (never prune anotherme).
+	if opts.PruneAbsentGeneralAgents {
+		for slug, existing := range b.agents {
+			if existing.AgentType == "anotherme" || incomingSlugs[slug] {
+				continue
+			}
+			delete(b.agents, slug)
+		}
+	}
 	b.myRules = parsed.Bundle.MyRules
 	return agentpackage.ImportOutcome{PackageKind: parsed.PackageKind}, nil
 }

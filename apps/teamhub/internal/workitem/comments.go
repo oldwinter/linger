@@ -25,6 +25,9 @@ type commentActorCommand struct {
 }
 
 func (s *Service) ListCommentsForHuman(ctx context.Context, accountID, workItemID, cursor string, limit int32) (CommentPage, error) {
+	if containsInvalidText(workItemID) {
+		return CommentPage{}, ErrInvalid
+	}
 	queries := store.New(s.pool)
 	if _, err := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{ID: workItemID, AccountID: accountID}); errors.Is(err, pgx.ErrNoRows) {
 		return CommentPage{}, ErrNotFound
@@ -35,6 +38,9 @@ func (s *Service) ListCommentsForHuman(ctx context.Context, accountID, workItemI
 }
 
 func (s *Service) ListCommentsForAgent(ctx context.Context, agentManagementID, workItemID, cursor string, limit int32) (CommentPage, error) {
+	if containsInvalidText(workItemID) {
+		return CommentPage{}, ErrInvalid
+	}
 	queries := store.New(s.pool)
 	actor, err := agentActor(ctx, queries, agentManagementID)
 	if err != nil {
@@ -159,6 +165,13 @@ func (s *Service) beginHumanCommentCommand(ctx context.Context, accountID, workI
 }
 
 func (s *Service) beginAgentCommentCommand(ctx context.Context, agentManagementID, workItemID string) (commentActorCommand, error) {
+	return s.beginAgentCommentCommandWithOptions(ctx, agentManagementID, workItemID, false)
+}
+
+func (s *Service) beginAgentCommentCommandWithOptions(ctx context.Context, agentManagementID, workItemID string, lockHierarchy bool) (commentActorCommand, error) {
+	if containsInvalidText(workItemID) {
+		return commentActorCommand{}, ErrInvalid
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return commentActorCommand{}, err
@@ -168,6 +181,14 @@ func (s *Service) beginAgentCommentCommand(ctx context.Context, agentManagementI
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return commentActorCommand{}, err
+	}
+	if lockHierarchy {
+		// Serialize tenant-wide parent reparenting before taking row locks so
+		// concurrent multi-node cycles and 2-node swaps never race or deadlock.
+		if err := queries.LockWorkItemHierarchy(ctx, actor.TenantID); err != nil {
+			_ = tx.Rollback(ctx)
+			return commentActorCommand{}, err
+		}
 	}
 	item, err := queries.GetWorkItemForAgentForUpdate(ctx, store.GetWorkItemForAgentForUpdateParams{
 		ID: workItemID, TenantID: actor.TenantID, AgentActorID: actor.ID,
@@ -184,13 +205,13 @@ func (s *Service) beginAgentCommentCommand(ctx context.Context, agentManagementI
 }
 
 func normalizeComment(input CommentInput) (CommentInput, []string, []byte, error) {
-	if input.Body == "" || utf8.RuneCountInString(input.Body) > 50000 || len(input.Segments) < 1 || len(input.Segments) > 1000 {
+	if input.Body == "" || containsInvalidText(input.Body) || utf8.RuneCountInString(input.Body) > 50000 || len(input.Segments) < 1 || len(input.Segments) > 1000 {
 		return CommentInput{}, nil, nil, ErrInvalid
 	}
 	var body strings.Builder
 	referenceSet := map[string]struct{}{}
 	for _, segment := range input.Segments {
-		if segment.Content == "" || utf8.RuneCountInString(segment.Content) > 50000 {
+		if segment.Content == "" || containsInvalidText(segment.Content) || utf8.RuneCountInString(segment.Content) > 50000 {
 			return CommentInput{}, nil, nil, ErrInvalid
 		}
 		switch segment.Type {
@@ -199,7 +220,7 @@ func normalizeComment(input CommentInput) (CommentInput, []string, []byte, error
 				return CommentInput{}, nil, nil, ErrInvalid
 			}
 		case "reference":
-			if segment.ActorID == "" {
+			if segment.ActorID == "" || containsInvalidText(segment.ActorID) {
 				return CommentInput{}, nil, nil, ErrInvalid
 			}
 			referenceSet[segment.ActorID] = struct{}{}

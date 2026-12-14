@@ -10,7 +10,12 @@ import (
 )
 
 func (a *App) deleteRoom(c *gin.Context) {
-	err := a.collaboration.DeleteRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"))
+	roomID := c.Param("roomId")
+	if !isValidAgentIdentifier(roomID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room_id is invalid")
+		return
+	}
+	err := a.collaboration.DeleteRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "room was not found")

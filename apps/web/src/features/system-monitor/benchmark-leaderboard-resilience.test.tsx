@@ -345,4 +345,61 @@ describe("BenchmarkLeaderboardPanel chaos resilience (#967)", () => {
       expect(badge.textContent?.trim().length).toBeGreaterThan(0);
     }
   });
+
+  it("renders fallback_heuristic hardware recommendations and localized slot counts instead of 4s (#1199)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", localBenchmarkLeaderboardPath, () => ({
+      axis: "speed",
+      entries: [
+        {
+          axis_score: 48.2,
+          rank: 1,
+          submission: {
+            badges: [],
+            context_window: 32_768,
+            created_at: "2026-12-12T09:55:00Z",
+            decode_tok_s: 48.2,
+            engine: "omlx",
+            gpu_model: "Apple M4 Pro",
+            hardware_class: "apple_silicon_uma",
+            id: "sub-slots-label",
+            memory_total_gb: 24,
+            model_id: "qwen3-8b:4bit",
+            quant: "Q4_K_M",
+            slots: 4,
+            tok_s_per_watt: 2.3,
+          },
+        },
+      ],
+      has_more: false,
+      limit: 8,
+      offset: 0,
+      total: 1,
+    }));
+
+    runtime.server.on("GET", localBenchmarkRecommendationsPath, () => ({
+      badges: [],
+      best_quant: "Q4_K_M",
+      gpu_model: "Apple M4 Pro",
+      hardware_class: "apple_silicon_uma",
+      match_scope: "fallback_heuristic",
+      median_decode_tok_s: 0,
+      median_prefill_tok_s: 0,
+      memory_gb: 24,
+      p90_decode_tok_s: 0,
+      recommended_context_window: 32_768,
+      recommended_engine: "omlx",
+      recommended_kv_quant: "q8_0",
+      recommended_slots: 4,
+      sample_count: 0,
+    }));
+
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByText("Heuristic estimate from hardware specs"),
+    ).toBeVisible();
+    expect(screen.getByText("Q4_K_M · 4 slots")).toBeVisible();
+    expect(screen.queryByText("Q4_K_M · 4s")).not.toBeInTheDocument();
+  });
 });
