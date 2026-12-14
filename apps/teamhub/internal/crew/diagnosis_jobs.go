@@ -342,11 +342,11 @@ func sanitizeDiagnosisJobError(err error) (string, string) {
 }
 
 func (s *Service) launchOrJoinDiagnosisJob(
-	parentCtx context.Context,
 	tenantID, ownerActorID string,
 	origin httpapi.CrewSuggestionOrigin,
 	parsed parsedDiagnoseParams,
 ) (*diagnosisJobRecord, bool) {
+	parentCtx := s.baseLifecycleContext()
 	key := diagnosisOwnerKey{tenantID: tenantID, ownerActorID: ownerActorID}
 	now := s.clockNow()
 
@@ -439,7 +439,7 @@ func (s *Service) StartDiagnosisForOwner(
 		return httpapi.CrewDiagnoseAcceptedResponse{}, err
 	}
 
-	rec, _ := s.launchOrJoinDiagnosisJob(s.baseLifecycleContext(), tenantID, ownerActorID, origin, parsed)
+	rec, _ := s.launchOrJoinDiagnosisJob(tenantID, ownerActorID, origin, parsed)
 	s.jobsMu.Lock()
 	snapshot := cloneDiagnosisJob(rec.job)
 	s.jobsMu.Unlock()
@@ -448,6 +448,21 @@ func (s *Service) StartDiagnosisForOwner(
 		DiagnosisJob:     snapshot,
 		CrewStateVersion: ownerState.StateVersion,
 	}, nil
+}
+
+func (s *Service) waitForDetachedDiagnosisJob(
+	ctx context.Context,
+	tenantID, ownerActorID string,
+	origin httpapi.CrewSuggestionOrigin,
+	parsed parsedDiagnoseParams,
+) (httpapi.CrewDiagnoseResponse, error) {
+	rec, _ := s.launchOrJoinDiagnosisJob(tenantID, ownerActorID, origin, parsed)
+	select {
+	case <-rec.done:
+		return rec.resp, rec.err
+	case <-ctx.Done():
+		return httpapi.CrewDiagnoseResponse{}, ctx.Err()
+	}
 }
 
 // CancelDiagnosisForOwner explicitly cancels an in-flight diagnosis job for (tenantID, ownerActorID)

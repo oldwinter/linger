@@ -14,6 +14,7 @@ import {
   CREW_BEFORE_PANE_STYLE,
   CREW_JADE_BADGE_STYLE,
   CREW_JADE_TEXT_STYLE,
+  CREW_MUTED_BODY_TEXT_CLASS,
   CREW_STEP_ACTIVE_RING_STYLE,
 } from "./crew-styles";
 import { crewMessages as m } from "./crew.messages";
@@ -126,7 +127,7 @@ export function CrewAnalysisProgressCard({
               {t(m.analysisStep1Title)}
             </p>
             <p
-              className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]"
+              className={CREW_MUTED_BODY_TEXT_CLASS}
               data-testid="crew-analysis-step1-desc"
             >
               {step1Done
@@ -175,7 +176,7 @@ export function CrewAnalysisProgressCard({
             >
               {t(m.analysisStep2Title)}
             </p>
-            <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            <p className={CREW_MUTED_BODY_TEXT_CLASS}>
               {step2Done
                 ? t(m.analysisStep2Done)
                 : step2Active
@@ -222,7 +223,7 @@ export function CrewAnalysisProgressCard({
             >
               {t(m.analysisStep3Title)}
             </p>
-            <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            <p className={CREW_MUTED_BODY_TEXT_CLASS}>
               {step3Active
                 ? t(m.analysisStep3Running)
                 : t(m.analysisStep3Pending)}

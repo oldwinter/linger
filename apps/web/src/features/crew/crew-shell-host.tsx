@@ -46,6 +46,17 @@ export type CrewShellHostProps =
       readonly mode: "background";
       readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
       readonly tenantId: string;
+    }
+  | {
+      readonly accountId: string;
+      readonly anotherMeActorId?: string;
+      readonly anotherMeRoomId?: string;
+      readonly intent: CrewOrganizerOpenIntent | null;
+      readonly mode: "workspace";
+      readonly onClose: () => void;
+      readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
+      readonly rooms: readonly TeamHubRoomListItem[];
+      readonly tenantId: string;
     };
 
 function CrewBackgroundStatusHost({
@@ -127,6 +138,37 @@ export default function CrewShellHost(props: CrewShellHostProps) {
           tenantId={props.tenantId}
         />
       </Suspense>
+    );
+  }
+
+  if (props.mode === "workspace") {
+    const anotherMeName =
+      props.rooms.find((room) => room.id === props.anotherMeRoomId)?.direct_peer
+        ?.display_name ?? "Another Me";
+    return (
+      <>
+        {props.anotherMeRoomId ? (
+          <CrewBackgroundStatusHost
+            accountId={props.accountId}
+            anotherMeRoomId={props.anotherMeRoomId}
+            onOpenOrganizer={props.onOpenOrganizer}
+            tenantId={props.tenantId}
+          />
+        ) : null}
+        {props.intent ? (
+          <Suspense fallback={null}>
+            <LazyCrewOrganizerDialog
+              accountId={props.accountId}
+              anotherMeActorId={props.anotherMeActorId}
+              anotherMeName={anotherMeName}
+              intent={props.intent}
+              key={`${props.accountId}:${props.tenantId}:${props.intent.revisionId ?? props.intent.suggestionId ?? "manual"}`}
+              onClose={props.onClose}
+              tenantId={props.tenantId}
+            />
+          </Suspense>
+        ) : null}
+      </>
     );
   }
 

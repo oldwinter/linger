@@ -312,13 +312,7 @@ func (s *Service) DiagnoseForOwner(
 		return httpapi.CrewDiagnoseResponse{}, ErrModelUnconfigured
 	}
 	if s.detachSyncJobs {
-		rec, _ := s.launchOrJoinDiagnosisJob(s.baseLifecycleContext(), tenantID, ownerActorID, origin, parsed)
-		select {
-		case <-rec.done:
-			return rec.resp, rec.err
-		case <-ctx.Done():
-			return httpapi.CrewDiagnoseResponse{}, ctx.Err()
-		}
+		return s.waitForDetachedDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed)
 	}
 	return s.executeDiagnosisPipeline(ctx, tenantID, ownerActorID, origin, parsed, nil)
 }

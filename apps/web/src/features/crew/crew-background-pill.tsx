@@ -179,6 +179,7 @@ export function CrewBackgroundPill({
             aria-label={t(em.backgroundPillDismissAria)}
             className="mr-1 flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
             data-testid="crew-background-pill-dismiss"
+            data-voice-close=""
             onClick={() => dismissCrewBackgroundPill(scopeKey)}
             type="button"
           >

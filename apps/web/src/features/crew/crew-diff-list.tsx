@@ -55,11 +55,13 @@ import {
   CREW_ACTION_BADGE_ROLE_STYLE,
   CREW_AFTER_PANE_STYLE,
   CREW_BEFORE_PANE_STYLE,
+  CREW_CONSTRAINT_PILL_CLASS,
   CREW_FLOW_ENTRY_NODE_STYLE,
   CREW_FLOW_GATE_BADGE_STYLE,
   CREW_JADE_BADGE_STYLE,
   CREW_JADE_TEXT_STYLE,
   CREW_MEMBER_CHIP_STYLE,
+  CREW_MUTED_BODY_TEXT_CLASS,
   CREW_TEXT_INPUT_CLASS,
 } from "./crew-styles";
 import { crewMessages as m } from "./crew.messages";
@@ -85,20 +87,20 @@ function resolveActionBadge(
   switch (op.kind) {
     case "upsert_scenario":
       return {
-        label: t(m.diffBadgeScenarioEntry),
         style: CREW_ACTION_BADGE_ENTRY_STYLE,
+        text: t(m.diffBadgeScenarioEntry),
       };
     case "set_scenario_role":
       return {
-        label: t(m.diffBadgeScenarioRole),
         style: CREW_ACTION_BADGE_ROLE_STYLE,
+        text: t(m.diffBadgeScenarioRole),
       };
     case "upsert_group": {
       const exists = Boolean(
         op.payload.group_key && existingGroupKeys.has(op.payload.group_key),
       );
       const count = item.groupMembers.length;
-      const label =
+      const text =
         count > 0
           ? t(
               exists
@@ -108,24 +110,24 @@ function resolveActionBadge(
             )
           : t(exists ? m.diffBadgeUpdateGroup : m.diffBadgeCreateGroup);
       return {
-        label,
         style: CREW_ACTION_BADGE_GROUP_STYLE,
+        text,
       };
     }
     case "assign_group_member":
       return {
-        label: t(m.diffBadgeAssignMember),
         style: CREW_ACTION_BADGE_GROUP_STYLE,
+        text: t(m.diffBadgeAssignMember),
       };
     case "remove_group_member":
       return {
-        label: t(m.diffBadgeRemoveMember),
         style: CREW_ACTION_BADGE_ROLE_STYLE,
+        text: t(m.diffBadgeRemoveMember),
       };
     case "remove_scenario_role":
       return {
-        label: t(m.diffBadgeRemoveRole),
         style: CREW_ACTION_BADGE_ROLE_STYLE,
+        text: t(m.diffBadgeRemoveRole),
       };
   }
 }
@@ -401,7 +403,7 @@ export function CrewDiffList({
                         className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium"
                         style={actionBadge.style}
                       >
-                        {actionBadge.label}
+                        {actionBadge.text}
                       </span>
                       {op.payload.focus_area ? (
                         <span
@@ -511,7 +513,7 @@ export function CrewDiffList({
                                 : t(m.diffUnavailableHelperBadge)}
                             </span>
                           </span>
-                          <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                          <p className={CREW_MUTED_BODY_TEXT_CLASS}>
                             {helperStatus === "archived"
                               ? t(m.diffArchivedHelperHint)
                               : t(m.diffUnavailableHelperHint)}
@@ -537,7 +539,7 @@ export function CrewDiffList({
                           {constraintTag ? (
                             <div className="flex flex-wrap gap-1.5 pt-0.5">
                               <span
-                                className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs text-muted-foreground"
+                                className={CREW_CONSTRAINT_PILL_CLASS}
                                 data-crew-impact-scope={op.operation_id}
                                 style={CREW_MEMBER_CHIP_STYLE}
                               >

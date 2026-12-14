@@ -63,6 +63,12 @@ export const CREW_TEXT_INPUT_CLASS =
 export const CREW_WARNING_BANNER_CLASS =
   "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) p-3 text-xs text-foreground";
 
+export const CREW_MUTED_BODY_TEXT_CLASS =
+  "text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]";
+
+export const CREW_CONSTRAINT_PILL_CLASS =
+  "inline-flex items-center rounded-md border px-2 py-0.5 text-xs text-muted-foreground";
+
 export const CREW_PETAL_SELECTED_STYLE: CSSProperties = {
   fill: "color-mix(in srgb, var(--town-lake-700) 22%, var(--app-surface))",
   stroke: "var(--town-lake-700)",

@@ -36,6 +36,7 @@ import type {
 } from "./crew-model";
 import {
   CREW_AFTER_PANE_STYLE,
+  CREW_CONSTRAINT_PILL_CLASS,
   CREW_JADE_TEXT_STYLE,
   CREW_MEMBER_CHIP_STYLE,
   CREW_WARNING_BANNER_CLASS,
@@ -316,7 +317,7 @@ export function CrewConfirmStep({
                 {constraintTag ? (
                   <div className="flex flex-wrap gap-1.5">
                     <span
-                      className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs text-muted-foreground"
+                      className={CREW_CONSTRAINT_PILL_CLASS}
                       data-crew-confirm-impact-scope={op.operation_id}
                       style={CREW_MEMBER_CHIP_STYLE}
                     >
