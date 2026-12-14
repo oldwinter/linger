@@ -130,7 +130,7 @@ export function HelperArchivedDialog({
     <ModalDialog
       closeOnBackdrop
       onClose={onClose}
-      size="md"
+      size="lg"
       title={t(sm.archivedHelpersTitle)}
     >
       <div
@@ -175,32 +175,42 @@ export function HelperArchivedDialog({
             </p>
           </div>
         ) : (
-          <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+          <ul className="workspace-scrollbar max-h-[55vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-card">
             {filtered.map((item) => {
               const purposeLabel = item.purpose
                 ? t(HELPER_PURPOSE_META[item.purpose].label)
                 : t(sm.archived);
+              const subtitle =
+                item.expectation || item.description
+                  ? `${purposeLabel} · ${item.expectation || item.description}`
+                  : purposeLabel;
               return (
                 <li
-                  className="flex flex-wrap items-center gap-3 px-3.5 py-3 transition-colors hover:bg-app-hover/60"
+                  className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5 px-3.5 py-3 transition-colors hover:bg-app-hover/60"
                   key={item.actorId ?? item.roomId}
                 >
-                  <HelperPurposeIconTile
-                    archived
-                    purpose={item.purpose}
-                    size="md"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium text-foreground">
-                      {item.name}
-                    </p>
-                    <p className="mt-0.5 truncate text-xs text-app-muted">
-                      {item.expectation || item.description
-                        ? `${purposeLabel} · ${item.expectation || item.description}`
-                        : purposeLabel}
-                    </p>
+                  <div className="flex min-w-[220px] flex-1 items-center gap-3">
+                    <HelperPurposeIconTile
+                      archived
+                      purpose={item.purpose}
+                      size="md"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className="truncate text-sm font-medium text-foreground"
+                        title={item.name}
+                      >
+                        {item.name}
+                      </p>
+                      <p
+                        className="mt-0.5 truncate text-xs text-app-muted"
+                        title={subtitle}
+                      >
+                        {subtitle}
+                      </p>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
                     {onRequestReuse ? (
                       <Button
                         onClick={() => {

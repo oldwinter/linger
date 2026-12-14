@@ -160,24 +160,26 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
           </SettingRow>
         )}
         <AppearanceSettingRow />
-        <SettingRow
-          description={t(
-            navigationMessages.customizeNavigationSettingsDescription,
-          )}
-          label={t(navigationMessages.customizeNavigationSettingsTitle)}
-        >
-          <Button
-            onClick={() => setNavCustomizerOpen(true)}
-            size="compact"
-            tone="secondary"
+        {!mode?.simple ? (
+          <SettingRow
+            description={t(
+              navigationMessages.customizeNavigationSettingsDescription,
+            )}
+            label={t(navigationMessages.customizeNavigationSettingsTitle)}
           >
-            {t(navigationMessages.customizeNavigationButton)}
-          </Button>
-        </SettingRow>
+            <Button
+              onClick={() => setNavCustomizerOpen(true)}
+              size="compact"
+              tone="secondary"
+            >
+              {t(navigationMessages.customizeNavigationButton)}
+            </Button>
+          </SettingRow>
+        ) : null}
         <DesktopNotificationsSettings accountId={accountId} embedded />
         <DesktopPreventSleep hint={null} />
       </SettingsCard>
-      {navCustomizerOpen ? (
+      {navCustomizerOpen && !mode?.simple ? (
         <Suspense fallback={null}>
           <PrimaryNavCustomizerDialog
             onChange={updatePreferences}

@@ -144,7 +144,9 @@ const MAGI_PRESET_ID_SET = new Set<string>(MAGI_READING_PRESET_IDS);
 export function isMagiReadingCard(card: JuryVerdictCard): boolean {
   return (
     Array.isArray(card.jurors) &&
-    card.jurors.some((juror) => MAGI_PRESET_ID_SET.has(juror.persona_id))
+    card.jurors.some(
+      (juror) => Boolean(juror) && MAGI_PRESET_ID_SET.has(juror.persona_id),
+    )
   );
 }
 
@@ -327,6 +329,7 @@ export function sanitizeSingleLine(
   maxRunes: number,
   fallback = "",
 ): string {
+  if (typeof value !== "string") return fallback;
   let cleaned = "";
   let prevWasSpace = false;
   for (const ch of value) {
@@ -361,6 +364,7 @@ export function sanitizeMultiline(
   maxRunes: number,
   fallback = "",
 ): string {
+  if (typeof value !== "string") return fallback;
   const normalized = value.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
   let cleaned = "";
   for (const ch of normalized) {
@@ -394,10 +398,26 @@ export function sanitizeAndClipRunes(
  * counts/lengths, single-line vs multiline control-character parity) before
  * posting via `POST /v0/rooms/:roomId/jury-verdicts`.
  */
+const DEFAULT_MEMORY_GUARD: JuryVerdictMemoryGuard = {
+  constrained_24gb: false,
+  max_active_debates: 1,
+  effective_concurrency: 1,
+  active_local_model_id: null,
+  multi_local_blocked: false,
+  shared_prefix_cache_enabled: false,
+  estimated_kv_delta_mib: 0,
+};
+
 export function normalizeVerdictCardForRoom(
   card: JuryVerdictCard,
 ): JuryVerdictCard {
-  const jurors = card.jurors.slice(0, MAX_JURY_JURORS).map((juror) => ({
+  const rawJurors = Array.isArray(card.jurors)
+    ? card.jurors.filter(
+        (juror): juror is JuryJurorVerdict =>
+          typeof juror === "object" && juror !== null,
+      )
+    : [];
+  const jurors = rawJurors.slice(0, MAX_JURY_JURORS).map((juror) => ({
     ...juror,
     persona_id: sanitizeSingleLine(juror.persona_id, 80, "juror"),
     name: sanitizeSingleLine(juror.name, 120, "Juror"),
@@ -410,7 +430,8 @@ export function normalizeVerdictCardForRoom(
     ),
   }));
 
-  const consensus = card.consensus
+  const rawConsensus = Array.isArray(card.consensus) ? card.consensus : [];
+  const consensus = rawConsensus
     .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, MAX_JURY_LIST_ITEMS);
@@ -418,26 +439,42 @@ export function normalizeVerdictCardForRoom(
   const maxNextSteps = isMagiReadingCard(card)
     ? MAGI_MAX_PROPOSITIONS
     : MAX_JURY_LIST_ITEMS;
-  const recommendedNextSteps = card.recommended_next_steps
+  const rawNextSteps = Array.isArray(card.recommended_next_steps)
+    ? card.recommended_next_steps
+    : [];
+  const recommendedNextSteps = rawNextSteps
     .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, maxNextSteps);
 
-  const divergences = card.divergences
+  const rawDivergences = Array.isArray(card.divergences)
+    ? card.divergences.filter(
+        (div): div is JuryDivergence => typeof div === "object" && div !== null,
+      )
+    : [];
+  const divergences = rawDivergences
     .slice(0, MAX_JURY_DIVERGENCES)
-    .map((div) => ({
-      topic: sanitizeMultiline(div.topic, MAX_JURY_DIVERGENCE_TOPIC_RUNES),
-      positions: div.positions
-        .slice(0, MAX_JURY_JURORS)
-        .map((pos) => ({
-          personaId: sanitizeSingleLine(pos.personaId, 80),
-          stance: sanitizeMultiline(
-            pos.stance,
-            MAX_JURY_DIVERGENCE_STANCE_RUNES,
-          ),
-        }))
-        .filter((pos) => pos.personaId.length > 0 && pos.stance.length > 0),
-    }))
+    .map((div) => {
+      const rawPositions = Array.isArray(div.positions)
+        ? div.positions.filter(
+            (pos): pos is JuryDivergencePosition =>
+              typeof pos === "object" && pos !== null,
+          )
+        : [];
+      return {
+        topic: sanitizeMultiline(div.topic, MAX_JURY_DIVERGENCE_TOPIC_RUNES),
+        positions: rawPositions
+          .slice(0, MAX_JURY_JURORS)
+          .map((pos) => ({
+            personaId: sanitizeSingleLine(pos.personaId, 80),
+            stance: sanitizeMultiline(
+              pos.stance,
+              MAX_JURY_DIVERGENCE_STANCE_RUNES,
+            ),
+          }))
+          .filter((pos) => pos.personaId.length > 0 && pos.stance.length > 0),
+      };
+    })
     .filter((div) => div.topic.length > 0);
 
   const redacted =
@@ -447,11 +484,16 @@ export function normalizeVerdictCardForRoom(
       ? Math.round(card.airlock_redacted_count)
       : undefined;
 
-  const estimatedKv = Number.isFinite(card.memory_guard.estimated_kv_delta_mib)
-    ? Math.max(0, card.memory_guard.estimated_kv_delta_mib)
+  const rawMemoryGuard =
+    typeof card.memory_guard === "object" && card.memory_guard !== null
+      ? card.memory_guard
+      : DEFAULT_MEMORY_GUARD;
+
+  const estimatedKv = Number.isFinite(rawMemoryGuard.estimated_kv_delta_mib)
+    ? Math.max(0, rawMemoryGuard.estimated_kv_delta_mib)
     : 0;
 
-  const rawActiveLocalModelId = card.memory_guard.active_local_model_id;
+  const rawActiveLocalModelId = rawMemoryGuard.active_local_model_id;
   const activeLocalModelId =
     typeof rawActiveLocalModelId === "string"
       ? sanitizeSingleLine(rawActiveLocalModelId, 200) || null
@@ -481,7 +523,8 @@ export function normalizeVerdictCardForRoom(
       Number.isFinite(card.total_tokens) ? Math.round(card.total_tokens) : 0,
     ),
     memory_guard: {
-      ...card.memory_guard,
+      ...DEFAULT_MEMORY_GUARD,
+      ...rawMemoryGuard,
       active_local_model_id: activeLocalModelId,
       estimated_kv_delta_mib: estimatedKv,
     },

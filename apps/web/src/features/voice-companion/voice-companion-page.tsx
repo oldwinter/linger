@@ -16,9 +16,14 @@ import {
   useRef,
   useState,
 } from "react";
-import { useInRouterContext, useParams, useSearchParams } from "react-router";
+import {
+  Link,
+  useInRouterContext,
+  useParams,
+  useSearchParams,
+} from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -45,7 +50,11 @@ import type {
 import { getLanguage } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
-import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
+import {
+  createVoiceCompanionClient,
+  VoiceCompanionApiError,
+  type VoiceCompanionClient,
+} from "./api";
 import { CommutePodcastPlayer } from "./commute-podcast-player";
 import { MeetingCoachSidebar } from "./meeting-coach-sidebar";
 import {
@@ -342,8 +351,34 @@ function findMorningBriefingRoutine(
   });
 }
 
-function formatError(error: unknown): string | null {
+function isVoicePackUnavailableError(error: unknown): boolean {
+  if (!(error instanceof VoiceCompanionApiError)) return false;
+  const code = error.code?.toUpperCase();
+  return code === "VOICE_COMPANION_UNAVAILABLE" || error.status === 503;
+}
+
+function formatVoiceCompanionError(
+  error: unknown,
+  t: ReturnType<typeof useTranslation>["t"],
+): string | null {
   if (!error) return null;
+  if (error instanceof VoiceCompanionApiError) {
+    const code = error.code?.toUpperCase();
+    if (code === "VOICE_COMPANION_UNAVAILABLE" || error.status === 503) {
+      return t(m.voicePackGuidanceBody);
+    }
+    if (code === "VOICE_COMPANION_UPSTREAM_TIMEOUT" || error.status === 504) {
+      return t(m.serviceTimeoutError);
+    }
+    if (
+      code === "VOICE_COMPANION_UPSTREAM_FAILED" ||
+      code === "NETWORK_ERROR" ||
+      error.status === 502 ||
+      error.status === 0
+    ) {
+      return t(m.errorLoadingState);
+    }
+  }
   return errorMessage(error);
 }
 
@@ -361,6 +396,7 @@ function VoiceCompanionPageContent({
   scope: scopeProp,
 }: VoiceCompanionPageContentProps) {
   const { language, t } = useTranslation();
+  const inRouter = useInRouterContext();
   const worldRadioEnabled = useExperimentalFeature("voice-companion-bot-fm");
   const effectiveTab: PrimaryWorkspaceTab =
     activeTab === "world-radio" && !worldRadioEnabled ? "briefing" : activeTab;
@@ -766,16 +802,24 @@ function VoiceCompanionPageContent({
   const allErrored = showMeetingCoach
     ? briefingQuery.isError && coachQuery.isError
     : briefingQuery.isError;
-  const primaryLoadError = showMeetingCoach
-    ? (formatError(briefingQuery.error) ?? formatError(coachQuery.error))
-    : formatError(briefingQuery.error);
+  const primaryErrorObj = showMeetingCoach
+    ? (briefingQuery.error ?? coachQuery.error)
+    : briefingQuery.error;
+  const primaryLoadError = formatVoiceCompanionError(primaryErrorObj, t);
+  const tabRequiresVoiceCompanion =
+    effectiveTab === "briefing" || effectiveTab === "studio";
+  const isOptionalVoicePackUnavailable =
+    allErrored && isVoicePackUnavailableError(primaryErrorObj);
 
   const morningRoutineState: BriefingRoutineState | undefined = anotherMeRoomId
     ? {
         supported: true,
         scheduled: Boolean(existingMorningRoutine?.enabled),
         isPending: scheduleMorningRoutineMutation.isPending,
-        errorMessage: formatError(scheduleMorningRoutineMutation.error),
+        errorMessage: formatVoiceCompanionError(
+          scheduleMorningRoutineMutation.error,
+          t,
+        ),
       }
     : undefined;
 
@@ -879,10 +923,18 @@ function VoiceCompanionPageContent({
           >
             {t(m.tabMeetingCoach)}
           </Button>
-          {allErrored ? (
-            <StatusPill tone="danger">
-              {t(m.serviceUnavailableBadge)}
-            </StatusPill>
+          {allErrored && tabRequiresVoiceCompanion ? (
+            isOptionalVoicePackUnavailable ? (
+              <span data-testid="voice-pack-optional-badge">
+                <StatusPill tone="neutral">
+                  {t(m.voicePackOptionalBadge)}
+                </StatusPill>
+              </span>
+            ) : (
+              <StatusPill tone="danger">
+                {t(m.serviceUnavailableBadge)}
+              </StatusPill>
+            )
           ) : (
             <div
               className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1.5 text-xs text-app-muted"
@@ -933,6 +985,83 @@ function VoiceCompanionPageContent({
             >
               <LazyWorldRadioStage embedded tenantId={tenantId} />
             </Suspense>
+          ) : isOptionalVoicePackUnavailable ? (
+            <section
+              className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-5"
+              data-testid="voice-pack-guidance-card"
+              role="status"
+            >
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-app-ink">
+                  {t(m.voicePackGuidanceTitle)}
+                </h2>
+                <p className="text-xs leading-relaxed text-app-muted">
+                  {t(m.voicePackGuidanceBody)}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {tenantId && inRouter ? (
+                  <>
+                    <Link
+                      className={buttonClassName({
+                        size: "compact",
+                        tone: "primary",
+                      })}
+                      data-testid="voice-pack-open-voice-settings"
+                      to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
+                    >
+                      {t(m.openVoiceSettingsLink)}
+                    </Link>
+                    <Link
+                      className={buttonClassName({
+                        size: "compact",
+                        tone: "secondary",
+                      })}
+                      data-testid="voice-pack-open-core-modules"
+                      to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
+                    >
+                      {t(m.openCoreModulesLink)}
+                    </Link>
+                  </>
+                ) : null}
+                <Button
+                  data-testid="voice-pack-switch-bot-fm"
+                  onClick={() => onSelectTab("bot-fm")}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={AudioWave01Icon} size={13} />
+                  {t(m.switchToBotFmAction)}
+                </Button>
+                {worldRadioEnabled ? (
+                  <Button
+                    data-testid="voice-pack-switch-world-radio"
+                    onClick={() => onSelectTab("world-radio")}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={Globe02Icon} size={13} />
+                    {t(m.switchToWorldRadioAction)}
+                  </Button>
+                ) : null}
+                <Button
+                  data-voice-risk="confirm"
+                  onClick={() => {
+                    void briefingQuery.refetch();
+                    if (showMeetingCoach) {
+                      void coachQuery.refetch();
+                    }
+                  }}
+                  size="compact"
+                  tone="ghost"
+                  type="button"
+                >
+                  {t(m.retryButton)}
+                </Button>
+              </div>
+            </section>
           ) : (
             <div className="flex flex-col items-start gap-3">
               <FormFeedback tone="danger">
@@ -978,9 +1107,9 @@ function VoiceCompanionPageContent({
                 contextCounts={contextCounts}
                 errorMessage={
                   handoffError ??
-                  formatError(generateBriefing.error) ??
-                  formatError(controlPlayback.error) ??
-                  formatError(briefingQuery.error)
+                  formatVoiceCompanionError(generateBriefing.error, t) ??
+                  formatVoiceCompanionError(controlPlayback.error, t) ??
+                  formatVoiceCompanionError(briefingQuery.error, t)
                 }
                 isControlling={controlPlayback.isPending}
                 isGenerating={generateBriefing.isPending}
@@ -1020,10 +1149,10 @@ function VoiceCompanionPageContent({
                     EMPTY_VOICE_REGISTRY.assignments
                   }
                   errorMessage={
-                    formatError(registerVoice.error) ??
-                    formatError(assignVoiceRole.error) ??
-                    formatError(deleteVoice.error) ??
-                    formatError(voiceRegistryQuery.error)
+                    formatVoiceCompanionError(registerVoice.error, t) ??
+                    formatVoiceCompanionError(assignVoiceRole.error, t) ??
+                    formatVoiceCompanionError(deleteVoice.error, t) ??
+                    formatVoiceCompanionError(voiceRegistryQuery.error, t)
                   }
                   isAssigning={assignVoiceRole.isPending}
                   isDeleting={deleteVoice.isPending}
@@ -1053,10 +1182,10 @@ function VoiceCompanionPageContent({
           {showMeetingCoach ? (
             <MeetingCoachSidebar
               errorMessage={
-                formatError(toggleQuietMode.error) ??
-                formatError(pinCoachCard.error) ??
-                formatError(resetCoach.error) ??
-                formatError(coachQuery.error)
+                formatVoiceCompanionError(toggleQuietMode.error, t) ??
+                formatVoiceCompanionError(pinCoachCard.error, t) ??
+                formatVoiceCompanionError(resetCoach.error, t) ??
+                formatVoiceCompanionError(coachQuery.error, t)
               }
               isUpdating={
                 toggleQuietMode.isPending ||

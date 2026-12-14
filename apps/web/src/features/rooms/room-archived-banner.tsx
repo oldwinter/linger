@@ -1,4 +1,5 @@
 import { Archive02Icon, ArchiveRestoreIcon } from "@hugeicons/core-free-icons";
+import { useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -27,6 +28,7 @@ export function RoomArchivedBanner({
 }) {
   const t = useT();
   const archive = useRoomArchive(room.tenant_id);
+  const restoreLockRef = useRef(false);
   const targetRoomId = room.parent_room_id ?? room.id;
   const isArchivedHelper = Boolean(room.direct_peer_archived);
   const roomName =
@@ -56,11 +58,20 @@ export function RoomArchivedBanner({
                   onRestoreHelper();
                   return;
                 }
-                archive.mutate({
-                  archived: false,
-                  roomId: targetRoomId,
-                  roomName,
-                });
+                if (restoreLockRef.current || archive.isPending) return;
+                restoreLockRef.current = true;
+                archive.mutate(
+                  {
+                    archived: false,
+                    roomId: targetRoomId,
+                    roomName,
+                  },
+                  {
+                    onSettled: () => {
+                      restoreLockRef.current = false;
+                    },
+                  },
+                );
               }}
               size={compact ? "compact" : "default"}
               tone="primary"

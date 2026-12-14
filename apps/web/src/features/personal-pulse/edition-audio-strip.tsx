@@ -6,6 +6,7 @@ import { Link } from "react-router";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import {
@@ -34,6 +35,7 @@ export function EditionAudioStrip({
   readonly tenantId: string;
 }) {
   const { language, t } = useTranslation();
+  const botFmEnabled = useExperimentalFeature("voice-companion-bot-fm");
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   const playerRef = useRef<ReturnType<typeof createVoiceTtsPlayer> | null>(
@@ -185,17 +187,19 @@ export function EditionAudioStrip({
         </p>
       </div>
 
-      <Link
-        className={buttonClassName({
-          className: "order-2 shrink-0 rounded-lg sm:order-3",
-          size: "compact",
-          tone: "secondary",
-        })}
-        to={`/t/${encodeURIComponent(tenantId)}/briefing?tab=bot-fm`}
-      >
-        <Icon icon={HeadphonesIcon} size={13} />
-        {t(m.openBotFm)}
-      </Link>
+      {botFmEnabled ? (
+        <Link
+          className={buttonClassName({
+            className: "order-2 shrink-0 rounded-lg sm:order-3",
+            size: "compact",
+            tone: "secondary",
+          })}
+          to={`/t/${encodeURIComponent(tenantId)}/briefing?tab=bot-fm`}
+        >
+          <Icon icon={HeadphonesIcon} size={13} />
+          {t(m.openBotFm)}
+        </Link>
+      ) : null}
     </div>
   );
 }

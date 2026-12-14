@@ -809,12 +809,18 @@ export function HelperCreateEditDialog({
           </p>
         </section>
 
-        <label className="block space-y-1.5">
-          <span className="block text-xs font-medium text-app-ink">
+        <div className="block space-y-1.5">
+          <label
+            className="block text-xs font-medium text-app-ink"
+            htmlFor={`${formId}-follow-up`}
+          >
             {t(purposeMeta.followUpLabel)}
-          </span>
+          </label>
           <input
+            aria-label={t(purposeMeta.followUpLabel)}
             className={HELPER_INPUT_CLASS}
+            data-helper-followup-purpose={purpose}
+            id={`${formId}-follow-up`}
             maxLength={140}
             onChange={(event) =>
               setExpectationsByPurpose((current) => ({
@@ -826,7 +832,7 @@ export function HelperCreateEditDialog({
             type="text"
             value={currentExpectation}
           />
-        </label>
+        </div>
 
         <label className="block space-y-1.5">
           <span className="block text-xs font-medium text-app-ink">

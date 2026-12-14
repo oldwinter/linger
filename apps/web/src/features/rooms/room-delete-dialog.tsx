@@ -54,6 +54,7 @@ export function RoomDeleteDialog({
   const mountedRef = useRef(false);
   const deletionConfirmedRef = useRef(false);
   const cacheClearedRef = useRef(false);
+  const actionLockRef = useRef(false);
   const [awaitingRouteExit, setAwaitingRouteExit] = useState(false);
 
   function removeDeletedRoomQuery() {
@@ -113,9 +114,11 @@ export function RoomDeleteDialog({
           current
             ? {
                 ...current,
-                items: current.items.filter(
-                  (candidate) => candidate.id !== room.id,
-                ),
+                items: Array.isArray(current.items)
+                  ? current.items.filter(
+                      (candidate) => candidate.id !== room.id,
+                    )
+                  : [],
               }
             : current,
       );
@@ -135,6 +138,11 @@ export function RoomDeleteDialog({
           ? `/t/${tenantId}/rooms/${fallbackRoomId}/chat`
           : `/t/${tenantId}/rooms`;
       await navigate(destination, { replace: true });
+    },
+    onSettled: () => {
+      if (!deletionConfirmedRef.current) {
+        actionLockRef.current = false;
+      }
     },
   });
   const archiveRoom = useRoomArchive(tenantId);
@@ -163,7 +171,9 @@ export function RoomDeleteDialog({
           message={descriptionMessage}
           tags={{
             name: (text) => (
-              <strong className="font-semibold text-foreground">{text}</strong>
+              <strong className="font-semibold text-foreground [overflow-wrap:anywhere]">
+                {text}
+              </strong>
             ),
           }}
           values={{ name: room.name }}
@@ -186,12 +196,19 @@ export function RoomDeleteDialog({
               data-voice-risk="never"
               disabled={closingLocked}
               loading={archiveRoom.isPending}
-              onClick={() =>
+              onClick={() => {
+                if (closingLocked || actionLockRef.current) return;
+                actionLockRef.current = true;
                 archiveRoom.mutate(
                   { archived: true, roomId: room.id, roomName: room.name },
-                  { onSuccess: () => onClose() },
-                )
-              }
+                  {
+                    onSuccess: () => onClose(),
+                    onSettled: () => {
+                      actionLockRef.current = false;
+                    },
+                  },
+                );
+              }}
               tone="secondary"
             >
               <Icon icon={Archive02Icon} size={16} />
@@ -202,7 +219,11 @@ export function RoomDeleteDialog({
             data-voice-risk="never"
             disabled={closingLocked}
             loading={deleteBusy}
-            onClick={() => deleteRoom.mutate()}
+            onClick={() => {
+              if (closingLocked || actionLockRef.current) return;
+              actionLockRef.current = true;
+              deleteRoom.mutate();
+            }}
             tone="danger"
           >
             <Icon icon={Delete02Icon} size={16} />

@@ -168,6 +168,7 @@ export function JuryComposerDialog({
   const [postIdempotencyKey, setPostIdempotencyKey] = useState<string>("");
 
   const runAbortRef = useRef<AbortController | null>(null);
+  const postingRef = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -375,7 +376,8 @@ export function JuryComposerDialog({
   }
 
   async function handlePostToRoom() {
-    if (!verdictCard || isPosting) return;
+    if (!verdictCard || postingRef.current || isPosting) return;
+    postingRef.current = true;
     setErrorText(null);
     setIsPosting(true);
     const key = postIdempotencyKey || createIdempotencyKey();
@@ -392,6 +394,7 @@ export function JuryComposerDialog({
     } catch (error: unknown) {
       setErrorText(formatError(error, "single_local"));
     } finally {
+      postingRef.current = false;
       setIsPosting(false);
     }
   }

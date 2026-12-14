@@ -12,7 +12,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { DesktopOnboardingLxMilestoneId } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -34,6 +34,14 @@ export function OnboardingLxChecklistDrawer() {
   const mode = useWorkspaceMode();
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const drawerRef = useRef<HTMLElement>(null);
+  const [opener] = useState<HTMLElement | null>(() =>
+    typeof document !== "undefined" &&
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement !== document.body
+      ? document.activeElement
+      : null,
+  );
   const { isDesktop, desktopState, state } = onboarding;
   const phonesQuery = useQuery({
     ...pairedPhonesQueryOptions(client),
@@ -54,6 +62,29 @@ export function OnboardingLxChecklistDrawer() {
     desktopState?.shortcuts.quickPanel.accelerator ??
     "CommandOrControl+Alt+Space";
   const keys = formatAcceleratorInline(accel, platform);
+
+  useLayoutEffect(() => {
+    const drawerEl = drawerRef.current;
+    if (drawerEl && !drawerEl.contains(document.activeElement)) {
+      drawerEl.focus({ preventScroll: true });
+    }
+    return () => {
+      if (!opener) return;
+      queueMicrotask(() => {
+        const active = document.activeElement;
+        if (
+          active !== null &&
+          active !== document.body &&
+          active !== document.documentElement
+        ) {
+          return;
+        }
+        if (opener.isConnected && !opener.closest("[inert]")) {
+          opener.focus();
+        }
+      });
+    };
+  }, [opener]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -166,9 +197,12 @@ export function OnboardingLxChecklistDrawer() {
       />
       <aside
         aria-label={t(m.checklistTitle)}
-        className="olx-drawer"
+        aria-modal="true"
+        className="olx-drawer focus:outline-none"
         data-testid="onboarding-lx-checklist-drawer"
+        ref={drawerRef}
         role="dialog"
+        tabIndex={-1}
       >
         <div className="border-b border-border px-4 py-3.5">
           <div className="flex items-start justify-between gap-2">

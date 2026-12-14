@@ -126,6 +126,8 @@ function RoomSettingsContent({
   const [sharing, setSharing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const archiveLockRef = useRef(false);
+  const leaveLockRef = useRef(false);
   const leave = useRoomParticipation(room);
   const archive = useRoomArchive(room.tenant_id);
   const t = useT();
@@ -202,13 +204,22 @@ function RoomSettingsContent({
                 data-voice-risk="never"
                 disabled={archive.isPending}
                 loading={archive.isPending}
-                onClick={() =>
-                  archive.mutate({
-                    archived: !isArchived,
-                    roomId: room.id,
-                    roomName: roomDisplayName,
-                  })
-                }
+                onClick={() => {
+                  if (archiveLockRef.current || archive.isPending) return;
+                  archiveLockRef.current = true;
+                  archive.mutate(
+                    {
+                      archived: !isArchived,
+                      roomId: room.id,
+                      roomName: roomDisplayName,
+                    },
+                    {
+                      onSettled: () => {
+                        archiveLockRef.current = false;
+                      },
+                    },
+                  );
+                }}
                 size="compact"
                 tone={isArchived ? "primary" : "secondary"}
               >
@@ -323,9 +334,16 @@ function RoomSettingsContent({
                 data-voice-risk="never"
                 tone="danger"
                 loading={leave.isPending}
-                onClick={() =>
-                  leave.mutate("left", { onSuccess: () => setLeaving(false) })
-                }
+                onClick={() => {
+                  if (leaveLockRef.current || leave.isPending) return;
+                  leaveLockRef.current = true;
+                  leave.mutate("left", {
+                    onSuccess: () => setLeaving(false),
+                    onSettled: () => {
+                      leaveLockRef.current = false;
+                    },
+                  });
+                }}
               >
                 {t(m.leave)}
               </Button>

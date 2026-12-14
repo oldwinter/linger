@@ -12,7 +12,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -75,6 +75,8 @@ export function LocalVaultsPanel({
 
   const [mounting, setMounting] = useState(false);
   const [busyVaultId, setBusyVaultId] = useState<string | null>(null);
+  const mountingRef = useRef(false);
+  const busyVaultIdsRef = useRef<Set<string>>(new Set());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingVaultId, setEditingVaultId] = useState<string | null>(null);
   const [draftAccessMode, setDraftAccessMode] =
@@ -109,7 +111,8 @@ export function LocalVaultsPanel({
   };
 
   const handleMount = async () => {
-    if (!desktop) return;
+    if (!desktop || mountingRef.current) return;
+    mountingRef.current = true;
     setMounting(true);
     setActionError(null);
     try {
@@ -120,11 +123,14 @@ export function LocalVaultsPanel({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
+      mountingRef.current = false;
       setMounting(false);
     }
   };
 
   const handleReindex = async (vaultId: string) => {
+    if (busyVaultIdsRef.current.has(vaultId)) return;
+    busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
@@ -139,7 +145,8 @@ export function LocalVaultsPanel({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusyVaultId(null);
+      busyVaultIdsRef.current.delete(vaultId);
+      setBusyVaultId((current) => (current === vaultId ? null : current));
     }
   };
 
@@ -151,7 +158,8 @@ export function LocalVaultsPanel({
         : String(error);
 
   const handleUnmount = async (vaultId: string) => {
-    if (!desktop) return;
+    if (!desktop || busyVaultIdsRef.current.has(vaultId)) return;
+    busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
@@ -164,11 +172,14 @@ export function LocalVaultsPanel({
     } catch (error) {
       setActionError(formatActionError(error));
     } finally {
-      setBusyVaultId(null);
+      busyVaultIdsRef.current.delete(vaultId);
+      setBusyVaultId((current) => (current === vaultId ? null : current));
     }
   };
 
   const handleSaveAccess = async (vaultId: string) => {
+    if (busyVaultIdsRef.current.has(vaultId)) return;
+    busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
@@ -186,7 +197,8 @@ export function LocalVaultsPanel({
     } catch (error) {
       setActionError(formatActionError(error));
     } finally {
-      setBusyVaultId(null);
+      busyVaultIdsRef.current.delete(vaultId);
+      setBusyVaultId((current) => (current === vaultId ? null : current));
     }
   };
 
@@ -450,6 +462,10 @@ export function LocalVaultsPanel({
                         data-vault-attach-toggle={vault.vault_id}
                         disabled={isBusy}
                         onClick={() => {
+                          if (busyVaultIdsRef.current.has(vault.vault_id)) {
+                            return;
+                          }
+                          busyVaultIdsRef.current.add(vault.vault_id);
                           setBusyVaultId(vault.vault_id);
                           void onToggleAttach(vault, !isAttached)
                             .catch((error: unknown) =>
@@ -459,7 +475,12 @@ export function LocalVaultsPanel({
                                   : String(error),
                               ),
                             )
-                            .finally(() => setBusyVaultId(null));
+                            .finally(() => {
+                              busyVaultIdsRef.current.delete(vault.vault_id);
+                              setBusyVaultId((current) =>
+                                current === vault.vault_id ? null : current,
+                              );
+                            });
                         }}
                         size="compact"
                         tone={isAttached ? "subtle" : "primary"}

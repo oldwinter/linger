@@ -67,6 +67,7 @@ export function TerminalLightView({
   const hasInitialScrollRef = useRef(false);
   const prevTextRef = useRef<string | undefined>(undefined);
   const feedbackTimerRef = useRef<number | null>(null);
+  const busyActionRef = useRef<string | null>(null);
 
   const [lines, setLines] = useState(120);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -164,7 +165,8 @@ export function TerminalLightView({
     fn: () => Promise<void>,
     options?: { readonly successText?: string },
   ) {
-    if (busyAction !== null) return;
+    if (busyActionRef.current !== null || busyAction !== null) return;
+    busyActionRef.current = label;
     setBusyAction(label);
     setFeedback(null);
     try {
@@ -194,6 +196,7 @@ export function TerminalLightView({
         });
       }
     } finally {
+      busyActionRef.current = null;
       setBusyAction(null);
     }
   }
@@ -201,7 +204,15 @@ export function TerminalLightView({
   function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = prompt.trim();
-    if (!canWrite || !text || !isLive || busyAction !== null) return;
+    if (
+      !canWrite ||
+      !text ||
+      !isLive ||
+      busyActionRef.current !== null ||
+      busyAction !== null
+    ) {
+      return;
+    }
     void runAction(
       "send",
       async () => {

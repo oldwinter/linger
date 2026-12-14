@@ -1,5 +1,5 @@
 import { useMutation, useMutationState } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { createTeamHubIdempotencyKey as createResumeRequestId } from "@/features/teamhub/teamhub-client";
 import type {
@@ -96,6 +96,7 @@ export function RestartResumeButton({
 }) {
   const t = useT();
   const [requestId] = useState(createResumeRequestId);
+  const resumingRef = useRef(false);
   const mutationKey = ["room-resume", ...scopeKey, controlKey];
   const previous = useMutationState({
     filters: {
@@ -150,14 +151,22 @@ export function RestartResumeButton({
         data-voice-risk="never"
         disabled={pending}
         onClick={() => {
-          if (pending) return;
-          mutation.mutate({
-            requestId:
-              previous?.status === "error"
-                ? (previous.variables as ResumeVariables).requestId
-                : requestId,
-            runId,
-          });
+          if (pending || resumingRef.current) return;
+          resumingRef.current = true;
+          mutation.mutate(
+            {
+              requestId:
+                previous?.status === "error"
+                  ? (previous.variables as ResumeVariables).requestId
+                  : requestId,
+              runId,
+            },
+            {
+              onSettled: () => {
+                resumingRef.current = false;
+              },
+            },
+          );
         }}
         type="button"
       >

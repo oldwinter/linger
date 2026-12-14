@@ -294,9 +294,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(
       screen.getByRole("button", { name: "Listen to edition" }),
     ).toHaveClass("rounded-lg");
-    expect(screen.getByRole("link", { name: "Open Bot FM" })).toHaveClass(
-      "rounded-lg",
-    );
+    expect(screen.queryByRole("link", { name: "Open Bot FM" })).toBeNull();
   });
 
   it("uses singular grammar for 1 pending Needs You item and renders error alert on failed Moments feedback", async () => {
