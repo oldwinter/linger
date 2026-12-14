@@ -240,4 +240,57 @@ describe("JumpPage", () => {
       "/t/tenant-northstar/rooms",
     );
   });
+
+  it("truncates long unspaced titles inside bounded flex rows so the detail label stays inside 390px viewports (#1195)", async () => {
+    const longUnspacedTitle =
+      "ChaosRoom_https://example.com/extremely/long/unbroken/path/segment/that/would/overflow/mobile/viewport/390x844";
+    const runtime = createTestTeamHubRuntime();
+    const owner = runtime.seed.identity.actors[0]!;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+        items: [
+          {
+            created_at: "2026-12-01T00:00:00Z",
+            created_by: owner,
+            id: "room-long-unspaced",
+            kind: "room",
+            latest_room_seq: 1,
+            name: longUnspacedTitle,
+            read_through_room_seq: 1,
+            tenant_id: runtime.seed.tenant.id,
+            unread_mention_count: 0,
+            unread_message_count: 0,
+            updated_at: "2026-12-12T10:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/memory", () => ({ items: [] }));
+
+    const router = createMemoryRouter(
+      [{ element: <JumpPage />, path: "/t/:tenantId/jump" }],
+      { initialEntries: ["/t/tenant-northstar/jump"] },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const list = await screen.findByRole("listbox", { name: "Places" });
+    expect(list).toHaveClass("min-w-0");
+
+    const titleSpan = await within(list).findByText(longUnspacedTitle);
+    const link = titleSpan.closest("a")!;
+    const option = link.closest("li")!;
+    const detailSpan = within(link).getByText("Room");
+
+    expect(option).toHaveClass("min-w-0");
+    expect(link).toHaveClass("min-w-0", "overflow-hidden");
+    expect(titleSpan).toHaveClass("min-w-0", "flex-1", "truncate");
+    expect(titleSpan).toHaveAttribute("title", longUnspacedTitle);
+    expect(detailSpan).toHaveClass("shrink-0");
+  });
 });

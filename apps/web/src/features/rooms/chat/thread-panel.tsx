@@ -524,9 +524,9 @@ function ThreadPanelContent({
         {headerSummary ? (
           <p
             className="min-w-0 flex-1 truncate text-xs text-app-subtle"
-            title={`${threadReplyLabel(headerSummary.replyCount)} · ${headerSummary.participants.join(", ")}`}
+            title={`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.participants.join(", ")}`}
           >
-            {`${threadReplyLabel(headerSummary.replyCount)} · ${headerSummary.short}`}
+            {`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.short}`}
           </p>
         ) : (
           <span className="min-w-0 flex-1" />
