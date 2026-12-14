@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,7 @@ type AntigravityModelRuntime struct {
 	Executable      string
 	Version         string
 	Model           string
+	OfferedModels   []string
 	Environment     map[string]string
 	Dir             string
 	Root            string
@@ -112,6 +114,7 @@ type antigravityModelSession struct {
 	proc           *antigravityPrintProcess
 	reader         *bufio.Reader
 	model          string
+	offeredModels  []string
 	turns          int
 	prevUsage      antigravityPrintUsage
 	stopOnce       sync.Once
@@ -325,6 +328,7 @@ func startAntigravityModelSession(
 		proc:           proc,
 		reader:         bufio.NewReaderSize(proc.stdout, 64<<10),
 		model:          reportedModel,
+		offeredModels:  slices.Clone(runtime.OfferedModels),
 	}, nil
 }
 
@@ -446,7 +450,12 @@ func (s *antigravityModelSession) failureError(ctx context.Context, resultErr st
 	}
 	code, message, diag := antigravityPrintErrorFailure(resultErr, s.proc.stderr.text(), s.proc.stderr.sawAuthPrompt())
 	if code == "model_not_offered" {
-		message = FormatAntigravityModelNotOffered(s.model, nil)
+		if s.model != "" && slices.Contains(s.offeredModels, s.model) {
+			code = "model_service_error"
+			message = FormatAntigravityModelSelectionUnavailable(s.model)
+		} else {
+			message = FormatAntigravityModelNotOffered(s.model, nil)
+		}
 	}
 	if message == "" {
 		if ioErr != nil {

@@ -44,11 +44,12 @@ func newAgyResidentHarness(t *testing.T, mode string, extra map[string]string) *
 	record := filepath.Join(base, "requests.jsonl")
 	pidFile := filepath.Join(base, "pids.txt")
 	env := map[string]string{
-		agyFakeEnv:             mode,
-		agyFakeRecordEnv:       record,
-		agyFakePIDFileEnv:      pidFile,
-		agyFakeCapabilitiesEnv: "full",
-		"HOME":                 home,
+		agyFakeEnv:                         mode,
+		agyFakeRecordEnv:                   record,
+		agyFakePIDFileEnv:                  pidFile,
+		agyFakeCapabilitiesEnv:             "full",
+		"HOME":                             home,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
 	}
 	for k, v := range extra {
 		env[k] = v

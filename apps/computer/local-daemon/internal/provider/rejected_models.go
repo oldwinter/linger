@@ -3,6 +3,8 @@ package provider
 import (
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -91,6 +93,46 @@ func (r *RejectedModels) Reject(runtimeType, modelID string) {
 		r.rejected[runtimeType] = make(map[string]modelRejection)
 	}
 	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: r.fingerprintLocked(runtimeType)}
+}
+
+// ReconcileOffered clears refused models for runtimeType that appear in a
+// fresh, non-cached ready catalog whose probe started strictly after each
+// model's rejection timestamp. It returns the sorted list of cleared model IDs.
+func (r *RejectedModels) ReconcileOffered(runtimeType string, observedAt time.Time, offered []RuntimeModel) []string {
+	if r == nil || runtimeType == "" || observedAt.IsZero() || len(offered) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entries := r.rejected[runtimeType]
+	if len(entries) == 0 {
+		return nil
+	}
+	offeredIDs := make(map[string]struct{}, len(offered))
+	for _, model := range offered {
+		if id := strings.TrimSpace(model.ID); id != "" {
+			offeredIDs[id] = struct{}{}
+		}
+	}
+	if len(offeredIDs) == 0 {
+		return nil
+	}
+	var reconciled []string
+	for modelID, rejection := range entries {
+		if !observedAt.After(rejection.at) {
+			continue
+		}
+		if _, ok := offeredIDs[modelID]; !ok {
+			continue
+		}
+		delete(entries, modelID)
+		reconciled = append(reconciled, modelID)
+	}
+	if len(entries) == 0 {
+		delete(r.rejected, runtimeType)
+	}
+	slices.Sort(reconciled)
+	return reconciled
 }
 
 // Filter returns the diagnostics without models the current login refused. A

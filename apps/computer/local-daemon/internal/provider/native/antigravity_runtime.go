@@ -380,7 +380,7 @@ func newAntigravityTurn(
 		turnID: "antigravity-turn-" + piRandomHex(12),
 		hookEP: proc.hookEP,
 		events: make(chan Event, antigravityEventBuffer), outcome: make(chan Outcome, 1),
-		wakeCh: make(chan struct{}, 1), done: make(chan struct{}),
+		wakeCh: make(chan struct{}, 1), configOptionsCh: make(chan struct{}, 1), done: make(chan struct{}),
 		tools: map[string]BackgroundTool{}, phase: "running",
 		requests: newModelRequestClock(GranularityDelta),
 	}
@@ -461,13 +461,14 @@ type antigravityTurn struct {
 	hookEP     *AntigravityHookEndpoint
 	earlyExit  bool
 
-	events       chan Event
-	outcome      chan Outcome
-	wakeCh       chan struct{}
-	done         chan struct{}
-	emitMu       sync.RWMutex
-	eventsClosed bool
-	requests     *modelRequestClock
+	events          chan Event
+	outcome         chan Outcome
+	wakeCh          chan struct{}
+	configOptionsCh chan struct{}
+	done            chan struct{}
+	emitMu          sync.RWMutex
+	eventsClosed    bool
+	requests        *modelRequestClock
 
 	mu sync.Mutex
 	// prompting is set once session/prompt is sent; updates before it are
@@ -503,7 +504,9 @@ type antigravityTurn struct {
 	publishedTools map[string]string
 	transcript     acpTranscriptBuffer
 	// lastUpdate is when the prompted session last reported anything.
-	lastUpdate time.Time
+	lastUpdate             time.Time
+	configOptions          []acpConfigOption
+	configOptionsSessionID string
 }
 
 func (t *antigravityTurn) transcriptSnapshot() []permission.TranscriptEntry {
@@ -964,85 +967,6 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			ElapsedMs:    time.Since(started).Milliseconds(),
 		}
 	}
-	modelNotOffered := func(requested string, offered []string, defaultModel, source string, rawErr error) Outcome {
-		suggestions := offered
-		offeredCount := len(offered)
-		if len(suggestions) == 0 && len(spec.OfferedModels) > 0 {
-			suggestions = spec.OfferedModels
-			offeredCount = len(spec.OfferedModels)
-		}
-		msg := FormatAntigravityModelNotOffered(requested, suggestions)
-		attrs := []any{
-			"provider", "antigravity",
-			"requested_model", requested,
-			"offered_models_count", offeredCount,
-			"failure_code", "model_not_offered",
-			"source", source,
-		}
-		if defaultModel != "" {
-			attrs = append(attrs, "default_model", defaultModel)
-		}
-		if len(suggestions) > 0 {
-			attrs = append(attrs, "offered_models", suggestions)
-		}
-		if rawErr != nil {
-			attrs = append(attrs, "raw_error", rawErr.Error())
-		}
-		t.logSessionEvent(slog.LevelWarn, "antigravity.model.not_offered", attrs...)
-		return Outcome{
-			Status:             statusFailed,
-			FailureCode:        "model_not_offered",
-			Error:              msg,
-			PublicDetail:       msg,
-			ModelRejected:      true,
-			OfferedModelsCount: &offeredCount,
-			ElapsedMs:          time.Since(started).Milliseconds(),
-		}
-	}
-	thinkingLevelNotOffered := func(requested string, offered []string, source string, rawErr error) Outcome {
-		msg := formatAntigravityThinkingLevelNotOffered(requested, offered)
-		attrs := []any{
-			"provider", "antigravity",
-			"requested_effort", requested,
-			"offered_efforts_count", len(offered),
-			"failure_code", "model_not_offered",
-			"source", source,
-		}
-		if rawErr != nil {
-			attrs = append(attrs, "raw_error", rawErr.Error())
-		}
-		t.logSessionEvent(slog.LevelWarn, "antigravity.thinking_level.not_offered", attrs...)
-		return Outcome{
-			Status:       statusFailed,
-			FailureCode:  "model_not_offered",
-			Error:        msg,
-			PublicDetail: msg,
-			ElapsedMs:    time.Since(started).Milliseconds(),
-		}
-	}
-	optionFailed := func(kind, value string, offered []string, defaultModel string, err error) Outcome {
-		code, diag := acpOptionFailureDiagnostics(err)
-		if code == "model_not_offered" {
-			if kind == "model" {
-				return modelNotOffered(value, offered, defaultModel, "acp_reject", err)
-			}
-			return thinkingLevelNotOffered(value, offered, "acp_reject", err)
-		}
-		fallback := "Antigravity could not apply the selected model"
-		label := "model"
-		if kind == "thought_level" {
-			fallback = "Antigravity could not apply the selected thinking level"
-			label = "thinking level"
-		}
-		return Outcome{
-			Status:       statusFailed,
-			FailureCode:  code,
-			Error:        "Antigravity " + label + " " + value + " could not be selected: " + err.Error(),
-			PublicDetail: acpPublicErrorMessage(fallback, err),
-			Diagnostics:  diag,
-			ElapsedMs:    time.Since(started).Milliseconds(),
-		}
-	}
 	buildSessionParams := func(mcpServers []any, resumeID string) map[string]any {
 		if mcpServers == nil {
 			mcpServers = []any{}
@@ -1199,6 +1123,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		defaultModel := acpConfigValue(session.ConfigOptions, "model")
 		defaultEffort := acpConfigValue(session.ConfigOptions, "thought_level")
 		offeredModels, offeredPairs, offeredEfforts := antigravitySessionOfferedOptions(session)
+		offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
+			sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
+		)
 		t.mu.Lock()
 		t.sessionID = sessionID
 		t.mu.Unlock()
@@ -1218,12 +1145,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.mu.Unlock()
 
 		if spec.Model != "" && spec.Model != antigravityDefaultModel {
-			if !antigravitySessionOffersModel(offeredModels, offeredPairs, spec.Model) {
-				return modelNotOffered(spec.Model, offeredModels, defaultModel, "session_config", nil)
-			}
-			options, err := t.configure(sessionID, "model", spec.Model)
-			if err != nil {
-				return optionFailed("model", spec.Model, offeredModels, defaultModel, err)
+			var options []acpConfigOption
+			var failOut *Outcome
+			options, defaultModel, failOut = t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
+			if failOut != nil {
+				return *failOut
 			}
 			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
 				offeredEfforts = updatedEfforts
@@ -1237,10 +1163,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		if spec.Effort != "" {
 			if len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, spec.Effort) {
-				return thinkingLevelNotOffered(spec.Effort, offeredEfforts, "session_config", nil)
+				return t.thinkingLevelNotOfferedOutcome(started, spec.Effort, offeredEfforts, "session_config", nil)
 			}
 			if _, err := t.configure(sessionID, "thought_level", spec.Effort); err != nil {
-				return optionFailed("thought_level", spec.Effort, offeredEfforts, defaultModel, err)
+				return t.optionFailedOutcome(started, "thought_level", spec.Effort, offeredEfforts, nil, defaultModel, err)
 			}
 			t.proc.mu.Lock()
 			t.proc.appliedEffort = spec.Effort
@@ -1351,12 +1277,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		modelChanged := false
 		if targetModel != "" && targetModel != appliedModel {
-			if modelRequested && !antigravitySessionOffersModel(offeredModels, offeredPairs, targetModel) {
-				return modelNotOffered(targetModel, offeredModels, defaultModel, "session_config", nil)
-			}
-			options, err := t.configure(sessionID, "model", targetModel)
-			if err != nil {
-				return optionFailed("model", targetModel, offeredModels, defaultModel, err)
+			var options []acpConfigOption
+			var failOut *Outcome
+			options, defaultModel, failOut = t.configureModelOption(started, sessionID, targetModel, modelRequested, offeredModels, offeredPairs, defaultModel)
+			if failOut != nil {
+				return *failOut
 			}
 			appliedModel = targetModel
 			explicitModelSet = modelRequested
@@ -1386,10 +1311,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		if targetEffort != "" && (targetEffort != appliedEffort || modelChanged) {
 			if effortRequested && len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, targetEffort) {
-				return thinkingLevelNotOffered(targetEffort, offeredEfforts, "session_config", nil)
+				return t.thinkingLevelNotOfferedOutcome(started, targetEffort, offeredEfforts, "session_config", nil)
 			}
 			if _, err := t.configure(sessionID, "thought_level", targetEffort); err != nil {
-				return optionFailed("thought_level", targetEffort, offeredEfforts, defaultModel, err)
+				return t.optionFailedOutcome(started, "thought_level", targetEffort, offeredEfforts, nil, defaultModel, err)
 			}
 			t.proc.mu.Lock()
 			t.proc.appliedEffort = targetEffort
@@ -1871,17 +1796,18 @@ func (t *antigravityTurn) handle(frame acpFrame) {
 }
 
 type acpUpdate struct {
-	SessionUpdate string          `json:"sessionUpdate"`
-	Content       json.RawMessage `json:"content"`
-	Name          string          `json:"name"`
-	MessageID     string          `json:"messageId"`
-	ToolCallID    string          `json:"toolCallId"`
-	Title         string          `json:"title"`
-	Kind          string          `json:"kind"`
-	Status        string          `json:"status"`
-	RawInput      json.RawMessage `json:"rawInput"`
-	RawOutput     json.RawMessage `json:"rawOutput"`
-	Used          *int64          `json:"used,omitempty"`
+	SessionUpdate string            `json:"sessionUpdate"`
+	Content       json.RawMessage   `json:"content"`
+	Name          string            `json:"name"`
+	MessageID     string            `json:"messageId"`
+	ToolCallID    string            `json:"toolCallId"`
+	Title         string            `json:"title"`
+	Kind          string            `json:"kind"`
+	Status        string            `json:"status"`
+	RawInput      json.RawMessage   `json:"rawInput"`
+	RawOutput     json.RawMessage   `json:"rawOutput"`
+	Used          *int64            `json:"used,omitempty"`
+	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 	Entries       []struct {
 		Content string `json:"content"`
 		Status  string `json:"status"`
@@ -1913,6 +1839,12 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		return
 	}
 	prompting := t.prompting
+	notifyConfigOptions := false
+	if update.SessionUpdate == "config_option_update" && len(antigravityConfigOptionValues(update.ConfigOptions, "model")) > 0 {
+		t.configOptions = slices.Clone(update.ConfigOptions)
+		t.configOptionsSessionID = envelope.SessionID
+		notifyConfigOptions = true
+	}
 	if !prompting && update.SessionUpdate == "user_message_chunk" {
 		t.replayedPrompts++
 	}
@@ -1928,6 +1860,12 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		}
 	}
 	t.mu.Unlock()
+	if notifyConfigOptions {
+		select {
+		case t.configOptionsCh <- struct{}{}:
+		default:
+		}
+	}
 	if !prompting {
 		return
 	}

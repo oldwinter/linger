@@ -425,4 +425,53 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			t.Fatalf("expected ErrModelSessionMismatch on stopping process, got %v", mismatchErr)
 		}
 	})
+
+	t.Run("offered_model_unknown_error_is_transient_not_rejected", func(t *testing.T) {
+		sessions := &AntigravityModelSessions{}
+		defer sessions.Close()
+		rtTransient := AntigravityModelRuntime{
+			Executable:    program,
+			Version:       "1.5.21",
+			Model:         "unknown-model",
+			OfferedModels: []string{"unknown-model", "gemini-flash"},
+			Environment:   map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"},
+			Dir:           workDir,
+			Root:          t.TempDir(),
+		}
+		_, err := sessions.Run(t.Context(), rtTransient, AntigravityModelCall{
+			Session:      "offered-transient",
+			Instructions: "Rules",
+			Input:        "hello",
+			Effort:       "low",
+		})
+		var modelErr *AntigravityModelFailureError
+		if !errors.As(err, &modelErr) {
+			t.Fatalf("transient err = %T (%v), want *AntigravityModelFailureError", err, err)
+		}
+		if modelErr.FailureCode != "model_service_error" {
+			t.Fatalf("transient modelErr = %+v, want FailureCode=model_service_error", modelErr)
+		}
+		if strings.Contains(modelErr.Message, "-32602") || strings.Contains(modelErr.Message, "Available models:") {
+			t.Fatalf("transient Message leaked protocol or contradictory list: %q", modelErr.Message)
+		}
+
+		rtMissing := rtTransient
+		rtMissing.OfferedModels = []string{"gemini-flash"}
+		_, err = sessions.Run(t.Context(), rtMissing, AntigravityModelCall{
+			Session:      "unoffered-reject",
+			Instructions: "Rules",
+			Input:        "hello",
+			Effort:       "low",
+		})
+		modelErr = nil
+		if !errors.As(err, &modelErr) {
+			t.Fatalf("unoffered err = %T (%v), want *AntigravityModelFailureError", err, err)
+		}
+		if modelErr.FailureCode != "model_not_offered" {
+			t.Fatalf("unoffered modelErr = %+v, want FailureCode=model_not_offered", modelErr)
+		}
+		if strings.Contains(modelErr.Message, "-32602") {
+			t.Fatalf("unoffered Message leaked raw -32602: %q", modelErr.Message)
+		}
+	})
 }

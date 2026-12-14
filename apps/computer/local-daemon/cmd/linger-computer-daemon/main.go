@@ -660,6 +660,12 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	inventory.onRejected = func(runtimeType string) {
+		select {
+		case runtimeRefreshTarget <- runtimeType:
+		default:
+		}
+	}
 	var warmupMCPServers func(context.Context) (json.RawMessage, func(), error)
 	if toolManager != nil && resolver.ToolGuide != "" {
 		warmupMCPServers = localtools.OpenWarmupComputerMCP
@@ -743,7 +749,9 @@ func run(args []string) (resultErr error) {
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
 		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
+		probeStarted := time.Now()
 		if next, discoverErr := discover(applyCtx, currentDiscoveryOptions()); discoverErr == nil {
+			inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
 			if pubErr := applyDiscovered(applyCtx, next); pubErr != nil {
 				slog.Warn("model_source.runtime_publish_failed", "error", pubErr)
 			}
@@ -824,7 +832,9 @@ func run(args []string) (resultErr error) {
 			return controller.RuntimeStatus(runtimeKind)
 		},
 		RefreshDiagnostics: func(refreshCtx context.Context) {
+			probeStarted := time.Now()
 			if next, discoverErr := discover(refreshCtx, currentDiscoveryOptions()); discoverErr == nil {
+				inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
 				if pubErr := applyDiscovered(refreshCtx, next); pubErr != nil {
 					slog.Warn("runtime_setup.runtime_publish_failed", "error", pubErr)
 				}
@@ -1172,6 +1182,7 @@ func run(args []string) (resultErr error) {
 					go inventory.republish()
 				}
 			},
+			OnCatalogObserved: inventory.reconcileOffered,
 			OnChanged: func(next provider.DiscoveryResult) error {
 				return applyDiscovered(ctx, next)
 			},
@@ -1684,6 +1695,7 @@ type runtimeInventory struct {
 	ctx                  context.Context
 	computer             computerconfig.Config
 	rejected             *provider.RejectedModels
+	onRejected           func(runtimeType string)
 	runtimes             []string
 	diagnostics          []provider.RuntimeDiagnostic
 	revision             uint64
@@ -1802,24 +1814,6 @@ func (i *runtimeInventory) publishLocked(ctx context.Context) error {
 	i.publishedGateway = gatewayPayload
 	i.publishedDiagnostics = slices.Clone(i.diagnostics)
 	return nil
-}
-
-// reject runs on the Operation terminal path, so it publishes asynchronously.
-func (i *runtimeInventory) reject(runtimeType, modelID string) {
-	i.rejected.Reject(runtimeType, modelID)
-	slog.Info("runner.runtime_model.rejected", "runtime_type", runtimeType, "model", modelID)
-	go i.republish()
-}
-
-func (i *runtimeInventory) republish() {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.ctx == nil {
-		return
-	}
-	if err := i.publishLocked(i.ctx); err != nil {
-		slog.Warn("Runtime model catalog refresh failed", "error", err)
-	}
 }
 
 // runtimeCredentialFiles names the login files that identify each Runtime's

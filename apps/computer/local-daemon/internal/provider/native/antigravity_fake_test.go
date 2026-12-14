@@ -45,6 +45,7 @@ const (
 	agyFakeDelayedUsageEnv        = "AGY_FAKE_DELAYED_USAGE_MS"
 	agyFakeEmptySessionsEnv       = "AGY_FAKE_EMPTY_SESSIONS"
 	agyFakeConfigUpdateDelayEnv   = "AGY_FAKE_CONFIG_UPDATE_DELAY_MS"
+	agyFakeFailUntilConfigEnv     = "AGY_FAKE_FAIL_MODEL_UNTIL_CONFIG_UPDATE"
 	agyFakeTranscriptAppendEnv    = "AGY_FAKE_TRANSCRIPT_APPEND"
 	agyFakeCrashStderrEnv         = "AGY_FAKE_CRASH_STDERR"
 	agyFakeExitCodeEnv            = "AGY_FAKE_EXIT_CODE"
@@ -84,17 +85,21 @@ type agyFakeProcess struct {
 	mcpMu     sync.Mutex
 	mcpList   []agyFakeMCPTarget
 	// answers carries the client's responses to the fake's own requests.
-	answers        chan map[string]any
-	closed         chan struct{}
-	promptMu       sync.Mutex
-	promptCount    int
-	p1ID           json.RawMessage
-	p1Done         bool
-	toolDone       chan struct{}
-	sessionSeq     int
-	usageMu        sync.Mutex
-	usageWindows   map[string]json.RawMessage
-	lastUsageSizes map[string]string
+	answers           chan map[string]any
+	closed            chan struct{}
+	promptMu          sync.Mutex
+	promptCount       int
+	p1ID              json.RawMessage
+	p1Done            bool
+	toolDone          chan struct{}
+	sessionSeq        int
+	usageMu           sync.Mutex
+	usageWindows      map[string]json.RawMessage
+	lastUsageSizes    map[string]string
+	configMu          sync.Mutex
+	configReady       bool
+	pendingConfigOpts any
+	pendingConfigSID  string
 }
 
 func (f *agyFakeProcess) send(value any) {
@@ -573,7 +578,12 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		}
 		f.result(id, sessionPayload)
 		if delayedConfigOptions {
-			if rawDelay := strings.TrimSpace(os.Getenv(agyFakeConfigUpdateDelayEnv)); rawDelay != "" {
+			if os.Getenv(agyFakeFailUntilConfigEnv) == "1" {
+				f.configMu.Lock()
+				f.pendingConfigOpts = fullConfigOptions
+				f.pendingConfigSID = sessionID
+				f.configMu.Unlock()
+			} else if rawDelay := strings.TrimSpace(os.Getenv(agyFakeConfigUpdateDelayEnv)); rawDelay != "" {
 				if ms, err := strconv.Atoi(rawDelay); err == nil && ms >= 0 {
 					optsCopy := fullConfigOptions
 					go func(sid string) {
@@ -605,6 +615,39 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		}
 	case "session/set_config_option":
 		val, _ := params["value"].(string)
+		if os.Getenv(agyFakeFailUntilConfigEnv) == "1" {
+			f.configMu.Lock()
+			ready := f.configReady
+			optsCopy := f.pendingConfigOpts
+			sid := f.pendingConfigSID
+			if !ready {
+				f.configReady = true
+				f.pendingConfigOpts = nil
+			}
+			f.configMu.Unlock()
+			if !ready {
+				f.fail(id, -32602, "Unknown model ID: "+val)
+				if optsCopy != nil {
+					delayMs := 0
+					if rawDelay := strings.TrimSpace(os.Getenv(agyFakeConfigUpdateDelayEnv)); rawDelay != "" {
+						if ms, err := strconv.Atoi(rawDelay); err == nil && ms > 0 {
+							delayMs = ms
+						}
+					}
+					go func() {
+						if delayMs > 0 {
+							select {
+							case <-time.After(time.Duration(delayMs) * time.Millisecond):
+							case <-f.closed:
+								return
+							}
+						}
+						f.update(sid, map[string]any{"sessionUpdate": "config_option_update", "configOptions": optsCopy})
+					}()
+				}
+				return
+			}
+		}
 		if val == "unknown-model" || (val != "" && val == os.Getenv(agyFakeFailModelEnv)) {
 			f.fail(id, -32602, "Unknown model ID: "+val)
 			return

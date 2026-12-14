@@ -426,20 +426,7 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-// AntigravityAccountIdentityFingerprint returns a zero-prompt SHA-256
-// fingerprint of the active Antigravity account identity that remains stable
-// across routine OAuth access-token refreshes. Unlike
-// AntigravityCredentialRevision (which tracks Keychain `mdat` and raw token
-// bytes for CAS conflict detection), this fingerprint ignores Keychain `mdat`
-// and file-store `access_token`/`expiry` rewrites for the same account while
-// still changing on account switches, Keychain logout/relogin (`cdat` or
-// absence), and storage mode changes.
-func AntigravityAccountIdentityFingerprint(environment map[string]string) string {
-	sourceDir := AntigravityUserAppDataDir(environment)
-	if sourceDir == "" {
-		return ""
-	}
-	sum := sha256.New()
+func writeAntigravityStableKeychainIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
 	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
 	if eligible {
 		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
@@ -456,10 +443,26 @@ func AntigravityAccountIdentityFingerprint(environment map[string]string) string
 			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
 				AntigravityStorageFileStore)
 		}
-	} else {
-		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
+		return
 	}
+	_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
+}
 
+// AntigravityAccountIdentityFingerprint returns a zero-prompt SHA-256
+// fingerprint of the active Antigravity account identity that remains stable
+// across routine OAuth access-token refreshes. Unlike
+// AntigravityCredentialRevision (which tracks Keychain `mdat` and raw token
+// bytes for CAS conflict detection), this fingerprint ignores Keychain `mdat`
+// and file-store `access_token`/`expiry` rewrites for the same account while
+// still changing on account switches, Keychain logout/relogin (`cdat` or
+// absence), and storage mode changes.
+func AntigravityAccountIdentityFingerprint(environment map[string]string) string {
+	sourceDir := AntigravityUserAppDataDir(environment)
+	if sourceDir == "" {
+		return ""
+	}
+	sum := sha256.New()
+	writeAntigravityStableKeychainIdentityHash(sum, environment, sourceDir)
 	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
 	writeAntigravityStableTokenIdentityHash(sum, environment, sourceDir)
 	return hex.EncodeToString(sum.Sum(nil))
@@ -483,18 +486,60 @@ func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[stri
 	}
 }
 
-// AntigravityAuthFingerprint hashes the active Antigravity credential revision
-// (macOS Keychain zero-prompt metadata plus file-store fallback) and settings
-// seed file without exposing credential contents.
+func writeAntigravityResidentTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
+	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
+	case data == nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", antigravityOAuthTokenFile)
+	default:
+		if digest, ok := antigravityTokenSessionDigest(data); ok {
+			_, _ = fmt.Fprintf(sum, "%s\x00session\x00%s\n", antigravityOAuthTokenFile, digest)
+			return
+		}
+		_, _ = fmt.Fprintf(sum, "%s\x00raw\x00%d:", antigravityOAuthTokenFile, len(data))
+		_, _ = sum.Write(data)
+		_, _ = sum.Write([]byte{'\n'})
+	}
+}
+
+func writeAntigravitySanitizedSettingsHash(sum io.Writer, environment map[string]string, sourceDir string) {
+	data, err := readAntigravitySeedFile(environment, sourceDir, antigravitySettingsFile)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravitySettingsFile)
+	case data == nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", antigravitySettingsFile)
+	default:
+		sanitized := sanitizeAntigravitySettings(data)
+		_, _ = fmt.Fprintf(sum, "%s\x00present\x00%d:", antigravitySettingsFile, len(sanitized))
+		_, _ = sum.Write(sanitized)
+		_, _ = sum.Write([]byte{'\n'})
+	}
+}
+
+// AntigravityAuthFingerprint hashes the active Antigravity resident auth
+// identity (macOS Keychain zero-prompt stable metadata, file-store account and
+// refresh-token session digest, keyring-unavailable marker, source directory,
+// and allowlisted settings) without exposing credential contents. Routine
+// OAuth access-token refreshes for the same login (Keychain `mdat` updates or
+// file-store `access_token`/`expiry` rewrites with an unchanged refresh token)
+// keep the fingerprint stable so warm resident `agy` processes are not
+// recycled unnecessarily, while account switches, re-logins, login/logout
+// transitions, storage-mode changes, and settings edits still produce a
+// distinct fingerprint.
 func AntigravityAuthFingerprint(environment map[string]string) string {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
 		return ""
 	}
-	credRev := AntigravityCredentialRevision(environment)
 	sum := sha256.New()
-	_, _ = fmt.Fprintf(sum, "cred\x00%s\n", credRev)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravitySettingsFile, antigravitySettingsFile)
+	_, _ = fmt.Fprintf(sum, "source\x00%s\n", sourceDir)
+	writeAntigravityStableKeychainIdentityHash(sum, environment, sourceDir)
+	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
+	writeAntigravityResidentTokenIdentityHash(sum, environment, sourceDir)
+	writeAntigravitySanitizedSettingsHash(sum, environment, sourceDir)
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
@@ -996,6 +1041,8 @@ func antigravityAuthSourceDigest(source []byte) string {
 	sum := sha256.New()
 	if source == nil {
 		_, _ = sum.Write([]byte("absent\x00"))
+	} else if digest, ok := antigravityTokenSessionDigest(source); ok {
+		_, _ = fmt.Fprintf(sum, "session\x00%s", digest)
 	} else {
 		_, _ = sum.Write([]byte("present\x00"))
 		_, _ = sum.Write(source)

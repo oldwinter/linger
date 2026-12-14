@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,12 +35,17 @@ const (
 // AntigravityModelInvokeOptions configures one stateless headless Antigravity
 // model invocation via `agy --input-format text --output-format stream-json`.
 type AntigravityModelInvokeOptions struct {
-	WorkDir        string
-	ScratchDir     string
-	Instructions   string
-	Input          string
-	Model          string
-	Effort         string
+	WorkDir      string
+	ScratchDir   string
+	Instructions string
+	Input        string
+	Model        string
+	Effort       string
+	// OfferedModels, when non-empty, holds the live catalog model IDs currently
+	// advertised for this Antigravity account. When Model is already offered by
+	// the live catalog, a cold-start headless model-unknown failure is treated
+	// as a transient model_service_error rather than rejecting the model.
+	OfferedModels  []string
 	OutputSchema   json.RawMessage
 	MaxOutputChars int
 	// OnDelta, when non-nil, receives streamed reply text deltas as Antigravity
@@ -824,10 +830,17 @@ func invokeAntigravityModelAttempt(
 		}
 		out := failed(code, message)
 		if code == "model_not_offered" {
-			friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
-			out.Error = friendly
-			out.PublicDetail = friendly
-			out.ModelRejected = true
+			if opts.Model != "" && slices.Contains(opts.OfferedModels, opts.Model) {
+				friendly := FormatAntigravityModelSelectionUnavailable(opts.Model)
+				out.FailureCode = "model_service_error"
+				out.Error = friendly
+				out.PublicDetail = friendly
+			} else {
+				friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
+				out.Error = friendly
+				out.PublicDetail = friendly
+				out.ModelRejected = true
+			}
 		}
 		out.Diagnostics = diag
 		attachUsage(&out, nil)
@@ -849,10 +862,17 @@ func invokeAntigravityModelAttempt(
 		}
 		out := failed(code, message)
 		if code == "model_not_offered" {
-			friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
-			out.Error = friendly
-			out.PublicDetail = friendly
-			out.ModelRejected = true
+			if opts.Model != "" && slices.Contains(opts.OfferedModels, opts.Model) {
+				friendly := FormatAntigravityModelSelectionUnavailable(opts.Model)
+				out.FailureCode = "model_service_error"
+				out.Error = friendly
+				out.PublicDetail = friendly
+			} else {
+				friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
+				out.Error = friendly
+				out.PublicDetail = friendly
+				out.ModelRejected = true
+			}
 		}
 		out.Diagnostics = diag
 		attachUsage(&out, finalResult.Usage)

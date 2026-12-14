@@ -78,6 +78,13 @@ type RuntimeMonitorOptions struct {
 	// revision changes between monitor ticks so the Daemon can immediately
 	// invalidate parked residents, quota cooldowns, and rejected models.
 	OnCredentialsChanged func(runtimeType string)
+	// OnCatalogObserved is called when a real, non-cached probe started at
+	// observedAt finishes with status "ready" and a fresh model catalog for
+	// runtimeType. Returning true tells the monitor that externally filtered
+	// catalog visibility changed (for example, a previously rejected model was
+	// reconciled) so OnChanged runs even when the unshaped diagnostics match
+	// what was last published.
+	OnCatalogObserved func(runtimeType string, observedAt time.Time, models []RuntimeModel) bool
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -180,6 +187,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		return discoverWithResolvedEnv(ctx, discoverOptions, nil, forceTerminalCapture)
 	}
 	requested := false
+	catalogReconciled := false
 	requestedRuntimes := make(map[string]bool)
 	if len(options.BackfillRuntimes) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -203,6 +211,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			} else {
 				now := time.Now()
 				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow)
+				observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, options.BackfillRuntimes, probeStarted, false)
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
@@ -307,6 +316,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					now := time.Now()
 					rawObserved = next.Diagnostics
 					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, probeStarted, now, options.RefreshInterval, stabilityWindow)
+					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, probeStarted, catalogReconciled)
 				}
 			} else {
 				now := time.Now()
@@ -328,6 +338,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						doneNow := time.Now()
 						rawObserved = next.Diagnostics
 						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
+						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, now, catalogReconciled)
 					}
 				case len(dueRuntimes) == 0:
 					next = current
@@ -344,6 +355,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						probedTypes = dueRuntimes
 						rawObserved = found.Diagnostics
 						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
+						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, dueRuntimes, now, catalogReconciled)
 						next = MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					}
 				}
@@ -377,6 +389,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					}
 					doneNow := time.Now()
 					updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, urgentFullTypes, envChanged, urgentStarted, doneNow, options.RefreshInterval, stabilityWindow)
+					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, urgentFullTypes, urgentStarted, catalogReconciled)
 					merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					baseResult = retainReadyRuntimesDuringTransientFailures(current, published, merged, transientFailures, envChanged)
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes, transientFailures, doneNow)
@@ -391,7 +404,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					onlyUrgent := !isTick && !requested
 					authStarted := time.Now()
 					var authProbed []string
-					next, authProbed, err = refreshRuntimeAuthenticationScheduled(
+					var authCatalogObserved map[string]time.Time
+					next, authProbed, authCatalogObserved, err = refreshRuntimeAuthenticationScheduled(
 						ctx,
 						baseResult,
 						activeDiscovery,
@@ -416,6 +430,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						if len(authProbed) > 0 {
 							updateBackoffForDiagnostics(backoff, baseResult, published, rawAuthObserved, authProbed, envChanged, authStarted, doneNow, options.RefreshInterval, stabilityWindow)
 						}
+						catalogReconciled = observeReadyCatalogsByRuntime(options.OnCatalogObserved, rawAuthObserved, authCatalogObserved, catalogReconciled)
 						if options.RuntimeBusy != nil && options.RuntimeBusy() {
 							next = retainReadyRuntimesDuringInconclusiveProbes(baseResult, published, next)
 						}
@@ -443,6 +458,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					if found, err = discover(ctx, targeted, false); err == nil {
 						doneNow := time.Now()
 						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow)
+						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, changed, installStarted, catalogReconciled)
 						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
@@ -458,7 +474,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		shaped := shape(next)
-		if !envChanged && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
+		if !envChanged && !catalogReconciled && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
@@ -477,6 +493,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		current, published = next, shaped
+		catalogReconciled = false
 		if cred, ok := observeAntigravityCred(current.Diagnostics, activeDiscovery); !ok {
 			prevAntigravityCred, hasPrevAntigravityCred = "", false
 		} else if !hasPrevAntigravityCred {
@@ -959,7 +976,7 @@ func RefreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 }
 
 func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
-	result, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now())
+	result, _, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now())
 	return result, err
 }
 
@@ -981,7 +998,7 @@ func refreshRuntimeAuthenticationScheduled(
 	onlyUrgent bool,
 	stabilityWindow time.Duration,
 	now time.Time,
-) (DiscoveryResult, []string, error) {
+) (DiscoveryResult, []string, map[string]time.Time, error) {
 	diagnostics := append([]RuntimeDiagnostic(nil), current.Diagnostics...)
 	var (
 		selectedHealthyIdx = -1
@@ -1017,9 +1034,10 @@ func refreshRuntimeAuthenticationScheduled(
 		}
 	}
 	var probedTypes []string
+	var catalogObservedAt map[string]time.Time
 	for index := range diagnostics {
 		if err := ctx.Err(); err != nil {
-			return DiscoveryResult{}, nil, context.Cause(ctx)
+			return DiscoveryResult{}, nil, nil, context.Cause(ctx)
 		}
 		diagnostic := diagnostics[index]
 		if slices.Contains(skipTypes, diagnostic.Type) {
@@ -1060,6 +1078,7 @@ func refreshRuntimeAuthenticationScheduled(
 			environment["PATH"] = diagnostic.ExecutionPath
 		}
 		attempt := backoff.nextAttempt(diagnostic.Type, now, stabilityWindow)
+		probeStarted := time.Now()
 		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt)
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
@@ -1083,11 +1102,13 @@ func refreshRuntimeAuthenticationScheduled(
 			if diagnostic.ModelCatalogError != "" {
 				diagnostic.Status, diagnostic.authProbeFailed, diagnostic.authProbeTimedOut = "error", false, false
 				diagnostic.Error = &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: diagnostic.ModelCatalogError}
+			} else {
+				catalogObservedAt = recordAuthCatalogObservation(catalogObservedAt, diagnostic.Type, probeStarted, diagnostic.Models)
 			}
 		}
 		diagnostics[index] = diagnostic
 	}
-	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}, probedTypes, nil
+	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}, probedTypes, catalogObservedAt, nil
 }
 
 // carryOrResolveModelLinks reuses Link and ContextWindow from previousModels by

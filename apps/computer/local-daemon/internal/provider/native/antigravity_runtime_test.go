@@ -2979,6 +2979,7 @@ func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
 	})
 
 	t.Run("acp_32602_sanitized_when_server_omits_config_options", func(t *testing.T) {
+		shortenForTest(t, &antigravityConfigOptionWait, 40*time.Millisecond)
 		h := newAgyHarness(t, "turn", map[string]string{agyFakeNoDefaultsEnv: "1"})
 		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{
 			Dir:           h.dir,
@@ -2989,36 +2990,19 @@ func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, outcome := drainAgy(t, run)
-		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
-			t.Fatalf("outcome=%+v", outcome)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" || outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v, want failed model_service_error with ModelRejected=false and ExitConfirmed", outcome)
 		}
 		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
 			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
 				t.Fatalf("leaked raw ACP -32602: %q", field)
 			}
-		}
-		if !strings.Contains(outcome.PublicDetail, "unknown-model") || !strings.Contains(outcome.PublicDetail, "gemini-pro, gemini-flash") {
-			t.Fatalf("PublicDetail missing friendly guidance: %q", outcome.PublicDetail)
-		}
-	})
-
-	t.Run("acp_32602_sanitized_when_advertised_model_rejected", func(t *testing.T) {
-		h := newAgyHarness(t, "turn", map[string]string{agyFakeFailModelEnv: "gemini-flash"})
-		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "gemini-flash"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, outcome := drainAgy(t, run)
-		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
-			t.Fatalf("outcome=%+v", outcome)
-		}
-		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
-			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
-				t.Fatalf("leaked raw ACP -32602: %q", field)
+			if strings.Contains(field, "Available models:") {
+				t.Fatalf("empty live catalog must not fall back to cached OfferedModels: %q", field)
 			}
 		}
-		if !strings.Contains(outcome.PublicDetail, "gemini-flash") || !strings.Contains(outcome.PublicDetail, "gemini-pro") {
-			t.Fatalf("PublicDetail=%q", outcome.PublicDetail)
+		if !strings.Contains(outcome.PublicDetail, "unknown-model") {
+			t.Fatalf("PublicDetail missing requested model context: %q", outcome.PublicDetail)
 		}
 	})
 
