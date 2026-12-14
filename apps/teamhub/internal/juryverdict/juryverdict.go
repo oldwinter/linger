@@ -524,10 +524,12 @@ func cleanSingleLine(raw string, minRunes, maxRunes int, field string) (string, 
 }
 
 func cleanText(raw string, minRunes, maxRunes int, field string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\x00') {
+	if !utf8.ValidString(raw) || strings.ContainsRune(raw, '\x00') {
 		return "", fmt.Errorf("%w: %s must be valid UTF-8 without NUL bytes", ErrInvalidVerdict, field)
 	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	trimmed := strings.TrimSpace(normalized)
 	for _, r := range trimmed {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return "", fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidVerdict, field)

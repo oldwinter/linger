@@ -302,30 +302,15 @@ export function runeLength(value: string): number {
   return Array.from(value).length;
 }
 
-/** Strips unsafe control chars and truncates cleanly by Unicode code points. */
-export function sanitizeAndClipRunes(
-  value: string,
+function clipRunes(
+  trimmed: string,
   maxRunes: number,
-  fallback = "",
+  fallback: string,
 ): string {
-  // Preserve spaces, tabs, and newlines; remove NUL and other C0/C1 controls.
-  let cleaned = "";
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (
-      code === 0x09 ||
-      code === 0x0a ||
-      code === 0x0d ||
-      (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))
-    ) {
-      cleaned += ch;
-    }
-  }
-  const trimmed = cleaned.trim();
   if (!trimmed) return fallback;
   const runes = Array.from(trimmed);
   if (runes.length <= maxRunes) return trimmed;
-  if (maxRunes <= 1) return runes.slice(0, maxRunes).join("");
+  if (maxRunes <= 1) return runes.slice(0, Math.max(0, maxRunes)).join("");
   return `${runes
     .slice(0, maxRunes - 1)
     .join("")
@@ -333,24 +318,92 @@ export function sanitizeAndClipRunes(
 }
 
 /**
+ * Collapses CR/LF/tabs and C0/DEL/C1 control characters into single spaces,
+ * trims, and truncates cleanly by Unicode code points to match TeamHub
+ * `juryverdict.cleanSingleLine`.
+ */
+export function sanitizeSingleLine(
+  value: string,
+  maxRunes: number,
+  fallback = "",
+): string {
+  let cleaned = "";
+  let prevWasSpace = false;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      if (!prevWasSpace) {
+        cleaned += " ";
+        prevWasSpace = true;
+      }
+      continue;
+    }
+    if (ch === " ") {
+      if (!prevWasSpace) {
+        cleaned += " ";
+        prevWasSpace = true;
+      }
+      continue;
+    }
+    cleaned += ch;
+    prevWasSpace = false;
+  }
+  return clipRunes(cleaned.trim(), maxRunes, fallback);
+}
+
+/**
+ * Normalizes CRLF/CR line endings to LF, strips disallowed C0/DEL/C1 control
+ * characters (preserving `\n` and `\t`), and truncates cleanly by Unicode code
+ * points to match TeamHub `juryverdict.cleanText`.
+ */
+export function sanitizeMultiline(
+  value: string,
+  maxRunes: number,
+  fallback = "",
+): string {
+  const normalized = value.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  let cleaned = "";
+  for (const ch of normalized) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))
+    ) {
+      cleaned += ch;
+    }
+  }
+  return clipRunes(cleaned.trim(), maxRunes, fallback);
+}
+
+/**
+ * Strips unsafe control chars, normalizes CRLF/CR line endings to LF, and
+ * truncates cleanly by Unicode code points.
+ */
+export function sanitizeAndClipRunes(
+  value: string,
+  maxRunes: number,
+  fallback = "",
+): string {
+  return sanitizeMultiline(value, maxRunes, fallback);
+}
+
+/**
  * Normalizes a `#07-B` `verdict_card` to satisfy every TeamHub `#07-C`
  * validation cap (`topic <= 500`, rounded integer `latency_ms`, bounded list
- * counts/lengths) before posting via `POST /v0/rooms/:roomId/jury-verdicts`.
+ * counts/lengths, single-line vs multiline control-character parity) before
+ * posting via `POST /v0/rooms/:roomId/jury-verdicts`.
  */
 export function normalizeVerdictCardForRoom(
   card: JuryVerdictCard,
 ): JuryVerdictCard {
   const jurors = card.jurors.slice(0, MAX_JURY_JURORS).map((juror) => ({
     ...juror,
-    persona_id: sanitizeAndClipRunes(juror.persona_id, 80, "juror"),
-    name: sanitizeAndClipRunes(juror.name, 120, "Juror"),
-    role_label: sanitizeAndClipRunes(juror.role_label, 120, "Reviewer"),
-    model_id: sanitizeAndClipRunes(juror.model_id, 200, "local"),
-    headline: sanitizeAndClipRunes(
-      juror.headline,
-      MAX_JURY_HEADLINE_RUNES,
-      "—",
-    ),
+    persona_id: sanitizeSingleLine(juror.persona_id, 80, "juror"),
+    name: sanitizeSingleLine(juror.name, 120, "Juror"),
+    role_label: sanitizeSingleLine(juror.role_label, 120, "Reviewer"),
+    model_id: sanitizeSingleLine(juror.model_id, 200, "local"),
+    headline: sanitizeMultiline(juror.headline, MAX_JURY_HEADLINE_RUNES, "—"),
     latency_ms: Math.max(
       0,
       Number.isFinite(juror.latency_ms) ? Math.round(juror.latency_ms) : 0,
@@ -358,7 +411,7 @@ export function normalizeVerdictCardForRoom(
   }));
 
   const consensus = card.consensus
-    .map((item) => sanitizeAndClipRunes(item, MAX_JURY_LIST_ITEM_RUNES))
+    .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, MAX_JURY_LIST_ITEMS);
 
@@ -366,19 +419,19 @@ export function normalizeVerdictCardForRoom(
     ? MAGI_MAX_PROPOSITIONS
     : MAX_JURY_LIST_ITEMS;
   const recommendedNextSteps = card.recommended_next_steps
-    .map((item) => sanitizeAndClipRunes(item, MAX_JURY_LIST_ITEM_RUNES))
+    .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, maxNextSteps);
 
   const divergences = card.divergences
     .slice(0, MAX_JURY_DIVERGENCES)
     .map((div) => ({
-      topic: sanitizeAndClipRunes(div.topic, MAX_JURY_DIVERGENCE_TOPIC_RUNES),
+      topic: sanitizeMultiline(div.topic, MAX_JURY_DIVERGENCE_TOPIC_RUNES),
       positions: div.positions
         .slice(0, MAX_JURY_JURORS)
         .map((pos) => ({
-          personaId: sanitizeAndClipRunes(pos.personaId, 80),
-          stance: sanitizeAndClipRunes(
+          personaId: sanitizeSingleLine(pos.personaId, 80),
+          stance: sanitizeMultiline(
             pos.stance,
             MAX_JURY_DIVERGENCE_STANCE_RUNES,
           ),
@@ -398,13 +451,19 @@ export function normalizeVerdictCardForRoom(
     ? Math.max(0, card.memory_guard.estimated_kv_delta_mib)
     : 0;
 
+  const rawActiveLocalModelId = card.memory_guard.active_local_model_id;
+  const activeLocalModelId =
+    typeof rawActiveLocalModelId === "string"
+      ? sanitizeSingleLine(rawActiveLocalModelId, 200) || null
+      : null;
+
   const { airlock_redacted_count: _ignoredRedacted, ...rest } = card;
   return {
     ...rest,
     schema_version: 1,
-    debate_id: sanitizeAndClipRunes(card.debate_id, 128, "debate"),
-    topic: sanitizeAndClipRunes(card.topic, MAX_JURY_TOPIC_RUNES, "Jury topic"),
-    summary: sanitizeAndClipRunes(
+    debate_id: sanitizeSingleLine(card.debate_id, 128, "debate"),
+    topic: sanitizeMultiline(card.topic, MAX_JURY_TOPIC_RUNES, "Jury topic"),
+    summary: sanitizeMultiline(
       card.summary,
       MAX_JURY_SUMMARY_RUNES,
       "No synthesis summary returned.",
@@ -423,6 +482,7 @@ export function normalizeVerdictCardForRoom(
     ),
     memory_guard: {
       ...card.memory_guard,
+      active_local_model_id: activeLocalModelId,
       estimated_kv_delta_mib: estimatedKv,
     },
     details_collapsed_by_default: true,

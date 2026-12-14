@@ -528,9 +528,12 @@ export class LoopbackServedModelResolver {
     const candidate = stripPiProviderPrefix(options.baseModelId);
     const lower = candidate.toLowerCase();
     const isSentinel =
-      candidate === "" || lower === "auto" || lower === "default";
+      candidate === "" ||
+      lower === "auto" ||
+      lower === "default" ||
+      lower === "local-default";
 
-    if (options.descriptorChatModel) {
+    if (options.descriptorChatModel && !options.forceProbe) {
       if (isSentinel) {
         return options.descriptorChatModel;
       }

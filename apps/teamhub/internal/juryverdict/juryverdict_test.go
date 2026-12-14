@@ -361,3 +361,106 @@ func TestValidateBlocksExtraRuntimeAndHeaderSecrets(t *testing.T) {
 		t.Fatalf("benign cookie prose rejected unexpectedly: %v", err)
 	}
 }
+
+func TestValidateNormalizesCRLFInMultilineAndKeepsSingleLineStrict(t *testing.T) {
+	t.Parallel()
+
+	card := sampleValidCard()
+	card.Topic = "Should we ship?\r\nCompare options\rwith care"
+	card.Summary = "Line 1\r\nLine 2\rLine 3\tindented"
+	card.Jurors[0].Headline = "Fast path\r\nSafe memory\rbudget"
+	card.Consensus = []string{"Keep 24 GB guard\r\nVerify latency\rregularly"}
+	card.RecommendedNextSteps = []string{"Step 1\r\n\tRun bench\rStep 2"}
+	card.Divergences = []httpapi.JuryDivergence{
+		{
+			Topic: "Round count\r\nvs latency\rtradeoff",
+			Positions: []httpapi.JuryDivergencePosition{
+				{
+					PersonaId: "pragmatic_architect",
+					Stance:    "1 round\r\nfor default\rmode\tok",
+				},
+			},
+		},
+	}
+
+	validated, err := Validate(card)
+	if err != nil {
+		t.Fatalf("Validate with CRLF/CR multiline fields failed: %v", err)
+	}
+	if validated.Topic != "Should we ship?\nCompare options\nwith care" {
+		t.Fatalf("Topic=%q, want LF-normalized", validated.Topic)
+	}
+	if validated.Summary != "Line 1\nLine 2\nLine 3\tindented" {
+		t.Fatalf("Summary=%q, want LF-normalized with tab preserved", validated.Summary)
+	}
+	if validated.Jurors[0].Headline != "Fast path\nSafe memory\nbudget" {
+		t.Fatalf("Headline=%q, want LF-normalized", validated.Jurors[0].Headline)
+	}
+	if validated.Consensus[0] != "Keep 24 GB guard\nVerify latency\nregularly" {
+		t.Fatalf("Consensus[0]=%q, want LF-normalized", validated.Consensus[0])
+	}
+	if validated.RecommendedNextSteps[0] != "Step 1\n\tRun bench\nStep 2" {
+		t.Fatalf("RecommendedNextSteps[0]=%q, want LF-normalized", validated.RecommendedNextSteps[0])
+	}
+	if validated.Divergences[0].Topic != "Round count\nvs latency\ntradeoff" {
+		t.Fatalf("Divergences[0].Topic=%q, want LF-normalized", validated.Divergences[0].Topic)
+	}
+	if validated.Divergences[0].Positions[0].Stance != "1 round\nfor default\nmode\tok" {
+		t.Fatalf("Divergences[0].Positions[0].Stance=%q, want LF-normalized", validated.Divergences[0].Positions[0].Stance)
+	}
+
+	// Disallowed control characters in multiline text remain rejected.
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"nul", "Bad\x00summary"},
+		{"bell", "Bad\x07summary"},
+		{"escape", "Bad\x1bsummary"},
+		{"del", "Bad\x7fsummary"},
+		{"c1-nel", "Bad\u0085summary"},
+	} {
+		t.Run("multiline-reject-"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			bad := sampleValidCard()
+			bad.Summary = tc.text
+			if _, err := Validate(bad); !errors.Is(err, ErrInvalidVerdict) {
+				t.Fatalf("%s: err=%v, want ErrInvalidVerdict", tc.name, err)
+			}
+		})
+	}
+
+	// Single-line fields remain strictly rejected when containing CR/LF/tab/control chars.
+	singleLineCases := []struct {
+		name   string
+		mutate func(*httpapi.JuryVerdictCard)
+	}{
+		{"debate_id newline", func(c *httpapi.JuryVerdictCard) { c.DebateId = "deb\n1" }},
+		{"debate_id crlf", func(c *httpapi.JuryVerdictCard) { c.DebateId = "deb\r\n1" }},
+		{"juror persona_id tab", func(c *httpapi.JuryVerdictCard) { c.Jurors[0].PersonaId = "arch\tid" }},
+		{"juror name newline", func(c *httpapi.JuryVerdictCard) { c.Jurors[0].Name = "Pragmatic\nArchitect" }},
+		{"juror role_label cr", func(c *httpapi.JuryVerdictCard) { c.Jurors[0].RoleLabel = "Lead\rArchitect" }},
+		{"juror model_id tab", func(c *httpapi.JuryVerdictCard) { c.Jurors[0].ModelId = "qwen3\t9b" }},
+		{"active_local_model_id newline", func(c *httpapi.JuryVerdictCard) {
+			badModel := "qwen3\n9b"
+			c.MemoryGuard.ActiveLocalModelId = &badModel
+		}},
+	}
+	for _, tc := range singleLineCases {
+		t.Run("singleline-reject-"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			bad := sampleValidCard()
+			tc.mutate(&bad)
+			if _, err := Validate(bad); !errors.Is(err, ErrInvalidVerdict) {
+				t.Fatalf("%s: err=%v, want ErrInvalidVerdict", tc.name, err)
+			}
+		})
+	}
+
+	// Secret scanning still blocks credentials split across CRLF boundaries.
+	crlfSecret := sampleValidCard()
+	crlfSecret.Summary = "Header\r\nCookie: session_id=abc123def456789"
+	if _, err := Validate(crlfSecret); !errors.Is(err, ErrSensitiveVerdict) {
+		t.Fatalf("CRLF-separated Cookie secret err=%v, want ErrSensitiveVerdict", err)
+	}
+}
