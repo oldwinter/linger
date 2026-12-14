@@ -68,5 +68,13 @@
   "automation_run_redaction_legacy_gaps": [],
   "daemon_lineage_reaper_legacy_gaps": [],
   "mobile_deeplink_route_legacy_gaps": [],
-  "teamhub_auth_rbac_legacy_gaps": []
+  "teamhub_auth_rbac_legacy_gaps": [],
+  "mobile_corebridge_path_traversal_legacy_gaps": [
+    "corebridge:work-routine-id-validation",
+    "mobile-api:routine-path-segment-guard"
+  ],
+  "node_services_recovery_coordinator_legacy_gaps": [
+    "recovery-coordinator:cleanup-error-fail-queued-run",
+    "recovery-coordinator:resolve-activation-mode-try-boundary"
+  ]
 }
