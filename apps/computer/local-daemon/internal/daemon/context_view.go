@@ -77,8 +77,13 @@ func contextViewFailure(err error) map[string]any {
 	} else if errors.Is(err, lingercontext.ErrSkillPackageUnavailable) {
 		code = "SKILL_PACKAGE_UNAVAILABLE"
 	}
+	rawMessage := ""
+	if err != nil {
+		rawMessage = err.Error()
+	}
 	return map[string]any{
-		"code": code, "message": err.Error(),
+		"code":      code,
+		"message":   boundOperationFailureMessage(rawMessage, code),
 		"retryable": errors.Is(err, lingercontext.ErrInputDownloadUnavailable),
 	}
 }
@@ -87,8 +92,7 @@ func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.
 	payload := contextViewFailure(cause)
 	if retryable, _ := payload["retryable"].(bool); !retryable {
 		code, _ := payload["code"].(string)
-		message, _ := payload["message"].(string)
-		d.attachPreAdmissionFailure(payload, command.RuntimeType, code, message)
+		d.attachPreAdmissionFailure(payload, command.RuntimeType, "context_view", code, preAdmissionFailureReason(cause, "ensure_failed"))
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type: protocol.EventOperationFailed, Stage: "operation_admission", SentAt: time.Now().UTC(),
@@ -142,32 +146,51 @@ func (d *Daemon) reportedRuntimeVersion(runtimeType string) string {
 	return ""
 }
 
-// attachPreAdmissionFailure populates payload["failure"] with a schema-valid
-// RuntimeExecutionFailure for a non-retryable operation.failed emitted before
-// operation.accepted when the connected Agent Service opted into
+// attachPreAdmissionFailure populates payload["failure"] with a schema-valid,
+// whitelist-only RuntimeExecutionFailure for a non-retryable operation.failed
+// emitted before operation.accepted when the connected Agent Service opted into
 // runtime_failure_detail.
-func (d *Daemon) attachPreAdmissionFailure(payload map[string]any, runtimeType, code, message string) {
-	if failure, ok := d.preAdmissionFailure(runtimeType, code, message); ok {
+func (d *Daemon) attachPreAdmissionFailure(payload map[string]any, runtimeType, stage, code, reason string) {
+	if failure, ok := d.preAdmissionFailure(runtimeType, stage, code, reason); ok {
 		payload["failure"] = failure
 	}
 }
 
-func (d *Daemon) preAdmissionFailure(runtimeType, code, message string) (provider.RuntimeExecutionFailure, bool) {
+func (d *Daemon) preAdmissionFailure(runtimeType, stage, code, reason string) (provider.RuntimeExecutionFailure, bool) {
 	if d == nil || !d.runtimeFailureDetail.Load() || !isSupportedWireRuntimeType(runtimeType) {
 		return provider.RuntimeExecutionFailure{}, false
 	}
-	raw := strings.TrimSpace(message)
-	if raw == "" {
-		raw = code
-	} else if code != "" && code != operationCodeExecutionFailed && !strings.Contains(raw, code) {
-		raw = code + ": " + raw
-	}
 	version := d.reportedRuntimeVersion(runtimeType)
-	failure := provider.NewPreAdmissionExecutionFailure(runtimeType, version, raw)
-	if failure.Detail == "" && code != "" {
-		failure = provider.NewPreAdmissionExecutionFailure(runtimeType, version, code)
+	return provider.NewPreAdmissionExecutionFailure(runtimeType, version, stage, code, reason), true
+}
+
+func preAdmissionFailureReason(err error, fallback string) string {
+	switch {
+	case err == nil:
+		return fallback
+	case errors.Is(err, lingercontext.ErrProjectionRecoveryRequired):
+		return "projection_recovery_required"
+	case errors.Is(err, lingercontext.ErrSkillPackageUnavailable):
+		return "skill_package_unavailable"
+	case errors.Is(err, lingercontext.ErrContextConflict):
+		return "context_conflict"
+	case errors.Is(err, lingercontext.ErrInputDownloadUnavailable):
+		return "input_download_unavailable"
+	case errors.Is(err, clicredential.ErrNotInstalled):
+		return "cli_credential_not_installed"
+	case errors.Is(err, clicredential.ErrRunTokenExchangeFailed):
+		return "run_token_exchange_failed"
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
+	case errors.Is(err, os.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return fallback
 	}
-	return failure, true
 }
 
 // contextHasActiveOperation reports whether an Operation of the Context runs
@@ -238,9 +261,13 @@ func skillPackageArchive(route string, response *http.Response) (io.ReadCloser, 
 	_ = response.Body.Close()
 	if contentType == "" {
 		contentType = "no Content-Type"
+	} else {
+		contentType = truncateWireText(strings.TrimSpace(contentType), maxSkillArchiveContentTypeRunes)
 	}
 	return nil, fmt.Errorf("Skill package download GET %s returned HTTP 200 %s, not a ZIP archive; the TeamHub CLI URL may not reach the Agent API", route, contentType)
 }
+
+const maxSkillArchiveContentTypeRunes = 200
 
 func operationAcceptedEvent(command protocol.Command) protocol.Event {
 	return withOperationIdentity(protocol.Event{

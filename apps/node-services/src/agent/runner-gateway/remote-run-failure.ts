@@ -9,16 +9,71 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerOperationError,
+  RunnerWorkspaceGrantReadOnlyError,
 } from "./runner-operation.js";
 import {
-  formatRuntimeFailureDetail,
   ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,
   ProviderRunInterruptedError,
   ProviderRunStartError,
   RuntimeExecutionError,
+  sanitizeRuntimeFailureDetail,
   type RuntimeExecutionFailure,
 } from "../executor/provider.js";
+
+const SAFE_DETAIL_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/u;
+
+const safeDetailToken = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return SAFE_DETAIL_TOKEN_PATTERN.test(trimmed) ? trimmed : undefined;
+};
+
+const safeErrorCode = (error: Error): string | undefined =>
+  "code" in error
+    ? safeDetailToken((error as { readonly code?: unknown }).code)
+    : undefined;
+
+export interface StructuredFailureDetailFields {
+  readonly stage: string;
+  readonly code?: string;
+  readonly error?: string;
+  readonly status?: string;
+  readonly reason?: string;
+  readonly cause?: string;
+  readonly causeCode?: string;
+  readonly type?: string;
+}
+
+/**
+ * Formats a public `failure.detail` strictly from whitelisted structured
+ * identifier tokens (`stage`, `code`, `error`, `status`, `reason`, `cause`).
+ * Never accepts raw `error.message` or free-form text so local paths, URLs,
+ * and credentials can never leak into public Room diagnostics.
+ */
+export const formatStructuredFailureDetail = (
+  fields: StructuredFailureDetailFields,
+): string | undefined => {
+  const entries: ReadonlyArray<readonly [string, unknown]> = [
+    ["stage", fields.stage],
+    ["code", fields.code],
+    ["error", fields.error],
+    ["status", fields.status],
+    ["reason", fields.reason],
+    ["cause", fields.cause],
+    ["cause_code", fields.causeCode],
+    ["type", fields.type],
+  ];
+  const parts: string[] = [];
+  for (const [key, raw] of entries) {
+    const token = safeDetailToken(raw);
+    if (token !== undefined) {
+      parts.push(`${key}=${token}`);
+    }
+  }
+  if (parts.length === 0) return undefined;
+  return sanitizeRuntimeFailureDetail(parts.join("; "));
+};
 
 export const isAgentRunnerDesiredStateError = (
   error: unknown,
@@ -60,7 +115,10 @@ export const localRunFailure = (
     !executionStarted &&
     (error.code === "RUNNER_STOPPED" || error.code === "RUNTIME_NOT_ENABLED")
   ) {
-    const detail = formatRuntimeFailureDetail(error.message);
+    const detail = formatStructuredFailureDetail({
+      stage: "operation_admission",
+      code: error.code,
+    });
     return new RuntimeExecutionError(
       {
         code: "computer_unavailable",
@@ -99,9 +157,10 @@ export const localRunFailure = (
     return new ProviderRunInterruptedError(error.message, { cause: error });
   }
   if (error.code === "runner_event_invalid") {
-    const detail = formatRuntimeFailureDetail(
-      error.message ? `${error.code}: ${error.message}` : error.code,
-    );
+    const detail = formatStructuredFailureDetail({
+      stage: "runner_protocol",
+      code: error.code,
+    });
     return new RuntimeExecutionError(
       {
         code: "protocol_incompatible",
@@ -117,13 +176,16 @@ export const localRunFailure = (
     error.code === "CONTEXT_RECOVERY_REQUIRED" ||
     error.code === "SKILL_PACKAGE_UNAVAILABLE"
   ) {
-    const rawDetail =
+    const stage =
       error.code === "RUNTIME_EXECUTION_FAILED"
-        ? error.message || error.code
-        : error.message
-          ? `${error.code}: ${error.message}`
-          : error.code;
-    const detail = formatRuntimeFailureDetail(rawDetail);
+        ? executionStarted
+          ? "runtime_execution"
+          : "operation_admission"
+        : "context_view";
+    const detail = formatStructuredFailureDetail({
+      stage,
+      code: error.code,
+    });
     return new RuntimeExecutionError(
       {
         code: "execution_failed",
@@ -138,18 +200,40 @@ export const localRunFailure = (
 
 export const formatStructuredErrorDetail = (
   error: Error,
-): string | undefined => {
-  const name = error.name || "Error";
-  const code =
-    "code" in error &&
-    typeof (error as { readonly code?: unknown }).code === "string" &&
-    (error as { readonly code: string }).code.trim().length > 0
-      ? (error as { readonly code: string }).code.trim()
-      : undefined;
-  const prefix = code ? `${name} (${code})` : name;
-  const message = error.message.trim();
-  return formatRuntimeFailureDetail(message ? `${prefix}: ${message}` : prefix);
-};
+  options?: {
+    readonly stage?: string;
+    readonly code?: string;
+    readonly status?: string;
+    readonly reason?: string;
+    readonly cause?: Error;
+  },
+): string | undefined =>
+  formatStructuredFailureDetail({
+    stage: options?.stage ?? "run_execution",
+    code: options?.code ?? safeErrorCode(error),
+    error: safeDetailToken(error.name) ?? "Error",
+    ...(options?.status ? { status: options.status } : {}),
+    ...(options?.reason ? { reason: options.reason } : {}),
+    ...(options?.cause
+      ? {
+          cause: safeDetailToken(options.cause.name) ?? "Error",
+          causeCode: safeErrorCode(options.cause),
+        }
+      : {}),
+  });
+
+export const formatAdmissionUnavailableDetail = (
+  error: LocalRuntimeAdmissionUnavailableError,
+  errorName: string = error.name || "LocalRuntimeAdmissionUnavailableError",
+): string | undefined =>
+  formatStructuredFailureDetail({
+    stage: "runtime_admission",
+    code: "runtime_not_ready",
+    error:
+      safeDetailToken(errorName) ?? "LocalRuntimeAdmissionUnavailableError",
+    ...(error.diagnosticStatus ? { status: error.diagnosticStatus } : {}),
+    ...(error.diagnosticCode ? { reason: error.diagnosticCode } : {}),
+  });
 
 export const classifyRunnerGatewayRunFailure = (
   error: unknown,
@@ -166,36 +250,80 @@ export const classifyRunnerGatewayRunFailure = (
   if (error instanceof LocalRuntimeAdmissionUnavailableError) {
     return build(
       "computer_unavailable",
-      formatRuntimeFailureDetail(error.message),
+      formatAdmissionUnavailableDetail(error),
     );
   }
   const typedCause =
     error instanceof ProviderRunStartError && error.cause !== undefined
       ? error.cause
       : error;
-  if (
-    typedCause instanceof AgentRunnerDesiredStateError ||
-    typedCause instanceof LocalComputerOfflineError ||
-    typedCause instanceof LocalAgentRunnerReadinessError
-  ) {
+  if (typedCause instanceof LocalRuntimeAdmissionUnavailableError) {
     return build(
       "computer_unavailable",
-      formatStructuredErrorDetail(typedCause),
+      formatAdmissionUnavailableDetail(typedCause),
+    );
+  }
+  if (typedCause instanceof AgentRunnerDesiredStateError) {
+    return build(
+      "computer_unavailable",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "placement_drift",
+        code: "agent_runner_desired_state",
+      }),
+    );
+  }
+  if (typedCause instanceof LocalComputerOfflineError) {
+    return build(
+      "computer_unavailable",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "runner_connection",
+        code: "computer_offline",
+      }),
+    );
+  }
+  if (typedCause instanceof LocalAgentRunnerReadinessError) {
+    return build(
+      "computer_unavailable",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "runner_readiness",
+        code: "agent_runner_not_ready",
+      }),
     );
   }
   if (typedCause instanceof RunnerGatewayProtocolError) {
     return build(
       "protocol_incompatible",
-      formatStructuredErrorDetail(typedCause),
+      formatStructuredErrorDetail(typedCause, {
+        stage: "runner_protocol",
+        code: "protocol_error",
+      }),
+    );
+  }
+  if (typedCause instanceof RunnerWorkspaceGrantReadOnlyError) {
+    return build(
+      "execution_failed",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "workspace_authorization",
+        code: typedCause.code,
+      }),
     );
   }
   if (typedCause instanceof RunnerOperationError) {
-    return build("execution_failed", formatStructuredErrorDetail(typedCause));
+    return build(
+      "execution_failed",
+      formatStructuredErrorDetail(typedCause, {
+        stage: "runner_operation",
+        code: safeDetailToken(typedCause.code) ?? "runner_operation_error",
+      }),
+    );
   }
   if (typedCause instanceof RunnerGatewayError) {
     return build(
       "computer_unavailable",
-      formatStructuredErrorDetail(typedCause),
+      formatStructuredErrorDetail(typedCause, {
+        stage: "runner_gateway",
+        code: safeErrorCode(typedCause) ?? "runner_gateway_error",
+      }),
     );
   }
   return undefined;

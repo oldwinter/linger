@@ -13,6 +13,7 @@ import type {
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
+  RunnerWorkspaceGrantReadOnlyError,
   type RunnerGatewayConnection,
   type RunnerGatewayPeer,
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
@@ -776,7 +777,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
         workspaceGrantId: "grant-ro",
       });
       await expect(gateway.startOperation(readOnlyGrantTarget)).rejects.toThrow(
-        new RunnerGatewayError("Runner workspace grant is read-only"),
+        new RunnerWorkspaceGrantReadOnlyError(),
       );
       await expect(
         gateway.startOperation(readOnlyGrantTarget),

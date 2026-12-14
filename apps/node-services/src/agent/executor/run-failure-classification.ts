@@ -1,10 +1,14 @@
-import { localComputerRunFailure } from "../runner-gateway/local-computer-management.js";
+import {
+  localComputerRunFailure,
+  LocalRuntimeAdmissionUnavailableError,
+} from "../runner-gateway/local-computer-management.js";
 import {
   classifyRunnerGatewayRunFailure,
+  formatAdmissionUnavailableDetail,
   formatStructuredErrorDetail,
+  formatStructuredFailureDetail,
 } from "../runner-gateway/remote-run-failure.js";
 import {
-  formatRuntimeFailureDetail,
   ProviderRunAdmissionUnavailableError,
   ProviderRunInterruptedError,
   ProviderRunStartError,
@@ -42,6 +46,7 @@ export const runFailure = (
 export const classifiedRunFailure = (
   error: unknown,
   runtimeType: RuntimeExecutionFailure["runtime_type"],
+  options?: { readonly providerStarted?: boolean },
 ): RuntimeExecutionFailure => {
   if (error instanceof RuntimeExecutionError) {
     return error.failure;
@@ -54,11 +59,15 @@ export const classifiedRunFailure = (
     return runFailure("interrupted", runtimeType);
   }
   if (error instanceof ProviderRunAdmissionUnavailableError) {
-    return runFailure(
-      "computer_unavailable",
-      runtimeType,
-      formatRuntimeFailureDetail(error.message),
-    );
+    const detail =
+      error.cause instanceof LocalRuntimeAdmissionUnavailableError
+        ? formatAdmissionUnavailableDetail(error.cause, error.name)
+        : formatStructuredFailureDetail({
+            stage: "runtime_admission",
+            code: "runtime_not_ready",
+            error: "ProviderRunAdmissionUnavailableError",
+          });
+    return runFailure("computer_unavailable", runtimeType, detail);
   }
   if (
     error instanceof ProviderRunStartError &&
@@ -66,15 +75,23 @@ export const classifiedRunFailure = (
   ) {
     return runFailure(
       "computer_unavailable",
-      undefined,
-      formatRuntimeFailureDetail(error.message),
+      options?.providerStarted ? runtimeType : undefined,
+      formatStructuredFailureDetail({
+        stage: "operation_admission",
+        code: "EXECUTION_NOT_ADMITTED",
+        error: "ProviderRunStartError",
+      }),
     );
   }
   if (error instanceof StreamingAgentRunLimitError) {
     return runFailure(
       "response_too_large",
       runtimeType,
-      formatRuntimeFailureDetail(error.message),
+      formatStructuredFailureDetail({
+        stage: "runtime_execution",
+        code: "response_too_large",
+        error: "StreamingAgentRunLimitError",
+      }),
     );
   }
   const gatewayFailure = classifyRunnerGatewayRunFailure(error, runtimeType);
@@ -85,28 +102,32 @@ export const classifiedRunFailure = (
     "unclassified",
     // A Run that definitely never started did not reach the Runtime, so
     // naming it would point the user at the wrong component.
-    error instanceof ProviderRunStartError ? undefined : runtimeType,
+    error instanceof ProviderRunStartError && !options?.providerStarted
+      ? undefined
+      : runtimeType,
     formatUnclassifiedErrorDetail(error),
   );
 };
 
 const formatUnclassifiedErrorDetail = (error: unknown): string | undefined => {
   if (error instanceof Error) {
-    const primary = formatStructuredErrorDetail(error);
-    if (
+    const cause =
       error instanceof ProviderRunStartError &&
       error.cause instanceof Error &&
       error.cause !== error
-    ) {
-      const cause = formatStructuredErrorDetail(error.cause);
-      if (cause && primary && !primary.includes(cause)) {
-        return formatRuntimeFailureDetail(`${primary} (${cause})`);
-      }
-      return cause ?? primary;
-    }
-    return primary;
+        ? error.cause
+        : undefined;
+    return formatStructuredErrorDetail(error, {
+      stage:
+        error instanceof ProviderRunStartError ? "run_start" : "run_execution",
+      ...(cause ? { cause } : {}),
+    });
   }
-  return formatRuntimeFailureDetail(String(error));
+  return formatStructuredFailureDetail({
+    stage: "run_execution",
+    error: "non_error_thrown",
+    type: typeof error,
+  });
 };
 
 export const safeMcpContextError = (

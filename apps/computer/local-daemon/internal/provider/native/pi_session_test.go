@@ -101,3 +101,63 @@ func TestPiSessionHeaderMatchesValidatesHeaderAndResolvedCwd(t *testing.T) {
 		t.Fatalf("expected mismatched id to fail validation")
 	}
 }
+
+func TestPiSessionCwdMatchesWithStatVerifiesWindowsCaseSensitiveVolumes(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	infoA, err := os.Stat(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	left := `c:\Users\Alice\Work\Context-1`
+	right := `C:\users\alice\work\context-1`
+
+	t.Run("windows case-only difference passes when os.SameFile confirms same directory", func(t *testing.T) {
+		stat := func(string) (os.FileInfo, error) { return infoA, nil }
+		if !piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, false) {
+			t.Fatal("expected SameFile=true to match")
+		}
+	})
+
+	t.Run("windows case-only difference fails when os.SameFile reports distinct directories", func(t *testing.T) {
+		stat := func(path string) (os.FileInfo, error) {
+			if path == left {
+				return infoA, nil
+			}
+			return infoB, nil
+		}
+		if piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, false) {
+			t.Fatal("expected SameFile=false on case-sensitive NTFS directory to fail")
+		}
+		if piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, true) {
+			t.Fatal("expected SameFile=false to fail even when unstated fallback is enabled")
+		}
+	})
+
+	t.Run("windows case-only difference fails when only one side exists on disk", func(t *testing.T) {
+		stat := func(path string) (os.FileInfo, error) {
+			if path == left {
+				return infoA, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		if piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, true) {
+			t.Fatal("expected one-sided existence to fail")
+		}
+	})
+
+	t.Run("windows case-only difference respects unstated fallback policy when neither side exists", func(t *testing.T) {
+		stat := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+		if piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, false) {
+			t.Fatal("live validation (allowUnstatedFallback=false) must fail closed when neither path can be stat'd")
+		}
+		if !piSessionCwdMatchesWithStat("windows", left, right, stat, os.SameFile, true) {
+			t.Fatal("pure-path fallback (allowUnstatedFallback=true) should accept case-only match when neither path exists")
+		}
+	})
+}

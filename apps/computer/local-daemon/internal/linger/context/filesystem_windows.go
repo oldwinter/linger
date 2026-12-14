@@ -3,6 +3,7 @@
 package lingercontext
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path"
@@ -68,18 +69,32 @@ var windowsReplaceRetryDelays = []time.Duration{
 	200 * time.Millisecond,
 }
 
+const windowsReplaceMaxTotalWait = 500 * time.Millisecond
+
 func isWindowsTransientReplaceError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
-func replaceProjectionFile(root *os.Root, source, target string) error {
-	return replaceProjectionFileWithRetry(source, target, projectionReplaceOps{
-		stat:        root.Stat,
-		chmod:       func(name string, mode os.FileMode) error { return chmodOpened(root, name, mode) },
-		rename:      root.Rename,
-		isRetryable: isWindowsTransientReplaceError,
-		delays:      windowsReplaceRetryDelays,
-		sleep:       time.Sleep,
+func replaceProjectionFile(ctx context.Context, root *os.Root, source, target string) error {
+	return replaceProjectionFileWithRetry(ctx, source, target, projectionReplaceOps{
+		stat:           root.Stat,
+		chmod:          func(name string, mode os.FileMode) error { return chmodOpened(root, name, mode) },
+		rename:         root.Rename,
+		isRetryable:    isWindowsTransientReplaceError,
+		delays:         windowsReplaceRetryDelays,
+		maxTotalWait:   windowsReplaceMaxTotalWait,
+		rollbackDelays: defaultRollbackRetryDelays,
+		sleep:          sleepWithContext,
+	})
+}
+
+func removeTemporaryCLIFile(root *os.Root, relative string) error {
+	return removeTemporaryFileWithRetry(context.Background(), relative, temporaryRemoveOps{
+		remove:       root.Remove,
+		isRetryable:  isWindowsTransientReplaceError,
+		delays:       defaultRollbackRetryDelays,
+		maxTotalWait: defaultRollbackMaxTotalWait,
+		sleep:        sleepWithContext,
 	})
 }
 

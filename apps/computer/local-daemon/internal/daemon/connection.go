@@ -977,14 +977,14 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		return err
 	}
 	usageFeatures := d.usageProviderFeatures()
-	allowByokAuthFailed := d.byokAuthenticationFailed.Load()
+	failureFeatures := d.failurePayloadFeatures()
 	for _, event := range events {
 		event, err = transport.BoundToolOutput(event)
 		if err != nil {
 			return err
 		}
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
-		event = downgradeUnsupportedFailureCode(event, allowByokAuthFailed)
+		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
 		if err := stream.Send(ctx, event); err != nil {
 			return err
@@ -1147,7 +1147,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 		return connectionLockWait, 0
 	}
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
-	event = downgradeUnsupportedFailureCode(event, d.byokAuthenticationFailed.Load())
+	event = downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures())
 	event = d.negotiatedPrestartStatus(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
@@ -1229,7 +1229,7 @@ func (d *Daemon) applyRegistrationSnapshot(ctx context.Context, stream transport
 	defer d.admissionMu.Unlock()
 	var snapshot []transport.RuntimeRegistration
 	if err := json.Unmarshal(command.Payload, &snapshot); err != nil {
-		return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, fmt.Sprintf("invalid registration snapshot: %v", err))
+		return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, fmt.Sprintf("invalid registration snapshot: %v", err), "registration_snapshot", "invalid_snapshot")
 	}
 	for _, item := range snapshot {
 		if !d.runtimeEnabled(item.Observation.ProviderType) {
@@ -1250,7 +1250,7 @@ func (d *Daemon) applyRegistrationSnapshot(ctx context.Context, stream transport
 		}
 		applied, err := d.registrations.Apply(ctx, observation)
 		if err != nil {
-			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
+			return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, err.Error(), "registration_snapshot", preAdmissionFailureReason(err, "apply_failed"))
 		}
 		maxRevision = max(maxRevision, item.Observation.Revision, applied.Revision)
 	}

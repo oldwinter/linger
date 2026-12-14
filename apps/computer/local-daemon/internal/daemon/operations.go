@@ -311,10 +311,38 @@ func operationContextKey(identity OperationIdentity) string {
 	return identity.TenantID + ":" + identity.ExecutionContextKey
 }
 
+const maxOperationFailureMessageRunes = 4000
+
+func truncateWireText(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	if limit <= 3 {
+		return string(runes[:limit])
+	}
+	return strings.TrimRight(string(runes[:limit-3]), " ") + "..."
+}
+
+func boundOperationFailureMessage(message, fallback string) string {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" {
+		trimmed = strings.TrimSpace(fallback)
+	}
+	if trimmed == "" {
+		trimmed = "Operation failed"
+	}
+	return truncateWireText(trimmed, maxOperationFailureMessageRunes)
+}
+
 func (d *Daemon) finishAdmissionBusy(ctx context.Context, stream transport.Stream, command protocol.Command, message string) error {
 	event := withOperationIdentity(protocol.Event{
 		Type: protocol.EventOperationFailed, Stage: "operation_admission", SentAt: time.Now().UTC(),
-		Payload: mustJSON(map[string]any{"code": "OPERATION_CAPACITY_BUSY", "message": message, "retryable": true}),
+		Payload: mustJSON(map[string]any{
+			"code":      "OPERATION_CAPACITY_BUSY",
+			"message":   boundOperationFailureMessage(message, "OPERATION_CAPACITY_BUSY"),
+			"retryable": true,
+		}),
 	}, command)
 	persisted, err := d.ledger.Complete(ctx, operationIdentity(command), event)
 	if err != nil {
@@ -349,11 +377,17 @@ const (
 )
 
 func (d *Daemon) finishFailure(ctx context.Context, stream transport.Stream, command protocol.Command, code, message string) error {
+	return d.finishFailureWithDetail(ctx, stream, command, code, message, "operation_admission", "admission_failed")
+}
+
+func (d *Daemon) finishFailureWithDetail(ctx context.Context, stream transport.Stream, command protocol.Command, code, message, stage, reason string) error {
 	payload := map[string]any{
-		"code": code, "message": message, "retryable": false,
+		"code":      code,
+		"message":   boundOperationFailureMessage(message, code),
+		"retryable": false,
 	}
 	if code == operationCodeExecutionFailed {
-		d.attachPreAdmissionFailure(payload, command.RuntimeType, code, message)
+		d.attachPreAdmissionFailure(payload, command.RuntimeType, stage, code, reason)
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type:    protocol.EventOperationFailed,
@@ -434,12 +468,28 @@ func operationIdentity(command protocol.Command) OperationIdentity {
 	return identity
 }
 
-// downgradeUnsupportedFailureCode rewrites newly added failure codes
-// ("byok_authentication_failed") to their backward-compatible fallback
-// ("authentication_required") on operation.failed events when delivering or
-// replaying to an Agent Service whose welcome omitted the matching feature flag.
-func downgradeUnsupportedFailureCode(event protocol.Event, allowByokAuthFailed bool) protocol.Event {
-	if allowByokAuthFailed || event.Type != protocol.EventOperationFailed || len(event.Payload) == 0 {
+type failurePayloadFeatures struct {
+	byokAuthenticationFailed bool
+	runtimeFailureDetail     bool
+	quotaLimitMetadata       bool
+}
+
+func (d *Daemon) failurePayloadFeatures() failurePayloadFeatures {
+	return failurePayloadFeatures{
+		byokAuthenticationFailed: d.byokAuthenticationFailed.Load(),
+		runtimeFailureDetail:     d.runtimeFailureDetail.Load(),
+		quotaLimitMetadata:       d.quotaLimitMetadata.Load(),
+	}
+}
+
+// downgradeUnsupportedFailurePayload downgrades operation.failed failure fields
+// when delivering or replaying a recorded ledger event to an Agent Service whose
+// current welcome omitted the corresponding feature flags. The ledger retains
+// the full canonical payload for future compatible connections.
+func downgradeUnsupportedFailurePayload(event protocol.Event, features failurePayloadFeatures) protocol.Event {
+	if (features.byokAuthenticationFailed && features.runtimeFailureDetail && features.quotaLimitMetadata) ||
+		event.Type != protocol.EventOperationFailed ||
+		len(event.Payload) == 0 {
 		return event
 	}
 	var top map[string]json.RawMessage
@@ -454,11 +504,33 @@ func downgradeUnsupportedFailureCode(event protocol.Event, allowByokAuthFailed b
 	if json.Unmarshal(rawFailure, &failure) != nil {
 		return event
 	}
-	var code string
-	if json.Unmarshal(failure["code"], &code) != nil || code != "byok_authentication_failed" {
+	changed := false
+	if !features.byokAuthenticationFailed {
+		var code string
+		if json.Unmarshal(failure["code"], &code) == nil && code == "byok_authentication_failed" {
+			failure["code"] = json.RawMessage(`"authentication_required"`)
+			changed = true
+		}
+	}
+	if !features.runtimeFailureDetail {
+		if _, hasDetail := failure["detail"]; hasDetail {
+			delete(failure, "detail")
+			changed = true
+		}
+	}
+	if !features.quotaLimitMetadata {
+		if _, hasReset := failure["quota_resets_at"]; hasReset {
+			delete(failure, "quota_resets_at")
+			changed = true
+		}
+		if _, hasProfile := failure["profile_id"]; hasProfile {
+			delete(failure, "profile_id")
+			changed = true
+		}
+	}
+	if !changed {
 		return event
 	}
-	failure["code"] = json.RawMessage(`"authentication_required"`)
 	encodedFailure, err := json.Marshal(failure)
 	if err != nil {
 		return event

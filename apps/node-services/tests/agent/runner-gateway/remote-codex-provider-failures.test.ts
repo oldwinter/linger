@@ -66,36 +66,32 @@ const createProvider = (
   });
 
 describe("RemoteCodexProvider structured failure classification", () => {
-  it("maps pre-admission and protocol RunnerOperationError codes to structured RuntimeExecutionError with redacted detail", async () => {
+  it("maps pre-admission and protocol RunnerOperationError codes to structured RuntimeExecutionError with whitelist-only detail", async () => {
+    const leakyRawMessage = String.raw`open D:\Private\Client\secret.txt and \\fileserver\confidential\a.db and /srv/tenant-secret/token Bearer sk-secret1234567890abcdefghij`;
     for (const scenario of [
       {
         code: "RUNTIME_EXECUTION_FAILED",
-        message:
-          "write /Users/alice/.teamhub/cli/token failed Bearer sk-secret1234567890abcdefghij",
+        message: leakyRawMessage,
         wantCode: "execution_failed",
-        wantDetail: "write ~/.teamhub/cli/token failed Bearer [Redacted]",
+        wantDetail: "stage=operation_admission; code=RUNTIME_EXECUTION_FAILED",
       },
       {
         code: "CONTEXT_VIEW_FAILED",
-        message: "a source file changed after the View snapshot",
+        message: leakyRawMessage,
         wantCode: "execution_failed",
-        wantDetail:
-          "CONTEXT_VIEW_FAILED: a source file changed after the View snapshot",
+        wantDetail: "stage=context_view; code=CONTEXT_VIEW_FAILED",
       },
       {
         code: "CONTEXT_RECOVERY_REQUIRED",
-        message: "projection recovery metadata is missing",
+        message: leakyRawMessage,
         wantCode: "execution_failed",
-        wantDetail:
-          "CONTEXT_RECOVERY_REQUIRED: projection recovery metadata is missing",
+        wantDetail: "stage=context_view; code=CONTEXT_RECOVERY_REQUIRED",
       },
       {
         code: "runner_event_invalid",
-        message:
-          "The Computer sent an Operation event that breaks the Runner protocol",
+        message: leakyRawMessage,
         wantCode: "protocol_incompatible",
-        wantDetail:
-          "runner_event_invalid: The Computer sent an Operation event that breaks the Runner protocol",
+        wantDetail: "stage=runner_protocol; code=runner_event_invalid",
       },
     ] as const) {
       const provider = createProvider({
@@ -110,13 +106,29 @@ describe("RemoteCodexProvider structured failure classification", () => {
       const session = await provider.createSession(sessionOptions());
       await expect(
         provider.startRun(session, { type: "text", text: "Turn 2" }, runSpec),
-      ).rejects.toMatchObject({
-        name: "RuntimeExecutionError",
-        failure: {
-          code: scenario.wantCode,
-          runtime_type: "pi",
-          detail: scenario.wantDetail,
-        },
+      ).rejects.toSatisfy((error: unknown) => {
+        expect(error).toMatchObject({
+          name: "RuntimeExecutionError",
+          failure: {
+            code: scenario.wantCode,
+            runtime_type: "pi",
+            detail: scenario.wantDetail,
+          },
+        });
+        const detail = (error as { failure?: { detail?: string } }).failure
+          ?.detail;
+        for (const forbidden of [
+          String.raw`D:\Private\Client\secret.txt`,
+          "Private",
+          String.raw`\\fileserver\confidential\a.db`,
+          "fileserver",
+          "/srv/tenant-secret/token",
+          "tenant-secret",
+          "sk-secret1234567890",
+        ]) {
+          expect(detail ?? "").not.toContain(forbidden);
+        }
+        return true;
       });
     }
   });
@@ -160,8 +172,7 @@ describe("RemoteCodexProvider structured failure classification", () => {
       failure: {
         code: "protocol_incompatible",
         runtime_type: "pi",
-        detail:
-          "runner_event_invalid: The Computer sent an Operation event that breaks the Runner protocol",
+        detail: "stage=runner_protocol; code=runner_event_invalid",
       },
     });
   });

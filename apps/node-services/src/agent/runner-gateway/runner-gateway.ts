@@ -196,6 +196,7 @@ export {
   RunnerOperationError,
   RunnerOperationInputError,
   RunnerUpgradeRequiredError,
+  RunnerWorkspaceGrantReadOnlyError,
 } from "./runner-operation.js";
 export type {
   RunnerOperation,

@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -34,7 +39,7 @@ func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *
 				ControlPlane:  fakeControlPlane{stream: stream},
 				IdentityStore: fakeStore{},
 				OperationResolver: preAdmissionFailingResolver{
-					err: errors.New(`prepare run CLI at C:\Users\alice\work\.teamhub\cli\token with Authorization: Bearer sk-secret1234567890abcdefghij`),
+					err: errors.New(`prepare run CLI at D:\Private\Client\secret.txt and \\fileserver\confidential\a.db and /srv/tenant-secret/token with Authorization: Bearer sk-secret1234567890abcdefghij`),
 				},
 				RuntimeDiagnostics: json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","version":"0.42.1","checked_at":"2026-12-14T00:00:00Z","models":[]}]`),
 			})
@@ -77,11 +82,23 @@ func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *
 			if payload.Failure.Code != "execution_failed" || payload.Failure.RuntimeType != "pi" || payload.Failure.RuntimeVersion != "0.42.1" {
 				t.Fatalf("unexpected structured failure: %+v", payload.Failure)
 			}
-			if !strings.Contains(payload.Failure.Detail, `prepare run CLI at ~\work\.teamhub\cli\token`) {
-				t.Fatalf("detail lost actionable context or failed home redaction: %q", payload.Failure.Detail)
+			wantDetail := "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=resolve_failed"
+			if payload.Failure.Detail != wantDetail {
+				t.Fatalf("detail = %q, want %q", payload.Failure.Detail, wantDetail)
 			}
-			if strings.Contains(payload.Failure.Detail, "alice") || strings.Contains(payload.Failure.Detail, "sk-secret1234567890") {
-				t.Fatalf("detail leaked home path or secret: %q", payload.Failure.Detail)
+			for _, forbidden := range []string{
+				`D:\Private\Client\secret.txt`,
+				"Private",
+				`\\fileserver\confidential\a.db`,
+				"fileserver",
+				"/srv/tenant-secret/token",
+				"tenant-secret",
+				"sk-secret1234567890",
+				"prepare run CLI",
+			} {
+				if strings.Contains(payload.Failure.Detail, forbidden) {
+					t.Fatalf("detail leaked raw path/message %q: %q", forbidden, payload.Failure.Detail)
+				}
 			}
 		})
 	}
@@ -138,7 +155,7 @@ func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T
 		wantCode       string
 		wantRetryable  bool
 		wantHasFailure bool
-		wantDetailPart string
+		wantDetail     string
 	}{
 		{
 			name:           "non-retryable recovery required attaches structured failure",
@@ -147,16 +164,16 @@ func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T
 			wantCode:       "CONTEXT_RECOVERY_REQUIRED",
 			wantRetryable:  false,
 			wantHasFailure: true,
-			wantDetailPart: "CONTEXT_RECOVERY_REQUIRED:",
+			wantDetail:     "stage=context_view; code=CONTEXT_RECOVERY_REQUIRED; reason=projection_recovery_required",
 		},
 		{
-			name:           "non-retryable context conflict attaches redacted failure",
+			name:           "non-retryable context conflict never leaks private paths into public detail",
 			optIn:          true,
-			cause:          fmt.Errorf("%w: failed at /Users/alice/workspace/notes.md", lingercontext.ErrContextConflict),
+			cause:          fmt.Errorf(`%w: failed at D:\Private\Client\secret.txt \\fileserver\confidential\a.db /srv/tenant-secret/token`, lingercontext.ErrContextConflict),
 			wantCode:       "CONTEXT_VIEW_FAILED",
 			wantRetryable:  false,
 			wantHasFailure: true,
-			wantDetailPart: "CONTEXT_VIEW_FAILED:",
+			wantDetail:     "stage=context_view; code=CONTEXT_VIEW_FAILED; reason=context_conflict",
 		},
 		{
 			name:           "retryable download unavailable omits failure so Agent Service retries",
@@ -226,12 +243,295 @@ func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T
 			if payload.Failure.Code != "execution_failed" || payload.Failure.RuntimeType != "pi" {
 				t.Fatalf("unexpected failure header: %+v", payload.Failure)
 			}
-			if !strings.Contains(payload.Failure.Detail, tc.wantDetailPart) {
-				t.Fatalf("detail = %q, want substring %q", payload.Failure.Detail, tc.wantDetailPart)
+			if payload.Failure.Detail != tc.wantDetail {
+				t.Fatalf("detail = %q, want %q", payload.Failure.Detail, tc.wantDetail)
 			}
-			if strings.Contains(payload.Failure.Detail, "/Users/alice") {
-				t.Fatalf("detail leaked home path: %q", payload.Failure.Detail)
+			for _, forbidden := range []string{"Private", "fileserver", "tenant-secret"} {
+				if strings.Contains(payload.Failure.Detail, forbidden) {
+					t.Fatalf("detail leaked private path %q: %q", forbidden, payload.Failure.Detail)
+				}
 			}
 		})
 	}
+}
+
+func TestReplayRetainedEventsDowngradesFailureDetailForOlderServiceAndRetainsForNewer(t *testing.T) {
+	streamA := &fakeStream{}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:    "computer-1",
+		ControlPlane:  fakeControlPlane{stream: streamA},
+		IdentityStore: fakeStore{},
+		OperationResolver: preAdmissionFailingResolver{
+			err: fmt.Errorf("context resolve failed: %w", os.ErrPermission),
+		},
+		RuntimeDiagnostics: json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","version":"0.42.1","checked_at":"2026-12-14T00:00:00Z","models":[]}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Connection A supports runtime_failure_detail and quota_limit_metadata.
+	d.runtimeFailureDetail.Store(true)
+	d.quotaLimitMetadata.Store(true)
+
+	// Record a pre-admission failure without ACK.
+	preAdmitCmd := daemonOperationStart("op-replay-preadmit", "agent-1")
+	preAdmitCmd.RuntimeType = "pi"
+	if err := d.handleOperationStart(t.Context(), streamA, preAdmitCmd); err != nil {
+		t.Fatalf("handleOperationStart() error = %v", err)
+	}
+
+	// Also record an accepted-operation terminal failure with detail and quota metadata without ACK.
+	execCmd := daemonOperationStart("op-replay-exec", "agent-1")
+	execCmd.RuntimeType = "pi"
+	if _, err := d.ledger.Begin(t.Context(), operationIdentity(execCmd)); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.activeOperations[execCmd.OperationID] = &activeOperation{identity: operationIdentity(execCmd), cancel: cancel}
+	d.operationStream = streamA
+	d.finishOperation(t.Context(), execCmd, provider.OperationSpec{
+		OperationKind: "run.start",
+		Provider:      "pi",
+		CodexVersion:  "0.42.1",
+	}, provider.Result{
+		Status:       "failed",
+		FailureCode:  "rate_limited",
+		PublicDetail: "Quota exceeded (HTTP 429)",
+		QuotaLimit: &provider.QuotaLimitEvent{
+			ResetsAt:  time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+			ProfileID: "profile-1",
+		},
+	})
+
+	decodeRawFailure := func(events []protocol.Event, opID string) map[string]any {
+		t.Helper()
+		for _, event := range events {
+			if event.OperationID != opID || event.Type != protocol.EventOperationFailed {
+				continue
+			}
+			var payload struct {
+				Failure map[string]any `json:"failure"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("unmarshal payload for %s: %v", opID, err)
+			}
+			if payload.Failure == nil {
+				t.Fatalf("missing failure object for %s: %s", opID, event.Payload)
+			}
+			return payload.Failure
+		}
+		t.Fatalf("missing operation.failed event for %s in %+v", opID, events)
+		return nil
+	}
+
+	// Connection A originally saw detail on both operations.
+	connAEvents := streamA.snapshotEvents()
+	if got := decodeRawFailure(connAEvents, preAdmitCmd.OperationID)["detail"]; got != "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied" {
+		t.Fatalf("connection A pre-admission detail = %v", got)
+	}
+	if got := decodeRawFailure(connAEvents, execCmd.OperationID)["detail"]; got != "Quota exceeded (HTTP 429)" {
+		t.Fatalf("connection A exec detail = %v", got)
+	}
+
+	// Disconnect without ACK and reconnect to older Connection B without runtime_failure_detail / quota_limit_metadata.
+	streamB := &fakeStream{}
+	d.runtimeFailureDetail.Store(false)
+	d.quotaLimitMetadata.Store(false)
+	if err := d.replayRetainedEvents(t.Context(), streamB, []string{preAdmitCmd.OperationID, execCmd.OperationID}); err != nil {
+		t.Fatalf("replayRetainedEvents(B) error = %v", err)
+	}
+	connBEvents := streamB.snapshotEvents()
+	for _, opID := range []string{preAdmitCmd.OperationID, execCmd.OperationID} {
+		failure := decodeRawFailure(connBEvents, opID)
+		if _, hasDetail := failure["detail"]; hasDetail {
+			t.Fatalf("connection B replay for %s must strip failure.detail, got %+v", opID, failure)
+		}
+		if _, hasReset := failure["quota_resets_at"]; hasReset {
+			t.Fatalf("connection B replay for %s must strip quota_resets_at, got %+v", opID, failure)
+		}
+		if _, hasProfile := failure["profile_id"]; hasProfile {
+			t.Fatalf("connection B replay for %s must strip profile_id, got %+v", opID, failure)
+		}
+		if failure["runtime_type"] != "pi" {
+			t.Fatalf("connection B replay for %s lost runtime_type: %+v", opID, failure)
+		}
+	}
+
+	// Reconnect to newer Connection C supporting runtime_failure_detail and quota_limit_metadata: canonical detail is preserved.
+	streamC := &fakeStream{}
+	d.runtimeFailureDetail.Store(true)
+	d.quotaLimitMetadata.Store(true)
+	if err := d.replayRetainedEvents(t.Context(), streamC, []string{preAdmitCmd.OperationID, execCmd.OperationID}); err != nil {
+		t.Fatalf("replayRetainedEvents(C) error = %v", err)
+	}
+	connCEvents := streamC.snapshotEvents()
+	if got := decodeRawFailure(connCEvents, preAdmitCmd.OperationID)["detail"]; got != "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied" {
+		t.Fatalf("connection C pre-admission detail = %v", got)
+	}
+	execFailureC := decodeRawFailure(connCEvents, execCmd.OperationID)
+	if execFailureC["detail"] != "Quota exceeded (HTTP 429)" || execFailureC["profile_id"] != "profile-1" {
+		t.Fatalf("connection C exec failure lost detail/quota metadata: %+v", execFailureC)
+	}
+}
+
+func TestPreAdmissionOperationFailedMessageBoundsMatchEnvelopeSchema(t *testing.T) {
+	schemaBytes, err := os.ReadFile(runnerGatewayEnvelopeSchemaPath)
+	if err != nil {
+		t.Fatalf("read envelope schema: %v", err)
+	}
+	var schema struct {
+		Defs struct {
+			OperationFailed struct {
+				AllOf []struct {
+					Properties struct {
+						Error struct {
+							Properties struct {
+								Message struct {
+									MinLength int `json:"minLength"`
+									MaxLength int `json:"maxLength"`
+								} `json:"message"`
+							} `json:"properties"`
+						} `json:"error"`
+					} `json:"properties"`
+				} `json:"allOf"`
+			} `json:"OperationFailed"`
+			RuntimeExecutionFailure struct {
+				Properties struct {
+					Detail struct {
+						MinLength int `json:"minLength"`
+						MaxLength int `json:"maxLength"`
+					} `json:"detail"`
+				} `json:"properties"`
+			} `json:"RuntimeExecutionFailure"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+		t.Fatalf("parse envelope schema: %v", err)
+	}
+	var minMsgLen, maxMsgLen int
+	for _, entry := range schema.Defs.OperationFailed.AllOf {
+		if entry.Properties.Error.Properties.Message.MaxLength > 0 {
+			minMsgLen = entry.Properties.Error.Properties.Message.MinLength
+			maxMsgLen = entry.Properties.Error.Properties.Message.MaxLength
+		}
+	}
+	if minMsgLen != 1 || maxMsgLen != 4000 {
+		t.Fatalf("unexpected schema message bounds: [%d, %d]", minMsgLen, maxMsgLen)
+	}
+	maxDetailLen := schema.Defs.RuntimeExecutionFailure.Properties.Detail.MaxLength
+	if maxDetailLen <= 0 {
+		t.Fatalf("missing schema detail maxLength: %d", maxDetailLen)
+	}
+
+	assertValidOperationFailedFrame := func(t *testing.T, event protocol.Event) {
+		t.Helper()
+		if event.Type != protocol.EventOperationFailed {
+			t.Fatalf("event.Type = %q, want operation.failed", event.Type)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(event.Payload, &raw); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		allowedKeys := map[string]bool{"code": true, "message": true, "retryable": true, "failure": true, "diagnostics": true}
+		for k := range raw {
+			if !allowedKeys[k] {
+				t.Fatalf("unexpected key %q in operation.failed error payload", k)
+			}
+		}
+		var body struct {
+			Code      string                            `json:"code"`
+			Message   string                            `json:"message"`
+			Retryable bool                              `json:"retryable"`
+			Failure   *provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(event.Payload, &body); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if body.Code == "" {
+			t.Fatal("operation.failed code must be non-empty")
+		}
+		msgLen := utf8.RuneCountInString(body.Message)
+		if msgLen < minMsgLen || msgLen > maxMsgLen {
+			t.Fatalf("message rune length %d outside schema bounds [%d, %d]", msgLen, minMsgLen, maxMsgLen)
+		}
+		if body.Failure != nil && utf8.RuneCountInString(body.Failure.Detail) > maxDetailLen {
+			t.Fatalf("failure.detail rune length %d exceeds schema maxLength %d", utf8.RuneCountInString(body.Failure.Detail), maxDetailLen)
+		}
+	}
+
+	t.Run("oversized Content-Type from skillPackageArchive stays within schema limits", func(t *testing.T) {
+		hugeContentType := "text/html; boundary=" + strings.Repeat("x", 6000)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{hugeContentType}},
+			Body:       io.NopCloser(strings.NewReader("<html>spa</html>")),
+		}
+		_, archiveErr := skillPackageArchive("https://teamhub.example/api/agent/v1/skills/packages/m1", resp)
+		if archiveErr == nil {
+			t.Fatal("expected skillPackageArchive error for non-zip 200 response")
+		}
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{},
+			OperationResolver: fakeOperationResolver{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.runtimeFailureDetail.Store(true)
+		cmd := daemonOperationStart("op-huge-ct", "agent-1")
+		cmd.RuntimeType = "pi"
+		if _, err := d.ledger.Begin(t.Context(), operationIdentity(cmd)); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.finishContextViewFailure(t.Context(), stream, cmd, archiveErr); err != nil {
+			t.Fatalf("finishContextViewFailure() error = %v", err)
+		}
+		events := stream.snapshotEvents()
+		if len(events) != 1 {
+			t.Fatalf("expected 1 event, got %d", len(events))
+		}
+		assertValidOperationFailedFrame(t, events[0])
+	})
+
+	t.Run("oversized and empty error messages in finishFailure stay within 1..4000 runes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			message string
+		}{
+			{"oversized_6000_runes", strings.Repeat("e", 6000)},
+			{"empty_message", "   \n\t  "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stream := &fakeStream{}
+				d, err := newTestDaemon(t, Options{
+					ComputerID:        "computer-1",
+					ControlPlane:      fakeControlPlane{stream: stream},
+					IdentityStore:     fakeStore{},
+					OperationResolver: fakeOperationResolver{},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.runtimeFailureDetail.Store(true)
+				cmd := daemonOperationStart("op-bound-"+tc.name, "agent-1")
+				cmd.RuntimeType = "pi"
+				if _, err := d.ledger.Begin(t.Context(), operationIdentity(cmd)); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.finishFailure(t.Context(), stream, cmd, operationCodeExecutionFailed, tc.message); err != nil {
+					t.Fatalf("finishFailure() error = %v", err)
+				}
+				events := stream.snapshotEvents()
+				if len(events) != 1 {
+					t.Fatalf("expected 1 event, got %d", len(events))
+				}
+				assertValidOperationFailedFrame(t, events[0])
+			})
+		}
+	})
 }

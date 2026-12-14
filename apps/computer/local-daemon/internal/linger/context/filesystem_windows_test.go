@@ -61,7 +61,7 @@ func TestWindowsReplaceProjectionFileOverwritesExistingReadOnlyTarget(t *testing
 	if err := root.WriteFile("turn1.tmp", []byte("v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceProjectionFile(root, "turn1.tmp", "token"); err != nil {
+	if err := replaceProjectionFile(t.Context(), root, "turn1.tmp", "token"); err != nil {
 		t.Fatalf("turn 1 replace failed: %v", err)
 	}
 	if err := chmodOpened(root, "token", 0o400); err != nil {
@@ -70,7 +70,7 @@ func TestWindowsReplaceProjectionFileOverwritesExistingReadOnlyTarget(t *testing
 	if err := root.WriteFile("turn2.tmp", []byte("v2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceProjectionFile(root, "turn2.tmp", "token"); err != nil {
+	if err := replaceProjectionFile(t.Context(), root, "turn2.tmp", "token"); err != nil {
 		t.Fatalf("turn 2 replace failed: %v", err)
 	}
 	got, err := root.ReadFile("token")

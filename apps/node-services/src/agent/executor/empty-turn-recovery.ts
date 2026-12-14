@@ -272,10 +272,21 @@ export async function attemptEmptyTurnRecovery(
     observedToolCalls,
     toolFreeContinuation: true,
   });
-  const recoveredResponse = await attempt.runRecoveryTurn({
-    type: "text",
-    text: emptyTurnRecoveryPrompt(contextKind),
-  });
+  let recoveredResponse: string;
+  try {
+    recoveredResponse = await attempt.runRecoveryTurn({
+      type: "text",
+      text: emptyTurnRecoveryPrompt(contextKind),
+    });
+  } catch (error) {
+    attempt.logger.log("warn", "local_run.empty_turn_recovery_failed", {
+      runId: attempt.runId,
+      contextKind: contextKind ?? "unknown",
+      observedToolCalls,
+      error,
+    });
+    throw error;
+  }
   const completedAt = performance.now();
   await attempt.settleStatusEvents();
   attempt.signal.throwIfAborted();

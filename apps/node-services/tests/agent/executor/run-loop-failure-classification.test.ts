@@ -17,6 +17,7 @@ import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-g
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
+  RunnerWorkspaceGrantReadOnlyError,
 } from "../../../src/agent/runner-gateway/runner-operation.js";
 import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
 
@@ -125,77 +126,107 @@ const createHarness = () => {
   return { state, provider, execution };
 };
 
+const SENSITIVE_RAW_MESSAGE = String.raw`failed opening D:\Private\Client\secret.txt, \\fileserver\confidential\a.db, and /srv/tenant-secret/token with Bearer sk-secret1234567890abcdefghij`;
+
+const FORBIDDEN_LEAK_SUBSTRINGS = [
+  String.raw`D:\Private\Client\secret.txt`,
+  "Private",
+  String.raw`\\fileserver\confidential\a.db`,
+  "fileserver",
+  "/srv/tenant-secret/token",
+  "tenant-secret",
+  "sk-secret1234567890",
+] as const;
+
 describe("RunLoop structured failure classification and Turn 2 drift recovery", () => {
   it.each([
     {
-      name: "AgentRunnerDesiredStateError becomes computer_unavailable with detail",
-      error: new AgentRunnerDesiredStateError(
-        "Agent Runner desired state is not ready",
-      ),
+      name: "AgentRunnerDesiredStateError becomes computer_unavailable with safe structured detail",
+      error: new AgentRunnerDesiredStateError(SENSITIVE_RAW_MESSAGE),
       wantFailure: {
         code: "computer_unavailable",
         runtime_type: "pi",
         detail:
-          "AgentRunnerDesiredStateError: Agent Runner desired state is not ready",
+          "stage=placement_drift; code=agent_runner_desired_state; error=AgentRunnerDesiredStateError",
       },
     },
     {
-      name: "RunnerGatewayError becomes computer_unavailable with detail",
-      error: new RunnerGatewayError("Runner workspace grant is unavailable"),
+      name: "RunnerWorkspaceGrantReadOnlyError becomes execution_failed (never computer_unavailable)",
+      error: new RunnerWorkspaceGrantReadOnlyError(SENSITIVE_RAW_MESSAGE),
+      wantFailure: {
+        code: "execution_failed",
+        runtime_type: "pi",
+        detail:
+          "stage=workspace_authorization; code=workspace_grant_read_only; error=RunnerWorkspaceGrantReadOnlyError",
+      },
+    },
+    {
+      name: "RunnerGatewayError becomes computer_unavailable with safe structured detail",
+      error: new RunnerGatewayError(SENSITIVE_RAW_MESSAGE),
       wantFailure: {
         code: "computer_unavailable",
         runtime_type: "pi",
-        detail: "RunnerGatewayError: Runner workspace grant is unavailable",
+        detail:
+          "stage=runner_gateway; code=runner_gateway_error; error=RunnerGatewayError",
       },
     },
     {
-      name: "RunnerGatewayProtocolError becomes protocol_incompatible with detail",
-      error: new RunnerGatewayProtocolError("Invalid Runner Gateway envelope"),
+      name: "RunnerGatewayProtocolError becomes protocol_incompatible with safe structured detail",
+      error: new RunnerGatewayProtocolError(SENSITIVE_RAW_MESSAGE),
       wantFailure: {
         code: "protocol_incompatible",
         runtime_type: "pi",
-        detail: "RunnerGatewayProtocolError: Invalid Runner Gateway envelope",
+        detail:
+          "stage=runner_protocol; code=protocol_error; error=RunnerGatewayProtocolError",
       },
     },
     {
-      name: "unmapped RunnerOperationError becomes execution_failed with code and detail",
+      name: "unmapped RunnerOperationError becomes execution_failed with code and no raw message",
       error: new RunnerOperationError(
         "agent_moved",
-        "The Agent no longer runs on this Computer",
+        SENSITIVE_RAW_MESSAGE,
         false,
       ),
       wantFailure: {
         code: "execution_failed",
         runtime_type: "pi",
         detail:
-          "RunnerOperationError (agent_moved): The Agent no longer runs on this Computer",
+          "stage=runner_operation; code=agent_moved; error=RunnerOperationError",
       },
     },
     {
-      name: "LocalRuntimeAdmissionUnavailableError becomes computer_unavailable with detail",
-      error: new LocalRuntimeAdmissionUnavailableError(
-        'Local Computer runtime "pi" is unavailable (status: error)',
-      ),
+      name: "LocalRuntimeAdmissionUnavailableError emits structured diagnostic status/code without raw message",
+      error: new LocalRuntimeAdmissionUnavailableError(SENSITIVE_RAW_MESSAGE, {
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      }),
       wantFailure: {
         code: "computer_unavailable",
         runtime_type: "pi",
-        detail: 'Local Computer runtime "pi" is unavailable (status: error)',
+        detail:
+          "stage=runtime_admission; code=runtime_not_ready; error=LocalRuntimeAdmissionUnavailableError; status=error; reason=RUNTIME_DIAGNOSTIC_FAILED",
       },
     },
     {
-      name: "unclassified fallback populates redacted detail without leaking secrets or home paths",
-      error: new TypeError(
-        "failed reading /Users/alice/work/config.json with Bearer sk-secret1234567890abcdefghij",
-      ),
+      name: "unclassified fallback emits safe error type without leaking non-home paths or secrets",
+      error: new TypeError(SENSITIVE_RAW_MESSAGE),
       wantFailure: {
         code: "unclassified",
         runtime_type: "pi",
-        detail:
-          "TypeError: failed reading ~/work/config.json with Bearer [Redacted]",
+        detail: "stage=run_execution; error=TypeError",
+      },
+    },
+    {
+      name: "non-Error thrown values never leak raw string content into public detail",
+      error: SENSITIVE_RAW_MESSAGE,
+      wantFailure: {
+        code: "unclassified",
+        runtime_type: "pi",
+        detail: "stage=run_execution; error=non_error_thrown; type=string",
       },
     },
   ])(
-    "classifies gateway and fallback failures with redacted detail: $name",
+    "classifies gateway and fallback failures with whitelist-only detail: $name",
     async ({ error, wantFailure }) => {
       const harness = createHarness();
       const run = new ControlledRun();
@@ -212,6 +243,12 @@ describe("RunLoop structured failure classification and Turn 2 drift recovery", 
           failure: wantFailure,
         }),
       );
+      const terminal = harness.state.getLocalRun(runId)?.terminal;
+      const detail =
+        terminal?.type === "failed" ? (terminal.failure?.detail ?? "") : "";
+      for (const forbidden of FORBIDDEN_LEAK_SUBSTRINGS) {
+        expect(detail).not.toContain(forbidden);
+      }
       await harness.execution.drain({ cancelActive: false });
       harness.state.close();
     },
@@ -272,7 +309,7 @@ describe("RunLoop structured failure classification and Turn 2 drift recovery", 
         code: "computer_unavailable",
         runtime_type: "pi",
         detail:
-          "AgentRunnerDesiredStateError: Agent Runner placement does not match Operation",
+          "stage=placement_drift; code=agent_runner_desired_state; error=AgentRunnerDesiredStateError",
       },
     });
     await harness.execution.drain({ cancelActive: false });

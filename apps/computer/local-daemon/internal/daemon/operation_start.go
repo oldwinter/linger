@@ -90,7 +90,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		return errors.New("Local Computer Daemon is draining")
 	}
 	if command.OperationID == "" || command.ExecutionContextKey == "" || command.RuntimeInstanceID == "" || len(command.ContextViewRef) == 0 {
-		return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, "operation_id and the Execution Context identity are required")
+		return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, "operation_id and the Execution Context identity are required", "operation_admission", "missing_operation_identity")
 	}
 	admissionStartedAt := time.Now()
 	identity := operationIdentity(command)
@@ -138,7 +138,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	spec, err := d.operationResolver.Resolve(ctx, command, command.Payload)
 	resolveMs := time.Since(resolveStartedAt).Milliseconds()
 	if err != nil {
-		return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
+		return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, err.Error(), "operation_resolve", preAdmissionFailureReason(err, "resolve_failed"))
 	}
 	spec = bindOperationSpec(command, spec)
 	if !d.runtimeEnabled(spec.Provider) {
@@ -174,7 +174,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if prepErr != nil {
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
 			cancel()
-			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, prepErr.Error())
+			return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, prepErr.Error(), "cli_run_context", preAdmissionFailureReason(prepErr, "prepare_failed"))
 		}
 	}
 	acceptedAppendStartedAt := time.Now()

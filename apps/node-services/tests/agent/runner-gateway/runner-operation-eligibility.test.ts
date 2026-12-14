@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { classifiedRunFailure } from "../../../src/agent/executor/run-failure-classification.js";
 import {
   LocalComputerModelError,
   LocalRuntimeAdmissionUnavailableError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
+import {
+  RunnerGatewayError,
+  RunnerWorkspaceGrantReadOnlyError,
+} from "../../../src/agent/runner-gateway/runner-operation.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import {
   acceptReadyConnection,
@@ -238,5 +243,73 @@ describe("RunnerGateway operation eligibility and placement drift", () => {
     expect(gateway.readReadyLocalAgentRunnerRevision(runnerOptions)).toBe(
       ensureCommand.runner_revision,
     );
+  });
+
+  it("distinguishes permanent read-only workspace grant failures from transient computer_unavailable", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        workspace_grants: [
+          {
+            grant_id: "grant-ro",
+            tenant_id: "tenant-acme",
+            label: "Read-only Workspace",
+            mode: "read-only",
+            scope: "bindings",
+          },
+        ],
+        runtimes: ["pi"],
+        runtime_diagnostics: [
+          {
+            type: "pi",
+            status: "ready",
+            protocol: "rpc",
+            checked_at: "2026-12-14T00:00:00Z",
+            models: [
+              {
+                id: "local/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-ro",
+        runtime: { type: "pi", model: "local/qwen4" },
+      }),
+    );
+
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const readOnlyTarget = {
+      ...base,
+      workspaceGrantId: "grant-ro",
+      request: {
+        ...base.request,
+        runtime: { type: "pi" as const, model: "local/qwen4" },
+      },
+    };
+    let thrown: unknown;
+    try {
+      await gateway.startOperation(readOnlyTarget);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(RunnerWorkspaceGrantReadOnlyError);
+    expect(thrown).toBeInstanceOf(RunnerGatewayError);
+    expect(classifiedRunFailure(thrown, "pi")).toEqual({
+      code: "execution_failed",
+      runtime_type: "pi",
+      detail:
+        "stage=workspace_authorization; code=workspace_grant_read_only; error=RunnerWorkspaceGrantReadOnlyError",
+    });
   });
 });

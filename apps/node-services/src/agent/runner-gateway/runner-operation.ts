@@ -187,6 +187,15 @@ export class RunnerGatewayError extends Error {
   }
 }
 
+export class RunnerWorkspaceGrantReadOnlyError extends RunnerGatewayError {
+  readonly code = "workspace_grant_read_only";
+
+  constructor(message = "Runner workspace grant is read-only") {
+    super(message);
+    this.name = "RunnerWorkspaceGrantReadOnlyError";
+  }
+}
+
 export class RunnerGatewayProtocolError extends RunnerGatewayError {
   constructor(message: string) {
     super(message);

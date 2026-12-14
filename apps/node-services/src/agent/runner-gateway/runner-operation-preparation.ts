@@ -33,6 +33,7 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerOperationState,
+  RunnerWorkspaceGrantReadOnlyError,
   type RunnerOperationTarget,
   type RunnerProviderPrepareOptions,
   type RunnerProviderPrepareTarget,
@@ -145,7 +146,7 @@ export class RunnerOperationPreparation {
       throw new RunnerGatewayError("Runner workspace grant is unavailable");
     }
     if (grant.mode !== "workspace-write") {
-      throw new RunnerGatewayError("Runner workspace grant is read-only");
+      throw new RunnerWorkspaceGrantReadOnlyError();
     }
     // Owner and workspace-grant authorization must precede Runtime diagnostics
     // so authentication_required or transient readiness never masks a revoked grant.
@@ -184,16 +185,23 @@ export class RunnerOperationPreparation {
     }
     if (runtimeDiagnostic?.status !== "ready") {
       const status = runtimeDiagnostic?.status ?? "missing";
-      const reason = runtimeDiagnostic?.error?.code
-        ? `, ${runtimeDiagnostic.error.code}`
-        : "";
+      const diagnosticCode = runtimeDiagnostic?.error?.code;
+      const reason = diagnosticCode ? `, ${diagnosticCode}` : "";
       throw new LocalRuntimeAdmissionUnavailableError(
         `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
+        {
+          diagnosticStatus: status,
+          ...(diagnosticCode ? { diagnosticCode } : {}),
+        },
       );
     }
     if (!connection.hello.runtimes.includes(runtimeType)) {
       throw new LocalRuntimeAdmissionUnavailableError(
         `Local Computer does not support runtime "${runtimeType}"`,
+        {
+          diagnosticStatus: "unsupported",
+          diagnosticCode: "RUNTIME_UNSUPPORTED",
+        },
       );
     }
     return connection;

@@ -3174,7 +3174,7 @@ describe("RunLoop", () => {
               failure: {
                 code: "unclassified",
                 runtime_type: "pi",
-                detail: "Error: provider failed",
+                detail: "stage=run_execution; error=Error",
               },
             },
         expect.anything(),
@@ -4205,7 +4205,8 @@ describe("RunLoop", () => {
       error: "Local Computer is restarting (update_install)",
       failure: {
         code: "computer_unavailable",
-        detail: "Local Computer is restarting (update_install)",
+        detail:
+          "stage=operation_admission; code=EXECUTION_NOT_ADMITTED; error=ProviderRunStartError",
       },
     });
     await harness.execution.drain({ cancelActive: false });

@@ -18,6 +18,8 @@ import type {
 import { RunLoop } from "../../../src/agent/executor/run-loop.js";
 import type { Message } from "../../../src/agent/executor/types.js";
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
+import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
+import { mapProviderStartRunError } from "../../../src/agent/runner-gateway/remote-run-failure.js";
 import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
 
 const META_REF = {
@@ -370,5 +372,102 @@ describe("RunLoop zero-tool empty-turn continuation recovery", () => {
 
     expect(provider.starts).toHaveLength(1);
     expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+  });
+
+  it("never requeues the whole Run or replays segment-1 tools when empty-turn recovery hits placement drift", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: TASK_REF,
+    });
+    const starts: Array<{ input: AgentInput; spec: ExecutionSpec }> = [];
+    let toolExecutions = 0;
+    const provider: AgentProvider = {
+      async createSession(): Promise<RuntimeSession> {
+        return { threadId: "thread-1" };
+      },
+      async resumeSession(session: RuntimeSession): Promise<RuntimeSession> {
+        return session;
+      },
+      async startRun(
+        _session: RuntimeSession,
+        input: AgentInput,
+        spec: ExecutionSpec,
+      ): Promise<AgentRun> {
+        starts.push({ input, spec });
+        if (spec.toolFreeContinuation) {
+          throw mapProviderStartRunError(
+            new AgentRunnerDesiredStateError(
+              "Agent Runner placement does not match Operation",
+            ),
+          );
+        }
+        return {
+          steerTarget: { turnId: "turn-1" },
+          events: (async function* (): AsyncIterable<RunEvent> {
+            yield { type: "run.started" };
+            toolExecutions += 1;
+            yield TOOL_CALL_EVENT;
+          })(),
+          wait: async (): Promise<RunResult> => ({ finalResponse: "" }),
+          cancel: () => undefined,
+        };
+      },
+      async steer(): Promise<ProviderSteerAck> {
+        return { turnId: "turn-1" };
+      },
+      async close(): Promise<void> {
+        return undefined;
+      },
+    };
+    const { logger, entries } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: TASK_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m-drift-1", "Run the migration script once"),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    const settledRun = state.getLocalRun(runId);
+    state.close();
+
+    // Primary request and its side-effecting tool must execute strictly once;
+    // the recovery start error must NEVER requeue attempt 2.
+    expect(
+      starts.filter(({ spec }) => !spec.toolFreeContinuation),
+    ).toHaveLength(1);
+    expect(starts.filter(({ spec }) => spec.toolFreeContinuation)).toHaveLength(
+      1,
+    );
+    expect(toolExecutions).toBe(1);
+    expect(settledRun).toMatchObject({
+      status: "failed",
+      attemptCount: 1,
+      terminal: {
+        type: "failed",
+        failure: {
+          code: "computer_unavailable",
+          runtime_type: "pi",
+          detail:
+            "stage=placement_drift; code=agent_runner_desired_state; error=AgentRunnerDesiredStateError",
+        },
+      },
+    });
+    expect(
+      entries.some(
+        (entry) => entry.event === "local_run.empty_turn_recovery_failed",
+      ),
+    ).toBe(true);
+    expect(
+      entries.some((entry) => entry.event === "local_run.start_retry_queued"),
+    ).toBe(false);
   });
 });
