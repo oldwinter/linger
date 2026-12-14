@@ -14,8 +14,10 @@ afterEach(() => {
 });
 
 const longLock: EffectivePrivacyPolicyLock = {
+  active: true,
   airgapZeroEgress: true,
   disallowCloudOverride: true,
+  lockedFields: ["privacy_airlock_locked", "privacy_min_mode"],
   minMode: "strict",
   orgGlossary: [
     {
@@ -27,7 +29,14 @@ const longLock: EffectivePrivacyPolicyLock = {
       term: "AnotherSuperLongEnterpriseGlossaryEntryWithoutSpacesToCheckTruncation",
     },
   ],
-  orgRegexRules: [{ name: "corp-token", pattern: "CORP-[0-9]{8}" }],
+  orgRegexRules: [
+    {
+      id: "rule-1",
+      name: "corp-token",
+      pattern: "CORP-[0-9]{8}",
+      category: "SECRET",
+    },
+  ],
   policyVersion: 7,
   privacyAirlockLocked: true,
   requiredBlockCategories: [

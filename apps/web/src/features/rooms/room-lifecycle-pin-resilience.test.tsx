@@ -142,6 +142,7 @@ describe("Room delete/pin mobile overflow (#1244) and lifecycle concurrency lock
     // Seed cache with Go-style items: null to confirm null-safe cache updater.
     queryClient.setQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId), {
       items: null as unknown as TeamHubRoomPage["items"],
+      page: { has_more: false },
     });
 
     const onClose = vi.fn();
@@ -190,6 +191,7 @@ describe("Room delete/pin mobile overflow (#1244) and lifecycle concurrency lock
     // Verify applyRoomArchiveResult also survives items: null cleanly.
     queryClient.setQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId), {
       items: null as unknown as TeamHubRoomPage["items"],
+      page: { has_more: false },
     });
     await expect(
       applyRoomArchiveResult(queryClient, tenantId, {

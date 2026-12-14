@@ -28,9 +28,7 @@ const readyComputer: AgentPackageTargetComputer = {
   computer_id: "comp-1",
   display_name: "Mac Studio",
   status: "online",
-  workspace_grants: [
-    { grant_id: "grant-1", label: "Workspace", path: "/workspace" },
-  ],
+  workspace_grants: [{ grant_id: "grant-1", label: "Workspace", mode: "rw" }],
   runtimes: [
     {
       type: "claude",
@@ -46,21 +44,27 @@ function makeNullResolutionAgent(): AgentPackageImportAgentItem {
     slug: "null-runtime-agent",
     agent_type: "general",
     manifest: {
-      schema_version: 1,
+      schema_version: "1",
+      package_kind: "agent",
       agent_type: "general",
       name: "Null Runtime Agent",
       description: "Agent preview payload with Go runtime_resolution: null",
-      instructions: "Help the user.",
+      has_memory: false,
+      memory_files: [],
+      skills: [],
+      schedules_count: 0,
+      mcp_servers_count: 0,
+    },
+    plan: {
+      comes: [],
+      stripped: [],
+      warnings: [],
+      required_connectors: [],
     },
     conflict_detected: false,
     effective_conflict_policy: "rename",
     runtime_resolution:
       null as unknown as AgentPackageImportAgentItem["runtime_resolution"],
-    memory_files_count: 0,
-    skills_count: 0,
-    routines_count: 0,
-    look_around_present: false,
-    mcp_servers_count: 0,
   };
 }
 
@@ -123,13 +127,13 @@ describe("AgentPackageImport null runtime_resolution resilience (#1284)", () => 
       "/v0/tenants/{tenantId}/agents/import-package",
       () => ({
         dry_run: true,
-        schema_version: 1,
+        schema_version: "1",
+        package_kind: "agent",
         encrypted: false,
         manifest: item.manifest,
+        plan: item.plan,
         agents: [item],
         available_computers: [readyComputer],
-        stripped: [],
-        warnings: [],
       }),
     );
 

@@ -95,7 +95,7 @@ describe("Herdr Core synchronous concurrency locks (#1281)", () => {
 
   it("deduplicates same-frame double-clicks on TerminalLightView Remove and Confirm Kill", async () => {
     const removeDeferred = createDeferred<void>();
-    const killDeferred = createDeferred<void>();
+    const killDeferred = createDeferred<Record<string, unknown>>();
     const removeTerminal = vi.fn(() => removeDeferred.promise);
     const killTerminal = vi.fn(() => killDeferred.promise);
     const client = createMockClient({ removeTerminal, killTerminal });
@@ -154,7 +154,7 @@ describe("Herdr Core synchronous concurrency locks (#1281)", () => {
     fireEvent.click(confirmKillBtn);
     fireEvent.click(confirmKillBtn);
     expect(killTerminal).toHaveBeenCalledTimes(1);
-    killDeferred.resolve();
+    killDeferred.resolve({ ok: true });
     await waitFor(() => expect(killTerminal).toHaveBeenCalledTimes(1));
   });
 });

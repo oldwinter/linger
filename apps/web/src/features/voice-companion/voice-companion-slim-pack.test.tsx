@@ -1,19 +1,15 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { createVoiceCompanionClient } from "./api";
 import { VoiceCompanionPage } from "./voice-companion-page";
@@ -54,24 +50,27 @@ describe("VoiceCompanionPage Slim build optional Voice Pack guidance (#1286)", (
       baseOrigin: "http://127.0.0.1:4100",
       fetchImpl: slimFetch,
     });
+    const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
 
     render(
       <QueryClientProvider client={queryClient}>
-        <ExperimentalFeaturesProvider accountId="acc-slim-voice">
-          <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
-            <Routes>
-              <Route
-                element={
-                  <VoiceCompanionPage client={client} scope="slim-pack-zh" />
-                }
-                path="/t/:tenantId/briefing"
-              />
-            </Routes>
-          </MemoryRouter>
-        </ExperimentalFeaturesProvider>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ExperimentalFeaturesProvider accountId="acc-slim-voice">
+            <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
+              <Routes>
+                <Route
+                  element={
+                    <VoiceCompanionPage client={client} scope="slim-pack-zh" />
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+              </Routes>
+            </MemoryRouter>
+          </ExperimentalFeaturesProvider>
+        </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
 
@@ -119,9 +118,8 @@ describe("VoiceCompanionPage Slim build optional Voice Pack guidance (#1286)", (
     fireEvent.click(
       screen.getByRole("tab", { name: zhCN.voiceCompanion.tabWorldRadio }),
     );
-    await waitFor(() =>
-      expect(screen.queryByTestId("voice-pack-optional-badge")).toBeNull(),
-    );
+    expect(await screen.findByTestId("world-radio-stage")).toBeVisible();
+    expect(screen.queryByTestId("voice-pack-optional-badge")).toBeNull();
     expect(
       screen.queryByText(zhCN.voiceCompanion.serviceUnavailableBadge),
     ).toBeNull();

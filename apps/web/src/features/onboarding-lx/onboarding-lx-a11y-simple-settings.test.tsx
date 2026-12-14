@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ContextType } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
@@ -28,7 +29,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function makeInterfaceContextValue(overrides?: { simple?: boolean }) {
+function makeInterfaceContextValue(
+  overrides: Partial<NonNullable<ContextType<typeof InterfaceContext>>> = {},
+): NonNullable<ContextType<typeof InterfaceContext>> {
   return {
     ComposerTools: () => null,
     Invitation: () => null,
@@ -40,15 +43,22 @@ function makeInterfaceContextValue(overrides?: { simple?: boolean }) {
     direct: true,
     explore: vi.fn(),
     inChat: true,
-    mode: overrides?.simple ? ("simple" as const) : ("expert" as const),
+    invitation: undefined,
+    invite: vi.fn(),
+    markExplored: vi.fn(),
     openActions: vi.fn(),
     openSearch: vi.fn(),
     openSettings: vi.fn(),
     pending: 0,
     preview: false,
+    reason: undefined,
+    request: undefined,
     returnToChat: vi.fn(),
     rooms: [],
-    simple: overrides?.simple ?? true,
+    setRequest: vi.fn(),
+    showExplore: false,
+    simple: true,
+    ...overrides,
   };
 }
 
