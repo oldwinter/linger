@@ -2618,13 +2618,16 @@ a[href][aria-disabled="true"],
    cards around it; code, tables, figures and cards opt out below. Inside a
    bubble the text leaves room for the bubble's own padding. */
 .message-row-body > :not(pre):not(table):not(figure):not(.agent-status-card) {
-  max-width: var(--chat-card-width);
+  max-width: min(100%, var(--chat-card-width));
 }
 
 .room-message-bubble
   .message-row-body
   > :not(pre):not(table):not(figure):not(.agent-status-card) {
-  max-width: calc(var(--chat-card-width) - 2 * var(--chat-bubble-padding-x));
+  max-width: min(
+    100%,
+    calc(var(--chat-card-width) - 2 * var(--chat-bubble-padding-x))
+  );
 }
 
 /* On narrow screens a card takes the whole lane beside the avatar, and the
@@ -6490,9 +6493,10 @@ button.question-choice:focus-visible {
    the end of the same line. */
 .workspace-tab-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   margin-bottom: 20px;
 }
 .workspace-tab-row > .workspace-file-tabs {
@@ -6742,9 +6746,15 @@ button.question-choice:focus-visible {
     grid-template-columns: minmax(0, 1fr) 28px 28px;
     column-gap: 4px;
   }
-  .workspace-file-name {
+  .workspace-file-list .workspace-file-row,
+  .library-my-pages .workspace-file-list .workspace-file-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .workspace-file-row > :first-child,
+  .workspace-file-row > .workspace-file-name {
     grid-column: 1;
     grid-row: 1;
+    min-width: 0;
   }
   .workspace-file-row > .workspace-file-metadata {
     grid-column: 1;
@@ -6753,11 +6763,14 @@ button.question-choice:focus-visible {
     flex-wrap: wrap;
     gap: 4px 8px;
   }
-  .workspace-file-row > .workspace-file-name {
-    grid-row: 1;
-  }
   .workspace-file-row > button:not(.workspace-file-name) {
+    grid-column: 2;
     grid-row: 1 / span 2;
+  }
+  .workspace-file-row
+    > button:not(.workspace-file-name)
+    ~ button:not(.workspace-file-name) {
+    grid-column: 3;
   }
 }
 

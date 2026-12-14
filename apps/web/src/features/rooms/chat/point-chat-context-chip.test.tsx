@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -220,5 +223,18 @@ describe("PointChatContextChip", () => {
       },
       { content: " check this bug", type: "text" },
     ]);
+  });
+
+  it("clamps unlayered globals.css message body max-width with min(100%, ...) so chip cannot overflow 390px viewports (#1101)", () => {
+    const globalsCss = readFileSync(
+      resolve(import.meta.dirname, "../../../app/globals.css"),
+      "utf8",
+    );
+    expect(globalsCss).toMatch(
+      /\.message-row-body\s*>\s*:not\(pre\):not\(table\):not\(figure\):not\(\.agent-status-card\)\s*\{\s*max-width:\s*min\(100%,\s*var\(--chat-card-width\)\);/u,
+    );
+    expect(globalsCss).toMatch(
+      /\.room-message-bubble\s+\.message-row-body\s*>\s*:not\(pre\):not\(table\):not\(figure\):not\(\.agent-status-card\)\s*\{\s*max-width:\s*min\(\s*100%,\s*calc\(var\(--chat-card-width\)\s*-\s*2\s*\*\s*var\(--chat-bubble-padding-x\)\)\s*,?\s*\);/u,
+    );
   });
 });

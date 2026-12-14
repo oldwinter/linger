@@ -52,9 +52,12 @@ export function isFolderMoveCycle(
   items: TeamHubDocumentPlacementNode[],
 ) {
   const itemsById = new Map(items.map((item) => [item.id, item]));
+  const visited = new Set<string>();
   let currentId: string | undefined = targetId;
   while (currentId !== undefined) {
     if (currentId === sourceId) return true;
+    if (visited.has(currentId)) return false;
+    visited.add(currentId);
     currentId = itemsById.get(currentId)?.parent_id;
   }
   return false;

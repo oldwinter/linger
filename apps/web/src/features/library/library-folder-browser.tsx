@@ -6,7 +6,7 @@ import {
   MoreHorizontalIcon,
   PencilEdit01Icon,
 } from "@hugeicons/core-free-icons";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -59,10 +59,15 @@ export function folderDescendantDocuments(
     childrenByParent.set(item.parent_id, siblings);
   }
   const documents: TeamHubDocumentTreeSummary[] = [];
+  const visited = new Set<string>(folderId ? [folderId] : []);
   const pending = [...(childrenByParent.get(folderId) ?? [])];
   for (let item = pending.pop(); item; item = pending.pop()) {
-    if (item.node_kind === "document") documents.push(item.document);
-    else pending.push(...(childrenByParent.get(item.id) ?? []));
+    if (item.node_kind === "document") {
+      documents.push(item.document);
+    } else if (!visited.has(item.id)) {
+      visited.add(item.id);
+      pending.push(...(childrenByParent.get(item.id) ?? []));
+    }
   }
   return documents;
 }
@@ -82,9 +87,11 @@ export function folderDescendantFolders(
     childrenByParent.set(item.parent_id, siblings);
   }
   const folders: LibraryFolder[] = [];
+  const visited = new Set<string>(folderId ? [folderId] : []);
   const pending = [...(childrenByParent.get(folderId) ?? [])];
   for (let item = pending.pop(); item; item = pending.pop()) {
-    if (item.node_kind === "folder") {
+    if (item.node_kind === "folder" && !visited.has(item.id)) {
+      visited.add(item.id);
       folders.push(item);
       pending.push(...(childrenByParent.get(item.id) ?? []));
     }
@@ -98,8 +105,11 @@ export function folderTrail(
 ) {
   const byId = new Map(items.map((item) => [item.id, item]));
   const trail: LibraryFolder[] = [];
+  const visited = new Set<string>();
   let current = folderId ? byId.get(folderId) : undefined;
   while (current?.node_kind === "folder") {
+    if (visited.has(current.id)) break;
+    visited.add(current.id);
     trail.unshift(current);
     current = current.parent_id ? byId.get(current.parent_id) : undefined;
   }
@@ -334,11 +344,13 @@ export function NewFolderDialog({
   const [name, setName] = useState(defaultName);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const trimmed = name.trim();
 
   async function submit(event?: FormEvent) {
     event?.preventDefault();
-    if (!trimmed || pending) return;
+    if (!trimmed || pending || submittingRef.current) return;
+    submittingRef.current = true;
     setPending(true);
     setError(null);
     try {
@@ -350,6 +362,8 @@ export function NewFolderDialog({
           : t(m.folderNotCreated),
       );
       setPending(false);
+    } finally {
+      submittingRef.current = false;
     }
   }
 

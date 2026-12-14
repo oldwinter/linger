@@ -39,10 +39,12 @@ export function useMyDocumentsTreeCreate({
   const t = useT();
   const importRef = useRef<HTMLInputElement>(null);
   const importTargetRef = useRef<string | undefined>(undefined);
+  const creatingRef = useRef(false);
   const [creating, setCreating] = useState<MyDocumentsCreating>(null);
 
   async function createFolder(parentId?: string) {
-    if (creating) return;
+    if (creatingRef.current || creating) return;
+    creatingRef.current = true;
     setCreating("folder");
     setError(null);
     try {
@@ -66,12 +68,14 @@ export function useMyDocumentsTreeCreate({
           : t(m.folderNotCreated),
       );
     } finally {
+      creatingRef.current = false;
       setCreating(null);
     }
   }
 
   async function createDocument(parentId?: string) {
-    if (creating) return;
+    if (creatingRef.current || creating) return;
+    creatingRef.current = true;
     setCreating("document");
     setError(null);
     try {
@@ -108,6 +112,7 @@ export function useMyDocumentsTreeCreate({
           : t(m.documentNotCreated),
       );
     } finally {
+      creatingRef.current = false;
       setCreating(null);
     }
   }

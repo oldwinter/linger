@@ -93,6 +93,9 @@ export function AgentExternalChannelsSection({
   const t = useT();
   const formId = useId();
   const sectionRef = useRef<HTMLElement>(null);
+  const allowAskerSubmittingRef = useRef(false);
+  const createBindingSubmittingRef = useRef(false);
+  const confirmSubmittingRef = useRef(false);
 
   // Allowlist form state
   const [showAddAsker, setShowAddAsker] = useState(false);
@@ -316,29 +319,39 @@ export function AgentExternalChannelsSection({
     setPendingConfirm(action);
   }
 
-  function handleConfirmDestructiveAction() {
-    if (!pendingConfirm) return;
-    setConfirmError(null);
-    switch (pendingConfirm.kind) {
-      case "revoke-asker":
-        revokeAsker.mutate(pendingConfirm.asker);
-        break;
-      case "delete-binding":
-        deleteBinding.mutate(pendingConfirm.binding);
-        break;
-      case "leave-thread":
-        leaveThread.mutate(pendingConfirm.link);
-        break;
-    }
-  }
-
   const confirmPending =
     (pendingConfirm?.kind === "revoke-asker" && revokeAsker.isPending) ||
     (pendingConfirm?.kind === "delete-binding" && deleteBinding.isPending) ||
     (pendingConfirm?.kind === "leave-thread" && leaveThread.isPending);
 
-  function handleAllowAskerSubmit(event: FormEvent) {
+  async function handleConfirmDestructiveAction() {
+    if (!pendingConfirm || confirmPending || confirmSubmittingRef.current) {
+      return;
+    }
+    confirmSubmittingRef.current = true;
+    setConfirmError(null);
+    try {
+      switch (pendingConfirm.kind) {
+        case "revoke-asker":
+          await revokeAsker.mutateAsync(pendingConfirm.asker);
+          break;
+        case "delete-binding":
+          await deleteBinding.mutateAsync(pendingConfirm.binding);
+          break;
+        case "leave-thread":
+          await leaveThread.mutateAsync(pendingConfirm.link);
+          break;
+      }
+    } catch {
+      // Mutation onError populates the inline and dialog alert state.
+    } finally {
+      confirmSubmittingRef.current = false;
+    }
+  }
+
+  async function handleAllowAskerSubmit(event: FormEvent) {
     event.preventDefault();
+    if (allowAskerSubmittingRef.current || allowAsker.isPending) return;
     const workspaceId = askerWorkspace.trim();
     const externalUserId = askerUserId.trim();
     if (!workspaceId) {
@@ -349,44 +362,61 @@ export function AgentExternalChannelsSection({
       setAskerError(t(m.askerUserIdRequired));
       return;
     }
+    allowAskerSubmittingRef.current = true;
     setAskerError(null);
-    allowAsker.mutate({
-      provider: askerProvider,
-      workspace_id: workspaceId,
-      external_user_id: externalUserId,
-      ...(askerDisplayName.trim()
-        ? { display_name: askerDisplayName.trim() }
-        : {}),
-    });
+    try {
+      await allowAsker.mutateAsync({
+        provider: askerProvider,
+        workspace_id: workspaceId,
+        external_user_id: externalUserId,
+        ...(askerDisplayName.trim()
+          ? { display_name: askerDisplayName.trim() }
+          : {}),
+      });
+    } catch {
+      // Mutation onError populates askerError.
+    } finally {
+      allowAskerSubmittingRef.current = false;
+    }
   }
 
-  function handleCreateBindingSubmit(event: FormEvent) {
+  async function handleCreateBindingSubmit(event: FormEvent) {
     event.preventDefault();
+    if (createBindingSubmittingRef.current || createBinding.isPending) return;
     const workspaceId = bindingWorkspaceId.trim();
     if (!workspaceId) {
       setBindingError(t(m.bindingWorkspaceRequired));
       return;
     }
+    createBindingSubmittingRef.current = true;
     setBindingError(null);
-    createBinding.mutate({
-      provider: bindingProvider,
-      workspace_id: workspaceId,
-      ...(bindingWorkspaceName.trim()
-        ? { workspace_name: bindingWorkspaceName.trim() }
-        : {}),
-      ...(bindingBotId.trim() ? { external_bot_id: bindingBotId.trim() } : {}),
-      ...(bindingBotHandle.trim()
-        ? { external_bot_handle: bindingBotHandle.trim() }
-        : {}),
-      ...(bindingOwnerUser.trim()
-        ? { owner_external_user_id: bindingOwnerUser.trim() }
-        : {}),
-      ...(bindingSigningSecret.trim()
-        ? { signing_secret: bindingSigningSecret.trim() }
-        : {}),
-      mirror_owner_replies: bindingMirrorOwner,
-      enabled: true,
-    });
+    try {
+      await createBinding.mutateAsync({
+        provider: bindingProvider,
+        workspace_id: workspaceId,
+        ...(bindingWorkspaceName.trim()
+          ? { workspace_name: bindingWorkspaceName.trim() }
+          : {}),
+        ...(bindingBotId.trim()
+          ? { external_bot_id: bindingBotId.trim() }
+          : {}),
+        ...(bindingBotHandle.trim()
+          ? { external_bot_handle: bindingBotHandle.trim() }
+          : {}),
+        ...(bindingOwnerUser.trim()
+          ? { owner_external_user_id: bindingOwnerUser.trim() }
+          : {}),
+        ...(bindingSigningSecret.trim()
+          ? { signing_secret: bindingSigningSecret.trim() }
+          : {}),
+        mirror_owner_replies: bindingMirrorOwner,
+        enabled: true,
+      });
+    } catch {
+      // Mutation onError populates bindingError.
+    } finally {
+      createBindingSubmittingRef.current = false;
+    }
   }
 
   const askers = askersQuery.data?.items ?? [];
@@ -446,7 +476,7 @@ export function AgentExternalChannelsSection({
         {showAddAsker ? (
           <form
             className="space-y-2.5 border-t border-border/60 p-3"
-            onSubmit={handleAllowAskerSubmit}
+            onSubmit={(event) => void handleAllowAskerSubmit(event)}
           >
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="space-y-1 text-xs">
@@ -598,7 +628,7 @@ export function AgentExternalChannelsSection({
         {showAddBinding ? (
           <form
             className="space-y-2.5 border-t border-border/60 p-3"
-            onSubmit={handleCreateBindingSubmit}
+            onSubmit={(event) => void handleCreateBindingSubmit(event)}
           >
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="space-y-1 text-xs">
@@ -868,10 +898,11 @@ export function AgentExternalChannelsSection({
           }
           error={confirmError}
           onCancel={() => {
+            if (confirmSubmittingRef.current || confirmPending) return;
             setConfirmError(null);
             setPendingConfirm(null);
           }}
-          onConfirm={handleConfirmDestructiveAction}
+          onConfirm={() => void handleConfirmDestructiveAction()}
           pending={confirmPending}
           returnFocusTo={() =>
             sectionRef.current?.querySelector<HTMLElement>(
