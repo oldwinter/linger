@@ -326,15 +326,17 @@ export function checkMobilePushIntentAndCoreBridgePathBoundary(
     );
   }
 
-  // 2. PushNotificationTrampolineActivity.kt forwards through buildAuthenticatedMainActivityIntent.
+  // 2. PushNotificationTrampolineActivity.kt onCreate forwards through buildAuthenticatedMainActivityIntent.
   const trampolineKt = stripCStyleComments(raw.trampoline);
+  const trampolineOnCreate = readKotlinFnBlocks(trampolineKt, "onCreate");
   if (
-    !trampolineKt.includes(
-      "PushBridgeHost.buildAuthenticatedMainActivityIntent(",
+    trampolineOnCreate.length === 0 ||
+    !trampolineOnCreate.some((b) =>
+      b.includes("PushBridgeHost.buildAuthenticatedMainActivityIntent("),
     )
   ) {
     violations.push(
-      `[${guardId}] ${rels.trampoline} must forward notification taps via PushBridgeHost.buildAuthenticatedMainActivityIntent() (#1325).`,
+      `[${guardId}] onCreate in ${rels.trampoline} must forward notification taps via PushBridgeHost.buildAuthenticatedMainActivityIntent() (#1325).`,
     );
   }
 
@@ -727,7 +729,7 @@ export function checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary(
     );
   }
 
-  // 4. #1321 Enterprise MCP partial PATCH persisted server name lookup before EnforceMCPPolicy.
+  // 4. #1321 Enterprise MCP partial PATCH persisted server name lookup BEFORE EnforceMCPPolicy.
   const updateMcpFn = readGoFnBlock(loaded.featureMcp, "updateAgentMcpServer");
   const resolveMcpNameFn = readGoFnBlock(
     loaded.featureMcp,
@@ -737,15 +739,25 @@ export function checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary(
     loaded.mcpService,
     "LookupAgentServerNameForWrite",
   );
-  const mcpLookupWired =
-    Boolean(
-      updateMcpFn &&
-      updateMcpFn.includes("EnforceMCPPolicy(") &&
-      (updateMcpFn.includes("LookupAgentServerNameForWrite(") ||
-        (updateMcpFn.includes("resolveAgentMcpServerPolicyName(") &&
+  const enforceMcpIdx = updateMcpFn
+    ? updateMcpFn.indexOf("EnforceMCPPolicy(")
+    : -1;
+  const directLookupIdx = updateMcpFn
+    ? updateMcpFn.indexOf("LookupAgentServerNameForWrite(")
+    : -1;
+  const resolveHelperIdx = updateMcpFn
+    ? updateMcpFn.indexOf("resolveAgentMcpServerPolicyName(")
+    : -1;
+  const lookupPrecedesEnforce =
+    enforceMcpIdx >= 0 &&
+    ((directLookupIdx >= 0 && directLookupIdx < enforceMcpIdx) ||
+      (resolveHelperIdx >= 0 &&
+        resolveHelperIdx < enforceMcpIdx &&
+        Boolean(
           resolveMcpNameFn &&
-          resolveMcpNameFn.includes("LookupAgentServerNameForWrite("))),
-    ) && Boolean(serviceLookupFn);
+          resolveMcpNameFn.includes("LookupAgentServerNameForWrite("),
+        )));
+  const mcpLookupWired = lookupPrecedesEnforce && Boolean(serviceLookupFn);
   if (!mcpLookupWired) {
     violations.push(
       `[${guardId}] updateAgentMcpServer in ${rels.featureMcp} must resolve persisted MCP server names via LookupAgentServerNameForWrite() (${rels.mcpService}) before EnforceMCPPolicy() (#1321).`,

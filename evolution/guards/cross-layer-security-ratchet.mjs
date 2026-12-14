@@ -249,58 +249,218 @@ function stripZoneIfBlocks(goBody) {
 const DOT_STRIP_EXPR_RE =
   /(?:\bstrings\.Trim(?:Right|Suffix)\s*\([^,\n]+,\s*"\."\s*\)|\bnetaddr\.NormalizeHost\s*\()/;
 
-function evaluateGoTrailingDotIpProtection(fileStripped, fnName) {
-  const fnBody = readGoFnBlock(fileStripped, fnName);
-  if (!fnBody) return false;
-  if (/\bnetaddr\.Validate(?:Public)?HostSyntax\s*\(/.test(fnBody)) {
-    return true;
-  }
+const TS_KT_DOT_STRIP_RE =
+  /(?:\.replace\s*\(\s*\/\\\.\+\$\/[a-z]*\s*,\s*["']["']\s*\)|\.trimEnd\s*\(\s*'\.'\s*\))/;
 
-  const scanBody = stripZoneIfBlocks(fnBody);
-  const dotStrippedVars = new Set();
-  const assignRe = /\b([A-Za-z_]\w*)\s*:?=\s*([^\n]+)/g;
-  let am;
-  while ((am = assignRe.exec(scanBody)) !== null) {
-    const [, varName, rhs] = am;
-    if (DOT_STRIP_EXPR_RE.test(rhs)) {
-      dotStrippedVars.add(varName);
+function readBlockFromHeader(src, headerRegex) {
+  const m = headerRegex.exec(src);
+  if (!m) return null;
+  let i = m.index + m[0].length - 1;
+  let parenDepth = 0;
+  let braceStart = -1;
+  for (; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{" && parenDepth === 0) {
+      braceStart = i;
+      break;
+    }
+  }
+  if (braceStart < 0) return null;
+  let depth = 0;
+  let quote = null;
+  for (let j = braceStart; j < src.length; j += 1) {
+    const ch = src[j];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") {
+        j += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
       continue;
     }
-    const helperMatch = /\b([A-Za-z_]\w*)\s*\(/.exec(rhs);
-    if (helperMatch) {
-      const helperBody = readGoFnBlock(fileStripped, helperMatch[1]);
-      if (helperBody && DOT_STRIP_EXPR_RE.test(helperBody)) {
-        dotStrippedVars.add(varName);
-      }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return src.slice(m.index, j + 1);
     }
   }
+  return null;
+}
 
-  const parseRe =
-    /\b(?:netip\.ParseAddr|net\.ParseIP)\s*\(\s*([^)\n]+(?:\([^)\n]*\))?)\s*\)/g;
-  let pm;
-  while ((pm = parseRe.exec(scanBody)) !== null) {
-    const arg = pm[1].trim();
-    if (dotStrippedVars.has(arg) || DOT_STRIP_EXPR_RE.test(arg)) {
+function readTsOrKtFnBlock(strippedSrc, fnName, lang) {
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (lang === "kt") {
+    return readBlockFromHeader(
+      strippedSrc,
+      new RegExp(`\\bfun\\s+${escaped}\\s*\\(`, "m"),
+    );
+  }
+  return readBlockFromHeader(
+    strippedSrc,
+    new RegExp(
+      `(?:^|\\n)\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${escaped}\\s*\\(`,
+      "m",
+    ),
+  );
+}
+
+function goExprStripsTrailingDot(expr, fileStripped, dotStrippedVars) {
+  const trimmed = expr.trim();
+  if (dotStrippedVars.has(trimmed) || DOT_STRIP_EXPR_RE.test(trimmed)) {
+    return true;
+  }
+  const helperMatch = /\b([A-Za-z_]\w*)\s*\(/.exec(trimmed);
+  if (helperMatch) {
+    const helperBody = readGoFnBlock(fileStripped, helperMatch[1]);
+    if (helperBody && DOT_STRIP_EXPR_RE.test(helperBody)) {
       return true;
-    }
-    const inlineHelper = /^([A-Za-z_]\w*)\s*\(/.exec(arg);
-    if (inlineHelper) {
-      const helperBody = readGoFnBlock(fileStripped, inlineHelper[1]);
-      if (helperBody && DOT_STRIP_EXPR_RE.test(helperBody)) {
-        return true;
-      }
     }
   }
   return false;
 }
 
+function evaluateGoTrailingDotIpProtection(fileStripped, fnName) {
+  const fnBody = readGoFnBlock(fileStripped, fnName);
+  if (!fnBody) return false;
+
+  const scanBody = stripZoneIfBlocks(fnBody);
+  const parseRe =
+    /\b(?:netip\.ParseAddr|net\.ParseIP)\s*\(\s*([^)\n]+(?:\([^)\n]*\))?)\s*\)/g;
+  const delegateRe = /\bnetaddr\.Validate(?:Public)?HostSyntax\s*\(/;
+  const delegateMatch = delegateRe.exec(scanBody);
+  const firstParseMatch = parseRe.exec(scanBody);
+  parseRe.lastIndex = 0;
+
+  // Delegation to secguard-go ValidateHostSyntax / ValidatePublicHostSyntax
+  // satisfies trailing-dot protection only if it runs BEFORE any ParseAddr call
+  // (or when there are no local ParseAddr calls in this function).
+  if (
+    delegateMatch &&
+    (!firstParseMatch || delegateMatch.index < firstParseMatch.index)
+  ) {
+    return true;
+  }
+
+  // Collect assignments and IP parse calls in strict source-index order (#1381)
+  // so post-ParseAddr dot stripping (e.g. `host = strings.TrimSuffix(host, ".")`
+  // placed AFTER `netip.ParseAddr(host)`) can never satisfy dominance.
+  const events = [];
+  const assignRe = /\b([A-Za-z_]\w*)\s*(?<![=!<>])(:?=)(?!=)\s*([^\n]+)/g;
+  let m;
+  while ((m = assignRe.exec(scanBody)) !== null) {
+    events.push({
+      type: "assign",
+      index: m.index,
+      varName: m[1],
+      rhs: m[3],
+    });
+  }
+  while ((m = parseRe.exec(scanBody)) !== null) {
+    events.push({
+      type: "parse",
+      index: m.index,
+      arg: m[1].trim(),
+    });
+  }
+  events.sort((a, b) => a.index - b.index);
+
+  const currentlyDotStripped = new Set();
+  const parseResults = [];
+  for (const ev of events) {
+    if (ev.type === "assign") {
+      if (goExprStripsTrailingDot(ev.rhs, fileStripped, currentlyDotStripped)) {
+        currentlyDotStripped.add(ev.varName);
+      } else {
+        currentlyDotStripped.delete(ev.varName);
+      }
+    } else {
+      parseResults.push({
+        arg: ev.arg,
+        dotStripped: goExprStripsTrailingDot(
+          ev.arg,
+          fileStripped,
+          currentlyDotStripped,
+        ),
+      });
+    }
+  }
+
+  if (parseResults.length === 0) return false;
+  // Every non-zone ParseAddr call must be dominated by a dot-stripped parse:
+  // allow a dual `ParseAddr(raw)` followed immediately by `ParseAddr(normalized)`
+  // (as in urlpreview/probe.go), while requiring the final parse call in order
+  // to parse a dot-stripped variable/expression.
+  return parseResults[parseResults.length - 1].dotStripped;
+}
+
+function evaluateTsKotlinTrailingDotIpProtection(
+  fileStripped,
+  { fnName, parseFns, lang },
+) {
+  const fnBody = readTsOrKtFnBlock(fileStripped, fnName, lang);
+  if (!fnBody) return false;
+
+  const helperStripsDot = (expr, strippedVars) => {
+    const t = expr.trim();
+    if (strippedVars.has(t) || TS_KT_DOT_STRIP_RE.test(t)) return true;
+    const hm = /\b([A-Za-z_]\w*)\s*\(/.exec(t);
+    if (hm) {
+      const hBody = readTsOrKtFnBlock(fileStripped, hm[1], lang);
+      if (hBody && TS_KT_DOT_STRIP_RE.test(hBody)) return true;
+    }
+    return false;
+  };
+
+  const events = [];
+  const assignRe =
+    lang === "kt"
+      ? /\b(?:(?:val|var)\s+)?([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)\s*([^\n]+)/g
+      : /\b(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)\s*([^\n;]+)/g;
+  let m;
+  while ((m = assignRe.exec(fnBody)) !== null) {
+    events.push({ type: "assign", index: m.index, varName: m[1], rhs: m[2] });
+  }
+  const escapedParseFns = parseFns
+    .map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const parseRe = new RegExp(
+    `\\b(?:${escapedParseFns})\\s*\\(\\s*([^)\\n]+(?:\\([^)\\n]*\\))?)\\s*\\)`,
+    "g",
+  );
+  while ((m = parseRe.exec(fnBody)) !== null) {
+    events.push({ type: "parse", index: m.index, arg: m[1].trim() });
+  }
+  events.sort((a, b) => a.index - b.index);
+
+  const strippedVars = new Set();
+  const parseResults = [];
+  for (const ev of events) {
+    if (ev.type === "assign") {
+      if (helperStripsDot(ev.rhs, strippedVars)) {
+        strippedVars.add(ev.varName);
+      } else {
+        strippedVars.delete(ev.varName);
+      }
+    } else {
+      parseResults.push(helperStripsDot(ev.arg, strippedVars));
+    }
+  }
+  return parseResults.length > 0 && parseResults.every(Boolean);
+}
+
 /**
- * Guard 17 (#1153 / #1126 / #1179 / #1187 / #1362, monotonic subset): Ensures
- * all 12 outbound SSRF validators across Go, TypeScript, and Kotlin stay
- * aligned on reserved IPv6 tunneling/NAT64/site-local prefixes (64:ff9b::/96,
- * 64:ff9b:1::/48, 2001::/32, 2002::/16, fec0::/10) and IPv6 zone-ID rejection,
- * and ensures all 9 Go URL/host SSRF validators strip trailing DNS dots before
- * IP literal parsing (blocking http://169.254.169.254.:80 bypasses, #1362).
+ * Guard 17 (#1153 / #1126 / #1179 / #1187 / #1362 / #1381, monotonic subset):
+ * Ensures all 12 outbound SSRF validators across Go, TypeScript, and Kotlin
+ * stay aligned on reserved IPv6 tunneling/NAT64/site-local prefixes
+ * (64:ff9b::/96, 64:ff9b:1::/48, 2001::/32, 2002::/16, fec0::/10) and IPv6
+ * zone-ID rejection, and enforces strict source-order trailing-dot stripping
+ * before IP literal parsing across all 12 Go/TS/Kotlin validators (#1362/#1381).
  */
 export function checkCrossPlatformIpv6SsrfParity(
   repoRoot = REPO_FALLBACK,
@@ -318,11 +478,21 @@ export function checkCrossPlatformIpv6SsrfParity(
       name: "service-kit-ts",
       rel: "packages/service-kit/src/netaddr.ts",
       kind: "ts-groups",
+      trailingDotTsKt: {
+        fnName: "validateHostSyntax",
+        parseFns: ["isCanonicalIpLiteral"],
+        lang: "ts",
+      },
     },
     {
       name: "desktop-updater",
       rel: "apps/desktop/src/main/update-feed-policy.ts",
       kind: "ts",
+      trailingDotTsKt: {
+        fnName: "isRestrictedNetworkHost",
+        parseFns: ["parseIpv4Octets", "parseIpv6Bytes"],
+        lang: "ts",
+      },
     },
     {
       name: "mobile-go",
@@ -335,6 +505,11 @@ export function checkCrossPlatformIpv6SsrfParity(
       name: "android-kt",
       rel: "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/WorldRadioUrlGuard.kt",
       kind: "kt",
+      trailingDotTsKt: {
+        fnName: "isPublicHostSyntax",
+        parseFns: ["parseCanonicalIpv4", "parseIpv6"],
+        lang: "kt",
+      },
     },
     {
       name: "teamhub-urlpreview",
@@ -428,13 +603,29 @@ export function checkCrossPlatformIpv6SsrfParity(
           discoveredTrailingDotGaps.push(tdToken);
           if (!trailingDotLegacyAllowed.has(tdToken)) {
             violations.push(
-              `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) ${target.trailingDotUrlFn}() must strip trailing DNS dots before IP literal parsing to block trailing-dot SSRF bypasses such as http://169.254.169.254.:80 (#1362).`,
+              `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) ${target.trailingDotUrlFn}() must strip trailing DNS dots before IP literal parsing to block trailing-dot SSRF bypasses such as http://169.254.169.254.:80 (#1362 / #1381).`,
             );
           }
         }
       }
     } else {
       missing = evaluateByteIpv6Coverage(raw, target.kind);
+      if (target.trailingDotTsKt) {
+        const strippedNonGo = stripGoSourceComments(raw);
+        trailingDotOk = evaluateTsKotlinTrailingDotIpProtection(
+          strippedNonGo,
+          target.trailingDotTsKt,
+        );
+        if (!trailingDotOk) {
+          const tdToken = `${target.name}:trailing_dot_ip`;
+          discoveredTrailingDotGaps.push(tdToken);
+          if (!trailingDotLegacyAllowed.has(tdToken)) {
+            violations.push(
+              `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) ${target.trailingDotTsKt.fnName}() must strip trailing DNS dots before IP literal parsing (#1362 / #1381).`,
+            );
+          }
+        }
+      }
     }
     perTarget[target.name] =
       trailingDotOk === null
