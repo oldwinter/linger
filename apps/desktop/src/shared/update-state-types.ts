@@ -1,0 +1,72 @@
+export type UpdateScope = "shell" | "backend" | "web";
+
+export type UpdateActionKind =
+  | "reload-page"
+  | "restart-services"
+  | "restart-app"
+  | "download-shell";
+
+export type DesktopUpdateWaitingReason =
+  | "active_tasks"
+  | "voice_active"
+  | "breaking_update"
+  | "unsafe_runtime_path"
+  | "platform_unsupported"
+  | "incompatible_protocol"
+  | "incompatible_backend"
+  | "daemon_not_detachable";
+
+export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
+
+export type DeferredBackgroundUpgradePhase =
+  | "idle"
+  | "pending"
+  | "switching"
+  | "failed";
+
+export interface DeferredBackgroundUpgradeState {
+  readonly phase: DeferredBackgroundUpgradePhase;
+  readonly mode: DeferredBackgroundUpgradeMode;
+  readonly runningVersion?: string;
+  readonly targetVersion?: string;
+  readonly activeOperations: number;
+  readonly activeModelInvokes: number;
+  readonly pendingComponents: readonly ("backend" | "daemon" | "seed")[];
+  readonly debounceEndsAt?: string;
+  readonly error?: string;
+}
+
+export type DesktopUpdateFailurePhase = "check" | "download" | "install";
+
+export interface DesktopUpdateFailedState {
+  readonly kind: "failed";
+  readonly error: string;
+  readonly phase?: DesktopUpdateFailurePhase;
+  readonly version?: string;
+}
+
+// The updater's progress as the page sees it; the same states the tray shows.
+export type DesktopUpdateState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "checking" }
+  | {
+      readonly kind:
+        | "downloading"
+        | "ready"
+        | "waiting"
+        | "installing"
+        | "available";
+      readonly version: string;
+      readonly scope?: UpdateScope;
+      readonly action?: UpdateActionKind;
+      readonly waitingReason?: DesktopUpdateWaitingReason;
+      readonly downloadPending?: boolean;
+      readonly packageSize?: number;
+      readonly progress?: {
+        readonly bytesDownloaded: number;
+        readonly bytesTotal: number;
+        readonly bytesPerSecond?: number;
+        readonly changedModules?: readonly string[];
+      };
+    }
+  | DesktopUpdateFailedState;

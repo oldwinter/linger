@@ -36,6 +36,7 @@ import type {
   DesktopRollbackResult,
   DesktopRollbackUnavailableReason,
   DesktopSigningInfo,
+  DesktopUpdateFailedState,
   DesktopUpdateFailurePhase,
   DesktopUpdateWaitingReason,
   UpdateScope,
@@ -141,12 +142,7 @@ export type UpdateState =
       readonly downloadPending?: boolean;
       readonly packageSize?: number;
     }
-  | {
-      readonly kind: "failed";
-      readonly error: string;
-      readonly phase?: DesktopUpdateFailurePhase;
-      readonly version?: string;
-    };
+  | DesktopUpdateFailedState;
 
 export interface UpdaterDiagnostics {
   readonly lastCheckedAt?: string;
@@ -4876,29 +4872,29 @@ export class UpdaterModule implements Module {
         ),
       });
     }
-    if (!preserveReady) {
-      this.#setState({
-        kind: "failed",
-        error: message,
-        phase,
-        ...(version ? { version } : {}),
-      });
-    }
+    if (!preserveReady) this.#setFailed(message, phase, version);
   }
 
   #fail(event: string, error: unknown, version?: string): void {
-    const rawMessage =
+    const raw =
       error instanceof UpdateError || error instanceof ManifestError
         ? error.message
         : String(error);
-    const message = redactDiagnostics(rawMessage);
+    const message = redactDiagnostics(raw);
     this.#ctx!.log.warn(event, { error: message });
-    this.#setState({
-      kind: "failed",
-      error: message,
-      phase: "install",
-      ...(version ? { version } : {}),
-    });
+    this.#setFailed(message, "install", version);
+  }
+
+  #setFailed(
+    error: string,
+    phase: DesktopUpdateFailurePhase,
+    version?: string,
+  ): void {
+    this.#setState(
+      version
+        ? { kind: "failed", error, phase, version }
+        : { kind: "failed", error, phase },
+    );
   }
 
   #setState(state: UpdateState): void {

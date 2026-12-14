@@ -427,20 +427,16 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      const installedVersion =
-        currentPtr &&
-        isValidVersion(currentPtr.appVersion) &&
-        (!isValidVersion(this.#options.shellVersion) ||
-          compareVersions(currentPtr.appVersion, this.#options.shellVersion) >=
-            0)
-          ? currentPtr.appVersion
-          : isValidVersion(this.#options.shellVersion)
-            ? this.#options.shellVersion
-            : currentPtr?.appVersion;
-      if (
-        installedVersion &&
-        compareVersions(resolved.appVersion, installedVersion) <= 0
-      ) {
+      const shellVersion = isValidVersion(this.#options.shellVersion)
+        ? this.#options.shellVersion
+        : undefined;
+      const alreadyAtOrPast = currentPtr
+        ? compareVersions(resolved.appVersion, currentPtr.appVersion) <= 0 ||
+          (shellVersion !== undefined &&
+            compareVersions(resolved.appVersion, shellVersion) <= 0)
+        : shellVersion !== undefined &&
+          compareVersions(resolved.appVersion, shellVersion) < 0;
+      if (alreadyAtOrPast) {
         this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
