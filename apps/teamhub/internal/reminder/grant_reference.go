@@ -28,6 +28,13 @@ type GrantReference struct {
 // Check locks the granted connection and returns ErrGrantRevoked unless the
 // grant generation still matches.
 func (r *GrantReference) Check(ctx context.Context, queries *store.Queries) error {
+	return r.CheckForOwner(ctx, queries, "")
+}
+
+// CheckForOwner locks the granted connection and returns ErrGrantRevoked unless
+// the grant generation still matches and, when ownerActorID is non-empty, the
+// underlying external_connections row belongs to ownerActorID's account.
+func (r *GrantReference) CheckForOwner(ctx context.Context, queries *store.Queries, ownerActorID string) error {
 	if r == nil || r.ID == "" || r.Revision < 1 {
 		return ErrGrantRevoked
 	}
@@ -37,5 +44,20 @@ func (r *GrantReference) Check(ctx context.Context, queries *store.Queries) erro
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && (current.GrantID != r.ID || current.GrantRevision != r.Revision) {
 		return ErrGrantRevoked
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if ownerActorID != "" {
+		ownerAccountID, accErr := queries.GetOwnerAccountIDByActor(ctx, store.GetOwnerAccountIDByActorParams{
+			ActorID:  ownerActorID,
+			TenantID: r.TenantID,
+		})
+		if errors.Is(accErr, pgx.ErrNoRows) || (accErr == nil && (ownerAccountID == "" || current.AccountID != ownerAccountID)) {
+			return ErrGrantRevoked
+		}
+		if accErr != nil {
+			return accErr
+		}
+	}
+	return nil
 }

@@ -20,7 +20,7 @@ const (
 
 var (
 	runSecretIngestPathPattern  = regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`)
-	runSecretWebhookIDPattern   = regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`)
+	runSecretWebhookIDPattern   = regexp.MustCompile(`(?i)\bwh_[A-Za-z0-9_-]{8,}\b`)
 	runSecretWebhookSecPattern  = regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`)
 	runSecretBearerPattern      = regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`)
 	runSecretBasicPattern       = regexp.MustCompile(`(?i)\bbasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}`)
@@ -29,8 +29,10 @@ var (
 	runSecretGitHubTokenPattern = regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`)
 	runSecretOpenAIKeyPattern   = regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`)
 	runSecretStripeKeyPattern   = regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`)
+	runSecretSlackTokenPattern  = regexp.MustCompile(`(?i)\bxox[baprs]-[A-Za-z0-9-]{8,}`)
+	runSecretLinearKeyPattern   = regexp.MustCompile(`(?i)\blin_api_[A-Za-z0-9_-]{8,}`)
 	runSecretPEMPattern         = regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`)
-	runWebhookSubjectPrefix     = regexp.MustCompile(`(?i)^wh_[0-9a-f]{16,32}:`)
+	runWebhookSubjectPrefix     = regexp.MustCompile(`(?i)^wh_[A-Za-z0-9_-]{8,}:`)
 )
 
 func truncateRunText(raw string, limit int) string {
@@ -98,6 +100,14 @@ func redactRunPayloadValue(v any, extraSecretTokens ...string) any {
 	}
 }
 
+// RedactEventRuleText scrubs webhook ingest URLs, raw webhook IDs, API keys,
+// signing secrets, and credential patterns from returned EventRule free-text
+// fields (contains, subject, in, from, except, label, project) without altering
+// benign repository or topic paths.
+func RedactEventRuleText(raw string, extraSecretTokens ...string) string {
+	return redactRunTextSecrets(raw, extraSecretTokens...)
+}
+
 func redactRunTextSecrets(raw string, extraSecretTokens ...string) string {
 	s := strings.ToValidUTF8(raw, "")
 	s = strings.ReplaceAll(s, "\x00", "")
@@ -120,6 +130,8 @@ func redactRunTextSecrets(raw string, extraSecretTokens ...string) string {
 		runSecretGitHubTokenPattern,
 		runSecretOpenAIKeyPattern,
 		runSecretStripeKeyPattern,
+		runSecretSlackTokenPattern,
+		runSecretLinearKeyPattern,
 	} {
 		s = pat.ReplaceAllString(s, redactedRunValue)
 	}

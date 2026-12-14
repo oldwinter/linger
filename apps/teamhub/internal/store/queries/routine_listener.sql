@@ -114,7 +114,7 @@ SET poll_cursor=sqlc.narg(poll_cursor),
 WHERE id=sqlc.arg(id)::text;
 
 -- name: LockGrantedConnectionForListener :one
-SELECT conn.id, conn.upstream_connection_id, conn.provider, conn.status,
+SELECT conn.id, conn.account_id, conn.upstream_connection_id, conn.provider, conn.status,
        delegation.id AS grant_id, delegation.revision AS grant_revision
 FROM external_connection_agent_grants delegation
 JOIN external_connections conn ON conn.id=delegation.connection_id

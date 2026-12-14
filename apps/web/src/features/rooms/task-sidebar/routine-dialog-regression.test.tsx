@@ -498,4 +498,79 @@ describe("RemindersPanel dialog and classification regressions", () => {
       name: "Renamed Listener",
     });
   });
+
+  it("hides precheck on event_listener and ignores stale watch_pr metadata instead of submitting once_wait", async () => {
+    const staleEventListener = {
+      ...createReminder(),
+      id: "routine_evt_stale_watch",
+      name: "Stale Watch Listener",
+      instruction: "Inspect CI",
+      cadence: {
+        kind: "event_listener" as const,
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "github" as const,
+            event: "ci_failed",
+            in: ["oldwinter/linger"],
+          },
+        ],
+      },
+      watch_pr: {
+        pr_subject: "oldwinter/linger#99",
+        max_attempts: 2,
+      },
+      enabled: true,
+      next_run_at: undefined,
+      revision: 5,
+    } as unknown as TeamHubRoutine;
+    const updateRoutine = vi.fn<TestRouteHandler>(() => ({
+      ...staleEventListener,
+      name: "Updated Listener",
+      revision: 6,
+    }));
+
+    renderPanel(
+      { listRoomRoutines: list([staleEventListener]), updateRoutine },
+      false,
+    );
+
+    const section = await screen.findByRole("region", {
+      name: "Event listeners",
+    });
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Edit automation" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit automation",
+    });
+    expect(
+      within(dialog).getByTestId("routine-event-listener-mode-locked"),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByTestId("routine-watch-pr-mode-locked"),
+    ).toBeNull();
+
+    // Open Advanced options and verify precheck command input is hidden for event_listener.
+    fireEvent.click(within(dialog).getByTestId("routine-advanced-toggle"));
+    const advancedSection = within(dialog).getByTestId(
+      "routine-advanced-section",
+    );
+    expect(
+      within(advancedSection).queryByLabelText(/Precheck command/i),
+    ).toBeNull();
+
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Updated Listener" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
+    const body = sentBody(updateRoutine, 0);
+    expect(body).toEqual({
+      expected_revision: 5,
+      name: "Updated Listener",
+    });
+    expect(body).not.toHaveProperty("cadence");
+    expect(body).not.toHaveProperty("precheck_command");
+  });
 });

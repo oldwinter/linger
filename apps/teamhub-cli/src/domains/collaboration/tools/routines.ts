@@ -205,6 +205,14 @@ const eventRuleSourceSchema = z.enum([
   "calendar",
 ]);
 
+const maxUnicodeCodePoints = (max: number, field: string) =>
+  z
+    .string()
+    .min(1)
+    .refine((value) => Array.from(value).length <= max, {
+      message: `${field} must be at most ${max} Unicode characters.`,
+    });
+
 const eventRuleSchema = z
   .object({
     source: eventRuleSourceSchema.describe(
@@ -217,13 +225,9 @@ const eventRuleSchema = z
       .describe("Canonical event name within source."),
     in: z
       .array(
-        z
-          .string()
-          .min(1)
-          .max(200)
-          .describe(
-            "One scope identifier (GitHub repo, Slack channel, or Linear team).",
-          ),
+        maxUnicodeCodePoints(200, "in").describe(
+          "One scope identifier (GitHub repo, Slack channel, or Linear team).",
+        ),
       )
       .min(1)
       .max(16)
@@ -231,29 +235,21 @@ const eventRuleSchema = z
       .describe(
         "Optional scope allowlist (GitHub repos, Slack channels, or Linear teams).",
       ),
-    subject: z
-      .string()
-      .min(1)
-      .max(512)
+    subject: maxUnicodeCodePoints(512, "subject")
       .optional()
       .describe(
         "Optional single PR, Issue, Thread, or webhook subject filter.",
       ),
-    contains: z
-      .string()
-      .min(1)
-      .max(512)
+    contains: maxUnicodeCodePoints(512, "contains")
       .optional()
       .describe(
-        "Optional case-insensitive text substring filter (up to 512 chars).",
+        "Optional case-insensitive text substring filter (up to 512 Unicode characters).",
       ),
     from: z
       .array(
-        z
-          .string()
-          .min(1)
-          .max(128)
-          .describe("One actor identifier or `me` (for github.pr_opened)."),
+        maxUnicodeCodePoints(128, "from").describe(
+          "One actor identifier or `me` (for github.pr_opened).",
+        ),
       )
       .min(1)
       .max(16)
@@ -263,11 +259,9 @@ const eventRuleSchema = z
       ),
     except: z
       .array(
-        z
-          .string()
-          .min(1)
-          .max(128)
-          .describe("One excluded actor or bot identifier."),
+        maxUnicodeCodePoints(128, "except").describe(
+          "One excluded actor or bot identifier.",
+        ),
       )
       .min(1)
       .max(16)
@@ -275,26 +269,13 @@ const eventRuleSchema = z
       .describe(
         "Optional actor denylist (for example bots or service accounts).",
       ),
-    label: z
-      .string()
-      .min(1)
-      .max(128)
+    label: maxUnicodeCodePoints(128, "label")
       .optional()
       .describe("Optional case-insensitive label filter for github.labeled."),
-    project: z
-      .string()
-      .min(1)
-      .max(200)
+    project: maxUnicodeCodePoints(200, "project")
       .optional()
       .describe("Optional Linear project name or ID filter."),
-    on_mine: z
-      .boolean()
-      .optional()
-      .describe("Optional filter for slack.reaction (on=mine)."),
-    webhook_id: z
-      .string()
-      .min(1)
-      .max(128)
+    webhook_id: maxUnicodeCodePoints(128, "webhook_id")
       .optional()
       .describe("Optional opaque webhook handle for webhook.call rules."),
   })
@@ -594,6 +575,18 @@ export const createRoutineInputSchema = z
       (input.tracking_purpose === undefined),
     "tracking_item_id and tracking_purpose go together.",
   )
+  .refine(
+    (input) =>
+      !(
+        input.schedule.kind === "event_listener" &&
+        input.precheck_command !== undefined
+      ),
+    {
+      message:
+        "precheck_command cannot be combined with an event_listener schedule.",
+      path: ["precheck_command"],
+    },
+  )
   .describe("Name, message, schedule, and optional mention for a new Routine.");
 
 export const createRoutineOutputSchema = routineSchema;
@@ -697,6 +690,18 @@ export const updateRoutineInputSchema = z
         input.enabled,
       ].some((value) => value !== undefined),
     "Provide at least one field to change.",
+  )
+  .refine(
+    (input) =>
+      !(
+        input.schedule?.kind === "event_listener" &&
+        typeof input.precheck_command === "string"
+      ),
+    {
+      message:
+        "precheck_command cannot be combined with an event_listener schedule.",
+      path: ["precheck_command"],
+    },
   )
   .describe("Fields to change on an existing Routine; omitted fields stay.");
 

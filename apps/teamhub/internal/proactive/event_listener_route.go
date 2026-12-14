@@ -2,6 +2,10 @@ package proactive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"slices"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
@@ -19,18 +23,22 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 	out := reminder.EventListenerEvent{
 		TenantID:          owner.TenantID,
 		OwnerActorID:      owner.ActorID,
+		Grant:             event.Grant,
+		ComputerID:        strings.TrimSpace(event.ComputerID),
+		WebhookEndpointID: strings.TrimSpace(event.WebhookEndpointID),
+		EventID:           deriveStableProactiveEventID(event),
 		Source:            source,
 		Event:             strings.ToLower(strings.TrimSpace(event.Kind)),
 		Subject:           strings.TrimSpace(event.ExternalID),
 		Summary:           event.Summary,
 		ActorKind:         string(ClassifyEventActor(event)),
-		WebhookEndpointID: strings.TrimSpace(event.WebhookEndpointID),
 	}
 	if event.Actor != nil {
 		out.ActorID = strings.TrimSpace(event.Actor.ID)
 		out.ActorHandle = strings.TrimSpace(event.Actor.Handle)
 		out.ActorDisplayName = strings.TrimSpace(event.Actor.DisplayName)
 		out.ActorEmail = strings.TrimSpace(event.Actor.Email)
+		out.IsSelfActor = event.Actor.IsSelf
 	}
 
 	switch source {
@@ -61,6 +69,15 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 				out.Scope = strings.ToLower(strings.TrimSpace(repoPart))
 			}
 		}
+		if event.GitHub != nil && event.GitHub.WorkflowRunID > 0 {
+			if runKey, err := NormalizeGitHubWorkflowRunKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.WorkflowRunID); err == nil {
+				if out.Subject == "" || !strings.Contains(out.Subject, "#") {
+					out.Subject = runKey.NormalizedKey
+				} else if !strings.EqualFold(out.Subject, runKey.NormalizedKey) && !slices.Contains(out.AltSubjects, runKey.NormalizedKey) {
+					out.AltSubjects = append(out.AltSubjects, runKey.NormalizedKey)
+				}
+			}
+		}
 	case "linear":
 		canonical := reminder.NormalizeLinearEventKind(event.Kind)
 		out.Event = canonical
@@ -79,12 +96,16 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 	case "webhook":
 		out.Event = "call"
 		out.Events = []string{"call"}
+		// Never promote a webhook delivery ID or wh_<id>:<delivery> ExternalID
+		// to Subject; Subject is populated strictly from an explicit bare
+		// subject_from value.
+		out.Subject = ""
 		if event.Webhook != nil {
 			if out.WebhookEndpointID == "" {
 				out.WebhookEndpointID = strings.TrimSpace(event.Webhook.WebhookID)
 			}
-			if subj := strings.TrimSpace(event.Webhook.SubjectKey); subj != "" {
-				out.Subject = subj
+			if bare := extractBareWebhookSubject(event.Webhook, out.WebhookEndpointID); bare != "" {
+				out.Subject = bare
 			}
 			if event.Webhook.EventType != "" {
 				out.Events = append(out.Events, strings.ToLower(strings.TrimSpace(event.Webhook.EventType)))
@@ -100,7 +121,6 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 			if event.Slack.ChannelID != "" {
 				out.AltScopes = append(out.AltScopes, strings.TrimSpace(event.Slack.ChannelID))
 			}
-			out.OnMine = event.Slack.IsOnMine
 			if event.Slack.ChannelID != "" {
 				threadOrMsg := firstNonEmpty(event.Slack.ThreadID, event.Slack.MessageID)
 				if threadOrMsg != "" {
@@ -112,10 +132,12 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 				out.ActorID = event.Slack.Sender
 			}
 		}
-		out.Event = evKind
-		out.Events = []string{evKind}
 		if evKind == "mention" || (event.Slack != nil && event.Slack.IsMention) {
-			out.Events = append(out.Events, "mention", "message")
+			out.Event = "mention"
+			out.Events = []string{"mention"}
+		} else {
+			// Only slack.mention is wired in Track 3A; drop unwired Slack kinds.
+			return reminder.EventListenerEvent{}, false
 		}
 	case "gmail", "outlook", "feishu_mail":
 		out.Event = "new_mail"
@@ -147,6 +169,93 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 	return out, true
 }
 
+func extractBareWebhookSubject(ref *WebhookRef, webhookEndpointID string) string {
+	if ref == nil {
+		return ""
+	}
+	if bare := strings.TrimSpace(ref.BareSubject); bare != "" {
+		return bare
+	}
+	raw := strings.TrimSpace(ref.SubjectKey)
+	if raw == "" {
+		return ""
+	}
+	candidate := raw
+	hookID := strings.ToLower(strings.TrimSpace(firstNonEmpty(ref.WebhookID, webhookEndpointID)))
+	if hookID != "" {
+		prefix := hookID + ":"
+		if len(raw) >= len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix) {
+			candidate = strings.TrimSpace(raw[len(prefix):])
+		}
+	} else if idx := strings.IndexByte(raw, ':'); idx > 0 {
+		candidatePrefix := strings.ToLower(raw[:idx])
+		if strings.HasPrefix(candidatePrefix, "wh_") {
+			candidate = strings.TrimSpace(raw[idx+1:])
+		}
+	}
+	if deliveryID := strings.TrimSpace(ref.DeliveryID); deliveryID != "" && strings.EqualFold(candidate, deliveryID) {
+		return ""
+	}
+	return candidate
+}
+
+func deriveStableProactiveEventID(event Event) string {
+	if event.Webhook != nil && strings.TrimSpace(event.Webhook.DeliveryID) != "" {
+		return "delivery:" + strings.TrimSpace(event.Webhook.DeliveryID)
+	}
+	if state := strings.TrimSpace(event.State); state != "" {
+		ext := strings.TrimSpace(event.ExternalID)
+		if ext != "" {
+			combined := ext + "|" + state
+			if len(combined) <= 256 {
+				return combined
+			}
+		}
+		sum := sha256.Sum256([]byte(ext + "\x00" + state))
+		return "state:" + hex.EncodeToString(sum[:16])
+	}
+	if event.Mail != nil && strings.TrimSpace(event.Mail.MessageID) != "" {
+		return "mail:" + strings.TrimSpace(event.Mail.MessageID)
+	}
+	if event.Slack != nil && strings.TrimSpace(event.Slack.ChannelID) != "" && strings.TrimSpace(event.Slack.MessageID) != "" {
+		return "slack:" + strings.TrimSpace(event.Slack.ChannelID) + ":" + strings.TrimSpace(event.Slack.MessageID)
+	}
+	if event.GitHub != nil && strings.TrimSpace(event.GitHub.CommentID) != "" {
+		return "gh-comment:" + strings.TrimSpace(event.GitHub.CommentID)
+	}
+	if event.Linear != nil && strings.TrimSpace(event.Linear.CommentID) != "" {
+		return "lin-comment:" + strings.TrimSpace(event.Linear.CommentID)
+	}
+	return ""
+}
+
+// BuildEventListenerEvents expands any burst-coalesced proactive Event into its
+// individual raw EventListenerEvents so `--on` rules evaluate each raw message's
+// own sender, text, and metadata before per-listener folding runs.
+func BuildEventListenerEvents(owner Owner, event Event) []reminder.EventListenerEvent {
+	expanded := ExpandCoalescedEvents(event)
+	out := make([]reminder.EventListenerEvent, 0, len(expanded))
+	for _, raw := range expanded {
+		ev, ok := BuildEventListenerEvent(owner, raw)
+		if !ok {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func partitionEventListenerResults(results []reminder.EventListenerTriggerResult) (delivered []reminder.EventListenerTriggerResult, skipped int) {
+	for _, res := range results {
+		if res.Skipped {
+			skipped++
+			continue
+		}
+		delivered = append(delivered, res)
+	}
+	return delivered, skipped
+}
+
 func canonicalEventListenerSource(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case SourceGitHub, "github_issue", "github_pr", "github_pull_request":
@@ -175,9 +284,23 @@ func (s *Service) routeEventListenerEvent(ctx context.Context, owner Owner, even
 	if reminders == nil {
 		return nil, nil
 	}
-	listenerEv, ok := BuildEventListenerEvent(owner, event)
-	if !ok {
+	listenerEvents := BuildEventListenerEvents(owner, event)
+	if len(listenerEvents) == 0 {
 		return nil, nil
 	}
-	return reminders.TriggerEventListeners(ctx, listenerEv)
+	var all []reminder.EventListenerTriggerResult
+	var errs []error
+	for _, listenerEv := range listenerEvents {
+		res, err := reminders.TriggerEventListeners(ctx, listenerEv)
+		if len(res) > 0 {
+			all = append(all, res...)
+		}
+		if err != nil {
+			if revoked(err) {
+				return all, err
+			}
+			errs = append(errs, err)
+		}
+	}
+	return all, errors.Join(errs...)
 }

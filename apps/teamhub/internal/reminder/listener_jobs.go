@@ -512,8 +512,9 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 		event := ListenerEvent{
 			Source: ListenerSlack, EventID: channel.ID + ":" + m.Ts, EventKind: "message",
 			Channel: channel.Name, ChannelID: channel.ID, Sender: m.User, Text: m.Text,
-			IsMention: strings.Contains(m.Text, "<@"+identity.UserID+">"),
-			MessageID: m.Ts, ThreadID: m.ThreadTs,
+			IsMention:   strings.Contains(m.Text, "<@"+identity.UserID+">"),
+			IsSelfActor: identity.UserID != "" && strings.EqualFold(strings.TrimSpace(m.User), strings.TrimSpace(identity.UserID)),
+			MessageID:   m.Ts, ThreadID: m.ThreadTs,
 		}
 		read.events = append(read.events, event)
 	}

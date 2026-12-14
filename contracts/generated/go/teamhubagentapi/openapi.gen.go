@@ -6149,7 +6149,7 @@ type AgentCreateRoutineRequest struct {
 	ModelOverride *string `json:"model_override,omitempty"`
 	Name          string  `json:"name"`
 
-	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent.
+	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules.
 	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
@@ -8639,7 +8639,7 @@ type AgentRoutine struct {
 	// NextRunAt UTC timestamp in RFC 3339 format with an explicit offset.
 	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
 
-	// PrecheckCommand Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent.
+	// PrecheckCommand Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules.
 	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
@@ -9609,7 +9609,7 @@ type AgentUpdateRoutineRequest struct {
 	ModelOverride *string `json:"model_override,omitempty"`
 	Name          *string `json:"name,omitempty"`
 
-	// PrecheckCommand Omit to keep, set a precheck command, or null to clear.
+	// PrecheckCommand Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules.
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
 
 	// ReasoningEffortOverride Omit to keep, set to override reasoning effort, or null to clear.
@@ -11663,9 +11663,6 @@ type RoutineEventRule struct {
 	// Label Optional case-insensitive label filter for github.labeled.
 	Label *string `json:"label,omitempty"`
 
-	// OnMine Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages.
-	OnMine *bool `json:"on_mine,omitempty"`
-
 	// Project Optional Linear project name or identifier filter.
 	Project *string                `json:"project,omitempty"`
 	Source  RoutineEventRuleSource `json:"source"`
@@ -11673,7 +11670,7 @@ type RoutineEventRule struct {
 	// Subject Optional single subject filter (PR, Issue, Thread, or webhook subject_key).
 	Subject *string `json:"subject,omitempty"`
 
-	// WebhookId Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules.
+	// WebhookId Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers).
 	WebhookId *string `json:"webhook_id,omitempty"`
 }
 

@@ -1,9 +1,10 @@
 -- +goose Up
--- Validate NOT VALID check constraints added by 01005 in a separate
--- transaction so validation runs under SHARE UPDATE EXCLUSIVE without
+-- Validate NOT VALID check and foreign key constraints added by 01005 in a
+-- separate transaction so validation runs under SHARE UPDATE EXCLUSIVE without
 -- extending 01005's ACCESS EXCLUSIVE lock across table scans.
 
 ALTER TABLE public.room_reminders
+    VALIDATE CONSTRAINT room_reminders_event_owner_actor_fk,
     VALIDATE CONSTRAINT room_reminders_cadence_kind_check,
     VALIDATE CONSTRAINT room_reminders_cadence_shape,
     VALIDATE CONSTRAINT room_reminders_enabled_shape;

@@ -11312,9 +11312,7 @@ export interface components {
       label?: string;
       /** @description Optional Linear project name or identifier filter. */
       project?: string;
-      /** @description Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages. */
-      on_mine?: boolean;
-      /** @description Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules. */
+      /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
       webhook_id?: string;
     };
     RoutineCadence: {
@@ -11413,7 +11411,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       last_fire_status?: components["schemas"]["RoutineFireStatus"];
       last_fire_at?: components["schemas"]["Timestamp"];
@@ -16421,7 +16419,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       /** @description Defaults to true when omitted. */
       enabled?: boolean;
@@ -16479,7 +16477,7 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Set a precheck command, or null to clear it. */
+      /** @description Set a precheck command, or null to clear it. Not supported for event_listener cadences. */
       precheck_command?: string | null;
       enabled?: boolean;
     };

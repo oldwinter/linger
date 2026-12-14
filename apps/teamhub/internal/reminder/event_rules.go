@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/mail"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -50,7 +52,6 @@ type EventRule struct {
 	Except    []string `json:"except,omitempty"`
 	Label     string   `json:"label,omitempty"`
 	Project   string   `json:"project,omitempty"`
-	OnMine    bool     `json:"on_mine,omitempty"`
 	WebhookID string   `json:"webhook_id,omitempty"`
 }
 
@@ -59,12 +60,17 @@ type EventRule struct {
 type EventListenerEvent struct {
 	TenantID          string
 	OwnerActorID      string
+	Grant             *GrantReference
+	ComputerID        string
+	WebhookEndpointID string
+	EventID           string
 	Source            string
 	Event             string
 	Events            []string
 	Scope             string
 	AltScopes         []string
 	Subject           string
+	AltSubjects       []string
 	Title             string
 	Text              string
 	Summary           string
@@ -77,15 +83,13 @@ type EventListenerEvent struct {
 	Label             string
 	Project           string
 	ProjectID         string
-	OnMine            bool
-	WebhookEndpointID string
 	Conclusion        string
 	FoldKey           string
 }
 
 // EventListenerTriggerResult reports one persistent event_listener Routine
-// action taken for an inbound event (new run, folded follow-up, or fold-cap
-// skip).
+// action taken for an inbound event (new run, folded follow-up, idempotent
+// replay, or throttled fold-cap skip).
 type EventListenerTriggerResult struct {
 	RoutineID        string
 	RoomID           string
@@ -95,15 +99,20 @@ type EventListenerTriggerResult struct {
 	Folded           bool
 	FoldedEventCount int
 	FoldCapReached   bool
+	Skipped          bool
+	AlreadyProcessed bool
 }
 
-// OwnerExternalIdentity carries one verified owner identity on an external
-// connector (for example GitHub remote_user_id and login handle) used to
-// enforce anti-self-triggering and `github.pr_opened from=me`.
+// OwnerExternalIdentity carries one verified owner or bot identity on an
+// external connector or channel binding used to enforce anti-self-triggering,
+// anti-bot-loop isolation, and `github.pr_opened from=me`.
 type OwnerExternalIdentity struct {
 	Provider      string
 	RemoteUserID  string
 	IdentityLabel string
+	PrincipalKey  string
+	BotID         string
+	BotHandle     string
 }
 
 // EventListenerEventOption describes one canonical event under a source.
@@ -186,11 +195,9 @@ func EventListenerCatalog() []EventListenerSourceSpec {
 		{
 			Source:      "slack",
 			Description: "Slack connector events routed from the connected Slack workspace.",
-			FilterKeys:  []string{"in", "subject", "contains", "from", "except", "on"},
+			FilterKeys:  []string{"in", "subject", "contains", "from", "except"},
 			Events: []EventListenerEventOption{
 				{Event: "mention", Description: "Slack @mention in a monitored channel (wired via Slack app listener)."},
-				{Event: "message", Description: "Slack message in a monitored channel when delivered by the Slack connector."},
-				{Event: "reaction", Description: "Slack reaction event (supports on=mine when reaction events are delivered)."},
 			},
 		},
 		{
@@ -372,13 +379,6 @@ func NormalizeEventRule(rule EventRule) (EventRule, error) {
 		out.Project = trimmed
 	}
 
-	if rule.OnMine {
-		if !(source == "slack" && event == "reaction") {
-			return EventRule{}, fmt.Errorf("%w: filter 'on=mine' is only supported on slack.reaction", ErrEventRuleInvalid)
-		}
-		out.OnMine = true
-	}
-
 	if trimmed := strings.TrimSpace(rule.WebhookID); trimmed != "" {
 		if source != "webhook" {
 			return EventRule{}, fmt.Errorf("%w: filter 'webhook_id' is only supported for source webhook", ErrEventRuleInvalid)
@@ -469,7 +469,7 @@ func normalizeRuleActorList(raw []string, field string) ([]string, error) {
 }
 
 // ParseEventRuleDSL parses one quote-aware `--on` expression:
-// `<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]`.
+// `<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]`.
 func ParseEventRuleDSL(raw string) (EventRule, error) {
 	tokens, err := tokenizeEventRuleDSL(raw)
 	if err != nil {
@@ -531,11 +531,6 @@ func ParseEventRuleDSL(raw string) (EventRule, error) {
 			rule.Label = val
 		case "project":
 			rule.Project = val
-		case "on":
-			if !strings.EqualFold(strings.TrimSpace(val), "mine") {
-				return EventRule{}, fmt.Errorf("%w: filter 'on' only supports on=mine", ErrEventRuleInvalid)
-			}
-			rule.OnMine = true
 		case "webhook_id":
 			rule.WebhookID = val
 		default:
@@ -634,9 +629,6 @@ func FormatEventRuleDSL(rule EventRule) string {
 	if rule.Project != "" {
 		parts = append(parts, "project="+formatRuleValue(rule.Project))
 	}
-	if rule.OnMine {
-		parts = append(parts, "on=mine")
-	}
 	if rule.WebhookID != "" {
 		parts = append(parts, "webhook_id="+formatRuleValue(rule.WebhookID))
 	}
@@ -701,15 +693,17 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 		return false
 	}
 
+	isBot := matchesKnownBotIdentity(ruleSource, ev, ownerIdentities)
 	isSelf := ev.IsSelfActor || matchesOwnerExternalIdentity(ruleSource, ev, ownerIdentities)
 	platformEvent := IsPlatformGeneratedEvent(ruleSource, ruleEvent)
 	allowsSelfPROpened := ruleSource == "github" && ruleEvent == "pr_opened" && slices.Contains(rule.From, "me")
 
 	// Anti-bot & anti-self-trigger isolation:
-	// Non-platform events require a verified human actor (from ClassifyEventActor)
-	// and block self-authored actions except github.pr_opened with explicit from=me.
+	// Non-platform events require a verified human actor (from ClassifyEventActor),
+	// reject known workspace/channel bots, and block self-authored actions except
+	// github.pr_opened with explicit from=me.
 	if !platformEvent {
-		if !strings.EqualFold(strings.TrimSpace(ev.ActorKind), "human") {
+		if !strings.EqualFold(strings.TrimSpace(ev.ActorKind), "human") || isBot {
 			return false
 		}
 		if isSelf && !allowsSelfPROpened {
@@ -727,10 +721,8 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 		return false
 	}
 
-	if rule.Subject != "" {
-		if !strings.EqualFold(strings.TrimSpace(rule.Subject), strings.TrimSpace(ev.Subject)) {
-			return false
-		}
+	if rule.Subject != "" && !eventMatchesSubject(rule.Subject, ev) {
+		return false
 	}
 
 	if rule.Contains != "" {
@@ -780,10 +772,6 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 			!strings.EqualFold(strings.TrimSpace(rule.Project), strings.TrimSpace(ev.ProjectID)) {
 			return false
 		}
-	}
-
-	if rule.OnMine && !ev.OnMine {
-		return false
 	}
 
 	return true
@@ -846,12 +834,32 @@ func eventMatchesAnyScope(source string, allowed []string, ev EventListenerEvent
 	return false
 }
 
+func eventMatchesSubject(want string, ev EventListenerEvent) bool {
+	target := strings.TrimSpace(want)
+	if target == "" {
+		return true
+	}
+	if strings.EqualFold(target, strings.TrimSpace(ev.Subject)) {
+		return true
+	}
+	for _, alt := range ev.AltSubjects {
+		if strings.EqualFold(target, strings.TrimSpace(alt)) {
+			return true
+		}
+	}
+	return false
+}
+
 func eventMatchesActorToken(token string, ev EventListenerEvent) bool {
 	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(token), "@"))
 	if want == "" {
 		return false
 	}
-	for _, candidate := range []string{ev.ActorHandle, ev.ActorID, ev.ActorEmail, ev.ActorDisplayName} {
+	candidates := []string{ev.ActorHandle, ev.ActorID, ev.ActorEmail, ev.ActorDisplayName}
+	if parsed, err := mail.ParseAddress(strings.TrimSpace(ev.ActorEmail)); err == nil && strings.TrimSpace(parsed.Address) != "" {
+		candidates = append(candidates, parsed.Address)
+	}
+	for _, candidate := range candidates {
 		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(candidate), "@"))
 		if norm != "" && norm == want {
 			return true
@@ -860,19 +868,47 @@ func eventMatchesActorToken(token string, ev EventListenerEvent) bool {
 	return false
 }
 
+func identityProviderMatchesSource(provider, source string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	s := strings.ToLower(strings.TrimSpace(source))
+	if p == "" || p == s {
+		return true
+	}
+	if s == "calendar" {
+		switch p {
+		case "google_calendar", "gcal", "outlook_calendar", "outlook":
+			return true
+		}
+	}
+	return false
+}
+
+func principalKeySubjectToken(principalKey string) string {
+	pk := strings.TrimSpace(principalKey)
+	if pk == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(pk, ":"); idx >= 0 && idx+1 < len(pk) {
+		return strings.TrimSpace(pk[idx+1:])
+	}
+	return pk
+}
+
 func matchesOwnerExternalIdentity(source string, ev EventListenerEvent, identities []OwnerExternalIdentity) bool {
 	for _, ident := range identities {
-		if ident.Provider != "" && !strings.EqualFold(ident.Provider, source) {
+		if !identityProviderMatchesSource(ident.Provider, source) {
 			continue
 		}
+		pkToken := principalKeySubjectToken(ident.PrincipalKey)
 		if source == "github" {
-			if matchesGitHubIdentity(ident.RemoteUserID, ev.ActorHandle, ev.ActorID) ||
-				matchesGitHubIdentity(ident.IdentityLabel, ev.ActorHandle, ev.ActorID) {
-				return true
+			for _, candidate := range []string{ident.RemoteUserID, ident.IdentityLabel, pkToken} {
+				if matchesGitHubIdentity(candidate, ev.ActorHandle, ev.ActorID) {
+					return true
+				}
 			}
 			continue
 		}
-		for _, ownerToken := range []string{ident.RemoteUserID, ident.IdentityLabel} {
+		for _, ownerToken := range []string{ident.RemoteUserID, ident.IdentityLabel, pkToken} {
 			if ownerToken != "" && eventMatchesActorToken(ownerToken, ev) {
 				return true
 			}
@@ -881,14 +917,89 @@ func matchesOwnerExternalIdentity(source string, ev EventListenerEvent, identiti
 	return false
 }
 
+func matchesKnownBotIdentity(source string, ev EventListenerEvent, identities []OwnerExternalIdentity) bool {
+	for _, ident := range identities {
+		if !identityProviderMatchesSource(ident.Provider, source) {
+			continue
+		}
+		for _, botToken := range []string{ident.BotID, ident.BotHandle} {
+			if strings.TrimSpace(botToken) == "" {
+				continue
+			}
+			if source == "github" {
+				if matchesGitHubIdentity(botToken, ev.ActorHandle, ev.ActorID) {
+					return true
+				}
+				continue
+			}
+			if eventMatchesActorToken(botToken, ev) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func eventListenerAuthorityTag(ev EventListenerEvent) string {
+	if ev.Grant != nil {
+		payload := strings.Join([]string{
+			"grant",
+			strings.TrimSpace(ev.Grant.TenantID),
+			strings.TrimSpace(ev.Grant.ConnectionID),
+			strings.TrimSpace(ev.Grant.ID),
+			strconv.FormatInt(ev.Grant.Revision, 10),
+			strings.TrimSpace(ev.Grant.AgentActorID),
+		}, "\x00")
+		sum := sha256.Sum256([]byte(payload))
+		return hex.EncodeToString(sum[:8])
+	}
+	if comp := strings.TrimSpace(ev.ComputerID); comp != "" {
+		sum := sha256.Sum256([]byte("computer\x00" + comp))
+		return hex.EncodeToString(sum[:8])
+	}
+	if hook := strings.ToLower(strings.TrimSpace(ev.WebhookEndpointID)); hook != "" {
+		sum := sha256.Sum256([]byte("webhook\x00" + hook))
+		return hex.EncodeToString(sum[:8])
+	}
+	return ""
+}
+
+func eventListenerSourceScope(ev EventListenerEvent) string {
+	source := strings.ToLower(strings.TrimSpace(ev.Source))
+	if source == "" {
+		source = "event"
+	}
+	tag := eventListenerAuthorityTag(ev)
+	if tag == "" {
+		return source
+	}
+	return source + "|" + tag
+}
+
+func attachFoldKeyAuthorityTag(base, authTag string) string {
+	if base == "" || authTag == "" {
+		return base
+	}
+	suffix := "|a:" + authTag
+	maxBase := maxFoldKeyRunes - utf8.RuneCountInString(suffix)
+	if utf8.RuneCountInString(base) > maxBase {
+		base = string([]rune(base)[:maxBase])
+	}
+	return base + suffix
+}
+
 // DeriveEventFoldKey returns the stable, privacy-safe business fold key used
 // to coalesce follow-up events into an active running RoutineRun.
-// Returns "" when the event does not carry a granular foldable subject.
+// When an event carries an authority (grant generation, computer, or webhook),
+// the fold key incorporates a hashed authority tag so distinct accounts or
+// grant generations never fold together. Returns "" when the event does not
+// carry a granular foldable subject.
 func DeriveEventFoldKey(ev EventListenerEvent) string {
+	authTag := eventListenerAuthorityTag(ev)
 	if raw := strings.TrimSpace(ev.FoldKey); raw != "" {
 		cleaned := sanitizeFoldKey(raw, ev.WebhookEndpointID)
 		if cleaned != "" {
-			return cleaned
+			return attachFoldKeyAuthorityTag(cleaned, authTag)
 		}
 	}
 	source := strings.ToLower(strings.TrimSpace(ev.Source))
@@ -903,17 +1014,17 @@ func DeriveEventFoldKey(ev EventListenerEvent) string {
 		if !strings.Contains(subject, "#") {
 			return ""
 		}
-		return sanitizeFoldKey("github:"+strings.ToLower(subject), ev.WebhookEndpointID)
+		return attachFoldKeyAuthorityTag(sanitizeFoldKey("github:"+strings.ToLower(subject), ev.WebhookEndpointID), authTag)
 	case "linear":
-		return sanitizeFoldKey("linear:"+strings.ToUpper(subject), ev.WebhookEndpointID)
+		return attachFoldKeyAuthorityTag(sanitizeFoldKey("linear:"+strings.ToUpper(subject), ev.WebhookEndpointID), authTag)
 	case "slack":
-		return sanitizeFoldKey("slack:"+subject, ev.WebhookEndpointID)
+		return attachFoldKeyAuthorityTag(sanitizeFoldKey("slack:"+subject, ev.WebhookEndpointID), authTag)
 	case "gmail", "outlook", "feishu_mail":
-		return sanitizeFoldKey(source+":"+subject, ev.WebhookEndpointID)
+		return attachFoldKeyAuthorityTag(sanitizeFoldKey(source+":"+subject, ev.WebhookEndpointID), authTag)
 	case "calendar":
-		return sanitizeFoldKey("calendar:"+subject, ev.WebhookEndpointID)
+		return attachFoldKeyAuthorityTag(sanitizeFoldKey("calendar:"+subject, ev.WebhookEndpointID), authTag)
 	case "webhook":
-		// Hash (webhook_id + subject_from) so neither raw wh_... nor sensitive
+		// Hash (webhook_id + bare subject) so neither raw wh_... nor sensitive
 		// webhook subject values ever enter routine_runs.fold_key.
 		sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(ev.WebhookEndpointID)) + "\x00" + strings.ToLower(subject)))
 		return "webhook:" + hex.EncodeToString(sum[:16])
@@ -941,27 +1052,35 @@ func sanitizeFoldKey(raw, webhookEndpointID string) string {
 }
 
 // FormatEventListenerContext formats one matched persistent listener event into
-// a strictly fenced `<untrusted_event>` block, recursively redacted and clamped
-// to <= 4096 Unicode runes with guaranteed valid UTF-8 and intact closing fence.
+// a strictly fenced `<untrusted_event>` block, placing all untrusted external
+// fields (including Scope and Subject) inside the fence, recursively redacted
+// and clamped to <= 4096 Unicode runes with guaranteed valid UTF-8 and intact
+// closing fence.
 func FormatEventListenerContext(ev EventListenerEvent, rule EventRule, receivedAt time.Time, foldNumber int) string {
+	formatted, _ := formatEventListenerContextWithBudget(ev, rule, receivedAt, foldNumber, MaxEventListenerContextRunes)
+	return formatted
+}
+
+const minPreservedEventBodyRunes = 64
+
+// formatEventListenerContextWithBudget formats one matched event into at most
+// maxRunes Unicode runes. When maxRunes cannot accommodate the framing plus at
+// least min(len(body), 64) runes of event payload, it returns ("", false) so
+// callers never silently drop event content while claiming a fold succeeded.
+func formatEventListenerContextWithBudget(ev EventListenerEvent, rule EventRule, receivedAt time.Time, foldNumber int, maxRunes int) (string, bool) {
+	if maxRunes <= 0 {
+		return "", false
+	}
 	headerTitle := "[Event listener matched]"
 	if foldNumber > 0 {
 		headerTitle = fmt.Sprintf("[Folded follow-up event #%d]", foldNumber)
 	}
-	displaySubject := sanitizeRunSubject(ev.Subject, ev.WebhookEndpointID)
-	if displaySubject == "" && strings.TrimSpace(ev.Subject) != "" {
-		displaySubject = "[redacted]"
-	}
+	// Only server-trusted enum/timestamp metadata goes before <untrusted_event>.
+	// External Scope and Subject are placed strictly inside <untrusted_event>.
 	headerLines := []string{
 		headerTitle,
 		"Source: " + sanitizeOnceWaitHeaderField(ev.Source),
 		"Event: " + sanitizeEventListenerField(rule.Event, ev.WebhookEndpointID),
-	}
-	if scope := sanitizeEventListenerField(ev.Scope, ev.WebhookEndpointID); scope != "" {
-		headerLines = append(headerLines, "Scope: "+scope)
-	}
-	if displaySubject != "" {
-		headerLines = append(headerLines, "Subject: "+displaySubject)
 	}
 	if conclusion := NormalizeWorkflowConclusion(ev.Conclusion); conclusion != "" {
 		headerLines = append(headerLines, "Conclusion: [conclusion="+conclusion+"]")
@@ -969,6 +1088,18 @@ func FormatEventListenerContext(ev EventListenerEvent, rule EventRule, receivedA
 	headerLines = append(headerLines, "Received: "+receivedAt.UTC().Format(time.RFC3339))
 
 	var untrustedParts []string
+	if scope := sanitizeEventUntrustedFragment(ev.Scope, ev.WebhookEndpointID); scope != "" {
+		untrustedParts = append(untrustedParts, "Scope: "+scope)
+	}
+	displaySubject := sanitizeRunSubject(ev.Subject, ev.WebhookEndpointID)
+	if displaySubject == "" && strings.TrimSpace(ev.Subject) != "" {
+		displaySubject = "[redacted]"
+	}
+	if displaySubject != "" {
+		if subj := sanitizeEventUntrustedFragment(displaySubject, ev.WebhookEndpointID); subj != "" {
+			untrustedParts = append(untrustedParts, "Subject: "+subj)
+		}
+	}
 	if actor := sanitizeEventUntrustedFragment(firstNonEmptyEventString(ev.ActorHandle, ev.ActorDisplayName, ev.ActorEmail), ev.WebhookEndpointID); actor != "" {
 		untrustedParts = append(untrustedParts, "Actor: "+actor)
 	}
@@ -997,23 +1128,25 @@ func FormatEventListenerContext(ev EventListenerEvent, rule EventRule, receivedA
 	suffix := "\n</untrusted_event>\n" + Prompt(EventData, nil) + "\n"
 	truncatedSuffix := "\n[Event truncated]\n</untrusted_event>\n" + Prompt(EventData, nil) + "\n"
 
-	totalRunes := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(body) + utf8.RuneCountInString(suffix)
-	if totalRunes <= MaxEventListenerContextRunes {
-		return prefix + body + suffix
-	}
-	budget := MaxEventListenerContextRunes - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(truncatedSuffix)
-	if budget < 0 {
-		budget = 0
-	}
+	prefixRunes := utf8.RuneCountInString(prefix)
 	bodyRunes := []rune(body)
+	totalRunes := prefixRunes + len(bodyRunes) + utf8.RuneCountInString(suffix)
+	if totalRunes <= maxRunes {
+		return prefix + body + suffix, true
+	}
+	budget := maxRunes - prefixRunes - utf8.RuneCountInString(truncatedSuffix)
+	minRequired := min(len(bodyRunes), minPreservedEventBodyRunes)
+	if budget < 0 || budget < minRequired {
+		return "", false
+	}
 	if len(bodyRunes) > budget {
 		body = string(bodyRunes[:budget])
 	}
 	result := prefix + body + truncatedSuffix
-	if utf8.RuneCountInString(result) > MaxEventListenerContextRunes {
-		return string([]rune(result)[:MaxEventListenerContextRunes])
+	if utf8.RuneCountInString(result) > maxRunes {
+		return "", false
 	}
-	return result
+	return result, true
 }
 
 func sanitizeEventUntrustedFragment(raw, webhookEndpointID string) string {

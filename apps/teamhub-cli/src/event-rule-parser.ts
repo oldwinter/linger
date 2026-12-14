@@ -20,7 +20,6 @@ export interface EventRule {
   readonly except?: readonly string[];
   readonly label?: string;
   readonly project?: string;
-  readonly on_mine?: boolean;
   readonly webhook_id?: string;
 }
 
@@ -63,7 +62,7 @@ const ALLOWED_EVENTS_BY_SOURCE: Readonly<
     "comment_removed",
   ]),
   webhook: new Set(["call"]),
-  slack: new Set(["mention", "message", "reaction"]),
+  slack: new Set(["mention"]),
   gmail: new Set(["new_mail"]),
   outlook: new Set(["new_mail"]),
   feishu_mail: new Set(["new_mail"]),
@@ -216,7 +215,7 @@ function normalizeScopeList(
     normalized = normalized.trim().toLowerCase();
     if (
       !normalized ||
-      normalized.length > 200 ||
+      Array.from(normalized).length > 200 ||
       hasControlOrSpace(normalized)
     ) {
       throw invalidFlag(
@@ -258,7 +257,7 @@ function normalizeActorList(
     const normalized = entry.trim().replace(/^@+/u, "").trim().toLowerCase();
     if (
       !normalized ||
-      normalized.length > 128 ||
+      Array.from(normalized).length > 128 ||
       hasControlOrSpace(normalized)
     ) {
       throw invalidFlag(
@@ -276,7 +275,7 @@ function normalizeActorList(
 
 /**
  * Parses one quote-aware `--on` rule string into a canonical `EventRule`:
- * `<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]`.
+ * `<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]`.
  */
 export function parseEventRuleDsl(raw: string): EventRule {
   const tokens = tokenizeEventRuleDsl(raw);
@@ -324,7 +323,6 @@ export function parseEventRuleDsl(raw: string): EventRule {
   let exceptList: string[] | undefined;
   let label: string | undefined;
   let project: string | undefined;
-  let onMine = false;
   let webhookId: string | undefined;
 
   for (const token of tokens.slice(1)) {
@@ -367,7 +365,7 @@ export function parseEventRuleDsl(raw: string): EventRule {
       }
       case "subject": {
         const trimmed = val.trim();
-        if (trimmed.length > 512 || hasControlOrSpace(trimmed)) {
+        if (Array.from(trimmed).length > 512 || hasControlOrSpace(trimmed)) {
           throw invalidFlag(
             "--on",
             "invalid_value",
@@ -467,24 +465,6 @@ export function parseEventRuleDsl(raw: string): EventRule {
         project = trimmed;
         break;
       }
-      case "on": {
-        if (val.trim().toLowerCase() !== "mine") {
-          throw invalidFlag(
-            "--on",
-            "invalid_value",
-            `filter "on" only supports on=mine.`,
-          );
-        }
-        if (!(rawSource === "slack" && event === "reaction")) {
-          throw invalidFlag(
-            "--on",
-            "invalid_value",
-            `filter "on=mine" is only supported on slack.reaction.`,
-          );
-        }
-        onMine = true;
-        break;
-      }
       case "webhook_id": {
         if (rawSource !== "webhook") {
           throw invalidFlag(
@@ -494,7 +474,7 @@ export function parseEventRuleDsl(raw: string): EventRule {
           );
         }
         const trimmed = val.trim();
-        if (trimmed.length > 128 || hasControlOrSpace(trimmed)) {
+        if (Array.from(trimmed).length > 128 || hasControlOrSpace(trimmed)) {
           throw invalidFlag(
             "--on",
             "invalid_value",
@@ -523,7 +503,6 @@ export function parseEventRuleDsl(raw: string): EventRule {
     ...(exceptList ? { except: exceptList } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(project !== undefined ? { project } : {}),
-    ...(onMine ? { on_mine: true } : {}),
     ...(webhookId !== undefined ? { webhook_id: webhookId } : {}),
   };
 }
@@ -566,9 +545,6 @@ export function formatEventRuleDsl(rule: Record<string, unknown>): string {
   }
   if (typeof rule.project === "string" && rule.project) {
     parts.push(`project=${quoteIfNeeded(rule.project)}`);
-  }
-  if (rule.on_mine === true) {
-    parts.push("on=mine");
   }
   if (typeof rule.webhook_id === "string" && rule.webhook_id) {
     parts.push(`webhook_id=${quoteIfNeeded(rule.webhook_id)}`);

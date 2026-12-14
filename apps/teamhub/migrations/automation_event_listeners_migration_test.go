@@ -23,14 +23,22 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"ADD COLUMN IF NOT EXISTS event_rules jsonb NULL",
+		"ADD COLUMN IF NOT EXISTS event_owner_actor_id text NULL",
+		"room_reminders_event_owner_actor_fk",
 		"'event_listener'::text",
+		"cadence_kind IS NOT NULL",
+		"event_owner_actor_id IS NOT NULL",
+		"precheck_command IS NULL",
 		"jsonb_array_length(event_rules) BETWEEN 1 AND 8",
-		"cadence_kind <> 'event_listener'::text",
+		"cadence_kind IS DISTINCT FROM 'event_listener'::text",
 		"idx_room_reminders_event_listener_tenant",
 		"ADD COLUMN IF NOT EXISTS folded_event_count integer NOT NULL DEFAULT 0",
 		"ADD COLUMN IF NOT EXISTS fold_key text NULL",
 		"folded_event_count BETWEEN 0 AND 20",
 		"idx_routine_runs_running_fold_key",
+		"CREATE TABLE IF NOT EXISTS public.routine_run_messages",
+		"CREATE TABLE IF NOT EXISTS public.routine_event_listener_receipts",
+		"CREATE OR REPLACE FUNCTION place_agent_inbox_input",
 		"'routed_event_listener'",
 		"NOT VALID",
 	} {
@@ -59,6 +67,7 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 		t.Fatal("01006_automation_event_listeners_validate.sql missing -- +goose Up or -- +goose Down section")
 	}
 	for _, needle := range []string{
+		"VALIDATE CONSTRAINT room_reminders_event_owner_actor_fk",
 		"VALIDATE CONSTRAINT room_reminders_cadence_kind_check",
 		"VALIDATE CONSTRAINT room_reminders_cadence_shape",
 		"VALIDATE CONSTRAINT room_reminders_enabled_shape",
@@ -73,14 +82,22 @@ func TestAutomationEventListenersMigrationUpAndDown(t *testing.T) {
 	}
 
 	for _, needle := range []string{
+		"RAISE EXCEPTION",
+		"DROP TABLE IF EXISTS public.routine_event_listener_receipts",
+		"DROP TABLE IF EXISTS public.routine_run_messages",
 		"DROP INDEX IF EXISTS public.idx_routine_runs_running_fold_key",
 		"DROP COLUMN IF EXISTS fold_key",
 		"DROP COLUMN IF EXISTS folded_event_count",
 		"DROP INDEX IF EXISTS public.idx_room_reminders_event_listener_tenant",
+		"DROP CONSTRAINT IF EXISTS room_reminders_event_owner_actor_fk",
+		"DROP COLUMN IF EXISTS event_owner_actor_id",
 		"DROP COLUMN IF EXISTS event_rules",
 	} {
 		if !strings.Contains(downPart, needle) {
 			t.Errorf("01005 down migration missing %q", needle)
 		}
+	}
+	if strings.Contains(downPart, "DELETE FROM public.room_reminders") || strings.Contains(downPart, "DELETE FROM public.routine_runs") {
+		t.Errorf("01005 down migration must fail closed instead of destructively deleting historical routines or runs")
 	}
 }

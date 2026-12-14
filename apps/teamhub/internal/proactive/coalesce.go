@@ -29,13 +29,19 @@ const (
 // CoalescedFollowUp is one secondary event folded into a primary Event sharing
 // the same (tenant, owner, source, external_id, authority) thread key.
 type CoalescedFollowUp struct {
-	State    string      `json:"state,omitempty"`
-	Kind     string      `json:"kind,omitempty"`
-	Summary  string      `json:"summary"`
-	OccursAt *time.Time  `json:"occurs_at,omitempty"`
-	AllDay   bool        `json:"all_day,omitempty"`
-	Urgent   bool        `json:"urgent,omitempty"`
-	Actor    *EventActor `json:"actor,omitempty"`
+	State    string       `json:"state,omitempty"`
+	Kind     string       `json:"kind,omitempty"`
+	Summary  string       `json:"summary"`
+	OccursAt *time.Time   `json:"occurs_at,omitempty"`
+	AllDay   bool         `json:"all_day,omitempty"`
+	Urgent   bool         `json:"urgent,omitempty"`
+	Actor    *EventActor  `json:"actor,omitempty"`
+	Slack    *SlackRef    `json:"slack,omitempty"`
+	Mail     *MailRef     `json:"mail,omitempty"`
+	Calendar *CalendarRef `json:"calendar,omitempty"`
+	GitHub   *GitHubRef   `json:"github,omitempty"`
+	Linear   *LinearRef   `json:"linear,omitempty"`
+	Webhook  *WebhookRef  `json:"webhook,omitempty"`
 }
 
 func eventCoalesceKey(event Event) string {
@@ -80,39 +86,37 @@ func CoalesceEvents(events []Event) []Event {
 	order := make([]string, 0, len(events))
 	groups := make(map[string]*group, len(events))
 
-	appendFollowUp := func(g *group, state, kind, summary string, occursAt *time.Time, allDay, urgent bool, actor *EventActor) {
-		trimmed := strings.TrimSpace(summary)
+	appendFollowUp := func(g *group, fu CoalescedFollowUp) {
+		trimmed := strings.TrimSpace(fu.Summary)
 		if trimmed == "" {
 			return
 		}
-		pairKey := strings.TrimSpace(state) + "\x00" + trimmed
+		pairKey := strings.TrimSpace(fu.State) + "\x00" + trimmed
 		if _, dup := g.seenPairs[pairKey]; dup {
 			return
 		}
 		g.seenPairs[pairKey] = struct{}{}
 		g.coalescedAny = true
-		if trimmedState := strings.TrimSpace(state); trimmedState != "" {
+		if trimmedState := strings.TrimSpace(fu.State); trimmedState != "" {
 			g.states = append(g.states, trimmedState)
 		}
-		if urgent {
+		if fu.Urgent {
 			g.primary.Urgent = true
 		}
-		if actor != nil && actor.Kind == EventActorHuman {
-			g.primary.Actor = actor
+		// Promote a human follow-up actor onto primary only when primary is not
+		// already attributed to a human (so triage/subscription keeps human-ness
+		// while never overwriting human A with human B).
+		if fu.Actor != nil && fu.Actor.Kind == EventActorHuman && (g.primary.Actor == nil || g.primary.Actor.Kind != EventActorHuman) {
+			g.primary.Actor = fu.Actor
 		}
 		if len(g.primary.FollowUps) >= maxCoalescedFollowUps {
 			g.overflow++
 			return
 		}
-		g.primary.FollowUps = append(g.primary.FollowUps, CoalescedFollowUp{
-			State:    strings.TrimSpace(state),
-			Kind:     strings.TrimSpace(kind),
-			Summary:  truncateRunes(trimmed, maxEventSummaryRunes),
-			OccursAt: occursAt,
-			AllDay:   allDay,
-			Urgent:   urgent,
-			Actor:    actor,
-		})
+		fu.State = strings.TrimSpace(fu.State)
+		fu.Kind = strings.TrimSpace(fu.Kind)
+		fu.Summary = truncateRunes(trimmed, maxEventSummaryRunes)
+		g.primary.FollowUps = append(g.primary.FollowUps, fu)
 	}
 
 	for _, ev := range events {
@@ -121,25 +125,56 @@ func CoalesceEvents(events []Event) []Event {
 		if !exists {
 			primary := ev
 			primary.FollowUps = nil
+			if !primary.PrimaryActorCaptured {
+				primary.PrimaryActor = ev.Actor
+				primary.PrimaryActorCaptured = true
+				primary.PrimaryState = strings.TrimSpace(ev.State)
+			}
 			g = &group{
 				primary:   primary,
 				seenPairs: make(map[string]struct{}),
 			}
-			primaryPair := strings.TrimSpace(ev.State) + "\x00" + strings.TrimSpace(ev.Summary)
+			primaryState := primary.PrimaryState
+			if primaryState == "" {
+				primaryState = strings.TrimSpace(ev.State)
+			}
+			primaryPair := primaryState + "\x00" + strings.TrimSpace(ev.Summary)
 			g.seenPairs[primaryPair] = struct{}{}
-			if trimmedState := strings.TrimSpace(ev.State); trimmedState != "" {
-				g.states = append(g.states, trimmedState)
+			if primaryState != "" {
+				g.states = append(g.states, primaryState)
 			}
 			for _, fu := range ev.FollowUps {
-				appendFollowUp(g, fu.State, fu.Kind, fu.Summary, fu.OccursAt, fu.AllDay, fu.Urgent, fu.Actor)
+				appendFollowUp(g, fu)
 			}
 			groups[key] = g
 			order = append(order, key)
 			continue
 		}
-		appendFollowUp(g, ev.State, ev.Kind, ev.Summary, ev.OccursAt, ev.AllDay, ev.Urgent, ev.Actor)
+		evActor := ev.Actor
+		if ev.PrimaryActorCaptured {
+			evActor = ev.PrimaryActor
+		}
+		evState := strings.TrimSpace(ev.State)
+		if ev.PrimaryState != "" {
+			evState = ev.PrimaryState
+		}
+		appendFollowUp(g, CoalescedFollowUp{
+			State:    evState,
+			Kind:     ev.Kind,
+			Summary:  ev.Summary,
+			OccursAt: ev.OccursAt,
+			AllDay:   ev.AllDay,
+			Urgent:   ev.Urgent,
+			Actor:    evActor,
+			Slack:    ev.Slack,
+			Mail:     ev.Mail,
+			Calendar: ev.Calendar,
+			GitHub:   ev.GitHub,
+			Linear:   ev.Linear,
+			Webhook:  ev.Webhook,
+		})
 		for _, fu := range ev.FollowUps {
-			appendFollowUp(g, fu.State, fu.Kind, fu.Summary, fu.OccursAt, fu.AllDay, fu.Urgent, fu.Actor)
+			appendFollowUp(g, fu)
 		}
 	}
 
@@ -159,6 +194,104 @@ func CoalesceEvents(events []Event) []Event {
 		result = append(result, g.primary)
 	}
 	return result
+}
+
+// ExpandCoalescedEvents splits a burst-coalesced Event back into its individual
+// raw events (preserving each item's own Actor, Summary, State, and connector
+// refs) so `--on` event listener rules match each raw event accurately before
+// per-listener folding runs.
+func ExpandCoalescedEvents(event Event) []Event {
+	if len(event.FollowUps) == 0 {
+		return []Event{event}
+	}
+	out := make([]Event, 0, 1+len(event.FollowUps))
+	primary := event
+	primary.FollowUps = nil
+	if event.PrimaryActorCaptured {
+		primary.Actor = event.PrimaryActor
+	}
+	if strings.TrimSpace(event.PrimaryState) != "" {
+		primary.State = strings.TrimSpace(event.PrimaryState)
+	}
+	primary.PrimaryActor = nil
+	primary.PrimaryActorCaptured = false
+	primary.PrimaryState = ""
+	out = append(out, primary)
+
+	for _, fu := range event.FollowUps {
+		if strings.EqualFold(strings.TrimSpace(fu.Kind), "coalesced_overflow") {
+			continue
+		}
+		child := event
+		child.FollowUps = nil
+		child.PrimaryActor = nil
+		child.PrimaryActorCaptured = false
+		child.PrimaryState = ""
+		child.Summary = fu.Summary
+		child.Actor = fu.Actor
+		if strings.TrimSpace(fu.State) != "" {
+			child.State = strings.TrimSpace(fu.State)
+		}
+		if strings.TrimSpace(fu.Kind) != "" {
+			child.Kind = strings.TrimSpace(fu.Kind)
+		}
+		if fu.OccursAt != nil {
+			child.OccursAt = fu.OccursAt
+		}
+		child.AllDay = fu.AllDay
+		child.Urgent = fu.Urgent
+
+		if fu.Slack != nil {
+			child.Slack = fu.Slack
+		} else if child.Slack != nil {
+			copied := *child.Slack
+			copied.MessageID = strings.TrimSpace(fu.State)
+			copied.Sender = ""
+			if fu.Actor != nil {
+				copied.Sender = firstNonEmpty(fu.Actor.ID, fu.Actor.Handle)
+			}
+			child.Slack = &copied
+		}
+		if fu.Mail != nil {
+			child.Mail = fu.Mail
+		} else if child.Mail != nil {
+			copied := *child.Mail
+			copied.MessageID = strings.TrimSpace(fu.State)
+			copied.Subject = ""
+			copied.From = ""
+			if fu.Actor != nil {
+				copied.From = firstNonEmpty(fu.Actor.Email, fu.Actor.Handle)
+			}
+			child.Mail = &copied
+		}
+		if fu.Calendar != nil {
+			child.Calendar = fu.Calendar
+		} else if child.Calendar != nil {
+			copied := *child.Calendar
+			copied.Summary = ""
+			child.Calendar = &copied
+		}
+		if fu.GitHub != nil {
+			child.GitHub = fu.GitHub
+		} else if child.GitHub != nil {
+			copied := *child.GitHub
+			copied.CommentBody = ""
+			copied.LabelName = ""
+			child.GitHub = &copied
+		}
+		if fu.Linear != nil {
+			child.Linear = fu.Linear
+		} else if child.Linear != nil {
+			copied := *child.Linear
+			copied.CommentID = strings.TrimSpace(fu.State)
+			child.Linear = &copied
+		}
+		if fu.Webhook != nil {
+			child.Webhook = fu.Webhook
+		}
+		out = append(out, child)
+	}
+	return out
 }
 
 // mergeIntoPendingProactiveEventJobTx coalesces an incoming external event

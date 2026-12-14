@@ -40,7 +40,7 @@ func (a *App) upsertRoomWatchPrRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "upsert watch-pr Routine", err) {
 		return
 	}
-	writeReminderResult(c, result)
+	writeReminderResultForViewer(c, result, "")
 }
 
 func (a *App) stopRoomWatchPrRoutine(c *gin.Context) {

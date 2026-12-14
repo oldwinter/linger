@@ -5123,9 +5123,7 @@ export interface components {
       label?: string;
       /** @description Optional Linear project name or identifier filter. */
       project?: string;
-      /** @description Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages. */
-      on_mine?: boolean;
-      /** @description Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules. */
+      /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
       webhook_id?: string;
     };
     /** @description Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset). */
@@ -5193,7 +5191,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
       tracking_item_id?: string;
@@ -5292,7 +5290,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. */
+      /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @enum {string} */
       last_fire_status?:
@@ -5348,7 +5346,7 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Omit to keep, set a precheck command, or null to clear. */
+      /** @description Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules. */
       precheck_command?: string | null;
       enabled?: boolean;
     };

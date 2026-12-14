@@ -39,6 +39,9 @@ export function values(
 ): readonly string[] {
   return args.options[name] ?? [];
 }
+export function hasBareFlag(args: CommandArguments, name: string): boolean {
+  return args.bareFlags?.has(name) ?? false;
+}
 /**
  * The one flag of `flags` that was given. More than one is a conflict;
  * none is missing unless `required` is false.
@@ -98,8 +101,9 @@ export function parseArguments(
   definitions: Readonly<Record<string, CommandOption>>,
 ): CommandArguments {
   const options: Record<string, string[]> = Object.create(null);
+  const bareFlags = new Set<string>();
   const positionals: string[] = [];
-  const ordered: { name: string; value: string }[] = [];
+  const ordered: { name: string; value: string; bare?: boolean }[] = [];
   let literal = false;
   let stdin = false;
   for (let index = 0; index < args.length; index++) {
@@ -129,7 +133,8 @@ export function parseArguments(
           ),
         ),
       ]);
-    if (options[name] && !definition.repeatable) throw repeatedFlag(name);
+    if ((options[name] || bareFlags.has(name)) && !definition.repeatable)
+      throw repeatedFlag(name);
     if (definition.boolean && separator >= 0)
       throw usageError(`${name} takes no value.`, [
         inputIssue(
@@ -138,6 +143,15 @@ export function parseArguments(
           `takes no value; got ${echo(token.slice(separator + 1))}.`,
         ),
       ]);
+    if (definition.optionalValue && !definition.boolean && separator < 0) {
+      const next = args[index + 1];
+      if (next === undefined || next.startsWith("-")) {
+        if (bareFlags.has(name)) throw repeatedFlag(name);
+        bareFlags.add(name);
+        ordered.push({ name, value: "", bare: true });
+        continue;
+      }
+    }
     const value = definition.boolean
       ? "true"
       : separator >= 0
@@ -174,7 +188,12 @@ export function parseArguments(
     (options[name] ??= []).push(value);
     ordered.push({ name, value });
   }
-  return { options, positionals, ordered };
+  return {
+    options,
+    positionals,
+    ordered,
+    ...(bareFlags.size > 0 ? { bareFlags } : {}),
+  };
 }
 
 /**

@@ -14,12 +14,13 @@ func lockMetaContextsAndActiveLocalRunTx(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID string,
-	runSessionID, messageID pgtype.Text,
+	routineRunID, runSessionID, messageID pgtype.Text,
 ) ([]store.LockAgentExecutionContextsForUpdateRow, store.GetRoutineRunActiveLocalRunRow, bool, error) {
 	contextKeys, err := queries.ListMetaContextKeysForRoutineCancel(ctx, store.ListMetaContextKeysForRoutineCancelParams{
 		TenantID:     tenantID,
 		RunSessionID: runSessionID,
 		MessageID:    messageID,
+		RoutineRunID: routineRunID,
 	})
 	if err != nil {
 		return nil, store.GetRoutineRunActiveLocalRunRow{}, false, err
@@ -35,6 +36,7 @@ func lockMetaContextsAndActiveLocalRunTx(
 		TenantID:     tenantID,
 		RunSessionID: runSessionID,
 		MessageID:    messageID,
+		RoutineRunID: routineRunID,
 	})
 	if errors.Is(localErr, pgx.ErrNoRows) {
 		return lockedContexts, store.GetRoutineRunActiveLocalRunRow{}, false, nil

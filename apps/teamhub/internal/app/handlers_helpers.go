@@ -101,9 +101,14 @@ func (a *App) getHelperOverview(c *gin.Context) {
 	if a.writeHelperError(c, "load Helper overview", err) {
 		return
 	}
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("tenantId"),
+	)
 	routines := make([]httpapi.Routine, 0, len(overview.Routines))
 	for _, r := range overview.Routines {
-		routines = append(routines, reminderModel(r))
+		routines = append(routines, reminderModelForViewer(r, viewerActorID))
 	}
 	c.JSON(http.StatusOK, httpapi.HelperOverview{
 		Agent:            overview.Agent,

@@ -1171,7 +1171,7 @@ func (q *Queries) ListAuthorizedRoomMessagesByIDs(ctx context.Context, arg ListA
 }
 
 const listEnabledRoutinesTargetingAgentForRestore = `-- name: ListEnabledRoutinesTargetingAgentForRestore :many
-SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail, reminder.work_item_id, reminder.reasoning_effort_override, reminder.missed_run_grace_minutes, reminder.runs_in_mode, reminder.results_to_mode, reminder.event_rules
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail, reminder.work_item_id, reminder.reasoning_effort_override, reminder.missed_run_grace_minutes, reminder.runs_in_mode, reminder.results_to_mode, reminder.event_rules, reminder.event_owner_actor_id
 FROM room_reminders reminder
 JOIN rooms room
   ON room.id = reminder.room_id
@@ -1246,6 +1246,7 @@ func (q *Queries) ListEnabledRoutinesTargetingAgentForRestore(ctx context.Contex
 			&i.RunsInMode,
 			&i.ResultsToMode,
 			&i.EventRules,
+			&i.EventOwnerActorID,
 		); err != nil {
 			return nil, err
 		}
@@ -1341,7 +1342,7 @@ func (q *Queries) ListHelperCandidateTargetsByPurpose(ctx context.Context, arg L
 }
 
 const listHelperDirectAndTemplateRoutines = `-- name: ListHelperDirectAndTemplateRoutines :many
-SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail, reminder.work_item_id, reminder.reasoning_effort_override, reminder.missed_run_grace_minutes, reminder.runs_in_mode, reminder.results_to_mode, reminder.event_rules
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail, reminder.work_item_id, reminder.reasoning_effort_override, reminder.missed_run_grace_minutes, reminder.runs_in_mode, reminder.results_to_mode, reminder.event_rules, reminder.event_owner_actor_id
 FROM room_reminders reminder
 JOIN rooms room
   ON room.id = reminder.room_id
@@ -1411,6 +1412,7 @@ func (q *Queries) ListHelperDirectAndTemplateRoutines(ctx context.Context, arg L
 			&i.RunsInMode,
 			&i.ResultsToMode,
 			&i.EventRules,
+			&i.EventOwnerActorID,
 		); err != nil {
 			return nil, err
 		}
@@ -1716,7 +1718,7 @@ WHERE tenant_id = $1::text
         AND deleted_at IS NULL
     )
   )
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id
 `
 
 type PauseAgentDirectAndTemplateRoutinesParams struct {
@@ -1773,6 +1775,7 @@ func (q *Queries) PauseAgentDirectAndTemplateRoutines(ctx context.Context, arg P
 			&i.RunsInMode,
 			&i.ResultsToMode,
 			&i.EventRules,
+			&i.EventOwnerActorID,
 		); err != nil {
 			return nil, err
 		}
@@ -1798,7 +1801,7 @@ WHERE tenant_id = $1::text
       AND direct_agent_actor_id = $2::text
       AND deleted_at IS NULL
   )
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id
 `
 
 type PauseAgentDirectRoomRoutinesParams struct {
@@ -1855,6 +1858,7 @@ func (q *Queries) PauseAgentDirectRoomRoutines(ctx context.Context, arg PauseAge
 			&i.RunsInMode,
 			&i.ResultsToMode,
 			&i.EventRules,
+			&i.EventOwnerActorID,
 		); err != nil {
 			return nil, err
 		}

@@ -42,6 +42,39 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 	accountID := lookupActorAccountID(t, env, "actor_acme_alice")
 	agentActor := "actor_acme_official"
 
+	// Seed an active GitHub external connection grant for Alice so authority checks pass (P1-01).
+	ghConnID := "extconn_fold_" + suffix
+	ghGrantID := "grant_fold_" + suffix
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO external_connections (id, account_id, provider, upstream_connection_id, remote_user_id, identity_label, status)
+		VALUES ($1, $2, 'github', $3, '9101', 'alice-fold', 'active')
+	`, ghConnID, accountID, "gh_fold_"+suffix); err != nil {
+		t.Fatalf("seed github external connection: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO external_connection_agent_grants (id, connection_id, tenant_id, agent_actor_id, represented_human_actor_id, status)
+		VALUES ($1, $2, $3, $4, 'actor_acme_alice', 'active')
+	`, ghGrantID, ghConnID, acmeTenant, agentActor); err != nil {
+		t.Fatalf("seed github connection grant: %v", err)
+	}
+	grant := &reminder.GrantReference{
+		ID:           ghGrantID,
+		Revision:     1,
+		ConnectionID: ghConnID,
+		AgentActorID: agentActor,
+		TenantID:     acmeTenant,
+	}
+	pr42FoldKey := reminder.DeriveEventFoldKey(reminder.EventListenerEvent{
+		Source:  "github",
+		Subject: "acme/linger#42",
+		Grant:   grant,
+	})
+	pr99FoldKey := reminder.DeriveEventFoldKey(reminder.EventListenerEvent{
+		Source:  "github",
+		Subject: "acme/linger#99",
+		Grant:   grant,
+	})
+
 	created, err := svc.Create(ctx, reminder.HumanCaller(accountID), roomID, "create-fold-"+suffix, requestHash("create-fold-"+suffix), reminder.CreateInput{
 		Name:           "PR Activity Listener " + suffix,
 		Instruction:    "Review incoming PR comments and pushes.",
@@ -78,6 +111,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 			res, trigErr := svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 				TenantID:     acmeTenant,
 				OwnerActorID: "actor_acme_alice",
+				EventID:      fmt.Sprintf("ev-pr42-%s-%d", suffix, idx),
+				Grant:        grant,
 				Source:       "github",
 				Event:        evKind,
 				Scope:        "acme/linger",
@@ -116,7 +151,7 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 
 	var dbRunCount int
 	var dbFolded int
-	if err := env.pool.QueryRow(ctx, `SELECT count(*), coalesce(max(folded_event_count), 0) FROM routine_runs WHERE routine_id=$1 AND fold_key='github:acme/linger#42' AND status='running'`, routineID).Scan(&dbRunCount, &dbFolded); err != nil {
+	if err := env.pool.QueryRow(ctx, `SELECT count(*), coalesce(max(folded_event_count), 0) FROM routine_runs WHERE routine_id=$1 AND fold_key=$2 AND status='running'`, routineID, pr42FoldKey).Scan(&dbRunCount, &dbFolded); err != nil {
 		t.Fatalf("query PR #42 routine_runs: %v", err)
 	}
 	if dbRunCount != 1 || dbFolded != 2 {
@@ -127,6 +162,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 	pr99Initial, err := svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 		TenantID:     acmeTenant,
 		OwnerActorID: "actor_acme_alice",
+		EventID:      "ev-pr99-init-" + suffix,
+		Grant:        grant,
 		Source:       "github",
 		Event:        "comment",
 		Scope:        "acme/linger",
@@ -148,6 +185,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 		res, trigErr := svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 			TenantID:     acmeTenant,
 			OwnerActorID: "actor_acme_alice",
+			EventID:      fmt.Sprintf("ev-pr99-f-%s-%d", suffix, i),
+			Grant:        grant,
 			Source:       "github",
 			Event:        "comment",
 			Scope:        "acme/linger",
@@ -163,6 +202,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 	capped, err := svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 		TenantID:     acmeTenant,
 		OwnerActorID: "actor_acme_alice",
+		EventID:      "ev-pr99-cap-" + suffix,
+		Grant:        grant,
 		Source:       "github",
 		Event:        "comment",
 		Scope:        "acme/linger",
@@ -171,8 +212,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 		ActorHandle:  "bob",
 		Summary:      "PR #99 follow-up #21 (exceeds cap)",
 	})
-	if err != nil || len(capped) != 1 || !capped[0].FoldCapReached || capped[0].Folded {
-		t.Fatalf("21st follow-up should trigger fold cap, got res=%+v err=%v", capped, err)
+	if err != nil || len(capped) != 1 || !capped[0].FoldCapReached || capped[0].Folded || !capped[0].Skipped {
+		t.Fatalf("21st follow-up should trigger fold cap + Skipped=true, got res=%+v err=%v", capped, err)
 	}
 	var skippedCount int
 	var cappedFolded int
@@ -182,7 +223,7 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 	if cappedFolded != reminder.MaxFoldedEventsPerRun {
 		t.Fatalf("PR #99 folded_event_count = %d, want %d", cappedFolded, reminder.MaxFoldedEventsPerRun)
 	}
-	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM routine_runs WHERE routine_id=$1 AND fold_key='github:acme/linger#99' AND status='skipped_overlap'`, routineID).Scan(&skippedCount); err != nil {
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM routine_runs WHERE routine_id=$1 AND fold_key=$2 AND status='skipped_overlap'`, routineID, pr99FoldKey).Scan(&skippedCount); err != nil {
 		t.Fatalf("query skipped_overlap count: %v", err)
 	}
 	if skippedCount != 1 {
@@ -223,6 +264,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 		_, raceTrigErr = svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 			TenantID:     acmeTenant,
 			OwnerActorID: "actor_acme_alice",
+			EventID:      "ev-pr42-race-" + suffix,
+			Grant:        grant,
 			Source:       "github",
 			Event:        "comment",
 			Scope:        "acme/linger",
@@ -244,6 +287,8 @@ func TestEventListenerInFlightFoldingConcurrencyAndCancelRace(t *testing.T) {
 	afterCancel, err := svc.TriggerEventListeners(ctx, reminder.EventListenerEvent{
 		TenantID:     acmeTenant,
 		OwnerActorID: "actor_acme_alice",
+		EventID:      "ev-pr42-after-" + suffix,
+		Grant:        grant,
 		Source:       "github",
 		Event:        "comment",
 		Scope:        "acme/linger",

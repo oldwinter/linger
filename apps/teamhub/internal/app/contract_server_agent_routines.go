@@ -25,6 +25,10 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !reminder.IsCanonicalScheduleKind(string(request.Schedule.Kind)) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine schedule kind is invalid")
+		return
+	}
 	action := "create_routine"
 	if request.Schedule.Kind == teamhubagentapi.EventListener {
 		action = "manage_event_listener_routine"
@@ -706,6 +710,10 @@ func (a *App) updateAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if request.Schedule != nil && !reminder.IsCanonicalScheduleKind(string(request.Schedule.Kind)) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine schedule kind is invalid")
+		return
+	}
 	action := "update_routine"
 	if request.Schedule != nil && request.Schedule.Kind == teamhubagentapi.EventListener {
 		action = "manage_event_listener_routine"
@@ -1083,7 +1091,7 @@ func (a *App) resolveAgentEventRuleWebhooks(
 
 func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	var encodeWebhook func(realID string) string
-	if authority.Principal != nil && authority.UserArtifactOwnerActorID != "" {
+	if authority.Principal != nil && canViewEventRuleWebhookID(value, authority.UserArtifactOwnerActorID) {
 		whAuth := webhook.Authority{
 			TenantID:         authority.TenantID,
 			OwnerActorID:     authority.UserArtifactOwnerActorID,
@@ -1294,9 +1302,6 @@ func agentEventRulesFromAPI(items []teamhubagentapi.RoutineEventRule) []reminder
 		if item.Project != nil {
 			rule.Project = *item.Project
 		}
-		if item.OnMine != nil {
-			rule.OnMine = *item.OnMine
-		}
 		if item.WebhookId != nil {
 			rule.WebhookID = *item.WebhookId
 		}
@@ -1313,36 +1318,32 @@ func agentEventRulesToAPI(items []reminder.EventRule, encodeWebhook func(realID 
 			Event:  item.Event,
 		}
 		if len(item.In) > 0 {
-			in := append([]string(nil), item.In...)
+			in := redactEventRuleStringSlice(item.In, item.WebhookID)
 			model.In = &in
 		}
 		if item.Subject != "" {
-			s := item.Subject
+			s := reminder.RedactEventRuleText(item.Subject, item.WebhookID)
 			model.Subject = &s
 		}
 		if item.Contains != "" {
-			c := item.Contains
+			c := reminder.RedactEventRuleText(item.Contains, item.WebhookID)
 			model.Contains = &c
 		}
 		if len(item.From) > 0 {
-			from := append([]string(nil), item.From...)
+			from := redactEventRuleStringSlice(item.From, item.WebhookID)
 			model.From = &from
 		}
 		if len(item.Except) > 0 {
-			except := append([]string(nil), item.Except...)
+			except := redactEventRuleStringSlice(item.Except, item.WebhookID)
 			model.Except = &except
 		}
 		if item.Label != "" {
-			l := item.Label
+			l := reminder.RedactEventRuleText(item.Label, item.WebhookID)
 			model.Label = &l
 		}
 		if item.Project != "" {
-			p := item.Project
+			p := reminder.RedactEventRuleText(item.Project, item.WebhookID)
 			model.Project = &p
-		}
-		if item.OnMine {
-			v := true
-			model.OnMine = &v
 		}
 		if item.WebhookID != "" {
 			var exposed string

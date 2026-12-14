@@ -213,8 +213,12 @@ func ResolveGitHubCanonicalEventKinds(event Event) []string {
 	rawKind := strings.ToLower(strings.TrimSpace(event.Kind))
 	add(rawKind)
 
-	if watchKind, _, _ := resolveWatchPRKindAndState(event); watchKind != "" {
+	watchKind, _, hasConflict := resolveWatchPRKindAndState(event)
+	if watchKind != "" {
 		add(watchKind)
+	}
+	if hasConflict {
+		add("pr_conflicted")
 	}
 
 	var action, conclusion, deployState string

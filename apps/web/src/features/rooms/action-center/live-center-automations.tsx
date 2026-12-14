@@ -412,7 +412,7 @@ function LiveCenterAutomationsSectionConnected({
                 })()
               : "";
             const isWait = cadenceKind === "once_wait";
-            const isPrWatch = Boolean(routine.watch_pr);
+            const isPrWatch = !isEventListener && Boolean(routine.watch_pr);
             const listenerApp = listener
               ? connectedAppDisplayName(routine.listener?.app)
               : "";

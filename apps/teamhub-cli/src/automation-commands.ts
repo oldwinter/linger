@@ -7,6 +7,7 @@ import type {
 } from "./command-definition.js";
 import {
   assertPositionals,
+  hasBareFlag,
   jsonSource,
   markdownBodySource,
   option,
@@ -958,7 +959,7 @@ export function createAutomationCommandDefinitions(
                   "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
                 ),
                 "--on": flag(
-                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
+                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR).',
                   true,
                 ),
                 "--daily": flag("Daily local time as HH:MM."),
@@ -1046,98 +1047,118 @@ export function createAutomationCommandDefinitions(
             args,
             action === "create" || action === "list" ? 0 : 1,
           );
+          if (action === "create") {
+            const resolvedSchedule = await schedule(args, reader);
+            const precheckCommand = option(args, "--precheck");
+            if (
+              resolvedSchedule &&
+              typeof resolvedSchedule === "object" &&
+              (resolvedSchedule as { kind?: unknown }).kind ===
+                "event_listener" &&
+              precheckCommand !== undefined
+            ) {
+              const scheduleFlag =
+                option(args, "--schedule") !== undefined
+                  ? "--schedule"
+                  : option(args, "--schedule-file") !== undefined
+                    ? "--schedule-file"
+                    : "--on";
+              throw conflictingFlags([scheduleFlag, "--precheck"]);
+            }
+            const input: Json = {
+              name: requiredOption(args, "--name"),
+              instruction: await markdownBodySource(args, reader),
+              schedule: resolvedSchedule,
+              ...optional(
+                "mention_actor_id",
+                option(args, "--mention-actor-id"),
+              ),
+              ...optional("target_agent_id", option(args, "--target-agent-id")),
+              ...optional("work_item_id", option(args, "--work-item")),
+              ...optional("model_override", option(args, "--model")),
+              ...optional(
+                "reasoning_effort_override",
+                parseEnumFlag(
+                  option(args, "--effort"),
+                  "--effort",
+                  REASONING_EFFORT_VALUES,
+                ),
+              ),
+              ...optional(
+                "missed_run_grace_minutes",
+                integer(
+                  option(args, "--missed-run-grace"),
+                  "--missed-run-grace",
+                  1,
+                  10_080,
+                ),
+              ),
+              ...optional(
+                "runs_in_mode",
+                parseEnumFlag(
+                  option(args, "--runs-in"),
+                  "--runs-in",
+                  RUNS_IN_MODE_VALUES,
+                ),
+              ),
+              ...optional(
+                "results_to_mode",
+                parseEnumFlag(
+                  option(args, "--results-to"),
+                  "--results-to",
+                  RESULTS_TO_MODE_VALUES,
+                ),
+              ),
+              ...optional("precheck_command", precheckCommand),
+              ...optional("tracking_item_id", option(args, "--tracking-item")),
+              ...optional("tracking_purpose", option(args, "--purpose")),
+            };
+            if (
+              !(input.name as string).trim() ||
+              !(input.instruction as string).trim()
+            )
+              throw invalidInput(
+                `${noun} name and instruction must not be blank.`,
+                [
+                  ...(!(input.name as string).trim()
+                    ? [
+                        inputIssue(
+                          "--name",
+                          "out_of_range",
+                          "must not be blank.",
+                        ),
+                      ]
+                    : []),
+                  ...(!(input.instruction as string).trim()
+                    ? [
+                        inputIssue(
+                          "--content",
+                          "out_of_range",
+                          "must not be blank.",
+                        ),
+                      ]
+                    : []),
+                ],
+              );
+            return {
+              input: await validate("create_routine", input),
+            };
+          }
           const input: Json =
-            action === "create"
+            action === "list"
               ? {
-                  name: requiredOption(args, "--name"),
-                  instruction: await markdownBodySource(args, reader),
-                  schedule: await schedule(args, reader),
-                  ...optional(
-                    "mention_actor_id",
-                    option(args, "--mention-actor-id"),
-                  ),
                   ...optional(
                     "target_agent_id",
                     option(args, "--target-agent-id"),
                   ),
-                  ...optional("work_item_id", option(args, "--work-item")),
-                  ...optional("model_override", option(args, "--model")),
-                  ...optional(
-                    "reasoning_effort_override",
-                    parseEnumFlag(
-                      option(args, "--effort"),
-                      "--effort",
-                      REASONING_EFFORT_VALUES,
-                    ),
-                  ),
-                  ...optional(
-                    "missed_run_grace_minutes",
-                    integer(
-                      option(args, "--missed-run-grace"),
-                      "--missed-run-grace",
-                      1,
-                      10_080,
-                    ),
-                  ),
-                  ...optional(
-                    "runs_in_mode",
-                    parseEnumFlag(
-                      option(args, "--runs-in"),
-                      "--runs-in",
-                      RUNS_IN_MODE_VALUES,
-                    ),
-                  ),
-                  ...optional(
-                    "results_to_mode",
-                    parseEnumFlag(
-                      option(args, "--results-to"),
-                      "--results-to",
-                      RESULTS_TO_MODE_VALUES,
-                    ),
-                  ),
-                  ...optional("precheck_command", option(args, "--precheck")),
-                  ...optional(
-                    "tracking_item_id",
-                    option(args, "--tracking-item"),
-                  ),
-                  ...optional("tracking_purpose", option(args, "--purpose")),
                 }
-              : action === "list"
-                ? {
-                    ...optional(
-                      "target_agent_id",
-                      option(args, "--target-agent-id"),
-                    ),
-                  }
-                : {
-                    routine_id: args.positionals[0],
-                    ...optional(
-                      "target_agent_id",
-                      option(args, "--target-agent-id"),
-                    ),
-                  };
-          if (
-            action === "create" &&
-            (!(input.name as string).trim() ||
-              !(input.instruction as string).trim())
-          )
-            throw invalidInput(
-              `${noun} name and instruction must not be blank.`,
-              [
-                ...(!(input.name as string).trim()
-                  ? [inputIssue("--name", "out_of_range", "must not be blank.")]
-                  : []),
-                ...(!(input.instruction as string).trim()
-                  ? [
-                      inputIssue(
-                        "--content",
-                        "out_of_range",
-                        "must not be blank.",
-                      ),
-                    ]
-                  : []),
-              ],
-            );
+              : {
+                  routine_id: args.positionals[0],
+                  ...optional(
+                    "target_agent_id",
+                    option(args, "--target-agent-id"),
+                  ),
+                };
           return {
             input: await validate(
               `${action}_routine${action === "list" ? "s" : ""}`,
@@ -1179,10 +1200,12 @@ export function createAutomationCommandDefinitions(
           "schedule",
           "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
         ),
-        "--on": flag(
-          'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
-          true,
-        ),
+        "--on": {
+          description:
+            'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR). Bare --on without a rule is a deprecated alias for --enable.',
+          repeatable: true,
+          optionalValue: true,
+        },
         "--daily": flag("Daily local time as HH:MM."),
         "--weekly": flag("Weekly local time as HH:MM."),
         "--weekday": flag("Selected weekday; repeat unique days.", true),
@@ -1285,16 +1308,31 @@ export function createAutomationCommandDefinitions(
               ),
             ],
           );
+        const bareOn = hasBareFlag(args, "--on");
+        const onRuleValues = values(args, "--on");
+        if (bareOn && onRuleValues.length > 0)
+          throw invalidInput(
+            "Cannot combine bare --on (deprecated alias for --enable) with --on <rule>.",
+            [
+              inputIssue(
+                "--on",
+                "conflict",
+                "use --enable to enable the automation and --on <rule> for event listener rules.",
+              ),
+            ],
+          );
         const enableFlag = option(args, "--enable") !== undefined,
           off = option(args, "--off") !== undefined;
-        if (enableFlag && off)
+        if (bareOn && enableFlag) throw conflictingFlags(["--on", "--enable"]);
+        if ((enableFlag || bareOn) && off)
           throw invalidInput("Choose --enable or --off, not both.", [
             inputIssue(
-              "--enable",
+              bareOn ? "--on" : "--enable",
               "conflict",
-              "give only one of --enable, --off.",
+              "give only one of --enable (or deprecated bare --on), --off.",
             ),
           ]);
+        const effectiveEnable = enableFlag || bareOn;
         const model = option(args, "--model"),
           clearModel = option(args, "--no-model") !== undefined;
         if (model !== undefined && clearModel)
@@ -1337,13 +1375,28 @@ export function createAutomationCommandDefinitions(
           clearPrecheck = option(args, "--no-precheck") !== undefined;
         if (precheck !== undefined && clearPrecheck)
           throw conflictingFlags(["--precheck", "--no-precheck"]);
+        const nextSchedule = await schedulePatch(args, reader);
+        if (
+          nextSchedule &&
+          typeof nextSchedule === "object" &&
+          (nextSchedule as { kind?: unknown }).kind === "event_listener" &&
+          precheck !== undefined
+        ) {
+          const scheduleFlag =
+            option(args, "--schedule") !== undefined
+              ? "--schedule"
+              : option(args, "--schedule-file") !== undefined
+                ? "--schedule-file"
+                : "--on";
+          throw conflictingFlags([scheduleFlag, "--precheck"]);
+        }
         const patch: Json = {
           ...optional("name", option(args, "--name")),
           ...optional(
             "instruction",
             await markdownBodySource(args, reader, false),
           ),
-          ...optional("schedule", await schedulePatch(args, reader)),
+          ...optional("schedule", nextSchedule),
           ...(clearMention
             ? { mention_actor_id: null }
             : optional("mention_actor_id", mention)),
@@ -1364,7 +1417,10 @@ export function createAutomationCommandDefinitions(
           ...(clearPrecheck
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),
-          ...optional("enabled", enableFlag !== off ? enableFlag : undefined),
+          ...optional(
+            "enabled",
+            effectiveEnable !== off ? effectiveEnable : undefined,
+          ),
         };
         if (Object.keys(patch).length === 0)
           throw invalidInput(
@@ -1390,7 +1446,16 @@ export function createAutomationCommandDefinitions(
           ),
           ...optional("target_agent_id", option(args, "--target-agent-id")),
         };
-        return { input: await validate("update_routine", input) };
+        return {
+          input: await validate("update_routine", input),
+          ...(bareOn
+            ? {
+                warnings: [
+                  `Bare --on on "${group} update" is deprecated; use --enable instead.`,
+                ],
+              }
+            : {}),
+        };
       },
       {
         defaultTarget: "room-or-task",

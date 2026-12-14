@@ -2850,6 +2850,7 @@ type RoomReminder struct {
 	RunsInMode              string             `json:"runs_in_mode"`
 	ResultsToMode           string             `json:"results_to_mode"`
 	EventRules              []byte             `json:"event_rules"`
+	EventOwnerActorID       pgtype.Text        `json:"event_owner_actor_id"`
 }
 
 type RoomRoutineListener struct {
@@ -2881,6 +2882,16 @@ type RoutineEventDelivery struct {
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
 
+type RoutineEventListenerReceipt struct {
+	TenantID      string             `json:"tenant_id"`
+	RoutineID     string             `json:"routine_id"`
+	SourceScope   string             `json:"source_scope"`
+	StableEventID string             `json:"stable_event_id"`
+	RoutineRunID  pgtype.Text        `json:"routine_run_id"`
+	Folded        bool               `json:"folded"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
 type RoutineRun struct {
 	ID                      string             `json:"id"`
 	TenantID                string             `json:"tenant_id"`
@@ -2900,6 +2911,14 @@ type RoutineRun struct {
 	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 	FoldedEventCount        int32              `json:"folded_event_count"`
 	FoldKey                 pgtype.Text        `json:"fold_key"`
+}
+
+type RoutineRunMessage struct {
+	RoutineRunID string             `json:"routine_run_id"`
+	TenantID     string             `json:"tenant_id"`
+	MessageID    string             `json:"message_id"`
+	FoldKey      pgtype.Text        `json:"fold_key"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
 type RuntimeLocalComputer struct {

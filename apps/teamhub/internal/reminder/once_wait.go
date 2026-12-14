@@ -394,7 +394,9 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		return OnceWaitTriggerResult{}, false, err
 	}
 	extra := formatOnceWaitEventContext(event, now)
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, finished, true, extra, true, event.WebhookEndpointID, runRecord.ID)
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, finished, true, extra, true, deliveryAuthority{
+		WebhookEndpointID: event.WebhookEndpointID,
+	}, runRecord.ID)
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, err
 	}

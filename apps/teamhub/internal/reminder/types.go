@@ -234,6 +234,7 @@ type Reminder struct {
 	TenantID                string        `json:"-"`
 	RoomID                  string        `json:"room_id"`
 	CreatedByActorID        string        `json:"created_by_actor_id"`
+	EventOwnerActorID       string        `json:"event_owner_actor_id,omitempty"`
 	Name                    string        `json:"name"`
 	Instruction             string        `json:"instruction"`
 	MentionActorID          *string       `json:"mention_actor_id,omitempty"`

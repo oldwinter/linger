@@ -250,7 +250,7 @@ export function RoutineListRow({
   const eventRules = isEventListener ? routineEventRules(routine.cadence) : [];
   const isOnce = scheduled && routine.cadence.kind === "once";
   const isListener = isListenerRoutine(routine);
-  const watchPr = routine.watch_pr;
+  const watchPr = isEventListener ? undefined : routine.watch_pr;
 
   const scheduleSummary = scheduled
     ? cadenceLabel(routine.cadence, t)

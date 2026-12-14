@@ -269,6 +269,9 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		event.ExternalID = channelID + ":" + threadOrMsg
 		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
 		event.Actor = slackActorFromSender(listened.Sender)
+		if event.Actor != nil && listened.IsSelfActor {
+			event.Actor.IsSelf = true
+		}
 		event.Slack = &SlackRef{
 			Channel:   strings.TrimSpace(listened.Channel),
 			ChannelID: channelID,

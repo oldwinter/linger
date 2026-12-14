@@ -2185,7 +2185,16 @@ SET run_session_id = sqlc.arg(run_session_id)::text,
     updated_at = clock_timestamp()
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND status = 'running'
-  AND message_id = ANY(sqlc.arg(message_ids)::text[])
+  AND (
+    message_id = ANY(sqlc.arg(message_ids)::text[])
+    OR EXISTS (
+      SELECT 1
+      FROM routine_run_messages rrm
+      WHERE rrm.routine_run_id = routine_runs.id
+        AND rrm.tenant_id = routine_runs.tenant_id
+        AND rrm.message_id = ANY(sqlc.arg(message_ids)::text[])
+    )
+  )
   AND (run_session_id IS NULL OR run_session_id = sqlc.arg(run_session_id)::text);
 
 -- name: CompleteRoutineRunsForLocalRun :exec
@@ -2201,7 +2210,16 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
     run_session_id = sqlc.arg(run_session_id)::text
     OR (
       cardinality(sqlc.arg(message_ids)::text[]) > 0
-      AND message_id = ANY(sqlc.arg(message_ids)::text[])
+      AND (
+        message_id = ANY(sqlc.arg(message_ids)::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM routine_run_messages rrm
+          WHERE rrm.routine_run_id = routine_runs.id
+            AND rrm.tenant_id = routine_runs.tenant_id
+            AND rrm.message_id = ANY(sqlc.arg(message_ids)::text[])
+        )
+      )
     )
   );
 

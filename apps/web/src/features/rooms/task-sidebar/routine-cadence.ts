@@ -226,7 +226,7 @@ export function isInspectableRoutine(
 }
 
 const SENSITIVE_RULE_VALUE_RE =
-  /\bwh_[A-Za-z0-9_-]{8,}\b|(?:sk-|ghp_|gho_|ghu_|github_pat_|xox[baprs]-|lin_api_|Bearer\s)/iu;
+  /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}/iu;
 
 function formatSafeRuleValue(raw: string, maxLen = 48): string {
   const trimmed = raw.trim();
@@ -260,9 +260,6 @@ export function formatEventRuleChip(rule: TeamHubRoutineEventRule): string {
   }
   if (Array.isArray(rule.except) && rule.except.length > 0) {
     parts.push(`except=${formatSafeRuleValue(rule.except.join(","))}`);
-  }
-  if (rule.on_mine) {
-    parts.push("on=mine");
   }
   if (typeof rule.contains === "string" && rule.contains.trim()) {
     parts.push("contains=•••");
@@ -755,16 +752,17 @@ export function draftFromRoutine(
     routine.cadence.weekdays.length > 0
       ? routine.cadence.weekdays
       : (["monday"] as (typeof WEEKDAYS)[number][]);
-  const isWatchPr = Boolean(routine.watch_pr);
-  const mode: AutomationEditorMode = isWatchPr
-    ? "watch_pr"
-    : kind === "event_listener"
+  const isWatchPr = kind === "once_wait" && Boolean(routine.watch_pr);
+  const mode: AutomationEditorMode =
+    kind === "event_listener"
       ? "event_listener"
-      : kind === "once"
-        ? "once"
-        : kind === "once_wait"
-          ? "once_wait"
-          : "recurring";
+      : isWatchPr
+        ? "watch_pr"
+        : kind === "once"
+          ? "once"
+          : kind === "once_wait"
+            ? "once_wait"
+            : "recurring";
   const eventRules = routineEventRules(routine.cadence).map((rule) => ({
     ...rule,
     ...(Array.isArray(rule.in) ? { in: [...rule.in] } : {}),
@@ -791,7 +789,7 @@ export function draftFromRoutine(
       ? routine.cadence.run_at.trim()
       : undefined;
   const runAt = sourceRunAtIso ? localDateTime(sourceRunAtIso) : "";
-  const rawMaxAttempts = routine.watch_pr?.max_attempts;
+  const rawMaxAttempts = isWatchPr ? routine.watch_pr?.max_attempts : undefined;
   const watchPrMaxAttempts: 1 | 2 | 3 =
     rawMaxAttempts === 1 || rawMaxAttempts === 3 ? rawMaxAttempts : 2;
   const rawRunsInMode =
@@ -831,7 +829,7 @@ export function draftFromRoutine(
     waitEventKindsText: otherKinds.join(", "),
     waitWorkflowConclusion: conclusion,
     waitDeadlinePreset: runAt ? "custom" : "default",
-    watchPr: routine.watch_pr?.pr_subject ?? "",
+    watchPr: isWatchPr ? (routine.watch_pr?.pr_subject ?? "") : "",
     watchPrDurationPreset: runAt ? "custom" : "2h",
     watchPrMaxAttempts,
     eventRules,
@@ -839,9 +837,11 @@ export function draftFromRoutine(
       typeof routine.model_override === "string" ? routine.model_override : "",
     reasoningEffortOverride: routine.reasoning_effort_override ?? "",
     precheckCommand:
-      typeof routine.precheck_command === "string"
-        ? routine.precheck_command
-        : "",
+      kind === "event_listener"
+        ? ""
+        : typeof routine.precheck_command === "string"
+          ? routine.precheck_command
+          : "",
     missedRunGraceMinutes:
       typeof routine.missed_run_grace_minutes === "number"
         ? String(routine.missed_run_grace_minutes)
@@ -851,7 +851,9 @@ export function draftFromRoutine(
     workItemId:
       typeof routine.work_item_id === "string"
         ? routine.work_item_id
-        : (routine.watch_pr?.work_item_id ?? ""),
+        : isWatchPr
+          ? (routine.watch_pr?.work_item_id ?? "")
+          : "",
   };
 }
 

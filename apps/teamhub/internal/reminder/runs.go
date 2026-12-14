@@ -643,7 +643,15 @@ func (s *Service) cancelRunPhase1Tx(
 	// order with FOR NO KEY UPDATE (compatible with deferred FK FOR KEY SHARE
 	// checks from concurrent Room message sends) BEFORE locking agent_local_runs
 	// or routine_runs.
-	lockedContexts, localRun, hasLocalRun, err := lockMetaContextsAndActiveLocalRunTx(ctx, queries, authority.TenantID, run.RunSessionID, run.MessageID)
+	lockedContexts, localRun, hasLocalRun, err := lockMetaContextsAndActiveLocalRunTx(
+		ctx, queries, authority.TenantID,
+		pgtype.Text{String: run.ID, Valid: true},
+		run.RunSessionID, run.MessageID,
+	)
+	if err != nil {
+		return cancelRunPhase1Outcome{}, err
+	}
+	allMessageIDs, err := collectRoutineRunMessageIDsTx(ctx, queries, authority.TenantID, run)
 	if err != nil {
 		return cancelRunPhase1Outcome{}, err
 	}
@@ -651,8 +659,8 @@ func (s *Service) cancelRunPhase1Tx(
 	// 3. No LocalRun materialized yet (e.g. direct message not yet ingested, or bare run).
 	if !hasLocalRun {
 		summary := "canceled by operator"
-		if run.MessageID.Valid && strings.TrimSpace(run.MessageID.String) != "" {
-			if err := withdrawPreLocalRunRoutineMessageTx(ctx, queries, authority.TenantID, run.MessageID.String, lockedContexts); err != nil {
+		if len(allMessageIDs) > 0 {
+			if err := withdrawPreLocalRunRoutineMessagesTx(ctx, queries, authority.TenantID, allMessageIDs, lockedContexts); err != nil {
 				return cancelRunPhase1Outcome{}, err
 			}
 			summary = "canceled before agent run started"
@@ -688,7 +696,7 @@ func (s *Service) cancelRunPhase1Tx(
 		return cancelRunPhase1Outcome{done: true, result: res}, settleErr
 
 	case "queued":
-		if err := cancelQueuedLocalRunForRoutineTx(ctx, queries, authority.TenantID, run, localRun); err != nil {
+		if err := cancelQueuedLocalRunForRoutineTx(ctx, queries, authority.TenantID, allMessageIDs, lockedContexts, localRun); err != nil {
 			return cancelRunPhase1Outcome{}, err
 		}
 		res, settleErr := s.commitRoutineRunCanceledTx(ctx, tx, queries, authority, current.ID, current.Revision, run.ID, lockedLocal.RunID, "canceled", "canceled while queued", now, replayKey, requestHash, false)
@@ -800,6 +808,56 @@ func (s *Service) cancelRunPhase1Tx(
 	}
 }
 
+func collectRoutineRunMessageIDsTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	run store.RoutineRun,
+) ([]string, error) {
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if run.MessageID.Valid {
+		add(run.MessageID.String)
+	}
+	extra, err := queries.ListRoutineRunMessageIDs(ctx, store.ListRoutineRunMessageIDsParams{
+		RoutineRunID: run.ID,
+		TenantID:     tenantID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range extra {
+		add(id)
+	}
+	return out, nil
+}
+
+func withdrawPreLocalRunRoutineMessagesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	messageIDs []string,
+	lockedContexts []store.LockAgentExecutionContextsForUpdateRow,
+) error {
+	for _, messageID := range messageIDs {
+		if err := withdrawPreLocalRunRoutineMessageTx(ctx, queries, tenantID, messageID, lockedContexts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func withdrawPreLocalRunRoutineMessageTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -880,7 +938,8 @@ func cancelQueuedLocalRunForRoutineTx(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID string,
-	run store.RoutineRun,
+	messageIDs []string,
+	lockedContexts []store.LockAgentExecutionContextsForUpdateRow,
 	localRun store.GetRoutineRunActiveLocalRunRow,
 ) error {
 	queuedTerminal := []byte(`{"type":"canceled","reason":"routine_run_canceled"}`)
@@ -888,47 +947,107 @@ func cancelQueuedLocalRunForRoutineTx(
 		withdrawnInputs int64
 		terminatedRuns  int64
 	)
-	if run.MessageID.Valid && strings.TrimSpace(run.MessageID.String) != "" {
-		messageID := strings.TrimSpace(run.MessageID.String)
-		inputs, err := queries.ListRoutineMessageInputsInContext(ctx, store.ListRoutineMessageInputsInContextParams{
-			ContextKey: localRun.ContextKey,
-			MessageID:  messageID,
+	bumpedContexts := make(map[string]struct{}, len(lockedContexts)+1)
+	if len(messageIDs) > 0 {
+		// Collect every context we need to inspect (always including localRun.ContextKey).
+		ctxKeys := make([]string, 0, len(lockedContexts)+1)
+		seenCtx := make(map[string]struct{}, len(lockedContexts)+1)
+		for _, c := range lockedContexts {
+			if _, ok := seenCtx[c.ContextKey]; !ok {
+				seenCtx[c.ContextKey] = struct{}{}
+				ctxKeys = append(ctxKeys, c.ContextKey)
+			}
+		}
+		if _, ok := seenCtx[localRun.ContextKey]; !ok {
+			ctxKeys = append(ctxKeys, localRun.ContextKey)
+		}
+
+		// Also find any sibling queued local runs linked to folded messages of this
+		// routine run so cancellation atomically cancels every queued local run.
+		linkedRuns, err := queries.ListLocalRunsForRoutineMessages(ctx, store.ListLocalRunsForRoutineMessagesParams{
+			TenantID:   tenantID,
+			MessageIds: messageIDs,
 		})
 		if err != nil {
 			return err
 		}
-		for _, inp := range inputs {
-			if inp.InputStatus == "steering" || inp.LinkedRunStatus == "running" {
-				return fmt.Errorf("%w: routine run already transitioned to running", ErrConflict)
-			}
-			if inp.InputStatus == "handled" && (inp.LinkedRunID == "" || inp.LinkedRunStatus == "queued") {
-				changed, err := cancelHandledRoutineInputTx(ctx, queries, localRun.ContextKey, inp.InputID)
+		for _, msgID := range messageIDs {
+			for _, ctxKey := range ctxKeys {
+				inputs, err := queries.ListRoutineMessageInputsInContext(ctx, store.ListRoutineMessageInputsInContextParams{
+					ContextKey: ctxKey,
+					MessageID:  msgID,
+				})
 				if err != nil {
 					return err
 				}
-				withdrawnInputs += changed
+				for _, inp := range inputs {
+					if inp.InputStatus == "steering" || inp.LinkedRunStatus == "running" {
+						return fmt.Errorf("%w: routine run already transitioned to running", ErrConflict)
+					}
+					if inp.InputStatus == "handled" && (inp.LinkedRunID == "" || inp.LinkedRunStatus == "queued") {
+						changed, err := cancelHandledRoutineInputTx(ctx, queries, ctxKey, inp.InputID)
+						if err != nil {
+							return err
+						}
+						if changed > 0 {
+							withdrawnInputs += changed
+							bumpedContexts[ctxKey] = struct{}{}
+						}
+					}
+				}
+			}
+			if _, err := queries.CancelRoutineMessageForRoomAgents(ctx, store.CancelRoutineMessageForRoomAgentsParams{
+				MessageID: msgID,
+				TenantID:  tenantID,
+			}); err != nil {
+				return err
 			}
 		}
-		if _, err := queries.CancelRoutineMessageForRoomAgents(ctx, store.CancelRoutineMessageForRoomAgentsParams{
-			MessageID: messageID,
-			TenantID:  tenantID,
-		}); err != nil {
-			return err
+
+		candidateRuns := make([]struct{ runID, contextKey string }, 0, len(linkedRuns)+1)
+		seenRun := make(map[string]struct{}, len(linkedRuns)+1)
+		addCandidate := func(runID, contextKey string) {
+			if _, ok := seenRun[runID]; ok {
+				return
+			}
+			seenRun[runID] = struct{}{}
+			candidateRuns = append(candidateRuns, struct{ runID, contextKey string }{runID: runID, contextKey: contextKey})
 		}
-		remaining, err := queries.CountAgentLocalRunInputs(ctx, localRun.RunID)
-		if err != nil {
-			return err
+		addCandidate(localRun.RunID, localRun.ContextKey)
+		for _, lr := range linkedRuns {
+			if lr.Status == "queued" {
+				addCandidate(lr.RunID, lr.ContextKey)
+			}
 		}
-		if remaining == 0 {
-			rows, err := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
-				Terminal:   queuedTerminal,
-				RunID:      localRun.RunID,
-				ContextKey: localRun.ContextKey,
-			})
+		for _, cand := range candidateRuns {
+			if cand.runID != localRun.RunID {
+				lockedSibling, foundSibling, lockErr := lockRoutineLocalRunTx(ctx, queries, store.GetRoutineRunActiveLocalRunRow{
+					RunID:      cand.runID,
+					ContextKey: cand.contextKey,
+				})
+				if lockErr != nil {
+					return lockErr
+				}
+				if !foundSibling || lockedSibling.Status != "queued" {
+					continue
+				}
+			}
+			remaining, err := queries.CountAgentLocalRunInputs(ctx, cand.runID)
 			if err != nil {
 				return err
 			}
-			terminatedRuns += rows
+			if remaining == 0 {
+				rows, err := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
+					Terminal:   queuedTerminal,
+					RunID:      cand.runID,
+					ContextKey: cand.contextKey,
+				})
+				if err != nil {
+					return err
+				}
+				terminatedRuns += rows
+				bumpedContexts[cand.contextKey] = struct{}{}
+			}
 		}
 	} else {
 		rows, err := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
@@ -943,6 +1062,7 @@ func cancelQueuedLocalRunForRoutineTx(
 			return fmt.Errorf("%w: queued local run was no longer cancelable", ErrConflict)
 		}
 		terminatedRuns = rows
+		bumpedContexts[localRun.ContextKey] = struct{}{}
 		if _, err := queries.CancelRoutineQueuedRunInputs(ctx, store.CancelRoutineQueuedRunInputsParams{
 			ContextKey: localRun.ContextKey,
 			RunID:      localRun.RunID,
@@ -953,8 +1073,13 @@ func cancelQueuedLocalRunForRoutineTx(
 	if withdrawnInputs == 0 && terminatedRuns == 0 {
 		return fmt.Errorf("%w: queued routine input could not be withdrawn", ErrConflict)
 	}
-	if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, localRun.ContextKey); err != nil {
-		return err
+	if _, ok := bumpedContexts[localRun.ContextKey]; !ok {
+		bumpedContexts[localRun.ContextKey] = struct{}{}
+	}
+	for ctxKey := range bumpedContexts {
+		if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, ctxKey); err != nil {
+			return err
+		}
 	}
 	return nil
 }

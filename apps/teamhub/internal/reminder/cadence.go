@@ -294,6 +294,23 @@ func hasExtraCadenceFields(cadence Cadence) bool {
 		len(cadence.EventRules) > 0
 }
 
+// IsCanonicalCadenceKind reports whether kind exactly matches one of the
+// persisted Routine cadence kinds without leading/trailing whitespace.
+func IsCanonicalCadenceKind(kind string) bool {
+	switch kind {
+	case "daily", "weekly", "every_n_minutes", "once", "cron", "once_wait", "event_listener":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsCanonicalScheduleKind reports whether kind exactly matches one of the
+// Agent-facing Routine schedule kinds without leading/trailing whitespace.
+func IsCanonicalScheduleKind(kind string) bool {
+	return IsCanonicalCadenceKind(kind) || kind == "every_n_hours"
+}
+
 func validateCadence(cadence Cadence) (Cadence, error) {
 	return validateCadenceWithOptions(cadence, false)
 }
@@ -306,7 +323,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 	if _, err := time.LoadLocation(timezone); err != nil {
 		return Cadence{}, fmt.Errorf("%w: timezone", ErrInvalid)
 	}
-	kind := strings.TrimSpace(cadence.Kind)
+	kind := cadence.Kind
 	switch kind {
 	case "daily":
 		hour, minute, err := requireClock(cadence.Hour, cadence.Minute)
@@ -417,7 +434,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 
 // ParseSchedule validates an Agent-facing Schedule and returns a Cadence.
 func ParseSchedule(schedule Schedule) (Cadence, error) {
-	kind := strings.TrimSpace(schedule.Kind)
+	kind := schedule.Kind
 	extraPresent := strings.TrimSpace(schedule.CronExpression) != "" ||
 		strings.TrimSpace(schedule.WaitEventSource) != "" ||
 		strings.TrimSpace(schedule.WaitEventKey) != "" ||

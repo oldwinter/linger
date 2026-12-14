@@ -175,8 +175,27 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND routine_run_id=sqlc.arg(routine_run_id)::text
   AND delivered_at IS NULL;
 
+-- name: DeleteUndeliveredWakesForRoutine :execrows
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND fired_routine_id=sqlc.arg(routine_id)::text
+  AND delivered_at IS NULL;
+
+-- name: ListUndeliveredWakeRoomIDsForRoutines :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE fired_routine_id=ANY(sqlc.arg(routine_ids)::text[])
+  AND delivered_at IS NULL
+ORDER BY room_id ASC;
+
+-- name: DeleteUndeliveredWakesForRoutines :execrows
+DELETE FROM proactive_pending_wakes
+WHERE fired_routine_id=ANY(sqlc.arg(routine_ids)::text[])
+  AND delivered_at IS NULL;
+
 -- name: GetUndeliveredWakeForRoutineRun :one
-SELECT id, body
+SELECT *
 FROM proactive_pending_wakes
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND room_id=sqlc.arg(room_id)::text

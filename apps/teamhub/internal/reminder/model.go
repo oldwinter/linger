@@ -24,7 +24,8 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	}
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
-		Name: record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
+		EventOwnerActorID: record.EventOwnerActorID.String,
+		Name:              record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
 		RunsInMode:     runsInMode,
 		ResultsToMode:  resultsToMode,
 		LastFireDetail: record.LastFireDetail,

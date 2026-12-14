@@ -210,6 +210,18 @@ func (s *Service) Get(ctx context.Context, authority Authority, routineID string
 	return reminderFromRecord(record), nil
 }
 
+// HumanActorIDForTenant resolves the Human Actor ID for accountID in tenantID.
+func (s *Service) HumanActorIDForTenant(ctx context.Context, accountID, tenantID string) (string, error) {
+	id, err := store.New(s.pool).GetHumanActorIDByAccountInTenant(ctx, store.GetHumanActorIDByAccountInTenantParams{
+		TenantID:  tenantID,
+		AccountID: accountID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 // ListForTenantHuman returns Routines across every non-deleted Room in tenantID
 // where accountID currently participates as a Human member.
 func (s *Service) ListForTenantHuman(ctx context.Context, accountID, tenantID string, filter TenantListFilter) (Page, error) {
@@ -333,6 +345,9 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 	if err != nil {
 		return normalizedCreateInput{}, err
 	}
+	if cadence.Kind == "event_listener" && precheckCommand != nil {
+		return normalizedCreateInput{}, fmt.Errorf("%w: precheck_command is not supported for event_listener routines", ErrPrecheckInvalid)
+	}
 	workItemID, err := normalizeWorkItemID(input.WorkItemID)
 	if err != nil {
 		return normalizedCreateInput{}, err
@@ -398,9 +413,15 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
+		var eventOwnerActorID string
 		if normalized.cadence.Kind == "event_listener" {
 			if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
 				return Result{}, err
+			}
+			var ownerErr error
+			eventOwnerActorID, ownerErr = resolveEventListenerOwnerTx(ctx, queries, authority)
+			if ownerErr != nil {
+				return Result{}, ownerErr
 			}
 		}
 		if err := requireTemplateAgentActive(ctx, queries, store.RoomReminder{
@@ -439,16 +460,17 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			CadenceKind: optionalText(&normalized.cadence.Kind), Timezone: routineTimezone(normalized.cadence), Hour: optionalInt4(normalized.cadence.Hour),
 			Minute: optionalInt4(normalized.cadence.Minute), Weekdays: normalized.cadence.Weekdays,
 			IntervalMinutes: optionalInt4(normalized.cadence.IntervalMinutes), RunAt: optionalTimestamptz(normalized.cadence.RunAt),
-			CronExpression:  optionalNonEmptyText(normalized.cadence.CronExpression),
-			ModelOverride:   optionalText(normalized.modelOverride),
-			PrecheckCommand: optionalText(normalized.precheckCommand),
-			WaitEventSource: optionalNonEmptyText(normalized.cadence.WaitEventSource),
-			WaitEventKey:    optionalNonEmptyText(normalized.cadence.WaitEventKey),
-			WaitEventKinds:  normalized.cadence.WaitEventKinds,
-			EventRules:      marshalEventRulesOrNil(normalized.cadence.EventRules),
-			Enabled:         normalized.enabled,
-			NextRunAt:       optionalTimestamptz(next),
-			TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
+			CronExpression:    optionalNonEmptyText(normalized.cadence.CronExpression),
+			ModelOverride:     optionalText(normalized.modelOverride),
+			PrecheckCommand:   optionalText(normalized.precheckCommand),
+			WaitEventSource:   optionalNonEmptyText(normalized.cadence.WaitEventSource),
+			WaitEventKey:      optionalNonEmptyText(normalized.cadence.WaitEventKey),
+			WaitEventKinds:    normalized.cadence.WaitEventKinds,
+			EventRules:        marshalEventRulesOrNil(normalized.cadence.EventRules),
+			EventOwnerActorID: optionalNonEmptyText(eventOwnerActorID),
+			Enabled:           normalized.enabled,
+			NextRunAt:         optionalTimestamptz(next),
+			TrackingItemID:    normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
 			WorkItemID:              optionalText(normalized.workItemID),
 			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
 			MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
@@ -575,6 +597,11 @@ func (s *Service) applyUpdateTx(
 			return Result{}, err
 		}
 	}
+	if current.CadenceKind.String == "event_listener" {
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -582,8 +609,13 @@ func (s *Service) applyUpdateTx(
 	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil) {
 		return Result{}, ErrAppListener
 	}
+	if _, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && input.Cadence != nil {
+		if normalized.cadence.Kind != "once_wait" || normalized.cadence.WaitEventSource != "github" {
+			return Result{}, fmt.Errorf("%w: watch-pr routines cannot switch cadence; stop the watch-pr and create a new routine instead", ErrWatchPRInvalid)
+		}
+	}
 	protectedAuthorized := false
-	if touchesProtectedRoutineFieldsForRecord(current, input) {
+	if touchesProtectedRoutineFieldsForRecord(current, input, normalized) {
 		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
@@ -607,6 +639,9 @@ func (s *Service) applyUpdateTx(
 	}
 	if input.PrecheckCommand != nil {
 		value.PrecheckCommand = normalized.precheckCommand
+	}
+	if !listener && value.Cadence.Kind == "event_listener" && value.PrecheckCommand != nil {
+		return Result{}, fmt.Errorf("%w: precheck_command is not supported for event_listener routines", ErrPrecheckInvalid)
 	}
 	if input.WorkItemID != nil {
 		value.WorkItemID = normalized.workItemID
@@ -690,6 +725,18 @@ func (s *Service) applyUpdateTx(
 			return Result{}, err
 		}
 	}
+	var eventOwnerActorID string
+	if !listener && value.Cadence.Kind == "event_listener" {
+		if current.CadenceKind.String == "event_listener" && current.EventOwnerActorID.Valid && strings.TrimSpace(current.EventOwnerActorID.String) != "" {
+			eventOwnerActorID = current.EventOwnerActorID.String
+		} else {
+			var ownerErr error
+			eventOwnerActorID, ownerErr = resolveEventListenerOwnerTx(ctx, queries, authority)
+			if ownerErr != nil {
+				return Result{}, ownerErr
+			}
+		}
+	}
 	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
 		Name: value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
 		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
@@ -702,6 +749,7 @@ func (s *Service) applyUpdateTx(
 		WaitEventKey:            optionalNonEmptyText(value.Cadence.WaitEventKey),
 		WaitEventKinds:          value.Cadence.WaitEventKinds,
 		EventRules:              marshalEventRulesOrNil(value.Cadence.EventRules),
+		EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
 		WorkItemID:              optionalText(value.WorkItemID),
 		ReasoningEffortOverride: optionalText(value.ReasoningEffortOverride),
 		MissedRunGraceMinutes:   optionalInt4(value.MissedRunGraceMinutes),
@@ -752,12 +800,25 @@ func (s *Service) applyDeleteTx(
 		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
 			return Result{}, err
 		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
 	}
 	if expectedRevision != 0 && current.Revision != expectedRevision {
 		return Result{}, ErrConflict
 	}
 	if len(current.Trigger) > 0 {
 		return Result{}, ErrAppListener
+	}
+	if err := queries.LockRoomPendingWakes(ctx, authority.RoomID); err != nil {
+		return Result{}, err
+	}
+	if _, err := queries.DeleteUndeliveredWakesForRoutine(ctx, store.DeleteUndeliveredWakesForRoutineParams{
+		TenantID:  authority.TenantID,
+		RoomID:    authority.RoomID,
+		RoutineID: current.ID,
+	}); err != nil {
+		return Result{}, err
 	}
 	deleted, err := queries.DeleteRoomReminder(ctx, store.DeleteRoomReminderParams{
 		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID, ExpectedRevision: current.Revision,
@@ -786,6 +847,9 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
 			return Result{}, err
 		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, record); err != nil {
+			return Result{}, err
+		}
 	}
 	if len(record.Trigger) > 0 {
 		return Result{}, ErrAppListener
@@ -804,7 +868,7 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 		return Result{}, err
 	}
 	// RunNow intentionally bypasses missed_run_grace_minutes and fires immediately.
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, false, "", false, "", runRecord.ID)
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, false, "", false, deliveryAuthority{}, runRecord.ID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -825,12 +889,29 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 }
 
 // DeleteTrackingItemRoutinesTx deletes the Routines serving Tracking Items
-// about to be deleted, recording each deletion in its Room.
+// about to be deleted, cancelling any undelivered pending wakes and recording
+// each deletion in its Room.
 func DeleteTrackingItemRoutinesTx(ctx context.Context, tx pgx.Tx, tenantID string, trackingItemIDs []string) error {
 	if len(trackingItemIDs) == 0 {
 		return nil
 	}
 	queries := store.New(tx)
+	locked, err := queries.LockTrackingItemRoomRemindersForDelete(ctx, store.LockTrackingItemRoomRemindersForDeleteParams{
+		TenantID: tenantID, TrackingItemIds: trackingItemIDs,
+	})
+	if err != nil {
+		return err
+	}
+	if len(locked) == 0 {
+		return nil
+	}
+	routineIDs := make([]string, 0, len(locked))
+	for _, row := range locked {
+		routineIDs = append(routineIDs, row.ID)
+	}
+	if err := cancelUndeliveredWakesForRoutinesTx(ctx, queries, routineIDs); err != nil {
+		return err
+	}
 	deleted, err := queries.DeleteTrackingItemRoomReminders(ctx, store.DeleteTrackingItemRoomRemindersParams{
 		TenantID: tenantID, TrackingItemIds: trackingItemIDs,
 	})
@@ -838,6 +919,23 @@ func DeleteTrackingItemRoutinesTx(ctx context.Context, tx pgx.Tx, tenantID strin
 		return err
 	}
 	return recordDeletedTx(ctx, queries, deleted)
+}
+
+func cancelUndeliveredWakesForRoutinesTx(ctx context.Context, queries *store.Queries, routineIDs []string) error {
+	if len(routineIDs) == 0 {
+		return nil
+	}
+	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForRoutines(ctx, routineIDs)
+	if err != nil || len(roomIDs) == 0 {
+		return err
+	}
+	for _, roomID := range roomIDs {
+		if err := queries.LockRoomPendingWakes(ctx, roomID); err != nil {
+			return err
+		}
+	}
+	_, err = queries.DeleteUndeliveredWakesForRoutines(ctx, routineIDs)
+	return err
 }
 
 type writeFunc func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority) (Result, error)
@@ -984,8 +1082,94 @@ func checkMutableRoutineForAuthorityTx(
 		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
 			return err
 		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, record); err != nil {
+			return err
+		}
 	}
 	return guardInternalQuotaResetMutationTx(ctx, queries, authority, record)
+}
+
+func resolveEventListenerOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+) (string, error) {
+	caller, err := queries.GetActor(ctx, store.GetActorParams{
+		ID: authority.ActorID, TenantID: authority.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+	switch caller.Kind {
+	case "human":
+		member, memErr := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+			RoomID: authority.RoomID, TenantID: authority.TenantID, ActorID: caller.ID,
+		})
+		if memErr != nil {
+			return "", memErr
+		}
+		if !member {
+			return "", ErrForbidden
+		}
+		return caller.ID, nil
+	case "agent":
+		sponsor, spErr := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{
+			AgentActorID: caller.ID, TenantID: authority.TenantID,
+		})
+		if errors.Is(spErr, pgx.ErrNoRows) || (spErr == nil && strings.TrimSpace(sponsor.SponsorHumanActorID) == "") {
+			return "", fmt.Errorf("%w: calling Agent has no active Human Sponsor", ErrForbidden)
+		}
+		if spErr != nil {
+			return "", spErr
+		}
+		member, memErr := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+			RoomID: authority.RoomID, TenantID: authority.TenantID, ActorID: sponsor.SponsorHumanActorID,
+		})
+		if memErr != nil {
+			return "", memErr
+		}
+		if !member {
+			return "", fmt.Errorf("%w: your Sponsor must be an active member of this Room to manage a persistent event listener", ErrForbidden)
+		}
+		sponsorActor, actErr := queries.GetActor(ctx, store.GetActorParams{
+			ID: sponsor.SponsorHumanActorID, TenantID: authority.TenantID,
+		})
+		if errors.Is(actErr, pgx.ErrNoRows) || (actErr == nil && sponsorActor.Kind != "human") {
+			return "", ErrForbidden
+		}
+		if actErr != nil {
+			return "", actErr
+		}
+		return sponsorActor.ID, nil
+	default:
+		return "", ErrForbidden
+	}
+}
+
+func authorizeEventListenerOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) error {
+	if current.CadenceKind.String != "event_listener" {
+		return nil
+	}
+	ownerID := strings.TrimSpace(current.EventOwnerActorID.String)
+	if ownerID == "" {
+		ownerID = current.CreatedByActorID
+	}
+	callerOwnerID, err := resolveEventListenerOwnerTx(ctx, queries, authority)
+	if err != nil {
+		return err
+	}
+	if callerOwnerID != ownerID {
+		return fmt.Errorf("%w: only the event listener owner or their sponsored Agent can manage this listener", ErrForbidden)
+	}
+	return nil
 }
 
 func guardEventListenerAgentMutationTx(
@@ -1042,11 +1226,11 @@ func touchesProtectedRoutineFields(input UpdateInput) bool {
 	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil || input.RunsInMode != nil || input.ResultsToMode != nil
 }
 
-func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput) bool {
+func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput, normalized normalizedUpdateInput) bool {
 	if touchesProtectedRoutineFields(input) {
 		return true
 	}
-	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || input.Cadence.Kind == "event_listener") {
+	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || normalized.cadence.Kind == "event_listener") {
 		return true
 	}
 	if input.WorkItemID != nil {

@@ -104,6 +104,7 @@ export interface DomainCommand {
   readonly target?: CommandTarget;
   readonly scope?: { kind: string; id: string };
   readonly toolName?: string;
+  readonly warnings?: readonly string[];
 }
 export function findCommand(
   args: readonly string[],
@@ -264,7 +265,16 @@ export function domainHelp(prefix: readonly string[] = []): string {
       "FLAGS",
       ...flags.map(
         ([name, value]) =>
-          `  ${(name + ("boolean" in value && value.boolean ? "" : " <value>")).padEnd(29)} ${(inherited as Record<string, string>)[name] ?? value.description}`,
+          `  ${(
+            name +
+            ("boolean" in value && value.boolean
+              ? ""
+              : "optionalValue" in value && value.optionalValue
+                ? " [value]"
+                : " <value>")
+          ).padEnd(
+            29,
+          )} ${(inherited as Record<string, string>)[name] ?? value.description}`,
       ),
       "",
       "INHERITED FLAGS",
@@ -304,7 +314,13 @@ export function domainHelp(prefix: readonly string[] = []): string {
           "Options:",
           ...Object.entries(commandOptions(item)).map(
             ([name, value]) =>
-              `  ${name}${"boolean" in value && value.boolean ? "" : " <value>"}  ${value.description}`,
+              `  ${name}${
+                "boolean" in value && value.boolean
+                  ? ""
+                  : "optionalValue" in value && value.optionalValue
+                    ? " [value]"
+                    : " <value>"
+              }  ${value.description}`,
           ),
           ...(item.notes ?? []),
           ...(item.examples?.length ? ["Examples:", ...item.examples] : []),

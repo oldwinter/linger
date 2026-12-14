@@ -203,7 +203,7 @@ export function AgentTaskAutomationsSection({
             ? routineEventRules(routine.cadence)[0]
             : undefined;
           const isWait = scheduled && routine.cadence.kind === "once_wait";
-          const isPrWatch = Boolean(routine.watch_pr);
+          const isPrWatch = !isEventListener && Boolean(routine.watch_pr);
           const listenerApp = listener
             ? connectedAppDisplayName(routine.listener?.app)
             : "";

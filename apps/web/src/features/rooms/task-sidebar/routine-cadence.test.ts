@@ -495,14 +495,75 @@ describe("persistent event_listener cadence compatibility and redaction", () => 
       }),
     ).toBe("webhook.call subject=•••");
 
+    for (const secret of [
+      "https://api.example.com/hooks/v1/wh_secret_path_12345678",
+      "whsec_abcdef1234567890",
+      "sk_live_51Abcdef1234567890",
+      "xoxb-1234567890-secret",
+      "lin_api_secretTokenValue123",
+      "wh_0123456789abcdef",
+    ]) {
+      expect(
+        formatEventRuleChip({
+          source: "webhook",
+          event: "call",
+          subject: secret,
+        }),
+        secret,
+      ).toBe("webhook.call subject=•••");
+      expect(
+        formatEventRuleChip({
+          source: "slack",
+          event: "mention",
+          in: [secret],
+        }),
+        secret,
+      ).toBe("slack.mention in=•••");
+    }
+
     expect(
       formatEventRuleChip({
         source: "slack",
-        event: "reaction",
+        event: "mention",
         in: ["#ops"],
-        on_mine: true,
       }),
-    ).toBe("slack.reaction in=#ops on=mine");
+    ).toBe("slack.mention in=#ops");
+  });
+
+  it("never routes an event_listener into watch_pr mode even if stale watch_pr metadata is present", () => {
+    const staleWatchEventListener = {
+      id: "rt-evt-stale-watch",
+      room_id: "room-1",
+      created_by_actor_id: "actor-1",
+      name: "Converted Listener",
+      instruction: "Inspect CI failures.",
+      cadence: {
+        kind: "event_listener" as const,
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "github" as const,
+            event: "ci_failed",
+            in: ["oldwinter/linger"],
+          },
+        ],
+      },
+      watch_pr: {
+        pr_subject: "oldwinter/linger#42",
+        max_attempts: 2,
+      },
+      precheck_command: "echo legacy",
+      enabled: true,
+      revision: 4,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as unknown as TeamHubScheduledRoutine;
+
+    const draft = draftFromRoutine(staleWatchEventListener);
+    expect(draft.mode).toBe("event_listener");
+    expect(draft.kind).toBe("event_listener");
+    expect(draft.watchPr).toBe("");
+    expect(draft.precheckCommand).toBe("");
   });
 
   it("round-trips event_listener rules losslessly and never classifies paused listeners as completed one-shots", () => {

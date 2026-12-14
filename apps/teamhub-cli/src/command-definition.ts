@@ -5,6 +5,8 @@ export interface CommandOption {
   readonly description: string;
   readonly boolean?: boolean;
   readonly repeatable?: boolean;
+  /** When true, `--flag` with no value or followed by another `--flag` is recorded as a bare flag instead of failing. */
+  readonly optionalValue?: boolean;
   /** The input field this flag's JSON value fills; "" is the whole input. Help lists its fields. */
   readonly json?: string;
 }
@@ -12,7 +14,8 @@ export interface CommandOption {
 export interface CommandArguments {
   readonly positionals: readonly string[];
   readonly options: Readonly<Record<string, readonly string[]>>;
-  readonly ordered: readonly { name: string; value: string }[];
+  readonly ordered: readonly { name: string; value: string; bare?: boolean }[];
+  readonly bareFlags?: ReadonlySet<string>;
 }
 
 export interface CommandInputReader {
@@ -33,6 +36,7 @@ export interface NormalizedCommandInput {
   readonly target?: CommandTarget;
   readonly scope?: { readonly kind: string; readonly id: string };
   readonly toolName?: string;
+  readonly warnings?: readonly string[];
 }
 
 export interface OfflineCommandContext {

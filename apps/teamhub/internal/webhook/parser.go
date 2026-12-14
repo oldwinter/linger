@@ -717,7 +717,10 @@ func escapeBracketTokensInValue(v any) any {
 
 func isRepoScopedGitHubEvent(ghEvent string) bool {
 	switch ghEvent {
-	case "deployment_status",
+	case "status",
+		"check_suite",
+		"check_run",
+		"deployment_status",
 		"dependabot_alert",
 		"code_scanning_alert",
 		"secret_scanning_alert",

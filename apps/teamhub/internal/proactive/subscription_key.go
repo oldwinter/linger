@@ -116,11 +116,12 @@ type CalendarRef struct {
 // WebhookRef identifies one inbound Webhook delivery and optional subject
 // folding key carried on a proactive Event.
 type WebhookRef struct {
-	WebhookID  string `json:"webhook_id"`
-	Adapter    string `json:"adapter"`
-	EventType  string `json:"event_type,omitempty"`
-	SubjectKey string `json:"subject_key,omitempty"`
-	DeliveryID string `json:"delivery_id,omitempty"`
+	WebhookID   string `json:"webhook_id"`
+	Adapter     string `json:"adapter"`
+	EventType   string `json:"event_type,omitempty"`
+	SubjectKey  string `json:"subject_key,omitempty"`
+	BareSubject string `json:"bare_subject,omitempty"`
+	DeliveryID  string `json:"delivery_id,omitempty"`
 }
 
 // EventActorKind classifies who or what produced an outside proactive event.
@@ -147,6 +148,7 @@ type EventActor struct {
 	DisplayName   string         `json:"display_name,omitempty"`
 	Email         string         `json:"email,omitempty"`
 	AutoSubmitted bool           `json:"auto_submitted,omitempty"`
+	IsSelf        bool           `json:"is_self,omitempty"`
 }
 
 const (
@@ -861,9 +863,10 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 		return Event{}, ErrInvalidEvent
 	}
 	externalID := strings.TrimSpace(input.DeliveryID)
+	bareSubject := strings.TrimSpace(input.SubjectKey)
 	var subjectNorm string
-	if strings.TrimSpace(input.SubjectKey) != "" {
-		key, err := NormalizeWebhookSubscriptionKey(hookID, input.SubjectKey)
+	if bareSubject != "" {
+		key, err := NormalizeWebhookSubscriptionKey(hookID, bareSubject)
 		if err != nil {
 			return Event{}, err
 		}
@@ -894,11 +897,12 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Webhook: &WebhookRef{
-			WebhookID:  hookID,
-			Adapter:    strings.ToLower(strings.TrimSpace(input.Adapter)),
-			EventType:  kind,
-			SubjectKey: subjectNorm,
-			DeliveryID: strings.TrimSpace(input.DeliveryID),
+			WebhookID:   hookID,
+			Adapter:     strings.ToLower(strings.TrimSpace(input.Adapter)),
+			EventType:   kind,
+			SubjectKey:  subjectNorm,
+			BareSubject: bareSubject,
+			DeliveryID:  strings.TrimSpace(input.DeliveryID),
 		},
 	}, nil
 }

@@ -1026,6 +1026,18 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}, nil
 	}
 
+	if fast.SkippedEventListeners > 0 {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "event_listener_skipped_overlap"); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID: deliveryID,
+			Status:     "filtered_out",
+			EventType:  parsed.EventType,
+			SubjectKey: parsed.SubjectKey,
+		}, nil
+	}
+
 	// Explicit target Room wake path: post a fenced untrusted webhook message
 	// authored by the owner into TargetRoomID, mentioning TargetAgentID when set.
 	if ep.TargetRoomID != nil && strings.TrimSpace(*ep.TargetRoomID) != "" {

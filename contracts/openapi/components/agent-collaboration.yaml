@@ -2170,7 +2170,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent.
+          description: Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules.
         last_fire_status:
           type: string
           enum:
@@ -2265,7 +2265,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: Optional shell precheck command evaluated before waking an Agent.
+          description: Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules.
         tracking_item_id:
           type: string
           pattern: "^ti_[a-f0-9]{32}$"
@@ -2352,7 +2352,7 @@ components:
           nullable: true
           minLength: 1
           maxLength: 1000
-          description: Omit to keep, set a precheck command, or null to clear.
+          description: Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules.
         enabled:
           type: boolean
     AgentRoutineIdRequest:

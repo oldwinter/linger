@@ -520,3 +520,88 @@ func TestParseEventStripsSensitiveSubjectFromAndRedactsMapKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestParseGitHubRepoLevelCIWithoutPRNumberAndStandardBareSubject(t *testing.T) {
+	t.Parallel()
+
+	ghEp := Endpoint{
+		ID:           "wh_0123456789abcdef",
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		Name:         "GitHub Repo CI",
+		Adapter:      AdapterGitHub,
+	}
+	repoCICases := []struct {
+		name    string
+		event   string
+		payload string
+	}{
+		{
+			name:    "status_no_pr",
+			event:   "status",
+			payload: `{"state":"failure","context":"ci/build","sha":"abc123","repository":{"full_name":"acme/linger"}}`,
+		},
+		{
+			name:    "check_suite_no_pr",
+			event:   "check_suite",
+			payload: `{"action":"completed","check_suite":{"conclusion":"failure","head_sha":"abc123","pull_requests":[]},"repository":{"full_name":"acme/linger"}}`,
+		},
+		{
+			name:    "check_run_no_pr",
+			event:   "check_run",
+			payload: `{"action":"completed","check_run":{"name":"unit","conclusion":"failure","head_sha":"abc123","pull_requests":[]},"repository":{"full_name":"acme/linger"}}`,
+		},
+	}
+	for _, tc := range repoCICases {
+		t.Run(tc.name, func(t *testing.T) {
+			hdrs := http.Header{}
+			hdrs.Set("X-GitHub-Event", tc.event)
+			hdrs.Set("X-GitHub-Delivery", "del-"+tc.name)
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(tc.payload), &doc); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ev, err := ParseEvent(ghEp, hdrs, []byte(tc.payload), doc, ApplyPick(doc, nil), "whd_"+tc.name)
+			if err != nil {
+				t.Fatalf("ParseEvent: %v", err)
+			}
+			if ev.Source != proactive.SourceGitHub || ev.GitHub == nil {
+				t.Fatalf("expected repo-level %s without PR# to stay SourceGitHub, got source=%s github=%+v", tc.event, ev.Source, ev.GitHub)
+			}
+			if ev.GitHub.Owner != "acme" || ev.GitHub.Repo != "linger" {
+				t.Fatalf("unexpected repo: %+v", ev.GitHub)
+			}
+		})
+	}
+
+	stdEpNoSubj := Endpoint{
+		ID:           "wh_fedcba9876543210",
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		Name:         "Generic Hook",
+		Adapter:      AdapterStandard,
+	}
+	rawNoSubj := []byte(`{"message":"hello"}`)
+	var docNoSubj map[string]any
+	_ = json.Unmarshal(rawNoSubj, &docNoSubj)
+	evNoSubj, err := ParseEvent(stdEpNoSubj, http.Header{}, rawNoSubj, docNoSubj, ApplyPick(docNoSubj, nil), "whd_nosubj")
+	if err != nil {
+		t.Fatalf("ParseEvent without subject_from: %v", err)
+	}
+	if evNoSubj.Webhook == nil || evNoSubj.Webhook.BareSubject != "" {
+		t.Fatalf("expected empty BareSubject when subject_from is unset, got %+v", evNoSubj.Webhook)
+	}
+
+	stdEpWithSubj := stdEpNoSubj
+	stdEpWithSubj.Filters = FilterConfig{SubjectFrom: "deploy.env"}
+	rawWithSubj := []byte(`{"deploy":{"env":"deploy/prod"}}`)
+	var docWithSubj map[string]any
+	_ = json.Unmarshal(rawWithSubj, &docWithSubj)
+	evWithSubj, err := ParseEvent(stdEpWithSubj, http.Header{}, rawWithSubj, docWithSubj, ApplyPick(docWithSubj, nil), "whd_withsubj")
+	if err != nil {
+		t.Fatalf("ParseEvent with subject_from: %v", err)
+	}
+	if evWithSubj.Webhook == nil || evWithSubj.Webhook.BareSubject != "deploy/prod" {
+		t.Fatalf("expected BareSubject=deploy/prod, got %+v", evWithSubj.Webhook)
+	}
+}

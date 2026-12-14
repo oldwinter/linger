@@ -305,7 +305,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
-	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, true, extraContext, false, "", runRecord.ID)
+	delivery, err := deliverReminderDetailed(ctx, tx, queries, record, true, extraContext, false, deliveryAuthority{}, runRecord.ID)
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
@@ -517,7 +517,15 @@ type deliveryResult struct {
 	FallbackNote   string
 }
 
-func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID, routineRunID string) (deliveryResult, error) {
+type deliveryAuthority struct {
+	Grant             *GrantReference
+	ComputerID        string
+	WebhookEndpointID string
+	FoldKey           string
+	IsEventTrigger    bool
+}
+
+func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, auth deliveryAuthority, routineRunID string) (deliveryResult, error) {
 	creator, err := loadReminderCreator(ctx, queries, record)
 	if err != nil {
 		return deliveryResult{}, err
@@ -583,11 +591,17 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 			if record.TrackingItemID.Valid {
 				source = SourceRoutine
 			}
+			computerID := strings.TrimSpace(auth.ComputerID)
+			webhookEndpointID := strings.TrimSpace(auth.WebhookEndpointID)
+			if auth.IsEventTrigger || auth.Grant != nil || computerID != "" || webhookEndpointID != "" {
+				source = SourceEvent
+			}
 			if err := EnqueueTx(ctx, tx, Wake{
 				Source: source, TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Agent: *mention,
 				Body: scheduleLabel(record.Name) + bodyInstruction, TrackingItemID: record.TrackingItemID.String,
-				WebhookEndpointID: webhookEndpointID, ExternalTrigger: externalTrigger,
-				FiredRoutine: origin, RoutineRunID: routineRunID,
+				Grant: auth.Grant, ComputerID: computerID, WebhookEndpointID: webhookEndpointID,
+				ExternalTrigger: externalTrigger,
+				FiredRoutine:    origin, RoutineRunID: routineRunID,
 			}); err != nil {
 				return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 			}
@@ -614,6 +628,16 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 	created, err := messagecreation.Create(ctx, queries, draft)
 	if err != nil {
 		return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
+	}
+	if strings.TrimSpace(routineRunID) != "" {
+		if err := queries.InsertRoutineRunMessage(ctx, store.InsertRoutineRunMessageParams{
+			RoutineRunID: strings.TrimSpace(routineRunID),
+			TenantID:     record.TenantID,
+			MessageID:    created.Message.ID,
+			FoldKey:      optionalNonEmptyText(auth.FoldKey),
+		}); err != nil {
+			return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
+		}
 	}
 	value, err := seq()
 	if err != nil {
@@ -802,6 +826,12 @@ func routineWakeHumanID(ctx context.Context, queries *store.Queries, record stor
 	present := make(map[string]struct{}, len(humans))
 	for _, id := range humans {
 		present[id] = struct{}{}
+	}
+	if record.EventOwnerActorID.Valid && strings.TrimSpace(record.EventOwnerActorID.String) != "" {
+		if _, ok := present[record.EventOwnerActorID.String]; ok {
+			return record.EventOwnerActorID.String, nil
+		}
+		return "", nil
 	}
 	direct, err := queries.GetDirectRoom(ctx, record.RoomID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

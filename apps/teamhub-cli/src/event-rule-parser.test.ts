@@ -1,4 +1,9 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { runCli } from "./cli.js";
+import { writeCliConfig } from "./test-support/cli-config.js";
 import { commandDefinitions, parseDomainCommand } from "./domain-commands.js";
 import {
   commandManifest,
@@ -17,7 +22,7 @@ describe("event-rule-parser (--on DSL)", () => {
       'github.pr_opened in=Acme/API,acme/web from=me,Alice except=dependabot[bot] contains="release note"',
       "github.labeled in=oldwinter/linger label='Priority: P0' subject=https://github.com/oldwinter/linger/pull/42",
       'linear.issue.create in=ENG project="Platform Core" contains=OOM',
-      "slack.reaction in=#ops,C999 on=mine",
+      'slack.mention in=#ops,C999 from=alice contains="deploy"',
       'webhook.call webhook_id=wh_opaque_1234567890abcdef subject=deploy/prod contains="failed"',
       'calendar.updated contains="Design Review"',
       "gmail.new_mail from=boss@example.com except=noreply@example.com",
@@ -41,7 +46,9 @@ describe("event-rule-parser (--on DSL)", () => {
       "github.comment label=bug",
       "github.comment project=core",
       "slack.mention on=mine",
-      "slack.reaction on=other",
+      "slack.message in=#ops",
+      "slack.reaction in=#ops",
+      "slack.reaction on=mine",
       "github.comment webhook_id=wh_123",
       "webhook.call from=alice",
       "gmail.new_mail in=inbox",
@@ -49,6 +56,7 @@ describe("event-rule-parser (--on DSL)", () => {
       "github.comment in=a/b in=c/d",
       "github.comment foo=bar",
       `github.comment contains=${"a".repeat(513)}`,
+      `github.comment contains=${"🚀".repeat(513)}`,
     ];
     for (const raw of invalid) {
       expect(() => parseEventRuleDsl(raw), raw).toThrow();
@@ -56,6 +64,15 @@ describe("event-rule-parser (--on DSL)", () => {
     expect(() => parseEventRulesDsl([])).toThrow();
     expect(() =>
       parseEventRulesDsl(Array.from({ length: 9 }, () => "webhook.call")),
+    ).toThrow();
+  });
+
+  it("counts Unicode code points (not UTF-16 code units) for 512-char contains limits", () => {
+    const emoji512 = "🚀".repeat(512);
+    const parsed = parseEventRuleDsl(`github.comment contains=${emoji512}`);
+    expect(parsed.contains).toBe(emoji512);
+    expect(() =>
+      parseEventRuleDsl(`github.comment contains=${"🚀".repeat(513)}`),
     ).toThrow();
   });
 });
@@ -126,6 +143,223 @@ describe("automation create/update --on CLI & rendering", () => {
         ],
       },
     });
+    expect(updated.warnings).toBeUndefined();
+  });
+
+  it("accepts 512 emoji in contains through Zod validation and rejects 513 emoji", async () => {
+    const emoji512 = "🚀".repeat(512);
+    const ok = await normalize([
+      "automation",
+      "create",
+      "--name",
+      "Emoji Listener",
+      "--content",
+      "Check emoji matches",
+      "--on",
+      `github.comment in=oldwinter/linger contains=${emoji512}`,
+    ]);
+    expect(ok.body.input).toMatchObject({
+      schedule: {
+        kind: "event_listener",
+        event_rules: [
+          {
+            source: "github",
+            event: "comment",
+            contains: emoji512,
+          },
+        ],
+      },
+    });
+
+    const emoji513 = "🚀".repeat(513);
+    await expect(
+      normalize([
+        "automation",
+        "create",
+        "--name",
+        "Emoji Too Long",
+        "--content",
+        "Check emoji limit",
+        "--schedule",
+        JSON.stringify({
+          kind: "event_listener",
+          event_rules: [
+            {
+              source: "github",
+              event: "comment",
+              contains: emoji513,
+            },
+          ],
+        }),
+      ]),
+    ).rejects.toThrow();
+  });
+
+  it("rejects combining event_listener (--on or --schedule) with --precheck, while allowing --no-precheck on update", async () => {
+    await expect(
+      normalize([
+        "automation",
+        "create",
+        "--name",
+        "Bad Precheck",
+        "--content",
+        "Triage",
+        "--on",
+        "github.ci_failed in=oldwinter/linger",
+        "--precheck",
+        "echo ok",
+      ]),
+    ).rejects.toThrow(/--precheck/);
+
+    await expect(
+      normalize([
+        "automation",
+        "update",
+        "routine_1",
+        "--on",
+        "github.ci_failed in=oldwinter/linger",
+        "--precheck",
+        "echo ok",
+      ]),
+    ).rejects.toThrow(/--precheck/);
+
+    await expect(
+      normalize([
+        "automation",
+        "create",
+        "--name",
+        "Bad JSON Precheck",
+        "--content",
+        "Triage",
+        "--schedule",
+        JSON.stringify({
+          kind: "event_listener",
+          event_rules: [{ source: "webhook", event: "call" }],
+        }),
+        "--precheck",
+        "echo ok",
+      ]),
+    ).rejects.toThrow(/--precheck/);
+
+    const cleared = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--on",
+      "github.ci_failed in=oldwinter/linger",
+      "--no-precheck",
+    ]);
+    expect(cleared.body.input).toMatchObject({
+      routine_id: "routine_1",
+      precheck_command: null,
+      schedule: { kind: "event_listener" },
+    });
+  });
+
+  it("preserves deprecated bare --on as --enable alias on update while parsing --on <rule> as event rules", async () => {
+    const bareAtEnd = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--on",
+    ]);
+    expect(bareAtEnd.body.input).toEqual({
+      routine_id: "routine_1",
+      enabled: true,
+    });
+    expect(bareAtEnd.warnings?.[0]).toContain("--enable");
+
+    const bareBeforeFlag = await normalize([
+      "routine",
+      "update",
+      "routine_1",
+      "--on",
+      "--name",
+      "Renamed Routine",
+    ]);
+    expect(bareBeforeFlag.body.input).toEqual({
+      routine_id: "routine_1",
+      name: "Renamed Routine",
+      enabled: true,
+    });
+    expect(bareBeforeFlag.warnings?.[0]).toContain("--enable");
+
+    for (const conflict of [
+      ["automation", "update", "routine_1", "--on", "--off"],
+      ["automation", "update", "routine_1", "--on", "--enable"],
+      ["automation", "update", "routine_1", "--on", "--on", "webhook.call"],
+      ["automation", "update", "routine_1", "--on", "--on"],
+    ]) {
+      await expect(normalize(conflict), conflict.join(" ")).rejects.toThrow();
+    }
+
+    const root = await mkdtemp(path.join(tmpdir(), "teamhub-bare-on-cli-"));
+    try {
+      const env = writeCliConfig(root, {
+        url: "http://teamhub.test",
+        token: "tok_test",
+        scope: { kind: "room", id: "room_1" },
+      });
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const calls: { url: string; body: unknown }[] = [];
+      const exitCode = await runCli(
+        [
+          "automation",
+          "update",
+          "routine_1",
+          "--on",
+          "--expected-revision",
+          "3",
+        ],
+        {
+          cwd: root,
+          env,
+          stdout: (chunk) => {
+            stdout.push(chunk);
+          },
+          stderr: (chunk) => {
+            stderr.push(chunk);
+          },
+          fetch: async (input, init) => {
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            const body: unknown =
+              typeof init?.body === "string"
+                ? JSON.parse(init.body)
+                : undefined;
+            calls.push({ url, body });
+            return new Response(
+              JSON.stringify({
+                routine: {
+                  id: "routine_1",
+                  name: "Standup",
+                  enabled: true,
+                  revision: 4,
+                  instruction: "Run standup",
+                  schedule: { kind: "daily", time: "09:00", timezone: "UTC" },
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        },
+      );
+      expect(exitCode, stderr.join("")).toBe(0);
+      expect(stderr.join("")).toContain("--enable");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.body).toMatchObject({
+        routine_id: "routine_1",
+        enabled: true,
+        expected_revision: 3,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects mixing --on with schedule or once_wait flags", async () => {

@@ -62,6 +62,12 @@ type Event struct {
 	// distinguish verified human follow-ups from bot, CI, automated, or system
 	// events before deciding whether to resume an ended Task.
 	Actor *EventActor `json:"actor,omitempty"`
+	// PrimaryActor, PrimaryActorCaptured, and PrimaryState preserve the
+	// unmerged primary event's original actor and state when CoalesceEvents
+	// folds a burst so per-event listener matching never conflates senders.
+	PrimaryActor         *EventActor `json:"primary_actor,omitempty"`
+	PrimaryActorCaptured bool        `json:"primary_actor_captured,omitempty"`
+	PrimaryState         string      `json:"primary_state,omitempty"`
 	// FollowUps holds secondary burst events coalesced from the same external
 	// thread/conversation key so one combined triage/wake replaces N separate wakes.
 	FollowUps []CoalescedFollowUp `json:"follow_ups,omitempty"`
@@ -217,6 +223,7 @@ type FastRouteOutcome struct {
 	RoutedTasks             []SubscriptionDeliveryOutcome
 	TriggeredOnceWaits      []reminder.OnceWaitTriggerResult
 	TriggeredEventListeners []reminder.EventListenerTriggerResult
+	SkippedEventListeners   int
 	WatchPRHandled          int
 	WatchPRSwallowed        int
 	DeliveredTasks          int
@@ -249,10 +256,16 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	outcome.WatchPRHandled = onceWaitDispatch.HandledCount
 	outcome.WatchPRSwallowed = onceWaitDispatch.SwallowedCount
 	eventListeners, err := s.routeEventListenerEvent(ctx, owner, event)
+	if revoked(err) {
+		outcome.Revoked = true
+		return outcome, nil
+	}
 	if err != nil {
 		return FastRouteOutcome{}, err
 	}
-	outcome.TriggeredEventListeners = eventListeners
+	deliveredListeners, skippedListeners := partitionEventListenerResults(eventListeners)
+	outcome.TriggeredEventListeners = deliveredListeners
+	outcome.SkippedEventListeners = skippedListeners
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, "", now)
 	if revoked(err) {
 		outcome.Revoked = true
@@ -316,10 +329,14 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		return Outcome{}, waitErr
 	}
 	triggeredOnceWaits := onceWaitDispatch.Triggered
-	triggeredEventListeners, listenerErr := s.routeEventListenerEvent(ctx, owner, event)
+	rawEventListeners, listenerErr := s.routeEventListenerEvent(ctx, owner, event)
+	if revoked(listenerErr) {
+		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
+	}
 	if listenerErr != nil {
 		return Outcome{}, listenerErr
 	}
+	triggeredEventListeners, skippedEventListeners := partitionEventListenerResults(rawEventListeners)
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, accountLabel, now)
 	if revoked(err) {
 		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
@@ -367,6 +384,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	}
 	if routed.skippedNonHumanEnded > 0 {
 		return Outcome{Candidate: candidate, Skipped: "subscription_skipped_non_human_ended", RoutedTasks: routed.outcomes}, nil
+	}
+	if skippedEventListeners > 0 {
+		return Outcome{Candidate: candidate, Skipped: "event_listener_skipped_overlap", RoutedTasks: routed.outcomes}, nil
 	}
 	// Deterministic 0-token external thread mute swallow: if the thread was
 	// muted via --leave-thread and this is not an explicit human @mention,

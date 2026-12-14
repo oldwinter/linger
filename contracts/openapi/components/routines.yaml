@@ -93,14 +93,11 @@ components:
           minLength: 1
           maxLength: 200
           description: Optional Linear project name or identifier filter.
-        on_mine:
-          type: boolean
-          description: Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages.
         webhook_id:
           type: string
           minLength: 1
           maxLength: 128
-          description: Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules.
+          description: Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers).
     RoutineWaitEventSource:
       type: string
       enum: [github, linear, webhook, quota_reset]
@@ -400,7 +397,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: Optional shell precheck command evaluated before waking an Agent.
+          description: Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences.
         last_fire_status:
           $ref: "#/components/schemas/RoutineFireStatus"
         last_fire_at:
@@ -473,7 +470,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: Optional shell precheck command evaluated before waking an Agent.
+          description: Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences.
         enabled:
           type: boolean
           description: Defaults to true when omitted.
@@ -541,7 +538,7 @@ components:
           nullable: true
           minLength: 1
           maxLength: 1000
-          description: Set a precheck command, or null to clear it.
+          description: Set a precheck command, or null to clear it. Not supported for event_listener cadences.
         enabled:
           type: boolean
     RoutineChangedPayload:
