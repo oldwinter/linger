@@ -5,7 +5,13 @@ import {
   Pulse01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import type { Dispatch, RefObject, SetStateAction } from "react";
+import type {
+  Dispatch,
+  KeyboardEvent as ReactKeyboardEvent,
+  RefObject,
+  SetStateAction,
+} from "react";
+import { useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -25,16 +31,19 @@ import {
   type LiveCenterAgentOption,
   type LiveCenterEntryKindFilter,
   type LiveCenterFilterState,
+  type LiveCenterView,
 } from "./live-center-model";
 import {
   AgentTaskStatusIcon,
   LIVE_CENTER_FILTER_ITEM_BTN,
+  LIVE_CENTER_LIVE_DOT,
   LIVE_CENTER_SWITCH_BTN,
   LIVE_CENTER_SWITCH_THUMB,
   LIVE_CENTER_SWITCH_TRACK,
   liveCenterRoomChatPath,
   sidebarMessages as tm,
 } from "./live-center-ui";
+import { isImeComposition } from "@/lib/ime";
 
 export const FILTER_STATUS_OPTIONS: readonly {
   id: AgentSidebarStatusFilter;
@@ -518,6 +527,105 @@ export function LiveCenterEmptyState({
           {actionLabel}
         </button>
       ) : null}
+    </div>
+  );
+}
+
+export interface LiveCenterTabItem {
+  readonly count?: number;
+  readonly id: LiveCenterView;
+  readonly label: string;
+  readonly liveDot?: boolean;
+}
+
+export function LiveCenterTabBar({
+  onSelectView,
+  tabs,
+  titleId,
+  view,
+}: {
+  onSelectView: (view: LiveCenterView) => void;
+  tabs: readonly LiveCenterTabItem[];
+  titleId: string;
+  view: LiveCenterView;
+}) {
+  const { t } = useTranslation();
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    if (isImeComposition(event)) return;
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft")
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    onSelectView(nextTab.id);
+    const button = tabButtonRefs.current[nextIndex];
+    button?.focus();
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+
+  return (
+    <div
+      aria-label={t(m.tabsLabel)}
+      className="flex items-center gap-0.5 rounded-lg bg-app-surface-soft p-0.5"
+      role="tablist"
+    >
+      {tabs.map((tab, index) => {
+        const selected = view === tab.id;
+        return (
+          <button
+            aria-selected={selected}
+            className={cn(
+              "inline-flex h-7 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              selected
+                ? "bg-card text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            data-testid={`live-center-tab-${tab.id}`}
+            id={`${titleId}-tab-${tab.id}`}
+            key={tab.id}
+            onClick={() => onSelectView(tab.id)}
+            onKeyDown={(event) => handleTabKeyDown(event, index)}
+            ref={(node) => {
+              tabButtonRefs.current[index] = node;
+            }}
+            role="tab"
+            tabIndex={selected ? 0 : -1}
+            title={
+              tab.count !== undefined && tab.count > 0
+                ? `${tab.label} ${tab.count}`
+                : tab.label
+            }
+            type="button"
+          >
+            {tab.liveDot ? (
+              <span aria-hidden="true" className={LIVE_CENTER_LIVE_DOT} />
+            ) : null}
+            <span className="truncate">{tab.label}</span>
+            {tab.count !== undefined && tab.count > 0 ? (
+              <span
+                className={cn(
+                  "shrink-0 text-[10px] tabular-nums",
+                  selected
+                    ? "text-muted-foreground"
+                    : "text-muted-foreground/75",
+                )}
+              >
+                {tab.count}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
     </div>
   );
 }

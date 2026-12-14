@@ -21,3 +21,20 @@ export function readSourceJumpNonce(state: unknown): number | null {
     ? nonce
     : null;
 }
+
+export function focusPulseAttributes(
+  focused: boolean,
+  focusNonce?: number | null,
+): {
+  "data-focused-message"?: true;
+  "data-focus-nonce"?: string;
+  "data-focus-pulse"?: "odd" | "even";
+} {
+  if (!focused) return {};
+  if (!focusNonce) return { "data-focused-message": true };
+  return {
+    "data-focused-message": true,
+    "data-focus-nonce": String(focusNonce),
+    "data-focus-pulse": focusNonce % 2 === 1 ? "odd" : "even",
+  };
+}

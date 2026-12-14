@@ -90,6 +90,8 @@ import {
   LiveCenterFilterPopover,
   LiveCenterLoadingSkeleton,
   LiveCenterRecentlyCompletedSection,
+  LiveCenterTabBar,
+  type LiveCenterTabItem,
 } from "./live-center-controls";
 import {
   GROUP_LABEL_MESSAGES,
@@ -115,7 +117,6 @@ import {
   roomMessageHref,
 } from "./live-center-rows";
 import {
-  LIVE_CENTER_LIVE_DOT,
   LIVE_CENTER_TOOLBAR_ICON_BTN,
   sidebarMessages as tm,
   useDesktopComputer,
@@ -254,7 +255,6 @@ export function LiveCenterPanel({
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
-  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const rowRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const lastOpenedItemIdRef = useRef<string | null>(null);
 
@@ -629,12 +629,7 @@ export function LiveCenterPanel({
     [nowMs, rooms, routinesQuery.data?.items],
   );
 
-  const tabs: ReadonlyArray<{
-    count?: number;
-    id: LiveCenterView;
-    label: string;
-    liveDot?: boolean;
-  }> = [
+  const tabs: readonly LiveCenterTabItem[] = [
     { count: model.counts.totalOpen, id: "all", label: t(m.viewAll) },
     { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
     {
@@ -645,26 +640,6 @@ export function LiveCenterPanel({
     },
     { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
   ];
-
-  const handleTabKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
-    index: number,
-  ) => {
-    let nextIndex: number | undefined;
-    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
-    else if (event.key === "ArrowLeft")
-      nextIndex = (index - 1 + tabs.length) % tabs.length;
-    else if (event.key === "Home") nextIndex = 0;
-    else if (event.key === "End") nextIndex = tabs.length - 1;
-    if (nextIndex === undefined) return;
-    event.preventDefault();
-    const nextTab = tabs[nextIndex];
-    if (!nextTab) return;
-    setView(nextTab.id);
-    const button = tabButtonRefs.current[nextIndex];
-    button?.focus();
-    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  };
 
   const subtitleText =
     model.counts.needsYou > 0 && model.counts.live > 0
@@ -1128,62 +1103,12 @@ export function LiveCenterPanel({
               ) : null}
             </div>
 
-            <div
-              aria-label={t(m.tabsLabel)}
-              className="flex items-center gap-0.5 rounded-lg bg-app-surface-soft p-0.5"
-              role="tablist"
-            >
-              {tabs.map((tab, index) => {
-                const selected = view === tab.id;
-                return (
-                  <button
-                    aria-selected={selected}
-                    className={cn(
-                      "inline-flex h-7 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                      selected
-                        ? "bg-card text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid={`live-center-tab-${tab.id}`}
-                    id={`${titleId}-tab-${tab.id}`}
-                    key={tab.id}
-                    onClick={() => setView(tab.id)}
-                    onKeyDown={(event) => handleTabKeyDown(event, index)}
-                    ref={(node) => {
-                      tabButtonRefs.current[index] = node;
-                    }}
-                    role="tab"
-                    tabIndex={selected ? 0 : -1}
-                    title={
-                      tab.count !== undefined && tab.count > 0
-                        ? `${tab.label} ${tab.count}`
-                        : tab.label
-                    }
-                    type="button"
-                  >
-                    {tab.liveDot ? (
-                      <span
-                        aria-hidden="true"
-                        className={LIVE_CENTER_LIVE_DOT}
-                      />
-                    ) : null}
-                    <span className="truncate">{tab.label}</span>
-                    {tab.count !== undefined && tab.count > 0 ? (
-                      <span
-                        className={cn(
-                          "shrink-0 text-[10px] tabular-nums",
-                          selected
-                            ? "text-muted-foreground"
-                            : "text-muted-foreground/75",
-                        )}
-                      >
-                        {tab.count}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+            <LiveCenterTabBar
+              onSelectView={setView}
+              tabs={tabs}
+              titleId={titleId}
+              view={view}
+            />
 
             {filterActive ? (
               <div className="flex flex-wrap items-center gap-1">
