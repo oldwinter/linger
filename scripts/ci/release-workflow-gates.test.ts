@@ -685,9 +685,18 @@ describe("Release workflow & packaging static gates", () => {
     const prepareRun = (prepare?.steps ?? [])
       .map((s) => s.run ?? "")
       .join("\n");
+    const versionStep = (prepare?.steps ?? []).find((s) => s.id === "version");
+    expect(
+      String(versionStep?.env?.INPUT_VERSION ?? ""),
+      "INPUT_VERSION must not fall back to github.ref_name when workflow_dispatch omits inputs.version",
+    ).not.toContain("github.ref_name");
+    expect(String(versionStep?.env?.REF_NAME ?? "")).toContain(
+      "github.ref_name",
+    );
     expect(prepareRun).toContain('if [ "$EVENT_NAME" = "push" ]; then');
     expect(prepareRun).toContain("DRY_RUN=false");
     expect(prepareRun).toContain("PUBLISH=true");
+    expect(prepareRun).toContain('INPUT="$REF_NAME"');
     expect(prepareRun).toContain('if [ "$INPUT_DRY_RUN" = "true" ]; then');
     expect(prepareRun).toContain("DRY_RUN=true");
     expect(prepareRun).toContain("PUBLISH=false");
