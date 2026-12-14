@@ -113,6 +113,39 @@ describe("update-diagnostics", () => {
     ).toMatchObject({
       errorCategory: "manifest",
     });
+
+    const restrictedIpErr = Object.assign(
+      new Error("Refusing direct update connection to restricted IP address"),
+      { code: "ERR_UPDATE_RESTRICTED_IP" },
+    );
+    expect(
+      classifyUpdateCheckError(
+        new UpdateFetchError(restrictedIpErr.message, {
+          url,
+          cause: restrictedIpErr,
+        }),
+      ),
+    ).toMatchObject({
+      errorCategory: "restricted_ip",
+    });
+
+    const restrictedHostErr = Object.assign(
+      new Error("Refusing update request to restricted host"),
+      { code: "ERR_UPDATE_RESTRICTED_HOST" },
+    );
+    expect(classifyUpdateCheckError(restrictedHostErr, { url })).toMatchObject({
+      errorCategory: "restricted_ip",
+    });
+
+    const blockedRedirectErr = Object.assign(
+      new Error("Refusing update redirect to restricted host"),
+      { code: "ERR_UPDATE_REDIRECT_BLOCKED" },
+    );
+    expect(classifyUpdateCheckError(blockedRedirectErr, { url })).toMatchObject(
+      {
+        errorCategory: "redirect_blocked",
+      },
+    );
   });
 
   it("formats a concise escalated diagnostic summary", () => {
