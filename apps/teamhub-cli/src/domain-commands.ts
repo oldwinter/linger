@@ -42,6 +42,9 @@ import { memoryCommandDefinitions } from "./memory-commands.js";
 import { workItemCommandDefinitions } from "./work-item-commands.js";
 import { crewCommandDefinitions } from "./crew-commands.js";
 import { sidebarCommandDefinitions } from "./sidebar-commands.js";
+import { inboxCommandDefinitions } from "./inbox-commands.js";
+import { roomLifecycleCommandDefinitions } from "./room-lifecycle-commands.js";
+import { messagePinCommandDefinitions } from "./message-pin-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -78,6 +81,9 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...workItemCommandDefinitions,
   ...crewCommandDefinitions,
   ...sidebarCommandDefinitions,
+  ...inboxCommandDefinitions,
+  ...roomLifecycleCommandDefinitions,
+  ...messagePinCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

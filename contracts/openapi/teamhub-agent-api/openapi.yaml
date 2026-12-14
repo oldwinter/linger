@@ -1886,6 +1886,26 @@ paths:
     $ref: "../paths/agent-sidebar.yaml#/setCollapse"
   /api/agent/v1/sidebar/pin:
     $ref: "../paths/agent-sidebar.yaml#/setPin"
+  /api/agent/v1/inbox/needs-you:
+    $ref: "../paths/agent-inbox.yaml#/needsYou"
+  /api/agent/v1/inbox/needs-you/snooze:
+    $ref: "../paths/agent-inbox.yaml#/snooze"
+  /api/agent/v1/inbox/needs-you/unsnooze:
+    $ref: "../paths/agent-inbox.yaml#/unsnooze"
+  /api/agent/v1/rooms/get:
+    $ref: "../paths/agent-room-lifecycle.yaml#/get"
+  /api/agent/v1/rooms/update:
+    $ref: "../paths/agent-room-lifecycle.yaml#/update"
+  /api/agent/v1/rooms/archive:
+    $ref: "../paths/agent-room-lifecycle.yaml#/archive"
+  /api/agent/v1/rooms/delete:
+    $ref: "../paths/agent-room-lifecycle.yaml#/delete"
+  /api/agent/v1/messages/pins/list:
+    $ref: "../paths/agent-message-pins.yaml#/list"
+  /api/agent/v1/messages/pin:
+    $ref: "../paths/agent-message-pins.yaml#/pin"
+  /api/agent/v1/messages/unpin:
+    $ref: "../paths/agent-message-pins.yaml#/unpin"
 components:
   schemas:
     AgentMessageCommitMetadata:

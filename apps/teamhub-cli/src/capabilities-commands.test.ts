@@ -325,4 +325,66 @@ describe("offline capabilities search", () => {
       ).matches.some((m) => m.command === "sidebar sort"),
     ).toBe(true);
   });
+
+  it("discovers Needs You inbox, room lifecycle, and message pin commands in English and Chinese offline", async () => {
+    // Chinese phrases via Unicode escapes to preserve repository English-only hygiene:
+    // Needs You inbox, snooze, archive room, rename room, delete room, pinned messages.
+    const zhInbox = "\u5f85\u4f60\u5904\u7406";
+    const zhSnooze = "\u7a0d\u540e\u63d0\u9192";
+    const zhArchiveRoom = "\u5f52\u6863\u7fa4\u804a";
+    const zhRenameRoom = "\u91cd\u547d\u540d\u7fa4\u804a";
+    const zhDeleteRoom = "\u5220\u9664\u7fa4\u804a";
+    const zhPinMsg = "\u7f6e\u9876\u6d88\u606f";
+
+    const expectations: Array<{
+      queries: string[];
+      expectedCommand: string;
+    }> = [
+      { queries: ["needs you inbox", zhInbox], expectedCommand: "inbox list" },
+      {
+        queries: ["snooze inbox item", zhSnooze],
+        expectedCommand: "inbox snooze",
+      },
+      {
+        queries: ["archive room", zhArchiveRoom],
+        expectedCommand: "room archive",
+      },
+      {
+        queries: ["rename room", zhRenameRoom],
+        expectedCommand: "room update",
+      },
+      {
+        queries: ["delete room", zhDeleteRoom],
+        expectedCommand: "room delete",
+      },
+      {
+        queries: ["pin message", zhPinMsg],
+        expectedCommand: "message pin",
+      },
+      {
+        queries: ["list pinned messages"],
+        expectedCommand: "message pins",
+      },
+    ];
+
+    for (const { queries, expectedCommand } of expectations) {
+      for (const query of queries) {
+        const res = await runOffline([
+          "capabilities",
+          "search",
+          query,
+          "--json",
+        ]);
+        expect(res.code, query).toBe(0);
+        expect(res.fetcher).not.toHaveBeenCalled();
+        const payload = JSON.parse(res.stdout) as {
+          matches: Array<{ command: string }>;
+        };
+        expect(
+          payload.matches.some((m) => m.command === expectedCommand),
+          `expected "${expectedCommand}" for query "${query}", got ${JSON.stringify(payload.matches.map((m) => m.command))}`,
+        ).toBe(true);
+      }
+    }
+  });
 });

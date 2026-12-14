@@ -2984,6 +2984,179 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/inbox/needs-you": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Read the Sponsor's Needs You inbox snapshot (pending decisions, waiting Work Items, blocked terminals, and due tracking items).
+     * @description Resolves tenant and account strictly from the authenticated Sponsor. Pending decisions are read-only for Agents and must be decided by the Human in the UI.
+     */
+    get: operations["getAgentNeedsYouInbox"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/inbox/needs-you/snooze": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Snooze one authorized Needs You inbox item until a future UTC timestamp. */
+    post: operations["snoozeAgentNeedsYouInboxItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/inbox/needs-you/unsnooze": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clear the snooze deadline on one authorized Needs You inbox item immediately. */
+    post: operations["unsnoozeAgentNeedsYouInboxItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/get": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read metadata, archive state, and subtype details of one Room in the Sponsor's Tenant. */
+    post: operations["getAgentRoom"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update a Room's name or description for its owner. */
+    post: operations["updateAgentRoom"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Archive or unarchive a Room for its owner. */
+    post: operations["updateAgentRoomArchive"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request permanent Room deletion behind a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["deleteAgentRoom"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/messages/pins/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List pinned messages in a Room, newest pin first. */
+    post: operations["listAgentMessagePins"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/messages/pin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Pin one conversation message to the Room's Pinned list (idempotent). */
+    post: operations["pinAgentMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/messages/unpin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Unpin one conversation message from the Room's Pinned list (idempotent). */
+    post: operations["unpinAgentMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -7684,6 +7857,228 @@ export interface components {
       pinned: boolean;
       order_only?: boolean;
       operation_id?: string;
+    };
+    AgentNeedsYouInboxCounts: {
+      /** @description Unsnoozed pending decisions, blocked herdr-core terminals, and due tracking items. */
+      needs_you: number;
+      /** @description Unsnoozed waiting Work Items and waiting-for-approval Tasks. */
+      waiting: number;
+      /** @description Total currently snoozed inbox items across all categories. */
+      snoozed: number;
+    };
+    /**
+     * @description Room kind holding an inbox decision or task.
+     * @enum {string}
+     */
+    AgentNeedsYouInboxRoomKind: "room" | "direct" | "thread";
+    /** @description Read-only summary of one pending Typed Card decision awaiting Human action. Agents cannot approve or deny decisions. */
+    AgentNeedsYouInboxDecisionItem: {
+      decision_id: string;
+      message_id: string;
+      room_id: string;
+      room_name: string;
+      room_kind: components["schemas"]["AgentNeedsYouInboxRoomKind"];
+      parent_room_id?: string;
+      alter_ego_task_id?: string;
+      created_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+      room_member_decision_allowed: boolean;
+      card_kind: string;
+      card_title: string;
+      card_status: string;
+      expires_at?: components["schemas"]["Timestamp"];
+      requester_name?: string;
+      decider_name?: string;
+    };
+    /** @description Compact projection of one waiting Work Item or waiting-for-approval Task. */
+    AgentNeedsYouInboxWorkItemEntry: {
+      work_item_id: string;
+      /** Format: int64 */
+      number: number;
+      kind: string;
+      title: string;
+      state: string;
+      priority: string;
+      origin_room_id?: string;
+      origin_room_name?: string;
+      wait_reason?: string;
+      task_status?: string;
+      needs_approval: boolean;
+      pending_decision_ids: string[];
+      snoozed: boolean;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @description Sanitized projection of one blocked herdr-core terminal alert on a Sponsor-owned Local Computer. Local host filesystem paths are redacted. */
+    AgentNeedsYouInboxHerdrTerminalItem: {
+      id: string;
+      computer_id: string;
+      computer_name: string;
+      computer_online: boolean;
+      address: string;
+      machine?: string;
+      /** Format: int64 */
+      turn: number;
+      /** Format: int64 */
+      status_ms: number;
+      app?: string;
+      name?: string;
+      cwd?: string;
+      title?: string;
+      room_id?: string;
+      room_name?: string;
+      work_item_id?: string;
+      block_kind?: string;
+      block_reason?: string;
+      tail?: string;
+      updated_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+    };
+    /**
+     * @description Tracking Item category surfaced in the Needs You inbox.
+     * @enum {string}
+     */
+    AgentNeedsYouInboxTrackingItemKind: "todo" | "question" | "meeting";
+    /** @description Overdue or due-soon open Tracking Item owned by the Sponsor. */
+    AgentNeedsYouInboxTrackingItem: {
+      id: string;
+      kind: components["schemas"]["AgentNeedsYouInboxTrackingItemKind"];
+      content: string;
+      due_at: components["schemas"]["Timestamp"];
+      due_text?: string;
+      source_ref: string;
+      overdue: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+    };
+    /** @description Sanitized Needs You inbox snapshot for the calling Agent's Sponsor. */
+    AgentNeedsYouInboxResponse: {
+      generated_at: components["schemas"]["Timestamp"];
+      counts: components["schemas"]["AgentNeedsYouInboxCounts"];
+      decisions: components["schemas"]["AgentNeedsYouInboxDecisionItem"][];
+      waiting_work_items: components["schemas"]["AgentNeedsYouInboxWorkItemEntry"][];
+      herdr_terminals: components["schemas"]["AgentNeedsYouInboxHerdrTerminalItem"][];
+      due_tracking_items: components["schemas"]["AgentNeedsYouInboxTrackingItem"][];
+      decisions_read_only_note: string;
+    };
+    /**
+     * @description Item category inside the Sponsor's Needs You inbox.
+     * @enum {string}
+     */
+    AgentNeedsYouInboxItemKind:
+      | "decision"
+      | "work_item"
+      | "herdr_terminal"
+      | "tracking_item";
+    AgentNeedsYouInboxSnoozeRequest: {
+      item_kind: components["schemas"]["AgentNeedsYouInboxItemKind"];
+      item_id: string;
+      snoozed_until: components["schemas"]["Timestamp"];
+      operation_id?: string;
+    };
+    AgentNeedsYouInboxSnoozeResponse: {
+      item_kind: components["schemas"]["AgentNeedsYouInboxItemKind"];
+      item_id: string;
+      snoozed: boolean;
+      snoozed_until?: components["schemas"]["Timestamp"];
+    };
+    AgentNeedsYouInboxUnsnoozeRequest: {
+      item_kind: components["schemas"]["AgentNeedsYouInboxItemKind"];
+      item_id: string;
+      operation_id?: string;
+    };
+    AgentRoomGetRequest: {
+      room_id?: string;
+    };
+    /**
+     * @description Room subtype.
+     * @enum {string}
+     */
+    AgentRoomKind: "room" | "direct" | "thread";
+    AgentRoomActorSummary: {
+      id: string;
+      kind: string;
+      display_name: string;
+    };
+    /** @description Sanitized Room detail projection scoped strictly to the Sponsor's active Tenant. */
+    AgentRoomDetail: {
+      id: string;
+      tenant_id: string;
+      name: string;
+      description?: string;
+      kind: components["schemas"]["AgentRoomKind"];
+      archived: boolean;
+      archived_at?: components["schemas"]["Timestamp"];
+      parent_room_id?: string;
+      root_message_id?: string;
+      side_chat_of_room_id?: string;
+      side_chat_kind?: string;
+      channel?: string;
+      participation?: string;
+      created_by?: components["schemas"]["AgentRoomActorSummary"];
+      direct_peer?: components["schemas"]["AgentRoomActorSummary"];
+      direct_peer_active?: boolean;
+      direct_peer_archived?: boolean;
+      /** Format: int64 */
+      snapshot_room_seq?: number;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentRoomUpdateRequest: {
+      room_id?: string;
+      name?: string;
+      description?: string;
+      operation_id?: string;
+    };
+    AgentRoomArchiveRequest: {
+      room_id?: string;
+      archived: boolean;
+      operation_id?: string;
+    };
+    AgentRoomDeleteRequest: {
+      room_id: string;
+      rationale?: string;
+      operation_id?: string;
+    };
+    AgentMessagePinsListRequest: {
+      room_id?: string;
+    };
+    AgentMessagePinAuthor: {
+      id: string;
+      kind: string;
+      display_name: string;
+    };
+    AgentMessagePinItem: {
+      message_id: string;
+      room_id: string;
+      /** Format: int64 */
+      room_seq: number;
+      body: string;
+      message_kind?: string;
+      reply_to_message_id?: string;
+      author: components["schemas"]["AgentMessagePinAuthor"];
+      pinned_by_actor_id: string;
+      pinned_at: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    AgentMessagePinsListResponse: {
+      room_id: string;
+      items: components["schemas"]["AgentMessagePinItem"][];
+    };
+    AgentMessagePinMutationRequest: {
+      room_id?: string;
+      message_id: string;
+      operation_id?: string;
+    };
+    AgentMessagePinMutationResponse: {
+      room_id: string;
+      message_id: string;
+      pinned: boolean;
     };
   };
   responses: {
@@ -13288,6 +13683,308 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentNeedsYouInbox: {
+    parameters: {
+      query?: {
+        include_snoozed?: boolean;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Needs You inbox snapshot for the Sponsor. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentNeedsYouInboxResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  snoozeAgentNeedsYouInboxItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentNeedsYouInboxSnoozeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snooze state for the inbox item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentNeedsYouInboxSnoozeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  unsnoozeAgentNeedsYouInboxItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentNeedsYouInboxUnsnoozeRequest"];
+      };
+    };
+    responses: {
+      /** @description Cleared snooze state for the inbox item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentNeedsYouInboxSnoozeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentRoom: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRoomGetRequest"];
+      };
+    };
+    responses: {
+      /** @description Sanitized Room detail projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoomDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentRoom: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRoomUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Room detail projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoomDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentRoomArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRoomArchiveRequest"];
+      };
+    };
+    responses: {
+      /** @description Room detail with updated archive status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoomDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentRoom: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRoomDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMessagePins: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMessagePinsListRequest"];
+      };
+    };
+    responses: {
+      /** @description Pinned messages in the Room. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMessagePinsListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  pinAgentMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMessagePinMutationRequest"];
+      };
+    };
+    responses: {
+      /** @description Message pinned to the Room. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMessagePinMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  unpinAgentMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMessagePinMutationRequest"];
+      };
+    };
+    responses: {
+      /** @description Message removed from the Room's Pinned list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMessagePinMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

@@ -1149,6 +1149,90 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     false,
 		Stage1SensitiveWrite:    true,
 	},
+
+	// Needs You inbox CLI parity (Wave 2).
+	"inbox_needs_you_list": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"inbox_needs_you_snooze": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"inbox_needs_you_unsnooze": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+
+	// Room lifecycle CLI parity (Wave 2).
+	"room_get": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"room_update": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"room_archive_update": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"room_delete": {
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	},
+
+	// Message pinning CLI parity (Wave 2).
+	"message_pins_list": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"message_pin_add": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"message_pin_remove": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
 }
 
 // LookupActionPolicy returns the declared ActionPolicy for action. Any action

@@ -1,0 +1,131 @@
+components:
+  schemas:
+    AgentMessagePinAuthor:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - display_name
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 32
+        display_name:
+          type: string
+          maxLength: 200
+
+    AgentMessagePinItem:
+      type: object
+      additionalProperties: false
+      required:
+        - message_id
+        - room_id
+        - room_seq
+        - body
+        - author
+        - pinned_by_actor_id
+        - pinned_at
+        - created_at
+      properties:
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        body:
+          type: string
+          maxLength: 32000
+        message_kind:
+          type: string
+          maxLength: 64
+        reply_to_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        author:
+          $ref: "#/components/schemas/AgentMessagePinAuthor"
+        pinned_by_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        pinned_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentMessagePinsListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMessagePinsListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+        - items
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/AgentMessagePinItem"
+
+    AgentMessagePinMutationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - message_id
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentMessagePinMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+        - message_id
+        - pinned
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        pinned:
+          type: boolean

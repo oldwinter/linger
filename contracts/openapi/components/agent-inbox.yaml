@@ -1,0 +1,425 @@
+components:
+  schemas:
+    AgentNeedsYouInboxItemKind:
+      type: string
+      enum: [decision, work_item, herdr_terminal, tracking_item]
+      x-enum-varnames:
+        - AgentNeedsYouInboxItemKindDecision
+        - AgentNeedsYouInboxItemKindWorkItem
+        - AgentNeedsYouInboxItemKindHerdrTerminal
+        - AgentNeedsYouInboxItemKindTrackingItem
+      description: Item category inside the Sponsor's Needs You inbox.
+
+    AgentNeedsYouInboxRoomKind:
+      type: string
+      enum: [room, direct, thread]
+      x-enum-varnames:
+        - AgentNeedsYouInboxRoomKindRoom
+        - AgentNeedsYouInboxRoomKindDirect
+        - AgentNeedsYouInboxRoomKindThread
+      description: Room kind holding an inbox decision or task.
+
+    AgentNeedsYouInboxTrackingItemKind:
+      type: string
+      enum: [todo, question, meeting]
+      x-enum-varnames:
+        - AgentNeedsYouInboxTrackingItemKindTodo
+        - AgentNeedsYouInboxTrackingItemKindQuestion
+        - AgentNeedsYouInboxTrackingItemKindMeeting
+      description: Tracking Item category surfaced in the Needs You inbox.
+
+    AgentNeedsYouInboxCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - needs_you
+        - waiting
+        - snoozed
+      properties:
+        needs_you:
+          type: integer
+          minimum: 0
+          description: Unsnoozed pending decisions, blocked herdr-core terminals, and due tracking items.
+        waiting:
+          type: integer
+          minimum: 0
+          description: Unsnoozed waiting Work Items and waiting-for-approval Tasks.
+        snoozed:
+          type: integer
+          minimum: 0
+          description: Total currently snoozed inbox items across all categories.
+
+    AgentNeedsYouInboxDecisionItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Read-only summary of one pending Typed Card decision awaiting Human
+        action. Agents cannot approve or deny decisions.
+      required:
+        - decision_id
+        - message_id
+        - room_id
+        - room_name
+        - room_kind
+        - created_at
+        - snoozed
+        - room_member_decision_allowed
+        - card_kind
+        - card_title
+        - card_status
+      properties:
+        decision_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 240
+        room_kind:
+          $ref: "#/components/schemas/AgentNeedsYouInboxRoomKind"
+        parent_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        alter_ego_task_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
+        room_member_decision_allowed:
+          type: boolean
+        card_kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+        card_title:
+          type: string
+          maxLength: 300
+        card_status:
+          type: string
+          minLength: 1
+          maxLength: 64
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        requester_name:
+          type: string
+          maxLength: 160
+        decider_name:
+          type: string
+          maxLength: 160
+
+    AgentNeedsYouInboxWorkItemEntry:
+      type: object
+      additionalProperties: false
+      description: >-
+        Compact projection of one waiting Work Item or waiting-for-approval Task.
+      required:
+        - work_item_id
+        - number
+        - kind
+        - title
+        - state
+        - priority
+        - needs_approval
+        - pending_decision_ids
+        - snoozed
+        - created_at
+        - updated_at
+      properties:
+        work_item_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        number:
+          type: integer
+          format: int64
+          minimum: 1
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+        title:
+          type: string
+          maxLength: 240
+        state:
+          type: string
+          minLength: 1
+          maxLength: 64
+        priority:
+          type: string
+          minLength: 1
+          maxLength: 64
+        origin_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        origin_room_name:
+          type: string
+          maxLength: 240
+        wait_reason:
+          type: string
+          maxLength: 500
+        task_status:
+          type: string
+          maxLength: 64
+        needs_approval:
+          type: boolean
+        pending_decision_ids:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        snoozed:
+          type: boolean
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentNeedsYouInboxHerdrTerminalItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized projection of one blocked herdr-core terminal alert on a
+        Sponsor-owned Local Computer. Local host filesystem paths are redacted.
+      required:
+        - id
+        - computer_id
+        - computer_name
+        - computer_online
+        - address
+        - turn
+        - status_ms
+        - updated_at
+        - snoozed
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        computer_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        computer_online:
+          type: boolean
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        machine:
+          type: string
+          maxLength: 128
+        turn:
+          type: integer
+          format: int64
+          minimum: 0
+        status_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        app:
+          type: string
+          maxLength: 120
+        name:
+          type: string
+          maxLength: 200
+        cwd:
+          type: string
+          maxLength: 512
+        title:
+          type: string
+          maxLength: 500
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_name:
+          type: string
+          maxLength: 240
+        work_item_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        block_kind:
+          type: string
+          maxLength: 120
+        block_reason:
+          type: string
+          maxLength: 2000
+        tail:
+          type: string
+          maxLength: 4000
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
+
+    AgentNeedsYouInboxTrackingItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Overdue or due-soon open Tracking Item owned by the Sponsor.
+      required:
+        - id
+        - kind
+        - content
+        - due_at
+        - source_ref
+        - overdue
+        - created_at
+        - updated_at
+        - snoozed
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/AgentNeedsYouInboxTrackingItemKind"
+        content:
+          type: string
+          maxLength: 240
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        due_text:
+          type: string
+          maxLength: 500
+        source_ref:
+          type: string
+          maxLength: 2048
+        overdue:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
+
+    AgentNeedsYouInboxResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized Needs You inbox snapshot for the calling Agent's Sponsor.
+      required:
+        - generated_at
+        - counts
+        - decisions
+        - waiting_work_items
+        - herdr_terminals
+        - due_tracking_items
+        - decisions_read_only_note
+      properties:
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        counts:
+          $ref: "#/components/schemas/AgentNeedsYouInboxCounts"
+        decisions:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentNeedsYouInboxDecisionItem"
+        waiting_work_items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentNeedsYouInboxWorkItemEntry"
+        herdr_terminals:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentNeedsYouInboxHerdrTerminalItem"
+        due_tracking_items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentNeedsYouInboxTrackingItem"
+        decisions_read_only_note:
+          type: string
+          minLength: 1
+          maxLength: 512
+
+    AgentNeedsYouInboxSnoozeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - item_kind
+        - item_id
+        - snoozed_until
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/AgentNeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentNeedsYouInboxUnsnoozeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - item_kind
+        - item_id
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/AgentNeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentNeedsYouInboxSnoozeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - item_kind
+        - item_id
+        - snoozed
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/AgentNeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        snoozed:
+          type: boolean
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
