@@ -5,10 +5,8 @@ import {
   LocalRuntimeAdmissionUnavailableError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
-import {
-  RunnerGatewayError,
-  RunnerWorkspaceGrantReadOnlyError,
-} from "../../../src/agent/runner-gateway/runner-operation.js";
+import { RunnerGatewayError } from "../../../src/agent/runner-gateway/runner-operation.js";
+import { RunnerWorkspaceGrantReadOnlyError } from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import {
   acceptReadyConnection,

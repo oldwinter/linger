@@ -75,8 +75,8 @@ func isWindowsTransientReplaceError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
-func replaceProjectionFile(ctx context.Context, root *os.Root, source, target string) error {
-	return replaceProjectionFileWithRetry(ctx, source, target, projectionReplaceOps{
+func platformProjectionReplaceOps(root *os.Root) (projectionReplaceOps, bool) {
+	return projectionReplaceOps{
 		stat:           root.Stat,
 		chmod:          func(name string, mode os.FileMode) error { return chmodOpened(root, name, mode) },
 		rename:         root.Rename,
@@ -85,7 +85,7 @@ func replaceProjectionFile(ctx context.Context, root *os.Root, source, target st
 		maxTotalWait:   windowsReplaceMaxTotalWait,
 		rollbackDelays: defaultRollbackRetryDelays,
 		sleep:          sleepWithContext,
-	})
+	}, true
 }
 
 func removeTemporaryCLIFile(root *os.Root, relative string) error {

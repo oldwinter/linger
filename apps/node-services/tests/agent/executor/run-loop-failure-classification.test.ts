@@ -17,8 +17,8 @@ import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-g
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
-  RunnerWorkspaceGrantReadOnlyError,
 } from "../../../src/agent/runner-gateway/runner-operation.js";
+import { RunnerWorkspaceGrantReadOnlyError } from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
 import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
 
 const ROOM_REF = {

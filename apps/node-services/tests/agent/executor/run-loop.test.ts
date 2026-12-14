@@ -4200,14 +4200,12 @@ describe("RunLoop", () => {
       expect(harness.state.getLocalRun(runId)?.status).toBe("failed"),
     );
     expect(harness.provider.starts).toHaveLength(2);
+    const expectedDetail =
+      "stage=operation_admission; code=EXECUTION_NOT_ADMITTED; error=ProviderRunStartError";
     expect(harness.state.getLocalRun(runId)?.terminal).toEqual({
       type: "failed",
       error: "Local Computer is restarting (update_install)",
-      failure: {
-        code: "computer_unavailable",
-        detail:
-          "stage=operation_admission; code=EXECUTION_NOT_ADMITTED; error=ProviderRunStartError",
-      },
+      failure: { code: "computer_unavailable", detail: expectedDetail },
     });
     await harness.execution.drain({ cancelActive: false });
     harness.state.close();

@@ -127,6 +127,19 @@ func retryProjectionFileOp(
 	}
 }
 
+func replaceProjectionFile(ctx context.Context, root *os.Root, source, target string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	ops, hasRetry := platformProjectionReplaceOps(root)
+	if !hasRetry {
+		return root.Rename(source, target)
+	}
+	return replaceProjectionFileWithRetry(ctx, source, target, ops)
+}
+
 func replaceProjectionFileWithRetry(ctx context.Context, source, target string, ops projectionReplaceOps) error {
 	if ctx == nil {
 		ctx = context.Background()

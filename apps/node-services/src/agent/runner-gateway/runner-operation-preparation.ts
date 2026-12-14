@@ -33,11 +33,19 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerOperationState,
-  RunnerWorkspaceGrantReadOnlyError,
   type RunnerOperationTarget,
   type RunnerProviderPrepareOptions,
   type RunnerProviderPrepareTarget,
 } from "./runner-operation.js";
+
+export class RunnerWorkspaceGrantReadOnlyError extends RunnerGatewayError {
+  readonly code = "workspace_grant_read_only";
+
+  constructor(message = "Runner workspace grant is read-only") {
+    super(message);
+    this.name = "RunnerWorkspaceGrantReadOnlyError";
+  }
+}
 
 export {
   computeEstimatedContextBreakdown,

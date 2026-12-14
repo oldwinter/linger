@@ -9,8 +9,8 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerOperationError,
-  RunnerWorkspaceGrantReadOnlyError,
 } from "./runner-operation.js";
+import { RunnerWorkspaceGrantReadOnlyError } from "./runner-operation-preparation.js";
 import {
   ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,

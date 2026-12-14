@@ -3,7 +3,6 @@
 package lingercontext
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -15,13 +14,8 @@ const contextFileOpenFlags = os.O_RDONLY | syscall.O_NONBLOCK
 
 func validatePlatformRelativePath(string) error { return nil }
 func validatePlatformMappings([]Mapping) error  { return nil }
-func replaceProjectionFile(ctx context.Context, root *os.Root, source, target string) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	return root.Rename(source, target)
+func platformProjectionReplaceOps(*os.Root) (projectionReplaceOps, bool) {
+	return projectionReplaceOps{}, false
 }
 func removeTemporaryCLIFile(root *os.Root, relative string) error {
 	err := root.Remove(relative)
