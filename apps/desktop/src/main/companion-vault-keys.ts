@@ -109,6 +109,18 @@ export interface CompanionVaultKeyStoreOptions {
   ) => Promise<SaveDialogReturnValue>;
   readonly log?: Logger;
   readonly now?: () => Date;
+  readonly platform?: NodeJS.Platform;
+}
+
+function hasSafeStorageMethods(
+  backend: SafeStorageBackend | undefined,
+): backend is SafeStorageBackend {
+  return Boolean(
+    backend &&
+    typeof backend.isEncryptionAvailable === "function" &&
+    typeof backend.encryptString === "function" &&
+    typeof backend.decryptString === "function",
+  );
 }
 
 interface EncryptedEnvelope {
@@ -431,6 +443,8 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
     | undefined;
   readonly #log: Logger | undefined;
   readonly #now: () => Date;
+  readonly #platform: NodeJS.Platform;
+  #lastExplicitUnavailableReason: string | undefined;
 
   constructor(options: CompanionVaultKeyStoreOptions) {
     this.#storageDir = options.storageDir;
@@ -439,6 +453,7 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
     this.#showSaveDialog = options.showSaveDialog;
     this.#log = options.log;
     this.#now = options.now ?? (() => new Date());
+    this.#platform = options.platform ?? process.platform;
   }
 
   get vaultKeyPath(): string {
@@ -449,50 +464,113 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
     return path.join(this.#storageDir, COMPANION_ENTITLEMENT_FILENAME);
   }
 
-  #safeStorageUnavailableReason(): string | undefined {
+  #structuralUnavailableReason(): string | undefined {
     if (!this.#storageDir) {
       return "Desktop user data directory is unavailable; Vault Master Key caching is disabled.";
     }
-    if (
-      !this.#safeStorage ||
-      typeof this.#safeStorage.isEncryptionAvailable !== "function" ||
-      typeof this.#safeStorage.encryptString !== "function" ||
-      typeof this.#safeStorage.decryptString !== "function"
-    ) {
+    if (!hasSafeStorageMethods(this.#safeStorage)) {
       return "OS keychain encryption (safeStorage) is unavailable; the Vault Master Key cannot be cached on disk in plaintext.";
-    }
-    try {
-      if (!this.#safeStorage.isEncryptionAvailable()) {
-        return "OS keychain encryption (safeStorage) is unavailable on this session; unlock with your Recovery Phrase in memory only.";
-      }
-      if (typeof this.#safeStorage.getSelectedStorageBackend === "function") {
-        const backend = this.#safeStorage.getSelectedStorageBackend();
-        if (backend === "basic_text") {
-          return "OS keyring backend fell back to basic_text; refusing to persist the Vault Master Key without OS keyring encryption.";
-        }
-      }
-    } catch {
-      return "OS keychain encryption check failed; refusing to persist the Vault Master Key.";
     }
     return undefined;
   }
 
+  #probeSafeStorageUnavailableReason(): string | undefined {
+    const structuralReason = this.#structuralUnavailableReason();
+    if (structuralReason !== undefined) {
+      return structuralReason;
+    }
+    try {
+      if (!this.#safeStorage!.isEncryptionAvailable()) {
+        const reason =
+          "OS keychain encryption (safeStorage) is unavailable on this session; unlock with your Recovery Phrase in memory only.";
+        this.#lastExplicitUnavailableReason = reason;
+        return reason;
+      }
+      if (typeof this.#safeStorage!.getSelectedStorageBackend === "function") {
+        const backend = this.#safeStorage!.getSelectedStorageBackend();
+        if (backend === "basic_text") {
+          const reason =
+            "OS keyring backend fell back to basic_text; refusing to persist the Vault Master Key without OS keyring encryption.";
+          this.#lastExplicitUnavailableReason = reason;
+          return reason;
+        }
+      }
+    } catch {
+      const reason =
+        "OS keychain encryption check failed; refusing to persist the Vault Master Key.";
+      this.#lastExplicitUnavailableReason = reason;
+      return reason;
+    }
+    this.#lastExplicitUnavailableReason = undefined;
+    return undefined;
+  }
+
+  #passiveUnavailableReason(): string | undefined {
+    const structuralReason = this.#structuralUnavailableReason();
+    if (structuralReason !== undefined) {
+      return structuralReason;
+    }
+    if (this.#platform === "darwin") {
+      // On macOS, Electron safeStorage.isEncryptionAvailable() synchronously
+      // invokes SecItemCopyMatching on the main thread and can trigger a
+      // blocking SecurityAgent Keychain prompt after app signature changes.
+      // Passive status checks stay lazy until an explicit store/load probes it.
+      return this.#lastExplicitUnavailableReason;
+    }
+    return this.#probeSafeStorageUnavailableReason();
+  }
+
   isEncryptionAvailable(): boolean {
-    return this.#safeStorageUnavailableReason() === undefined;
+    return this.#passiveUnavailableReason() === undefined;
   }
 
   async hasCachedVaultKey(): Promise<boolean> {
-    if (!this.isEncryptionAvailable()) return false;
+    if (this.#structuralUnavailableReason() !== undefined) return false;
+    let envelope: EncryptedEnvelope | null;
     try {
-      const envelope = await readEnvelopeFile(this.vaultKeyPath);
-      return envelope !== null;
+      envelope = await readEnvelopeFile(this.vaultKeyPath);
     } catch {
       return false;
     }
+    if (envelope === null) return false;
+    if (this.#platform === "darwin") {
+      return true;
+    }
+    return this.#probeSafeStorageUnavailableReason() === undefined;
   }
 
   async getStatus(): Promise<CompanionVaultKeyCacheStatus> {
-    const degradedReason = this.#safeStorageUnavailableReason();
+    const structuralReason = this.#structuralUnavailableReason();
+    if (structuralReason !== undefined) {
+      return {
+        encryptionAvailable: false,
+        hasCachedVaultKey: false,
+        hasCachedEntitlement: false,
+        degradedReason: structuralReason,
+      };
+    }
+
+    const [vaultEnvelope, entitlementEnvelope] = await Promise.all([
+      readEnvelopeFile(this.vaultKeyPath).catch(() => null),
+      readEnvelopeFile(this.entitlementPath).catch(() => null),
+    ]);
+
+    if (this.#platform === "darwin") {
+      return {
+        encryptionAvailable: this.#lastExplicitUnavailableReason === undefined,
+        hasCachedVaultKey: vaultEnvelope !== null,
+        hasCachedEntitlement: entitlementEnvelope !== null,
+        ...(vaultEnvelope?.vaultId ? { vaultId: vaultEnvelope.vaultId } : {}),
+        ...(vaultEnvelope?.updatedAt
+          ? { updatedAt: vaultEnvelope.updatedAt }
+          : {}),
+        ...(this.#lastExplicitUnavailableReason !== undefined
+          ? { degradedReason: this.#lastExplicitUnavailableReason }
+          : {}),
+      };
+    }
+
+    const degradedReason = this.#probeSafeStorageUnavailableReason();
     if (degradedReason !== undefined) {
       return {
         encryptionAvailable: false,
@@ -501,10 +579,6 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
         degradedReason,
       };
     }
-    const [vaultEnvelope, entitlementEnvelope] = await Promise.all([
-      readEnvelopeFile(this.vaultKeyPath).catch(() => null),
-      readEnvelopeFile(this.entitlementPath).catch(() => null),
-    ]);
     return {
       encryptionAvailable: true,
       hasCachedVaultKey: vaultEnvelope !== null,
@@ -519,7 +593,7 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
   async storeVaultKey(
     request: DesktopCompanionStoreVaultKeyRequest,
   ): Promise<DesktopCompanionStoreVaultKeyResult> {
-    const unavailableReason = this.#safeStorageUnavailableReason();
+    const unavailableReason = this.#probeSafeStorageUnavailableReason();
     if (unavailableReason !== undefined) {
       return {
         ok: false,
@@ -599,12 +673,30 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
     const keyBase64 = decoded.bytes.toString("base64");
     const keyHex = decoded.bytes.toString("hex");
     try {
-      const previousEnvelope = await readEnvelopeFile(this.vaultKeyPath).catch(
-        () => null,
-      );
-      const encryptedKey = Buffer.from(
-        this.#safeStorage!.encryptString(keyBase64),
-      );
+      let encryptedKey: Buffer;
+      let encryptedEntitlement: Buffer | undefined;
+      try {
+        encryptedKey = Buffer.from(this.#safeStorage!.encryptString(keyBase64));
+        if (typeof entitlementToStore === "string") {
+          encryptedEntitlement = Buffer.from(
+            this.#safeStorage!.encryptString(entitlementToStore),
+          );
+        }
+      } catch (error) {
+        const reason =
+          "OS keychain encryption failed or was denied; refusing to persist the Vault Master Key.";
+        this.#lastExplicitUnavailableReason = reason;
+        this.#log?.warn("companion.vault_key_encrypt_failed", {
+          error: sanitizeErrorForRenderer(error),
+        });
+        return {
+          ok: false,
+          code: "SAFE_STORAGE_UNAVAILABLE",
+          encryptionAvailable: false,
+          message: reason,
+        };
+      }
+
       if (
         encryptedKey.byteLength === 0 ||
         ciphertextContainsPlaintext(encryptedKey, [
@@ -621,7 +713,26 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
             "Encrypted key output failed safety validation; refusing to persist.",
         };
       }
+      if (
+        typeof entitlementToStore === "string" &&
+        (!encryptedEntitlement ||
+          encryptedEntitlement.byteLength === 0 ||
+          ciphertextContainsPlaintext(encryptedEntitlement, [
+            entitlementToStore,
+          ]))
+      ) {
+        return {
+          ok: false,
+          code: "STORAGE_FAILED",
+          encryptionAvailable: true,
+          message:
+            "Encrypted entitlement output failed safety validation; refusing to persist.",
+        };
+      }
 
+      const previousEnvelope = await readEnvelopeFile(this.vaultKeyPath).catch(
+        () => null,
+      );
       const keyEnvelope: EncryptedEnvelope = {
         version: ENVELOPE_VERSION,
         encoding: ENVELOPE_ENCODING,
@@ -636,24 +747,7 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
       );
 
       let hasCachedEntitlement = false;
-      if (typeof entitlementToStore === "string") {
-        const encryptedEntitlement = Buffer.from(
-          this.#safeStorage!.encryptString(entitlementToStore),
-        );
-        if (
-          encryptedEntitlement.byteLength === 0 ||
-          ciphertextContainsPlaintext(encryptedEntitlement, [
-            entitlementToStore,
-          ])
-        ) {
-          return {
-            ok: false,
-            code: "STORAGE_FAILED",
-            encryptionAvailable: true,
-            message:
-              "Encrypted entitlement output failed safety validation; refusing to persist.",
-          };
-        }
+      if (encryptedEntitlement) {
         const entitlementEnvelope: EncryptedEnvelope = {
           version: ENVELOPE_VERSION,
           encoding: ENVELOPE_ENCODING,
@@ -708,7 +802,7 @@ export class CompanionVaultKeyStore implements CompanionVaultKeysHost {
   }
 
   async loadVaultKey(): Promise<DesktopCompanionLoadVaultKeyResult> {
-    const unavailableReason = this.#safeStorageUnavailableReason();
+    const unavailableReason = this.#probeSafeStorageUnavailableReason();
     if (unavailableReason !== undefined) {
       return {
         ok: false,
@@ -1004,6 +1098,7 @@ export interface ElectronCompanionStoreDeps {
   readonly getSafeStorage?: () => SafeStorageBackend | undefined;
   readonly getWindow: () => BaseWindow | undefined;
   readonly log?: Logger;
+  readonly platform?: NodeJS.Platform;
 }
 
 function tryResolve<T>(getter: (() => T) | undefined): T | undefined {
@@ -1032,39 +1127,29 @@ export function createElectronCompanionVaultKeyStore(
   const downloadsDir = safeGetPath("downloads");
   const resolvedSafeStorage = tryResolve(deps.getSafeStorage);
 
-  const safeStorageProxy: SafeStorageBackend = {
-    isEncryptionAvailable: () => {
-      const backend = resolvedSafeStorage ?? tryResolve(deps.getSafeStorage);
-      return typeof backend?.isEncryptionAvailable === "function"
-        ? backend.isEncryptionAvailable()
-        : false;
-    },
-    encryptString: (plainText: string) => {
-      const backend = resolvedSafeStorage ?? tryResolve(deps.getSafeStorage);
-      if (typeof backend?.encryptString !== "function") {
-        throw new Error("safeStorage.encryptString is unavailable");
-      }
-      return backend.encryptString(plainText);
-    },
-    decryptString: (encrypted: Buffer) => {
-      const backend = resolvedSafeStorage ?? tryResolve(deps.getSafeStorage);
-      if (typeof backend?.decryptString !== "function") {
-        throw new Error("safeStorage.decryptString is unavailable");
-      }
-      return backend.decryptString(encrypted);
-    },
-    getSelectedStorageBackend: () => {
-      const backend = resolvedSafeStorage ?? tryResolve(deps.getSafeStorage);
-      return typeof backend?.getSelectedStorageBackend === "function"
-        ? backend.getSelectedStorageBackend()
-        : "";
-    },
-  };
+  const safeStorageProxy: SafeStorageBackend | undefined =
+    hasSafeStorageMethods(resolvedSafeStorage)
+      ? {
+          isEncryptionAvailable: () =>
+            resolvedSafeStorage.isEncryptionAvailable(),
+          encryptString: (plainText: string) =>
+            resolvedSafeStorage.encryptString(plainText),
+          decryptString: (encrypted: Buffer) =>
+            resolvedSafeStorage.decryptString(encrypted),
+          ...(typeof resolvedSafeStorage.getSelectedStorageBackend ===
+          "function"
+            ? {
+                getSelectedStorageBackend: () =>
+                  resolvedSafeStorage.getSelectedStorageBackend!(),
+              }
+            : {}),
+        }
+      : undefined;
 
   return new CompanionVaultKeyStore({
     storageDir: userData ? path.join(userData, "companion-vault") : "",
     downloadsDir,
-    safeStorage: safeStorageProxy,
+    ...(safeStorageProxy ? { safeStorage: safeStorageProxy } : {}),
     showSaveDialog: async (options: SaveDialogOptions) => {
       const electronDialog = tryResolve(deps.getDialog);
       const showSave = electronDialog?.showSaveDialog;
@@ -1077,6 +1162,7 @@ export function createElectronCompanionVaultKeyStore(
         : showSave(options);
     },
     ...(deps.log ? { log: deps.log } : {}),
+    ...(deps.platform ? { platform: deps.platform } : {}),
   });
 }
 
