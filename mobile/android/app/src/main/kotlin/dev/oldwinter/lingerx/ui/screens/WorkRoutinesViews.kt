@@ -45,14 +45,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoutineCadenceCodec
 import dev.oldwinter.lingerx.core.RoutineCadenceKind
 import dev.oldwinter.lingerx.core.RoutineFormDraft
 import dev.oldwinter.lingerx.core.RoutineFormError
+import dev.oldwinter.lingerx.core.RoutineReasoningEffort
 import dev.oldwinter.lingerx.core.RoutineRecordDto
+import dev.oldwinter.lingerx.core.RoutineResultsToMode
+import dev.oldwinter.lingerx.core.RoutineRunsInMode
 import dev.oldwinter.lingerx.core.RoutineSummaryLabels
+import dev.oldwinter.lingerx.core.RoutineWaitEventSource
 import dev.oldwinter.lingerx.core.WorkController
+import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.core.WorkUiState
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -61,6 +67,7 @@ import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
@@ -76,6 +83,7 @@ internal fun WorkRoutinesSegment(
     ui: WorkUiState,
     controller: WorkController,
     availableRooms: List<RoomListItemDto>,
+    availableActors: List<ActorDto> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -87,6 +95,20 @@ internal fun WorkRoutinesSegment(
     val roomNamesById = remember(availableRooms) {
         availableRooms.associate { it.id to it.name }
     }
+    val actorNamesById = remember(availableActors) {
+        availableActors.associate { it.id to it.displayName }
+    }
+    val agentActors = remember(availableActors) {
+        availableActors.filter { it.kind.equals("agent", ignoreCase = true) }
+    }
+    val workItemLabelsById = remember(ui.issues) {
+        ui.issues.associate { wi ->
+            wi.id to if (wi.number > 0) "#${wi.number}" else wi.id
+        }
+    }
+    val activeIssues = remember(ui.issues) {
+        ui.issues.filter { !it.isArchived }.take(8)
+    }
     val filtered = remember(ui.routines, ui.routineRoomFilter) {
         if (ui.routineRoomFilter.isBlank()) {
             ui.routines
@@ -95,10 +117,15 @@ internal fun WorkRoutinesSegment(
         }
     }
 
+    var detailRoutineId by remember { mutableStateOf<String?>(null) }
     var formDraft by remember { mutableStateOf<RoutineFormDraft?>(null) }
     var editingRoutine by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var runNowTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var deleteTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
+
+    val detailRoutine = remember(detailRoutineId, ui.routines) {
+        detailRoutineId?.let { id -> ui.routines.firstOrNull { it.id == id } }
+    }
 
     val summaryLabels = rememberRoutineSummaryLabels()
     val justNowLabel = stringResource(R.string.common_just_now)
@@ -114,6 +141,19 @@ internal fun WorkRoutinesSegment(
             ?: nonThreadRooms.firstOrNull()?.id.orEmpty()
         formDraft = RoutineCadenceCodec.defaultDraft(
             roomId = defaultRoom,
+            deviceTz = ZoneId.systemDefault().id,
+        )
+    }
+
+    fun openEditForm(rt: RoutineRecordDto) {
+        if (!rt.isEditableSchedule) {
+            detailRoutineId = rt.id
+            return
+        }
+        controller.clearRoutineError()
+        editingRoutine = rt
+        formDraft = RoutineCadenceCodec.fromRoutine(
+            rt = rt,
             deviceTz = ZoneId.systemDefault().id,
         )
     }
@@ -209,10 +249,15 @@ internal fun WorkRoutinesSegment(
                         items = filtered,
                         key = { _, rt -> rt.id },
                     ) { index, rt ->
+                        val workItemLabel = rt.effectiveWorkItemId?.let { id ->
+                            workItemLabelsById[id] ?: id
+                        }
                         WorkRoutineRow(
                             routine = rt,
                             roomName = roomNamesById[rt.roomId] ?: rt.roomId,
                             cadenceSummary = RoutineCadenceCodec.formatSummary(rt, summaryLabels),
+                            workItemLabel = workItemLabel,
+                            justNowLabel = justNowLabel,
                             updatedLabel = formatCompactTimestamp(rt.updatedAt, justNowLabel = justNowLabel),
                             rowBusy = ui.routineBusyId == rt.id,
                             runBusy = ui.routineRunBusyId == rt.id,
@@ -228,14 +273,9 @@ internal fun WorkRoutinesSegment(
                                 haptics?.tick()
                                 runNowTarget = rt
                             },
-                            onEdit = {
+                            onOpenDetail = {
                                 haptics?.tick()
-                                controller.clearRoutineError()
-                                editingRoutine = rt
-                                formDraft = RoutineCadenceCodec.fromRoutine(
-                                    rt = rt,
-                                    deviceTz = ZoneId.systemDefault().id,
-                                )
+                                detailRoutineId = rt.id
                             },
                         )
                         if (index < filtered.lastIndex) {
@@ -247,11 +287,60 @@ internal fun WorkRoutinesSegment(
         }
     }
 
+    detailRoutine?.let { rt ->
+        val workItemLabel = rt.effectiveWorkItemId?.let { id -> workItemLabelsById[id] ?: id }
+        WorkRoutineDetailSheet(
+            routine = rt,
+            roomName = roomNamesById[rt.roomId] ?: rt.roomId,
+            actorNamesById = actorNamesById,
+            workItemLabel = workItemLabel,
+            summaryLabels = summaryLabels,
+            runs = ui.routineRunsById[rt.id].orEmpty(),
+            runsLoading = ui.routineRunsLoadingId == rt.id,
+            runsError = ui.routineRunsErrorById[rt.id],
+            rowBusy = ui.routineBusyId == rt.id,
+            runBusy = ui.routineRunBusyId == rt.id,
+            cancelBusyRunId = ui.routineRunCancelBusyId,
+            onDismiss = { detailRoutineId = null },
+            onLoadRuns = { controller.loadRoutineRuns(rt.id) },
+            onToggleEnabled = { enabled ->
+                haptics?.tick()
+                controller.toggleRoutineEnabled(
+                    rt = rt,
+                    enabled = enabled,
+                    successToast = if (enabled) enabledToast else pausedToast,
+                )
+            },
+            onRequestRunNow = {
+                haptics?.tick()
+                runNowTarget = rt
+            },
+            onRequestEdit = {
+                detailRoutineId = null
+                openEditForm(rt)
+            },
+            onRequestDelete = {
+                detailRoutineId = null
+                deleteTarget = rt
+            },
+            onCancelRun = { runId, canceledToast, acceptedToast ->
+                controller.cancelRoutineRun(
+                    routineId = rt.id,
+                    runId = runId,
+                    canceledToast = canceledToast,
+                    acceptedToast = acceptedToast,
+                )
+            },
+        )
+    }
+
     formDraft?.let { initialDraft ->
         val currentEditTarget = editingRoutine
         WorkRoutineFormSheet(
             initialDraft = initialDraft,
             availableRooms = nonThreadRooms,
+            availableAgents = agentActors,
+            availableWorkItems = activeIssues,
             saving = ui.routineSaveBusy,
             serverError = ui.routineSaveError,
             onDismiss = {
@@ -316,19 +405,23 @@ private fun WorkRoutineRow(
     routine: RoutineRecordDto,
     roomName: String,
     cadenceSummary: String,
+    workItemLabel: String?,
+    justNowLabel: String,
     updatedLabel: String,
     rowBusy: Boolean,
     runBusy: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onRequestRunNow: () -> Unit,
-    onEdit: () -> Unit,
+    onOpenDetail: () -> Unit,
 ) {
     val colors = TownTheme.colors
+    val modelReasoningLabel = modelReasoningBadgeText(routine)
+    val lastFireStatus = routine.parsedLastFireStatus()
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !rowBusy, role = Role.Button, onClick = onEdit)
+            .clickable(enabled = !rowBusy, role = Role.Button, onClick = onOpenDetail)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -358,7 +451,7 @@ private fun WorkRoutineRow(
             }
             Switch(
                 checked = routine.enabled,
-                enabled = !rowBusy,
+                enabled = !rowBusy && !routine.isQuotaReset,
                 onCheckedChange = onToggleEnabled,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = colors.onPrimary,
@@ -391,6 +484,10 @@ private fun WorkRoutineRow(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 TownBadge(
+                    label = routineTypeBadgeLabel(routine),
+                    dotColor = routineTypeBadgeDotColor(routine),
+                )
+                TownBadge(
                     label = if (routine.enabled) {
                         stringResource(R.string.work_routines_enabled)
                     } else {
@@ -398,6 +495,42 @@ private fun WorkRoutineRow(
                     },
                     dotColor = if (routine.enabled) colors.successDot else colors.inkSubtle,
                 )
+                if (!routine.precheckCommand.isNullOrBlank()) {
+                    TownBadge(
+                        label = stringResource(R.string.work_routines_badge_precheck),
+                        dotColor = colors.warn,
+                    )
+                }
+                if (!modelReasoningLabel.isNullOrBlank()) {
+                    TownBadge(label = modelReasoningLabel)
+                }
+                if (lastFireStatus != null) {
+                    val statusLabel = fireStatusLabel(lastFireStatus)
+                    val relTime = routine.lastFireAt?.let {
+                        formatCompactTimestamp(it, justNowLabel = justNowLabel)
+                    }.orEmpty()
+                    TownBadge(
+                        label = if (relTime.isNotBlank()) {
+                            stringResource(R.string.work_routines_last_fire_with_time, statusLabel, relTime)
+                        } else {
+                            statusLabel
+                        },
+                        dotColor = fireStatusDotColor(lastFireStatus),
+                    )
+                }
+                if (!workItemLabel.isNullOrBlank()) {
+                    TownBadge(
+                        label = stringResource(R.string.work_routines_badge_work_item, workItemLabel),
+                    )
+                }
+                routine.watchPr?.let { wp ->
+                    if (wp.awaitingPush) {
+                        TownBadge(
+                            label = stringResource(R.string.work_routines_badge_awaiting_push),
+                            dotColor = colors.warn,
+                        )
+                    }
+                }
                 routine.nextRunAt?.takeIf { it.isNotBlank() }?.let { nextIso ->
                     val formatted = RoutineCadenceCodec.formatIsoShortDateTime(nextIso)
                     if (formatted.isNotBlank()) {
@@ -407,23 +540,25 @@ private fun WorkRoutineRow(
                         )
                     }
                 }
-                if (updatedLabel.isNotBlank()) {
+                if (lastFireStatus == null && updatedLabel.isNotBlank()) {
                     TownBadge(label = updatedLabel)
                 }
             }
 
-            TownCompactButton(
-                label = if (runBusy) {
-                    stringResource(R.string.work_routines_running)
-                } else {
-                    stringResource(R.string.work_routines_run_now)
-                },
-                primary = false,
-                leadingIconRes = R.drawable.ic_town_play,
-                enabled = !runBusy && !rowBusy,
-                loading = runBusy,
-                onClick = onRequestRunNow,
-            )
+            if (!routine.isAppListener && !routine.isQuotaReset) {
+                TownCompactButton(
+                    label = if (runBusy) {
+                        stringResource(R.string.work_routines_running)
+                    } else {
+                        stringResource(R.string.work_routines_run_now)
+                    },
+                    primary = false,
+                    leadingIconRes = R.drawable.ic_town_play,
+                    enabled = !runBusy && !rowBusy,
+                    loading = runBusy,
+                    onClick = onRequestRunNow,
+                )
+            }
         }
     }
 }
@@ -433,6 +568,8 @@ private fun WorkRoutineRow(
 private fun WorkRoutineFormSheet(
     initialDraft: RoutineFormDraft,
     availableRooms: List<RoomListItemDto>,
+    availableAgents: List<ActorDto>,
+    availableWorkItems: List<WorkItemRecordDto>,
     saving: Boolean,
     serverError: String?,
     onDismiss: () -> Unit,
@@ -443,6 +580,17 @@ private fun WorkRoutineFormSheet(
 
     var draft by remember(initialDraft.editingId, initialDraft.roomId) { mutableStateOf(initialDraft) }
     var localError by remember(initialDraft.editingId) { mutableStateOf<RoutineFormError?>(null) }
+    val hasInitialAdvanced = remember(initialDraft.editingId) {
+        initialDraft.mentionActorId.isNotBlank() ||
+            initialDraft.modelOverride.isNotBlank() ||
+            initialDraft.reasoningEffortOverride.isNotBlank() ||
+            initialDraft.missedRunGraceMinutesText.isNotBlank() ||
+            initialDraft.precheckCommand.isNotBlank() ||
+            initialDraft.workItemId.isNotBlank() ||
+            initialDraft.runsInMode != RoutineRunsInMode.ROOM ||
+            initialDraft.resultsToMode != RoutineResultsToMode.ROOM
+    }
+    var showAdvanced by remember(initialDraft.editingId) { mutableStateOf(hasInitialAdvanced) }
 
     val tzOptions = remember(draft.timezone) {
         RoutineCadenceCodec.timezoneOptions(
@@ -457,6 +605,14 @@ private fun WorkRoutineFormSheet(
         RoutineFormError.INSTRUCTION_REQUIRED -> stringResource(R.string.work_routines_err_prompt)
         RoutineFormError.CRON_INVALID -> stringResource(R.string.work_routines_err_cron)
         RoutineFormError.ONCE_DATE_INVALID -> stringResource(R.string.work_routines_err_date)
+        RoutineFormError.WAIT_SOURCE_INVALID -> stringResource(R.string.work_routines_err_wait_source)
+        RoutineFormError.WAIT_KEY_REQUIRED -> stringResource(R.string.work_routines_err_wait_key)
+        RoutineFormError.WAIT_KINDS_INVALID -> stringResource(R.string.work_routines_err_wait_kinds)
+        RoutineFormError.MISSED_GRACE_INVALID -> stringResource(R.string.work_routines_err_grace)
+        RoutineFormError.ORCHESTRATION_INVALID -> stringResource(R.string.work_routines_err_orchestration)
+        RoutineFormError.MENTION_REQUIRED_FOR_MODE -> stringResource(R.string.work_routines_err_mention_required)
+        RoutineFormError.UNSUPPORTED_KIND -> stringResource(R.string.work_routines_err_unsupported)
+        RoutineFormError.READ_ONLY_AUTOMATION -> stringResource(R.string.work_routines_err_readonly)
         null -> serverError
     }
 
@@ -476,6 +632,19 @@ private fun WorkRoutineFormSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (draft.isReadOnly) {
+                val readonlyCopy = when {
+                    draft.kind is RoutineCadenceKind.UNKNOWN -> stringResource(
+                        R.string.work_routines_readonly_unknown,
+                        (draft.kind as RoutineCadenceKind.UNKNOWN).raw.ifBlank { "unknown" },
+                    )
+                    draft.isWatchPr -> stringResource(R.string.work_routines_readonly_watch_pr)
+                    draft.isQuotaReset -> stringResource(R.string.work_routines_readonly_quota_reset)
+                    else -> stringResource(R.string.work_routines_readonly_app_listener)
+                }
+                TownNoticeBanner(message = readonlyCopy, isError = false, isWarning = true)
+            }
+
             if (!errorMessage.isNullOrBlank()) {
                 TownNoticeBanner(message = errorMessage, isError = true)
             }
@@ -514,7 +683,7 @@ private fun WorkRoutineFormSheet(
                 },
                 label = stringResource(R.string.work_routines_name_label),
                 placeholder = stringResource(R.string.work_routines_name_placeholder),
-                enabled = !saving,
+                enabled = !saving && !draft.isReadOnly,
             )
 
             TownTextField(
@@ -528,29 +697,31 @@ private fun WorkRoutineFormSheet(
                 singleLine = false,
                 maxLines = 4,
                 showClearButton = false,
-                enabled = !saving,
+                enabled = !saving && !draft.isReadOnly,
             )
 
-            // Schedule kind chips
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.work_routines_cadence_label),
-                    style = TownTheme.typography.eyebrow,
-                    color = colors.inkMuted,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(0.dp),
-                ) {
-                    RoutineCadenceKind.entries.forEach { kind ->
-                        TownFilterChip(
-                            label = routineKindLabel(kind),
-                            selected = draft.kind == kind,
-                            onClick = {
-                                localError = null
-                                draft = draft.copy(kind = kind)
-                            },
-                        )
+            // Schedule kind chips (only editable kinds; read-only kinds stay locked)
+            if (!draft.isReadOnly) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = stringResource(R.string.work_routines_cadence_label),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
+                    ) {
+                        RoutineCadenceKind.editableKinds.forEach { kind ->
+                            TownFilterChip(
+                                label = routineKindLabel(kind),
+                                selected = draft.kind == kind,
+                                onClick = {
+                                    localError = null
+                                    draft = draft.copy(kind = kind)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -590,7 +761,7 @@ private fun WorkRoutineFormSheet(
                     RoutineTimePickerRow(
                         hour = draft.hour,
                         minute = draft.minute,
-                        enabled = !saving,
+                        enabled = !saving && !draft.isReadOnly,
                         onHourChange = { draft = draft.copy(hour = it) },
                         onMinuteChange = { draft = draft.copy(minute = it) },
                     )
@@ -649,11 +820,55 @@ private fun WorkRoutineFormSheet(
                         },
                         label = stringResource(R.string.work_routines_cron_label),
                         placeholder = stringResource(R.string.work_routines_cron_placeholder),
-                        enabled = !saving,
+                        enabled = !saving && !draft.isReadOnly,
                     )
                 }
 
                 RoutineCadenceKind.ONCE -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_quick_time_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_preset_15m),
+                                selected = false,
+                                onClick = {
+                                    localError = null
+                                    draft = draft.withRelativeTime(15)
+                                },
+                            )
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_preset_1h),
+                                selected = false,
+                                onClick = {
+                                    localError = null
+                                    draft = draft.withRelativeTime(60)
+                                },
+                            )
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_preset_3h),
+                                selected = false,
+                                onClick = {
+                                    localError = null
+                                    draft = draft.withRelativeTime(180)
+                                },
+                            )
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_preset_tomorrow_9),
+                                selected = false,
+                                onClick = {
+                                    localError = null
+                                    draft = draft.withTomorrowMorning()
+                                },
+                            )
+                        }
+                    }
                     TownTextField(
                         value = draft.onceDate,
                         onValueChange = {
@@ -662,35 +877,424 @@ private fun WorkRoutineFormSheet(
                         },
                         label = stringResource(R.string.work_routines_once_date_label),
                         placeholder = stringResource(R.string.work_routines_once_date_placeholder),
-                        enabled = !saving,
+                        enabled = !saving && !draft.isReadOnly,
                     )
                     RoutineTimePickerRow(
                         hour = draft.hour,
                         minute = draft.minute,
-                        enabled = !saving,
+                        enabled = !saving && !draft.isReadOnly,
                         onHourChange = { draft = draft.copy(hour = it) },
                         onMinuteChange = { draft = draft.copy(minute = it) },
                     )
                 }
+
+                RoutineCadenceKind.ONCE_WAIT -> {
+                    if (!draft.isReadOnly) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.work_routines_wait_source_label),
+                                style = TownTheme.typography.eyebrow,
+                                color = colors.inkMuted,
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                RoutineWaitEventSource.userCreatable.forEach { source ->
+                                    TownFilterChip(
+                                        label = waitEventSourceLabel(source.apiValue),
+                                        selected = draft.waitEventSource.equals(source.apiValue, ignoreCase = true),
+                                        onClick = {
+                                            localError = null
+                                            draft = draft.copy(waitEventSource = source.apiValue)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        TownTextField(
+                            value = draft.waitEventKey,
+                            onValueChange = {
+                                localError = null
+                                draft = draft.copy(waitEventKey = it)
+                            },
+                            label = stringResource(R.string.work_routines_wait_key_label),
+                            placeholder = stringResource(R.string.work_routines_wait_key_placeholder),
+                            enabled = !saving,
+                        )
+
+                        TownTextField(
+                            value = draft.waitEventKindsText,
+                            onValueChange = {
+                                localError = null
+                                draft = draft.copy(waitEventKindsText = it)
+                            },
+                            label = stringResource(R.string.work_routines_wait_kinds_label),
+                            placeholder = stringResource(R.string.work_routines_wait_kinds_placeholder),
+                            enabled = !saving,
+                        )
+
+                        if (draft.waitEventSource.equals("github", ignoreCase = true)) {
+                            val selectedKinds = RoutineCadenceCodec.parseWaitEventKinds(draft.waitEventKindsText)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(0.dp),
+                            ) {
+                                RoutineCadenceCodec.GITHUB_WAIT_EVENT_KIND_PRESETS.forEach { preset ->
+                                    val isSelected = preset in selectedKinds
+                                    TownFilterChip(
+                                        label = preset,
+                                        selected = isSelected,
+                                        onClick = {
+                                            localError = null
+                                            val updated = if (isSelected) {
+                                                selectedKinds.filterNot { it == preset }
+                                            } else {
+                                                selectedKinds + preset
+                                            }
+                                            draft = draft.copy(waitEventKindsText = updated.joinToString(", "))
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.work_routines_quick_time_label),
+                                style = TownTheme.typography.eyebrow,
+                                color = colors.inkMuted,
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_preset_1h),
+                                    selected = false,
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.withRelativeTime(60)
+                                    },
+                                )
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_preset_6h),
+                                    selected = false,
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.withRelativeTime(360)
+                                    },
+                                )
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_preset_24h),
+                                    selected = false,
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.withRelativeTime(1440)
+                                    },
+                                )
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_preset_7d),
+                                    selected = false,
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.withRelativeTime(7L * 24L * 60L)
+                                    },
+                                )
+                            }
+                        }
+
+                        TownTextField(
+                            value = draft.onceDate,
+                            onValueChange = {
+                                localError = null
+                                draft = draft.copy(onceDate = it)
+                            },
+                            label = stringResource(R.string.work_routines_deadline_date_label),
+                            placeholder = stringResource(R.string.work_routines_once_date_placeholder),
+                            enabled = !saving,
+                        )
+                        RoutineTimePickerRow(
+                            hour = draft.hour,
+                            minute = draft.minute,
+                            enabled = !saving,
+                            onHourChange = { draft = draft.copy(hour = it) },
+                            onMinuteChange = { draft = draft.copy(minute = it) },
+                        )
+                    }
+                }
+
+                RoutineCadenceKind.APP_LISTENER, is RoutineCadenceKind.UNKNOWN -> Unit
             }
 
-            // Timezone selector
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.work_routines_timezone_label),
-                    style = TownTheme.typography.eyebrow,
-                    color = colors.inkMuted,
-                )
+            // Collapsible Advanced Options section
+            if (!draft.isReadOnly) {
+                TownHairline(color = colors.borderHairline)
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TownTheme.shapes.control)
+                        .clickable(role = Role.Button) { showAdvanced = !showAdvanced }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    tzOptions.forEach { tz ->
-                        TownFilterChip(
-                            label = tz,
-                            selected = draft.timezone == tz,
-                            onClick = { draft = draft.copy(timezone = tz) },
+                    Text(
+                        text = if (showAdvanced) {
+                            stringResource(R.string.work_routines_advanced_hide)
+                        } else {
+                            stringResource(R.string.work_routines_advanced_show)
+                        },
+                        style = TownTheme.typography.rowTitle,
+                        color = colors.ink,
+                    )
+                    TownIcon(
+                        resId = if (showAdvanced) R.drawable.ic_town_chevron_up else R.drawable.ic_town_chevron_down,
+                        contentDescription = null,
+                        size = 18.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+
+                if (showAdvanced) {
+                    // Timezone selector
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_timezone_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
                         )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            tzOptions.forEach { tz ->
+                                TownFilterChip(
+                                    label = tz,
+                                    selected = draft.timezone == tz,
+                                    onClick = { draft = draft.copy(timezone = tz) },
+                                )
+                            }
+                        }
+                    }
+
+                    // Target agent mention selector
+                    if (availableAgents.isNotEmpty() || draft.mentionActorId.isNotBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.work_routines_mention_label),
+                                style = TownTheme.typography.eyebrow,
+                                color = colors.inkMuted,
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_mention_none),
+                                    selected = draft.mentionActorId.isBlank(),
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.copy(mentionActorId = "")
+                                    },
+                                )
+                                availableAgents.forEach { agent ->
+                                    TownFilterChip(
+                                        label = agent.displayName,
+                                        selected = draft.mentionActorId == agent.id,
+                                        onClick = {
+                                            localError = null
+                                            draft = draft.copy(mentionActorId = agent.id)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Model override
+                    TownTextField(
+                        value = draft.modelOverride,
+                        onValueChange = {
+                            localError = null
+                            draft = draft.copy(modelOverride = it)
+                        },
+                        label = stringResource(R.string.work_routines_model_label),
+                        placeholder = stringResource(R.string.work_routines_model_placeholder),
+                        enabled = !saving,
+                    )
+
+                    // Reasoning effort override
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_reasoning_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
+                        ) {
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_reasoning_default),
+                                selected = draft.reasoningEffortOverride.isBlank(),
+                                onClick = {
+                                    localError = null
+                                    draft = draft.copy(reasoningEffortOverride = "")
+                                },
+                            )
+                            RoutineReasoningEffort.entries.forEach { effort ->
+                                TownFilterChip(
+                                    label = reasoningEffortLabel(effort),
+                                    selected = draft.reasoningEffortOverride.equals(effort.apiValue, ignoreCase = true),
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.copy(reasoningEffortOverride = effort.apiValue)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Missed-run grace minutes
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TownTextField(
+                            value = draft.missedRunGraceMinutesText,
+                            onValueChange = {
+                                localError = null
+                                draft = draft.copy(missedRunGraceMinutesText = it.filter(Char::isDigit))
+                            },
+                            label = stringResource(R.string.work_routines_grace_label),
+                            placeholder = stringResource(R.string.work_routines_grace_placeholder),
+                            enabled = !saving,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(15, 60, 1440).forEach { mins ->
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_interval_minutes_chip, mins),
+                                    selected = draft.missedRunGraceMinutesText == mins.toString(),
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.copy(missedRunGraceMinutesText = mins.toString())
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Precheck command
+                    TownTextField(
+                        value = draft.precheckCommand,
+                        onValueChange = {
+                            localError = null
+                            draft = draft.copy(precheckCommand = it)
+                        },
+                        label = stringResource(R.string.work_routines_precheck_label),
+                        placeholder = stringResource(R.string.work_routines_precheck_placeholder),
+                        enabled = !saving,
+                    )
+
+                    // Runs in mode
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_runs_in_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
+                        ) {
+                            RoutineRunsInMode.entries.forEach { mode ->
+                                TownFilterChip(
+                                    label = runsInModeLabel(mode),
+                                    selected = draft.runsInMode == mode,
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.withRunsInMode(mode)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Results to mode (auto-disables Room/Silent when Runs in == New thread)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_results_to_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
+                        ) {
+                            RoutineResultsToMode.entries.forEach { mode ->
+                                val allowed = draft.isResultsToAllowed(mode)
+                                TownFilterChip(
+                                    label = resultsToModeLabel(mode),
+                                    selected = draft.resultsToMode == mode,
+                                    enabled = allowed,
+                                    onClick = {
+                                        if (allowed) {
+                                            localError = null
+                                            draft = draft.copy(resultsToMode = mode)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        if (draft.runsInMode == RoutineRunsInMode.NEW_THREAD) {
+                            Text(
+                                text = stringResource(R.string.work_routines_new_thread_hint),
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                            )
+                        }
+                    }
+
+                    // Linked work item (optional)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TownTextField(
+                            value = draft.workItemId,
+                            onValueChange = {
+                                localError = null
+                                draft = draft.copy(workItemId = it)
+                            },
+                            label = stringResource(R.string.work_routines_work_item_label),
+                            placeholder = stringResource(R.string.work_routines_work_item_placeholder),
+                            enabled = !saving,
+                        )
+                        if (availableWorkItems.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_mention_none),
+                                    selected = draft.workItemId.isBlank(),
+                                    onClick = {
+                                        localError = null
+                                        draft = draft.copy(workItemId = "")
+                                    },
+                                )
+                                availableWorkItems.forEach { wi ->
+                                    val chipLabel = if (wi.number > 0) "#${wi.number}" else wi.id
+                                    TownFilterChip(
+                                        label = chipLabel,
+                                        selected = draft.workItemId == wi.id,
+                                        onClick = {
+                                            localError = null
+                                            draft = draft.copy(workItemId = wi.id)
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -702,7 +1306,7 @@ private fun WorkRoutineFormSheet(
                 } else {
                     stringResource(R.string.work_routines_save_btn)
                 },
-                enabled = !saving,
+                enabled = !saving && !draft.isReadOnly,
                 loading = saving,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
@@ -715,7 +1319,7 @@ private fun WorkRoutineFormSheet(
                 },
             )
 
-            if (draft.isEditing && onRequestDelete != null) {
+            if (draft.isEditing && onRequestDelete != null && !draft.isQuotaReset && draft.kind !is RoutineCadenceKind.APP_LISTENER) {
                 TownDestructiveButton(
                     label = stringResource(R.string.work_routines_delete_confirm),
                     leadingIconRes = R.drawable.ic_town_trash,
@@ -863,6 +1467,21 @@ private fun routineKindLabel(kind: RoutineCadenceKind): String = when (kind) {
     RoutineCadenceKind.EVERY_N_MINUTES -> stringResource(R.string.work_routines_cadence_minutes)
     RoutineCadenceKind.CRON -> stringResource(R.string.work_routines_cadence_cron)
     RoutineCadenceKind.ONCE -> stringResource(R.string.work_routines_cadence_once)
+    RoutineCadenceKind.ONCE_WAIT -> stringResource(R.string.work_routines_cadence_once_wait)
+    RoutineCadenceKind.APP_LISTENER -> stringResource(R.string.work_routines_cadence_app_listener)
+    is RoutineCadenceKind.UNKNOWN -> if (kind.raw.isNotBlank()) {
+        stringResource(R.string.work_routines_cadence_unknown, kind.raw)
+    } else {
+        stringResource(R.string.work_routines_cadence_unknown_plain)
+    }
+}
+
+@Composable
+private fun reasoningEffortLabel(effort: RoutineReasoningEffort): String = when (effort) {
+    RoutineReasoningEffort.LOW -> stringResource(R.string.work_routines_reasoning_low)
+    RoutineReasoningEffort.MEDIUM -> stringResource(R.string.work_routines_reasoning_medium)
+    RoutineReasoningEffort.HIGH -> stringResource(R.string.work_routines_reasoning_high)
+    RoutineReasoningEffort.XHIGH -> stringResource(R.string.work_routines_reasoning_xhigh)
 }
 
 @Composable
@@ -879,6 +1498,7 @@ private fun weekdayShortLabel(day: String): String = when (day.lowercase()) {
 @Composable
 private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
     val appListener = stringResource(R.string.work_routines_summary_app_listener)
+    val appListenerAppFmt = stringResource(R.string.work_routines_summary_app_listener_app)
     val custom = stringResource(R.string.work_routines_summary_custom)
     val scheduled = stringResource(R.string.work_routines_summary_scheduled)
     val hourly = stringResource(R.string.work_routines_summary_hourly)
@@ -890,6 +1510,14 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
     val everyMinsFmt = stringResource(R.string.work_routines_summary_every_minutes)
     val onceAtFmt = stringResource(R.string.work_routines_summary_once_at)
     val cronFmt = stringResource(R.string.work_routines_summary_cron)
+    val onceWaitFmt = stringResource(R.string.work_routines_summary_once_wait)
+    val onceWaitDeadlineFmt = stringResource(R.string.work_routines_summary_once_wait_deadline)
+    val watchPrFmt = stringResource(R.string.work_routines_summary_watch_pr)
+    val unknownFmt = stringResource(R.string.work_routines_summary_unknown)
+    val srcGithub = stringResource(R.string.work_routines_wait_source_github)
+    val srcLinear = stringResource(R.string.work_routines_wait_source_linear)
+    val srcWebhook = stringResource(R.string.work_routines_wait_source_webhook)
+    val srcQuota = stringResource(R.string.work_routines_wait_source_quota_reset)
     val mon = stringResource(R.string.work_weekday_mon)
     val tue = stringResource(R.string.work_weekday_tue)
     val wed = stringResource(R.string.work_weekday_wed)
@@ -900,6 +1528,7 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
 
     return remember(
         appListener,
+        appListenerAppFmt,
         custom,
         scheduled,
         hourly,
@@ -911,6 +1540,14 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
         everyMinsFmt,
         onceAtFmt,
         cronFmt,
+        onceWaitFmt,
+        onceWaitDeadlineFmt,
+        watchPrFmt,
+        unknownFmt,
+        srcGithub,
+        srcLinear,
+        srcWebhook,
+        srcQuota,
         mon,
         tue,
         wed,
@@ -941,6 +1578,25 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
                     "friday" -> fri
                     "saturday" -> sat
                     else -> sun
+                }
+            },
+            formatAppListener = { app -> appListenerAppFmt.format(app) },
+            formatOnceWait = { source, key, deadline ->
+                if (!deadline.isNullOrBlank()) {
+                    onceWaitDeadlineFmt.format(source, key, deadline)
+                } else {
+                    onceWaitFmt.format(source, key)
+                }
+            },
+            formatWatchPr = { pr, attempt, max -> watchPrFmt.format(pr, attempt, max) },
+            formatUnknownKind = { raw -> if (raw.isNotBlank()) unknownFmt.format(raw) else custom },
+            waitSourceLabel = { src ->
+                when (src.trim().lowercase()) {
+                    "github" -> srcGithub
+                    "linear" -> srcLinear
+                    "webhook" -> srcWebhook
+                    "quota_reset" -> srcQuota
+                    else -> src.trim()
                 }
             },
         )

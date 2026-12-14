@@ -4,7 +4,11 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -272,9 +276,135 @@ object WorkIssueFilterEngine {
 
 // --- Routines DTOs & Cadence Logic ---
 
+enum class RoutineWaitEventSource(val apiValue: String) {
+    GITHUB("github"),
+    LINEAR("linear"),
+    WEBHOOK("webhook"),
+    QUOTA_RESET("quota_reset"),
+    ;
+
+    companion object {
+        val userCreatable: List<RoutineWaitEventSource> = listOf(GITHUB, LINEAR, WEBHOOK)
+
+        fun fromApi(raw: String?): RoutineWaitEventSource? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class RoutineReasoningEffort(val apiValue: String) {
+    LOW("low"),
+    MEDIUM("medium"),
+    HIGH("high"),
+    XHIGH("xhigh"),
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): RoutineReasoningEffort? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class RoutineRunsInMode(val apiValue: String) {
+    ROOM("room"),
+    NEW_THREAD("new_thread"),
+    FRESH_SESSION("fresh_session"),
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): RoutineRunsInMode? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class RoutineResultsToMode(val apiValue: String) {
+    ROOM("room"),
+    THREAD("thread"),
+    NONE("none"),
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): RoutineResultsToMode? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class RoutineFireStatus(val apiValue: String) {
+    FIRED("fired"),
+    SKIPPED_PRECHECK("skipped_precheck"),
+    SKIPPED_OVERLAP("skipped_overlap"),
+    SKIPPED_INACTIVE("skipped_inactive"),
+    SKIPPED_MISSED_GRACE("skipped_missed_grace"),
+    SKIPPED_CLOSED("skipped_closed"),
+    EVENT_TRIGGERED("event_triggered"),
+    DEADLINE_TRIGGERED("deadline_triggered"),
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): RoutineFireStatus? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class RoutineRunStatus(val apiValue: String) {
+    RUNNING("running"),
+    SUCCEEDED("succeeded"),
+    FAILED("failed"),
+    SKIPPED_PRECHECK("skipped_precheck"),
+    SKIPPED_OVERLAP("skipped_overlap"),
+    SKIPPED_INACTIVE("skipped_inactive"),
+    SKIPPED_MISSED_GRACE("skipped_missed_grace"),
+    SKIPPED_CLOSED("skipped_closed"),
+    CANCELED("canceled"),
+    UNKNOWN("unknown"),
+    ;
+
+    val isRunning: Boolean
+        get() = this == RUNNING
+
+    companion object {
+        fun fromApi(raw: String?): RoutineRunStatus =
+            entries.firstOrNull { it != UNKNOWN && it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+                ?: UNKNOWN
+    }
+}
+
+enum class RoutineRunTriggerKind(val apiValue: String) {
+    SCHEDULED("scheduled"),
+    MANUAL("manual"),
+    ONCE_WAIT("once_wait"),
+    WATCH_PR("watch_pr"),
+    WEBHOOK("webhook"),
+    APP_LISTENER("app_listener"),
+    UNKNOWN("unknown"),
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): RoutineRunTriggerKind =
+            entries.firstOrNull { it != UNKNOWN && it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+                ?: UNKNOWN
+    }
+}
+
+@Serializable
+data class RoutineListenerDto(
+    val app: String = "",
+)
+
+@Serializable
+data class RoutineWatchPrStateDto(
+    @SerialName("pr_subject") val prSubject: String = "",
+    val attempt: Int = 0,
+    @SerialName("max_attempts") val maxAttempts: Int = 2,
+    @SerialName("last_head_sha") val lastHeadSha: String? = null,
+    @SerialName("awaiting_push") val awaitingPush: Boolean = false,
+    @SerialName("paused_reason") val pausedReason: String? = null,
+    @SerialName("work_item_id") val workItemId: String? = null,
+    @SerialName("task_id") val taskId: String? = null,
+)
+
 @Serializable
 data class RoutineCadenceDto(
-    val kind: String = "daily",
+    val kind: String = "",
     val timezone: String = "UTC",
     val hour: Int? = null,
     val minute: Int? = null,
@@ -283,6 +413,9 @@ data class RoutineCadenceDto(
     @SerialName("interval_hours") val intervalHours: Int? = null,
     @SerialName("interval_minutes") val intervalMinutes: Int? = null,
     @SerialName("cron_expression") val cronExpression: String? = null,
+    @SerialName("wait_event_source") val waitEventSource: String? = null,
+    @SerialName("wait_event_key") val waitEventKey: String? = null,
+    @SerialName("wait_event_kinds") val waitEventKinds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -296,7 +429,19 @@ data class RoutineRecordDto(
     @SerialName("mention_actor_id") val mentionActorId: String? = null,
     val cadence: JsonElement? = null,
     val listener: JsonElement? = null,
+    @SerialName("model_override") val modelOverride: String? = null,
+    @SerialName("reasoning_effort_override") val reasoningEffortOverride: String? = null,
+    @SerialName("work_item_id") val workItemId: String? = null,
+    @SerialName("missed_run_grace_minutes") val missedRunGraceMinutes: Int? = null,
+    @SerialName("runs_in_mode") val runsInMode: String? = null,
+    @SerialName("results_to_mode") val resultsToMode: String? = null,
+    @SerialName("precheck_command") val precheckCommand: String? = null,
+    @SerialName("last_fire_status") val lastFireStatus: String? = null,
+    @SerialName("last_fire_at") val lastFireAt: String? = null,
+    @SerialName("last_fire_detail") val lastFireDetail: String? = null,
+    @SerialName("last_fire_error") val lastFireError: String? = null,
     @SerialName("next_run_at") val nextRunAt: String? = null,
+    @SerialName("watch_pr") val watchPr: RoutineWatchPrStateDto? = null,
     @SerialName("created_by_actor_id") val createdByActorId: String = "",
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
@@ -304,11 +449,86 @@ data class RoutineRecordDto(
     val isAppListener: Boolean
         get() = listener != null && listener !is JsonNull
 
+    val isWatchPr: Boolean
+        get() = watchPr != null
+
+    val isQuotaReset: Boolean
+        get() = parsedCadence()?.waitEventSource?.trim().equals("quota_reset", ignoreCase = true)
+
+    val effectiveWorkItemId: String?
+        get() = workItemId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: watchPr?.workItemId?.trim()?.takeIf { it.isNotEmpty() }
+
+    val effectiveLastFireDetail: String?
+        get() = lastFireError?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lastFireDetail?.trim()?.takeIf { it.isNotEmpty() }
+
+    val isEditableSchedule: Boolean
+        get() = !isAppListener && !isWatchPr && !isQuotaReset && cadenceKind() !is RoutineCadenceKind.UNKNOWN
+
+    fun parsedListener(): RoutineListenerDto? {
+        val raw = listener ?: return null
+        if (raw is JsonNull) return null
+        return runCatching { CoreBridgeJson.decodeFromJsonElement<RoutineListenerDto>(raw) }.getOrNull()
+    }
+
     fun parsedCadence(): RoutineCadenceDto? {
         val raw = cadence ?: return null
         if (raw is JsonNull) return null
         return runCatching { CoreBridgeJson.decodeFromJsonElement<RoutineCadenceDto>(raw) }.getOrNull()
     }
+
+    fun cadenceKind(): RoutineCadenceKind {
+        if (isAppListener) return RoutineCadenceKind.APP_LISTENER
+        val cad = parsedCadence() ?: return RoutineCadenceKind.UNKNOWN("")
+        return RoutineCadenceKind.fromApi(cad.kind)
+    }
+
+    fun parsedLastFireStatus(): RoutineFireStatus? = RoutineFireStatus.fromApi(lastFireStatus)
+
+    fun parsedRunsInMode(): RoutineRunsInMode = RoutineRunsInMode.fromApi(runsInMode) ?: RoutineRunsInMode.ROOM
+
+    fun parsedResultsToMode(): RoutineResultsToMode {
+        val explicit = RoutineResultsToMode.fromApi(resultsToMode)
+        if (explicit != null) return explicit
+        return if (parsedRunsInMode() == RoutineRunsInMode.NEW_THREAD) {
+            RoutineResultsToMode.THREAD
+        } else {
+            RoutineResultsToMode.ROOM
+        }
+    }
+}
+
+@Serializable
+data class RoutineRunDto(
+    val id: String = "",
+    @SerialName("tenant_id") val tenantId: String = "",
+    @SerialName("room_id") val roomId: String = "",
+    @SerialName("routine_id") val routineId: String = "",
+    @SerialName("trigger_kind") val triggerKind: String = "",
+    val status: String = "",
+    @SerialName("started_at") val startedAt: String = "",
+    @SerialName("finished_at") val finishedAt: String? = null,
+    @SerialName("cancellation_requested_at") val cancellationRequestedAt: String? = null,
+    val summary: String? = null,
+    @SerialName("error_message") val errorMessage: String? = null,
+    @SerialName("trigger_payload_summary") val triggerPayloadSummary: String? = null,
+    @SerialName("run_session_id") val runSessionId: String? = null,
+    @SerialName("message_id") val messageId: String? = null,
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+) {
+    val parsedStatus: RoutineRunStatus
+        get() = RoutineRunStatus.fromApi(status)
+
+    val parsedTriggerKind: RoutineRunTriggerKind
+        get() = RoutineRunTriggerKind.fromApi(triggerKind)
+
+    val isRunning: Boolean
+        get() = parsedStatus.isRunning
+
+    val isCancellationRequested: Boolean
+        get() = isRunning && !cancellationRequestedAt.isNullOrBlank()
 }
 
 @Serializable
@@ -326,19 +546,62 @@ data class WorkRoutineMutationResultDto(
     val demo: Boolean = false,
 )
 
-enum class RoutineCadenceKind(val apiValue: String) {
-    DAILY("daily"),
-    WEEKLY("weekly"),
-    EVERY_N_HOURS("every_n_hours"),
-    EVERY_N_MINUTES("every_n_minutes"),
-    CRON("cron"),
-    ONCE("once"),
-    ;
+@Serializable
+data class WorkRoutineRunListResultDto(
+    @SerialName("routine_id") val routineId: String = "",
+    val items: List<RoutineRunDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String = "",
+    @SerialName("has_more") val hasMore: Boolean = false,
+    val demo: Boolean = false,
+)
+
+@Serializable
+data class WorkRoutineRunCancelResultDto(
+    val run: RoutineRunDto? = null,
+    @SerialName("status_code") val statusCode: Int = 200,
+    val accepted: Boolean = false,
+    val demo: Boolean = false,
+)
+
+sealed class RoutineCadenceKind(val apiValue: String) {
+    data object DAILY : RoutineCadenceKind("daily")
+    data object WEEKLY : RoutineCadenceKind("weekly")
+    data object EVERY_N_HOURS : RoutineCadenceKind("every_n_hours")
+    data object EVERY_N_MINUTES : RoutineCadenceKind("every_n_minutes")
+    data object CRON : RoutineCadenceKind("cron")
+    data object ONCE : RoutineCadenceKind("once")
+    data object ONCE_WAIT : RoutineCadenceKind("once_wait")
+    data object APP_LISTENER : RoutineCadenceKind("app_listener")
+    data class UNKNOWN(val raw: String) : RoutineCadenceKind(raw.trim())
+
+    val isReadOnly: Boolean
+        get() = this is APP_LISTENER || this is UNKNOWN
 
     companion object {
-        fun fromApi(raw: String): RoutineCadenceKind = entries.firstOrNull {
-            it.apiValue.equals(raw.trim(), ignoreCase = true)
-        } ?: DAILY
+        val editableKinds: List<RoutineCadenceKind> = listOf(
+            DAILY,
+            WEEKLY,
+            EVERY_N_HOURS,
+            EVERY_N_MINUTES,
+            CRON,
+            ONCE,
+            ONCE_WAIT,
+        )
+
+        fun fromApi(raw: String?): RoutineCadenceKind {
+            val trimmed = raw?.trim().orEmpty()
+            return when (trimmed.lowercase()) {
+                "daily" -> DAILY
+                "weekly" -> WEEKLY
+                "every_n_hours" -> EVERY_N_HOURS
+                "every_n_minutes" -> EVERY_N_MINUTES
+                "cron" -> CRON
+                "once" -> ONCE
+                "once_wait" -> ONCE_WAIT
+                "app_listener" -> APP_LISTENER
+                else -> UNKNOWN(trimmed)
+            }
+        }
     }
 }
 
@@ -348,6 +611,14 @@ enum class RoutineFormError {
     INSTRUCTION_REQUIRED,
     CRON_INVALID,
     ONCE_DATE_INVALID,
+    WAIT_SOURCE_INVALID,
+    WAIT_KEY_REQUIRED,
+    WAIT_KINDS_INVALID,
+    MISSED_GRACE_INVALID,
+    ORCHESTRATION_INVALID,
+    MENTION_REQUIRED_FOR_MODE,
+    UNSUPPORTED_KIND,
+    READ_ONLY_AUTOMATION,
 }
 
 data class RoutineFormDraft(
@@ -363,10 +634,69 @@ data class RoutineFormDraft(
     val intervalHours: Int = 2,
     val intervalMinutes: Int = 30,
     val cronExpression: String = "0 9 * * 1-5",
-    val onceDate: String = "", // YYYY-MM-DD
+    val onceDate: String = "", // YYYY-MM-DD (also deadline date for once_wait)
     val timezone: String = "UTC",
+    val waitEventSource: String = RoutineWaitEventSource.GITHUB.apiValue,
+    val waitEventKey: String = "",
+    val waitEventKindsText: String = "",
+    val mentionActorId: String = "",
+    val modelOverride: String = "",
+    val reasoningEffortOverride: String = "",
+    val workItemId: String = "",
+    val missedRunGraceMinutesText: String = "",
+    val runsInMode: RoutineRunsInMode = RoutineRunsInMode.ROOM,
+    val resultsToMode: RoutineResultsToMode = RoutineResultsToMode.ROOM,
+    val precheckCommand: String = "",
+    val isWatchPr: Boolean = false,
+    val isQuotaReset: Boolean = false,
+    val watchPr: RoutineWatchPrStateDto? = null,
+    val listenerApp: String? = null,
+    val initialMentionActorId: String? = null,
+    val initialModelOverride: String? = null,
+    val initialReasoningEffortOverride: String? = null,
+    val initialWorkItemId: String? = null,
+    val initialMissedRunGraceMinutes: Int? = null,
+    val initialPrecheckCommand: String? = null,
 ) {
     val isEditing: Boolean get() = editingId.isNotBlank()
+
+    val isReadOnly: Boolean get() = kind.isReadOnly || isWatchPr || isQuotaReset
+
+    fun isResultsToAllowed(mode: RoutineResultsToMode): Boolean = when (runsInMode) {
+        RoutineRunsInMode.NEW_THREAD -> mode == RoutineResultsToMode.THREAD
+        RoutineRunsInMode.FRESH_SESSION -> mode != RoutineResultsToMode.THREAD
+        RoutineRunsInMode.ROOM -> true
+    }
+
+    fun withRunsInMode(next: RoutineRunsInMode): RoutineFormDraft {
+        val adjustedResultsTo = when {
+            next == RoutineRunsInMode.NEW_THREAD -> RoutineResultsToMode.THREAD
+            next == RoutineRunsInMode.FRESH_SESSION && resultsToMode == RoutineResultsToMode.THREAD ->
+                RoutineResultsToMode.ROOM
+            else -> resultsToMode
+        }
+        return copy(runsInMode = next, resultsToMode = adjustedResultsTo)
+    }
+
+    fun withRelativeTime(minutesAhead: Long, now: ZonedDateTime = ZonedDateTime.now()): RoutineFormDraft {
+        val zone = runCatching { ZoneId.of(timezone.trim().ifEmpty { "UTC" }) }.getOrElse { ZoneId.systemDefault() }
+        val target = now.withZoneSameInstant(zone).plusMinutes(minutesAhead)
+        return copy(
+            onceDate = target.toLocalDate().toString(),
+            hour = target.hour,
+            minute = target.minute,
+        )
+    }
+
+    fun withTomorrowMorning(now: ZonedDateTime = ZonedDateTime.now()): RoutineFormDraft {
+        val zone = runCatching { ZoneId.of(timezone.trim().ifEmpty { "UTC" }) }.getOrElse { ZoneId.systemDefault() }
+        val tomorrow = now.withZoneSameInstant(zone).toLocalDate().plusDays(1)
+        return copy(
+            onceDate = tomorrow.toString(),
+            hour = 9,
+            minute = 0,
+        )
+    }
 }
 
 data class RoutineSummaryLabels(
@@ -383,9 +713,23 @@ data class RoutineSummaryLabels(
     val formatOnceAt: (time: String) -> String,
     val formatCron: (expr: String, tz: String) -> String,
     val weekdayLabel: (apiDay: String) -> String,
+    val formatAppListener: (app: String) -> String = { app -> if (app.isBlank()) appListener else "$appListener ($app)" },
+    val formatOnceWait: (source: String, key: String, deadline: String?) -> String = { src, key, deadline ->
+        val base = listOf(src, key).filter { it.isNotBlank() }.joinToString(": ")
+        if (!deadline.isNullOrBlank()) "Wait $base (by $deadline)" else "Wait $base"
+    },
+    val formatWatchPr: (prSubject: String, attempt: Int, maxAttempts: Int) -> String = { pr, attempt, max ->
+        "PR $pr ($attempt/$max)"
+    },
+    val formatUnknownKind: (raw: String) -> String = { raw ->
+        if (raw.isBlank()) custom else "$custom ($raw)"
+    },
+    val waitSourceLabel: (source: String) -> String = { it },
 )
 
 object RoutineCadenceCodec {
+    private val waitEventKindPattern = Regex("^[a-z0-9][a-z0-9._:-]{0,63}$")
+
     val WEEKDAYS: List<String> = listOf(
         "monday",
         "tuesday",
@@ -404,6 +748,14 @@ object RoutineCadenceCodec {
         "Europe/London",
         "Asia/Shanghai",
     )
+    val GITHUB_WAIT_EVENT_KIND_PRESETS: List<String> = listOf(
+        "ci_passed",
+        "ci_failed",
+        "workflow_finished:failure",
+        "workflow_finished:success",
+        "pr_merged",
+        "review_submitted",
+    )
 
     fun timezoneOptions(deviceTz: String, preferredTz: String? = null): List<String> {
         val out = LinkedHashSet<String>()
@@ -412,6 +764,12 @@ object RoutineCadenceCodec {
         preferredTz?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
         return out.toList()
     }
+
+    fun parseWaitEventKinds(rawText: String): List<String> = rawText
+        .split(',', '\n', ' ')
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .distinct()
 
     fun defaultDraft(
         roomId: String,
@@ -441,15 +799,47 @@ object RoutineCadenceCodec {
     ): RoutineFormDraft {
         val cad = rt.parsedCadence()
         val base = defaultDraft(roomId = rt.roomId, deviceTz = deviceTz, now = now)
+        val kind = rt.cadenceKind()
+        val mention = rt.mentionActorId?.trim().orEmpty()
+        val model = rt.modelOverride?.trim().orEmpty()
+        val effort = rt.reasoningEffortOverride?.trim()?.lowercase().orEmpty()
+        val workItem = rt.effectiveWorkItemId.orEmpty()
+        val grace = rt.missedRunGraceMinutes
+        val precheck = rt.precheckCommand?.trim().orEmpty()
+        val runsIn = rt.parsedRunsInMode()
+        val resultsTo = rt.parsedResultsToMode()
+        val listenerApp = rt.parsedListener()?.app?.trim()?.takeIf { it.isNotEmpty() }
+
+        val baseWithMeta = base.copy(
+            editingId = rt.id,
+            editingRevision = rt.revision.coerceAtLeast(1L),
+            roomId = rt.roomId,
+            name = rt.name,
+            instruction = rt.instruction,
+            kind = kind,
+            mentionActorId = mention,
+            modelOverride = model,
+            reasoningEffortOverride = effort,
+            workItemId = workItem,
+            missedRunGraceMinutesText = grace?.toString().orEmpty(),
+            runsInMode = runsIn,
+            resultsToMode = resultsTo,
+            precheckCommand = precheck,
+            isWatchPr = rt.isWatchPr,
+            isQuotaReset = rt.isQuotaReset,
+            watchPr = rt.watchPr,
+            listenerApp = listenerApp,
+            initialMentionActorId = mention.ifEmpty { null },
+            initialModelOverride = model.ifEmpty { null },
+            initialReasoningEffortOverride = effort.ifEmpty { null },
+            initialWorkItemId = rt.workItemId?.trim()?.takeIf { it.isNotEmpty() },
+            initialMissedRunGraceMinutes = grace,
+            initialPrecheckCommand = precheck.ifEmpty { null },
+        )
         if (cad == null) {
-            return base.copy(
-                editingId = rt.id,
-                editingRevision = rt.revision.coerceAtLeast(1L),
-                name = rt.name,
-                instruction = rt.instruction,
-            )
+            return baseWithMeta
         }
-        val kind = RoutineCadenceKind.fromApi(cad.kind)
+
         val tz = cad.timezone.trim().ifEmpty { base.timezone }
         val zone = runCatching { ZoneId.of(tz) }.getOrElse { ZoneId.systemDefault() }
         var hour = cad.hour?.coerceIn(0, 23) ?: base.hour
@@ -467,13 +857,7 @@ object RoutineCadenceCodec {
             .filter { it in WEEKDAYS }
             .toSet()
             .ifEmpty { setOf("monday") }
-        return base.copy(
-            editingId = rt.id,
-            editingRevision = rt.revision.coerceAtLeast(1L),
-            roomId = rt.roomId,
-            name = rt.name,
-            instruction = rt.instruction,
-            kind = kind,
+        return baseWithMeta.copy(
             hour = hour,
             minute = minute,
             weekdays = days,
@@ -482,25 +866,64 @@ object RoutineCadenceCodec {
             cronExpression = cad.cronExpression?.trim().orEmpty().ifEmpty { base.cronExpression },
             onceDate = onceDate,
             timezone = tz,
+            waitEventSource = cad.waitEventSource?.trim()?.lowercase().orEmpty()
+                .ifEmpty { RoutineWaitEventSource.GITHUB.apiValue },
+            waitEventKey = cad.waitEventKey?.trim().orEmpty(),
+            waitEventKindsText = cad.waitEventKinds.joinToString(", "),
         )
     }
 
     fun validateForm(draft: RoutineFormDraft): RoutineFormError? {
+        if (draft.kind is RoutineCadenceKind.UNKNOWN) return RoutineFormError.UNSUPPORTED_KIND
+        if (draft.kind is RoutineCadenceKind.APP_LISTENER || draft.isWatchPr || draft.isQuotaReset) {
+            return RoutineFormError.READ_ONLY_AUTOMATION
+        }
         if (!draft.isEditing && draft.roomId.isBlank()) return RoutineFormError.ROOM_REQUIRED
         if (draft.name.trim().isEmpty()) return RoutineFormError.NAME_REQUIRED
         if (draft.instruction.trim().isEmpty()) return RoutineFormError.INSTRUCTION_REQUIRED
-        if (draft.kind == RoutineCadenceKind.CRON) {
-            val fields = draft.cronExpression.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            if (fields.size != 5) return RoutineFormError.CRON_INVALID
+        when (draft.kind) {
+            RoutineCadenceKind.CRON -> {
+                val fields = draft.cronExpression.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (fields.size != 5) return RoutineFormError.CRON_INVALID
+            }
+            RoutineCadenceKind.ONCE -> {
+                val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
+                if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
+            }
+            RoutineCadenceKind.ONCE_WAIT -> {
+                val src = RoutineWaitEventSource.fromApi(draft.waitEventSource)
+                if (src == null || src == RoutineWaitEventSource.QUOTA_RESET) {
+                    return RoutineFormError.WAIT_SOURCE_INVALID
+                }
+                val key = draft.waitEventKey.trim()
+                if (key.isEmpty() || key.length > 512 || key.any { it.isWhitespace() || it.isISOControl() }) {
+                    return RoutineFormError.WAIT_KEY_REQUIRED
+                }
+                val kinds = parseWaitEventKinds(draft.waitEventKindsText)
+                if (kinds.size > 32 || kinds.any { !waitEventKindPattern.matches(it) }) {
+                    return RoutineFormError.WAIT_KINDS_INVALID
+                }
+                val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
+                if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
+            }
+            else -> Unit
         }
-        if (draft.kind == RoutineCadenceKind.ONCE) {
-            val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
-            if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
+        val graceText = draft.missedRunGraceMinutesText.trim()
+        if (graceText.isNotEmpty()) {
+            val parsed = graceText.toIntOrNull()
+            if (parsed == null || parsed !in 1..10080) return RoutineFormError.MISSED_GRACE_INVALID
+        }
+        if (!draft.isResultsToAllowed(draft.resultsToMode)) {
+            return RoutineFormError.ORCHESTRATION_INVALID
+        }
+        val hasMention = draft.mentionActorId.trim().isNotEmpty()
+        if ((draft.runsInMode == RoutineRunsInMode.FRESH_SESSION || draft.resultsToMode == RoutineResultsToMode.NONE) && !hasMention) {
+            return RoutineFormError.MENTION_REQUIRED_FOR_MODE
         }
         return null
     }
 
-    fun buildCadence(draft: RoutineFormDraft): RoutineCadenceDto {
+    fun buildCadence(draft: RoutineFormDraft): RoutineCadenceDto? {
         val tz = draft.timezone.trim().ifEmpty { "UTC" }
         val h = draft.hour.coerceIn(0, 23)
         val m = draft.minute.coerceIn(0, 59)
@@ -549,33 +972,130 @@ object RoutineCadenceCodec {
                     runAt = runAtIso,
                 )
             }
+            RoutineCadenceKind.ONCE_WAIT -> {
+                val zone = runCatching { ZoneId.of(tz) }.getOrElse { ZoneId.of("UTC") }
+                val date = runCatching { LocalDate.parse(draft.onceDate.trim()) }.getOrElse { LocalDate.now(zone) }
+                val runAtIso = LocalDateTime.of(date.year, date.month, date.dayOfMonth, h, m)
+                    .atZone(zone)
+                    .toInstant()
+                    .toString()
+                val kinds = parseWaitEventKinds(draft.waitEventKindsText)
+                RoutineCadenceDto(
+                    kind = "once_wait",
+                    timezone = tz,
+                    runAt = runAtIso,
+                    waitEventSource = draft.waitEventSource.trim().lowercase(),
+                    waitEventKey = draft.waitEventKey.trim(),
+                    waitEventKinds = kinds,
+                )
+            }
+            RoutineCadenceKind.APP_LISTENER, is RoutineCadenceKind.UNKNOWN -> null
+        }
+    }
+
+    fun buildCreatePayload(draft: RoutineFormDraft): JsonObject? {
+        if (validateForm(draft) != null) return null
+        val cadence = buildCadence(draft) ?: return null
+        val grace = draft.missedRunGraceMinutesText.trim().toIntOrNull()
+        return buildJsonObject {
+            put("room_id", draft.roomId.trim())
+            put("name", draft.name.trim())
+            put("instruction", draft.instruction.trim())
+            put("cadence", CoreBridgeJson.encodeToJsonElement(cadence))
+            draft.mentionActorId.trim().takeIf { it.isNotEmpty() }?.let { put("mention_actor_id", it) }
+            draft.modelOverride.trim().takeIf { it.isNotEmpty() }?.let { put("model_override", it) }
+            draft.reasoningEffortOverride.trim().lowercase().takeIf { it.isNotEmpty() }?.let {
+                put("reasoning_effort_override", it)
+            }
+            draft.workItemId.trim().takeIf { it.isNotEmpty() }?.let { put("work_item_id", it) }
+            if (grace != null) put("missed_run_grace_minutes", grace)
+            put("runs_in_mode", draft.runsInMode.apiValue)
+            put("results_to_mode", draft.resultsToMode.apiValue)
+            draft.precheckCommand.trim().takeIf { it.isNotEmpty() }?.let { put("precheck_command", it) }
+        }
+    }
+
+    fun buildUpdatePayload(draft: RoutineFormDraft): JsonObject? {
+        if (validateForm(draft) != null) return null
+        val cadence = buildCadence(draft) ?: return null
+        val mention = draft.mentionActorId.trim().takeIf { it.isNotEmpty() }
+        val model = draft.modelOverride.trim().takeIf { it.isNotEmpty() }
+        val effort = draft.reasoningEffortOverride.trim().lowercase().takeIf { it.isNotEmpty() }
+        val workItem = draft.workItemId.trim().takeIf { it.isNotEmpty() }
+        val grace = draft.missedRunGraceMinutesText.trim().toIntOrNull()
+        val precheck = draft.precheckCommand.trim().takeIf { it.isNotEmpty() }
+        return buildJsonObject {
+            put("routine_id", draft.editingId)
+            put("expected_revision", draft.editingRevision.coerceAtLeast(1L))
+            put("name", draft.name.trim())
+            put("instruction", draft.instruction.trim())
+            put("cadence", CoreBridgeJson.encodeToJsonElement(cadence))
+            when {
+                mention != null -> put("mention_actor_id", mention)
+                draft.initialMentionActorId != null -> put("mention_actor_id", JsonNull)
+            }
+            when {
+                model != null -> put("model_override", model)
+                draft.initialModelOverride != null -> put("model_override", JsonNull)
+            }
+            when {
+                effort != null -> put("reasoning_effort_override", effort)
+                draft.initialReasoningEffortOverride != null -> put("reasoning_effort_override", JsonNull)
+            }
+            when {
+                workItem != null -> put("work_item_id", workItem)
+                draft.initialWorkItemId != null -> put("work_item_id", JsonNull)
+            }
+            when {
+                grace != null -> put("missed_run_grace_minutes", grace)
+                draft.initialMissedRunGraceMinutes != null -> put("missed_run_grace_minutes", JsonNull)
+            }
+            put("runs_in_mode", draft.runsInMode.apiValue)
+            put("results_to_mode", draft.resultsToMode.apiValue)
+            when {
+                precheck != null -> put("precheck_command", precheck)
+                draft.initialPrecheckCommand != null -> put("precheck_command", JsonNull)
+            }
         }
     }
 
     fun formatSummary(rt: RoutineRecordDto, labels: RoutineSummaryLabels): String {
-        if (rt.isAppListener) return labels.appListener
+        rt.watchPr?.let { wp ->
+            return labels.formatWatchPr(wp.prSubject, wp.attempt, wp.maxAttempts)
+        }
+        if (rt.isAppListener) {
+            val app = rt.parsedListener()?.app?.trim().orEmpty()
+            return if (app.isNotEmpty()) labels.formatAppListener(app) else labels.appListener
+        }
         val cad = rt.parsedCadence() ?: return labels.custom
         val hh = (cad.hour ?: 9).coerceIn(0, 23)
         val mm = (cad.minute ?: 0).coerceIn(0, 59)
         val hhmm = "%02d:%02d".format(hh, mm)
         val tz = cad.timezone.trim().ifEmpty { "UTC" }
-        return when (cad.kind.trim().lowercase()) {
-            "daily" -> labels.formatDaily(hhmm, tz)
-            "weekly" -> {
+        return when (val kind = RoutineCadenceKind.fromApi(cad.kind)) {
+            RoutineCadenceKind.DAILY -> labels.formatDaily(hhmm, tz)
+            RoutineCadenceKind.WEEKLY -> {
                 val dayText = cad.weekdays.joinToString(", ") { labels.weekdayLabel(it) }
                 labels.formatWeekly(dayText, hhmm)
             }
-            "every_n_hours" -> cad.intervalHours?.let { labels.formatEveryHours(it) } ?: labels.hourly
-            "every_n_minutes" -> cad.intervalMinutes?.let { labels.formatEveryMinutes(it) } ?: labels.minutesInterval
-            "cron" -> {
+            RoutineCadenceKind.EVERY_N_HOURS -> cad.intervalHours?.let { labels.formatEveryHours(it) } ?: labels.hourly
+            RoutineCadenceKind.EVERY_N_MINUTES -> cad.intervalMinutes?.let { labels.formatEveryMinutes(it) } ?: labels.minutesInterval
+            RoutineCadenceKind.CRON -> {
                 val expr = cad.cronExpression?.trim().orEmpty()
                 if (expr.isNotEmpty()) labels.formatCron(expr, tz) else labels.custom
             }
-            "once" -> {
+            RoutineCadenceKind.ONCE -> {
                 val formatted = cad.runAt?.let { formatIsoShortDateTime(it) }
                 if (!formatted.isNullOrBlank()) labels.formatOnceAt(formatted) else labels.once
             }
-            else -> labels.scheduled
+            RoutineCadenceKind.ONCE_WAIT -> {
+                val source = labels.waitSourceLabel(cad.waitEventSource?.trim().orEmpty())
+                val key = cad.waitEventKey?.trim().orEmpty()
+                val deadline = cad.runAt?.let { formatIsoShortDateTime(it) }?.takeIf { it.isNotBlank() }
+                labels.formatOnceWait(source, key, deadline)
+            }
+            RoutineCadenceKind.APP_LISTENER -> labels.appListener
+            is RoutineCadenceKind.UNKNOWN -> labels.formatUnknownKind(kind.raw)
         }
     }
 

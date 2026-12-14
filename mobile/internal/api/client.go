@@ -740,10 +740,21 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody any, o
 
 // DoJSONWithHeaders sends a JSON HTTP request with custom headers (such as Idempotency-Key).
 func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, reqBody any, headers map[string]string, out any) error {
-	return c.doJSON(ctx, c.http, method, path, reqBody, headers, out)
+	_, err := c.doJSONWithStatus(ctx, c.http, method, path, reqBody, headers, out)
+	return err
+}
+
+// DoJSONWithStatus sends a JSON HTTP request, decodes out on 2xx, and returns the exact HTTP status code.
+func (c *Client) DoJSONWithStatus(ctx context.Context, method, path string, reqBody any, headers map[string]string, out any) (int, error) {
+	return c.doJSONWithStatus(ctx, c.http, method, path, reqBody, headers, out)
 }
 
 func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path string, reqBody any, headers map[string]string, out any) error {
+	_, err := c.doJSONWithStatus(ctx, client, method, path, reqBody, headers, out)
+	return err
+}
+
+func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, method, path string, reqBody any, headers map[string]string, out any) (int, error) {
 	var bodyReader io.Reader
 	mergedHeaders := make(map[string]string, len(headers)+1)
 	for k, v := range headers {
@@ -752,7 +763,7 @@ func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path s
 	if reqBody != nil {
 		payload, err := json.Marshal(reqBody)
 		if err != nil {
-			return fmt.Errorf("api: marshal request body: %w", err)
+			return 0, fmt.Errorf("api: marshal request body: %w", err)
 		}
 		bodyReader = bytes.NewReader(payload)
 		mergedHeaders["Content-Type"] = "application/json"
@@ -760,18 +771,18 @@ func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path s
 
 	fullURL, err := c.resolveRequestURL(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req, err := c.buildRequest(ctx, method, fullURL, bodyReader, mergedHeaders)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	start := time.Now()
 	resp, err := client.Do(req)
 	rtt := time.Since(start)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 
@@ -786,10 +797,10 @@ func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path s
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("api: read response: %w", err)
+		return resp.StatusCode, fmt.Errorf("api: read response: %w", err)
 	}
 	if int64(len(raw)) > maxJSONResponseBytes {
-		return fmt.Errorf("api: response exceeds maximum allowed size (%d bytes)", maxJSONResponseBytes)
+		return resp.StatusCode, fmt.Errorf("api: response exceeds maximum allowed size (%d bytes)", maxJSONResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
@@ -800,15 +811,15 @@ func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path s
 				apiErr.RetryAfter = until
 			}
 		}
-		return apiErr
+		return resp.StatusCode, apiErr
 	}
 	if out == nil || len(bytes.TrimSpace(raw)) == 0 {
-		return nil
+		return resp.StatusCode, nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("api: decode %s %s response: %w", method, path, err)
+		return resp.StatusCode, fmt.Errorf("api: decode %s %s response: %w", method, path, err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // DoBytes performs an authenticated GET (or specified method) and returns raw

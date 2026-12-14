@@ -1201,17 +1201,26 @@ fun TownFilterChip(
     modifier: Modifier = Modifier,
     count: Int? = null,
     dotColor: Color? = null,
+    enabled: Boolean = true,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val shape = TownTheme.shapes.control
     val bg by animateColorAsState(
-        targetValue = if (selected) colors.ink else colors.muted,
+        targetValue = when {
+            !enabled -> colors.muted.copy(alpha = 0.55f)
+            selected -> colors.ink
+            else -> colors.muted
+        },
         animationSpec = tween(durationMillis = 130),
         label = "town_filter_chip_bg",
     )
     val fg by animateColorAsState(
-        targetValue = if (selected) colors.onPrimary else colors.inkSecondary,
+        targetValue = when {
+            !enabled -> colors.inkSubtle.copy(alpha = 0.55f)
+            selected -> colors.onPrimary
+            else -> colors.inkSecondary
+        },
         animationSpec = tween(durationMillis = 130),
         label = "town_filter_chip_fg",
     )
@@ -1219,7 +1228,7 @@ fun TownFilterChip(
         modifier = modifier
             .heightIn(min = TownTheme.spacing.touchTarget)
             .clip(shape)
-            .clickable(role = Role.Tab) {
+            .clickable(enabled = enabled, role = Role.Tab) {
                 if (!selected) haptics?.tick()
                 onClick()
             },

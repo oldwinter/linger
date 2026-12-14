@@ -233,6 +233,7 @@ fun WorkScreen(
                             ui = ui,
                             controller = controller,
                             availableRooms = availableRooms,
+                            availableActors = availableActors,
                             modifier = Modifier.fillMaxSize(),
                         )
 

@@ -454,6 +454,211 @@ func TestWorkRoutineActionsAgainstFakeServer(t *testing.T) {
 	}
 }
 
+func dispatchWorkTestActionExpectError(t *testing.T, rt *Runtime, actionType string, payload any) (string, string) {
+	t.Helper()
+	var pl json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload for %s: %v", actionType, err)
+		}
+		pl = b
+	}
+	reqBytes, _ := json.Marshal(ActionRequest{Type: actionType, Payload: pl})
+	raw, _ := rt.Dispatch(reqBytes)
+	var env struct {
+		OK      bool   `json:"ok"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("%s decode envelope: %v (%s)", actionType, err, string(raw))
+	}
+	if env.OK {
+		t.Fatalf("%s expected ok=false, got ok=true (%s)", actionType, string(raw))
+	}
+	return env.Code, env.Message
+}
+
+func TestWorkRoutineP1FieldsRunsCancelAndAntiDowngrade(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+
+	// 1. Reject empty cadence.kind on create (never silently downgrade to daily)
+	code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Bad cadence",
+		"instruction": "Should fail",
+		"cadence":     map[string]any{"kind": "", "timezone": "UTC"},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for empty cadence.kind, got %q", code)
+	}
+
+	// 2. Reject invalid orchestration combination (new_thread + room)
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":         roomID,
+		"name":            "Bad mode",
+		"instruction":     "Should fail",
+		"cadence":         map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+		"runs_in_mode":    "new_thread",
+		"results_to_mode": "room",
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for new_thread+room, got %q", code)
+	}
+
+	// 3. Create once_wait automation with all P1 advanced fields
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":                   roomID,
+		"name":                      "Wait for PR #1245 CI",
+		"instruction":               "Report once workflow finishes",
+		"mention_actor_id":          "act_agent_1",
+		"model_override":            "claude-sonnet-4-6",
+		"reasoning_effort_override": "high",
+		"work_item_id":              "wi_101",
+		"missed_run_grace_minutes":  20,
+		"runs_in_mode":              "new_thread",
+		"results_to_mode":           "thread",
+		"precheck_command":          "gh pr checks 1245",
+		"cadence": map[string]any{
+			"kind":              "once_wait",
+			"timezone":          "UTC",
+			"run_at":            "2026-12-20T12:00:00Z",
+			"wait_event_source": "github",
+			"wait_event_key":    "oldwinter/linger#1245",
+			"wait_event_kinds":  []string{"workflow_finished:failure", "ci_passed"},
+		},
+	})
+	created := createdWrap.Routine
+	if created.ID == "" || created.ModelOverride == nil || *created.ModelOverride != "claude-sonnet-4-6" ||
+		created.ReasoningEffortOverride == nil || *created.ReasoningEffortOverride != "high" ||
+		created.WorkItemID == nil || *created.WorkItemID != "wi_101" ||
+		created.MissedRunGraceMinutes == nil || *created.MissedRunGraceMinutes != 20 ||
+		created.RunsInMode == nil || *created.RunsInMode != "new_thread" ||
+		created.ResultsToMode == nil || *created.ResultsToMode != "thread" ||
+		created.PrecheckCommand == nil || *created.PrecheckCommand != "gh pr checks 1245" {
+		t.Fatalf("expected all P1 fields persisted on create, got %+v", created)
+	}
+	var createdCad api.RoutineCadence
+	if err := json.Unmarshal(created.Cadence, &createdCad); err != nil || createdCad.Kind != "once_wait" ||
+		createdCad.WaitEventSource == nil || *createdCad.WaitEventSource != "github" ||
+		createdCad.WaitEventKey == nil || *createdCad.WaitEventKey != "oldwinter/linger#1245" {
+		t.Fatalf("expected once_wait cadence preserved, got %s (%v)", string(created.Cadence), err)
+	}
+
+	// 4. Reject empty cadence.kind on update (never silently overwrite once_wait with daily)
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+		"routine_id":        created.ID,
+		"expected_revision": created.Revision,
+		"cadence":           map[string]any{"kind": ""},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for empty cadence.kind update, got %q", code)
+	}
+
+	// 5. Partial update: clear precheck_command & missed_run_grace_minutes via JSON null while preserving work_item_id & once_wait cadence
+	updatedWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.update", map[string]any{
+		"routine_id":                created.ID,
+		"expected_revision":         created.Revision,
+		"reasoning_effort_override": "medium",
+		"precheck_command":          nil,
+		"missed_run_grace_minutes":  nil,
+	})
+	updated := updatedWrap.Routine
+	if updated.PrecheckCommand != nil || updated.MissedRunGraceMinutes != nil {
+		t.Fatalf("expected null-cleared fields removed, got precheck=%v grace=%v", updated.PrecheckCommand, updated.MissedRunGraceMinutes)
+	}
+	if updated.WorkItemID == nil || *updated.WorkItemID != "wi_101" {
+		t.Fatalf("expected untouched work_item_id preserved, got %v", updated.WorkItemID)
+	}
+	if updated.ReasoningEffortOverride == nil || *updated.ReasoningEffortOverride != "medium" {
+		t.Fatalf("expected reasoning_effort_override updated to medium, got %v", updated.ReasoningEffortOverride)
+	}
+	var afterCad api.RoutineCadence
+	if err := json.Unmarshal(updated.Cadence, &afterCad); err != nil || afterCad.Kind != "once_wait" {
+		t.Fatalf("expected once_wait cadence preserved after partial update, got %s", string(updated.Cadence))
+	}
+
+	// 6. Seed runs and test work.routine.runs + sync 200 cancel + async 202 cancel
+	c2 := srv.C2State()
+	now := time.Now().UTC()
+	c2.RoutineRuns[created.ID] = []api.RoutineRun{
+		{
+			ID:          "rr_sync_1",
+			TenantID:    srv.TenantID,
+			RoomID:      roomID,
+			RoutineID:   created.ID,
+			TriggerKind: "manual",
+			Status:      "running",
+			StartedAt:   now,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "rr_async_2",
+			TenantID:    srv.TenantID,
+			RoomID:      roomID,
+			RoutineID:   created.ID,
+			TriggerKind: "scheduled",
+			Status:      "running",
+			StartedAt:   now,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+	}
+
+	runsListed := dispatchWorkTestAction[WorkRoutineRunListResultDTO](t, rt, "work.routine.runs", map[string]any{
+		"routine_id": created.ID,
+		"limit":      20,
+	})
+	if runsListed.RoutineID != created.ID || len(runsListed.Items) != 2 {
+		t.Fatalf("unexpected work.routine.runs result: %+v", runsListed)
+	}
+
+	// Sync 200 OK cancel
+	c2.RoutineCancelAsync = map[string]bool{"rr_async_2": true}
+	syncCancel := dispatchWorkTestAction[WorkRoutineRunCancelResultDTO](t, rt, "work.routine.runCancel", map[string]any{
+		"routine_id": created.ID,
+		"run_id":     "rr_sync_1",
+	})
+	if syncCancel.StatusCode != http.StatusOK || syncCancel.Accepted || syncCancel.Run.Status != "canceled" {
+		t.Fatalf("expected sync 200 cancel result, got %+v", syncCancel)
+	}
+
+	// Async 202 Accepted cancel
+	asyncCancel := dispatchWorkTestAction[WorkRoutineRunCancelResultDTO](t, rt, "work.routine.runCancel", map[string]any{
+		"routine_id": created.ID,
+		"run_id":     "rr_async_2",
+	})
+	if asyncCancel.StatusCode != http.StatusAccepted || !asyncCancel.Accepted || asyncCancel.Run.CancellationRequestedAt == nil {
+		t.Fatalf("expected async 202 cancel result, got %+v", asyncCancel)
+	}
+
+	// Gateway 403 FORBIDDEN_PATH -> graceful CANCEL_UNSUPPORTED_VIA_GATEWAY error
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"FORBIDDEN_PATH","message":"Route is not allowed"}}`))
+			return true
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+	gwCode, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.runCancel", map[string]any{
+		"routine_id": created.ID,
+		"run_id":     "rr_async_2",
+	})
+	if gwCode != "CANCEL_UNSUPPORTED_VIA_GATEWAY" {
+		t.Fatalf("expected CANCEL_UNSUPPORTED_VIA_GATEWAY when gateway blocks cancel path, got %q", gwCode)
+	}
+}
+
 func TestWorkPocketActionsConflictOutboxStructureAndAnotherMe(t *testing.T) {
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	c2 := srv.C2State()
@@ -677,8 +882,40 @@ func TestWorkActionsDemoMode(t *testing.T) {
 	})
 
 	routines := dispatchWorkTestAction[WorkRoutineListResultDTO](t, rt, "work.routine.list", map[string]any{})
-	if !routines.Demo || len(routines.Items) < 2 {
-		t.Fatalf("expected demo routines, got %+v", routines)
+	if !routines.Demo || len(routines.Items) < 3 {
+		t.Fatalf("expected rich demo routines (including once_wait & watch_pr), got %+v", routines)
+	}
+	hasWatchPr := false
+	hasOnceWait := false
+	for _, item := range routines.Items {
+		if item.WatchPR != nil {
+			hasWatchPr = true
+		}
+		var cad api.RoutineCadence
+		if json.Unmarshal(item.Cadence, &cad) == nil && cad.Kind == "once_wait" {
+			hasOnceWait = true
+		}
+	}
+	if !hasWatchPr || !hasOnceWait {
+		t.Fatalf("expected demo routines to include once_wait and watch_pr, got watchPr=%v onceWait=%v", hasWatchPr, hasOnceWait)
+	}
+	demoRuns := dispatchWorkTestAction[WorkRoutineRunListResultDTO](t, rt, "work.routine.runs", map[string]any{
+		"routine_id": routines.Items[0].ID,
+	})
+	if !demoRuns.Demo || len(demoRuns.Items) == 0 {
+		t.Fatalf("expected demo routine runs, got %+v", demoRuns)
+	}
+	for _, run := range demoRuns.Items {
+		if run.Status == "running" {
+			canceled := dispatchWorkTestAction[WorkRoutineRunCancelResultDTO](t, rt, "work.routine.runCancel", map[string]any{
+				"routine_id": routines.Items[0].ID,
+				"run_id":     run.ID,
+			})
+			if !canceled.Demo || canceled.Run.Status != "canceled" {
+				t.Fatalf("expected demo run cancel to succeed, got %+v", canceled)
+			}
+			break
+		}
 	}
 	rtCreated := dispatchWorkTestAction[struct {
 		Routine api.Routine `json:"routine"`

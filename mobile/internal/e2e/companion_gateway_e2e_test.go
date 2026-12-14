@@ -428,6 +428,10 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 	if err != nil || len(routines) == 0 {
 		t.Fatalf("ListRoomRoutines via gateway: %+v (%v)", routines, err)
 	}
+	tenantRoutines, err := client.ListTenantRoutines(ctx, "ten_1", api.TenantRoutineListOptions{Limit: 20})
+	if err != nil || len(tenantRoutines.Items) == 0 {
+		t.Fatalf("ListTenantRoutines via gateway: %+v (%v)", tenantRoutines, err)
+	}
 	toggled := !routines[0].Enabled
 	if _, err := client.UpdateRoutineTyped(ctx, routines[0].ID, api.RoutineUpdateInput{
 		Enabled:          &toggled,
@@ -437,6 +441,13 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 	}
 	if _, err := client.RunRoutineNowTyped(ctx, routines[0].ID); err != nil {
 		t.Fatalf("RunRoutineNowTyped via gateway: %v", err)
+	}
+	runsPage, err := client.ListRoutineRuns(ctx, routines[0].ID, 10, "")
+	if err != nil {
+		t.Fatalf("ListRoutineRuns via gateway: %v", err)
+	}
+	if runsPage.Items == nil {
+		t.Fatalf("expected non-nil runs items slice via gateway: %+v", runsPage)
 	}
 
 	cs, err := cache.Open(ctx, filepath.Join(t.TempDir(), "e2e-cache.db"))

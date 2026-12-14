@@ -84,6 +84,10 @@ data class WorkUiState(
     val routineRunBusyId: String? = null,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
+    val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
+    val routineRunsLoadingId: String? = null,
+    val routineRunsErrorById: Map<String, String?> = emptyMap(),
+    val routineRunCancelBusyId: String? = null,
 
     // Pocket Notes
     val pocketToday: String = LocalDate.now().toString(),
@@ -847,9 +851,16 @@ class WorkController(
         onSuccess: () -> Unit = {},
     ) {
         if (_state.value.routineSaveBusy) return
-        val cadence = RoutineCadenceCodec.buildCadence(draft)
+        if (RoutineCadenceCodec.validateForm(draft) != null) return
+        val cadence = RoutineCadenceCodec.buildCadence(draft) ?: return
         val cleanName = draft.name.trim()
         val cleanInstr = draft.instruction.trim()
+        val cleanMention = draft.mentionActorId.trim().takeIf { it.isNotEmpty() }
+        val cleanModel = draft.modelOverride.trim().takeIf { it.isNotEmpty() }
+        val cleanEffort = draft.reasoningEffortOverride.trim().lowercase().takeIf { it.isNotEmpty() }
+        val cleanWorkItem = draft.workItemId.trim().takeIf { it.isNotEmpty() }
+        val cleanGrace = draft.missedRunGraceMinutesText.trim().toIntOrNull()
+        val cleanPrecheck = draft.precheckCommand.trim().takeIf { it.isNotEmpty() }
 
         if (!gateway.isActive) {
             val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
@@ -859,6 +870,14 @@ class WorkController(
                     name = cleanName,
                     instruction = cleanInstr,
                     cadence = cadenceEl,
+                    mentionActorId = cleanMention,
+                    modelOverride = cleanModel,
+                    reasoningEffortOverride = cleanEffort,
+                    workItemId = cleanWorkItem,
+                    missedRunGraceMinutes = cleanGrace,
+                    runsInMode = draft.runsInMode.apiValue,
+                    resultsToMode = draft.resultsToMode.apiValue,
+                    precheckCommand = cleanPrecheck,
                     revision = draft.editingRevision + 1,
                     updatedAt = Instant.now().toString(),
                 )
@@ -871,7 +890,15 @@ class WorkController(
                     instruction = cleanInstr,
                     enabled = true,
                     revision = 1L,
+                    mentionActorId = cleanMention,
                     cadence = cadenceEl,
+                    modelOverride = cleanModel,
+                    reasoningEffortOverride = cleanEffort,
+                    workItemId = cleanWorkItem,
+                    missedRunGraceMinutes = cleanGrace,
+                    runsInMode = draft.runsInMode.apiValue,
+                    resultsToMode = draft.resultsToMode.apiValue,
+                    precheckCommand = cleanPrecheck,
                     createdAt = Instant.now().toString(),
                     updatedAt = Instant.now().toString(),
                 )
@@ -888,32 +915,17 @@ class WorkController(
             return
         }
 
+        val payload = if (draft.isEditing) {
+            RoutineCadenceCodec.buildUpdatePayload(draft)
+        } else {
+            RoutineCadenceCodec.buildCreatePayload(draft)
+        } ?: return
+
         _state.update { it.copy(routineSaveBusy = true, routineSaveError = null) }
         val receipt = beginRoutine()
         scope.launch(ioDispatcher) {
-            val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
-            val resp = if (draft.isEditing) {
-                gateway.dispatch(
-                    "work.routine.update",
-                    buildJsonObject {
-                        put("routine_id", draft.editingId)
-                        put("expected_revision", draft.editingRevision.coerceAtLeast(1L))
-                        put("name", cleanName)
-                        put("instruction", cleanInstr)
-                        put("cadence", cadenceEl)
-                    },
-                )
-            } else {
-                gateway.dispatch(
-                    "work.routine.create",
-                    buildJsonObject {
-                        put("room_id", draft.roomId)
-                        put("name", cleanName)
-                        put("instruction", cleanInstr)
-                        put("cadence", cadenceEl)
-                    },
-                )
-            }
+            val action = if (draft.isEditing) "work.routine.update" else "work.routine.create"
+            val resp = gateway.dispatch(action, payload)
             val saved = resp.data?.let {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
@@ -1020,9 +1032,13 @@ class WorkController(
             }
             if (resp.ok) {
                 receipt?.success()
+                val shouldRefreshRuns = _state.value.routineRunsById.containsKey(rt.id)
                 _state.update { prev ->
                     val nextRoutines = if (updated != null) upsertRoutine(prev.routines, updated) else prev.routines
                     prev.copy(routines = nextRoutines, routineRunBusyId = null)
+                }
+                if (shouldRefreshRuns) {
+                    loadRoutineRuns(rt.id)
                 }
                 withContext(mainDispatcher) { onToast(triggeredToast, false) }
             } else {
@@ -1058,6 +1074,8 @@ class WorkController(
                 _state.update { prev ->
                     prev.copy(
                         routines = prev.routines.filterNot { it.id == rt.id },
+                        routineRunsById = prev.routineRunsById - rt.id,
+                        routineRunsErrorById = prev.routineRunsErrorById - rt.id,
                         routineBusyId = null,
                     )
                 }
@@ -1065,6 +1083,137 @@ class WorkController(
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete automation"
                 _state.update { it.copy(routineBusyId = null, routinesError = msg) }
+                withContext(mainDispatcher) { onToast(msg, true) }
+            }
+        }
+    }
+
+    fun loadRoutineRuns(routineId: String, limit: Int = 20) {
+        val cleanId = routineId.trim()
+        if (cleanId.isEmpty()) return
+        if (!gateway.isActive) {
+            _state.update { prev ->
+                val existing = prev.routineRunsById[cleanId]
+                val nextRuns = existing ?: emptyList()
+                prev.copy(
+                    routineRunsById = prev.routineRunsById + (cleanId to nextRuns),
+                    routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                    routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+                )
+            }
+            return
+        }
+
+        _state.update { prev ->
+            prev.copy(
+                routineRunsLoadingId = cleanId,
+                routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+            )
+        }
+        scope.launch(ioDispatcher) {
+            val resp = gateway.dispatch(
+                "work.routine.runs",
+                buildJsonObject {
+                    put("routine_id", cleanId)
+                    put("limit", limit)
+                },
+            )
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
+                }.getOrNull()
+                _state.update { prev ->
+                    prev.copy(
+                        routineRunsById = if (decoded != null) {
+                            prev.routineRunsById + (cleanId to decoded.items)
+                        } else {
+                            prev.routineRunsById
+                        },
+                        routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                        routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+                    )
+                }
+            } else {
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not load execution history"
+                _state.update { prev ->
+                    prev.copy(
+                        routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                        routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelRoutineRun(
+        routineId: String,
+        runId: String,
+        canceledToast: String,
+        acceptedToast: String,
+    ) {
+        val cleanRoutineId = routineId.trim()
+        val cleanRunId = runId.trim()
+        if (cleanRoutineId.isEmpty() || cleanRunId.isEmpty() || _state.value.routineRunCancelBusyId != null) return
+
+        if (!gateway.isActive) {
+            val now = Instant.now().toString()
+            _state.update { prev ->
+                val list = prev.routineRunsById[cleanRoutineId].orEmpty().map { run ->
+                    if (run.id == cleanRunId) run.copy(status = "canceled", finishedAt = now, updatedAt = now) else run
+                }
+                prev.copy(routineRunsById = prev.routineRunsById + (cleanRoutineId to list))
+            }
+            onToast(canceledToast, false)
+            return
+        }
+
+        _state.update { prev ->
+            prev.copy(
+                routineRunCancelBusyId = cleanRunId,
+                routineRunsErrorById = prev.routineRunsErrorById - cleanRoutineId,
+            )
+        }
+        scope.launch(ioDispatcher) {
+            val resp = gateway.dispatch(
+                "work.routine.runCancel",
+                buildJsonObject {
+                    put("routine_id", cleanRoutineId)
+                    put("run_id", cleanRunId)
+                },
+            )
+            val decoded = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunCancelResultDto>(it) }.getOrNull()
+            }
+            if (resp.ok) {
+                val updatedRun = decoded?.run
+                val accepted = decoded?.accepted == true || decoded?.statusCode == 202
+                _state.update { prev ->
+                    val currentRuns = prev.routineRunsById[cleanRoutineId].orEmpty()
+                    val nextRuns = if (updatedRun != null) {
+                        upsertRoutineRun(currentRuns, updatedRun)
+                    } else {
+                        currentRuns
+                    }
+                    prev.copy(
+                        routineRunsById = prev.routineRunsById + (cleanRoutineId to nextRuns),
+                        routineRunCancelBusyId = null,
+                        routineRunsErrorById = prev.routineRunsErrorById - cleanRoutineId,
+                    )
+                }
+                withContext(mainDispatcher) {
+                    onToast(if (accepted) acceptedToast else canceledToast, false)
+                }
+            } else {
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not cancel automation run"
+                _state.update { prev ->
+                    prev.copy(
+                        routineRunCancelBusyId = null,
+                        routineRunsErrorById = prev.routineRunsErrorById + (cleanRoutineId to msg),
+                    )
+                }
+                if (resp.code.equals("CONFLICT", ignoreCase = true)) {
+                    loadRoutineRuns(cleanRoutineId)
+                }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
         }
@@ -1470,6 +1619,17 @@ class WorkController(
             return list.toMutableList().also { it[idx] = item }
         }
         return if (prepend) listOf(item) + list else list + item
+    }
+
+    private fun upsertRoutineRun(
+        list: List<RoutineRunDto>,
+        run: RoutineRunDto,
+    ): List<RoutineRunDto> {
+        val idx = list.indexOfFirst { it.id == run.id }
+        if (idx >= 0) {
+            return list.toMutableList().also { it[idx] = run }
+        }
+        return listOf(run) + list
     }
 
     private fun upsertPocketNote(

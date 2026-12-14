@@ -287,9 +287,73 @@ func (c *Client) ListTaskRuntimePresentationRuns(ctx context.Context, taskID str
 
 // --- Routines ---
 
-// RoutineCadence describes a scheduled Routine's recurrence rule.
+// OptionalString models a tri-state JSON string field on PATCH requests:
+// Set=false omits the field; Set=true with Value=nil emits JSON null (clear);
+// Set=true with Value!=nil emits the string value.
+type OptionalString struct {
+	Set   bool
+	Value *string
+}
+
+// OptionalStringValue constructs a present non-null OptionalString.
+func OptionalStringValue(v string) OptionalString {
+	return OptionalString{Set: true, Value: &v}
+}
+
+// OptionalStringNull constructs a present null OptionalString (clears field on PATCH).
+func OptionalStringNull() OptionalString {
+	return OptionalString{Set: true, Value: nil}
+}
+
+func (o *OptionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return err
+	}
+	o.Value = &s
+	return nil
+}
+
+// OptionalInt models a tri-state JSON integer field on PATCH requests.
+type OptionalInt struct {
+	Set   bool
+	Value *int
+}
+
+// OptionalIntValue constructs a present non-null OptionalInt.
+func OptionalIntValue(v int) OptionalInt {
+	return OptionalInt{Set: true, Value: &v}
+}
+
+// OptionalIntNull constructs a present null OptionalInt (clears field on PATCH).
+func OptionalIntNull() OptionalInt {
+	return OptionalInt{Set: true, Value: nil}
+}
+
+func (o *OptionalInt) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return err
+	}
+	o.Value = &n
+	return nil
+}
+
+// RoutineCadence describes a scheduled or event-wait Routine's trigger rule.
 type RoutineCadence struct {
-	Kind            string     `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once" | "cron"
+	Kind            string     `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once" | "cron" | "once_wait"
 	Timezone        string     `json:"timezone"`
 	Hour            *int       `json:"hour,omitempty"`
 	Minute          *int       `json:"minute,omitempty"`
@@ -298,24 +362,152 @@ type RoutineCadence struct {
 	IntervalHours   *int       `json:"interval_hours,omitempty"`
 	IntervalMinutes *int       `json:"interval_minutes,omitempty"`
 	CronExpression  *string    `json:"cron_expression,omitempty"`
+	WaitEventSource *string    `json:"wait_event_source,omitempty"`
+	WaitEventKey    *string    `json:"wait_event_key,omitempty"`
+	WaitEventKinds  []string   `json:"wait_event_kinds,omitempty"`
 }
 
 // RoutineCreateInput creates a Routine via POST /v0/rooms/:roomId/routines.
 type RoutineCreateInput struct {
-	Name           string         `json:"name"`
-	Instruction    string         `json:"instruction"`
-	Cadence        RoutineCadence `json:"cadence"`
-	Enabled        *bool          `json:"enabled,omitempty"`
-	MentionActorID *string        `json:"mention_actor_id,omitempty"`
+	Name                    string         `json:"name"`
+	Instruction             string         `json:"instruction"`
+	Cadence                 RoutineCadence `json:"cadence"`
+	Enabled                 *bool          `json:"enabled,omitempty"`
+	MentionActorID          *string        `json:"mention_actor_id,omitempty"`
+	ModelOverride           *string        `json:"model_override,omitempty"`
+	ReasoningEffortOverride *string        `json:"reasoning_effort_override,omitempty"`
+	WorkItemID              *string        `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes   *int           `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode              *string        `json:"runs_in_mode,omitempty"`
+	ResultsToMode           *string        `json:"results_to_mode,omitempty"`
+	PrecheckCommand         *string        `json:"precheck_command,omitempty"`
 }
 
 // RoutineUpdateInput patches a Routine via PATCH /v0/routines/:routineId.
 type RoutineUpdateInput struct {
-	ExpectedRevision int64           `json:"expected_revision"`
-	Name             *string         `json:"name,omitempty"`
-	Instruction      *string         `json:"instruction,omitempty"`
-	Cadence          *RoutineCadence `json:"cadence,omitempty"`
-	Enabled          *bool           `json:"enabled,omitempty"`
+	ExpectedRevision        int64
+	Name                    *string
+	Instruction             *string
+	Cadence                 *RoutineCadence
+	Enabled                 *bool
+	MentionActorID          OptionalString
+	ModelOverride           OptionalString
+	ReasoningEffortOverride OptionalString
+	WorkItemID              OptionalString
+	MissedRunGraceMinutes   OptionalInt
+	RunsInMode              *string
+	ResultsToMode           *string
+	PrecheckCommand         OptionalString
+}
+
+// MarshalJSON encodes RoutineUpdateInput preserving explicit null values for
+// cleared nullable fields while omitting unset fields.
+func (in RoutineUpdateInput) MarshalJSON() ([]byte, error) {
+	m := map[string]any{
+		"expected_revision": in.ExpectedRevision,
+	}
+	if in.Name != nil {
+		m["name"] = *in.Name
+	}
+	if in.Instruction != nil {
+		m["instruction"] = *in.Instruction
+	}
+	if in.Cadence != nil {
+		m["cadence"] = *in.Cadence
+	}
+	if in.Enabled != nil {
+		m["enabled"] = *in.Enabled
+	}
+	if in.MentionActorID.Set {
+		m["mention_actor_id"] = in.MentionActorID.Value
+	}
+	if in.ModelOverride.Set {
+		m["model_override"] = in.ModelOverride.Value
+	}
+	if in.ReasoningEffortOverride.Set {
+		m["reasoning_effort_override"] = in.ReasoningEffortOverride.Value
+	}
+	if in.WorkItemID.Set {
+		m["work_item_id"] = in.WorkItemID.Value
+	}
+	if in.MissedRunGraceMinutes.Set {
+		m["missed_run_grace_minutes"] = in.MissedRunGraceMinutes.Value
+	}
+	if in.RunsInMode != nil {
+		m["runs_in_mode"] = *in.RunsInMode
+	}
+	if in.ResultsToMode != nil {
+		m["results_to_mode"] = *in.ResultsToMode
+	}
+	if in.PrecheckCommand.Set {
+		m["precheck_command"] = in.PrecheckCommand.Value
+	}
+	return json.Marshal(m)
+}
+
+// UnmarshalJSON decodes PATCH payloads into RoutineUpdateInput preserving
+// tri-state nullable fields (omitted vs null vs value).
+func (in *RoutineUpdateInput) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ExpectedRevision        int64           `json:"expected_revision"`
+		Name                    *string         `json:"name"`
+		Instruction             *string         `json:"instruction"`
+		Cadence                 *RoutineCadence `json:"cadence"`
+		Enabled                 *bool           `json:"enabled"`
+		MentionActorID          OptionalString  `json:"mention_actor_id"`
+		ModelOverride           OptionalString  `json:"model_override"`
+		ReasoningEffortOverride OptionalString  `json:"reasoning_effort_override"`
+		WorkItemID              OptionalString  `json:"work_item_id"`
+		MissedRunGraceMinutes   OptionalInt     `json:"missed_run_grace_minutes"`
+		RunsInMode              *string         `json:"runs_in_mode"`
+		ResultsToMode           *string         `json:"results_to_mode"`
+		PrecheckCommand         OptionalString  `json:"precheck_command"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	in.ExpectedRevision = raw.ExpectedRevision
+	in.Name = raw.Name
+	in.Instruction = raw.Instruction
+	in.Cadence = raw.Cadence
+	in.Enabled = raw.Enabled
+	in.MentionActorID = raw.MentionActorID
+	in.ModelOverride = raw.ModelOverride
+	in.ReasoningEffortOverride = raw.ReasoningEffortOverride
+	in.WorkItemID = raw.WorkItemID
+	in.MissedRunGraceMinutes = raw.MissedRunGraceMinutes
+	in.RunsInMode = raw.RunsInMode
+	in.ResultsToMode = raw.ResultsToMode
+	in.PrecheckCommand = raw.PrecheckCommand
+	return nil
+}
+
+// TenantRoutineListOptions filters GET /v0/tenants/:tenantId/routines.
+type TenantRoutineListOptions struct {
+	RoomID  string
+	Enabled *bool
+	Limit   int
+	Cursor  string
+}
+
+// ListTenantRoutines fetches accessible Routines across a Tenant via GET /v0/tenants/:tenantId/routines.
+func (c *Client) ListTenantRoutines(ctx context.Context, tenantID string, opts TenantRoutineListOptions) (RoutinePage, error) {
+	q := url.Values{}
+	if strings.TrimSpace(opts.RoomID) != "" {
+		q.Set("room_id", strings.TrimSpace(opts.RoomID))
+	}
+	if opts.Enabled != nil {
+		q.Set("enabled", strconv.FormatBool(*opts.Enabled))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if strings.TrimSpace(opts.Cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(opts.Cursor))
+	}
+	var out RoutinePage
+	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/routines%s", url.PathEscape(tenantID), BuildQuery(q)), nil, &out)
+	return out, err
 }
 
 // CreateRoomRoutineTyped creates a Routine in roomID.
@@ -337,6 +529,28 @@ func (c *Client) RunRoutineNowTyped(ctx context.Context, routineID string) (Rout
 	var out Routine
 	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/run", url.PathEscape(routineID)), struct{}{}, &out)
 	return out, err
+}
+
+// ListRoutineRuns lists execution history runs for a Routine via GET /v0/routines/:routineId/runs.
+func (c *Client) ListRoutineRuns(ctx context.Context, routineID string, limit int, cursor string) (RoutineRunPage, error) {
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	var out RoutineRunPage
+	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/routines/%s/runs%s", url.PathEscape(routineID), BuildQuery(q)), nil, &out)
+	return out, err
+}
+
+// CancelRoutineRun cancels an in-progress Routine run via POST /v0/routines/:routineId/runs/:runId/cancel.
+// Returns the updated RoutineRun and exact HTTP status code (200 canceled immediately, 202 cancellation requested).
+func (c *Client) CancelRoutineRun(ctx context.Context, routineID, runID string) (RoutineRun, int, error) {
+	var out RoutineRun
+	status, err := c.DoJSONWithStatus(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/runs/%s/cancel", url.PathEscape(routineID), url.PathEscape(runID)), nil, nil, &out)
+	return out, status, err
 }
 
 // DeleteRoutineWithRevision deletes a Routine with the required expected_revision query parameter.

@@ -3,8 +3,11 @@ package dev.oldwinter.lingerx.core
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -13,6 +16,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 
 class WorkModelsTest {
 
@@ -171,7 +176,8 @@ class WorkModelsTest {
         )
         assertNull(RoutineCadenceCodec.validateForm(dailyDraft))
         val dailyCad = RoutineCadenceCodec.buildCadence(dailyDraft)
-        assertEquals("daily", dailyCad.kind)
+        assertNotNull(dailyCad)
+        assertEquals("daily", dailyCad!!.kind)
         assertEquals(9, dailyCad.hour)
         assertEquals(5, dailyCad.minute)
         assertEquals("Asia/Shanghai", dailyCad.timezone)
@@ -182,7 +188,8 @@ class WorkModelsTest {
             weekdays = setOf("friday", "monday"),
         )
         val weeklyCad = RoutineCadenceCodec.buildCadence(weeklyDraft)
-        assertEquals(listOf("monday", "friday"), weeklyCad.weekdays)
+        assertNotNull(weeklyCad)
+        assertEquals(listOf("monday", "friday"), weeklyCad!!.weekdays)
         val weeklyRec = RoutineRecordDto(
             id = "rt_w",
             roomId = "room_1",
@@ -228,12 +235,17 @@ class WorkModelsTest {
         )
         assertEquals("Every 20m", RoutineCadenceCodec.formatSummary(minsRec, labels))
 
-        // App listener override
+        // App listener override (with and without app name)
         val listenerRec = RoutineRecordDto(
             id = "rt_l",
             listener = CoreBridgeJson.parseToJsonElement("""{"app":"gmail"}"""),
         )
-        assertEquals("App listener", RoutineCadenceCodec.formatSummary(listenerRec, labels))
+        assertEquals("App listener (gmail)", RoutineCadenceCodec.formatSummary(listenerRec, labels))
+        val bareListenerRec = RoutineRecordDto(
+            id = "rt_l2",
+            listener = CoreBridgeJson.parseToJsonElement("""{}"""),
+        )
+        assertEquals("App listener", RoutineCadenceCodec.formatSummary(bareListenerRec, labels))
 
         // Timezone deduplication
         val tzs = RoutineCadenceCodec.timezoneOptions(deviceTz = "Asia/Tokyo", preferredTz = "UTC")
@@ -599,5 +611,417 @@ class WorkModelsTest {
             ),
             toasts,
         )
+    }
+
+    @Test
+    fun `routine cadence kind parses all known kinds and preserves unknown without daily fallback`() {
+        assertEquals(RoutineCadenceKind.DAILY, RoutineCadenceKind.fromApi("daily"))
+        assertEquals(RoutineCadenceKind.WEEKLY, RoutineCadenceKind.fromApi("weekly"))
+        assertEquals(RoutineCadenceKind.EVERY_N_HOURS, RoutineCadenceKind.fromApi("every_n_hours"))
+        assertEquals(RoutineCadenceKind.EVERY_N_MINUTES, RoutineCadenceKind.fromApi("every_n_minutes"))
+        assertEquals(RoutineCadenceKind.CRON, RoutineCadenceKind.fromApi("cron"))
+        assertEquals(RoutineCadenceKind.ONCE, RoutineCadenceKind.fromApi("once"))
+        assertEquals(RoutineCadenceKind.ONCE_WAIT, RoutineCadenceKind.fromApi("once_wait"))
+        assertEquals(RoutineCadenceKind.APP_LISTENER, RoutineCadenceKind.fromApi("app_listener"))
+
+        // Critical regression check: unknown/empty/null MUST NEVER fall back to DAILY
+        val unknownFuture = RoutineCadenceKind.fromApi("future_stream_trigger")
+        assertTrue(unknownFuture is RoutineCadenceKind.UNKNOWN)
+        assertEquals("future_stream_trigger", (unknownFuture as RoutineCadenceKind.UNKNOWN).raw)
+        assertTrue(unknownFuture.isReadOnly)
+
+        val unknownEmpty = RoutineCadenceKind.fromApi("")
+        assertTrue(unknownEmpty is RoutineCadenceKind.UNKNOWN)
+        assertEquals("", (unknownEmpty as RoutineCadenceKind.UNKNOWN).raw)
+
+        val unknownNull = RoutineCadenceKind.fromApi(null)
+        assertTrue(unknownNull is RoutineCadenceKind.UNKNOWN)
+    }
+
+    @Test
+    fun `decodes full routine P1 fields including once_wait watch_pr orchestration and last_fire_status`() {
+        val raw = """
+            {
+              "id": "rt_watch_42",
+              "room_id": "room_eng",
+              "name": "Watch PR #1245",
+              "instruction": "Fix CI failures on PR #1245",
+              "enabled": true,
+              "revision": 7,
+              "mention_actor_id": "act_agent_1",
+              "cadence": {
+                "kind": "once_wait",
+                "timezone": "Asia/Shanghai",
+                "run_at": "2026-12-20T09:30:00Z",
+                "wait_event_source": "github",
+                "wait_event_key": "oldwinter/linger#1245",
+                "wait_event_kinds": ["workflow_finished:failure", "ci_passed"]
+              },
+              "model_override": "claude-sonnet-4-6",
+              "reasoning_effort_override": "high",
+              "work_item_id": "wi_88",
+              "missed_run_grace_minutes": 15,
+              "runs_in_mode": "new_thread",
+              "results_to_mode": "thread",
+              "precheck_command": "gh pr checks 1245",
+              "last_fire_status": "skipped_precheck",
+              "last_fire_at": "2026-12-14T08:00:00Z",
+              "last_fire_detail": "Precheck returned non-zero",
+              "watch_pr": {
+                "pr_subject": "oldwinter/linger#1245",
+                "attempt": 2,
+                "max_attempts": 3,
+                "last_head_sha": "abcdef1234567",
+                "awaiting_push": true,
+                "paused_reason": "needs_owner",
+                "work_item_id": "wi_88"
+              }
+            }
+        """.trimIndent()
+
+        val rt = CoreBridgeJson.decodeFromString<RoutineRecordDto>(raw)
+        assertEquals(RoutineCadenceKind.ONCE_WAIT, rt.cadenceKind())
+        assertTrue(rt.isWatchPr)
+        assertFalse(rt.isEditableSchedule)
+        assertEquals("claude-sonnet-4-6", rt.modelOverride)
+        assertEquals("high", rt.reasoningEffortOverride)
+        assertEquals("wi_88", rt.effectiveWorkItemId)
+        assertEquals(15, rt.missedRunGraceMinutes)
+        assertEquals(RoutineRunsInMode.NEW_THREAD, rt.parsedRunsInMode())
+        assertEquals(RoutineResultsToMode.THREAD, rt.parsedResultsToMode())
+        assertEquals("gh pr checks 1245", rt.precheckCommand)
+        assertEquals(RoutineFireStatus.SKIPPED_PRECHECK, rt.parsedLastFireStatus())
+        assertEquals("Precheck returned non-zero", rt.effectiveLastFireDetail)
+        assertEquals("oldwinter/linger#1245", rt.watchPr?.prSubject)
+        assertEquals(2, rt.watchPr?.attempt)
+        assertEquals(3, rt.watchPr?.maxAttempts)
+        assertEquals(true, rt.watchPr?.awaitingPush)
+        assertEquals("needs_owner", rt.watchPr?.pausedReason)
+        assertEquals("github", rt.parsedCadence()?.waitEventSource)
+        assertEquals(listOf("workflow_finished:failure", "ci_passed"), rt.parsedCadence()?.waitEventKinds)
+    }
+
+    @Test
+    fun `once_wait watch_pr and unknown automations never silently downgrade to daily`() {
+        // 1. Regular once_wait hydrates as ONCE_WAIT and stays editable
+        val onceWaitRec = RoutineRecordDto(
+            id = "rt_ow",
+            roomId = "room_1",
+            name = "Wait for webhook",
+            instruction = "Process deploy",
+            cadence = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T14:00:00Z","wait_event_source":"webhook","wait_event_key":"deploy/prod","wait_event_kinds":["deploy_done"]}""",
+            ),
+            modelOverride = "gpt-5.4",
+            reasoningEffortOverride = "xhigh",
+            missedRunGraceMinutes = 30,
+            runsInMode = "new_thread",
+            resultsToMode = "thread",
+            precheckCommand = "test -f ok",
+            workItemId = "wi_12",
+        )
+        assertTrue(onceWaitRec.isEditableSchedule)
+        val owDraft = RoutineCadenceCodec.fromRoutine(onceWaitRec, deviceTz = "UTC")
+        assertEquals(RoutineCadenceKind.ONCE_WAIT, owDraft.kind)
+        assertFalse(owDraft.isReadOnly)
+        assertEquals("webhook", owDraft.waitEventSource)
+        assertEquals("deploy/prod", owDraft.waitEventKey)
+        assertEquals("deploy_done", owDraft.waitEventKindsText)
+        assertNull(RoutineCadenceCodec.validateForm(owDraft))
+        val owCad = RoutineCadenceCodec.buildCadence(owDraft)
+        assertNotNull(owCad)
+        assertEquals("once_wait", owCad!!.kind)
+        assertEquals("webhook", owCad.waitEventSource)
+        assertEquals("deploy/prod", owCad.waitEventKey)
+        assertEquals(listOf("deploy_done"), owCad.waitEventKinds)
+
+        // 2. watch_pr hydrates as read-only and cannot be submitted as DAILY
+        val watchPrRec = onceWaitRec.copy(
+            id = "rt_wpr",
+            watchPr = RoutineWatchPrStateDto(prSubject = "oldwinter/linger#99", attempt = 1, maxAttempts = 3),
+        )
+        assertFalse(watchPrRec.isEditableSchedule)
+        val wprDraft = RoutineCadenceCodec.fromRoutine(watchPrRec, deviceTz = "UTC")
+        assertEquals(RoutineCadenceKind.ONCE_WAIT, wprDraft.kind)
+        assertTrue(wprDraft.isReadOnly)
+        assertEquals(RoutineFormError.READ_ONLY_AUTOMATION, RoutineCadenceCodec.validateForm(wprDraft))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(wprDraft))
+
+        // 3. Unknown future cadence_kind preserves raw value and refuses mutation
+        val unknownRec = RoutineRecordDto(
+            id = "rt_unk",
+            roomId = "room_1",
+            name = "Future Automation",
+            instruction = "Handle future event",
+            cadence = CoreBridgeJson.parseToJsonElement("""{"kind":"calendar_sync_v2","timezone":"UTC"}"""),
+        )
+        assertEquals(RoutineCadenceKind.UNKNOWN("calendar_sync_v2"), unknownRec.cadenceKind())
+        assertFalse(unknownRec.isEditableSchedule)
+        val unkDraft = RoutineCadenceCodec.fromRoutine(unknownRec, deviceTz = "UTC")
+        assertEquals(RoutineCadenceKind.UNKNOWN("calendar_sync_v2"), unkDraft.kind)
+        assertTrue(unkDraft.isReadOnly)
+        assertEquals(RoutineFormError.UNSUPPORTED_KIND, RoutineCadenceCodec.validateForm(unkDraft))
+        assertNull(RoutineCadenceCodec.buildCadence(unkDraft))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(unkDraft))
+    }
+
+    @Test
+    fun `decodes routine runs across all nine statuses trigger kinds and cancellation_requested_at`() {
+        val raw = """
+            {
+              "routine_id": "rt_1",
+              "next_cursor": "c2",
+              "has_more": true,
+              "items": [
+                {"id":"r1","routine_id":"rt_1","trigger_kind":"scheduled","status":"running","started_at":"2026-12-14T10:00:00Z","cancellation_requested_at":"2026-12-14T10:01:00Z"},
+                {"id":"r2","routine_id":"rt_1","trigger_kind":"manual","status":"succeeded","started_at":"2026-12-14T09:00:00Z","finished_at":"2026-12-14T09:00:12Z","summary":"Done"},
+                {"id":"r3","routine_id":"rt_1","trigger_kind":"once_wait","status":"failed","started_at":"2026-12-14T08:00:00Z","finished_at":"2026-12-14T08:00:05Z","error_message":"Timed out"},
+                {"id":"r4","routine_id":"rt_1","trigger_kind":"watch_pr","status":"skipped_precheck","started_at":"2026-12-14T07:00:00Z"},
+                {"id":"r5","routine_id":"rt_1","trigger_kind":"webhook","status":"skipped_overlap","started_at":"2026-12-14T06:00:00Z"},
+                {"id":"r6","routine_id":"rt_1","trigger_kind":"app_listener","status":"skipped_missed_grace","started_at":"2026-12-14T05:00:00Z"},
+                {"id":"r7","routine_id":"rt_1","trigger_kind":"scheduled","status":"skipped_inactive","started_at":"2026-12-14T04:00:00Z"},
+                {"id":"r8","routine_id":"rt_1","trigger_kind":"scheduled","status":"skipped_closed","started_at":"2026-12-14T03:00:00Z"},
+                {"id":"r9","routine_id":"rt_1","trigger_kind":"manual","status":"canceled","started_at":"2026-12-14T02:00:00Z","finished_at":"2026-12-14T02:00:02Z"},
+                {"id":"r10","routine_id":"rt_1","trigger_kind":"future_kind","status":"future_status","started_at":"2026-12-14T01:00:00Z"}
+              ]
+            }
+        """.trimIndent()
+
+        val page = CoreBridgeJson.decodeFromString<WorkRoutineRunListResultDto>(raw)
+        assertEquals("rt_1", page.routineId)
+        assertTrue(page.hasMore)
+        assertEquals("c2", page.nextCursor)
+        assertEquals(10, page.items.size)
+
+        val expectedStatuses = listOf(
+            RoutineRunStatus.RUNNING,
+            RoutineRunStatus.SUCCEEDED,
+            RoutineRunStatus.FAILED,
+            RoutineRunStatus.SKIPPED_PRECHECK,
+            RoutineRunStatus.SKIPPED_OVERLAP,
+            RoutineRunStatus.SKIPPED_MISSED_GRACE,
+            RoutineRunStatus.SKIPPED_INACTIVE,
+            RoutineRunStatus.SKIPPED_CLOSED,
+            RoutineRunStatus.CANCELED,
+            RoutineRunStatus.UNKNOWN,
+        )
+        assertEquals(expectedStatuses, page.items.map { it.parsedStatus })
+
+        assertTrue(page.items[0].isRunning)
+        assertTrue(page.items[0].isCancellationRequested)
+        assertEquals(RoutineRunTriggerKind.SCHEDULED, page.items[0].parsedTriggerKind)
+        assertEquals(RoutineRunTriggerKind.MANUAL, page.items[1].parsedTriggerKind)
+        assertEquals("Done", page.items[1].summary)
+        assertEquals(RoutineRunTriggerKind.ONCE_WAIT, page.items[2].parsedTriggerKind)
+        assertEquals("Timed out", page.items[2].errorMessage)
+        assertEquals(RoutineRunTriggerKind.WATCH_PR, page.items[3].parsedTriggerKind)
+        assertEquals(RoutineRunTriggerKind.WEBHOOK, page.items[4].parsedTriggerKind)
+        assertEquals(RoutineRunTriggerKind.APP_LISTENER, page.items[5].parsedTriggerKind)
+        assertEquals(RoutineRunTriggerKind.UNKNOWN, page.items[9].parsedTriggerKind)
+    }
+
+    @Test
+    fun `edit payload preserves advanced fields emits JsonNull on clear and omits never-set fields`() {
+        val original = RoutineRecordDto(
+            id = "rt_adv",
+            roomId = "room_1",
+            name = "Nightly check",
+            instruction = "Verify build",
+            revision = 3L,
+            cadence = CoreBridgeJson.parseToJsonElement("""{"kind":"daily","timezone":"Asia/Shanghai","hour":22,"minute":15}"""),
+            mentionActorId = "act_scout",
+            modelOverride = "claude-sonnet-4-6",
+            reasoningEffortOverride = "high",
+            missedRunGraceMinutes = 15,
+            runsInMode = "new_thread",
+            resultsToMode = "thread",
+            precheckCommand = "git status --short",
+            workItemId = null, // never set
+        )
+
+        val draft = RoutineCadenceCodec.fromRoutine(original, deviceTz = "UTC")
+            .copy(
+                name = "Nightly check v2",
+                precheckCommand = "", // user cleared previously-set precheck
+                missedRunGraceMinutesText = "", // user cleared previously-set grace window
+                // modelOverride, reasoningEffortOverride, mentionActorId untouched (preserved!)
+                // workItemId stays empty (never set -> omitted!)
+            )
+
+        val payload = RoutineCadenceCodec.buildUpdatePayload(draft)
+        assertNotNull(payload)
+        payload!!
+        assertEquals("rt_adv", payload["routine_id"]?.jsonPrimitive?.content)
+        assertEquals("3", payload["expected_revision"]?.jsonPrimitive?.content)
+        assertEquals("Nightly check v2", payload["name"]?.jsonPrimitive?.content)
+        assertEquals("claude-sonnet-4-6", payload["model_override"]?.jsonPrimitive?.content)
+        assertEquals("high", payload["reasoning_effort_override"]?.jsonPrimitive?.content)
+        assertEquals("act_scout", payload["mention_actor_id"]?.jsonPrimitive?.content)
+        assertEquals("new_thread", payload["runs_in_mode"]?.jsonPrimitive?.content)
+        assertEquals("thread", payload["results_to_mode"]?.jsonPrimitive?.content)
+        assertEquals(JsonNull, payload["precheck_command"])
+        assertEquals(JsonNull, payload["missed_run_grace_minutes"])
+        assertFalse(payload.containsKey("work_item_id"))
+        assertEquals("daily", payload["cadence"]?.jsonObject?.get("kind")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `validates new_thread+room rejection fresh_session mention requirement once_wait fields and quick presets`() {
+        val base = RoutineFormDraft(
+            roomId = "room_1",
+            name = "Check",
+            instruction = "Run audit",
+            kind = RoutineCadenceKind.DAILY,
+            timezone = "UTC",
+        )
+
+        // new_thread + room MUST fail validation
+        val invalidNewThreadRoom = base.copy(
+            runsInMode = RoutineRunsInMode.NEW_THREAD,
+            resultsToMode = RoutineResultsToMode.ROOM,
+        )
+        assertEquals(RoutineFormError.ORCHESTRATION_INVALID, RoutineCadenceCodec.validateForm(invalidNewThreadRoom))
+
+        // withRunsInMode(NEW_THREAD) automatically switches results_to_mode to THREAD and disables ROOM/NONE
+        val foolproof = base.withRunsInMode(RoutineRunsInMode.NEW_THREAD)
+        assertEquals(RoutineResultsToMode.THREAD, foolproof.resultsToMode)
+        assertFalse(foolproof.isResultsToAllowed(RoutineResultsToMode.ROOM))
+        assertFalse(foolproof.isResultsToAllowed(RoutineResultsToMode.NONE))
+        assertTrue(foolproof.isResultsToAllowed(RoutineResultsToMode.THREAD))
+        assertNull(RoutineCadenceCodec.validateForm(foolproof))
+
+        // fresh_session requires mentionActorId and forbids thread
+        val freshNoMention = base.withRunsInMode(RoutineRunsInMode.FRESH_SESSION)
+        assertFalse(freshNoMention.isResultsToAllowed(RoutineResultsToMode.THREAD))
+        assertEquals(RoutineFormError.MENTION_REQUIRED_FOR_MODE, RoutineCadenceCodec.validateForm(freshNoMention))
+        assertNull(RoutineCadenceCodec.validateForm(freshNoMention.copy(mentionActorId = "act_scout")))
+
+        // once_wait requires wait_event_key & valid source & valid kind tokens
+        val owMissingKey = base.copy(kind = RoutineCadenceKind.ONCE_WAIT, waitEventSource = "github", waitEventKey = "  ")
+        assertEquals(RoutineFormError.WAIT_KEY_REQUIRED, RoutineCadenceCodec.validateForm(owMissingKey))
+        val owBadKind = owMissingKey.copy(waitEventKey = "owner/repo#1", waitEventKindsText = "INVALID KIND!!")
+        assertEquals(RoutineFormError.WAIT_KINDS_INVALID, RoutineCadenceCodec.validateForm(owBadKind))
+        val owValid = owMissingKey.copy(
+            waitEventKey = "owner/repo#1",
+            waitEventKindsText = "ci_passed, workflow_finished:failure",
+            onceDate = "2026-12-20",
+        )
+        assertNull(RoutineCadenceCodec.validateForm(owValid))
+        val owCreatePayload = RoutineCadenceCodec.buildCreatePayload(owValid)
+        assertNotNull(owCreatePayload)
+        val kindsArr = owCreatePayload!!["cadence"]?.jsonObject?.get("wait_event_kinds")?.jsonArray
+        assertEquals(listOf("ci_passed", "workflow_finished:failure"), kindsArr?.map { it.jsonPrimitive.content })
+
+        // Quick relative presets for ONCE
+        val anchor = ZonedDateTime.of(2026, 12, 14, 14, 20, 0, 0, ZoneOffset.UTC)
+        val in30m = base.copy(kind = RoutineCadenceKind.ONCE).withRelativeTime(30, now = anchor)
+        assertEquals("2026-12-14", in30m.onceDate)
+        assertEquals(14, in30m.hour)
+        assertEquals(50, in30m.minute)
+
+        val tomorrow9am = base.copy(kind = RoutineCadenceKind.ONCE).withTomorrowMorning(now = anchor)
+        assertEquals("2026-12-15", tomorrow9am.onceDate)
+        assertEquals(9, tomorrow9am.hour)
+        assertEquals(0, tomorrow9am.minute)
+    }
+
+    @Test
+    fun `work controller guards against saving unknown or watch_pr and handles run history plus 200 and 202 cancel`() = runBlocking {
+        val dispatched = mutableListOf<String>()
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                dispatched.add(type)
+                return when (type) {
+                    "work.routine.runs" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """
+                            {
+                              "routine_id": "rt_1",
+                              "items": [
+                                {"id":"run_sync","routine_id":"rt_1","trigger_kind":"manual","status":"running","started_at":"2026-12-14T10:00:00Z"},
+                                {"id":"run_async","routine_id":"rt_1","trigger_kind":"schedule","status":"running","started_at":"2026-12-14T09:50:00Z"}
+                              ],
+                              "has_more": false
+                            }
+                            """.trimIndent(),
+                        ),
+                    )
+
+                    "work.routine.runCancel" -> {
+                        val runId = (payload as? JsonObject)?.get("run_id")?.jsonPrimitive?.content.orEmpty()
+                        if (runId == "run_sync") {
+                            ActionResponseDto(
+                                ok = true,
+                                data = CoreBridgeJson.parseToJsonElement(
+                                    """{"status_code":200,"accepted":false,"run":{"id":"run_sync","routine_id":"rt_1","trigger_kind":"manual","status":"canceled","started_at":"2026-12-14T10:00:00Z","finished_at":"2026-12-14T10:00:03Z"}}""",
+                                ),
+                            )
+                        } else {
+                            ActionResponseDto(
+                                ok = true,
+                                data = CoreBridgeJson.parseToJsonElement(
+                                    """{"status_code":202,"accepted":true,"run":{"id":"run_async","routine_id":"rt_1","trigger_kind":"schedule","status":"running","started_at":"2026-12-14T09:50:00Z","cancellation_requested_at":"2026-12-14T10:00:04Z"}}""",
+                                ),
+                            )
+                        }
+                    }
+
+                    else -> ActionResponseDto(ok = true, data = buildJsonObject { put("ok", true) })
+                }
+            }
+        }
+
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, err -> toasts.add(msg to err) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // Attempt to save an unknown-kind automation MUST dispatch zero mutations
+        val unknownDraft = RoutineFormDraft(
+            editingId = "rt_unk",
+            roomId = "room_1",
+            name = "Unknown",
+            instruction = "Keep intact",
+            kind = RoutineCadenceKind.UNKNOWN("future_v9"),
+        )
+        controller.saveRoutine(unknownDraft, successToast = "Saved")
+        assertTrue(dispatched.isEmpty())
+
+        // Load execution history
+        controller.loadRoutineRuns("rt_1")
+        val runs = controller.state.value.routineRunsById["rt_1"].orEmpty()
+        assertEquals(2, runs.size)
+
+        // Cancel sync (200) -> updates status to canceled and fires canceledToast
+        controller.cancelRoutineRun(
+            routineId = "rt_1",
+            runId = "run_sync",
+            canceledToast = "Run canceled",
+            acceptedToast = "Cancellation requested",
+        )
+        assertEquals(
+            RoutineRunStatus.CANCELED,
+            controller.state.value.routineRunsById["rt_1"]?.first { it.id == "run_sync" }?.parsedStatus,
+        )
+        assertTrue(toasts.any { it.first == "Run canceled" && !it.second })
+
+        // Cancel async (202) -> keeps running with cancellation_requested_at and fires acceptedToast
+        controller.cancelRoutineRun(
+            routineId = "rt_1",
+            runId = "run_async",
+            canceledToast = "Run canceled",
+            acceptedToast = "Cancellation requested",
+        )
+        val asyncRun = controller.state.value.routineRunsById["rt_1"]?.first { it.id == "run_async" }
+        assertNotNull(asyncRun)
+        assertTrue(asyncRun!!.isRunning)
+        assertTrue(asyncRun.isCancellationRequested)
+        assertTrue(toasts.any { it.first == "Cancellation requested" && !it.second })
     }
 }

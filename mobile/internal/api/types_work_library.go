@@ -473,24 +473,76 @@ type TaskExecutionProjection struct {
 	RunSpec                json.RawMessage `json:"run_spec,omitempty"`
 }
 
+type RoutineWatchPrState struct {
+	PRSubject    string  `json:"pr_subject"`
+	Attempt      int     `json:"attempt"`
+	MaxAttempts  int     `json:"max_attempts"`
+	LastHeadSHA  *string `json:"last_head_sha,omitempty"`
+	AwaitingPush bool    `json:"awaiting_push"`
+	PausedReason *string `json:"paused_reason,omitempty"`
+	WorkItemID   *string `json:"work_item_id,omitempty"`
+	TaskID       *string `json:"task_id,omitempty"`
+}
+
 type Routine struct {
-	ID               string          `json:"id"`
-	RoomID           string          `json:"room_id"`
-	Name             string          `json:"name"`
-	Instruction      string          `json:"instruction"`
-	Enabled          bool            `json:"enabled"`
-	Revision         int64           `json:"revision"`
-	MentionActorID   *string         `json:"mention_actor_id,omitempty"`
-	Cadence          json.RawMessage `json:"cadence,omitempty"`
-	Listener         json.RawMessage `json:"listener,omitempty"`
-	NextRunAt        *time.Time      `json:"next_run_at,omitempty"`
-	CreatedByActorID string          `json:"created_by_actor_id"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
+	ID                      string               `json:"id"`
+	RoomID                  string               `json:"room_id"`
+	Name                    string               `json:"name"`
+	Instruction             string               `json:"instruction"`
+	Enabled                 bool                 `json:"enabled"`
+	Revision                int64                `json:"revision"`
+	MentionActorID          *string              `json:"mention_actor_id,omitempty"`
+	Cadence                 json.RawMessage      `json:"cadence,omitempty"`
+	Listener                json.RawMessage      `json:"listener,omitempty"`
+	ModelOverride           *string              `json:"model_override,omitempty"`
+	ReasoningEffortOverride *string              `json:"reasoning_effort_override,omitempty"`
+	WorkItemID              *string              `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes   *int                 `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode              *string              `json:"runs_in_mode,omitempty"`
+	ResultsToMode           *string              `json:"results_to_mode,omitempty"`
+	PrecheckCommand         *string              `json:"precheck_command,omitempty"`
+	LastFireStatus          *string              `json:"last_fire_status,omitempty"`
+	LastFireAt              *time.Time           `json:"last_fire_at,omitempty"`
+	LastFireDetail          *string              `json:"last_fire_detail,omitempty"`
+	LastFireError           *string              `json:"last_fire_error,omitempty"`
+	NextRunAt               *time.Time           `json:"next_run_at,omitempty"`
+	WatchPR                 *RoutineWatchPrState `json:"watch_pr,omitempty"`
+	CreatedByActorID        string               `json:"created_by_actor_id"`
+	CreatedAt               time.Time            `json:"created_at"`
+	UpdatedAt               time.Time            `json:"updated_at"`
 }
 
 type RoutineList struct {
 	Items []Routine `json:"items"`
+}
+
+type RoutinePage struct {
+	Items []Routine `json:"items"`
+	Page  PageMeta  `json:"page"`
+}
+
+type RoutineRun struct {
+	ID                      string     `json:"id"`
+	TenantID                string     `json:"tenant_id"`
+	RoomID                  string     `json:"room_id"`
+	RoutineID               string     `json:"routine_id"`
+	TriggerKind             string     `json:"trigger_kind"`
+	Status                  string     `json:"status"`
+	StartedAt               time.Time  `json:"started_at"`
+	FinishedAt              *time.Time `json:"finished_at,omitempty"`
+	CancellationRequestedAt *time.Time `json:"cancellation_requested_at,omitempty"`
+	Summary                 *string    `json:"summary,omitempty"`
+	ErrorMessage            *string    `json:"error_message,omitempty"`
+	TriggerPayloadSummary   *string    `json:"trigger_payload_summary,omitempty"`
+	RunSessionID            *string    `json:"run_session_id,omitempty"`
+	MessageID               *string    `json:"message_id,omitempty"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+}
+
+type RoutineRunPage struct {
+	Items []RoutineRun `json:"items"`
+	Page  PageMeta     `json:"page"`
 }
 
 type PocketNote struct {

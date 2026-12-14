@@ -702,6 +702,18 @@ func mapWorkItemToGoalStatus(wi api.WorkItem, hasPendingDecision bool) string {
 }
 
 func summarizeRoutineCadence(rt api.Routine) string {
+	if rt.WatchPR != nil && strings.TrimSpace(rt.WatchPR.PRSubject) != "" {
+		return fmt.Sprintf("PR %s (%d/%d)", strings.TrimSpace(rt.WatchPR.PRSubject), rt.WatchPR.Attempt, rt.WatchPR.MaxAttempts)
+	}
+	if len(rt.Listener) > 0 && string(rt.Listener) != "null" {
+		var l struct {
+			App string `json:"app"`
+		}
+		if json.Unmarshal(rt.Listener, &l) == nil && strings.TrimSpace(l.App) != "" {
+			return "App: " + strings.TrimSpace(l.App)
+		}
+		return "App listener"
+	}
 	if len(rt.Cadence) == 0 {
 		return strings.TrimSpace(rt.Name)
 	}
@@ -714,6 +726,8 @@ func summarizeRoutineCadence(rt api.Routine) string {
 		IntervalMinutes *int       `json:"interval_minutes"`
 		RunAt           *time.Time `json:"run_at"`
 		CronExpression  string     `json:"cron_expression"`
+		WaitEventSource string     `json:"wait_event_source"`
+		WaitEventKey    string     `json:"wait_event_key"`
 	}
 	if json.Unmarshal(rt.Cadence, &cad) != nil {
 		return strings.TrimSpace(rt.Name)
@@ -749,6 +763,16 @@ func summarizeRoutineCadence(rt api.Routine) string {
 		if strings.TrimSpace(cad.CronExpression) != "" {
 			return strings.TrimSpace(cad.CronExpression)
 		}
+	case "once_wait":
+		src := strings.TrimSpace(cad.WaitEventSource)
+		key := strings.TrimSpace(cad.WaitEventKey)
+		if src != "" && key != "" {
+			return fmt.Sprintf("Wait %s: %s", src, key)
+		}
+		if key != "" {
+			return "Wait: " + key
+		}
+		return "Wait for event"
 	}
 	return strings.TrimSpace(rt.Name)
 }

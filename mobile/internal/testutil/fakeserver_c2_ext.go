@@ -49,10 +49,12 @@ type C2FakeServer struct {
 	TaskRuns          map[string]api.TaskRuntimePresentationRunPage
 
 	// Routines
-	RoutinesByRoom   map[string][]api.Routine
-	RoutineSaveDelay time.Duration
-	RoutineSaveGate  chan struct{}
-	FailNextRoutine  string
+	RoutinesByRoom     map[string][]api.Routine
+	RoutineRuns        map[string][]api.RoutineRun
+	RoutineCancelAsync map[string]bool
+	RoutineSaveDelay   time.Duration
+	RoutineSaveGate    chan struct{}
+	FailNextRoutine    string
 
 	// Pocket Notes
 	PocketNotes       []api.PocketNoteRecord
@@ -306,6 +308,36 @@ func newC2FakeServerState(useTLS bool) *C2FakeServer {
 				},
 			},
 		},
+		RoutineRuns: map[string][]api.RoutineRun{
+			"rt_1": {
+				{
+					ID:          "rrun_1",
+					TenantID:    "ten_1",
+					RoomID:      room1,
+					RoutineID:   "rt_1",
+					TriggerKind: "scheduled",
+					Status:      "running",
+					StartedAt:   now.Add(-2 * time.Minute),
+					Summary:     strPtr("Collecting overnight CI status"),
+					CreatedAt:   now.Add(-2 * time.Minute),
+					UpdatedAt:   now.Add(-1 * time.Minute),
+				},
+				{
+					ID:          "rrun_2",
+					TenantID:    "ten_1",
+					RoomID:      room1,
+					RoutineID:   "rt_1",
+					TriggerKind: "manual",
+					Status:      "succeeded",
+					StartedAt:   now.Add(-3 * time.Hour),
+					FinishedAt:  timePtr(now.Add(-3*time.Hour + 45*time.Second)),
+					Summary:     strPtr("Posted digest with 3 open items"),
+					CreatedAt:   now.Add(-3 * time.Hour),
+					UpdatedAt:   now.Add(-3*time.Hour + 45*time.Second),
+				},
+			},
+		},
+		RoutineCancelAsync: map[string]bool{},
 		PocketNotes: []api.PocketNoteRecord{
 			{Date: "2026-11-24", Text: "Verify offline Pocket Note outbox drain on reconnect.", UpdatedAt: now},
 			{Date: "2026-11-23", Text: "Yesterday: finished TLS SPKI pin verification.", UpdatedAt: now.Add(-24 * time.Hour)},
@@ -746,6 +778,8 @@ func (s *C2FakeServer) ServeC2Route(w http.ResponseWriter, r *http.Request) bool
 		writeJSON(w, http.StatusOK, runs)
 
 	// Routines
+	case p == "/v0/tenants/"+s.TenantID+"/routines" && r.Method == http.MethodGet:
+		s.handleListTenantRoutines(w, r)
 	case strings.HasPrefix(p, "/v0/rooms/") && strings.HasSuffix(p, "/routines") && r.Method == http.MethodGet:
 		roomID := extractMiddleSegment(p, "/v0/rooms/", "/routines")
 		s.mu.Lock()
@@ -754,6 +788,10 @@ func (s *C2FakeServer) ServeC2Route(w http.ResponseWriter, r *http.Request) bool
 		writeJSON(w, http.StatusOK, api.RoutineList{Items: items})
 	case strings.HasPrefix(p, "/v0/rooms/") && strings.HasSuffix(p, "/routines") && r.Method == http.MethodPost:
 		s.handleCreateRoutine(w, r, extractMiddleSegment(p, "/v0/rooms/", "/routines"))
+	case strings.HasPrefix(p, "/v0/routines/") && strings.HasSuffix(p, "/cancel") && strings.Contains(p, "/runs/") && r.Method == http.MethodPost:
+		s.handleCancelRoutineRun(w, p)
+	case strings.HasPrefix(p, "/v0/routines/") && strings.HasSuffix(p, "/runs") && r.Method == http.MethodGet:
+		s.handleListRoutineRuns(w, r, extractMiddleSegment(p, "/v0/routines/", "/runs"))
 	case strings.HasPrefix(p, "/v0/routines/") && strings.HasSuffix(p, "/run") && r.Method == http.MethodPost:
 		s.handleRunRoutine(w, extractMiddleSegment(p, "/v0/routines/", "/run"))
 	case strings.HasPrefix(p, "/v0/routines/") && r.Method == http.MethodPatch:
@@ -1325,13 +1363,94 @@ func (s *C2FakeServer) handleCreateRoutine(w http.ResponseWriter, r *http.Reques
 	s.mu.Lock()
 	rt := api.Routine{
 		ID: s.nextID("rt"), RoomID: roomID, Name: req.Name, Instruction: req.Instruction,
-		Enabled: enabled, Revision: 1, Cadence: cadenceRaw,
-		NextRunAt: timePtr(now.Add(time.Hour)), CreatedByActorID: "act_human_1",
+		Enabled: enabled, Revision: 1, MentionActorID: req.MentionActorID, Cadence: cadenceRaw,
+		ModelOverride:           req.ModelOverride,
+		ReasoningEffortOverride: req.ReasoningEffortOverride,
+		WorkItemID:              req.WorkItemID,
+		MissedRunGraceMinutes:   req.MissedRunGraceMinutes,
+		RunsInMode:              req.RunsInMode,
+		ResultsToMode:           req.ResultsToMode,
+		PrecheckCommand:         req.PrecheckCommand,
+		NextRunAt:               timePtr(now.Add(time.Hour)), CreatedByActorID: "act_human_1",
 		CreatedAt: now, UpdatedAt: now,
 	}
 	s.RoutinesByRoom[roomID] = append([]api.Routine{rt}, s.RoutinesByRoom[roomID]...)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, rt)
+}
+
+func (s *C2FakeServer) handleListTenantRoutines(w http.ResponseWriter, r *http.Request) {
+	roomFilter := strings.TrimSpace(r.URL.Query().Get("room_id"))
+	enabledParam := strings.TrimSpace(r.URL.Query().Get("enabled"))
+	s.mu.Lock()
+	var items []api.Routine
+	for roomID, list := range s.RoutinesByRoom {
+		if roomFilter != "" && roomID != roomFilter {
+			continue
+		}
+		for _, rt := range list {
+			if enabledParam == "true" && !rt.Enabled {
+				continue
+			}
+			if enabledParam == "false" && rt.Enabled {
+				continue
+			}
+			items = append(items, rt)
+		}
+	}
+	s.mu.Unlock()
+	if items == nil {
+		items = []api.Routine{}
+	}
+	writeJSON(w, http.StatusOK, api.RoutinePage{Items: items})
+}
+
+func (s *C2FakeServer) handleListRoutineRuns(w http.ResponseWriter, _ *http.Request, routineID string) {
+	s.mu.Lock()
+	items := append([]api.RoutineRun(nil), s.RoutineRuns[routineID]...)
+	s.mu.Unlock()
+	if items == nil {
+		items = []api.RoutineRun{}
+	}
+	writeJSON(w, http.StatusOK, api.RoutineRunPage{Items: items})
+}
+
+func (s *C2FakeServer) handleCancelRoutineRun(w http.ResponseWriter, p string) {
+	trimmed := strings.TrimPrefix(p, "/v0/routines/")
+	trimmed = strings.TrimSuffix(trimmed, "/cancel")
+	parts := strings.Split(trimmed, "/runs/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid routine run cancel path")
+		return
+	}
+	routineID, runID := parts[0], parts[1]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	runs := s.RoutineRuns[routineID]
+	for i := range runs {
+		if runs[i].ID != runID {
+			continue
+		}
+		if runs[i].Status != "running" {
+			writeJSONError(w, http.StatusConflict, "CONFLICT", "routine run is no longer running")
+			return
+		}
+		now := time.Now().UTC()
+		if s.RoutineCancelAsync[runID] {
+			runs[i].CancellationRequestedAt = &now
+			runs[i].UpdatedAt = now
+			s.RoutineRuns[routineID] = runs
+			writeJSON(w, http.StatusAccepted, runs[i])
+			return
+		}
+		runs[i].Status = "canceled"
+		runs[i].FinishedAt = &now
+		runs[i].UpdatedAt = now
+		s.RoutineRuns[routineID] = runs
+		writeJSON(w, http.StatusOK, runs[i])
+		return
+	}
+	writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "routine run not found")
 }
 
 func (s *C2FakeServer) handleUpdateRoutine(w http.ResponseWriter, r *http.Request, routineID string) {
@@ -1368,6 +1487,30 @@ func (s *C2FakeServer) handleUpdateRoutine(w http.ResponseWriter, r *http.Reques
 				if req.Cadence != nil {
 					raw, _ := json.Marshal(req.Cadence)
 					list[i].Cadence = raw
+				}
+				if req.MentionActorID.Set {
+					list[i].MentionActorID = req.MentionActorID.Value
+				}
+				if req.ModelOverride.Set {
+					list[i].ModelOverride = req.ModelOverride.Value
+				}
+				if req.ReasoningEffortOverride.Set {
+					list[i].ReasoningEffortOverride = req.ReasoningEffortOverride.Value
+				}
+				if req.WorkItemID.Set {
+					list[i].WorkItemID = req.WorkItemID.Value
+				}
+				if req.MissedRunGraceMinutes.Set {
+					list[i].MissedRunGraceMinutes = req.MissedRunGraceMinutes.Value
+				}
+				if req.RunsInMode != nil {
+					list[i].RunsInMode = req.RunsInMode
+				}
+				if req.ResultsToMode != nil {
+					list[i].ResultsToMode = req.ResultsToMode
+				}
+				if req.PrecheckCommand.Set {
+					list[i].PrecheckCommand = req.PrecheckCommand.Value
 				}
 				list[i].Revision++
 				list[i].UpdatedAt = time.Now().UTC()
