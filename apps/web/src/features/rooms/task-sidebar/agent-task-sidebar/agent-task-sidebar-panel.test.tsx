@@ -994,4 +994,70 @@ describe("AgentTaskSidebarPanel", () => {
       ).getByRole("button", { name: /Coordinate Phase 3A/ }),
     ).toBeVisible();
   });
+
+  it("shows App Listeners in AgentTaskAutomationsSection and active_automations wake pills on Waiting items", async () => {
+    const listenerRoutine: TeamHubRoutine = {
+      created_at: "2026-12-02T00:00:00Z",
+      created_by_actor_id: AGENT_ID,
+      enabled: true,
+      id: "routine-gmail-listener",
+      instruction: "Triage incoming Gmail threads",
+      listener: { app: "gmail" },
+      mention_actor_id: AGENT_ID,
+      name: "Gmail Inbox Watch",
+      revision: 2,
+      room_id: ROOM_ID,
+      updated_at: "2026-12-02T00:00:00Z",
+    };
+
+    const waitingWithAuto = makeItem({
+      active_automations: [
+        {
+          cadence_kind: "once_wait",
+          enabled: true,
+          id: "auto-pr-wake",
+          name: "PR #826 CI Check",
+          next_run_at: "2026-12-12T12:00:00Z",
+          room_id: ROOM_ID,
+        },
+      ],
+      id: "wi-waiting-auto",
+      number: 91,
+      state: "waiting",
+      title: "Await release CI sign-off",
+      wait_reason: "Waiting for GitHub workflow",
+    });
+
+    const { runtime, spies } = setupRuntime({
+      decisions: [],
+      items: [waitingWithAuto],
+      routines: [listenerRoutine],
+    });
+    renderPanel(runtime);
+
+    // App Listener is visible (no longer silently filtered out) and can be paused
+    const listenerRow = await screen.findByTestId(
+      "agent-routine-row-routine-gmail-listener",
+    );
+    expect(listenerRow).toHaveTextContent("Gmail Inbox Watch");
+    expect(listenerRow).toHaveTextContent("Listening");
+    fireEvent.click(within(listenerRow).getByRole("button", { name: "Pause" }));
+    await waitFor(() =>
+      expect(spies.routineToggles).toEqual([
+        { enabled: false, id: "routine-gmail-listener" },
+      ]),
+    );
+
+    // Open Waiting work item and verify active_automations wake dependency pill renders
+    const waitingRow = await screen.findByTestId(
+      "agent-task-row-wi-waiting-auto",
+    );
+    fireEvent.click(within(waitingRow).getByRole("button", { name: /#91/ }));
+    const detail = await screen.findByTestId("agent-task-item-detail");
+    const wakeBox = within(detail).getByTestId("work-item-active-automations");
+    expect(wakeBox).toHaveTextContent("Wake automations");
+    expect(
+      within(wakeBox).getByTestId("work-item-active-automation-auto-pr-wake"),
+    ).toHaveTextContent("PR #826 CI Check");
+  });
 });

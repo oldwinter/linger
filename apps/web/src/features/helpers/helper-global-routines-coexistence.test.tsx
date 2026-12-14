@@ -360,45 +360,37 @@ describe("My Helpers + Global Routines (#958) + Live Center (#954)", () => {
 
   it("excludes archived helpers from Live Center Automations so paused reminders cannot be resumed there", async () => {
     const runtime = createTestTeamHubRuntime();
-    const fetchedRoomIds: string[] = [];
 
-    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", ({ params }) => {
-      fetchedRoomIds.push(params.roomId!);
-      return {
-        items:
-          params.roomId === "room-helper-active"
-            ? [
-                {
-                  id: "routine-active-lc",
-                  room_id: "room-helper-active",
-                  created_by_actor_id: "actor-human",
-                  mention_actor_id: "actor-helper-active",
-                  name: "Active Helper Check",
-                  instruction: "Run check",
-                  cadence: {
-                    kind: "daily",
-                    timezone: "UTC",
-                    hour: 9,
-                    minute: 0,
-                  },
-                  enabled: true,
-                  next_run_at: "2026-12-14T09:00:00Z",
-                  revision: 1,
-                  created_at: "2026-12-06T00:00:00Z",
-                  updated_at: "2026-12-06T00:00:00Z",
-                },
-              ]
-            : [
-                makePausedRoutine({
-                  id: "routine-archived-lc",
-                  name: "Archived Helper Reminder",
-                  peerId: "actor-helper-archived",
-                  roomId: "room-helper-archived",
-                }),
-              ],
-        page: { has_more: false },
-      };
-    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [
+        {
+          id: "routine-active-lc",
+          room_id: "room-helper-active",
+          created_by_actor_id: "actor-human",
+          mention_actor_id: "actor-helper-active",
+          name: "Active Helper Check",
+          instruction: "Run check",
+          cadence: {
+            kind: "daily",
+            timezone: "UTC",
+            hour: 9,
+            minute: 0,
+          },
+          enabled: true,
+          next_run_at: "2026-12-14T09:00:00Z",
+          revision: 1,
+          created_at: "2026-12-06T00:00:00Z",
+          updated_at: "2026-12-06T00:00:00Z",
+        },
+        makePausedRoutine({
+          id: "routine-archived-lc",
+          name: "Archived Helper Reminder",
+          peerId: "actor-helper-archived",
+          roomId: "room-helper-archived",
+        }),
+      ],
+      page: { has_more: false },
+    }));
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -434,7 +426,6 @@ describe("My Helpers + Global Routines (#958) + Live Center (#954)", () => {
 
     expect(await screen.findByText("Active Helper Check")).toBeVisible();
     expect(screen.queryByText("Archived Helper Reminder")).toBeNull();
-    expect(fetchedRoomIds).toEqual(["room-helper-active"]);
   });
 
   it("keeps New Helper, Global Routines page, and Live Center coexisting cleanly in RoomShell", async () => {

@@ -85,6 +85,7 @@ export function MeetingRoutine({
           mentionOptions={[agent]}
           roomId={roomId}
           routine={editing.routine}
+          tenantId={tenantId}
           onClose={() => setEditing(undefined)}
           onSaved={async (next) => {
             setEditing(undefined);

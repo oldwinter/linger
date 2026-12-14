@@ -890,4 +890,80 @@ describe("AgentLookAroundSection", () => {
     expect(snoozeSpy).not.toHaveBeenCalled();
     expect(dismissSpy).not.toHaveBeenCalled();
   });
+
+  it("displays, updates, counts, and clears focus_prompt via PATCH", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let currentConfig: Record<string, unknown> = {
+      agent_actor_id: "actor-agent-codex",
+      enabled: true,
+      cadence_preset: "weekdays_4h",
+      interval_hours: 4,
+      weekdays_only: true,
+      active_hours_start: 8,
+      active_hours_end: 20,
+      timezone: "UTC",
+      max_duration_sec: 300,
+      consecutive_failures: 0,
+      focus_prompt: "Watch release branch CI",
+      scope_repos: [],
+      scope_channels: [],
+      policy_mode: "read_only_sweep",
+      last_status: "idle",
+    };
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        () => currentConfig,
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ body }) => {
+          const payload = body as Record<string, unknown>;
+          patchBodies.push(payload);
+          currentConfig = {
+            ...currentConfig,
+            focus_prompt: payload.clear_focus_prompt
+              ? ""
+              : (payload.focus_prompt ?? currentConfig.focus_prompt),
+          };
+          return currentConfig;
+        },
+      );
+
+    renderSection(runtime);
+
+    const focusInput = await screen.findByLabelText(
+      "Focus guidance (optional)",
+    );
+    expect(focusInput).toHaveValue("Watch release branch CI");
+    expect(screen.getByTestId("look-around-focus-counter")).toHaveTextContent(
+      "23 / 1000",
+    );
+
+    fireEvent.change(focusInput, {
+      target: { value: "Prioritize mobile crash regressions" },
+    });
+    expect(screen.getByTestId("look-around-focus-counter")).toHaveTextContent(
+      "35 / 1000",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    expect(await screen.findByText("Schedule saved.")).toBeVisible();
+    expect(patchBodies[0]).toMatchObject({
+      focus_prompt: "Prioritize mobile crash regressions",
+    });
+
+    // Clear focus prompt and save -> sends clear_focus_prompt: true
+    fireEvent.click(screen.getByRole("button", { name: "Clear focus" }));
+    expect(focusInput).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toMatchObject({
+      clear_focus_prompt: true,
+    });
+    expect("focus_prompt" in patchBodies[1]!).toBe(false);
+  });
 });

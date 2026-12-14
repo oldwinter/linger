@@ -1896,6 +1896,7 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
+    .on("GET", "/v0/tenants/{tenantId}/routines", () => page([]))
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
       teamHubErrorResponse(
         501,

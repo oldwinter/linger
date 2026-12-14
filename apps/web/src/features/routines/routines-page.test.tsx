@@ -860,4 +860,230 @@ describe("RoutinesPage", () => {
       desktopBarSlot.remove();
     }
   });
+
+  it("opens the lazy Execution History drawer from a row and supports switching to Inbound Webhooks and Look Around focus tabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const lookAroundPatches: unknown[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: sampleRoutines(),
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+        items: sampleRooms(),
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          {
+            actor: {
+              id: "actor-anotherme",
+              tenant_id: TENANT_ID,
+              kind: "agent",
+              display_name: "Another Me",
+            },
+            agent_management_id: "mgmt-1",
+            created_by: {
+              id: "actor-human",
+              tenant_id: TENANT_ID,
+              kind: "human",
+              display_name: "Alice",
+            },
+            status: "active",
+            tenant_id: TENANT_ID,
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/routines/{routineId}/runs", ({ params }) => ({
+        items: [
+          {
+            id: "run-hist-1",
+            routine_id: params.routineId!,
+            room_id: "room-dm",
+            status: "succeeded",
+            trigger_kind: "schedule",
+            started_at: "2026-12-13T09:00:00Z",
+            finished_at: "2026-12-13T09:00:12Z",
+            duration_ms: 12000,
+            summary: "Delivered morning digest",
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+        items: [
+          {
+            id: "wh_1",
+            tenant_id: TENANT_ID,
+            owner_actor_id: "actor-human",
+            created_by_actor_id: "actor-human",
+            name: "GitHub CI Hook",
+            adapter: "github",
+            ingest_path: "/hooks/v1/wh_1",
+            enabled: true,
+            rate_limit_per_hour: 200,
+            secret_epoch: 1,
+            filters: {
+              contains: "workflow_run",
+              where: [
+                {
+                  op: "eq",
+                  path: "headers.x-github-event",
+                  value: "workflow_run",
+                },
+              ],
+            },
+            created_at: "2026-12-10T00:00:00Z",
+            updated_at: "2026-12-10T00:00:00Z",
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        agent_actor_id: "actor-anotherme",
+        enabled: true,
+        cadence_preset: "weekdays_4h",
+        interval_hours: 4,
+        weekdays_only: true,
+        active_hours_start: 8,
+        active_hours_end: 20,
+        timezone: "UTC",
+        max_duration_sec: 300,
+        consecutive_failures: 0,
+        focus_prompt: "Watch release blockers",
+        scope_repos: [],
+        scope_channels: [],
+        last_status: "succeeded",
+      }))
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ body }) => {
+          lookAroundPatches.push(body);
+          const payload = body as { focus_prompt?: string };
+          return {
+            agent_actor_id: "actor-anotherme",
+            enabled: true,
+            cadence_preset: "weekdays_4h",
+            interval_hours: 4,
+            weekdays_only: true,
+            active_hours_start: 8,
+            active_hours_end: 20,
+            timezone: "UTC",
+            max_duration_sec: 300,
+            consecutive_failures: 0,
+            focus_prompt: payload.focus_prompt ?? "",
+            scope_repos: [],
+            scope_channels: [],
+            last_status: "succeeded",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+            <Routes>
+              <Route
+                element={<RoutinesPage />}
+                path="/t/:tenantId/automations"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const dailyRow = await screen.findByTestId(
+      "global-routine-row-routine-daily",
+    );
+    fireEvent.click(within(dailyRow).getByRole("button", { name: "History" }));
+
+    const historyDialog = await screen.findByRole("dialog", {
+      name: "Run history",
+    });
+    expect(
+      await within(historyDialog).findByText("Delivered morning digest"),
+    ).toBeVisible();
+    fireEvent.click(
+      within(historyDialog).getByRole("button", { name: "Close" }),
+    );
+
+    // Switch to Inbound Webhooks tab
+    fireEvent.click(screen.getByRole("tab", { name: "Inbound Webhooks" }));
+    expect(await screen.findByText("GitHub CI Hook")).toBeVisible();
+    expect(screen.getByText(/Contains: “workflow_run”/)).toBeVisible();
+
+    // Switch to Look Around tab and update focus_prompt
+    fireEvent.click(screen.getByRole("tab", { name: "Look Around" }));
+    const focusTextarea = await screen.findByTestId(
+      "automations-look-around-focus-actor-anotherme",
+    );
+    expect(focusTextarea).toHaveValue("Watch release blockers");
+    fireEvent.change(focusTextarea, {
+      target: { value: "Focus on P0 customer regressions" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save focus" }));
+    await waitFor(() =>
+      expect(lookAroundPatches).toEqual([
+        { focus_prompt: "Focus on P0 customer regressions" },
+      ]),
+    );
+  });
+
+  it("losslessly edits watch-pr routines and enforces orchestration guardrails in Advanced options", async () => {
+    const { patchCalls } = renderRoutinesPage();
+    const prRow = await screen.findByTestId("global-routine-row-routine-pr");
+
+    fireEvent.click(
+      within(prRow).getByRole("button", { name: "Edit automation" }),
+    );
+    const editDialog = await screen.findByRole("dialog", {
+      name: "Edit automation",
+    });
+
+    // Lossless PR watch prefill
+    expect(within(editDialog).getByLabelText("GitHub PR")).toHaveValue(
+      "oldwinter/linger#928",
+    );
+
+    // Expand Advanced options and switch runs_in_mode to new_thread
+    fireEvent.click(within(editDialog).getByTestId("routine-advanced-toggle"));
+    const runsInCombo = within(editDialog).getByRole("combobox", {
+      name: "Run in",
+    });
+    const resultsToCombo = within(editDialog).getByRole("combobox", {
+      name: "Send results to",
+    });
+
+    fireEvent.click(runsInCombo);
+    fireEvent.click(await screen.findByRole("option", { name: "New thread" }));
+    // Backend constraint: new_thread locks results_to_mode to "thread"
+    expect(resultsToCombo).toHaveTextContent("Thread");
+    expect(resultsToCombo).toBeDisabled();
+
+    // Set reasoning effort and missed-run grace minutes
+    fireEvent.click(
+      within(editDialog).getByRole("combobox", { name: "Thinking effort" }),
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "High" }));
+    fireEvent.change(
+      within(editDialog).getByLabelText("Missed-run grace (minutes)"),
+      { target: { value: "45" } },
+    );
+
+    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(patchCalls[0]!.body).toMatchObject({
+      missed_run_grace_minutes: 45,
+      reasoning_effort_override: "high",
+      results_to_mode: "thread",
+      runs_in_mode: "new_thread",
+    });
+  });
 });

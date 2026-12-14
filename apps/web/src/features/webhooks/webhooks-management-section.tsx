@@ -740,6 +740,7 @@ export function WebhooksManagementSection({
               ? endpoint.filters.pick
               : [];
             const subjectFrom = endpoint.filters?.subject_from;
+            const containsFilter = endpoint.filters?.contains;
             const deliveriesOpen = expandedDeliveriesId === endpoint.id;
             const togglingThis =
               updateMutation.isPending &&
@@ -798,6 +799,11 @@ export function WebhooksManagementSection({
                           {t(m.subjectFromLabel, {
                             path: subjectFrom,
                           })}
+                        </span>
+                      ) : null}
+                      {containsFilter ? (
+                        <span className="font-mono text-[11px]">
+                          {t(m.containsSummaryBadge, { text: containsFilter })}
                         </span>
                       ) : null}
                       <span className="text-[11px]">
@@ -1121,6 +1127,7 @@ export function WebhooksManagementSection({
               : [];
             const currentSubjectFrom =
               removingRule.endpoint.filters?.subject_from;
+            const currentContains = removingRule.endpoint.filters?.contains;
             const nextRules = currentRules.filter(
               (_, idx) => idx !== removingRule.ruleIndex,
             );
@@ -1132,6 +1139,7 @@ export function WebhooksManagementSection({
                   ...(currentSubjectFrom
                     ? { subject_from: currentSubjectFrom }
                     : {}),
+                  ...(currentContains ? { contains: currentContains } : {}),
                 },
               },
               hookId: removingRule.endpoint.id,

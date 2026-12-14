@@ -30,6 +30,8 @@ import {
   roomQueryKey,
   roomRoutinesQueryKey,
   roomTeamMdQueryKey,
+  routineRunsQueryKey,
+  routineRunsQueryPrefix,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
@@ -354,6 +356,12 @@ async function projectEvent(
       await Promise.all([
         refreshActiveQuery(queryClient, roomRoutinesQueryKey(tenantId, roomId)),
         refreshActiveQuery(queryClient, tenantRoutinesQueryKey(tenantId)),
+        refreshActiveQuery(
+          queryClient,
+          event.payload.kind === "routine.changed" && event.payload.routine_id
+            ? routineRunsQueryKey(tenantId, event.payload.routine_id)
+            : routineRunsQueryPrefix(tenantId),
+        ),
       ]);
       return;
     case "team_md.published":

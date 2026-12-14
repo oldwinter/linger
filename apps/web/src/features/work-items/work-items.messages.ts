@@ -314,4 +314,6 @@ export const workItemsMessages = defineMessages("workItems", {
     one: "Opened {count} minute into {label}.",
     other: "Opened {count} minutes into {label}.",
   },
+  wakeAutomations: "Wake automations",
+  wakeAutomationPaused: "Paused",
 });

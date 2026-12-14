@@ -4,12 +4,15 @@ import {
   Moon02Icon,
   PauseIcon,
   PlayIcon,
+  Plug01Icon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { connectedAppDisplayName } from "@/features/rooms/cards/connected-app-names";
+import { isListenerRoutine } from "@/features/routines/routines-model";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -50,13 +53,13 @@ interface AgentTaskAutomationsSectionProps {
   tenantId: string;
 }
 
-const MAX_INLINE_ROUTINES = 6;
+const MAX_INLINE_ROUTINES = 8;
 
 /**
- * Bottom Automations section matching Orca Bot's sidebar:
- * - Dedicated `Tidy memory` row with crescent moon icon linked to Agent memory
- * - Active Routines & Waits for this Agent/Room with quick pause/resume/inspect
- * - Inviting empty-state helper prompt when no user routines exist yet
+ * Bottom Automations section in the Room/Agent task sidebar:
+ * - Read-only `Tidy memory` row linked to Agent working memory settings
+ * - Active scheduled Automations, event waits, PR watches, and App Listeners
+ *   with type icons, compact badges, and inline pause/resume/edit
  */
 export function AgentTaskAutomationsSection({
   agentActorId,
@@ -103,26 +106,40 @@ export function AgentTaskAutomationsSection({
     },
   });
 
-  const allRoutines = routinesQuery.data?.items ?? [];
-  const scheduledRoutines = allRoutines.filter(
-    (routine): routine is TeamHubScheduledRoutine => {
-      if (!isScheduled(routine)) return false;
-      if (!agentActorId) return true;
+  const allRoutines = Array.isArray(routinesQuery.data?.items)
+    ? routinesQuery.data.items.filter(
+        (item): item is TeamHubRoutine => item != null,
+      )
+    : [];
+
+  const relevantRoutines = allRoutines.filter((routine) => {
+    const scheduled = isScheduled(routine);
+    const listener = isListenerRoutine(routine);
+    if (!scheduled && !listener) return false;
+    if (!agentActorId) return true;
+    if (listener) {
       return (
         routine.created_by_actor_id === agentActorId ||
         routine.mention_actor_id === agentActorId ||
-        (isDirectRoom && !routine.mention_actor_id)
+        isDirectRoom
       );
-    },
-  );
+    }
+    return (
+      routine.created_by_actor_id === agentActorId ||
+      routine.mention_actor_id === agentActorId ||
+      (isDirectRoom && !routine.mention_actor_id)
+    );
+  });
 
-  // Filter out expired one-shot routines from the compact sidebar view.
-  const activeRoutines = scheduledRoutines.filter((routine) => {
+  // Filter out expired one-shot / completed watch-pr routines from the compact sidebar.
+  const activeRoutines = relevantRoutines.filter((routine) => {
     if (routine.enabled) return true;
+    if (!isScheduled(routine)) return true;
     if (
       routine.cadence.kind === "once" ||
       routine.cadence.kind === "once_wait"
     ) {
+      if (routine.watch_pr?.paused_reason) return false;
       const at = Date.parse(routine.cadence.run_at ?? "");
       if (!Number.isNaN(at) && at <= nowMs) return false;
     }
@@ -135,7 +152,7 @@ export function AgentTaskAutomationsSection({
     ? t(m.tidyMemoryUpdated, {
         when: formatCompactRelativeTime(memoryUpdatedAt, nowMs, locale),
       })
-    : null;
+    : t(m.tidyMemoryAutoBadge);
 
   return (
     <section
@@ -161,7 +178,7 @@ export function AgentTaskAutomationsSection({
       </div>
 
       <div className="flex flex-col">
-        {/* Dedicated Tidy memory row (matching Orca's crescent moon row) */}
+        {/* Read-only Tidy memory row (automatic background / Agent-triggered consolidation) */}
         {agentActorId ? (
           <button
             aria-label={t(m.tidyMemoryOpenLabel)}
@@ -177,29 +194,38 @@ export function AgentTaskAutomationsSection({
             <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">
               {t(m.tidyMemoryTitle)}
             </span>
-            {memoryStatusText ? (
-              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                {memoryStatusText}
-              </span>
-            ) : null}
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {memoryStatusText}
+            </span>
           </button>
         ) : null}
 
-        {/* Active Routines & Waits */}
+        {/* Active Routines, Event Waits, PR Watches & App Listeners */}
         {visibleRoutines.map((routine) => {
-          const isWait = routine.cadence.kind === "once_wait";
+          const scheduled = isScheduled(routine);
+          const listener = isListenerRoutine(routine);
+          const isWait = scheduled && routine.cadence.kind === "once_wait";
+          const isPrWatch = Boolean(routine.watch_pr);
+          const listenerApp = listener
+            ? connectedAppDisplayName(routine.listener?.app)
+            : "";
           const title =
             routine.name.trim() ||
-            routine.instruction.trim() ||
-            routine.cadence.kind;
+            (listener ? listenerApp : routine.instruction.trim()) ||
+            (scheduled ? routine.cadence.kind : "");
           const nextLabel = !routine.enabled
             ? t(m.routinePaused)
-            : routine.next_run_at
-              ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
-              : isWait && routine.cadence.wait_event_source
-                ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
-                : "";
-          const editable = !roomArchived && isEditableRoutine(routine);
+            : listener
+              ? t(m.routineListenerWatching)
+              : isPrWatch
+                ? t(m.routinePrWatchBadge)
+                : routine.next_run_at
+                  ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
+                  : isWait && routine.cadence.wait_event_source
+                    ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
+                    : "";
+          const editable =
+            !roomArchived && scheduled && isEditableRoutine(routine);
 
           return (
             <div
@@ -211,14 +237,22 @@ export function AgentTaskAutomationsSection({
                 className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 disabled={!editable}
                 onClick={() => {
-                  if (editable) setDialogTarget(routine);
+                  if (editable && scheduled) setDialogTarget(routine);
                 }}
-                title={title}
+                title={
+                  listener && listenerApp ? `${title} · ${listenerApp}` : title
+                }
                 type="button"
               >
                 <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
                   <Icon
-                    icon={isWait ? AlarmClockIcon : Clock01Icon}
+                    icon={
+                      listener
+                        ? Plug01Icon
+                        : isWait
+                          ? AlarmClockIcon
+                          : Clock01Icon
+                    }
                     size={13}
                   />
                 </span>
@@ -264,7 +298,7 @@ export function AgentTaskAutomationsSection({
           );
         })}
 
-        {/* Empty-state helper text matching Orca screenshot */}
+        {/* Empty-state helper text */}
         {visibleRoutines.length === 0 ? (
           <p
             className="py-1 pr-2 pl-8 text-xs leading-4 text-muted-foreground"
@@ -290,6 +324,7 @@ export function AgentTaskAutomationsSection({
           }}
           roomId={roomId}
           routine={dialogTarget === "new" ? undefined : dialogTarget}
+          tenantId={tenantId}
         />
       ) : null}
     </section>

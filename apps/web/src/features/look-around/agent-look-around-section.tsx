@@ -53,6 +53,7 @@ interface ConfigDraft {
   maxDurationSec: string;
   scopeReposText: string;
   scopeChannelsText: string;
+  focusPrompt: string;
 }
 
 const STATUS_FILTERS: readonly (readonly [
@@ -124,7 +125,10 @@ interface ConfigFieldErrors {
   maxDurationSec?: string;
   activeHoursStart?: string;
   activeHoursEnd?: string;
+  focusPrompt?: string;
 }
+
+const FOCUS_PROMPT_MAX_LENGTH = 1000;
 
 const DISMISS_UNDO_SECONDS = 5;
 
@@ -195,6 +199,8 @@ function draftFromConfig(config: LookAroundConfig): ConfigDraft {
     scopeChannelsText: Array.isArray(config.scope_channels)
       ? config.scope_channels.join(", ")
       : "",
+    focusPrompt:
+      typeof config.focus_prompt === "string" ? config.focus_prompt : "",
   };
 }
 
@@ -546,6 +552,7 @@ export function AgentLookAroundSection({
       if ("maxDurationSec" in patch) delete next.maxDurationSec;
       if ("activeHoursStart" in patch) delete next.activeHoursStart;
       if ("activeHoursEnd" in patch) delete next.activeHoursEnd;
+      if ("focusPrompt" in patch) delete next.focusPrompt;
       return next;
     });
     setNotice(null);
@@ -587,6 +594,10 @@ export function AgentLookAroundSection({
     if (activeHoursEnd === null) {
       nextErrors.activeHoursEnd = t(m.windowEndRangeError);
     }
+    const trimmedFocus = draft.focusPrompt.trim();
+    if ([...trimmedFocus].length > FOCUS_PROMPT_MAX_LENGTH) {
+      nextErrors.focusPrompt = t(m.focusPromptTooLongError);
+    }
 
     if (
       Object.keys(nextErrors).length > 0 ||
@@ -610,6 +621,12 @@ export function AgentLookAroundSection({
     setFieldErrors({});
     const weekdaysOnly =
       draft.cadencePreset === "weekdays_4h" ? true : draft.weekdaysOnly;
+    const prevFocus = (config?.focus_prompt ?? "").trim();
+    const focusPatch = trimmedFocus
+      ? { focus_prompt: trimmedFocus }
+      : prevFocus
+        ? { clear_focus_prompt: true }
+        : {};
     updateConfigMutation.mutate({
       cadence_preset: draft.cadencePreset,
       ...(requiresInterval && intervalHours !== null
@@ -622,6 +639,7 @@ export function AgentLookAroundSection({
       max_duration_sec: maxDurationSec,
       scope_repos: splitCommaList(draft.scopeReposText),
       scope_channels: splitCommaList(draft.scopeChannelsText),
+      ...focusPatch,
     });
   }
 
@@ -1094,6 +1112,73 @@ export function AgentLookAroundSection({
                   value={draft.scopeChannelsText}
                 />
               </label>
+            </div>
+
+            <div className="flex flex-col gap-1 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  className="font-medium text-foreground"
+                  htmlFor={`${formId}-focus-prompt`}
+                >
+                  {t(m.focusPromptLabel)}
+                </label>
+                <div className="flex items-center gap-2">
+                  {draft.focusPrompt && canEdit ? (
+                    <button
+                      className="text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      disabled={formDisabled}
+                      onClick={() => patchDraft({ focusPrompt: "" })}
+                      type="button"
+                    >
+                      {t(m.clearFocusPrompt)}
+                    </button>
+                  ) : null}
+                  <span
+                    className="tabular-nums text-[11px] text-muted-foreground"
+                    data-testid="look-around-focus-counter"
+                  >
+                    {[...draft.focusPrompt].length} / {FOCUS_PROMPT_MAX_LENGTH}
+                  </span>
+                </div>
+              </div>
+              <textarea
+                aria-describedby={
+                  fieldErrors.focusPrompt
+                    ? `${formId}-focus-error`
+                    : `${formId}-focus-hint`
+                }
+                aria-invalid={fieldErrors.focusPrompt ? true : undefined}
+                className={`min-h-20 w-full rounded-md border bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
+                  fieldErrors.focusPrompt
+                    ? "border-app-danger"
+                    : "border-border"
+                }`}
+                data-testid="look-around-focus-input"
+                disabled={formDisabled}
+                id={`${formId}-focus-prompt`}
+                maxLength={FOCUS_PROMPT_MAX_LENGTH}
+                onChange={(event) =>
+                  patchDraft({ focusPrompt: event.target.value })
+                }
+                placeholder={t(m.focusPromptPlaceholder)}
+                value={draft.focusPrompt}
+              />
+              {fieldErrors.focusPrompt ? (
+                <span
+                  className="text-[11px] text-app-danger"
+                  id={`${formId}-focus-error`}
+                  role="alert"
+                >
+                  {fieldErrors.focusPrompt}
+                </span>
+              ) : (
+                <span
+                  className="text-[11px] text-muted-foreground"
+                  id={`${formId}-focus-hint`}
+                >
+                  {t(m.focusPromptHint)}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

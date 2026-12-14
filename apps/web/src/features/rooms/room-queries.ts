@@ -83,10 +83,19 @@ export function tenantRoutinesQueryKey(tenantId: string) {
   return [...teamHubQueryRoot, tenantId, "routines"] as const;
 }
 
+export function routineRunsQueryPrefix(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "routine-runs"] as const;
+}
+
+export function routineRunsQueryKey(tenantId: string, routineId: string) {
+  return [...routineRunsQueryPrefix(tenantId), routineId] as const;
+}
+
 export async function invalidateRoutineQueries(
   queryClient: QueryClient,
   tenantId: string,
   roomId?: string,
+  routineId?: string,
 ): Promise<void> {
   await Promise.all([
     queryClient.invalidateQueries({
@@ -97,6 +106,11 @@ export async function invalidateRoutineQueries(
           queryKey: roomRoutinesQueryKey(tenantId, roomId),
         })
       : undefined,
+    queryClient.invalidateQueries({
+      queryKey: routineId
+        ? routineRunsQueryKey(tenantId, routineId)
+        : routineRunsQueryPrefix(tenantId),
+    }),
   ]);
 }
 

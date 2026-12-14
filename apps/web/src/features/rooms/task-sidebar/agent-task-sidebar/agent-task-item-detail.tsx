@@ -560,9 +560,12 @@ export function AgentTaskItemDetail({
           </div>
         ) : null}
 
-        {/* Waiting / Snoozed banner */}
-        {item.state === "waiting" || snoozedUntil ? (
-          <div className="flex flex-col gap-1 rounded-lg border border-border/80 bg-muted/40 px-2.5 py-2 text-xs">
+        {/* Waiting / Snoozed banner + active_automations wake dependencies */}
+        {item.state === "waiting" ||
+        snoozedUntil ||
+        (Array.isArray(item.active_automations) &&
+          item.active_automations.length > 0) ? (
+          <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/40 px-2.5 py-2 text-xs">
             {item.state === "waiting" ? (
               <div className="flex items-start gap-1.5 text-foreground">
                 <Icon
@@ -580,6 +583,69 @@ export function AgentTaskItemDetail({
                       {formatWakeSource(item.wake_source, t)}
                     </p>
                   ) : null}
+                </div>
+              </div>
+            ) : null}
+            {Array.isArray(item.active_automations) &&
+            item.active_automations.length > 0 ? (
+              <div
+                className="flex flex-col gap-1"
+                data-testid="work-item-active-automations"
+              >
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t(m.wakeAutomationsHeading)}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {item.active_automations
+                    .filter(
+                      (auto) => auto != null && typeof auto.id === "string",
+                    )
+                    .map((auto) => (
+                      <button
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        data-testid={`work-item-active-automation-${auto.id}`}
+                        key={auto.id}
+                        onClick={() =>
+                          void navigate(
+                            `/t/${encodeURIComponent(tenantId)}/automations`,
+                          )
+                        }
+                        type="button"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 shrink-0 rounded-full ${
+                            auto.enabled
+                              ? "bg-(--app-status-success-text)"
+                              : "bg-muted-foreground/50"
+                          }`}
+                        />
+                        <Icon
+                          className="shrink-0 text-muted-foreground"
+                          icon={
+                            auto.cadence_kind === "once_wait"
+                              ? AlarmClockIcon
+                              : Clock01Icon
+                          }
+                          size={11}
+                        />
+                        <span className="truncate">{auto.name}</span>
+                        {!auto.enabled ? (
+                          <span className="shrink-0 text-muted-foreground">
+                            · {t(m.wakeAutomationPaused)}
+                          </span>
+                        ) : auto.next_run_at ? (
+                          <span className="shrink-0 tabular-nums text-muted-foreground">
+                            ·{" "}
+                            {formatCompactFutureTime(
+                              auto.next_run_at,
+                              nowMs,
+                              locale,
+                            )}
+                          </span>
+                        ) : null}
+                      </button>
+                    ))}
                 </div>
               </div>
             ) : null}

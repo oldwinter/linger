@@ -7,6 +7,7 @@ import {
   Clock01Icon,
   Copy01Icon,
   Delete02Icon,
+  PencilEdit01Icon,
   PlusSignIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -55,8 +56,10 @@ import {
   routinesInTheSameMinute,
   type SameMinuteRoutines,
 } from "./routine-same-minute";
+import { RoutineRunsDrawer } from "@/features/routines/routine-runs-drawer";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { deleteRoomRoutine, RoutineDialog } from "./routine-dialog";
+import { RoutineDialog } from "./routine-dialog";
+import { deleteRoomRoutine } from "./routine-mutations";
 import { PanelLoading } from "./panel-loading";
 import { routinesMessages as m } from "./routines.messages";
 
@@ -88,6 +91,9 @@ export function RemindersPanel({
     roomRoutinesQueryOptions(client, tenantId, roomId),
   );
   const [openId, setOpenId] = useState<string | null>(null);
+  const [historyRoutine, setHistoryRoutine] = useState<TeamHubRoutine | null>(
+    null,
+  );
   const routines = (listQuery.data?.items ?? []).filter(
     (item) =>
       !agentActorId ||
@@ -125,6 +131,7 @@ export function RemindersPanel({
           if (!roomArchived) setOpenId("new");
         }}
         onOpen={setOpenId}
+        onOpenHistory={setHistoryRoutine}
       />
       {openId === "new" || open ? (
         <RoutineDialog
@@ -136,11 +143,21 @@ export function RemindersPanel({
           )}
           routine={open}
           roomId={roomId}
+          tenantId={tenantId}
           onClose={() => setOpenId(null)}
           onSaved={async () => {
             await invalidateRoutineQueries(queryClient, tenantId, roomId);
             setOpenId(null);
           }}
+        />
+      ) : null}
+      {historyRoutine ? (
+        <RoutineRunsDrawer
+          client={client}
+          onClose={() => setHistoryRoutine(null)}
+          roomArchived={roomArchived}
+          routine={historyRoutine}
+          tenantId={tenantId}
         />
       ) : null}
     </section>
@@ -175,6 +192,7 @@ function RoutineAgenda({
   mentionOptions,
   onCreate,
   onOpen,
+  onOpenHistory,
   onRetry,
   roomArchived = false,
   routines,
@@ -187,6 +205,7 @@ function RoutineAgenda({
   mentionOptions: TeamHubActorRef[];
   onCreate: () => void;
   onOpen: (id: string) => void;
+  onOpenHistory: (routine: TeamHubRoutine) => void;
   onRetry: () => void;
   roomArchived?: boolean;
   routines: TeamHubRoutine[];
@@ -351,8 +370,10 @@ function RoutineAgenda({
     mentionOptions,
     onDeleteError: setActionError,
     onDeleted,
+    onOpenHistory,
     onToggleError: setActionError,
     onToggled,
+    roomArchived,
     tenantId,
   };
   return (
@@ -436,6 +457,7 @@ function RoutineAgenda({
               <ListenerRow
                 client={client}
                 key={routine.id}
+                onOpenHistory={() => onOpenHistory(routine)}
                 onToggleError={setActionError}
                 routine={routine}
                 tenantId={tenantId}
@@ -643,6 +665,8 @@ function RoutineRow({
   onDeleteError,
   onDeleted,
   onOpen,
+  onOpenHistory,
+  roomArchived = false,
   routine,
   ...toggle
 }: ToggleProps & {
@@ -654,6 +678,8 @@ function RoutineRow({
   onDeleteError: (message: string | null) => void;
   onDeleted: (routineId: string) => void;
   onOpen: () => void;
+  onOpenHistory: (routine: TeamHubRoutine) => void;
+  roomArchived?: boolean;
   routine: TeamHubScheduledRoutine;
 }) {
   const t = useT();
@@ -687,6 +713,12 @@ function RoutineRow({
         doneRow={doneRow}
         onDeleteError={onDeleteError}
         onDeleted={onDeleted}
+        onEdit={
+          !roomArchived && !doneRow && isEditableRoutine(routine)
+            ? onOpen
+            : undefined
+        }
+        onOpenHistory={() => onOpenHistory(routine)}
         routine={routine}
         targetName={targetName}
         {...toggle}
@@ -703,6 +735,10 @@ function RoutineRow({
             title={routine.name}
           />
           <div className="flex shrink-0 items-center gap-2">
+            <RoutineHistoryButton
+              onClick={() => onOpenHistory(routine)}
+              routineId={routine.id}
+            />
             <RoutineDeleteButton
               client={toggle.client}
               onDeleted={() => onDeleted(routine.id)}
@@ -733,6 +769,10 @@ function RoutineRow({
         {laterAt ? (
           <LaterTodayButton laterAt={laterAt} routine={routine} {...toggle} />
         ) : null}
+        <RoutineHistoryButton
+          onClick={() => onOpenHistory(routine)}
+          routineId={routine.id}
+        />
         <RoutineSwitch routine={routine} {...toggle} />
       </SettingsRow>
     </li>
@@ -752,6 +792,8 @@ export function formatFireStatus(
       return t(m.fireStatusSkippedOverlap);
     case "skipped_inactive":
       return t(m.fireStatusSkippedInactive);
+    case "skipped_missed_grace":
+      return t(m.fireStatusSkippedMissedGrace);
     case "skipped_closed":
       return t(m.fireStatusSkippedClosed);
     case "event_triggered":
@@ -761,6 +803,28 @@ export function formatFireStatus(
     default:
       return String(status);
   }
+}
+
+function RoutineHistoryButton({
+  onClick,
+  routineId,
+}: {
+  onClick: () => void;
+  routineId: string;
+}) {
+  const t = useT();
+  return (
+    <button
+      aria-label={t(m.historyAction)}
+      className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      data-testid={`room-routine-history-${routineId}`}
+      onClick={onClick}
+      title={t(m.historyAction)}
+      type="button"
+    >
+      <Icon icon={Clock01Icon} size={14} />
+    </button>
+  );
 }
 
 /**
@@ -773,6 +837,8 @@ function InspectableRoutineRow({
   doneRow,
   onDeleteError,
   onDeleted,
+  onEdit,
+  onOpenHistory,
   routine,
   targetName,
   ...toggle
@@ -781,6 +847,8 @@ function InspectableRoutineRow({
   doneRow: boolean;
   onDeleteError: (message: string | null) => void;
   onDeleted: (routineId: string) => void;
+  onEdit?: () => void;
+  onOpenHistory: () => void;
   routine: TeamHubScheduledRoutine;
   targetName?: string;
 }) {
@@ -858,7 +926,22 @@ function InspectableRoutineRow({
             size={14}
           />
         </button>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1">
+          <RoutineHistoryButton
+            onClick={onOpenHistory}
+            routineId={routine.id}
+          />
+          {onEdit ? (
+            <button
+              aria-label={t(m.editRoutine)}
+              className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              onClick={onEdit}
+              title={t(m.editRoutine)}
+              type="button"
+            >
+              <Icon icon={PencilEdit01Icon} size={14} />
+            </button>
+          ) : null}
           <RoutineDeleteButton
             client={toggle.client}
             onDeleted={() => onDeleted(routine.id)}
@@ -1021,9 +1104,11 @@ function InspectableRoutineRow({
             </dd>
           </dl>
 
-          <p className="text-[11px] text-muted-foreground">
-            {t(m.agentManagedHint)}
-          </p>
+          {!isEditableRoutine(routine) ? (
+            <p className="text-[11px] text-muted-foreground">
+              {t(m.agentManagedHint)}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </li>
@@ -1168,9 +1253,10 @@ function RoutineDeleteButton({
 }
 
 function ListenerRow({
+  onOpenHistory,
   routine,
   ...toggle
-}: ToggleProps & { routine: TeamHubRoutine }) {
+}: ToggleProps & { onOpenHistory: () => void; routine: TeamHubRoutine }) {
   const t = useT();
   const app = connectedAppDisplayName(routine.listener?.app);
   return (
@@ -1187,6 +1273,7 @@ function ListenerRow({
           muted={!routine.enabled}
           title={t(routine.enabled ? m.watchingApp : m.notWatchingApp, { app })}
         />
+        <RoutineHistoryButton onClick={onOpenHistory} routineId={routine.id} />
         <RoutineSwitch routine={routine} {...toggle} />
       </SettingsRow>
     </li>

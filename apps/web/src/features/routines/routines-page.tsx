@@ -10,9 +10,11 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type Dispatch,
+  lazy,
   type ReactNode,
   type RefObject,
   type SetStateAction,
+  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -22,7 +24,12 @@ import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
 import { Select, SelectItem } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -32,10 +39,8 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
-import {
-  deleteRoomRoutine,
-  RoutineDialog,
-} from "@/features/rooms/task-sidebar/routine-dialog";
+import { RoutineDialog } from "@/features/rooms/task-sidebar/routine-dialog";
+import { deleteRoomRoutine } from "@/features/rooms/task-sidebar/routine-mutations";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -52,6 +57,7 @@ import { cn } from "@/lib/cn";
 import { resolveHelperProfile } from "@/features/helpers/profile";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
 import { RoutineListRow } from "./routine-list-row";
+import { RoutineRunsDrawer } from "./routine-runs-drawer";
 import {
   compareUpcomingRoutines,
   computeRoutineStats,
@@ -73,6 +79,15 @@ import {
   RoutineSearchField,
   routinesMessages as rm,
 } from "./routines-shared";
+
+type AutomationsSectionTab = "automations" | "webhooks" | "look-around";
+
+const LazyAutomationsWebhooksTab = lazy(
+  () => import("./automations-webhooks-tab"),
+);
+const LazyAutomationsLookAroundTab = lazy(
+  () => import("./automations-look-around-tab"),
+);
 
 type DialogState =
   | null
@@ -129,11 +144,16 @@ export function RoutinesPage() {
   const t = useT();
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const [sectionTab, setSectionTab] =
+    useState<AutomationsSectionTab>("automations");
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RoutineFilterStatus>("all");
   const [roomFilter, setRoomFilter] = useState<string>("all");
   const [viewMode, setViewMode] = useState<RoutineViewMode>("grouped");
   const [dialogState, setDialogState] = useState<DialogState>(null);
+  const [historyRoutine, setHistoryRoutine] = useState<TeamHubRoutine | null>(
+    null,
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [togglingIds, setTogglingIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -508,6 +528,15 @@ export function RoutinesPage() {
     setRoomFilter("all");
   };
 
+  const sectionTabs: readonly SegmentedTab<AutomationsSectionTab>[] = useMemo(
+    () => [
+      { id: "automations", label: t(m.sectionAutomations) },
+      { id: "webhooks", label: t(m.sectionWebhooks) },
+      { id: "look-around", label: t(m.sectionLookAround) },
+    ],
+    [t],
+  );
+
   const renderRow = (routine: TeamHubRoutine, showRoomBadge: boolean) => {
     const context = resolveRoutineRoomContext(
       routine,
@@ -525,6 +554,7 @@ export function RoutinesPage() {
           if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
           setDialogState({ kind: "edit", routine: target });
         }}
+        onOpenHistory={setHistoryRoutine}
         onRunNow={handleRunNow}
         onToggle={(target) => handleToggle(target)}
         routine={routine}
@@ -618,262 +648,309 @@ export function RoutinesPage() {
           </p>
         </header>
 
-        {/* Command-palette-style filter bar */}
-        {!routinesQuery.isError ? (
-          <section
-            aria-label={t(m.filterStatusLabel)}
-            className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
-          >
-            <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center">
-              <RoutineSearchField
-                ariaLabel={t(m.searchAriaLabel)}
-                clearLabel={t(m.clearSearch)}
-                containerClassName="flex-1 bg-background focus-within:bg-card"
-                dataTestId="routines-search-input"
-                inputRef={searchInputRef}
-                onChange={setSearchQuery}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                    return;
-                  }
-                  if (event.key === "Escape" && searchQuery) {
-                    event.preventDefault();
-                    setSearchQuery("");
-                  }
-                }}
-                placeholder={t(m.searchPlaceholder)}
-                role="searchbox"
-                shortcutHint="/"
-                value={searchQuery}
-              />
+        <div data-testid="automations-section-tabs">
+          <SegmentedTabs
+            items={sectionTabs}
+            label={t(m.sectionTabsLabel)}
+            onChange={setSectionTab}
+            value={sectionTab}
+          />
+        </div>
 
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 lg:justify-end">
-                <Select
-                  aria-label={t(m.filterTargetLabel)}
-                  className="h-9 w-full min-w-0 max-w-full rounded-lg border border-border bg-background text-xs font-normal sm:w-auto sm:min-w-44 sm:max-w-64"
-                  onValueChange={setRoomFilter}
-                  value={effectiveRoomFilter}
-                >
-                  <SelectItem value="all">{t(m.filterAllTargets)}</SelectItem>
-                  {filterRoomOptions.map((option) => (
-                    <SelectItem key={option.id} value={option.id}>
-                      {option.label} ({option.count})
-                    </SelectItem>
-                  ))}
-                </Select>
-
-                <div
-                  aria-label={t(m.viewModeLabel)}
-                  className="inline-flex h-9 items-center rounded-lg border border-border bg-app-surface-soft p-0.5"
-                  role="group"
-                >
-                  <button
-                    aria-pressed={viewMode === "grouped"}
-                    className={cn(
-                      "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      viewMode === "grouped"
-                        ? "bg-card text-foreground shadow-town-sm"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid="routines-view-grouped"
-                    onClick={() => setViewMode("grouped")}
-                    type="button"
-                  >
-                    <Icon icon={Layers01Icon} size={13} />
-                    <span>{t(m.viewGrouped)}</span>
-                  </button>
-                  <button
-                    aria-pressed={viewMode === "upcoming"}
-                    className={cn(
-                      "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      viewMode === "upcoming"
-                        ? "bg-card text-foreground shadow-town-sm"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid="routines-view-upcoming"
-                    onClick={() => setViewMode("upcoming")}
-                    type="button"
-                  >
-                    <Icon icon={ListViewIcon} size={13} />
-                    <span>{t(m.viewUpcoming)}</span>
-                  </button>
-                </div>
+        {sectionTab === "webhooks" ? (
+          <Suspense
+            fallback={
+              <div className="flex flex-col gap-3">
+                <Skeleton className="h-24 w-full rounded-xl" />
+                <Skeleton className="h-24 w-full rounded-xl" />
               </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-              <div
-                aria-label={t(m.filterStatusLabel)}
-                className="flex flex-wrap items-center gap-1"
-                role="group"
-              >
-                {statusTabs.map((tab) => {
-                  const selected = statusFilter === tab.id;
-                  return (
-                    <button
-                      aria-pressed={selected}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        selected
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                      )}
-                      data-testid={`routines-filter-${tab.id}`}
-                      key={tab.id}
-                      onClick={() => setStatusFilter(tab.id)}
-                      type="button"
-                    >
-                      <span>{tab.label}</span>
-                      {tab.count > 0 || tab.id === "all" ? (
-                        <span
-                          className={cn(
-                            "tabular-nums text-[11px]",
-                            selected
-                              ? "text-primary-foreground/80"
-                              : "text-muted-foreground/80",
-                          )}
-                        >
-                          {tab.count}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
+            }
+          >
+            <LazyAutomationsWebhooksTab tenantId={tenantId} />
+          </Suspense>
+        ) : sectionTab === "look-around" ? (
+          <Suspense
+            fallback={
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <Skeleton className="h-40 w-full rounded-xl" />
+                <Skeleton className="h-40 w-full rounded-xl" />
               </div>
-
-              {hasActiveFilters ? (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <span className="tabular-nums">
-                    {t(m.resultsShown, {
-                      count: routines.length,
-                      shown: filteredRoutines.length,
-                      total: routines.length,
-                    })}
-                  </span>
-                  <button
-                    className="rounded-md px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={handleResetFilters}
-                    type="button"
-                  >
-                    {t(m.resetFilters)}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </section>
-        ) : null}
-
-        {/* Content states */}
-        {routinesQuery.isPending ? (
-          <RoutinesLoadingSkeleton label={t(m.loadingRoutines)} />
-        ) : routinesQuery.isError ? (
-          <div
-            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
-            role="alert"
+            }
           >
-            <p className="text-sm font-medium text-destructive">
-              {routinesQuery.error instanceof Error &&
-              routinesQuery.error.message
-                ? routinesQuery.error.message
-                : t(m.loadFailed)}
-            </p>
-            <Button
-              onClick={() => void routinesQuery.refetch()}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(commonMessages.retry)}
-            </Button>
-          </div>
-        ) : routines.length === 0 ? (
-          <div
-            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-14 text-center shadow-town-sm"
-            data-testid="routines-empty-state"
-          >
-            <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
-              <Icon icon={Clock01Icon} size={18} />
-            </span>
-            <div className="max-w-sm space-y-1">
-              <h2 className="text-sm font-medium text-foreground">
-                {t(m.emptyTitle)}
-              </h2>
-              <p className="text-xs leading-5 text-muted-foreground">
-                {t(m.emptyBody)}
-              </p>
-            </div>
-            {creationRooms.length > 0 ? (
-              <Button
-                className="mt-1"
-                onClick={() => setDialogState({ kind: "pick-target" })}
-                size="default"
-                tone="primary"
-                type="button"
-              >
-                <Icon icon={PlusSignIcon} size={14} />
-                <span>{t(m.newRoutine)}</span>
-              </Button>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {t(m.emptyNoRoomsHint)}
-              </p>
-            )}
-          </div>
-        ) : filteredRoutines.length === 0 ? (
-          <div
-            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
-            data-testid="routines-empty-filtered"
-          >
-            <span className="flex size-9 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
-              <Icon icon={Search01Icon} size={16} />
-            </span>
-            <div className="max-w-sm space-y-1">
-              <h2 className="text-sm font-medium text-foreground">
-                {t(m.emptyFilteredTitle)}
-              </h2>
-              <p className="text-xs leading-5 text-muted-foreground">
-                {t(m.emptyFilteredBody)}
-              </p>
-            </div>
-            <Button
-              onClick={handleResetFilters}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(m.resetFilters)}
-            </Button>
-          </div>
-        ) : viewMode === "grouped" ? (
-          <div
-            className="flex flex-col gap-5"
-            data-testid="routines-grouped-view"
-          >
-            {groupedRoutines.map((group) => (
-              <RoutineRoomGroupSection
-                group={group}
-                key={group.roomId}
-                onAddRoutine={
-                  group.room && !group.isArchived
-                    ? () =>
-                        setDialogState({ kind: "create", room: group.room! })
-                    : undefined
-                }
-                renderRow={(routine) => renderRow(routine, false)}
-                tenantId={tenantId}
-              />
-            ))}
-          </div>
+            <LazyAutomationsLookAroundTab
+              agents={agents}
+              rooms={rooms}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : (
-          <section
-            aria-label={t(m.viewUpcoming)}
-            className="overflow-hidden rounded-xl border border-border bg-card shadow-town-sm"
-            data-testid="routines-upcoming-view"
-          >
-            <ul className="divide-y divide-border/70">
-              {upcomingRoutines.map((routine) => renderRow(routine, true))}
-            </ul>
-          </section>
+          <>
+            {/* Command-palette-style filter bar */}
+            {!routinesQuery.isError ? (
+              <section
+                aria-label={t(m.filterStatusLabel)}
+                className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
+              >
+                <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center">
+                  <RoutineSearchField
+                    ariaLabel={t(m.searchAriaLabel)}
+                    clearLabel={t(m.clearSearch)}
+                    containerClassName="flex-1 bg-background focus-within:bg-card"
+                    dataTestId="routines-search-input"
+                    inputRef={searchInputRef}
+                    onChange={setSearchQuery}
+                    onKeyDown={(event) => {
+                      if (
+                        event.nativeEvent.isComposing ||
+                        event.keyCode === 229
+                      ) {
+                        return;
+                      }
+                      if (event.key === "Escape" && searchQuery) {
+                        event.preventDefault();
+                        setSearchQuery("");
+                      }
+                    }}
+                    placeholder={t(m.searchPlaceholder)}
+                    role="searchbox"
+                    shortcutHint="/"
+                    value={searchQuery}
+                  />
+
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 lg:justify-end">
+                    <Select
+                      aria-label={t(m.filterTargetLabel)}
+                      className="h-9 w-full min-w-0 max-w-full rounded-lg border border-border bg-background text-xs font-normal sm:w-auto sm:min-w-44 sm:max-w-64"
+                      onValueChange={setRoomFilter}
+                      value={effectiveRoomFilter}
+                    >
+                      <SelectItem value="all">
+                        {t(m.filterAllTargets)}
+                      </SelectItem>
+                      {filterRoomOptions.map((option) => (
+                        <SelectItem key={option.id} value={option.id}>
+                          {option.label} ({option.count})
+                        </SelectItem>
+                      ))}
+                    </Select>
+
+                    <div
+                      aria-label={t(m.viewModeLabel)}
+                      className="inline-flex h-9 items-center rounded-lg border border-border bg-app-surface-soft p-0.5"
+                      role="group"
+                    >
+                      <button
+                        aria-pressed={viewMode === "grouped"}
+                        className={cn(
+                          "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          viewMode === "grouped"
+                            ? "bg-card text-foreground shadow-town-sm"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        data-testid="routines-view-grouped"
+                        onClick={() => setViewMode("grouped")}
+                        type="button"
+                      >
+                        <Icon icon={Layers01Icon} size={13} />
+                        <span>{t(m.viewGrouped)}</span>
+                      </button>
+                      <button
+                        aria-pressed={viewMode === "upcoming"}
+                        className={cn(
+                          "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          viewMode === "upcoming"
+                            ? "bg-card text-foreground shadow-town-sm"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        data-testid="routines-view-upcoming"
+                        onClick={() => setViewMode("upcoming")}
+                        type="button"
+                      >
+                        <Icon icon={ListViewIcon} size={13} />
+                        <span>{t(m.viewUpcoming)}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                  <div
+                    aria-label={t(m.filterStatusLabel)}
+                    className="flex flex-wrap items-center gap-1"
+                    role="group"
+                  >
+                    {statusTabs.map((tab) => {
+                      const selected = statusFilter === tab.id;
+                      return (
+                        <button
+                          aria-pressed={selected}
+                          className={cn(
+                            "inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            selected
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                          )}
+                          data-testid={`routines-filter-${tab.id}`}
+                          key={tab.id}
+                          onClick={() => setStatusFilter(tab.id)}
+                          type="button"
+                        >
+                          <span>{tab.label}</span>
+                          {tab.count > 0 || tab.id === "all" ? (
+                            <span
+                              className={cn(
+                                "tabular-nums text-[11px]",
+                                selected
+                                  ? "text-primary-foreground/80"
+                                  : "text-muted-foreground/80",
+                              )}
+                            >
+                              {tab.count}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {hasActiveFilters ? (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span className="tabular-nums">
+                        {t(m.resultsShown, {
+                          count: routines.length,
+                          shown: filteredRoutines.length,
+                          total: routines.length,
+                        })}
+                      </span>
+                      <button
+                        className="rounded-md px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={handleResetFilters}
+                        type="button"
+                      >
+                        {t(m.resetFilters)}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            ) : null}
+
+            {/* Content states */}
+            {routinesQuery.isPending ? (
+              <RoutinesLoadingSkeleton label={t(m.loadingRoutines)} />
+            ) : routinesQuery.isError ? (
+              <div
+                className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
+                role="alert"
+              >
+                <p className="text-sm font-medium text-destructive">
+                  {routinesQuery.error instanceof Error &&
+                  routinesQuery.error.message
+                    ? routinesQuery.error.message
+                    : t(m.loadFailed)}
+                </p>
+                <Button
+                  onClick={() => void routinesQuery.refetch()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(commonMessages.retry)}
+                </Button>
+              </div>
+            ) : routines.length === 0 ? (
+              <div
+                className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-14 text-center shadow-town-sm"
+                data-testid="routines-empty-state"
+              >
+                <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
+                  <Icon icon={Clock01Icon} size={18} />
+                </span>
+                <div className="max-w-sm space-y-1">
+                  <h2 className="text-sm font-medium text-foreground">
+                    {t(m.emptyTitle)}
+                  </h2>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    {t(m.emptyBody)}
+                  </p>
+                </div>
+                {creationRooms.length > 0 ? (
+                  <Button
+                    className="mt-1"
+                    onClick={() => setDialogState({ kind: "pick-target" })}
+                    size="default"
+                    tone="primary"
+                    type="button"
+                  >
+                    <Icon icon={PlusSignIcon} size={14} />
+                    <span>{t(m.newRoutine)}</span>
+                  </Button>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.emptyNoRoomsHint)}
+                  </p>
+                )}
+              </div>
+            ) : filteredRoutines.length === 0 ? (
+              <div
+                className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
+                data-testid="routines-empty-filtered"
+              >
+                <span className="flex size-9 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
+                  <Icon icon={Search01Icon} size={16} />
+                </span>
+                <div className="max-w-sm space-y-1">
+                  <h2 className="text-sm font-medium text-foreground">
+                    {t(m.emptyFilteredTitle)}
+                  </h2>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    {t(m.emptyFilteredBody)}
+                  </p>
+                </div>
+                <Button
+                  onClick={handleResetFilters}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.resetFilters)}
+                </Button>
+              </div>
+            ) : viewMode === "grouped" ? (
+              <div
+                className="flex flex-col gap-5"
+                data-testid="routines-grouped-view"
+              >
+                {groupedRoutines.map((group) => (
+                  <RoutineRoomGroupSection
+                    group={group}
+                    key={group.roomId}
+                    onAddRoutine={
+                      group.room && !group.isArchived
+                        ? () =>
+                            setDialogState({
+                              kind: "create",
+                              room: group.room!,
+                            })
+                        : undefined
+                    }
+                    renderRow={(routine) => renderRow(routine, false)}
+                    tenantId={tenantId}
+                  />
+                ))}
+              </div>
+            ) : (
+              <section
+                aria-label={t(m.viewUpcoming)}
+                className="overflow-hidden rounded-xl border border-border bg-card shadow-town-sm"
+                data-testid="routines-upcoming-view"
+              >
+                <ul className="divide-y divide-border/70">
+                  {upcomingRoutines.map((routine) => renderRow(routine, true))}
+                </ul>
+              </section>
+            )}
+          </>
         )}
       </div>
 
@@ -925,6 +1002,7 @@ export function RoutinesPage() {
             </div>
           }
           roomId={dialogState.room.id}
+          tenantId={tenantId}
         />
       ) : null}
 
@@ -955,6 +1033,19 @@ export function RoutinesPage() {
           })()}
           roomId={dialogState.routine.room_id}
           routine={dialogState.routine}
+          tenantId={tenantId}
+        />
+      ) : null}
+
+      {historyRoutine ? (
+        <RoutineRunsDrawer
+          client={client}
+          onClose={() => setHistoryRoutine(null)}
+          roomArchived={isRoutineTargetArchived(
+            roomsById.get(historyRoutine.room_id),
+          )}
+          routine={historyRoutine}
+          tenantId={tenantId}
         />
       ) : null}
     </main>
