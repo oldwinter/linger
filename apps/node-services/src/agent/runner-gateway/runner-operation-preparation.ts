@@ -29,6 +29,10 @@ import type {
   RunnerGatewayControllers,
 } from "./runner-gateway-context.js";
 import {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "./runner-gateway-errors.js";
+import {
   contextViewRefIdentity,
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -38,23 +42,10 @@ import {
   type RunnerProviderPrepareTarget,
 } from "./runner-operation.js";
 
-export class RunnerWorkspaceGrantUnavailableError extends RunnerGatewayError {
-  readonly code = "workspace_grant_missing";
-
-  constructor(message = "Runner workspace grant is unavailable") {
-    super(message);
-    this.name = "RunnerWorkspaceGrantUnavailableError";
-  }
-}
-
-export class RunnerWorkspaceGrantReadOnlyError extends RunnerGatewayError {
-  readonly code = "workspace_grant_read_only";
-
-  constructor(message = "Runner workspace grant is read-only") {
-    super(message);
-    this.name = "RunnerWorkspaceGrantReadOnlyError";
-  }
-}
+export {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+};
 
 export {
   computeEstimatedContextBreakdown,

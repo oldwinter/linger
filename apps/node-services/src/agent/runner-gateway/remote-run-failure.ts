@@ -1,19 +1,17 @@
-import { AgentRunnerDesiredStateError } from "./agent-runner-desired-state.js";
 import {
+  AgentRunnerDesiredStateError,
   LocalAgentRunnerReadinessError,
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
-} from "./local-computer-management.js";
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "./runner-gateway-errors.js";
 import {
   OPERATION_OUTCOME_UNKNOWN,
   RunnerGatewayError,
   RunnerGatewayProtocolError,
   RunnerOperationError,
 } from "./runner-operation.js";
-import {
-  RunnerWorkspaceGrantReadOnlyError,
-  RunnerWorkspaceGrantUnavailableError,
-} from "./runner-operation-preparation.js";
 import {
   ProviderRunAdmissionUnavailableError,
   ProviderRunCleanupError,

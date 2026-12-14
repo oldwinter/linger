@@ -1,5 +1,6 @@
 import { RUNNER_GATEWAY_PROTOCOL_VERSION } from "@linger/wire-contracts/runner-gateway/validator";
 import { isDeepStrictEqual } from "node:util";
+import { AgentRunnerDesiredStateError } from "./runner-gateway-errors.js";
 import {
   resolveSupportedReasoningEffort,
   type LocalRuntimeModelDefinition,
@@ -48,12 +49,7 @@ export interface AgentRunnerDesiredRecord extends AgentRunnerIdentity {
   observedFailureMessage?: string;
 }
 
-export class AgentRunnerDesiredStateError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "AgentRunnerDesiredStateError";
-  }
-}
+export { AgentRunnerDesiredStateError };
 
 /**
  * The Agent Runners each connected Computer should hold, kept in memory. A
