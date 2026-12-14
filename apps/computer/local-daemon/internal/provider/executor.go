@@ -1524,22 +1524,19 @@ func buildOperationSandboxPolicy(
 	readOnlyPaths := appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep)
 	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
 		switch spec.Provider {
-		case "codex":
+		case "codex", "claude", "antigravity":
 			if readOnlySweep {
 				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
-			} else {
+			} else if spec.Provider == "codex" {
 				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
-					candidate := filepath.Join(runtimeHomePath, rel)
-					if _, err := os.Lstat(candidate); err == nil {
+					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
 						readOnlyPaths = append(readOnlyPaths, candidate)
 					}
 				}
-			}
-		case "claude":
-			if readOnlySweep {
-				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
-			} else if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
-				readOnlyPaths = append(readOnlyPaths, settings)
+			} else if spec.Provider == "claude" {
+				if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
+					readOnlyPaths = append(readOnlyPaths, settings)
+				}
 			}
 		case "gemini", "cursor", "opencode", "hermes":
 			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)

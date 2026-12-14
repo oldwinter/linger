@@ -80,6 +80,9 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 	caps, err := acpInitialize(ctx, proc.conn)
 	if err != nil {
 		antigravityResidents.retire(proc)
+		if hint := proc.sanitizedStderr(); hint != "" {
+			return nil, fmt.Errorf("initialize Antigravity pre-start: %w; antigravity stderr: %s", err, hint)
+		}
 		return nil, fmt.Errorf("initialize Antigravity pre-start: %w", err)
 	}
 	if !caps.supportsResidency() {

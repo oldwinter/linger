@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
@@ -56,5 +58,59 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 		if !slices.Contains(policy.DeniedUnixSockets, wantSock) {
 			t.Fatalf("policy.DeniedUnixSockets missing %q: %v", wantSock, policy.DeniedUnixSockets)
 		}
+	}
+}
+
+func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	stateDir := filepath.Join(root, "state")
+
+	spec := OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "antigravity",
+		WorkingDirectory: workDir,
+	}
+
+	policy, _ := buildOperationSandboxPolicy(
+		spec,
+		true,
+		hostHome,
+		runtimeHome,
+		opTemp,
+		"",
+		stateDir,
+		"",
+		nil,
+	)
+	if policy == nil || !policy.ReadOnlySweep {
+		t.Fatalf("expected ReadOnlySweep policy, got %+v", policy)
+	}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("policy.Validate: %v", err)
+	}
+	for _, wantRO := range []string{workDir, runtimeHome} {
+		if !slices.Contains(policy.ReadOnlyPaths, wantRO) {
+			t.Fatalf("policy.ReadOnlyPaths missing %q: %v", wantRO, policy.ReadOnlyPaths)
+		}
+	}
+	if !slices.Equal(policy.WritablePaths, []string{opTemp}) {
+		t.Fatalf("policy.WritablePaths = %v, want [%s]", policy.WritablePaths, opTemp)
+	}
+}
+
+func TestClassifyAntigravityEarlyExitAsExecutionFailed(t *testing.T) {
+	exitCode := 1
+	diag := native.RuntimeFailureDiagnostics{ExitCode: &exitCode}
+	classified := ClassifyExecutionFailure("antigravity", "1.5.30", "failed", "", diag)
+	if classified.Code != "execution_failed" || classified.RuntimeType != "antigravity" || classified.RuntimeVersion != "1.5.30" {
+		t.Fatalf("classified = %+v, want code=execution_failed runtime_type=antigravity runtime_version=1.5.30", classified)
+	}
+	detail := FormatFailureDetail("Antigravity exited before ACP handshake completed", diag)
+	if detail != "Antigravity exited before ACP handshake completed (exit code 1)" {
+		t.Fatalf("FormatFailureDetail = %q", detail)
 	}
 }

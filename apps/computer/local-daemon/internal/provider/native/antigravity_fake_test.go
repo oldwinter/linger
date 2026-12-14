@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 )
 
 // The test binary doubles as a fake `agy acp` when agyFakeEnv names a mode.
@@ -44,11 +46,19 @@ const (
 	agyFakeEmptySessionsEnv       = "AGY_FAKE_EMPTY_SESSIONS"
 	agyFakeConfigUpdateDelayEnv   = "AGY_FAKE_CONFIG_UPDATE_DELAY_MS"
 	agyFakeTranscriptAppendEnv    = "AGY_FAKE_TRANSCRIPT_APPEND"
+	agyFakeCrashStderrEnv         = "AGY_FAKE_CRASH_STDERR"
+	agyFakeExitCodeEnv            = "AGY_FAKE_EXIT_CODE"
+	agyFakeInitErrCodeEnv         = "AGY_FAKE_INIT_ERR_CODE"
+	agyFakeInitErrMsgEnv          = "AGY_FAKE_INIT_ERR_MSG"
+	agyFakeProbeTargetsEnv        = "AGY_FAKE_PROBE_TARGETS"
 	// agyFakeCommandEnv names the command a permission request asks for.
 	agyFakeCommandEnv = "AGY_FAKE_COMMAND"
 )
 
 func init() {
+	if len(os.Args) >= 2 && os.Args[1] == "sandbox-exec" {
+		os.Exit(sandbox.RunHelper(os.Args[2:]))
+	}
 	if len(os.Args) == 3 && os.Args[1] == "antigravity-hook" {
 		os.Exit(AntigravityRunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2]))
 	}
@@ -228,6 +238,18 @@ func agyFake(mode string, args []string) int {
 		}
 		i += 2
 	}
+	if mode == "early-crash" {
+		if msg := os.Getenv(agyFakeCrashStderrEnv); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		code := 1
+		if raw := strings.TrimSpace(os.Getenv(agyFakeExitCodeEnv)); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil {
+				code = parsed
+			}
+		}
+		return code
+	}
 	f := &agyFakeProcess{
 		mode:           mode,
 		geminiDir:      geminiDir,
@@ -245,6 +267,12 @@ func agyFake(mode string, args []string) int {
 		}
 	}
 	f.writeStartupFiles(args)
+	if mode == "readonly-sweep-probe" {
+		if err := f.verifyReadOnlySweepRuntimeStateWrites(); err != nil {
+			fmt.Fprintf(os.Stderr, "antigravity runtime state init failed: %v\n", err)
+			return 1
+		}
+	}
 	if pidFile := os.Getenv(agyFakePIDFileEnv); pidFile != "" {
 		if file, err := os.OpenFile(pidFile, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
 			_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
@@ -434,6 +462,24 @@ func (f *agyFakeProcess) rememberMCPServers(raw any) {
 func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[string]any) {
 	switch method {
 	case "initialize":
+		if f.mode == "init-bad-version" {
+			f.result(id, map[string]any{"protocolVersion": 99, "agentInfo": map[string]any{"name": "fake"}})
+			return
+		}
+		if f.mode == "init-rpc-error" {
+			code := -32601
+			if raw := strings.TrimSpace(os.Getenv(agyFakeInitErrCodeEnv)); raw != "" {
+				if parsed, err := strconv.Atoi(raw); err == nil {
+					code = parsed
+				}
+			}
+			msg := os.Getenv(agyFakeInitErrMsgEnv)
+			if msg == "" {
+				msg = "method not found"
+			}
+			f.fail(id, code, msg)
+			return
+		}
 		f.result(id, agyFakeInitializeResult())
 	case "authenticate":
 		f.authed = params["methodId"] == "gemini-api-key"
@@ -660,6 +706,10 @@ func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string
 			case <-time.After(10 * time.Millisecond):
 			}
 		}
+	}
+	if f.mode == "readonly-sweep-probe" {
+		f.promptReadOnlySweepProbe(id, sessionID)
+		return
 	}
 	if f.mode == "prompt-error" {
 		f.fail(id, -32603, "prompt execution failed")

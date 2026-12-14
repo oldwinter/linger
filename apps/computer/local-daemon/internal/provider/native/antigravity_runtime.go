@@ -26,7 +26,6 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/runtimehistory"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -193,8 +192,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	} else {
 		hookEP, hookArgs = antigravityHookConfig(r.profile.Logger)
 	}
-	launchArgs, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs)
-	if err != nil {
+	if _, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs); err != nil {
 		return nil, err
 	}
 	hookDir := ""
@@ -203,7 +201,8 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	}
 	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, mcpShape, mcpEligible)
 
-	if !readOnlySweep && key != "" && antigravityResidents.enabled() {
+	canReuse := antigravityCanReuseResident(readOnlySweep, r.profile, key)
+	if canReuse {
 		proc, adopted, err := antigravityResidents.take(key, antigravityMismatch(wantShape, spec), r.profile.Logger, spec.Readiness)
 		if err != nil {
 			return nil, err
@@ -219,7 +218,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	if err := antigravityResidents.stopKey(key, r.profile.Logger, spec.Readiness); err != nil {
 		return nil, err
 	}
-	parkEligible := !readOnlySweep && key != "" && mcpEligible && antigravityResidents.enabled()
+	parkEligible := canReuse && mcpEligible
 	var front *mcpFront
 	servers := directServers
 	if parkEligible && len(targets) > 0 {
@@ -247,46 +246,33 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 			return nil, fmt.Errorf("Antigravity process temp directory could not be retained: %w", err)
 		}
 	}
-	runCtx, cancel := budgetContext(ctx, spec.Budget)
-	var sandboxPolicy *sandbox.Policy
-	if r.profile.SandboxPolicy != nil {
-		cloned := *r.profile.SandboxPolicy
-		readOnlyPaths := slices.Clone(cloned.ReadOnlyPaths)
-		if hookDir != "" && filepath.IsAbs(hookDir) {
-			readOnlyPaths = append(readOnlyPaths, hookDir)
-		}
-		if cleanHome := cleanAntigravityRuntimeHome(spec.RuntimeHome); cleanHome != "" {
-			settingsPath := filepath.Join(antigravityAppDataDir(spec.RuntimeHome, r.profile.Env), "settings.json")
-			if filepath.IsAbs(settingsPath) {
-				if _, statErr := os.Lstat(settingsPath); statErr == nil {
-					readOnlyPaths = append(readOnlyPaths, settingsPath)
-				}
-			}
-			logPath := localworkspace.AntigravityACPLogPath(cleanHome)
-			if filepath.IsAbs(logPath) {
-				cloned.WritablePaths = append(slices.Clone(cloned.WritablePaths), logPath)
-			}
-		}
-		cloned.ReadOnlyPaths = readOnlyPaths
-		sandboxPolicy = &cloned
-	}
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchArgs...)
+	launchEnv, err := prepareAntigravityLaunchEnv(r.profile, spec, hookDir, hookArgs)
 	if err != nil {
-		cancel()
 		front.Close()
 		if releaseTemp != nil {
 			_ = releaseTemp()
 		}
 		return nil, err
 	}
+	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
+	runCtx, cancel := budgetContext(ctx, spec.Budget)
+	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	if err != nil {
+		cancel()
+		front.Close()
+		if releaseAllTemp != nil {
+			_ = releaseAllTemp()
+		}
+		return nil, err
+	}
 	proc.res.bind(key, r.profile)
 	proc.res.bindEpoch(epoch)
-	proc.runtimeHome = cleanAntigravityRuntimeHome(spec.RuntimeHome)
-	proc.res.bindRuntimeHome(proc.runtimeHome)
+	proc.runtimeHome = launchEnv.runtimeHome
+	proc.res.bindRuntimeHome(cleanAntigravityRuntimeHome(spec.RuntimeHome))
 	proc.front = front
 	proc.hookEP = hookEP
-	proc.storeRoot = antigravityAppDataDir(spec.RuntimeHome, r.profile.Env)
-	proc.releaseTemp = releaseTemp
+	proc.storeRoot = launchEnv.storeRoot
+	proc.releaseTemp = releaseAllTemp
 	var parkShape *antigravityShape
 	if parkEligible {
 		parkShape = wantShape
@@ -379,6 +365,7 @@ func (r *antigravityRuntime) reuse(
 		}
 		return retireStale()
 	}
+	proc.resetStderr()
 	go turn.drive(prompt, servers)
 	return &Run{Events: turn.events, Outcome: turn.outcome, Steer: turn.steer}, false, nil
 }
@@ -472,6 +459,7 @@ type antigravityTurn struct {
 	parkShape  *antigravityShape
 	turnID     string
 	hookEP     *AntigravityHookEndpoint
+	earlyExit  bool
 
 	events       chan Event
 	outcome      chan Outcome
@@ -944,7 +932,7 @@ func (t *antigravityTurn) drive(prompt string, servers []any) {
 		return
 	}
 	t.proc.unbind(t)
-	exitedBeforeStop := !t.proc.alive()
+	exitedBeforeStop := !t.proc.alive() || t.earlyExit
 	confirmed := t.proc.stop()
 	outcome.ExitConfirmed = confirmed
 	outcome.ExitUnconfirmed = !confirmed
@@ -953,9 +941,7 @@ func (t *antigravityTurn) drive(prompt string, servers []any) {
 	} else {
 		antigravityResidents.hold(t.proc)
 	}
-	if outcome.Status == statusFailed && exitedBeforeStop && t.proc.cmd.ProcessState != nil {
-		mergeProcessExitDiagnostics(&outcome.Diagnostics, t.proc.cmd.ProcessState)
-	}
+	applyAntigravityExitDiagnostics(&outcome, t.proc, exitedBeforeStop, t.earlyExit)
 	t.finish(outcome)
 }
 
@@ -1115,7 +1101,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		if !t.reused {
 			var err error
 			if caps, err = acpInitialize(t.runCtx, conn); err != nil {
-				return failed("protocol_incompatible", "Antigravity ACP handshake failed: "+err.Error())
+				return t.initializeFailed(started, err)
 			}
 			t.proc.caps = caps
 			if caps.supportsResidency() && t.parkShape != nil {
@@ -1418,8 +1404,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 
 	if t.hookEP != nil {
 		isolatedStoreRoot := ""
-		if cleanAntigravityRuntimeHome(spec.RuntimeHome) != "" {
-			isolatedStoreRoot = antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
+		if t.proc.runtimeHome != "" {
+			isolatedStoreRoot = t.proc.storeRoot
 		}
 		unreg := t.hookEP.RegisterWithScope(sessionID, t.onHook, antigravityHookScope{
 			isolatedStoreRoot: isolatedStoreRoot,
@@ -1445,7 +1431,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	lastUsage := map[string]TokenCount{}
 	hasUsage := false
 	hasNonzeroUsage := false
-	appDataDir := antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
+	appDataDir := t.proc.storeRoot
+	if appDataDir == "" {
+		appDataDir = antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
+	}
 	transcriptOffset := antigravityTranscriptOffset(appDataDir, sessionID)
 	acpLogPath := antigravityACPLogPath(t.proc.runtimeHome)
 	acpLogOffset := antigravityFileOffset(acpLogPath)
