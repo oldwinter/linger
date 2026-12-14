@@ -164,7 +164,9 @@ function scalarToDisplayString(value: unknown): string {
 export function formatRuleValueForDraft(rule: WebhookWhereRule): string {
   if (rule.op === "exists" || rule.op === "not_exists") return "";
   if (rule.op === "in") {
-    return (rule.values ?? []).map(scalarToDisplayString).join(", ");
+    return (Array.isArray(rule.values) ? rule.values : [])
+      .map(scalarToDisplayString)
+      .join(", ");
   }
   return scalarToDisplayString(rule.value);
 }
@@ -183,7 +185,7 @@ export function parseScalarInput(raw: string): string | number | boolean {
 export function whereRulesToDrafts(
   rules: readonly WebhookWhereRule[] | undefined,
 ): WhereRuleDraft[] {
-  return (rules ?? []).map((rule, index) => ({
+  return (Array.isArray(rules) ? rules : []).map((rule, index) => ({
     id: `rule-${index}-${rule.path}`,
     op: rule.op,
     path: rule.path,
@@ -195,7 +197,9 @@ export function formatWhereRuleSummary(rule: WebhookWhereRule): string {
   if (rule.op === "exists") return `${rule.path} exists`;
   if (rule.op === "not_exists") return `${rule.path} !exists`;
   if (rule.op === "in") {
-    const list = (rule.values ?? []).map(scalarToDisplayString).join(", ");
+    const list = (Array.isArray(rule.values) ? rule.values : [])
+      .map(scalarToDisplayString)
+      .join(", ");
     return `${rule.path} in [${list}]`;
   }
   const opToken =

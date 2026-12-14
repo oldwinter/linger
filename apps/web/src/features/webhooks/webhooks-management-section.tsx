@@ -96,7 +96,10 @@ export function WebhooksManagementSection({
     retry: false,
     staleTime: 60_000,
   });
-  const tenantId = routeTenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
+  const fallbackTenants = Array.isArray(tenantsQuery.data?.items)
+    ? tenantsQuery.data.items
+    : [];
+  const tenantId = routeTenantId ?? fallbackTenants[0]?.id ?? "";
 
   const webhooksQuery = useQuery(
     webhooksListQueryOptions(client.api, tenantId),
@@ -130,16 +133,21 @@ export function WebhooksManagementSection({
 
   const rooms = useMemo<readonly WebhookRoomOption[]>(
     () =>
-      (roomsQuery.data?.items ?? []).map((room) => ({
-        id: room.id,
-        name: room.name,
-      })),
+      (Array.isArray(roomsQuery.data?.items) ? roomsQuery.data.items : []).map(
+        (room) => ({
+          id: room.id,
+          name: room.name,
+        }),
+      ),
     [roomsQuery.data?.items],
   );
 
   const agents = useMemo<readonly WebhookAgentOption[]>(
     () =>
-      (agentsQuery.data?.items ?? []).map((agent) => ({
+      (Array.isArray(agentsQuery.data?.items)
+        ? agentsQuery.data.items
+        : []
+      ).map((agent) => ({
         displayName: agent.actor.display_name,
         id: agent.actor.id,
       })),
@@ -179,6 +187,10 @@ export function WebhooksManagementSection({
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const copyRequestIdRef = useRef(0);
+  const createSubmittingRef = useRef(false);
+  const updateSubmittingRef = useRef(false);
+  const rotateSubmittingRef = useRef(false);
+  const deleteSubmittingRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -218,14 +230,16 @@ export function WebhooksManagementSection({
     queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
       webhooksQueryKey(tenantId),
       (current) => {
-        if (!current) return { items: [updated] };
-        const exists = current.items.some((item) => item.id === updated.id);
+        const existingItems = Array.isArray(current?.items)
+          ? current.items
+          : [];
+        const exists = existingItems.some((item) => item.id === updated.id);
         return {
           items: exists
-            ? current.items.map((item) =>
+            ? existingItems.map((item) =>
                 item.id === updated.id ? updated : item,
               )
-            : [updated, ...current.items],
+            : [updated, ...existingItems],
         };
       },
     );
@@ -243,7 +257,8 @@ export function WebhooksManagementSection({
       setFormError(error instanceof Error ? error.message : t(m.actionFailed));
     },
     onSuccess: (created) => {
-      replaceCachedEndpoint(created.endpoint);
+      // Reveal the one-time signing secret and close the dialog before mutating
+      // the list cache so the secret can never be lost to an unexpected cache shape.
       setCreateOpen(false);
       setFormError(null);
       setNotice(null);
@@ -252,6 +267,7 @@ export function WebhooksManagementSection({
         reason: "created",
         secret: created.secret,
       });
+      replaceCachedEndpoint(created.endpoint);
     },
   });
 
@@ -304,7 +320,6 @@ export function WebhooksManagementSection({
       );
     },
     onSuccess: (rotated) => {
-      replaceCachedEndpoint(rotated.endpoint);
       setRotatingEndpoint(null);
       setRotateError(null);
       setNotice(null);
@@ -313,6 +328,7 @@ export function WebhooksManagementSection({
         reason: "rotated",
         secret: rotated.secret,
       });
+      replaceCachedEndpoint(rotated.endpoint);
     },
   });
 
@@ -331,10 +347,14 @@ export function WebhooksManagementSection({
     onSuccess: (deletedId) => {
       queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
         webhooksQueryKey(tenantId),
-        (current) =>
-          current
-            ? { items: current.items.filter((item) => item.id !== deletedId) }
-            : { items: [] },
+        (current) => {
+          const existingItems = Array.isArray(current?.items)
+            ? current.items
+            : [];
+          return {
+            items: existingItems.filter((item) => item.id !== deletedId),
+          };
+        },
       );
       setDeletingEndpoint(null);
       setDeleteError(null);
@@ -348,7 +368,61 @@ export function WebhooksManagementSection({
     },
   });
 
-  const allEndpoints = webhooksQuery.data?.items ?? EMPTY_WEBHOOK_ENDPOINTS;
+  async function handleCreateWebhook(body: WebhookCreateRequest) {
+    if (createSubmittingRef.current || createMutation.isPending) return;
+    createSubmittingRef.current = true;
+    try {
+      await createMutation.mutateAsync(body);
+    } catch {
+      // Error feedback is handled by createMutation.onError.
+    } finally {
+      createSubmittingRef.current = false;
+    }
+  }
+
+  async function handleUpdateWebhook(input: {
+    hookId: string;
+    body: WebhookUpdateRequest;
+    noticeText: string;
+  }) {
+    if (updateSubmittingRef.current || updateMutation.isPending) return;
+    updateSubmittingRef.current = true;
+    try {
+      await updateMutation.mutateAsync(input);
+    } catch {
+      // Error feedback is handled by updateMutation.onError.
+    } finally {
+      updateSubmittingRef.current = false;
+    }
+  }
+
+  async function handleRotateSecret(hookId: string) {
+    if (rotateSubmittingRef.current || rotateMutation.isPending) return;
+    rotateSubmittingRef.current = true;
+    try {
+      await rotateMutation.mutateAsync(hookId);
+    } catch {
+      // Error feedback is handled by rotateMutation.onError.
+    } finally {
+      rotateSubmittingRef.current = false;
+    }
+  }
+
+  async function handleDeleteWebhook(hookId: string) {
+    if (deleteSubmittingRef.current || deleteMutation.isPending) return;
+    deleteSubmittingRef.current = true;
+    try {
+      await deleteMutation.mutateAsync(hookId);
+    } catch {
+      // Error feedback is handled by deleteMutation.onError.
+    } finally {
+      deleteSubmittingRef.current = false;
+    }
+  }
+
+  const allEndpoints = Array.isArray(webhooksQuery.data?.items)
+    ? webhooksQuery.data.items
+    : EMPTY_WEBHOOK_ENDPOINTS;
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const visibleEndpoints = useMemo(
     () =>
@@ -751,7 +825,7 @@ export function WebhooksManagementSection({
                       disabled={togglingThis}
                       onChange={(event) => {
                         const nextEnabled = event.target.checked;
-                        updateMutation.mutate({
+                        void handleUpdateWebhook({
                           body: { enabled: nextEnabled },
                           hookId: endpoint.id,
                           noticeText: nextEnabled
@@ -939,10 +1013,11 @@ export function WebhooksManagementSection({
           error={formError}
           key="create-webhook"
           onClose={() => {
+            if (createMutation.isPending || createSubmittingRef.current) return;
             setCreateOpen(false);
             setFormError(null);
           }}
-          onCreate={(body) => createMutation.mutate(body)}
+          onCreate={handleCreateWebhook}
           pending={createMutation.isPending}
           rooms={rooms}
           tenantId={tenantId}
@@ -957,11 +1032,12 @@ export function WebhooksManagementSection({
           error={formError}
           key={editingEndpoint.id}
           onClose={() => {
+            if (updateMutation.isPending || updateSubmittingRef.current) return;
             setEditingEndpoint(null);
             setFormError(null);
           }}
           onUpdate={(hookId, body) =>
-            updateMutation.mutate({
+            handleUpdateWebhook({
               body,
               hookId,
               noticeText: t(m.webhookUpdatedNotice),
@@ -982,10 +1058,11 @@ export function WebhooksManagementSection({
           })}
           error={rotateError}
           onCancel={() => {
+            if (rotateMutation.isPending || rotateSubmittingRef.current) return;
             setRotatingEndpoint(null);
             setRotateError(null);
           }}
-          onConfirm={() => rotateMutation.mutate(rotatingEndpoint.id)}
+          onConfirm={() => void handleRotateSecret(rotatingEndpoint.id)}
           pending={rotateMutation.isPending}
           title={t(m.rotateConfirmTitle)}
         />
@@ -1000,10 +1077,11 @@ export function WebhooksManagementSection({
           })}
           error={deleteError}
           onCancel={() => {
+            if (deleteMutation.isPending || deleteSubmittingRef.current) return;
             setDeletingEndpoint(null);
             setDeleteError(null);
           }}
-          onConfirm={() => deleteMutation.mutate(deletingEndpoint.id)}
+          onConfirm={() => void handleDeleteWebhook(deletingEndpoint.id)}
           pending={deleteMutation.isPending}
           title={t(m.deleteConfirmTitle)}
         />
@@ -1026,26 +1104,33 @@ export function WebhooksManagementSection({
           }
           error={removeRuleError}
           onCancel={() => {
-            if (updateMutation.isPending) return;
+            if (updateMutation.isPending || updateSubmittingRef.current) return;
             setRemovingRule(null);
             setRemoveRuleError(null);
           }}
           onConfirm={() => {
-            const currentRules = removingRule.endpoint.filters.where ?? [];
-            const currentPick = removingRule.endpoint.filters.pick ?? [];
+            const currentRules = Array.isArray(
+              removingRule.endpoint.filters?.where,
+            )
+              ? removingRule.endpoint.filters.where
+              : [];
+            const currentPick = Array.isArray(
+              removingRule.endpoint.filters?.pick,
+            )
+              ? removingRule.endpoint.filters.pick
+              : [];
+            const currentSubjectFrom =
+              removingRule.endpoint.filters?.subject_from;
             const nextRules = currentRules.filter(
               (_, idx) => idx !== removingRule.ruleIndex,
             );
-            updateMutation.mutate({
+            void handleUpdateWebhook({
               body: {
                 filters: {
                   ...(nextRules.length > 0 ? { where: nextRules } : {}),
                   ...(currentPick.length > 0 ? { pick: currentPick } : {}),
-                  ...(removingRule.endpoint.filters.subject_from
-                    ? {
-                        subject_from:
-                          removingRule.endpoint.filters.subject_from,
-                      }
+                  ...(currentSubjectFrom
+                    ? { subject_from: currentSubjectFrom }
                     : {}),
                 },
               },
