@@ -240,38 +240,7 @@ func run(args []string) (resultErr error) {
 		defer releaseCancel()
 		resultErr = errors.Join(resultErr, instanceLease.Release(releaseCtx))
 	}()
-	defer native.SetFastShutdown(false)
-	daemonInstanceID := localprocess.CurrentDaemonInstanceID()
-	daemonPID := os.Getpid()
-	taskWorkspacesRoot := filepath.Join(computer.StateDirectory, "task-workspaces")
-	if report := localprocess.ReapStaleOrphans(daemonInstanceID, daemonPID, taskWorkspacesRoot); report.Matched > 0 || report.Skipped > 0 {
-		slog.Info("daemon.startup_orphan_reap",
-			"matched", report.Matched,
-			"signaled", report.Signaled,
-			"killed", report.Killed,
-			"skipped", report.Skipped,
-			"remaining", report.Remaining,
-		)
-	}
-	defer func() {
-		native.SetFastShutdown(true)
-		if report := localprocess.ReapDaemonLineage(daemonInstanceID, daemonPID); report.Matched > 0 {
-			slog.Info("daemon.shutdown_lineage_reap",
-				"matched", report.Matched,
-				"signaled", report.Signaled,
-				"killed", report.Killed,
-				"remaining", report.Remaining,
-			)
-		}
-		if report := localprocess.ReapStaleOrphans(daemonInstanceID, daemonPID, taskWorkspacesRoot); report.Matched > 0 {
-			slog.Info("daemon.shutdown_orphan_reap",
-				"matched", report.Matched,
-				"signaled", report.Signaled,
-				"killed", report.Killed,
-				"remaining", report.Remaining,
-			)
-		}
-	}()
+	defer setupDaemonOrphanHygiene(computer.StateDirectory)()
 	managedToolsBin, err := prepareManagedToolsEnvironment(context.Background(), environment, executable)
 	if err != nil {
 		return err
@@ -1201,12 +1170,7 @@ func run(args []string) (resultErr error) {
 			RuntimeBusy: func() bool {
 				return localDaemon.ActiveOperationCount() > 0
 			},
-			MemoryPressure: func() string {
-				if localDaemon == nil {
-					return "normal"
-				}
-				return localDaemon.CurrentHostMemoryPressure()
-			},
+			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {

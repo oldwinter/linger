@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
-	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -862,21 +861,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
 		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
 	}
-	lineageOpID := strings.TrimSpace(spec.TaskID)
-	if lineageOpID == "" {
-		lineageOpID = stableEventID("op", fmt.Sprintf("%s\x00%s\x00%s\x00%d", spec.Provider, spec.ScopeID, spec.OperationKind, time.Now().UTC().UnixNano()))
-	}
-	worktreeCandidate := ""
-	if spec.WorktreeIsolation != nil {
-		worktreeCandidate = spec.WorktreeIsolation.Path
-	}
-	environment = localprocess.InjectLineageEnv(environment, localprocess.LineageTags{
-		DaemonInstance: localprocess.CurrentDaemonInstanceID(),
-		DaemonPID:      os.Getpid(),
-		OperationID:    lineageOpID,
-		AgentID:        spec.AgentID,
-		WorkitemID:     localprocess.ExtractWorkitemID(spec.ScopeID, worktreeCandidate, spec.WorkingDirectory, spec.CLIWorkspaceDirectory),
-	})
+	environment = injectOperationLineageEnv(environment, spec)
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
@@ -1313,25 +1298,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				}
 			}
 		}
-		if result.Status == "failed" && native.DetectV8HeapOOM(result.Error, result.PublicDetail, result.Output) {
-			if hint := native.V8HeapOOMHint(environment); hint != "" {
-				logger.Warn("runtime.operation.v8_heap_oom_hint",
-					"operation_id", spec.TaskID,
-					"provider", spec.Provider,
-					"guard_mode", native.ResolveChildResourceGuardMode(environment),
-				)
-				if !strings.Contains(result.Error, native.EnvChildResourceGuard) {
-					if result.Error == "" {
-						result.Error = hint
-					} else {
-						result.Error = result.Error + " (" + hint + ")"
-					}
-				}
-				if result.PublicDetail != "" && !strings.Contains(result.PublicDetail, native.EnvChildResourceGuard) {
-					result.PublicDetail = result.PublicDetail + " (" + hint + ")"
-				}
-			}
-		}
+		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()
 	return execution, nil

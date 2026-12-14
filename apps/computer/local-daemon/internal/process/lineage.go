@@ -218,7 +218,10 @@ func isManagedWorktreePath(candidate, root string) bool {
 	for _, r := range roots {
 		for _, c := range candidates {
 			rel, err := filepath.Rel(r, c)
-			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if err != nil {
+				continue
+			}
+			if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				continue
 			}
 			if hasWorkitemWtSegment(rel) {
@@ -232,7 +235,8 @@ func isManagedWorktreePath(candidate, root string) bool {
 func uniqueCleanRoots(root string) []string {
 	clean := filepath.Clean(root)
 	out := []string{clean}
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err == nil && resolved != "" {
 		resolvedClean := filepath.Clean(resolved)
 		if resolvedClean != clean {
 			out = append(out, resolvedClean)

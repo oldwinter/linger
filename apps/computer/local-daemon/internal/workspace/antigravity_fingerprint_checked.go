@@ -19,9 +19,11 @@ func AntigravityAccountIdentityFingerprintChecked(environment map[string]string)
 		return "", false
 	}
 	sum := sha256.New()
-	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
+	goos := currentAntigravityGOOS()
+	eligible, baseline := AntigravityKeychainEligibility(goos, environment, sourceDir)
 	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
+		timeout := antigravityKeychainTimeout
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
 		cancel()
 		switch status {

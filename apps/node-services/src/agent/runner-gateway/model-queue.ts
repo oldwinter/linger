@@ -4,7 +4,6 @@ import {
   sameLocalPiModel,
 } from "@linger/service-kit/local-pi-model";
 import {
-  admissionLimit,
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
   isModelCallKind,
@@ -28,14 +27,12 @@ import {
   logModelQueueLimitChanged,
   logModelQueueProbeFailed,
 } from "./model-queue-log.js";
-import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
 import type { ModelQueueHealth } from "../../companion-health.js";
 import {
   buildModelQueueHealthSummary,
   endpointKey,
   isByokModelId,
 } from "./model-queue-health.js";
-import { resolveForegroundQuietMs } from "./standby-policy.js";
 export { isByokModelId };
 import {
   findRuntimeModel,
@@ -45,19 +42,33 @@ import {
 } from "./local-computer-management.js";
 import {
   isForegroundInteractiveWork,
+  isHostUnderPressure,
+  shouldDeferForHostPressure,
   type HostAdmissionGate,
-  type HostLoadSnapshot,
 } from "./host-admission.js";
+import {
+  CONSTRAINED_LOCAL_VRAM_MAX_BYTES,
+  endpointLocality,
+  isWaiterAborted,
+  priorityOf,
+  safeNotifyQueuePosition,
+  sameModelEndpoint,
+  waiterCap,
+  type EndpointLocality,
+  type LocalModelsSnapshot,
+  type ModelWork,
+} from "./model-queue-helpers.js";
+export {
+  CONSTRAINED_LOCAL_VRAM_MAX_BYTES,
+  endpointLocality,
+  sameModelEndpoint,
+  type ModelWork,
+};
 
 export interface ModelEndpoint {
   readonly computerId: string;
   readonly runtimeType: LocalRuntimeType;
   readonly model?: string;
-}
-
-/** Whether two endpoints map to the same model-queue lane. */
-export function sameModelEndpoint(a: ModelEndpoint, b: ModelEndpoint): boolean {
-  return endpointKey(a) === endpointKey(b);
 }
 
 /**
@@ -82,21 +93,6 @@ export function resolveQueueEndpoint(
   };
 }
 
-export interface ModelWork {
-  /** Lowest first; see model-tasks. A raised Run priority re-ranks the wait. */
-  readonly priority: number | RunPriority;
-  /** A call kind, a Run kind or compaction. */
-  readonly kind: string;
-  /** Names the work in the log. */
-  readonly key: string;
-  /** The conversation or chain whose prompt prefix this work can reuse. */
-  readonly affinity?: string;
-  /** Comparable background workload key for BYOK batch throughput probing. */
-  readonly batchKey?: string;
-  /** A chain's steps share this signal, which aborts when the chain ends. */
-  readonly chain?: AbortSignal;
-}
-
 /** How long interactive work waits for a place before the log says who
  * holds the places and why none of them yields. */
 export const INTERACTIVE_STALL_MS = 30_000;
@@ -106,7 +102,6 @@ export const CHAIN_NEXT_STEP_MS = 1_000;
 
 /** Cache protection between interactive turns on constrained local models. */
 export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
-export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
 
 /** A Runtime whose every model is on the signed-in account. */
 const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
@@ -258,86 +253,6 @@ export function endpointConcurrency(
     }
   }
   return API_CONCURRENCY;
-}
-
-interface EndpointLocality {
-  readonly foregroundHoldMs: number;
-  readonly modelIdentity?: string;
-  readonly hasLoadedModel?: boolean;
-}
-
-interface LocalityModel extends Pick<LocalComputerModel, "link" | "isDefault"> {
-  readonly id?: string;
-}
-
-/** Identifies the serving model across catalog refreshes, including unloads
- * and replacements at the same concurrency and GPU memory size. */
-export function endpointLocality(
-  models: readonly LocalityModel[] | undefined,
-  localModels?: LocalModelsSnapshot,
-  targetModel?: string,
-): EndpointLocality {
-  const model = targetModel
-    ? models?.find(
-        (entry) =>
-          entry.id === targetModel || sameLocalPiModel(entry.id, targetModel),
-      )
-    : (models?.find(({ isDefault }) => isDefault) ?? models?.[0]);
-  const modelId = model?.id ?? targetModel;
-  if (
-    !localModels?.available ||
-    model?.link === "subscription" ||
-    isByokModelId(modelId)
-  ) {
-    return { foregroundHoldMs: 0, modelIdentity: modelId };
-  }
-
-  const selected = localModels.models.find((row) =>
-    sameLocalPiModel(row.pi_model, modelId),
-  );
-  if (
-    !selected &&
-    managedPiModelSource(modelId) !== "local" &&
-    !modelId?.startsWith("localmodels-library/")
-  ) {
-    return { foregroundHoldMs: 0, modelIdentity: modelId };
-  }
-
-  // A concrete selector must never inherit a different loaded model's cache.
-  const concreteTarget =
-    targetModel &&
-    normalizeLocalPiModel(targetModel) !== "localmodels/localmodels-agent";
-  const rows =
-    selected?.state === "loaded"
-      ? [selected]
-      : localModels.models
-          .filter((row) => !concreteTarget && row.state === "loaded")
-          .sort((a, b) => a.id.localeCompare(b.id));
-  const constrained = rows.some((row) => {
-    const pool = localModels.pools.find(({ id, kind }) =>
-      row.pool ? id === row.pool : kind === "gpu",
-    );
-    const totalBytes =
-      pool?.total_bytes ||
-      localModels.host?.gpus.find(
-        ({ index }) => !row.pool || row.pool === `gpu:${index}`,
-      )?.total_bytes ||
-      0;
-    return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
-  });
-  return {
-    foregroundHoldMs: resolveForegroundQuietMs(localModels, constrained),
-    hasLoadedModel: rows.length > 0,
-    modelIdentity: JSON.stringify([
-      modelId,
-      ...rows.map((row) => [
-        row.id,
-        row.pi_model,
-        row.pool,
-        row.endpoint?.base_url,
-      ]),
-    ]),
-  };
 }
 
 interface Waiter {
@@ -839,11 +754,11 @@ export class ModelQueue {
       state.occupancy.record(this.now(), state.active);
       this.#drain(state);
       if (
-        this.hostAdmission &&
-        this.hostAdmission.effectiveTier(
+        isHostUnderPressure(
+          this.hostAdmission,
           state.endpoint.computerId,
           this.now(),
-        ) !== "normal"
+        )
       ) {
         this.refreshComputer(state.endpoint.computerId);
       }
@@ -878,11 +793,11 @@ export class ModelQueue {
       );
       this.#drain(state);
       if (
-        this.hostAdmission &&
-        this.hostAdmission.effectiveTier(
+        isHostUnderPressure(
+          this.hostAdmission,
           state.endpoint.computerId,
           this.now(),
-        ) !== "normal"
+        )
       ) {
         this.refreshComputer(state.endpoint.computerId);
       }
@@ -1042,19 +957,6 @@ export class ModelQueue {
       : this.#locality(endpoint).foregroundHoldMs;
   }
 
-  #hostLoad(computerId: string): HostLoadSnapshot {
-    let active = 0;
-    let suspended = 0;
-    let activeInteractive = 0;
-    for (const state of this.#endpoints.values()) {
-      if (state.endpoint.computerId !== computerId) continue;
-      active += state.active;
-      suspended += state.suspended;
-      activeInteractive += state.activeInteractiveLeases.size;
-    }
-    return { active, suspended, activeInteractive };
-  }
-
   /** All admission paths walk the same sorted queue. A protected place or a
    * soft cap can block one waiter without blocking the waiter behind it. */
   #next(
@@ -1077,34 +979,16 @@ export class ModelQueue {
       if (isWaiterAborted(waiter)) continue;
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
-      if (this.hostAdmission) {
-        const load = this.#hostLoad(state.endpoint.computerId);
-        const decision = this.hostAdmission.canAdmit(
-          state.endpoint.computerId,
-          {
-            kind: waiter.kind,
-            priority: waiter.priority(),
-            isResume: waiter.resumeLeaseId !== undefined,
-          },
-          load,
+      if (
+        shouldDeferForHostPressure(
+          this.hostAdmission,
+          this.#endpoints.values(),
+          state.endpoint,
+          waiter,
           now,
-        );
-        if (!decision.allowed) {
-          if (!waiter.loggedHostPressure) {
-            waiter.loggedHostPressure = true;
-            logAgentEvent("info", "model_queue.host_memory_pressure_queued", {
-              computer_id: state.endpoint.computerId,
-              runtime_type: state.endpoint.runtimeType,
-              kind: waiter.kind,
-              wait_reason: decision.reason,
-              pressure_tier: decision.tier,
-              host_active: load.active,
-              host_suspended: load.suspended,
-              host_active_interactive: load.activeInteractive,
-            });
-          }
-          continue;
-        }
+        )
+      ) {
+        continue;
       }
       const place = state.places.select(
         waiter,
@@ -1339,9 +1223,7 @@ export class ModelQueue {
 
   #prepareProbe(state: EndpointState, limit: AdaptiveLimit, now: number): void {
     if (
-      this.hostAdmission &&
-      this.hostAdmission.effectiveTier(state.endpoint.computerId, now) !==
-        "normal"
+      isHostUnderPressure(this.hostAdmission, state.endpoint.computerId, now)
     ) {
       if (state.batchCohort) this.#abortBatchCohort(state, limit);
       if (limit.probing !== undefined) this.#abortProbe(state, limit);
@@ -1631,36 +1513,4 @@ export class ModelQueue {
       this.#endpoints.delete(state.key);
     }
   }
-}
-
-/** Whether a waiter is no longer asking for a place. A chain's step waits on
- * its own signal, which aborts a moment after the chain's signal does, so a
- * step of an ended chain counts as gone at once. */
-function safeNotifyQueuePosition(waiter: Waiter, ahead: number): void {
-  if (!waiter.onQueuePosition || ahead === waiter.lastQueueAhead) return;
-  waiter.lastQueueAhead = ahead;
-  try {
-    waiter.onQueuePosition(ahead);
-  } catch {
-    // Queue position observers are advisory and must never break admission.
-  }
-}
-
-function isWaiterAborted(waiter: Waiter): boolean {
-  return Boolean(waiter.signal?.aborted || waiter.chain?.aborted);
-}
-
-function waiterCap(limit: AdaptiveLimit, waiter: Waiter): number {
-  return admissionLimit(
-    limit.value,
-    waiter.priority(),
-    waiter.kind,
-    limit.range.pinned,
-  );
-}
-
-function priorityOf(work: ModelWork): number {
-  return work.priority instanceof RunPriority
-    ? work.priority.value
-    : work.priority;
 }

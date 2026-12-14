@@ -20,7 +20,8 @@ func sampleHostMemoryFastPlatform() HostMemorySnapshot {
 	var snap HostMemorySnapshot
 	var mem memoryStatusEx
 	mem.Length = uint32(unsafe.Sizeof(mem))
-	if r1, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&mem))); r1 != 0 && mem.TotalPhys > 0 { //nolint:gosec // Win32 GlobalMemoryStatusEx fills a fixed-size MEMORYSTATUSEX struct
+	r1, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&mem))) //nolint:gosec // Win32 GlobalMemoryStatusEx fills a fixed-size MEMORYSTATUSEX struct
+	if r1 != 0 && mem.TotalPhys > 0 {
 		if mem.TotalPhys <= math.MaxInt64 {
 			snap.RAMTotalBytes = int64(mem.TotalPhys)
 			snap.HasRAMTotal = true

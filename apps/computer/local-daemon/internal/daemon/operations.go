@@ -14,10 +14,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
-	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
@@ -73,21 +71,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		reason = active.reason
 		d.activeMu.Unlock()
 	}
-	if command.OperationID != "" && !native.HasLiveResidentWithLineageOpID(command.OperationID) {
-		worktreePath := spec.WorkingDirectory
-		if spec.WorktreeIsolation != nil && spec.WorktreeIsolation.Path != "" {
-			worktreePath = spec.WorktreeIsolation.Path
-		}
-		if report := localprocess.ReapOperationLineage(command.OperationID, worktreePath); report.Matched > 0 {
-			slog.Info("runner.operation.lineage_reaped",
-				"operation_id", command.OperationID,
-				"matched", report.Matched,
-				"signaled", report.Signaled,
-				"killed", report.Killed,
-				"remaining", report.Remaining,
-			)
-		}
-	}
+	reapFinishedOperationLineage(command.OperationID, spec)
 	yieldRequested := reason == schedulerYield
 	if yieldRequested {
 		// A natural completion can race the scheduler's cancel. Only an

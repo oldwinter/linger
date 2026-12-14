@@ -1,4 +1,5 @@
 import { INTERACTIVE_PRIORITY } from "../../model-tasks.js";
+import { logAgentEvent } from "../observability/agent-log.js";
 
 export type HostMemoryPressureTier = "normal" | "warning" | "critical";
 
@@ -355,4 +356,125 @@ export class HostAdmissionController implements HostAdmissionGate {
       tier: "critical",
     };
   }
+}
+
+export interface HeartbeatMemoryFields {
+  readonly host_memory_pressure?: HostMemoryPressureTier;
+  readonly host_swap_used_bytes?: number;
+  readonly host_ram_total_bytes?: number;
+  readonly host_ram_available_bytes?: number;
+}
+
+export function observeHostHeartbeat(
+  owners: {
+    hostAdmission(): HostAdmissionController;
+    queue(): { refreshComputer(computerId: string): void };
+  },
+  computerId: string,
+  envelope: HeartbeatMemoryFields,
+): void {
+  if (
+    envelope.host_memory_pressure === undefined &&
+    envelope.host_swap_used_bytes === undefined &&
+    envelope.host_ram_total_bytes === undefined &&
+    envelope.host_ram_available_bytes === undefined
+  ) {
+    return;
+  }
+  const transition = owners.hostAdmission().observeHeartbeat(computerId, {
+    ...(envelope.host_memory_pressure !== undefined
+      ? { pressure: envelope.host_memory_pressure }
+      : {}),
+    ...(envelope.host_swap_used_bytes !== undefined
+      ? { swapUsedBytes: envelope.host_swap_used_bytes }
+      : {}),
+    ...(envelope.host_ram_total_bytes !== undefined
+      ? { ramTotalBytes: envelope.host_ram_total_bytes }
+      : {}),
+    ...(envelope.host_ram_available_bytes !== undefined
+      ? { ramAvailableBytes: envelope.host_ram_available_bytes }
+      : {}),
+  });
+  if (transition.previousTier !== transition.tier) {
+    logAgentEvent("info", "runner.host_memory_pressure.changed", {
+      computer_id: computerId,
+      previous_tier: transition.previousTier,
+      tier: transition.tier,
+      swap_used_bytes: envelope.host_swap_used_bytes,
+      ram_total_bytes: envelope.host_ram_total_bytes,
+      ram_available_bytes: envelope.host_ram_available_bytes,
+    });
+  }
+  if (transition.relaxed) {
+    owners.queue().refreshComputer(computerId);
+  }
+}
+
+export interface HostEndpointLoadEntry {
+  readonly endpoint: {
+    readonly computerId: string;
+    readonly runtimeType: string;
+  };
+  readonly active: number;
+  readonly suspended: number;
+  readonly activeInteractiveLeases: ReadonlySet<symbol>;
+}
+
+export interface HostPressureWaiterView {
+  readonly kind: string;
+  readonly priority: () => number;
+  readonly resumeLeaseId?: symbol;
+  loggedHostPressure?: boolean;
+}
+
+export function isHostUnderPressure(
+  gate: HostAdmissionGate | undefined,
+  computerId: string,
+  now: number,
+): boolean {
+  return gate !== undefined && gate.effectiveTier(computerId, now) !== "normal";
+}
+
+export function shouldDeferForHostPressure(
+  gate: HostAdmissionGate | undefined,
+  endpoints: Iterable<HostEndpointLoadEntry>,
+  endpoint: { readonly computerId: string; readonly runtimeType: string },
+  waiter: HostPressureWaiterView,
+  now: number,
+): boolean {
+  if (!gate) return false;
+  let active = 0;
+  let suspended = 0;
+  let activeInteractive = 0;
+  for (const state of endpoints) {
+    if (state.endpoint.computerId !== endpoint.computerId) continue;
+    active += state.active;
+    suspended += state.suspended;
+    activeInteractive += state.activeInteractiveLeases.size;
+  }
+  const decision = gate.canAdmit(
+    endpoint.computerId,
+    {
+      kind: waiter.kind,
+      priority: waiter.priority(),
+      isResume: waiter.resumeLeaseId !== undefined,
+    },
+    { active, suspended, activeInteractive },
+    now,
+  );
+  if (decision.allowed) return false;
+  if (!waiter.loggedHostPressure) {
+    waiter.loggedHostPressure = true;
+    logAgentEvent("info", "model_queue.host_memory_pressure_queued", {
+      computer_id: endpoint.computerId,
+      runtime_type: endpoint.runtimeType,
+      kind: waiter.kind,
+      wait_reason: decision.reason,
+      pressure_tier: decision.tier,
+      host_active: active,
+      host_suspended: suspended,
+      host_active_interactive: activeInteractive,
+    });
+  }
+  return true;
 }

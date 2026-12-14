@@ -22,7 +22,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -1162,62 +1161,6 @@ const serviceFeatureRunnerDraining = "runner_draining"
 // serviceFeatureHostMemoryPressure in runner.welcome's service_features says
 // the Agent Service accepts optional host memory pressure fields on runner.heartbeat.
 const serviceFeatureHostMemoryPressure = "host_memory_pressure"
-
-const (
-	hostSwapWarningBytes  int64 = 4 << 30
-	hostSwapCriticalBytes int64 = 8 << 30
-)
-
-// CurrentHostMemoryPressure returns the latest sampled host memory pressure
-// level ("normal", "warning", or "critical"), defaulting to "normal".
-func (d *Daemon) CurrentHostMemoryPressure() string {
-	if d == nil {
-		return "normal"
-	}
-	if v, ok := d.lastHostMemoryPressure.Load().(string); ok && v != "" {
-		return v
-	}
-	return "normal"
-}
-
-func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal, ramAvail *uint64, effectivePressure string) {
-	sampler := d.sampleHostMemory
-	if sampler == nil {
-		sampler = telemetry.SampleHostMemoryFast
-	}
-	snap := sampler()
-	effectivePressure = "normal"
-	if snap.HasPressure && (snap.Pressure == "normal" || snap.Pressure == "warning" || snap.Pressure == "critical") {
-		pressure = snap.Pressure
-		effectivePressure = snap.Pressure
-	}
-	if snap.HasSwap && snap.SwapUsedBytes >= 0 {
-		v := uint64(snap.SwapUsedBytes)
-		swapUsed = &v
-		if snap.SwapUsedBytes >= hostSwapCriticalBytes {
-			effectivePressure = "critical"
-		} else if snap.SwapUsedBytes >= hostSwapWarningBytes && effectivePressure == "normal" {
-			effectivePressure = "warning"
-		}
-	}
-	if snap.HasRAMTotal && snap.RAMTotalBytes >= 0 {
-		v := uint64(snap.RAMTotalBytes)
-		ramTotal = &v
-	}
-	if snap.HasRAMAvailable && snap.RAMAvailableBytes >= 0 {
-		v := uint64(snap.RAMAvailableBytes)
-		ramAvail = &v
-		if snap.HasRAMTotal && snap.RAMTotalBytes > 0 {
-			availPct := float64(snap.RAMAvailableBytes) / float64(snap.RAMTotalBytes) * 100
-			if availPct < 8 {
-				effectivePressure = "critical"
-			} else if availPct < 15 && effectivePressure == "normal" {
-				effectivePressure = "warning"
-			}
-		}
-	}
-	return pressure, swapUsed, ramTotal, ramAvail, effectivePressure
-}
 
 func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, intervalMs int64) {
 	if intervalMs < 1000 {

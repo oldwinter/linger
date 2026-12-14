@@ -89,6 +89,7 @@ import { isGoogleDirectOutcome } from "./runner-google-direct.js";
 import { isRoutinePrecheckOutcome } from "./runner-routine-precheck.js";
 import { isLookAroundProbeOutcome } from "./runner-look-around-probe.js";
 import { buildWelcomeServiceFeatures } from "./runner-service-features.js";
+import { observeHostHeartbeat } from "./host-admission.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -723,44 +724,7 @@ export class RunnerConnections {
         connection.draining = envelope.draining;
         this.owners.operations().wakeCapacityWaiters();
       }
-      if (
-        envelope.host_memory_pressure !== undefined ||
-        envelope.host_swap_used_bytes !== undefined ||
-        envelope.host_ram_total_bytes !== undefined ||
-        envelope.host_ram_available_bytes !== undefined
-      ) {
-        const transition = this.owners.hostAdmission().observeHeartbeat(
-          connection.runnerId,
-          {
-            ...(envelope.host_memory_pressure !== undefined
-              ? { pressure: envelope.host_memory_pressure }
-              : {}),
-            ...(envelope.host_swap_used_bytes !== undefined
-              ? { swapUsedBytes: envelope.host_swap_used_bytes }
-              : {}),
-            ...(envelope.host_ram_total_bytes !== undefined
-              ? { ramTotalBytes: envelope.host_ram_total_bytes }
-              : {}),
-            ...(envelope.host_ram_available_bytes !== undefined
-              ? { ramAvailableBytes: envelope.host_ram_available_bytes }
-              : {}),
-          },
-          this.context.now(),
-        );
-        if (transition.previousTier !== transition.tier) {
-          logAgentEvent("info", "runner.host_memory_pressure.changed", {
-            computer_id: connection.runnerId,
-            previous_tier: transition.previousTier,
-            tier: transition.tier,
-            swap_used_bytes: envelope.host_swap_used_bytes,
-            ram_total_bytes: envelope.host_ram_total_bytes,
-            ram_available_bytes: envelope.host_ram_available_bytes,
-          });
-        }
-        if (transition.relaxed) {
-          this.owners.queue().refreshComputer(connection.runnerId);
-        }
-      }
+      observeHostHeartbeat(this.owners, connection.runnerId, envelope);
       if (connection.operationReconciled) {
         const now = Date.now();
         try {

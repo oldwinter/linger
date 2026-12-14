@@ -142,7 +142,10 @@ func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 		}
 		return false
 	}
-	if kp == nil || int(kp.Proc.P_pid) != pid || kp.Proc.P_stat == darwinProcZombie {
+	if kp == nil || int(kp.Proc.P_pid) != pid {
+		return false
+	}
+	if kp.Proc.P_stat == darwinProcZombie {
 		return false
 	}
 	token, ok := formatDarwinStartToken(kp.Proc.P_starttime)
