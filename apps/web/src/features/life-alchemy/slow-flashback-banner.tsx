@@ -1,5 +1,6 @@
 import { Link } from "react-router";
 
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { lifeAlchemyMessages as m } from "./life-alchemy.messages";
@@ -44,10 +45,15 @@ export function SlowFlashbackBanner({
   onSkip: () => void;
 }) {
   const { t } = useTranslation();
-  const canOpenDay =
-    flashback.source_kind === "daily_report" ||
-    flashback.source_kind === "weekly_report";
-  const dayUrl = `/t/${encodeURIComponent(tenantId)}/library/wiki/graph?day=${encodeURIComponent(flashback.source_date)}`;
+  const personalKnowledgeEnabled = useCoreModuleEnabled("personal-knowledge");
+  const isWeeklyReport = flashback.source_kind === "weekly_report";
+  const isDailyReport = flashback.source_kind === "daily_report";
+  const canOpenSource =
+    personalKnowledgeEnabled &&
+    Boolean(flashback.source_date) &&
+    (isDailyReport || isWeeklyReport);
+  const queryParam = isWeeklyReport ? "week" : "day";
+  const sourceUrl = `/t/${encodeURIComponent(tenantId)}/library/wiki/graph?${queryParam}=${encodeURIComponent(flashback.source_date)}`;
 
   return (
     <section
@@ -108,10 +114,10 @@ export function SlowFlashbackBanner({
         >
           {t(m.flashbackSkip)}
         </button>
-        {canOpenDay ? (
+        {canOpenSource ? (
           <Link
             className="life-alchemy-btn life-alchemy-btn--ghost ml-auto"
-            to={dayUrl}
+            to={sourceUrl}
           >
             {t(m.flashbackOpenSource)}
           </Link>

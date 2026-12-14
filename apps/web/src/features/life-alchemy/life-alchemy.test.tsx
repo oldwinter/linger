@@ -6,9 +6,10 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider } from "react-router";
+import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CoreModulesProvider } from "@/features/core-modules";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -16,7 +17,12 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LifeAlchemyPage } from "./life-alchemy-page";
 import { lifeAlchemyMessages as m } from "./life-alchemy.messages";
-import type { LifeAlchemyOverview, LifeTicket } from "./queries";
+import type {
+  LifeAlchemyOverview,
+  LifeSlowFlashback,
+  LifeTicket,
+} from "./queries";
+import { SlowFlashbackBanner } from "./slow-flashback-banner";
 
 const TENANT_ID = "ten_alpha";
 
@@ -768,5 +774,126 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(screen.getByText("Survived null stats")).toBeVisible();
     expect(screen.getByText("Earlier")).toBeVisible();
     expect(screen.queryByText(/\{days\}/)).toBeNull();
+  });
+
+  it("links weekly_report flashbacks to ?week=, daily_report to ?day=, and hides the link when personal-knowledge is disabled (#1201)", () => {
+    const baseFlashback: LifeSlowFlashback = {
+      days_ago: 28,
+      distance_kind: "one_month",
+      excerpt: "Weekly synthesis recap from November.",
+      redacted: true,
+      redaction_count: 0,
+      source_date: "2026-11-16",
+      source_kind: "weekly_report",
+      source_ref: "memory:weekly_report:2026-11-16",
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <CoreModulesProvider>
+          <SlowFlashbackBanner
+            flashback={baseFlashback}
+            isPending={false}
+            onSaveToPocket={vi.fn()}
+            onSkip={vi.fn()}
+            tenantId={TENANT_ID}
+          />
+        </CoreModulesProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("link", { name: "Open day" })).toHaveAttribute(
+      "href",
+      `/t/${TENANT_ID}/library/wiki/graph?week=2026-11-16`,
+    );
+
+    rerender(
+      <MemoryRouter>
+        <CoreModulesProvider>
+          <SlowFlashbackBanner
+            flashback={{
+              ...baseFlashback,
+              source_kind: "daily_report",
+              source_ref: "memory:daily_report:2026-11-16",
+            }}
+            isPending={false}
+            onSaveToPocket={vi.fn()}
+            onSkip={vi.fn()}
+            tenantId={TENANT_ID}
+          />
+        </CoreModulesProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("link", { name: "Open day" })).toHaveAttribute(
+      "href",
+      `/t/${TENANT_ID}/library/wiki/graph?day=2026-11-16`,
+    );
+
+    rerender(
+      <MemoryRouter>
+        <CoreModulesProvider
+          initialOverride={{ disabledIds: ["personal-knowledge"] }}
+        >
+          <SlowFlashbackBanner
+            flashback={baseFlashback}
+            isPending={false}
+            onSaveToPocket={vi.fn()}
+            onSkip={vi.fn()}
+            tenantId={TENANT_ID}
+          />
+        </CoreModulesProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.queryByRole("link", { name: "Open day" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter>
+        <CoreModulesProvider
+          initialOverride={{ disabledIds: ["personal-knowledge"] }}
+        >
+          <SlowFlashbackBanner
+            flashback={{
+              ...baseFlashback,
+              source_kind: "daily_report",
+              source_ref: "memory:daily_report:2026-11-16",
+            }}
+            isPending={false}
+            onSaveToPocket={vi.fn()}
+            onSkip={vi.fn()}
+            tenantId={TENANT_ID}
+          />
+        </CoreModulesProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.queryByRole("link", { name: "Open day" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter>
+        <CoreModulesProvider>
+          <SlowFlashbackBanner
+            flashback={{
+              ...baseFlashback,
+              source_kind: "pocket_note",
+              source_ref: "pocket_note:2026-11-16",
+            }}
+            isPending={false}
+            onSaveToPocket={vi.fn()}
+            onSkip={vi.fn()}
+            tenantId={TENANT_ID}
+          />
+        </CoreModulesProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.queryByRole("link", { name: "Open day" }),
+    ).not.toBeInTheDocument();
   });
 });
