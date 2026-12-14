@@ -31,6 +31,11 @@ import {
   checkWebProxyOpenApiPrefixParity,
 } from "./wave2-automation-privacy-ratchet.mjs";
 import {
+  checkAutomationRunSecretRedactionCompleteness,
+  checkDaemonLineageReaperSafetyInvariants,
+  checkEnterpriseRegexCrossStackParity,
+} from "./wave2-parity-redaction-ratchet.mjs";
+import {
   checkChromeExtensionCdpTakeoverBoundary,
   checkDesktopWorkspacePathAndTunFakeIpBoundary,
   checkPrivacyAirlockStrictJsonBoundary,
@@ -941,6 +946,9 @@ export function runAllAntiRegressionRatchets(
     checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
     checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot, baseline),
     checkWebProxyOpenApiPrefixParity(repoRoot, baseline),
+    checkEnterpriseRegexCrossStackParity(repoRoot, baseline),
+    checkAutomationRunSecretRedactionCompleteness(repoRoot, baseline),
+    checkDaemonLineageReaperSafetyInvariants(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
