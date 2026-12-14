@@ -44,6 +44,10 @@ import {
   checkEnterpriseRegexCrossStackParity,
 } from "./wave2-parity-redaction-ratchet.mjs";
 import {
+  checkMobilePushIntentAndCoreBridgePathBoundary,
+  checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary,
+} from "./wave2-push-watermark-recovery-ratchet.mjs";
+import {
   checkChromeExtensionCdpTakeoverBoundary,
   checkDesktopWorkspacePathAndTunFakeIpBoundary,
   checkPrivacyAirlockStrictJsonBoundary,
@@ -961,6 +965,8 @@ export function runAllAntiRegressionRatchets(
     checkTeamHubCrossHumanAuthAndEnterpriseRbac(repoRoot, baseline),
     checkAgentPersonalArtifactOwnerAndRoomIsolation(repoRoot),
     checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(repoRoot),
+    checkMobilePushIntentAndCoreBridgePathBoundary(repoRoot, baseline),
+    checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
