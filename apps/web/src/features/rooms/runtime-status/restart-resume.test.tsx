@@ -499,4 +499,32 @@ describe("AgentTerminalRunNotices and RestartResumeButton", () => {
     expect(container).toHaveTextContent(zhCN.restartResume.noticeCapExhausted);
     queryClient.clear();
   });
+
+  it("sanitizes non-numeric recovery_max_attempts and invalid attempt counts without leaking NaN (#1242)", () => {
+    const { rerender } = render(
+      <RestartResumePill
+        run={makeRunStatus({
+          recovery_attempt_number: 3,
+          recovery_max_attempts: "not_a_number" as unknown as number,
+          recovery_origin: "auto_restart",
+        })}
+      />,
+    );
+    const pill = screen.getByTestId("restart-resume-pill");
+    expect(pill).toHaveTextContent("Restarted \u00b7 Auto-resumed (3/3)");
+    expect(pill.textContent).not.toContain("NaN");
+
+    rerender(
+      <RestartResumePill
+        run={makeRunStatus({
+          recovery_attempt_number: "bad" as unknown as number,
+          recovery_max_attempts: -1,
+          recovery_origin: "auto_restart",
+        })}
+      />,
+    );
+    expect(screen.getByTestId("restart-resume-pill")).toHaveTextContent(
+      "Restarted \u00b7 Auto-resumed",
+    );
+  });
 });

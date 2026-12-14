@@ -72,12 +72,20 @@ export function MyRulesPage() {
       queryClient.setQueryData(myRulesQueryKey(tenantId), book),
   });
 
+  const commandInFlightRef = useRef(false);
+
   async function executeCommand(input: MyRulesCommand): Promise<boolean> {
+    if (commandInFlightRef.current || command.isPending) {
+      return false;
+    }
+    commandInFlightRef.current = true;
     try {
       await command.mutateAsync(input);
       return true;
     } catch {
       return false;
+    } finally {
+      commandInFlightRef.current = false;
     }
   }
 
@@ -306,6 +314,7 @@ function RuleRow({
   const t = useT();
   const [draft, setDraft] = useState<string | null>(null);
   const savingRef = useRef(false);
+  const deletingRef = useRef(false);
   const shadow = rule.status === "shadow";
   const save = async () => {
     if (busy || savingRef.current) return;
@@ -325,7 +334,12 @@ function RuleRow({
   };
   // The page reports a failed command, so the confirmation closes either way.
   const confirmDelete = () => {
-    void onCommand({ kind: "delete", ruleId: rule.id }).finally(onDisarm);
+    if (busy || deletingRef.current) return;
+    deletingRef.current = true;
+    void onCommand({ kind: "delete", ruleId: rule.id }).finally(() => {
+      deletingRef.current = false;
+      onDisarm();
+    });
   };
 
   return (

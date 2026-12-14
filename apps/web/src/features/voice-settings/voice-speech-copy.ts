@@ -90,12 +90,16 @@ export function speechUnavailableMessage(
 }
 
 export function formatSpeechSize(bytes: number, t: Translate): string {
-  const kb = Math.max(1, Math.round(bytes / 1024));
+  const safeBytes =
+    typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0
+      ? bytes
+      : 0;
+  const kb = Math.max(1, Math.round(safeBytes / 1024));
   // On a slow link the first megabyte and the speed stay below 1 MB.
   if (kb < 1024) {
     return t(m.sizeKb, { kb });
   }
-  const mb = bytes / (1024 * 1024);
+  const mb = safeBytes / (1024 * 1024);
   const roundedMb = Math.round(mb);
   if (roundedMb < 1024) {
     return t(m.sizeMb, { mb: roundedMb });

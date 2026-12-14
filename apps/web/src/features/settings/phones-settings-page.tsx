@@ -5,7 +5,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -284,16 +284,25 @@ function ApprovePhoneButton({ phone }: { phone: PairedPhone }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const approvingRef = useRef(false);
   const approve = useMutation({
     mutationFn: () => approvePairedPhone(client, phone.id),
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() }),
+    onSettled: () => {
+      approvingRef.current = false;
+      return queryClient.invalidateQueries({
+        queryKey: pairedPhonesQueryKey(),
+      });
+    },
   });
   return (
     <Button
       data-voice-risk="confirm"
       disabled={approve.isPending}
-      onClick={() => approve.mutate()}
+      onClick={() => {
+        if (approvingRef.current || approve.isPending) return;
+        approvingRef.current = true;
+        approve.mutate();
+      }}
       size="compact"
       tone="primary"
     >
@@ -312,8 +321,12 @@ function RemovePhoneDialog({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const removingRef = useRef(false);
   const remove = useMutation({
     mutationFn: () => removePairedPhone(client, phone.id),
+    onSettled: () => {
+      removingRef.current = false;
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
       onClose();
@@ -330,7 +343,11 @@ function RemovePhoneDialog({
           <Button
             data-voice-risk="never"
             loading={remove.isPending}
-            onClick={() => remove.mutate()}
+            onClick={() => {
+              if (removingRef.current || remove.isPending) return;
+              removingRef.current = true;
+              remove.mutate();
+            }}
             tone="danger"
           >
             {t(commonMessages.remove)}
@@ -338,7 +355,7 @@ function RemovePhoneDialog({
         </>
       }
       onClose={() => {
-        if (!remove.isPending) onClose();
+        if (!remove.isPending && !removingRef.current) onClose();
       }}
       size="sm"
       title={t(m.removeTitle, { name: phone.name })}

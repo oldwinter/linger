@@ -97,10 +97,25 @@ describe("Vite config", () => {
         ws: true,
         xfwd: true,
       },
+      "/channels/v1": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
+        xfwd: true,
+      },
+      "/hooks/v1": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
+        xfwd: true,
+      },
       "/install/": { changeOrigin: true, target: "http://127.0.0.1:4319" },
       "/v1/context-content": {
         changeOrigin: true,
         target: "http://127.0.0.1:4319",
+        xfwd: true,
+      },
+      "/v1/enterprise": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
         xfwd: true,
       },
       "/v1/local-mcp-relay": {
@@ -108,10 +123,20 @@ describe("Vite config", () => {
         target: "http://127.0.0.1:4319",
         xfwd: true,
       },
+      "/v1/rooms": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
+        xfwd: true,
+      },
       "/v1/runner-gateway": {
         changeOrigin: true,
         target: "http://127.0.0.1:4319",
         ws: true,
+        xfwd: true,
+      },
+      "/v1/tenants": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
         xfwd: true,
       },
       "/document-collaboration": {

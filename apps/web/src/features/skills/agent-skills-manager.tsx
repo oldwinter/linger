@@ -8,7 +8,7 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -174,6 +174,11 @@ export function AgentSkillsManager({
     [explicitIds, latestManifestBySkillId],
   );
 
+  const mutationInFlightRef = useRef(false);
+  const releaseMutationLock = () => {
+    mutationInFlightRef.current = false;
+  };
+
   const toggleMutation = useMutation({
     mutationFn: async (skillId: string) => {
       const current = bindingsQuery.data;
@@ -197,6 +202,7 @@ export function AgentSkillsManager({
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: releaseMutationLock,
   });
 
   const bindFromLibraryMutation = useMutation({
@@ -225,6 +231,7 @@ export function AgentSkillsManager({
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: releaseMutationLock,
   });
 
   const unbindMutation = useMutation({
@@ -248,6 +255,7 @@ export function AgentSkillsManager({
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: releaseMutationLock,
   });
 
   const saveConfigMutation = useMutation({
@@ -281,6 +289,7 @@ export function AgentSkillsManager({
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: releaseMutationLock,
   });
 
   const isBusy =
@@ -288,6 +297,12 @@ export function AgentSkillsManager({
     bindFromLibraryMutation.isPending ||
     unbindMutation.isPending ||
     saveConfigMutation.isPending;
+
+  function acquireMutationLock(): boolean {
+    if (isBusy || mutationInFlightRef.current) return false;
+    mutationInFlightRef.current = true;
+    return true;
+  }
 
   const placement = agent?.runtime?.placement;
   const localPlacement =
@@ -411,7 +426,10 @@ export function AgentSkillsManager({
                   </div>
                   <Button
                     disabled={isBusy}
-                    onClick={() => bindFromLibraryMutation.mutate(manifest)}
+                    onClick={() => {
+                      if (!acquireMutationLock()) return;
+                      bindFromLibraryMutation.mutate(manifest);
+                    }}
                     size="compact"
                     tone="secondary"
                     type="button"
@@ -534,7 +552,10 @@ export function AgentSkillsManager({
                         <>
                           <Button
                             disabled={isBusy}
-                            onClick={() => toggleMutation.mutate(skillId)}
+                            onClick={() => {
+                              if (!acquireMutationLock()) return;
+                              toggleMutation.mutate(skillId);
+                            }}
                             size="compact"
                             tone="secondary"
                             type="button"
@@ -549,7 +570,10 @@ export function AgentSkillsManager({
                             aria-label={`${t(m.unbindAction)} ${skillName}`}
                             data-voice-risk="never"
                             disabled={isBusy}
-                            onClick={() => unbindMutation.mutate(skillId)}
+                            onClick={() => {
+                              if (!acquireMutationLock()) return;
+                              unbindMutation.mutate(skillId);
+                            }}
                             size="compactIcon"
                             tone="ghost"
                             type="button"
@@ -590,8 +614,9 @@ export function AgentSkillsManager({
                           {t(m.cancelEdit)}
                         </Button>
                         <Button
-                          disabled={saveConfigMutation.isPending}
+                          disabled={isBusy}
                           onClick={() => {
+                            if (isBusy || mutationInFlightRef.current) return;
                             try {
                               const parsed: unknown = JSON.parse(configDraft);
                               if (
@@ -603,6 +628,7 @@ export function AgentSkillsManager({
                                 return;
                               }
                               setConfigError(null);
+                              if (!acquireMutationLock()) return;
                               saveConfigMutation.mutate({
                                 config: parsed as Record<string, unknown>,
                                 skillId,

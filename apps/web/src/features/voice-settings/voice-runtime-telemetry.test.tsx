@@ -8,6 +8,9 @@ import type {
   TeamHubLocalTtsView,
 } from "@/features/teamhub/teamhub-types";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import {
   SpeechModelSpecStrip,
   TtsModelSpecStrip,
@@ -16,7 +19,10 @@ import {
 } from "./voice-runtime-telemetry";
 import { VoiceTtsModelRow } from "./voice-tts-model-row";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 describe("Voice runtime telemetry and audio spec visuals", () => {
   it("renders accelerator badge, VRAM/RAM usage, active sessions, and CountdownRing for TTL and pinned modes", () => {
@@ -107,7 +113,7 @@ describe("Voice runtime telemetry and audio spec visuals", () => {
     expect(screen.getByText("~1.5 GB VRAM")).toBeVisible();
     expect(screen.getByText("~512 MB RAM")).toBeVisible();
     expect(screen.getByText("GPU accelerated")).toBeVisible();
-    expect(screen.getByText("high-multilingual")).toBeVisible();
+    expect(screen.getByText("High-accuracy multilingual")).toBeVisible();
     expect(screen.getByText("MIT")).toBeVisible();
 
     cleanup();
@@ -220,5 +226,66 @@ describe("Voice runtime telemetry and audio spec visuals", () => {
     expect(screen.getByText("24 kHz")).toBeVisible();
     expect(screen.getByText("Streaming")).toBeVisible();
     expect(screen.getByText("12 voices")).toBeVisible();
+  });
+
+  it("localizes speech quality_rating enums in zh-CN and en without leaking raw English tokens (#1310)", async () => {
+    const baseModel: TeamHubLocalSpeechModel = {
+      active: true,
+      disk_size_bytes: 143 * 1024 * 1024,
+      engine: "sherpa-onnx",
+      gpu_supported: false,
+      id: "stt-quality-test",
+      language_count: 2,
+      languages: ["zh", "en"],
+      license: "Apache-2.0",
+      license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+      name: "Test STT",
+      quality_rating: "accurate" as TeamHubLocalSpeechModel["quality_rating"],
+      ram_estimate_bytes: 0,
+      state: "loaded",
+      vram_estimate_bytes: 0,
+    };
+
+    await setLanguage("zh-CN");
+    const { container, rerender } = render(
+      <SpeechModelSpecStrip model={baseModel} />,
+    );
+    expect(container).toHaveTextContent(zhCN.voiceSettings.specCpuOnly);
+    expect(container).toHaveTextContent(zhCN.voiceSettings.specQualityAccurate);
+    expect(container.textContent).not.toMatch(/\baccurate\b/i);
+
+    rerender(
+      <SpeechModelSpecStrip
+        model={{
+          ...baseModel,
+          quality_rating:
+            "compact" as TeamHubLocalSpeechModel["quality_rating"],
+        }}
+      />,
+    );
+    expect(container).toHaveTextContent(zhCN.voiceSettings.specQualityCompact);
+    expect(container.textContent).not.toMatch(/\bcompact\b/i);
+
+    rerender(
+      <SpeechModelSpecStrip
+        model={{
+          ...baseModel,
+          quality_rating: "fast-cjk",
+        }}
+      />,
+    );
+    expect(container).toHaveTextContent(zhCN.voiceSettings.specQualityFastCjk);
+    expect(container.textContent).not.toContain("fast-cjk");
+
+    rerender(
+      <SpeechModelSpecStrip
+        model={{
+          ...baseModel,
+          quality_rating:
+            "future-unknown-tier" as TeamHubLocalSpeechModel["quality_rating"],
+        }}
+      />,
+    );
+    expect(container.textContent).not.toContain("future-unknown-tier");
   });
 });

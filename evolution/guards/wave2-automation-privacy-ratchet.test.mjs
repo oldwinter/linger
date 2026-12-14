@@ -41,9 +41,11 @@ describe("evolution/guards Wave 2 Airlock & Automation live repository ratchets"
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
-  test("Guard 27: web-proxy-openapi-prefix-parity passes within frozen #1293 / #1315 legacy baseline", () => {
+  test("Guard 27: web-proxy-openapi-prefix-parity passes with zero legacy gaps (#1293, #1315)", () => {
     const res = checkWebProxyOpenApiPrefixParity(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.deepEqual(res.measured.missingGaps, []);
+    assert.deepEqual(res.ratchetDownCandidates, []);
     assert.ok(res.measured.requiredPrefixes.includes("/v0"));
     assert.ok(res.measured.requiredPrefixes.includes("/api/v1"));
     assert.ok(res.measured.requiredPrefixes.includes("/hooks/v1"));

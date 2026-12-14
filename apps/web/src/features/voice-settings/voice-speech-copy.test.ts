@@ -390,4 +390,84 @@ describe("voiceModelSummary", () => {
         .replace("{second}", zhCN.voiceSettings.languageZh)} · 132 MB`,
     );
   });
+
+  it("handles omitted or null language_count without leaking raw {count} placeholders (#1310)", async () => {
+    // Omitted language_count with 2 known languages falls back to languages.length and names them.
+    expect(
+      voiceModelSummary(
+        {
+          disk_size_bytes: 1.5 * 1024 * MB,
+          id: "stt-standard",
+          language_count: undefined,
+          languages: ["zh", "en"],
+        },
+        translate,
+      ),
+    ).toBe("English and Chinese · 1.5 GB");
+
+    // Null language_count with >2 languages formats the numeric length cleanly.
+    expect(
+      voiceModelSummary(
+        {
+          disk_size_bytes: 143 * MB,
+          id: "stt-compact",
+          language_count: null,
+          languages: ["zh", "en", "ja", "ko", "yue"],
+        },
+        translate,
+      ),
+    ).toBe("5 languages · 143 MB");
+
+    // Null/omitted language_count with missing or empty languages shows size only.
+    expect(
+      voiceModelSummary(
+        {
+          disk_size_bytes: 324 * MB,
+          id: "tts-standard",
+          language_count: null,
+          languages: null,
+        },
+        translate,
+      ),
+    ).toBe("324 MB");
+    expect(
+      voiceModelSummary(
+        {
+          disk_size_bytes: 324 * MB,
+          id: "tts-empty",
+          language_count: 0,
+          languages: [],
+        },
+        translate,
+      ),
+    ).toBe("324 MB");
+
+    await setLanguage("zh-CN");
+    const zhSummary = voiceModelSummary(
+      {
+        disk_size_bytes: 1.5 * 1024 * MB,
+        id: "stt-zh-omitted",
+        language_count: undefined,
+        languages: ["zh", "en"],
+      },
+      translate,
+    );
+    expect(zhSummary).not.toContain("{count}");
+    expect(zhSummary).toBe(
+      `${zhCN.voiceSettings.languagePair
+        .replace("{first}", zhCN.voiceSettings.languageEn)
+        .replace("{second}", zhCN.voiceSettings.languageZh)} · 1.5 GB`,
+    );
+
+    const zhSizeOnly = voiceModelSummary(
+      {
+        disk_size_bytes: 324 * MB,
+        id: "tts-zh-missing",
+        language_count: undefined,
+      },
+      translate,
+    );
+    expect(zhSizeOnly).toBe("324 MB");
+    expect(zhSizeOnly).not.toContain("{count}");
+  });
 });

@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1020,5 +1026,82 @@ describe("SystemModelsPage", () => {
       "future_quantum_workload",
       expect.objectContaining({ mode: "custom" }),
     );
+  });
+
+  it("blocks same-frame rapid double-clicks on Reset and Save for workload routes (#1335)", async () => {
+    let resolvePut!: (value: unknown) => void;
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) =>
+        new Promise((resolve) => {
+          resolvePut = () =>
+            resolve({
+              effective: {
+                computer_id: "comp_studio",
+                computer_name: "Mac Studio",
+                local_runtime_type: "antigravity",
+                runtime_model: "gemini-4-neon",
+                source: "another_me",
+              },
+              mode: body.mode,
+              updated_at: "2026-12-14T11:00:00Z",
+              workload_kind: workloadKind,
+            });
+        }),
+    );
+
+    const customRoutes = routesFixture();
+    const wikiRoute = customRoutes.items.find(
+      (item) => item.workload_kind === "wiki",
+    )!;
+    const routesWithCustomWiki: TeamHubSystemModelRouteList = {
+      ...customRoutes,
+      items: customRoutes.items.map((item) =>
+        item === wikiRoute
+          ? {
+              ...item,
+              configured: {
+                computer_id: "comp_studio",
+                local_runtime_type: "codex",
+                runtime_model: "gpt-5.4-mini",
+              },
+              effective: {
+                computer_id: "comp_studio",
+                computer_name: "Mac Studio",
+                local_runtime_type: "codex",
+                runtime_model: "gpt-5.4-mini",
+                source: "custom",
+              },
+              mode: "custom",
+            }
+          : item,
+      ),
+    };
+
+    renderSystemModelsPage(putSpy, { routes: routesWithCustomWiki });
+
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    const wikiCard = within(workloadsRegion)
+      .getByText("Wiki compiler")
+      .closest("article") as HTMLElement;
+
+    const resetButton = within(wikiCard).getByRole("button", {
+      name: "Follow Another Me",
+    });
+    fireEvent.click(resetButton);
+    fireEvent.click(resetButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    expect(putSpy).toHaveBeenCalledWith("wiki", {
+      mode: "follow_another_me",
+    });
+
+    resolvePut(undefined);
+    await waitFor(() =>
+      expect(
+        within(wikiCard).getByText("Saved route for Wiki compiler."),
+      ).toBeVisible(),
+    );
+    expect(putSpy).toHaveBeenCalledTimes(1);
   });
 });

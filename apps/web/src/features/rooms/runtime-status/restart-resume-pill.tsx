@@ -9,6 +9,18 @@ import { restartResumeMessages as m } from "./restart-resume.messages";
 
 const DEFAULT_MAX_AUTO_ATTEMPTS = 2;
 
+function normalizePositiveInteger(value: unknown, fallback: number): number {
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 1
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
 export function isCapExhaustedSuppression(reason?: string): boolean {
   return reason === "attempt_cap_reached" || reason === "fast_crash";
 }
@@ -111,10 +123,13 @@ export function RestartResumePill({
     return null;
   }
 
-  const attempt = run?.recovery_attempt_number ?? 1;
+  const attempt = normalizePositiveInteger(run?.recovery_attempt_number, 1);
   const maxAttempts = Math.max(
     attempt,
-    run?.recovery_max_attempts ?? DEFAULT_MAX_AUTO_ATTEMPTS,
+    normalizePositiveInteger(
+      run?.recovery_max_attempts,
+      DEFAULT_MAX_AUTO_ATTEMPTS,
+    ),
   );
   const label =
     origin === "auto_restart"
@@ -161,7 +176,10 @@ export function RestartResumeDetailsCallout({
   }
 
   const causeLabel = t(recoveryCauseMessage(run.recovery_interrupted_cause));
-  const priorRunId = run.resumed_from_run_id?.trim();
+  const priorRunId =
+    typeof run.resumed_from_run_id === "string"
+      ? run.resumed_from_run_id.trim()
+      : undefined;
 
   return (
     <div

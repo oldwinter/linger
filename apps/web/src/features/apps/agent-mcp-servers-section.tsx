@@ -16,6 +16,7 @@ import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
@@ -51,6 +52,10 @@ export function AgentMcpServersSection({
   const t = useT();
   const formId = useId();
   const sectionRef = useRef<HTMLElement | null>(null);
+  const updatingInheritRef = useRef(false);
+  const creatingRef = useRef(false);
+  const togglingRef = useRef(false);
+  const deletingRef = useRef(false);
   const [showAdd, setShowAdd] = useState(false);
   const [pendingDeleteServer, setPendingDeleteServer] =
     useState<AgentMcpServer | null>(null);
@@ -90,6 +95,9 @@ export function AgentMcpServersSection({
         ),
       ),
     onSuccess: invalidate,
+    onSettled: () => {
+      updatingInheritRef.current = false;
+    },
   });
 
   const createServer = useMutation({
@@ -111,6 +119,9 @@ export function AgentMcpServersSection({
       setValidationError(null);
       setShowAdd(false);
     },
+    onSettled: () => {
+      creatingRef.current = false;
+    },
   });
 
   const toggleServer = useMutation({
@@ -131,6 +142,9 @@ export function AgentMcpServersSection({
         ),
       ),
     onSuccess: invalidate,
+    onSettled: () => {
+      togglingRef.current = false;
+    },
   });
 
   const deleteServer = useMutation({
@@ -147,10 +161,16 @@ export function AgentMcpServersSection({
       setPendingDeleteServer(null);
       await invalidate();
     },
+    onSettled: () => {
+      deletingRef.current = false;
+    },
   });
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (creatingRef.current || createServer.isPending) {
+      return;
+    }
     const trimmedName = name.trim();
     if (!trimmedName) {
       setValidationError(t(m.nameRequired));
@@ -167,6 +187,7 @@ export function AgentMcpServersSection({
         .trim()
         .split(/\s+/u)
         .filter((part) => part.length > 0);
+      creatingRef.current = true;
       createServer.mutate({
         name: trimmedName,
         transport: "stdio",
@@ -192,6 +213,7 @@ export function AgentMcpServersSection({
     if (headerName.trim() && headerValue.trim()) {
       headers[headerName.trim()] = headerValue.trim();
     }
+    creatingRef.current = true;
     createServer.mutate({
       name: trimmedName,
       transport,
@@ -494,7 +516,11 @@ export function AgentMcpServersSection({
             aria-label={t(m.inheritSharedLabel)}
             checked={Boolean(data?.inherit_shared_mcps)}
             disabled={updateInherit.isPending}
-            onChange={(event) => updateInherit.mutate(event.target.checked)}
+            onChange={(event) => {
+              if (updatingInheritRef.current || updateInherit.isPending) return;
+              updatingInheritRef.current = true;
+              updateInherit.mutate(event.target.checked);
+            }}
             className="h-4 w-4 shrink-0 accent-foreground"
           />
         </SettingsRow>
@@ -512,12 +538,21 @@ export function AgentMcpServersSection({
                 key={server.mcp_server_id}
                 server={server}
                 busy={toggleServer.isPending || deleteServer.isPending}
-                onToggle={(enabled) =>
+                onToggle={(enabled) => {
+                  if (
+                    togglingRef.current ||
+                    deletingRef.current ||
+                    toggleServer.isPending ||
+                    deleteServer.isPending
+                  ) {
+                    return;
+                  }
+                  togglingRef.current = true;
                   toggleServer.mutate({
                     serverId: server.mcp_server_id,
                     enabled,
-                  })
-                }
+                  });
+                }}
                 onDelete={() => {
                   deleteServer.reset();
                   setPendingDeleteServer(server);
@@ -551,10 +586,13 @@ export function AgentMcpServersSection({
               : null
           }
           onCancel={() => {
+            if (deletingRef.current || deleteServer.isPending) return;
             deleteServer.reset();
             setPendingDeleteServer(null);
           }}
           onConfirm={() => {
+            if (deletingRef.current || deleteServer.isPending) return;
+            deletingRef.current = true;
             deleteServer.mutate(pendingDeleteServer.mcp_server_id);
           }}
           pending={deleteServer.isPending}
@@ -568,6 +606,26 @@ export function AgentMcpServersSection({
       ) : null}
     </section>
   );
+}
+
+function formatMcpTransportLabel(
+  transport: string | undefined,
+  t: Translate,
+): string {
+  switch (transport) {
+    case "streamable_http":
+      return "HTTP";
+    case "sse":
+      return "SSE";
+    case "stdio":
+      return "Stdio";
+    default: {
+      const normalized = typeof transport === "string" ? transport.trim() : "";
+      return normalized
+        ? t(m.transportCustom, { transport: normalized })
+        : t(m.transportUnknown);
+    }
+  }
 }
 
 function McpServerRow({
@@ -593,12 +651,7 @@ function McpServerRow({
   const secretPreviews = Array.isArray(server.secret_previews)
     ? server.secret_previews
     : [];
-  const transportLabel =
-    server.transport === "streamable_http"
-      ? "HTTP"
-      : server.transport === "sse"
-        ? "SSE"
-        : "Stdio";
+  const transportLabel = formatMcpTransportLabel(server.transport, t);
 
   return (
     <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>

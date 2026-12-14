@@ -294,4 +294,111 @@ describe("RestartRecoverySettings", () => {
       zhCN.restartRecoverySettings.manualQuitLabel,
     );
   });
+
+  it("normalizes Go null, empty object, and out-of-range restart-resume settings to safe defaults (#1242)", async () => {
+    // 1. Go null fields must never pollute triggers or options with "null min" / "null".
+    const nullRuntime = createTestTeamHubRuntime();
+    nullRuntime.server.on(
+      "GET",
+      "/v1/tenants/{tenantId}/restart-resume-settings",
+      () => ({
+        enabled: true,
+        max_auto_attempts: null,
+        max_concurrent_resumes: null,
+        resume_after_manual_quit: null,
+        staleness_window_minutes: null,
+      }),
+    );
+
+    const firstView = renderSettings({ mode: "expert", runtime: nullRuntime });
+    const freshnessSelect = await screen.findByRole("combobox", {
+      name: "Auto-resume freshness window",
+    });
+    const retriesSelect = screen.getByRole("combobox", {
+      name: "Max automatic retries per interrupted task",
+    });
+    const concurrentSelect = screen.getByRole("combobox", {
+      name: "Max concurrent post-restart resumes",
+    });
+    expect(freshnessSelect).toHaveTextContent("20 min (Default)");
+    expect(retriesSelect).toHaveTextContent("2 (Default)");
+    expect(concurrentSelect).toHaveTextContent("2 (Default)");
+    fireEvent.click(freshnessSelect);
+    const options = await screen.findAllByRole("option");
+    expect(options.map((el) => el.textContent)).toEqual([
+      "10 min",
+      "20 min (Default)",
+      "30 min",
+      "60 min",
+    ]);
+    firstView.unmount();
+
+    // 2. Empty object {} in zh-CN must never leak raw "{minutes}" or "{count}" placeholders.
+    await setLanguage("zh-CN");
+    const emptyRuntime = createTestTeamHubRuntime();
+    emptyRuntime.server.on(
+      "GET",
+      "/v1/tenants/{tenantId}/restart-resume-settings",
+      () => ({}),
+    );
+    const secondView = renderSettings({
+      mode: "expert",
+      runtime: emptyRuntime,
+    });
+    const zhSection = await screen.findByTestId("restart-recovery-settings");
+    expect(zhSection.textContent).not.toContain("{minutes}");
+    expect(zhSection.textContent).not.toContain("{count}");
+    expect(zhSection.textContent).not.toContain("null");
+    expect(
+      screen.getByRole("combobox", {
+        name: zhCN.restartRecoverySettings.freshnessWindowLabel,
+      }),
+    ).toHaveTextContent(
+      zhCN.restartRecoverySettings.freshnessOptionMinutesDefault.replace(
+        "{minutes}",
+        "20",
+      ),
+    );
+    secondView.unmount();
+
+    // 3. Out-of-range values (-5 / 0 / 999999) fall back to defaults without polluting options.
+    await setLanguage("en");
+    const rangeRuntime = createTestTeamHubRuntime();
+    rangeRuntime.server.on(
+      "GET",
+      "/v1/tenants/{tenantId}/restart-resume-settings",
+      () => ({
+        enabled: true,
+        max_auto_attempts: 0,
+        max_concurrent_resumes: 999_999,
+        resume_after_manual_quit: false,
+        staleness_window_minutes: -5,
+        updated_at: "2026-12-14T00:00:00Z",
+      }),
+    );
+    const thirdView = renderSettings({ mode: "expert", runtime: rangeRuntime });
+    const boundedFreshness = await screen.findByRole("combobox", {
+      name: "Auto-resume freshness window",
+    });
+    expect(boundedFreshness).toHaveTextContent("20 min (Default)");
+    expect(
+      screen.getByRole("combobox", {
+        name: "Max automatic retries per interrupted task",
+      }),
+    ).toHaveTextContent("2 (Default)");
+    expect(
+      screen.getByRole("combobox", {
+        name: "Max concurrent post-restart resumes",
+      }),
+    ).toHaveTextContent("2 (Default)");
+    fireEvent.click(boundedFreshness);
+    const boundedOptions = await screen.findAllByRole("option");
+    expect(boundedOptions.map((el) => el.textContent)).toEqual([
+      "10 min",
+      "20 min (Default)",
+      "30 min",
+      "60 min",
+    ]);
+    thirdView.unmount();
+  });
 });

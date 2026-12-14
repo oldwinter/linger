@@ -15,6 +15,14 @@ await preview({
         changeOrigin: true,
         ws: true,
       },
+      "/v1/rooms": {
+        target: `http://127.0.0.1:${process.env.PLAYWRIGHT_ROOM_DOCUMENT_TEAMHUB_PORT}`,
+        changeOrigin: true,
+      },
+      "/v1/tenants": {
+        target: `http://127.0.0.1:${process.env.PLAYWRIGHT_ROOM_DOCUMENT_TEAMHUB_PORT}`,
+        changeOrigin: true,
+      },
       "/document-collaboration": {
         target: `http://127.0.0.1:${process.env.PLAYWRIGHT_ROOM_DOCUMENT_RUNTIME_PORT}`,
         changeOrigin: true,
@@ -28,7 +36,9 @@ await preview({
       configurePreviewServer(server) {
         server.middlewares.use((request, response, next) => {
           if (
-            /^\/(v0|document-collaboration)(?:\/|\?|$)/.test(request.url ?? "")
+            /^\/(v0|v1\/rooms|v1\/tenants|document-collaboration)(?:\/|\?|$)/.test(
+              request.url ?? "",
+            )
           ) {
             next();
           } else {

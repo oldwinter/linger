@@ -248,8 +248,18 @@ describe("Web static host routing", () => {
     "/internal/v0/documents/document-1/state",
     "/api/v1",
     "/api/v1/computers/comp-1/herdr-core/status",
+    "/channels/v1",
+    "/channels/v1/feishu/relay_abc",
+    "/hooks/v1",
+    "/hooks/v1/wh_test_123",
     "/v0",
     "/v0/session",
+    "/v1/enterprise",
+    "/v1/enterprise/inference/v1/models",
+    "/v1/rooms",
+    "/v1/rooms/room-1/runs/run-1/resume",
+    "/v1/tenants",
+    "/v1/tenants/tenant-1/restart-resume-settings",
     "/healthz/missing",
     "/readyz/missing",
   ])("does not rewrite non-SPA resource path %s", async (path) => {
@@ -584,12 +594,94 @@ describe("Web service proxy", () => {
     );
     // Product v1 APIs (including herdr-core HTTP and PTY attach WebSockets).
     expect(routes["/api/v1"]).toBe("http://teamhub:8080");
+    expect(routes["/channels/v1"]).toBe("http://teamhub:8080");
+    expect(routes["/hooks/v1"]).toBe("http://teamhub:8080");
+    expect(routes["/v1/enterprise"]).toBe("http://teamhub:8080");
+    expect(routes["/v1/rooms"]).toBe("http://teamhub:8080");
+    expect(routes["/v1/tenants"]).toBe("http://teamhub:8080");
     expect(routes["/v1/voice-companion"]).toBe("http://teamhub:8080");
     expect(
       Object.values(serviceProxyRoutes({})).every(
         (target) => target === undefined,
       ),
     ).toBe(true);
+  });
+
+  it("forwards L2 restart-resume, webhook, channel, and enterprise routes to TeamHub without shadowing Node Services (#1293, #1315)", async () => {
+    const teamHub = createServer((request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(
+        JSON.stringify({
+          method: request.method,
+          upstream: "teamhub",
+          url: request.url,
+        }),
+      );
+    });
+    const nodeServices = createServer((request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(
+        JSON.stringify({
+          method: request.method,
+          upstream: "node-services",
+          url: request.url,
+        }),
+      );
+    });
+    const [teamHubPort, nodeServicesPort] = await Promise.all([
+      listen(teamHub),
+      listen(nodeServices),
+    ]);
+    const proxy = createServiceProxy(
+      serviceProxyRoutes({
+        TEAMHUB_BASE_URL: `http://127.0.0.1:${teamHubPort}`,
+        TEAMHUB_NODE_SERVICES_URL: `http://127.0.0.1:${nodeServicesPort}`,
+      }),
+    );
+    const staticHandler = createStaticHost({ root: fixtureRoot });
+    const host = createServer((request, response) => {
+      if (!proxy.request(request, response)) {
+        void staticHandler(request, response);
+      }
+    });
+    const hostPort = await listen(host);
+    try {
+      const cases = [
+        ["GET", "/v1/tenants/tenant-1/restart-resume-settings", "teamhub"],
+        ["PUT", "/v1/tenants/tenant-1/restart-resume-settings", "teamhub"],
+        [
+          "POST",
+          "/v1/tenants/tenant-1/restart-resume-shutdown-hint",
+          "teamhub",
+        ],
+        ["POST", "/v1/rooms/room-1/runs/run-1/resume", "teamhub"],
+        ["POST", "/hooks/v1/wh_test_123", "teamhub"],
+        ["POST", "/channels/v1/feishu/relay_abc", "teamhub"],
+        ["GET", "/v1/enterprise/inference/v1/models", "teamhub"],
+        ["POST", "/v1/enterprise/inference/v1/chat/completions", "teamhub"],
+        ["GET", "/v1/context-content/item-1", "node-services"],
+        ["POST", "/v1/local-mcp-relay/call", "node-services"],
+      ] as const;
+
+      for (const [method, path, expectedUpstream] of cases) {
+        const res = await fetch(`http://127.0.0.1:${hostPort}${path}`, {
+          headers: { accept: "application/json", connection: "close" },
+          method,
+        });
+        expect(res.status, `${method} ${path}`).toBe(200);
+        expect(res.headers.get("content-type")).toContain("application/json");
+        await expect(res.json()).resolves.toEqual({
+          method,
+          upstream: expectedUpstream,
+          url: path,
+        });
+      }
+    } finally {
+      host.closeAllConnections();
+      teamHub.closeAllConnections();
+      nodeServices.closeAllConnections();
+      await Promise.all([close(host), close(teamHub), close(nodeServices)]);
+    }
   });
 
   it("preserves upstream x-forwarded-host and populates it from Host when absent", async () => {

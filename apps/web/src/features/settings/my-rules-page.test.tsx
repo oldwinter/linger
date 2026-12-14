@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -756,5 +756,96 @@ describe("My Rules", () => {
     const mandateItem = screen.getByText("Check client reply").closest("li")!;
     expect(mandateItem).toHaveTextContent("#42 Check client reply: created");
     expect(mandateItem).not.toHaveTextContent("{source}");
+  });
+
+  it("deduplicates same-frame rapid double-clicks on Promote, Pin, and Confirm delete (#1335)", async () => {
+    const runtime = renderPage();
+    let resolvePromote!: (value: TeamHubProactiveRuleBook) => void;
+    const promoteSpy = vi.fn(
+      () =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          resolvePromote = resolve;
+        }),
+    );
+    let resolvePin!: (value: TeamHubProactiveRuleBook) => void;
+    const pinSpy = vi.fn(
+      () =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          resolvePin = resolve;
+        }),
+    );
+    let resolveDelete!: (value: TeamHubProactiveRuleBook) => void;
+    const deleteSpy = vi.fn(
+      () =>
+        new Promise<TeamHubProactiveRuleBook>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+
+    runtime.server.on("POST", `${rulePath}/promotion`, promoteSpy);
+    runtime.server.on("PUT", `${rulePath}/pin`, pinSpy);
+    runtime.server.on("DELETE", rulePath, deleteSpy);
+
+    const shadow = await row("Vendor invoices → track for follow-up");
+    const promoteButton = within(shadow).getByRole("button", {
+      name: "Promote",
+    });
+    fireEvent.click(promoteButton);
+    fireEvent.click(promoteButton);
+    await waitFor(() => expect(promoteSpy).toHaveBeenCalledTimes(1));
+
+    resolvePromote({
+      ...book,
+      rules: [book.rules[0]!, { ...book.rules[1]!, status: "active" }],
+    });
+    await waitFor(() =>
+      expect(
+        within(shadow).queryByRole("button", { name: "Promote" }),
+      ).toBeNull(),
+    );
+    expect(promoteSpy).toHaveBeenCalledTimes(1);
+
+    const active = await row("Client replies → remind directly");
+    const pinButton = within(active).getByRole("button", {
+      name: "Pin rule",
+    });
+    fireEvent.click(pinButton);
+    fireEvent.click(pinButton);
+    await waitFor(() => expect(pinSpy).toHaveBeenCalledTimes(1));
+
+    resolvePin({
+      ...book,
+      rules: [{ ...book.rules[0]!, pinned: true }, book.rules[1]!],
+    });
+    await waitFor(() =>
+      expect(
+        within(active).getByRole("button", { name: "Unpin rule" }),
+      ).toBeVisible(),
+    );
+    expect(pinSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      within(active).getByRole("button", { name: "Delete rule" }),
+    );
+    const confirmDelete = within(active).getByRole("button", {
+      name: "Confirm delete rule",
+    });
+    fireEvent.click(confirmDelete);
+    fireEvent.click(confirmDelete);
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
+    // Double-clicking must not prematurely disarm while delete is still in flight.
+    expect(
+      within(active).getByRole("button", { name: "Confirm delete rule" }),
+    ).toBeVisible();
+
+    resolveDelete({ ...book, rules: [book.rules[1]!] });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("listitem", {
+          name: "Client replies → remind directly",
+        }),
+      ).toBeNull(),
+    );
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
   });
 });
