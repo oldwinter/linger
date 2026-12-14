@@ -1906,6 +1906,26 @@ paths:
     $ref: "../paths/agent-message-pins.yaml#/pin"
   /api/agent/v1/messages/unpin:
     $ref: "../paths/agent-message-pins.yaml#/unpin"
+  /api/agent/v1/wiki/status:
+    $ref: "../paths/agent-wiki-personal.yaml#/status"
+  /api/agent/v1/wiki/refresh:
+    $ref: "../paths/agent-wiki-personal.yaml#/refresh"
+  /api/agent/v1/wiki/preview:
+    $ref: "../paths/agent-wiki-personal.yaml#/preview"
+  /api/agent/v1/wiki/graph:
+    $ref: "../paths/agent-wiki-personal.yaml#/graph"
+  /api/agent/v1/wiki/related:
+    $ref: "../paths/agent-wiki-personal.yaml#/related"
+  /api/agent/v1/wiki/annotations:
+    $ref: "../paths/agent-wiki-personal.yaml#/annotations"
+  /api/agent/v1/wiki/annotations/update:
+    $ref: "../paths/agent-wiki-personal.yaml#/annotationsUpdate"
+  /api/agent/v1/wiki/annotations/delete:
+    $ref: "../paths/agent-wiki-personal.yaml#/annotationsDelete"
+  /api/agent/v1/wiki/memory:
+    $ref: "../paths/agent-wiki-personal.yaml#/memoryList"
+  /api/agent/v1/wiki/memory/get:
+    $ref: "../paths/agent-wiki-personal.yaml#/memoryGet"
 components:
   schemas:
     AgentMessageCommitMetadata:

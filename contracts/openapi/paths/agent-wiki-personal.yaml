@@ -1,0 +1,392 @@
+status:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentWikiStatus
+    summary: Read the Sponsor's Personal Wiki status, generation watermarks, and refresh diagnostics.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Personal Wiki status and diagnostics projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentPersonalWikiStatus"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+refresh:
+  post:
+    tags: [Agent Business API]
+    operationId: refreshAgentWiki
+    summary: Request a full or targeted Personal Wiki refresh from Memory for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiRefreshRequest"
+    responses:
+      "200":
+        description: Wiki already matches current sources or has no bound sources yet.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiRefreshResponse"
+      "202":
+        description: Refresh admitted or already in progress.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiRefreshResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+preview:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentWikiPreview
+    summary: Read completed preview pages from an active Personal Wiki refresh.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: refresh_id
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    responses:
+      "200":
+        description: Preview pages generated so far for the active refresh.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiPreviewResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+graph:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentWikiGraph
+    summary: Read metadata and optional rendered HTML for the Sponsor's Personal Knowledge Graph visualization.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: include_html
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Knowledge Graph visualization metadata and optional HTML body.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiGraphResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+related:
+  post:
+    tags: [Agent Business API]
+    operationId: listAgentWikiRelated
+    summary: Find Top-K semantically or lexically related published Personal Wiki pages.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiRelatedRequest"
+    responses:
+      "200":
+        description: Top-K implicit related Personal Wiki pages and ranking mode.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiRelatedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+annotations:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentWikiAnnotations
+    summary: List pinned facts, corrections, and archive exclusions for the Sponsor's Personal Wiki.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: page_key
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 512
+    responses:
+      "200":
+        description: Human curation annotations for the Personal Wiki.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentWikiAnnotation
+    summary: Create a pinned fact, correction, or archive exclusion on a Personal Wiki page.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationCreateRequest"
+    responses:
+      "201":
+        description: Created Personal Wiki annotation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotation"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+annotationsUpdate:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentWikiAnnotation
+    summary: Update an existing Personal Wiki annotation for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationUpdateRequest"
+    responses:
+      "200":
+        description: Updated Personal Wiki annotation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotation"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+annotationsDelete:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentWikiAnnotation
+    summary: Request Personal Wiki annotation deletion behind a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationDeleteRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+memoryList:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentWikiMemory
+    summary: List displayable daily, weekly, and meeting Personal Memory entries for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: kind
+        in: query
+        required: false
+        schema:
+          $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiMemoryEntryKind"
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 1024
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Page of displayable Personal Memory entries.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiMemoryListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+memoryGet:
+  post:
+    tags: [Agent Business API]
+    operationId: getAgentWikiMemory
+    summary: Read one displayable Personal Memory entry for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiMemoryGetRequest"
+    responses:
+      "200":
+        description: Full Personal Memory entry content and meeting linkage when applicable.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiMemoryEntry"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

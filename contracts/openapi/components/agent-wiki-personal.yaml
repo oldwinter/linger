@@ -1,0 +1,807 @@
+components:
+  schemas:
+    AgentWikiState:
+      type: string
+      enum: [idle, refreshing, failed]
+      x-enum-varnames:
+        - AgentWikiStateIdle
+        - AgentWikiStateRefreshing
+        - AgentWikiStateFailed
+      description: Current synthesis lifecycle state of the Sponsor's Personal Wiki.
+
+    AgentWikiRefreshOutcome:
+      type: string
+      enum: [accepted, already_latest, in_progress, no_sources]
+      x-enum-varnames:
+        - AgentWikiRefreshOutcomeAccepted
+        - AgentWikiRefreshOutcomeAlreadyLatest
+        - AgentWikiRefreshOutcomeInProgress
+        - AgentWikiRefreshOutcomeNoSources
+      description: Admission outcome of a Personal Wiki refresh request.
+
+    AgentWikiFailureReason:
+      type: string
+      enum:
+        - computer_offline
+        - runtime_incompatible
+        - runtime_auth_required
+        - runtime_rate_limited
+        - runtime_unavailable
+      x-enum-varnames:
+        - AgentWikiFailureReasonComputerOffline
+        - AgentWikiFailureReasonRuntimeIncompatible
+        - AgentWikiFailureReasonRuntimeAuthRequired
+        - AgentWikiFailureReasonRuntimeRateLimited
+        - AgentWikiFailureReasonRuntimeUnavailable
+      description: Actionable cause of the latest failed Personal Wiki refresh when known.
+
+    AgentWikiDispatchFailureReason:
+      type: string
+      enum:
+        - object_unavailable
+        - object_mismatch
+        - candidate_unavailable
+        - candidate_invalid
+        - settlement_unavailable
+        - computer_offline
+        - runtime_incompatible
+        - runtime_auth_required
+        - runtime_rate_limited
+        - runtime_unavailable
+      x-enum-varnames:
+        - AgentWikiDispatchFailureReasonObjectUnavailable
+        - AgentWikiDispatchFailureReasonObjectMismatch
+        - AgentWikiDispatchFailureReasonCandidateUnavailable
+        - AgentWikiDispatchFailureReasonCandidateInvalid
+        - AgentWikiDispatchFailureReasonSettlementUnavailable
+        - AgentWikiDispatchFailureReasonComputerOffline
+        - AgentWikiDispatchFailureReasonRuntimeIncompatible
+        - AgentWikiDispatchFailureReasonRuntimeAuthRequired
+        - AgentWikiDispatchFailureReasonRuntimeRateLimited
+        - AgentWikiDispatchFailureReasonRuntimeUnavailable
+
+    AgentWikiRefreshStatus:
+      type: string
+      enum: [staging, settled, conflicted, failed]
+      x-enum-varnames:
+        - AgentWikiRefreshStatusStaging
+        - AgentWikiRefreshStatusSettled
+        - AgentWikiRefreshStatusConflicted
+        - AgentWikiRefreshStatusFailed
+
+    AgentWikiRefreshOutcomeKind:
+      type: string
+      enum: [applied, conflicted, failed]
+      x-enum-varnames:
+        - AgentWikiRefreshOutcomeKindApplied
+        - AgentWikiRefreshOutcomeKindConflicted
+        - AgentWikiRefreshOutcomeKindFailed
+
+    AgentWikiSourceRejectionReason:
+      type: string
+      enum:
+        - unsupported_type
+        - too_large
+        - unreadable
+        - scanned
+        - no_text
+        - import_pending
+        - text_pending
+      x-enum-varnames:
+        - AgentWikiSourceRejectionReasonUnsupportedType
+        - AgentWikiSourceRejectionReasonTooLarge
+        - AgentWikiSourceRejectionReasonUnreadable
+        - AgentWikiSourceRejectionReasonScanned
+        - AgentWikiSourceRejectionReasonNoText
+        - AgentWikiSourceRejectionReasonImportPending
+        - AgentWikiSourceRejectionReasonTextPending
+
+    AgentWikiDeferredSourceKind:
+      type: string
+      enum: [document, session]
+      x-enum-varnames:
+        - AgentWikiDeferredSourceKindDocument
+        - AgentWikiDeferredSourceKindSession
+
+    AgentWikiDeferredSourceStatus:
+      type: string
+      enum: [pending, unsettled]
+      x-enum-varnames:
+        - AgentWikiDeferredSourceStatusPending
+        - AgentWikiDeferredSourceStatusUnsettled
+
+    AgentWikiDiagnosticsLatestRefresh:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - status
+        - created_at
+        - updated_at
+        - sources_deferred
+        - followup_requested
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          $ref: "#/components/schemas/AgentWikiRefreshStatus"
+        outcome:
+          $ref: "#/components/schemas/AgentWikiRefreshOutcomeKind"
+        error_code:
+          $ref: "#/components/schemas/AgentWikiDispatchFailureReason"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        sources_deferred:
+          type: boolean
+        followup_requested:
+          type: boolean
+        capture_id:
+          type: string
+          maxLength: 128
+
+    AgentWikiDeferredSourceSample:
+      type: object
+      additionalProperties: false
+      required:
+        - source_id
+        - source_kind
+        - title
+        - status
+        - tries
+      properties:
+        source_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source_kind:
+          $ref: "#/components/schemas/AgentWikiDeferredSourceKind"
+        title:
+          type: string
+          maxLength: 300
+        status:
+          $ref: "#/components/schemas/AgentWikiDeferredSourceStatus"
+        tries:
+          type: integer
+          minimum: 0
+
+    AgentWikiExcludedSourceSample:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+        - title
+        - source
+        - reason
+      properties:
+        document_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          maxLength: 300
+        source:
+          type: string
+          maxLength: 120
+        reason:
+          $ref: "#/components/schemas/AgentWikiSourceRejectionReason"
+        decided_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentWikiSourceDiagnostics:
+      type: object
+      additionalProperties: false
+      required:
+        - usable_count
+        - published_count
+        - pending_count
+        - deferred_count
+        - excluded_count
+        - deferred_samples
+        - excluded_samples
+      properties:
+        usable_count:
+          type: integer
+          minimum: 0
+        published_count:
+          type: integer
+          minimum: 0
+        pending_count:
+          type: integer
+          minimum: 0
+        deferred_count:
+          type: integer
+          minimum: 0
+        excluded_count:
+          type: integer
+          minimum: 0
+        deferred_samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWikiDeferredSourceSample"
+        excluded_samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWikiExcludedSourceSample"
+
+    AgentWikiCollectionCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - projects
+        - topics
+        - contacts
+        - clients
+        - sessions
+        - adrs
+        - runbooks
+        - ideas
+        - total
+      properties:
+        projects:
+          type: integer
+          minimum: 0
+        topics:
+          type: integer
+          minimum: 0
+        contacts:
+          type: integer
+          minimum: 0
+        clients:
+          type: integer
+          minimum: 0
+        sessions:
+          type: integer
+          minimum: 0
+        adrs:
+          type: integer
+          minimum: 0
+        runbooks:
+          type: integer
+          minimum: 0
+        ideas:
+          type: integer
+          minimum: 0
+        total:
+          type: integer
+          minimum: 0
+
+    AgentWikiDiagnostics:
+      type: object
+      additionalProperties: false
+      required:
+        - sources
+        - collections
+      properties:
+        last_succeeded_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        latest_refresh:
+          $ref: "#/components/schemas/AgentWikiDiagnosticsLatestRefresh"
+        sources:
+          $ref: "#/components/schemas/AgentWikiSourceDiagnostics"
+        collections:
+          $ref: "#/components/schemas/AgentWikiCollectionCounts"
+
+    AgentPersonalWikiStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - owner_actor_id
+        - published_generation
+        - state
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        owner_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        published_generation:
+          type: integer
+          format: int64
+          minimum: 0
+        state:
+          $ref: "#/components/schemas/AgentWikiState"
+        failure_reason:
+          $ref: "#/components/schemas/AgentWikiFailureReason"
+        preview_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        latest_refresh_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        current_revision_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        diagnostics:
+          $ref: "#/components/schemas/AgentWikiDiagnostics"
+
+    AgentWikiRefreshRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        date:
+          type: string
+          format: date
+          description: Optional business date (YYYY-MM-DD) scoping refresh idempotency.
+        page_keys:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        document_ids:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWikiRefreshResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - outcome
+      properties:
+        outcome:
+          $ref: "#/components/schemas/AgentWikiRefreshOutcome"
+        refresh_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentWikiPreviewPage:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - markdown
+        - bytes
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        markdown:
+          type: string
+        bytes:
+          type: integer
+          minimum: 0
+
+    AgentWikiPreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wiki_state
+        - preview_revision
+        - pages
+        - truncated
+      properties:
+        wiki_state:
+          $ref: "#/components/schemas/AgentWikiState"
+        refresh_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        preview_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWikiPreviewPage"
+        truncated:
+          type: boolean
+
+    AgentWikiGraphResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - available
+        - content_type
+        - bytes
+        - sha256
+        - html_included
+      properties:
+        available:
+          type: boolean
+        content_type:
+          type: string
+          maxLength: 128
+        bytes:
+          type: integer
+          minimum: 0
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        html_included:
+          type: boolean
+        html:
+          type: string
+
+    AgentWikiRelatedMode:
+      type: string
+      enum: [semantic, lexical, unavailable]
+      x-enum-varnames:
+        - AgentWikiRelatedModeSemantic
+        - AgentWikiRelatedModeLexical
+        - AgentWikiRelatedModeUnavailable
+
+    AgentWikiRelatedMatchMode:
+      type: string
+      enum: [semantic, lexical]
+      x-enum-varnames:
+        - AgentWikiRelatedMatchModeSemantic
+        - AgentWikiRelatedMatchModeLexical
+
+    AgentWikiRelatedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+      properties:
+        document_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        exclude:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    AgentWikiRelatedPage:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - collection
+        - title
+        - summary
+        - similarity
+        - match_mode
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        document_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        title:
+          type: string
+          minLength: 1
+          maxLength: 512
+        summary:
+          type: string
+          maxLength: 500
+        similarity:
+          type: number
+          minimum: 0
+          maximum: 1
+        match_mode:
+          $ref: "#/components/schemas/AgentWikiRelatedMatchMode"
+
+    AgentWikiRelatedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - items
+      properties:
+        mode:
+          $ref: "#/components/schemas/AgentWikiRelatedMode"
+        source_page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentWikiRelatedPage"
+
+    AgentWikiAnnotationKind:
+      type: string
+      enum: [pinned_fact, correction, archive_exclude]
+      x-enum-varnames:
+        - AgentWikiAnnotationKindPinnedFact
+        - AgentWikiAnnotationKindCorrection
+        - AgentWikiAnnotationKindArchiveExclude
+      description: Human-authored curation constraint attached to a Personal Wiki page.
+
+    AgentWikiAnnotation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - page_key
+        - kind
+        - target_section
+        - content
+        - created_by_actor_id
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        owner_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/AgentWikiAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        created_by_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentWikiAnnotationListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWikiAnnotation"
+
+    AgentWikiAnnotationCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - kind
+        - content
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/AgentWikiAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWikiAnnotationUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - annotation_id
+      properties:
+        annotation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/AgentWikiAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWikiAnnotationDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - annotation_id
+      properties:
+        annotation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        rationale:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWikiMemoryEntryKind:
+      type: string
+      enum: [daily, weekly, meeting]
+      x-enum-varnames:
+        - AgentWikiMemoryEntryKindDaily
+        - AgentWikiMemoryEntryKindWeekly
+        - AgentWikiMemoryEntryKindMeeting
+
+    AgentWikiMemoryMeetingFiles:
+      type: object
+      additionalProperties: false
+      required:
+        - capture_id
+        - started_at
+        - recording_document_id
+        - recording_version_id
+        - recording_filename
+        - transcript_document_id
+        - transcript_version_id
+        - summary_ready
+      properties:
+        capture_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        recording_document_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        recording_version_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        recording_filename:
+          type: string
+          minLength: 1
+          maxLength: 512
+        transcript_document_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        transcript_version_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        summary_ready:
+          type: boolean
+        summary_path:
+          type: string
+          maxLength: 512
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+
+    AgentWikiMemoryEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - path
+        - title
+        - summary
+        - updated_at
+        - content
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/AgentWikiMemoryEntryKind"
+        meeting:
+          $ref: "#/components/schemas/AgentWikiMemoryMeetingFiles"
+        path:
+          type: string
+          minLength: 1
+          maxLength: 512
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        summary:
+          type: string
+          maxLength: 240
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        date:
+          type: string
+          format: date
+        content:
+          type: string
+          maxLength: 200000
+
+    AgentWikiMemoryListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentWikiMemoryEntry"
+        next_cursor:
+          type: string
+          minLength: 1
+          maxLength: 1024
+
+    AgentWikiMemoryGetRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - entry_id
+      properties:
+        entry_id:
+          type: string
+          minLength: 1
+          maxLength: 128

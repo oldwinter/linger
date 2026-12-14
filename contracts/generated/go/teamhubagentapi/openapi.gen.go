@@ -2231,6 +2231,153 @@ func (e AgentWebhookCheckResponseMode) Valid() bool {
 	}
 }
 
+// Defines values for AgentWikiAnnotationKind.
+const (
+	AgentWikiAnnotationKindArchiveExclude AgentWikiAnnotationKind = "archive_exclude"
+	AgentWikiAnnotationKindCorrection     AgentWikiAnnotationKind = "correction"
+	AgentWikiAnnotationKindPinnedFact     AgentWikiAnnotationKind = "pinned_fact"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiAnnotationKind enum.
+func (e AgentWikiAnnotationKind) Valid() bool {
+	switch e {
+	case AgentWikiAnnotationKindArchiveExclude:
+		return true
+	case AgentWikiAnnotationKindCorrection:
+		return true
+	case AgentWikiAnnotationKindPinnedFact:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiDeferredSourceKind.
+const (
+	AgentWikiDeferredSourceKindDocument AgentWikiDeferredSourceKind = "document"
+	AgentWikiDeferredSourceKindSession  AgentWikiDeferredSourceKind = "session"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiDeferredSourceKind enum.
+func (e AgentWikiDeferredSourceKind) Valid() bool {
+	switch e {
+	case AgentWikiDeferredSourceKindDocument:
+		return true
+	case AgentWikiDeferredSourceKindSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiDeferredSourceStatus.
+const (
+	AgentWikiDeferredSourceStatusPending   AgentWikiDeferredSourceStatus = "pending"
+	AgentWikiDeferredSourceStatusUnsettled AgentWikiDeferredSourceStatus = "unsettled"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiDeferredSourceStatus enum.
+func (e AgentWikiDeferredSourceStatus) Valid() bool {
+	switch e {
+	case AgentWikiDeferredSourceStatusPending:
+		return true
+	case AgentWikiDeferredSourceStatusUnsettled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiDispatchFailureReason.
+const (
+	AgentWikiDispatchFailureReasonCandidateInvalid      AgentWikiDispatchFailureReason = "candidate_invalid"
+	AgentWikiDispatchFailureReasonCandidateUnavailable  AgentWikiDispatchFailureReason = "candidate_unavailable"
+	AgentWikiDispatchFailureReasonComputerOffline       AgentWikiDispatchFailureReason = "computer_offline"
+	AgentWikiDispatchFailureReasonObjectMismatch        AgentWikiDispatchFailureReason = "object_mismatch"
+	AgentWikiDispatchFailureReasonObjectUnavailable     AgentWikiDispatchFailureReason = "object_unavailable"
+	AgentWikiDispatchFailureReasonRuntimeAuthRequired   AgentWikiDispatchFailureReason = "runtime_auth_required"
+	AgentWikiDispatchFailureReasonRuntimeIncompatible   AgentWikiDispatchFailureReason = "runtime_incompatible"
+	AgentWikiDispatchFailureReasonRuntimeRateLimited    AgentWikiDispatchFailureReason = "runtime_rate_limited"
+	AgentWikiDispatchFailureReasonRuntimeUnavailable    AgentWikiDispatchFailureReason = "runtime_unavailable"
+	AgentWikiDispatchFailureReasonSettlementUnavailable AgentWikiDispatchFailureReason = "settlement_unavailable"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiDispatchFailureReason enum.
+func (e AgentWikiDispatchFailureReason) Valid() bool {
+	switch e {
+	case AgentWikiDispatchFailureReasonCandidateInvalid:
+		return true
+	case AgentWikiDispatchFailureReasonCandidateUnavailable:
+		return true
+	case AgentWikiDispatchFailureReasonComputerOffline:
+		return true
+	case AgentWikiDispatchFailureReasonObjectMismatch:
+		return true
+	case AgentWikiDispatchFailureReasonObjectUnavailable:
+		return true
+	case AgentWikiDispatchFailureReasonRuntimeAuthRequired:
+		return true
+	case AgentWikiDispatchFailureReasonRuntimeIncompatible:
+		return true
+	case AgentWikiDispatchFailureReasonRuntimeRateLimited:
+		return true
+	case AgentWikiDispatchFailureReasonRuntimeUnavailable:
+		return true
+	case AgentWikiDispatchFailureReasonSettlementUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiFailureReason.
+const (
+	AgentWikiFailureReasonComputerOffline     AgentWikiFailureReason = "computer_offline"
+	AgentWikiFailureReasonRuntimeAuthRequired AgentWikiFailureReason = "runtime_auth_required"
+	AgentWikiFailureReasonRuntimeIncompatible AgentWikiFailureReason = "runtime_incompatible"
+	AgentWikiFailureReasonRuntimeRateLimited  AgentWikiFailureReason = "runtime_rate_limited"
+	AgentWikiFailureReasonRuntimeUnavailable  AgentWikiFailureReason = "runtime_unavailable"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiFailureReason enum.
+func (e AgentWikiFailureReason) Valid() bool {
+	switch e {
+	case AgentWikiFailureReasonComputerOffline:
+		return true
+	case AgentWikiFailureReasonRuntimeAuthRequired:
+		return true
+	case AgentWikiFailureReasonRuntimeIncompatible:
+		return true
+	case AgentWikiFailureReasonRuntimeRateLimited:
+		return true
+	case AgentWikiFailureReasonRuntimeUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiMemoryEntryKind.
+const (
+	AgentWikiMemoryEntryKindDaily   AgentWikiMemoryEntryKind = "daily"
+	AgentWikiMemoryEntryKindMeeting AgentWikiMemoryEntryKind = "meeting"
+	AgentWikiMemoryEntryKindWeekly  AgentWikiMemoryEntryKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiMemoryEntryKind enum.
+func (e AgentWikiMemoryEntryKind) Valid() bool {
+	switch e {
+	case AgentWikiMemoryEntryKindDaily:
+		return true
+	case AgentWikiMemoryEntryKindMeeting:
+		return true
+	case AgentWikiMemoryEntryKindWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentWikiProposalStatus.
 const (
 	AgentWikiProposalStatusAccepted AgentWikiProposalStatus = "accepted"
@@ -2276,6 +2423,168 @@ func (e AgentWikiProposalKind) Valid() bool {
 	case Correction:
 		return true
 	case UpdateClaim:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiRefreshOutcome.
+const (
+	AgentWikiRefreshOutcomeAccepted      AgentWikiRefreshOutcome = "accepted"
+	AgentWikiRefreshOutcomeAlreadyLatest AgentWikiRefreshOutcome = "already_latest"
+	AgentWikiRefreshOutcomeInProgress    AgentWikiRefreshOutcome = "in_progress"
+	AgentWikiRefreshOutcomeNoSources     AgentWikiRefreshOutcome = "no_sources"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiRefreshOutcome enum.
+func (e AgentWikiRefreshOutcome) Valid() bool {
+	switch e {
+	case AgentWikiRefreshOutcomeAccepted:
+		return true
+	case AgentWikiRefreshOutcomeAlreadyLatest:
+		return true
+	case AgentWikiRefreshOutcomeInProgress:
+		return true
+	case AgentWikiRefreshOutcomeNoSources:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiRefreshOutcomeKind.
+const (
+	AgentWikiRefreshOutcomeKindApplied    AgentWikiRefreshOutcomeKind = "applied"
+	AgentWikiRefreshOutcomeKindConflicted AgentWikiRefreshOutcomeKind = "conflicted"
+	AgentWikiRefreshOutcomeKindFailed     AgentWikiRefreshOutcomeKind = "failed"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiRefreshOutcomeKind enum.
+func (e AgentWikiRefreshOutcomeKind) Valid() bool {
+	switch e {
+	case AgentWikiRefreshOutcomeKindApplied:
+		return true
+	case AgentWikiRefreshOutcomeKindConflicted:
+		return true
+	case AgentWikiRefreshOutcomeKindFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiRefreshStatus.
+const (
+	AgentWikiRefreshStatusConflicted AgentWikiRefreshStatus = "conflicted"
+	AgentWikiRefreshStatusFailed     AgentWikiRefreshStatus = "failed"
+	AgentWikiRefreshStatusSettled    AgentWikiRefreshStatus = "settled"
+	AgentWikiRefreshStatusStaging    AgentWikiRefreshStatus = "staging"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiRefreshStatus enum.
+func (e AgentWikiRefreshStatus) Valid() bool {
+	switch e {
+	case AgentWikiRefreshStatusConflicted:
+		return true
+	case AgentWikiRefreshStatusFailed:
+		return true
+	case AgentWikiRefreshStatusSettled:
+		return true
+	case AgentWikiRefreshStatusStaging:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiRelatedMatchMode.
+const (
+	AgentWikiRelatedMatchModeLexical  AgentWikiRelatedMatchMode = "lexical"
+	AgentWikiRelatedMatchModeSemantic AgentWikiRelatedMatchMode = "semantic"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiRelatedMatchMode enum.
+func (e AgentWikiRelatedMatchMode) Valid() bool {
+	switch e {
+	case AgentWikiRelatedMatchModeLexical:
+		return true
+	case AgentWikiRelatedMatchModeSemantic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiRelatedMode.
+const (
+	AgentWikiRelatedModeLexical     AgentWikiRelatedMode = "lexical"
+	AgentWikiRelatedModeSemantic    AgentWikiRelatedMode = "semantic"
+	AgentWikiRelatedModeUnavailable AgentWikiRelatedMode = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiRelatedMode enum.
+func (e AgentWikiRelatedMode) Valid() bool {
+	switch e {
+	case AgentWikiRelatedModeLexical:
+		return true
+	case AgentWikiRelatedModeSemantic:
+		return true
+	case AgentWikiRelatedModeUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiSourceRejectionReason.
+const (
+	AgentWikiSourceRejectionReasonImportPending   AgentWikiSourceRejectionReason = "import_pending"
+	AgentWikiSourceRejectionReasonNoText          AgentWikiSourceRejectionReason = "no_text"
+	AgentWikiSourceRejectionReasonScanned         AgentWikiSourceRejectionReason = "scanned"
+	AgentWikiSourceRejectionReasonTextPending     AgentWikiSourceRejectionReason = "text_pending"
+	AgentWikiSourceRejectionReasonTooLarge        AgentWikiSourceRejectionReason = "too_large"
+	AgentWikiSourceRejectionReasonUnreadable      AgentWikiSourceRejectionReason = "unreadable"
+	AgentWikiSourceRejectionReasonUnsupportedType AgentWikiSourceRejectionReason = "unsupported_type"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiSourceRejectionReason enum.
+func (e AgentWikiSourceRejectionReason) Valid() bool {
+	switch e {
+	case AgentWikiSourceRejectionReasonImportPending:
+		return true
+	case AgentWikiSourceRejectionReasonNoText:
+		return true
+	case AgentWikiSourceRejectionReasonScanned:
+		return true
+	case AgentWikiSourceRejectionReasonTextPending:
+		return true
+	case AgentWikiSourceRejectionReasonTooLarge:
+		return true
+	case AgentWikiSourceRejectionReasonUnreadable:
+		return true
+	case AgentWikiSourceRejectionReasonUnsupportedType:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWikiState.
+const (
+	AgentWikiStateFailed     AgentWikiState = "failed"
+	AgentWikiStateIdle       AgentWikiState = "idle"
+	AgentWikiStateRefreshing AgentWikiState = "refreshing"
+)
+
+// Valid indicates whether the value is a known member of the AgentWikiState enum.
+func (e AgentWikiState) Valid() bool {
+	switch e {
+	case AgentWikiStateFailed:
+		return true
+	case AgentWikiStateIdle:
+		return true
+	case AgentWikiStateRefreshing:
 		return true
 	default:
 		return false
@@ -7006,6 +7315,29 @@ type AgentPersonalProfileWriteResponse struct {
 	RevisionId Id `json:"revision_id"`
 }
 
+// AgentPersonalWikiStatus defines model for AgentPersonalWikiStatus.
+type AgentPersonalWikiStatus struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt         *Timestamp            `json:"created_at,omitempty"`
+	CurrentRevisionId *string               `json:"current_revision_id,omitempty"`
+	Diagnostics       *AgentWikiDiagnostics `json:"diagnostics,omitempty"`
+
+	// FailureReason Actionable cause of the latest failed Personal Wiki refresh when known.
+	FailureReason       *AgentWikiFailureReason `json:"failure_reason,omitempty"`
+	Id                  *string                 `json:"id,omitempty"`
+	LatestRefreshId     *string                 `json:"latest_refresh_id,omitempty"`
+	OwnerActorId        string                  `json:"owner_actor_id"`
+	PreviewRevision     *int64                  `json:"preview_revision,omitempty"`
+	PublishedGeneration int64                   `json:"published_generation"`
+
+	// State Current synthesis lifecycle state of the Sponsor's Personal Wiki.
+	State    AgentWikiState `json:"state"`
+	TenantId string         `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
 // AgentPostRoomJuryVerdictRequest defines model for AgentPostRoomJuryVerdictRequest.
 type AgentPostRoomJuryVerdictRequest struct {
 	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
@@ -8453,6 +8785,210 @@ type AgentWebhookUpdateRequest struct {
 	WebhookId WebhookId `json:"webhook_id"`
 }
 
+// AgentWikiAnnotation defines model for AgentWikiAnnotation.
+type AgentWikiAnnotation struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt        Timestamp `json:"created_at"`
+	CreatedByActorId string    `json:"created_by_actor_id"`
+	Id               string    `json:"id"`
+
+	// Kind Human-authored curation constraint attached to a Personal Wiki page.
+	Kind          AgentWikiAnnotationKind `json:"kind"`
+	OwnerActorId  string                  `json:"owner_actor_id"`
+	PageKey       string                  `json:"page_key"`
+	TargetSection string                  `json:"target_section"`
+	TenantId      string                  `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentWikiAnnotationCreateRequest defines model for AgentWikiAnnotationCreateRequest.
+type AgentWikiAnnotationCreateRequest struct {
+	Content string `json:"content"`
+
+	// Kind Human-authored curation constraint attached to a Personal Wiki page.
+	Kind          AgentWikiAnnotationKind `json:"kind"`
+	OperationId   *string                 `json:"operation_id,omitempty"`
+	PageKey       string                  `json:"page_key"`
+	TargetSection *string                 `json:"target_section,omitempty"`
+}
+
+// AgentWikiAnnotationDeleteRequest defines model for AgentWikiAnnotationDeleteRequest.
+type AgentWikiAnnotationDeleteRequest struct {
+	AnnotationId string  `json:"annotation_id"`
+	OperationId  *string `json:"operation_id,omitempty"`
+	Rationale    *string `json:"rationale,omitempty"`
+}
+
+// AgentWikiAnnotationKind Human-authored curation constraint attached to a Personal Wiki page.
+type AgentWikiAnnotationKind string
+
+// AgentWikiAnnotationListResponse defines model for AgentWikiAnnotationListResponse.
+type AgentWikiAnnotationListResponse struct {
+	Items []AgentWikiAnnotation `json:"items"`
+}
+
+// AgentWikiAnnotationUpdateRequest defines model for AgentWikiAnnotationUpdateRequest.
+type AgentWikiAnnotationUpdateRequest struct {
+	AnnotationId string  `json:"annotation_id"`
+	Content      *string `json:"content,omitempty"`
+
+	// Kind Human-authored curation constraint attached to a Personal Wiki page.
+	Kind          *AgentWikiAnnotationKind `json:"kind,omitempty"`
+	OperationId   *string                  `json:"operation_id,omitempty"`
+	TargetSection *string                  `json:"target_section,omitempty"`
+}
+
+// AgentWikiCollectionCounts defines model for AgentWikiCollectionCounts.
+type AgentWikiCollectionCounts struct {
+	Adrs     int `json:"adrs"`
+	Clients  int `json:"clients"`
+	Contacts int `json:"contacts"`
+	Ideas    int `json:"ideas"`
+	Projects int `json:"projects"`
+	Runbooks int `json:"runbooks"`
+	Sessions int `json:"sessions"`
+	Topics   int `json:"topics"`
+	Total    int `json:"total"`
+}
+
+// AgentWikiDeferredSourceKind defines model for AgentWikiDeferredSourceKind.
+type AgentWikiDeferredSourceKind string
+
+// AgentWikiDeferredSourceSample defines model for AgentWikiDeferredSourceSample.
+type AgentWikiDeferredSourceSample struct {
+	SourceId   string                        `json:"source_id"`
+	SourceKind AgentWikiDeferredSourceKind   `json:"source_kind"`
+	Status     AgentWikiDeferredSourceStatus `json:"status"`
+	Title      string                        `json:"title"`
+	Tries      int                           `json:"tries"`
+}
+
+// AgentWikiDeferredSourceStatus defines model for AgentWikiDeferredSourceStatus.
+type AgentWikiDeferredSourceStatus string
+
+// AgentWikiDiagnostics defines model for AgentWikiDiagnostics.
+type AgentWikiDiagnostics struct {
+	Collections AgentWikiCollectionCounts `json:"collections"`
+
+	// LastFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastFailedAt *Timestamp `json:"last_failed_at,omitempty"`
+
+	// LastSucceededAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSucceededAt *Timestamp                         `json:"last_succeeded_at,omitempty"`
+	LatestRefresh   *AgentWikiDiagnosticsLatestRefresh `json:"latest_refresh,omitempty"`
+	Sources         AgentWikiSourceDiagnostics         `json:"sources"`
+}
+
+// AgentWikiDiagnosticsLatestRefresh defines model for AgentWikiDiagnosticsLatestRefresh.
+type AgentWikiDiagnosticsLatestRefresh struct {
+	CaptureId *string `json:"capture_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt         Timestamp                       `json:"created_at"`
+	ErrorCode         *AgentWikiDispatchFailureReason `json:"error_code,omitempty"`
+	FollowupRequested bool                            `json:"followup_requested"`
+	Id                string                          `json:"id"`
+	Outcome           *AgentWikiRefreshOutcomeKind    `json:"outcome,omitempty"`
+	SourcesDeferred   bool                            `json:"sources_deferred"`
+	Status            AgentWikiRefreshStatus          `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentWikiDispatchFailureReason defines model for AgentWikiDispatchFailureReason.
+type AgentWikiDispatchFailureReason string
+
+// AgentWikiExcludedSourceSample defines model for AgentWikiExcludedSourceSample.
+type AgentWikiExcludedSourceSample struct {
+	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DecidedAt  *Timestamp                     `json:"decided_at,omitempty"`
+	DocumentId string                         `json:"document_id"`
+	Reason     AgentWikiSourceRejectionReason `json:"reason"`
+	Source     string                         `json:"source"`
+	Title      string                         `json:"title"`
+}
+
+// AgentWikiFailureReason Actionable cause of the latest failed Personal Wiki refresh when known.
+type AgentWikiFailureReason string
+
+// AgentWikiGraphResponse defines model for AgentWikiGraphResponse.
+type AgentWikiGraphResponse struct {
+	Available    bool    `json:"available"`
+	Bytes        int     `json:"bytes"`
+	ContentType  string  `json:"content_type"`
+	Html         *string `json:"html,omitempty"`
+	HtmlIncluded bool    `json:"html_included"`
+	Sha256       string  `json:"sha256"`
+}
+
+// AgentWikiMemoryEntry defines model for AgentWikiMemoryEntry.
+type AgentWikiMemoryEntry struct {
+	Content string                       `json:"content"`
+	Date    *openapi_types.Date          `json:"date,omitempty"`
+	Id      string                       `json:"id"`
+	Kind    AgentWikiMemoryEntryKind     `json:"kind"`
+	Meeting *AgentWikiMemoryMeetingFiles `json:"meeting,omitempty"`
+	Path    string                       `json:"path"`
+	Summary string                       `json:"summary"`
+	Title   string                       `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentWikiMemoryEntryKind defines model for AgentWikiMemoryEntryKind.
+type AgentWikiMemoryEntryKind string
+
+// AgentWikiMemoryGetRequest defines model for AgentWikiMemoryGetRequest.
+type AgentWikiMemoryGetRequest struct {
+	EntryId string `json:"entry_id"`
+}
+
+// AgentWikiMemoryListResponse defines model for AgentWikiMemoryListResponse.
+type AgentWikiMemoryListResponse struct {
+	Items      []AgentWikiMemoryEntry `json:"items"`
+	NextCursor *string                `json:"next_cursor,omitempty"`
+}
+
+// AgentWikiMemoryMeetingFiles defines model for AgentWikiMemoryMeetingFiles.
+type AgentWikiMemoryMeetingFiles struct {
+	CaptureId           string `json:"capture_id"`
+	RecordingDocumentId string `json:"recording_document_id"`
+	RecordingFilename   string `json:"recording_filename"`
+	RecordingVersionId  string `json:"recording_version_id"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt            Timestamp `json:"started_at"`
+	SummaryPath          *string   `json:"summary_path,omitempty"`
+	SummaryReady         bool      `json:"summary_ready"`
+	Title                *string   `json:"title,omitempty"`
+	TranscriptDocumentId string    `json:"transcript_document_id"`
+	TranscriptVersionId  string    `json:"transcript_version_id"`
+}
+
+// AgentWikiPreviewPage defines model for AgentWikiPreviewPage.
+type AgentWikiPreviewPage struct {
+	Bytes    int    `json:"bytes"`
+	Markdown string `json:"markdown"`
+	PageKey  string `json:"page_key"`
+}
+
+// AgentWikiPreviewResponse defines model for AgentWikiPreviewResponse.
+type AgentWikiPreviewResponse struct {
+	Pages           []AgentWikiPreviewPage `json:"pages"`
+	PreviewRevision int64                  `json:"preview_revision"`
+	RefreshId       *string                `json:"refresh_id,omitempty"`
+	Truncated       bool                   `json:"truncated"`
+
+	// WikiState Current synthesis lifecycle state of the Sponsor's Personal Wiki.
+	WikiState AgentWikiState `json:"wiki_state"`
+}
+
 // AgentWikiProposal defines model for AgentWikiProposal.
 type AgentWikiProposal struct {
 	Content string `json:"content"`
@@ -8480,6 +9016,80 @@ type AgentWikiProposalStatus string
 
 // AgentWikiProposalKind Kind of structured Personal Wiki write proposal submitted by an Agent.
 type AgentWikiProposalKind string
+
+// AgentWikiRefreshOutcome Admission outcome of a Personal Wiki refresh request.
+type AgentWikiRefreshOutcome string
+
+// AgentWikiRefreshOutcomeKind defines model for AgentWikiRefreshOutcomeKind.
+type AgentWikiRefreshOutcomeKind string
+
+// AgentWikiRefreshRequest defines model for AgentWikiRefreshRequest.
+type AgentWikiRefreshRequest struct {
+	// Date Optional business date (YYYY-MM-DD) scoping refresh idempotency.
+	Date        *openapi_types.Date `json:"date,omitempty"`
+	DocumentIds *[]string           `json:"document_ids,omitempty"`
+	OperationId *string             `json:"operation_id,omitempty"`
+	PageKeys    *[]string           `json:"page_keys,omitempty"`
+}
+
+// AgentWikiRefreshResponse defines model for AgentWikiRefreshResponse.
+type AgentWikiRefreshResponse struct {
+	// Outcome Admission outcome of a Personal Wiki refresh request.
+	Outcome   AgentWikiRefreshOutcome `json:"outcome"`
+	RefreshId *string                 `json:"refresh_id,omitempty"`
+}
+
+// AgentWikiRefreshStatus defines model for AgentWikiRefreshStatus.
+type AgentWikiRefreshStatus string
+
+// AgentWikiRelatedMatchMode defines model for AgentWikiRelatedMatchMode.
+type AgentWikiRelatedMatchMode string
+
+// AgentWikiRelatedMode defines model for AgentWikiRelatedMode.
+type AgentWikiRelatedMode string
+
+// AgentWikiRelatedPage defines model for AgentWikiRelatedPage.
+type AgentWikiRelatedPage struct {
+	Collection string                    `json:"collection"`
+	DocumentId *string                   `json:"document_id,omitempty"`
+	MatchMode  AgentWikiRelatedMatchMode `json:"match_mode"`
+	PageKey    string                    `json:"page_key"`
+	Similarity float32                   `json:"similarity"`
+	Summary    string                    `json:"summary"`
+	Title      string                    `json:"title"`
+}
+
+// AgentWikiRelatedRequest defines model for AgentWikiRelatedRequest.
+type AgentWikiRelatedRequest struct {
+	DocumentId string    `json:"document_id"`
+	Exclude    *[]string `json:"exclude,omitempty"`
+	Limit      *int      `json:"limit,omitempty"`
+	PageKey    *string   `json:"page_key,omitempty"`
+}
+
+// AgentWikiRelatedResponse defines model for AgentWikiRelatedResponse.
+type AgentWikiRelatedResponse struct {
+	Items         []AgentWikiRelatedPage `json:"items"`
+	Mode          AgentWikiRelatedMode   `json:"mode"`
+	SourcePageKey *string                `json:"source_page_key,omitempty"`
+}
+
+// AgentWikiSourceDiagnostics defines model for AgentWikiSourceDiagnostics.
+type AgentWikiSourceDiagnostics struct {
+	DeferredCount   int                             `json:"deferred_count"`
+	DeferredSamples []AgentWikiDeferredSourceSample `json:"deferred_samples"`
+	ExcludedCount   int                             `json:"excluded_count"`
+	ExcludedSamples []AgentWikiExcludedSourceSample `json:"excluded_samples"`
+	PendingCount    int                             `json:"pending_count"`
+	PublishedCount  int                             `json:"published_count"`
+	UsableCount     int                             `json:"usable_count"`
+}
+
+// AgentWikiSourceRejectionReason defines model for AgentWikiSourceRejectionReason.
+type AgentWikiSourceRejectionReason string
+
+// AgentWikiState Current synthesis lifecycle state of the Sponsor's Personal Wiki.
+type AgentWikiState string
 
 // AgentWorkItem defines model for AgentWorkItem.
 type AgentWorkItem struct {
@@ -10856,6 +11466,28 @@ type GetAgentMagpieStatusParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
+// ListAgentWikiAnnotationsParams defines parameters for ListAgentWikiAnnotations.
+type ListAgentWikiAnnotationsParams struct {
+	PageKey *string `form:"page_key,omitempty" json:"page_key,omitempty"`
+}
+
+// GetAgentWikiGraphParams defines parameters for GetAgentWikiGraph.
+type GetAgentWikiGraphParams struct {
+	IncludeHtml *bool `form:"include_html,omitempty" json:"include_html,omitempty"`
+}
+
+// ListAgentWikiMemoryParams defines parameters for ListAgentWikiMemory.
+type ListAgentWikiMemoryParams struct {
+	Kind   *AgentWikiMemoryEntryKind `form:"kind,omitempty" json:"kind,omitempty"`
+	Cursor *string                   `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int                      `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetAgentWikiPreviewParams defines parameters for GetAgentWikiPreview.
+type GetAgentWikiPreviewParams struct {
+	RefreshId *string `form:"refresh_id,omitempty" json:"refresh_id,omitempty"`
+}
+
 // GetAgentAccountProfileJSONRequestBody defines body for GetAgentAccountProfile for application/json ContentType.
 type GetAgentAccountProfileJSONRequestBody = AgentAccountProfileQueryRequest
 
@@ -11282,8 +11914,20 @@ type RotateAgentWebhookSecretJSONRequestBody = AgentWebhookIdRequest
 // UpdateAgentWebhookJSONRequestBody defines body for UpdateAgentWebhook for application/json ContentType.
 type UpdateAgentWebhookJSONRequestBody = AgentWebhookUpdateRequest
 
+// CreateAgentWikiAnnotationJSONRequestBody defines body for CreateAgentWikiAnnotation for application/json ContentType.
+type CreateAgentWikiAnnotationJSONRequestBody = AgentWikiAnnotationCreateRequest
+
+// DeleteAgentWikiAnnotationJSONRequestBody defines body for DeleteAgentWikiAnnotation for application/json ContentType.
+type DeleteAgentWikiAnnotationJSONRequestBody = AgentWikiAnnotationDeleteRequest
+
+// UpdateAgentWikiAnnotationJSONRequestBody defines body for UpdateAgentWikiAnnotation for application/json ContentType.
+type UpdateAgentWikiAnnotationJSONRequestBody = AgentWikiAnnotationUpdateRequest
+
 // ExportAgentWikiGardenJSONRequestBody defines body for ExportAgentWikiGarden for application/json ContentType.
 type ExportAgentWikiGardenJSONRequestBody = WikiGardenExportRequest
+
+// GetAgentWikiMemoryJSONRequestBody defines body for GetAgentWikiMemory for application/json ContentType.
+type GetAgentWikiMemoryJSONRequestBody = AgentWikiMemoryGetRequest
 
 // ExportAgentWikiPagesJSONRequestBody defines body for ExportAgentWikiPages for application/json ContentType.
 type ExportAgentWikiPagesJSONRequestBody = WikiSyncExportRequest
@@ -11293,6 +11937,12 @@ type PullAgentWikiCorrectionsJSONRequestBody = WikiSyncPullRequest
 
 // CreateAgentWikiProposalJSONRequestBody defines body for CreateAgentWikiProposal for application/json ContentType.
 type CreateAgentWikiProposalJSONRequestBody = AgentCreateWikiProposalRequest
+
+// RefreshAgentWikiJSONRequestBody defines body for RefreshAgentWiki for application/json ContentType.
+type RefreshAgentWikiJSONRequestBody = AgentWikiRefreshRequest
+
+// ListAgentWikiRelatedJSONRequestBody defines body for ListAgentWikiRelated for application/json ContentType.
+type ListAgentWikiRelatedJSONRequestBody = AgentWikiRelatedRequest
 
 // CreateAgentCliWorkItemJSONRequestBody defines body for CreateAgentCliWorkItem for application/json ContentType.
 type CreateAgentCliWorkItemJSONRequestBody = AgentCliWorkItemCreateRequest

@@ -3157,6 +3157,177 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/wiki/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Sponsor's Personal Wiki status, generation watermarks, and refresh diagnostics. */
+    get: operations["getAgentWikiStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request a full or targeted Personal Wiki refresh from Memory for the Sponsor. */
+    post: operations["refreshAgentWiki"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read completed preview pages from an active Personal Wiki refresh. */
+    get: operations["getAgentWikiPreview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/graph": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read metadata and optional rendered HTML for the Sponsor's Personal Knowledge Graph visualization. */
+    get: operations["getAgentWikiGraph"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/related": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Find Top-K semantically or lexically related published Personal Wiki pages. */
+    post: operations["listAgentWikiRelated"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/annotations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List pinned facts, corrections, and archive exclusions for the Sponsor's Personal Wiki. */
+    get: operations["listAgentWikiAnnotations"];
+    put?: never;
+    /** Create a pinned fact, correction, or archive exclusion on a Personal Wiki page. */
+    post: operations["createAgentWikiAnnotation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/annotations/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update an existing Personal Wiki annotation for the Sponsor. */
+    post: operations["updateAgentWikiAnnotation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/annotations/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Personal Wiki annotation deletion behind a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["deleteAgentWikiAnnotation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/memory": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List displayable daily, weekly, and meeting Personal Memory entries for the Sponsor. */
+    get: operations["listAgentWikiMemory"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/memory/get": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read one displayable Personal Memory entry for the Sponsor. */
+    post: operations["getAgentWikiMemory"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -8079,6 +8250,258 @@ export interface components {
       room_id: string;
       message_id: string;
       pinned: boolean;
+    };
+    /**
+     * @description Current synthesis lifecycle state of the Sponsor's Personal Wiki.
+     * @enum {string}
+     */
+    AgentWikiState: "idle" | "refreshing" | "failed";
+    /**
+     * @description Actionable cause of the latest failed Personal Wiki refresh when known.
+     * @enum {string}
+     */
+    AgentWikiFailureReason:
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_rate_limited"
+      | "runtime_unavailable";
+    /** @enum {string} */
+    AgentWikiRefreshStatus: "staging" | "settled" | "conflicted" | "failed";
+    /** @enum {string} */
+    AgentWikiRefreshOutcomeKind: "applied" | "conflicted" | "failed";
+    /** @enum {string} */
+    AgentWikiDispatchFailureReason:
+      | "object_unavailable"
+      | "object_mismatch"
+      | "candidate_unavailable"
+      | "candidate_invalid"
+      | "settlement_unavailable"
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_rate_limited"
+      | "runtime_unavailable";
+    AgentWikiDiagnosticsLatestRefresh: {
+      id: string;
+      status: components["schemas"]["AgentWikiRefreshStatus"];
+      outcome?: components["schemas"]["AgentWikiRefreshOutcomeKind"];
+      error_code?: components["schemas"]["AgentWikiDispatchFailureReason"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      sources_deferred: boolean;
+      followup_requested: boolean;
+      capture_id?: string;
+    };
+    /** @enum {string} */
+    AgentWikiDeferredSourceKind: "document" | "session";
+    /** @enum {string} */
+    AgentWikiDeferredSourceStatus: "pending" | "unsettled";
+    AgentWikiDeferredSourceSample: {
+      source_id: string;
+      source_kind: components["schemas"]["AgentWikiDeferredSourceKind"];
+      title: string;
+      status: components["schemas"]["AgentWikiDeferredSourceStatus"];
+      tries: number;
+    };
+    /** @enum {string} */
+    AgentWikiSourceRejectionReason:
+      | "unsupported_type"
+      | "too_large"
+      | "unreadable"
+      | "scanned"
+      | "no_text"
+      | "import_pending"
+      | "text_pending";
+    AgentWikiExcludedSourceSample: {
+      document_id: string;
+      title: string;
+      source: string;
+      reason: components["schemas"]["AgentWikiSourceRejectionReason"];
+      decided_at?: components["schemas"]["Timestamp"];
+    };
+    AgentWikiSourceDiagnostics: {
+      usable_count: number;
+      published_count: number;
+      pending_count: number;
+      deferred_count: number;
+      excluded_count: number;
+      deferred_samples: components["schemas"]["AgentWikiDeferredSourceSample"][];
+      excluded_samples: components["schemas"]["AgentWikiExcludedSourceSample"][];
+    };
+    AgentWikiCollectionCounts: {
+      projects: number;
+      topics: number;
+      contacts: number;
+      clients: number;
+      sessions: number;
+      adrs: number;
+      runbooks: number;
+      ideas: number;
+      total: number;
+    };
+    AgentWikiDiagnostics: {
+      last_succeeded_at?: components["schemas"]["Timestamp"];
+      last_failed_at?: components["schemas"]["Timestamp"];
+      latest_refresh?: components["schemas"]["AgentWikiDiagnosticsLatestRefresh"];
+      sources: components["schemas"]["AgentWikiSourceDiagnostics"];
+      collections: components["schemas"]["AgentWikiCollectionCounts"];
+    };
+    AgentPersonalWikiStatus: {
+      id?: string;
+      tenant_id: string;
+      owner_actor_id: string;
+      /** Format: int64 */
+      published_generation: number;
+      state: components["schemas"]["AgentWikiState"];
+      failure_reason?: components["schemas"]["AgentWikiFailureReason"];
+      /** Format: int64 */
+      preview_revision?: number;
+      latest_refresh_id?: string;
+      current_revision_id?: string;
+      created_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+      diagnostics?: components["schemas"]["AgentWikiDiagnostics"];
+    };
+    AgentWikiRefreshRequest: {
+      /**
+       * Format: date
+       * @description Optional business date (YYYY-MM-DD) scoping refresh idempotency.
+       */
+      date?: string;
+      page_keys?: string[];
+      document_ids?: string[];
+      operation_id?: string;
+    };
+    /**
+     * @description Admission outcome of a Personal Wiki refresh request.
+     * @enum {string}
+     */
+    AgentWikiRefreshOutcome:
+      | "accepted"
+      | "already_latest"
+      | "in_progress"
+      | "no_sources";
+    AgentWikiRefreshResponse: {
+      outcome: components["schemas"]["AgentWikiRefreshOutcome"];
+      refresh_id?: string;
+    };
+    AgentWikiPreviewPage: {
+      page_key: string;
+      markdown: string;
+      bytes: number;
+    };
+    AgentWikiPreviewResponse: {
+      wiki_state: components["schemas"]["AgentWikiState"];
+      refresh_id?: string;
+      /** Format: int64 */
+      preview_revision: number;
+      pages: components["schemas"]["AgentWikiPreviewPage"][];
+      truncated: boolean;
+    };
+    AgentWikiGraphResponse: {
+      available: boolean;
+      content_type: string;
+      bytes: number;
+      sha256: string;
+      html_included: boolean;
+      html?: string;
+    };
+    AgentWikiRelatedRequest: {
+      document_id: string;
+      page_key?: string;
+      exclude?: string[];
+      limit?: number;
+    };
+    /** @enum {string} */
+    AgentWikiRelatedMode: "semantic" | "lexical" | "unavailable";
+    /** @enum {string} */
+    AgentWikiRelatedMatchMode: "semantic" | "lexical";
+    AgentWikiRelatedPage: {
+      page_key: string;
+      document_id?: string;
+      collection: string;
+      title: string;
+      summary: string;
+      similarity: number;
+      match_mode: components["schemas"]["AgentWikiRelatedMatchMode"];
+    };
+    AgentWikiRelatedResponse: {
+      mode: components["schemas"]["AgentWikiRelatedMode"];
+      source_page_key?: string;
+      items: components["schemas"]["AgentWikiRelatedPage"][];
+    };
+    /**
+     * @description Human-authored curation constraint attached to a Personal Wiki page.
+     * @enum {string}
+     */
+    AgentWikiAnnotationKind: "pinned_fact" | "correction" | "archive_exclude";
+    AgentWikiAnnotation: {
+      id: string;
+      tenant_id: string;
+      owner_actor_id: string;
+      page_key: string;
+      kind: components["schemas"]["AgentWikiAnnotationKind"];
+      target_section: string;
+      content: string;
+      created_by_actor_id: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentWikiAnnotationListResponse: {
+      items: components["schemas"]["AgentWikiAnnotation"][];
+    };
+    AgentWikiAnnotationCreateRequest: {
+      page_key: string;
+      kind: components["schemas"]["AgentWikiAnnotationKind"];
+      target_section?: string;
+      content: string;
+      operation_id?: string;
+    };
+    AgentWikiAnnotationUpdateRequest: {
+      annotation_id: string;
+      kind?: components["schemas"]["AgentWikiAnnotationKind"];
+      target_section?: string;
+      content?: string;
+      operation_id?: string;
+    };
+    AgentWikiAnnotationDeleteRequest: {
+      annotation_id: string;
+      rationale?: string;
+      operation_id?: string;
+    };
+    /** @enum {string} */
+    AgentWikiMemoryEntryKind: "daily" | "weekly" | "meeting";
+    AgentWikiMemoryMeetingFiles: {
+      capture_id: string;
+      started_at: components["schemas"]["Timestamp"];
+      recording_document_id: string;
+      recording_version_id: string;
+      recording_filename: string;
+      transcript_document_id: string;
+      transcript_version_id: string;
+      summary_ready: boolean;
+      summary_path?: string;
+      title?: string;
+    };
+    AgentWikiMemoryEntry: {
+      id: string;
+      kind: components["schemas"]["AgentWikiMemoryEntryKind"];
+      meeting?: components["schemas"]["AgentWikiMemoryMeetingFiles"];
+      path: string;
+      title: string;
+      summary: string;
+      updated_at: components["schemas"]["Timestamp"];
+      /** Format: date */
+      date?: string;
+      content: string;
+    };
+    AgentWikiMemoryListResponse: {
+      items: components["schemas"]["AgentWikiMemoryEntry"][];
+      next_cursor?: string;
+    };
+    AgentWikiMemoryGetRequest: {
+      entry_id: string;
     };
   };
   responses: {
@@ -13979,6 +14402,336 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentMessagePinMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWikiStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal Wiki status and diagnostics projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPersonalWikiStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  refreshAgentWiki: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Wiki already matches current sources or has no bound sources yet. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiRefreshResponse"];
+        };
+      };
+      /** @description Refresh admitted or already in progress. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiRefreshResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWikiPreview: {
+    parameters: {
+      query?: {
+        refresh_id?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Preview pages generated so far for the active refresh. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiPreviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWikiGraph: {
+    parameters: {
+      query?: {
+        include_html?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Knowledge Graph visualization metadata and optional HTML body. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiGraphResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentWikiRelated: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiRelatedRequest"];
+      };
+    };
+    responses: {
+      /** @description Top-K implicit related Personal Wiki pages and ranking mode. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiRelatedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentWikiAnnotations: {
+    parameters: {
+      query?: {
+        page_key?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Human curation annotations for the Personal Wiki. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiAnnotationListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiAnnotationCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Personal Wiki annotation. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiAnnotation"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiAnnotationUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Personal Wiki annotation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiAnnotation"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiAnnotationDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentWikiMemory: {
+    parameters: {
+      query?: {
+        kind?: components["schemas"]["AgentWikiMemoryEntryKind"];
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Page of displayable Personal Memory entries. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiMemoryListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWikiMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWikiMemoryGetRequest"];
+      };
+    };
+    responses: {
+      /** @description Full Personal Memory entry content and meeting linkage when applicable. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWikiMemoryEntry"];
         };
       };
       400: components["responses"]["BadRequest"];

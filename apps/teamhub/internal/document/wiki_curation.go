@@ -313,6 +313,38 @@ func (s *Service) ListWikiPageAnnotations(
 	return items, nil
 }
 
+// GetWikiPageAnnotation returns one curation annotation owned by the signed-in
+// Human in one Tenant.
+func (s *Service) GetWikiPageAnnotation(
+	ctx context.Context,
+	accountID, tenantID, annotationID string,
+) (WikiPageAnnotation, error) {
+	if !wikiCandidateIDPattern.MatchString(annotationID) {
+		return WikiPageAnnotation{}, ErrInvalidInput
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return WikiPageAnnotation{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	ownerActorID, err := resolveActiveHumanActorTx(ctx, tx, accountID, tenantID)
+	if err != nil {
+		return WikiPageAnnotation{}, err
+	}
+	row, err := store.New(tx).GetWikiPageAnnotation(ctx, store.GetWikiPageAnnotationParams{
+		ID:           annotationID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WikiPageAnnotation{}, ErrNotFound
+	}
+	if err != nil {
+		return WikiPageAnnotation{}, err
+	}
+	return wikiPageAnnotationFromStore(row), nil
+}
+
 // CreateWikiPageAnnotation stores a new pinned fact, correction, or archive
 // exclusion on one Personal Wiki page for the signed-in Human.
 func (s *Service) CreateWikiPageAnnotation(
