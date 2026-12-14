@@ -73,6 +73,26 @@ export function formatRuntimeSummary(parts: {
     .join(" · ");
 }
 
+function isComputerReady(computer: AgentPackageTargetComputer): boolean {
+  return (
+    Array.isArray(computer.workspace_grants) &&
+    computer.workspace_grants.length > 0 &&
+    Array.isArray(computer.runtimes) &&
+    computer.runtimes.some(
+      (runtime) => Array.isArray(runtime.models) && runtime.models.length > 0,
+    )
+  );
+}
+
+export function isCompleteRuntimeDraft(draft: TargetRuntimeDraft): boolean {
+  return Boolean(
+    draft.computerId &&
+    draft.workspaceGrantId &&
+    draft.runtimeType &&
+    draft.model,
+  );
+}
+
 export function resolveDraftForComputer(
   computers: readonly AgentPackageTargetComputer[],
   draft: TargetRuntimeDraft,
@@ -84,6 +104,8 @@ export function resolveDraftForComputer(
     : [];
   const computer =
     safeComputers.find((c) => c.computer_id === draft.computerId) ??
+    safeComputers.find((c) => c.status === "online" && isComputerReady(c)) ??
+    safeComputers.find((c) => isComputerReady(c)) ??
     safeComputers[0];
   if (!computer) return {};
   const grants = Array.isArray(computer.workspace_grants)
@@ -98,12 +120,12 @@ export function resolveDraftForComputer(
       (r) =>
         r.status === "ready" && Array.isArray(r.models) && r.models.length > 0,
     ) ??
+    runtimes.find((r) => Array.isArray(r.models) && r.models.length > 0) ??
     runtimes[0];
   const models = Array.isArray(runtime?.models) ? runtime.models : [];
+  const defaultModel = runtime?.default_model?.trim() || undefined;
   const model =
-    models.find((item) => item === draft.model) ??
-    runtime?.default_model ??
-    models[0];
+    models.find((item) => item === draft.model) ?? defaultModel ?? models[0];
   return {
     computerId: computer.computer_id,
     workspaceGrantId: grant?.grant_id,
@@ -121,15 +143,7 @@ export function hasReadyComputerRuntime(
   )
     ? computers
     : [];
-  return safeComputers.some(
-    (computer) =>
-      Array.isArray(computer.workspace_grants) &&
-      computer.workspace_grants.length > 0 &&
-      Array.isArray(computer.runtimes) &&
-      computer.runtimes.some(
-        (runtime) => Array.isArray(runtime.models) && runtime.models.length > 0,
-      ),
-  );
+  return safeComputers.some((computer) => isComputerReady(computer));
 }
 
 export function RuntimeMatchBadge({
@@ -274,7 +288,8 @@ export function InlineRuntimeSelector({
             const nextModels = Array.isArray(nextRuntime?.models)
               ? nextRuntime.models
               : [];
-            const nextModel = nextRuntime?.default_model ?? nextModels[0];
+            const nextModel =
+              nextRuntime?.default_model?.trim() || nextModels[0];
             onChange({
               ...resolved,
               runtimeType,

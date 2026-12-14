@@ -188,6 +188,16 @@ type ImportOutcome struct {
 	Redactions          []RedactionItem
 }
 
+type mcpServerStore interface {
+	SetAgentInheritShared(ctx context.Context, accountID, tenantID, agentActorID string, inherit bool) (httpapi.AgentMcpSettingsResponse, error)
+	ListAgentServers(ctx context.Context, accountID, tenantID, agentActorID string) (httpapi.AgentMcpServerListResponse, error)
+	CreateAgentServer(ctx context.Context, accountID, tenantID, agentActorID string, req httpapi.AgentMcpServerCreateRequest) (httpapi.AgentMcpServer, error)
+	ListTenantSharedServers(ctx context.Context, accountID, tenantID string) (httpapi.TenantSharedMcpServerListResponse, error)
+	CreateTenantSharedServer(ctx context.Context, accountID, tenantID string, req httpapi.AgentMcpServerCreateRequest) (httpapi.AgentMcpServer, error)
+}
+
+var _ mcpServerStore = (*mcpserver.Service)(nil)
+
 // Service coordinates Agent package and full-machine bundle export/import
 // against TeamHub's existing storage tables and domain services with zero SQL migrations.
 type Service struct {
@@ -196,7 +206,7 @@ type Service struct {
 	agents            *agentregistry.Service
 	agentRuntimeState *agentruntimestate.Service
 	collaboration     *collaboration.Service
-	mcpServers        *mcpserver.Service
+	mcpServers        mcpServerStore
 	logger            *slog.Logger
 }
 
@@ -213,13 +223,17 @@ func NewService(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var mcpStore mcpServerStore
+	if mcpServers != nil {
+		mcpStore = mcpServers
+	}
 	return &Service{
 		pool:              pool,
 		artifacts:         artifacts,
 		agents:            agents,
 		agentRuntimeState: agentRuntimeState,
 		collaboration:     collab,
-		mcpServers:        mcpServers,
+		mcpServers:        mcpStore,
 		logger:            logger,
 	}
 }
