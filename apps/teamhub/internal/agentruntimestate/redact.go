@@ -88,10 +88,6 @@ var (
 	routineRunBasicAuthPattern = regexp.MustCompile(`(?i)\bbasic[ \t]+([A-Za-z0-9+/]{6,}={0,2})`)
 )
 
-// StripHostPaths redacts local host filesystem paths (case-insensitive macOS,
-// Linux, and Windows user/private paths, space-containing directory segments,
-// home-relative ~/... paths, Windows UNC \\server\share paths, and file://
-// URLs) before returning text to Agents or persisting run summaries.
 // SensitiveSecretPatterns returns a defensive copy of the compiled secret
 // redaction patterns shared between routine run logs and Agent-visible text.
 func SensitiveSecretPatterns() []*regexp.Regexp {
@@ -100,8 +96,10 @@ func SensitiveSecretPatterns() []*regexp.Regexp {
 	return out
 }
 
-// StripHostPaths redacts local host filesystem paths (POSIX, macOS, Windows
-// drive/UNC, and home-tilde paths) while preserving surrounding non-path prose.
+// StripHostPaths redacts local host filesystem paths (case-insensitive macOS,
+// Linux, and Windows user/private paths, space-containing directory segments,
+// home-relative ~/... paths, Windows UNC \\server\share paths, and file://
+// URLs) before returning text to Agents or persisting run summaries.
 func StripHostPaths(value string) string {
 	out := value
 	for _, rule := range hostPathRules {
