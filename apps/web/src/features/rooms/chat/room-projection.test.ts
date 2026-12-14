@@ -16,6 +16,7 @@ import {
   roomMembersQueryKey,
   roomMessagesQueryKey,
   roomTeamMdQueryKey,
+  routineRunsQueryPrefix,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
@@ -734,6 +735,35 @@ describe("Room projection", () => {
     expect(invalidateQueries.mock.calls.map(([filters]) => filters)).toEqual([
       {
         queryKey: roomMembersQueryKey("tenant-1", "room-1"),
+        refetchType: "none",
+      },
+    ]);
+  });
+
+  it("refreshes open routine run history queries on agent_run.status_changed", async () => {
+    const queryClient = new QueryClient();
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
+    const projection = createRoomProjection({
+      queryClient,
+      roomId: "room-1",
+      tenantId: "tenant-1",
+    });
+
+    await projection.applyEvent({
+      event_id: "event-run-status",
+      event_type: "agent_run.status_changed",
+      occurred_at: "2026-08-06T10:00:00Z",
+      payload: {
+        kind: "agent_run.status_changed",
+      },
+      room_id: "room-1",
+      room_seq: 1,
+      tenant_id: "tenant-1",
+    } as TeamHubRoomEvent);
+
+    expect(invalidateQueries.mock.calls.map(([filters]) => filters)).toEqual([
+      {
+        queryKey: routineRunsQueryPrefix("tenant-1"),
         refetchType: "none",
       },
     ]);

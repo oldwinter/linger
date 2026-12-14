@@ -4,8 +4,9 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
-  type EditableWaitEventSource,
+  browserTimeZone,
   formatHour,
+  KNOWN_EDITABLE_WAIT_SOURCES,
   localDateTime,
   normalizeGitHubWorkflowRunKey,
   type RoutineDraft,
@@ -56,12 +57,14 @@ const CRON_PRESETS: readonly (readonly [string, string])[] = [
 ];
 const GITHUB_EVENT_KIND_PRESETS = [
   "workflow_finished",
-  "checks_completed",
+  "ci_finished",
+  "ci_passed",
+  "ci_failed",
   "pr_opened",
-  "merged",
-  "review_submitted",
+  "pr_merged",
+  "review",
 ] as const;
-const LINEAR_EVENT_KIND_PRESETS = ["issue_updated", "comment_created"] as const;
+const LINEAR_EVENT_KIND_PRESETS = ["issue.update", "comment.create"] as const;
 
 export const DIALOG_FIELD_CLASS =
   "rounded-md border border-input bg-card px-3 text-sm font-normal text-foreground transition-colors duration-150 placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:outline-none focus:ring-2 focus:ring-ring";
@@ -92,22 +95,28 @@ export function RecurringEditor({
   cronValidationError,
   disabled,
   draft,
+  timezoneEdited = false,
   update,
 }: {
   cronPreview: string | null;
   cronValidationError: string | null;
   disabled: boolean;
   draft: RoutineDraft;
+  timezoneEdited?: boolean;
   update: (patch: Partial<RoutineDraft>) => void;
 }) {
   const t = useT();
   const when = recurringWhenOf(draft);
 
   function choose(next: RecurringWhen) {
+    const localClockTimezone =
+      draft.kind === "every_n_hours" && !timezoneEdited
+        ? { timezone: browserTimeZone() }
+        : {};
     if (next === "daily") {
-      update({ kind: "daily" });
+      update({ kind: "daily", ...localClockTimezone });
     } else if (next === "weekdays") {
-      update({ kind: "weekly", weekdays: [...MON_FRI] });
+      update({ kind: "weekly", weekdays: [...MON_FRI], ...localClockTimezone });
     } else if (next === "weekly") {
       update({
         kind: "weekly",
@@ -115,6 +124,7 @@ export function RecurringEditor({
           when === "weekly"
             ? draft.weekdays
             : [WEEKDAYS[(new Date().getDay() + 6) % 7]!],
+        ...localClockTimezone,
       });
     } else if (next === "hours") {
       update({
@@ -576,7 +586,7 @@ export function EventWaitEditor({
           disabled={disabled}
           onValueChange={(value) =>
             update({
-              waitEventSource: value as EditableWaitEventSource,
+              waitEventSource: value,
               ...(value !== "github" ? { waitWorkflowConclusion: "" } : {}),
             })
           }
@@ -585,6 +595,12 @@ export function EventWaitEditor({
           <SelectItem value="github">{t(m.eventSourceGithub)}</SelectItem>
           <SelectItem value="linear">{t(m.eventSourceLinear)}</SelectItem>
           <SelectItem value="webhook">{t(m.eventSourceWebhook)}</SelectItem>
+          {draft.waitEventSource &&
+          !KNOWN_EDITABLE_WAIT_SOURCES.has(draft.waitEventSource) ? (
+            <SelectItem value={draft.waitEventSource}>
+              {draft.waitEventSource}
+            </SelectItem>
+          ) : null}
         </Select>
       </div>
 
@@ -667,7 +683,22 @@ export function EventWaitEditor({
             <button
               aria-pressed={draft.waitWorkflowConclusion === ""}
               className="select-pill"
-              onClick={() => update({ waitWorkflowConclusion: "" })}
+              onClick={() => {
+                if (
+                  draft.waitWorkflowConclusion &&
+                  !activeKinds.includes("workflow_finished")
+                ) {
+                  update({
+                    waitEventKindsText: [
+                      ...activeKinds,
+                      "workflow_finished",
+                    ].join(", "),
+                    waitWorkflowConclusion: "",
+                  });
+                  return;
+                }
+                update({ waitWorkflowConclusion: "" });
+              }}
               type="button"
             >
               {t(m.conclusionAny)}
@@ -677,7 +708,19 @@ export function EventWaitEditor({
                 aria-pressed={draft.waitWorkflowConclusion === conclusion}
                 className="select-pill"
                 key={conclusion}
-                onClick={() => update({ waitWorkflowConclusion: conclusion })}
+                onClick={() =>
+                  update({
+                    waitWorkflowConclusion: conclusion,
+                    ...(!activeKinds.includes("workflow_finished")
+                      ? {
+                          waitEventKindsText: [
+                            ...activeKinds,
+                            "workflow_finished",
+                          ].join(", "),
+                        }
+                      : {}),
+                  })
+                }
                 type="button"
               >
                 {t(conclusionLabels[conclusion])}
@@ -733,11 +776,13 @@ export function EventWaitEditor({
 export function WatchPrEditor({
   disabled,
   draft,
+  isEditing = false,
   normalizedPrPreview,
   update,
 }: {
   disabled: boolean;
   draft: RoutineDraft;
+  isEditing?: boolean;
   normalizedPrPreview: string | null;
   update: (patch: Partial<RoutineDraft>) => void;
 }) {
@@ -755,17 +800,26 @@ export function WatchPrEditor({
 
   return (
     <div className="flex flex-col gap-3">
+      {isEditing ? (
+        <p className="rounded-md border border-border bg-app-surface-soft px-2.5 py-1.5 text-[11px] leading-4 text-muted-foreground">
+          {t(m.watchPrEditLockedHint)}
+        </p>
+      ) : null}
+
       <div className="flex flex-col gap-1 text-xs">
         <label className="flex flex-col gap-1">
           <span className="font-medium text-foreground">
             {t(m.watchPrLabel)}
           </span>
           <input
-            className={`${DIALOG_FIELD_CLASS} h-9 w-full font-mono text-xs`}
-            disabled={disabled}
+            className={`${DIALOG_FIELD_CLASS} h-9 w-full font-mono text-xs disabled:cursor-not-allowed disabled:opacity-60`}
+            disabled={disabled || isEditing}
             maxLength={512}
-            onChange={(event) => update({ watchPr: event.target.value })}
+            onChange={(event) => {
+              if (!isEditing) update({ watchPr: event.target.value });
+            }}
             placeholder={t(m.watchPrPlaceholder)}
+            readOnly={isEditing}
             required
             type="text"
             value={draft.watchPr}
@@ -826,9 +880,12 @@ export function WatchPrEditor({
           {([1, 2, 3] as const).map((count) => (
             <button
               aria-pressed={draft.watchPrMaxAttempts === count}
-              className="select-pill tabular-nums"
+              className="select-pill tabular-nums disabled:cursor-not-allowed disabled:opacity-60"
+              disabled={disabled || isEditing}
               key={count}
-              onClick={() => update({ watchPrMaxAttempts: count })}
+              onClick={() => {
+                if (!isEditing) update({ watchPrMaxAttempts: count });
+              }}
               type="button"
             >
               {t(m.watchPrAttemptsCount, { count })}

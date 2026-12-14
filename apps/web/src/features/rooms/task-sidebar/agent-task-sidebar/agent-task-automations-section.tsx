@@ -30,6 +30,7 @@ import {
   roomRoutinesQueryOptions,
 } from "../../room-queries";
 import {
+  isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   waitEventSourceLabel,
@@ -131,20 +132,10 @@ export function AgentTaskAutomationsSection({
     );
   });
 
-  // Filter out expired one-shot / completed watch-pr routines from the compact sidebar.
-  const activeRoutines = relevantRoutines.filter((routine) => {
-    if (routine.enabled) return true;
-    if (!isScheduled(routine)) return true;
-    if (
-      routine.cadence.kind === "once" ||
-      routine.cadence.kind === "once_wait"
-    ) {
-      if (routine.watch_pr?.paused_reason) return false;
-      const at = Date.parse(routine.cadence.run_at ?? "");
-      if (!Number.isNaN(at) && at <= nowMs) return false;
-    }
-    return true;
-  });
+  // Filter out completed one-shot / early-matched once_wait / finished watch-pr routines.
+  const activeRoutines = relevantRoutines.filter(
+    (routine) => !isCompletedOneShotRoutine(routine, nowMs),
+  );
 
   const visibleRoutines = activeRoutines.slice(0, MAX_INLINE_ROUTINES);
   const memoryUpdatedAt = memoryQuery.data?.updated_at;

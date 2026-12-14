@@ -328,8 +328,11 @@ async function projectEvent(
         refreshActiveQuery(queryClient, meetingsQueryKey(tenantId)),
       ]);
       return;
-    // The Run status transport follows agent_run.status_changed itself.
+    // The Run status transport follows agent_run.status_changed itself, while
+    // any open Routine run history drawer refreshes to converge running/202 runs.
     case "agent_run.status_changed":
+      await refreshActiveQuery(queryClient, routineRunsQueryPrefix(tenantId));
+      return;
     case "room.history.compacted":
     case "message.hidden":
       return;

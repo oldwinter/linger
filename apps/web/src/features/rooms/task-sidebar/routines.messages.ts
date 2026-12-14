@@ -103,7 +103,15 @@ export const routinesMessages = defineMessages("routines", {
   modeRecurring: "Recurring",
   modeOnce: "One-time",
   modeEventWait: "Event wait",
-  modeWatchPr: "PR watch",
+  modeWatchPr: "GitHub PR tracking",
+  waitModeSingleEvent: "Single event",
+  waitModeTrackPr: "GitHub PR tracking",
+  waitModeTrackPrHint:
+    "Follow CI, reviews, and bounded auto-fixes until the PR merges or closes.",
+  watchPrEditLockedHint:
+    "PR target, max attempts, and target Agent stay locked while editing.",
+  watchPrCreateAdvancedHint:
+    "Precheck command, missed-run grace, and delivery routing can be edited after creation.",
   when: "When",
   whenTomorrow: "Tomorrow",
   whenDate: "Pick a date",
@@ -141,7 +149,8 @@ export const routinesMessages = defineMessages("routines", {
   waitEventKeyNormalizedHint: "Matches key: {key}",
   waitEventKeyRequired: "Enter a match key for the event to wait on.",
   waitEventKindsLabel: "Event types (optional)",
-  waitEventKindsPlaceholder: "Comma-separated, e.g. workflow_finished, merged",
+  waitEventKindsPlaceholder:
+    "Comma-separated, e.g. workflow_finished, pr_merged",
   waitWorkflowConclusionLabel: "Workflow conclusion",
   conclusionAny: "Any conclusion",
   conclusionFailure: "Failure",

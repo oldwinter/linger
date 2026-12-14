@@ -37,7 +37,7 @@ import {
 } from "./webhook-form-dialog";
 import {
   buildWebhookCallbackUrl,
-  formatWhereRuleSummary,
+  formatRedactedWhereRuleSummary,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   webhooksListQueryOptions,
@@ -802,8 +802,11 @@ export function WebhooksManagementSection({
                         </span>
                       ) : null}
                       {containsFilter ? (
-                        <span className="font-mono text-[11px]">
-                          {t(m.containsSummaryBadge, { text: containsFilter })}
+                        <span
+                          className="text-[11px]"
+                          data-testid={`webhook-contains-badge-${endpoint.id}`}
+                        >
+                          {t(m.containsConfiguredBadge)}
                         </span>
                       ) : null}
                       <span className="text-[11px]">
@@ -909,7 +912,7 @@ export function WebhooksManagementSection({
                         className="inline-flex min-h-9 items-center gap-0.5 rounded-md border border-border bg-muted/40 pl-2 pr-0.5 font-mono text-[11px] text-foreground sm:min-h-7"
                         key={`${rule.path}-${rule.op}-${ruleIdx}`}
                       >
-                        <span>{formatWhereRuleSummary(rule)}</span>
+                        <span>{formatRedactedWhereRuleSummary(rule)}</span>
                         <button
                           aria-label={t(m.removeRule, { path: rule.path })}
                           className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
@@ -921,7 +924,7 @@ export function WebhooksManagementSection({
                               endpoint,
                               isLastRule: whereRules.length === 1,
                               ruleIndex: ruleIdx,
-                              ruleSummary: formatWhereRuleSummary(rule),
+                              ruleSummary: formatRedactedWhereRuleSummary(rule),
                             });
                           }}
                           type="button"
@@ -1120,26 +1123,13 @@ export function WebhooksManagementSection({
             )
               ? removingRule.endpoint.filters.where
               : [];
-            const currentPick = Array.isArray(
-              removingRule.endpoint.filters?.pick,
-            )
-              ? removingRule.endpoint.filters.pick
-              : [];
-            const currentSubjectFrom =
-              removingRule.endpoint.filters?.subject_from;
-            const currentContains = removingRule.endpoint.filters?.contains;
             const nextRules = currentRules.filter(
               (_, idx) => idx !== removingRule.ruleIndex,
             );
             void handleUpdateWebhook({
               body: {
-                filters: {
-                  ...(nextRules.length > 0 ? { where: nextRules } : {}),
-                  ...(currentPick.length > 0 ? { pick: currentPick } : {}),
-                  ...(currentSubjectFrom
-                    ? { subject_from: currentSubjectFrom }
-                    : {}),
-                  ...(currentContains ? { contains: currentContains } : {}),
+                filter_patch: {
+                  where: nextRules.length > 0 ? nextRules : null,
                 },
               },
               hookId: removingRule.endpoint.id,

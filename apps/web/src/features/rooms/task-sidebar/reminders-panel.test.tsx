@@ -64,6 +64,7 @@ interface RoutineRoutes {
   listRoomRoutines: TestRouteHandler;
   runRoutine?: TestRouteHandler;
   updateRoutine?: TestRouteHandler;
+  upsertWatchPr?: TestRouteHandler;
 }
 
 function renderPanel(
@@ -108,6 +109,12 @@ function renderPanel(
       "POST",
       "/v0/routines/{routineId}/run",
       routes.runRoutine,
+    );
+  if (routes.upsertWatchPr)
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/routines/watch-pr",
+      routes.upsertWatchPr,
     );
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -636,11 +643,10 @@ describe("RemindersPanel", () => {
     await waitFor(() =>
       expect(updateRoutine).toHaveBeenCalledWith(
         expect.objectContaining({
-          body: expect.objectContaining({
-            name: "Daily brief",
-            mention_actor_id: AGENT,
+          body: {
+            expected_revision: 1,
             instruction: "Write the updated brief",
-          }),
+          },
           params: { routineId: reminder.id },
         }),
       ),
@@ -1344,7 +1350,7 @@ describe("minute-interval routines", () => {
         timezone: "UTC",
         wait_event_source: "github",
         wait_event_key: "oldwinter/linger#402",
-        wait_event_kinds: ["checks_completed", "merged"],
+        wait_event_kinds: ["ci_finished", "pr_merged"],
         run_at: deadline,
       },
       precheck_command: "gh pr checks 402",
@@ -1384,8 +1390,8 @@ describe("minute-interval routines", () => {
     expect(
       within(waitingSection).getByText("oldwinter/linger#402"),
     ).toBeVisible();
-    expect(within(waitingSection).getByText("checks_completed")).toBeVisible();
-    expect(within(waitingSection).getByText("merged")).toBeVisible();
+    expect(within(waitingSection).getByText("ci_finished")).toBeVisible();
+    expect(within(waitingSection).getByText("pr_merged")).toBeVisible();
     expect(within(waitingSection).getByText("Quiet precheck")).toBeVisible();
     expect(within(waitingSection).getByText("gh pr checks 402")).toBeVisible();
     expect(

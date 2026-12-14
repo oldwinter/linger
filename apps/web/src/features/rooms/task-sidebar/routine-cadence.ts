@@ -30,6 +30,9 @@ export const WORKFLOW_CONCLUSIONS = [
 
 export type WorkflowConclusion = (typeof WORKFLOW_CONCLUSIONS)[number];
 export type EditableWaitEventSource = "github" | "linear" | "webhook";
+export type WaitEventSourceValue = EditableWaitEventSource | (string & {});
+export type RunsInModeValue = TeamHubRoutineRunsInMode | (string & {});
+export type ResultsToModeValue = TeamHubRoutineResultsToMode | (string & {});
 export type AutomationEditorMode =
   | "recurring"
   | "once"
@@ -37,6 +40,22 @@ export type AutomationEditorMode =
   | "watch_pr";
 export type WaitDeadlinePreset = "default" | "2h" | "24h" | "7d" | "custom";
 export type WatchPrDurationPreset = "2h" | "6h" | "24h" | "7d" | "custom";
+
+export const KNOWN_EDITABLE_WAIT_SOURCES = new Set<string>([
+  "github",
+  "linear",
+  "webhook",
+]);
+export const KNOWN_RUNS_IN_MODES = new Set<string>([
+  "room",
+  "new_thread",
+  "fresh_session",
+]);
+export const KNOWN_RESULTS_TO_MODES = new Set<string>([
+  "room",
+  "thread",
+  "none",
+]);
 
 export type CadenceKind = TeamHubRoutineCadence["kind"];
 export type EditableCadenceKind = CadenceKind;
@@ -72,10 +91,14 @@ export interface RoutineDraft {
   intervalMinutes: number;
   /** Local date-time (YYYY-MM-DDTHH:mm) for a once / once_wait / watch_pr deadline. */
   runAt: string;
+  /** Original server ISO run_at timestamp so sub-minute seconds survive lossless edits. */
+  sourceRunAtIso?: string;
+  /** Local date-time formatted from sourceRunAtIso at load time. */
+  sourceRunAtLocal?: string;
   cronExpression: string;
-  waitEventSource: EditableWaitEventSource;
+  waitEventSource: WaitEventSourceValue;
   waitEventKey: string;
-  /** Comma-separated optional event kinds (excluding workflow_finished:<conclusion>). */
+  /** Comma-separated optional event kinds (includes workflow_finished even when a conclusion is active). */
   waitEventKindsText: string;
   waitWorkflowConclusion: "" | WorkflowConclusion;
   waitDeadlinePreset: WaitDeadlinePreset;
@@ -87,8 +110,8 @@ export interface RoutineDraft {
   reasoningEffortOverride: "" | TeamHubRoutineReasoningEffort;
   precheckCommand: string;
   missedRunGraceMinutes: string;
-  runsInMode: TeamHubRoutineRunsInMode;
-  resultsToMode: TeamHubRoutineResultsToMode;
+  runsInMode: RunsInModeValue;
+  resultsToMode: ResultsToModeValue;
   workItemId: string;
 }
 
@@ -153,6 +176,39 @@ export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * Reports whether a disabled `once` or `once_wait` Automation has already
+ * completed (past its run_at/deadline, watch-pr reached a terminal paused_reason,
+ * or a plain once_wait fired early via `event_triggered` / `deadline_triggered`).
+ */
+export function isCompletedOneShotRoutine(
+  routine: TeamHubRoutine,
+  nowMs = Date.now(),
+): boolean {
+  if (routine.enabled || !isScheduled(routine)) return false;
+  if (routine.cadence.kind === "once") {
+    const at = Date.parse(
+      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
+    );
+    return !Number.isNaN(at) && at <= nowMs;
+  }
+  if (routine.cadence.kind === "once_wait") {
+    if (routine.watch_pr) {
+      if (routine.watch_pr.paused_reason) return true;
+    } else if (
+      routine.last_fire_status === "event_triggered" ||
+      routine.last_fire_status === "deadline_triggered"
+    ) {
+      return true;
+    }
+    const at = Date.parse(
+      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
+    );
+    return !Number.isNaN(at) && at <= nowMs;
+  }
+  return false;
 }
 
 /** Whether a scheduled Automation also expands into a quick detail preview row. */
@@ -285,40 +341,131 @@ function parseCronWeekdays(
 
 const CRON_FIELD_RE = /^[A-Za-z0-9*,/-]+$/u;
 
-function parseMinuteFieldValues(minuteField: string): number[] | null {
+const CRON_MONTH_NAMES: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+const CRON_WEEKDAY_NUMBERS: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function parseCronFieldAtom(
+  raw: string,
+  min: number,
+  max: number,
+  names?: Record<string, number>,
+): number | undefined {
+  if (!raw) return undefined;
+  if (names) {
+    const lower = raw.toLowerCase();
+    if (Object.hasOwn(names, lower)) {
+      return names[lower];
+    }
+  }
+  return parseCronInt(raw, min, max);
+}
+
+function parseCronFieldValues(
+  field: string,
+  min: number,
+  max: number,
+  options?: {
+    names?: Record<string, number>;
+    wrapSunday?: boolean;
+  },
+): { values: number[]; wildcard: boolean } | null {
+  const trimmed = field.trim();
+  if (!trimmed) return null;
+  const wrap = Boolean(options?.wrapSunday);
+  const addVal = (set: Set<number>, v: number) => {
+    set.add(wrap && v === 7 ? 0 : v);
+  };
+  if (trimmed === "*") {
+    const set = new Set<number>();
+    for (let v = min; v <= max; v += 1) addVal(set, v);
+    return { values: [...set].sort((a, b) => a - b), wildcard: true };
+  }
   const values = new Set<number>();
-  for (const rawSegment of minuteField.split(",")) {
+  for (const rawSegment of trimmed.split(",")) {
     const segment = rawSegment.trim();
     if (!segment) return null;
     const [rangePart, stepPart, extra] = segment.split("/");
     if (extra !== undefined || !rangePart) return null;
-    const step = stepPart !== undefined ? parseCronInt(stepPart, 1, 59) : 1;
-    if (step === undefined) return null;
+    const step = stepPart !== undefined ? parseCronInt(stepPart, 1, max) : 1;
+    if (step === undefined || step <= 0) return null;
     if (rangePart === "*") {
-      for (let v = 0; v <= 59; v += step) values.add(v);
+      for (let v = min; v <= max; v += step) addVal(values, v);
     } else if (rangePart.includes("-")) {
       const [startRaw, endRaw, rangeExtra] = rangePart.split("-");
       if (rangeExtra !== undefined || !startRaw || !endRaw) return null;
-      const start = parseCronInt(startRaw, 0, 59);
-      const end = parseCronInt(endRaw, 0, 59);
+      const start = parseCronFieldAtom(startRaw, min, max, options?.names);
+      const end = parseCronFieldAtom(endRaw, min, max, options?.names);
       if (start === undefined || end === undefined || start > end) return null;
-      for (let v = start; v <= end; v += step) values.add(v);
+      for (let v = start; v <= end; v += step) addVal(values, v);
     } else {
-      const val = parseCronInt(rangePart, 0, 59);
+      const val = parseCronFieldAtom(rangePart, min, max, options?.names);
       if (val === undefined) return null;
       if (stepPart !== undefined) {
-        for (let v = val; v <= 59; v += step) values.add(v);
+        for (let v = val; v <= max; v += step) addVal(values, v);
       } else {
-        values.add(val);
+        addVal(values, val);
       }
     }
   }
-  return [...values].sort((a, b) => a - b);
+  if (values.size === 0) return null;
+  return { values: [...values].sort((a, b) => a - b), wildcard: false };
+}
+
+function cronHasConsecutiveMatchingDays(
+  domSet: ReadonlySet<number>,
+  domWildcard: boolean,
+  monthSet: ReadonlySet<number>,
+  dowSet: ReadonlySet<number>,
+  dowWildcard: boolean,
+): boolean {
+  const matchesDay = (day: number, weekday: number) => {
+    if (domWildcard && dowWildcard) return true;
+    if (domWildcard) return dowSet.has(weekday);
+    if (dowWildcard) return domSet.has(day);
+    return domSet.has(day) || dowSet.has(weekday);
+  };
+  let prevMatched = false;
+  const cursor = new Date(Date.UTC(2024, 0, 1));
+  const endMs = Date.UTC(2052, 0, 2);
+  while (cursor.getTime() <= endMs) {
+    const matched =
+      monthSet.has(cursor.getUTCMonth() + 1) &&
+      matchesDay(cursor.getUTCDate(), cursor.getUTCDay());
+    if (matched && prevMatched) {
+      return true;
+    }
+    prevMatched = matched;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return false;
 }
 
 /**
- * Lightweight client-side 5-field cron validator matching TeamHub's ≥10-minute
- * minimum interval policy. Returns null when valid, or a localized error message.
+ * Client-side 5-field cron validator matching TeamHub's ≥10-minute minimum
+ * interval policy across within-hour, adjacent-hour, and midnight boundaries.
+ * Returns null when valid, or a localized error message.
  */
 export function validateCronExpressionClient(
   expression: string,
@@ -332,20 +479,61 @@ export function validateCronExpressionClient(
   if (!parts.every((part) => CRON_FIELD_RE.test(part))) {
     return t(m.cronInvalid);
   }
-  const [minuteField] = parts as [string, string, string, string, string];
-  const minutes = parseMinuteFieldValues(minuteField);
-  if (!minutes || minutes.length === 0) {
+  const [minuteField, hourField, domField, monthField, dowField] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const parsedMinutes = parseCronFieldValues(minuteField, 0, 59);
+  const parsedHours = parseCronFieldValues(hourField, 0, 23);
+  const parsedDom = parseCronFieldValues(domField, 1, 31);
+  const parsedMonth = parseCronFieldValues(monthField, 1, 12, {
+    names: CRON_MONTH_NAMES,
+  });
+  const parsedDow = parseCronFieldValues(dowField, 0, 7, {
+    names: CRON_WEEKDAY_NUMBERS,
+    wrapSunday: true,
+  });
+  if (
+    !parsedMinutes ||
+    !parsedHours ||
+    !parsedDom ||
+    !parsedMonth ||
+    !parsedDow
+  ) {
     return t(m.cronInvalid);
   }
+  const minutes = parsedMinutes.values;
   if (minutes.length > 1) {
     for (let i = 1; i < minutes.length; i += 1) {
       if (minutes[i]! - minutes[i - 1]! < 10) {
         return t(m.cronTooFrequent);
       }
     }
-    // Check wrap-around across the hour boundary (e.g. 55 and 0 => 5 min gap).
-    if (60 - minutes[minutes.length - 1]! + minutes[0]! < 10) {
-      return t(m.cronTooFrequent);
+    // Check wrap-around across the hour boundary only when consecutive hours can fire.
+    const wrapGap = 60 - minutes[minutes.length - 1]! + minutes[0]!;
+    if (wrapGap < 10) {
+      const hourSet = new Set(parsedHours.values);
+      for (let h = 0; h < 23; h += 1) {
+        if (hourSet.has(h) && hourSet.has(h + 1)) {
+          return t(m.cronTooFrequent);
+        }
+      }
+      if (
+        hourSet.has(23) &&
+        hourSet.has(0) &&
+        cronHasConsecutiveMatchingDays(
+          new Set(parsedDom.values),
+          parsedDom.wildcard,
+          new Set(parsedMonth.values),
+          new Set(parsedDow.values),
+          parsedDow.wildcard,
+        )
+      ) {
+        return t(m.cronTooFrequent);
+      }
     }
   }
   return null;
@@ -441,10 +629,15 @@ export function extractWorkflowConclusionFromKinds(
         !conclusion
       ) {
         conclusion = candidate as WorkflowConclusion;
+        if (!otherKinds.includes("workflow_finished")) {
+          otherKinds.push("workflow_finished");
+        }
         continue;
       }
     }
-    otherKinds.push(normalized);
+    if (!otherKinds.includes(normalized)) {
+      otherKinds.push(normalized);
+    }
   }
   return { conclusion, otherKinds };
 }
@@ -465,13 +658,22 @@ export function composeWaitEventKinds(
     }
   }
   if (conclusion) {
-    // Match backend P1-9: fold bare workflow_finished into workflow_finished:<conclusion>.
-    const filtered = parsed.filter((entry) => entry !== "workflow_finished");
+    // Match backend P1-9: fold bare workflow_finished into workflow_finished:<conclusion> in place.
     const qualified = `workflow_finished:${conclusion}`;
-    if (!filtered.includes(qualified)) {
-      filtered.push(qualified);
+    const bareIdx = parsed.indexOf("workflow_finished");
+    if (bareIdx >= 0) {
+      const next = [...parsed];
+      if (next.includes(qualified)) {
+        next.splice(bareIdx, 1);
+      } else {
+        next[bareIdx] = qualified;
+      }
+      return next;
     }
-    return filtered;
+    if (!parsed.includes(qualified)) {
+      return [...parsed, qualified];
+    }
+    return parsed;
   }
   return parsed.length > 0 ? parsed : undefined;
 }
@@ -506,33 +708,31 @@ export function draftFromRoutine(
       : kind === "every_n_hours"
         ? intervalHours * 60
         : base.intervalMinutes;
-  const waitSource: EditableWaitEventSource =
-    routine.cadence.wait_event_source === "linear" ||
-    routine.cadence.wait_event_source === "webhook"
-      ? routine.cadence.wait_event_source
-      : "github";
+  const rawWaitSource =
+    typeof routine.cadence.wait_event_source === "string"
+      ? routine.cadence.wait_event_source.trim()
+      : "";
+  const waitSource: WaitEventSourceValue = rawWaitSource || "github";
   const { conclusion, otherKinds } = extractWorkflowConclusionFromKinds(
     routine.cadence.wait_event_kinds,
   );
-  const runAt =
-    typeof routine.cadence.run_at === "string" && routine.cadence.run_at
-      ? localDateTime(routine.cadence.run_at)
-      : "";
+  const sourceRunAtIso =
+    typeof routine.cadence.run_at === "string" && routine.cadence.run_at.trim()
+      ? routine.cadence.run_at.trim()
+      : undefined;
+  const runAt = sourceRunAtIso ? localDateTime(sourceRunAtIso) : "";
   const rawMaxAttempts = routine.watch_pr?.max_attempts;
   const watchPrMaxAttempts: 1 | 2 | 3 =
     rawMaxAttempts === 1 || rawMaxAttempts === 3 ? rawMaxAttempts : 2;
-  const runsInMode: TeamHubRoutineRunsInMode =
-    routine.runs_in_mode === "new_thread" ||
-    routine.runs_in_mode === "fresh_session"
-      ? routine.runs_in_mode
-      : "room";
-  const resultsToMode: TeamHubRoutineResultsToMode =
-    runsInMode === "new_thread"
-      ? "thread"
-      : routine.results_to_mode === "thread" ||
-          routine.results_to_mode === "none"
-        ? routine.results_to_mode
-        : "room";
+  const rawRunsInMode =
+    typeof routine.runs_in_mode === "string" ? routine.runs_in_mode.trim() : "";
+  const runsInMode: RunsInModeValue = rawRunsInMode || "room";
+  const rawResultsToMode =
+    typeof routine.results_to_mode === "string"
+      ? routine.results_to_mode.trim()
+      : "";
+  const resultsToMode: ResultsToModeValue =
+    rawResultsToMode || (runsInMode === "new_thread" ? "thread" : "room");
 
   return {
     ...base,
@@ -542,13 +742,12 @@ export function draftFromRoutine(
     kind,
     time: kind === "once" && runAt ? runAt.slice(11, 16) : `${hour}:${minute}`,
     weekdays,
-    timezone:
-      kind === "every_n_hours"
-        ? browserTimeZone()
-        : routine.cadence.timezone || browserTimeZone(),
+    timezone: routine.cadence.timezone || browserTimeZone(),
     intervalHours,
     intervalMinutes,
     runAt,
+    ...(sourceRunAtIso ? { sourceRunAtIso } : {}),
+    ...(runAt ? { sourceRunAtLocal: runAt } : {}),
     cronExpression:
       typeof routine.cadence.cron_expression === "string" &&
       routine.cadence.cron_expression.trim()
@@ -596,6 +795,7 @@ export function resolveWaitDeadlineIso(
   preset: WaitDeadlinePreset,
   runAt: string,
   nowMs = Date.now(),
+  preserved?: { sourceRunAtIso?: string; sourceRunAtLocal?: string },
 ): string {
   if (preset === "2h") {
     return new Date(nowMs + 2 * 60 * 60 * 1000).toISOString();
@@ -607,6 +807,16 @@ export function resolveWaitDeadlineIso(
     return new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
   }
   if (preset === "custom") {
+    if (
+      preserved?.sourceRunAtIso &&
+      preserved.sourceRunAtLocal &&
+      runAt === preserved.sourceRunAtLocal
+    ) {
+      const parsedPreserved = Date.parse(preserved.sourceRunAtIso);
+      if (!Number.isNaN(parsedPreserved) && parsedPreserved > nowMs) {
+        return preserved.sourceRunAtIso;
+      }
+    }
     const parsed = new Date(runAt);
     if (!runAt || Number.isNaN(parsed.getTime()) || parsed.getTime() <= nowMs) {
       throw new Error(translate(m.waitTimeoutPastError));
@@ -622,6 +832,13 @@ export function cadenceFromDraft(
 ): TeamHubRoutineCadence {
   const timezone = draft.timezone.trim() || browserTimeZone();
   if (draft.kind === "once") {
+    if (
+      draft.sourceRunAtIso &&
+      draft.sourceRunAtLocal &&
+      draft.runAt === draft.sourceRunAtLocal
+    ) {
+      return { kind: "once", timezone, run_at: draft.sourceRunAtIso };
+    }
     const runAt = new Date(draft.runAt);
     if (!draft.runAt || Number.isNaN(runAt.getTime()))
       throw new Error(translate(m.chooseWhen));
@@ -680,12 +897,17 @@ export function cadenceFromDraft(
       draft.waitDeadlinePreset,
       draft.runAt,
       nowMs,
+      {
+        sourceRunAtIso: draft.sourceRunAtIso,
+        sourceRunAtLocal: draft.sourceRunAtLocal,
+      },
     );
     return {
       kind: "once_wait",
       timezone,
       run_at: runAtIso,
-      wait_event_source: draft.waitEventSource,
+      wait_event_source:
+        draft.waitEventSource as TeamHubRoutineCadence["wait_event_source"],
       wait_event_key: normalizedKey,
       ...(waitKinds && waitKinds.length > 0
         ? { wait_event_kinds: waitKinds }
@@ -710,15 +932,78 @@ export function cadenceFromDraft(
 }
 
 /**
+ * Reports whether any cadence-defining field differs between the initial loaded
+ * draft and the current edited draft. Used to omit unchanged `cadence` from
+ * PATCH requests so renaming or editing non-schedule fields never resets timers
+ * or truncates sub-minute ISO timestamps.
+ */
+export function hasCadenceDraftChanged(
+  initial: RoutineDraft,
+  current: RoutineDraft,
+): boolean {
+  if (initial.mode !== current.mode) return true;
+  if (initial.timezone.trim() !== current.timezone.trim()) return true;
+  if (current.mode === "watch_pr") {
+    return (
+      initial.watchPrDurationPreset !== current.watchPrDurationPreset ||
+      initial.runAt !== current.runAt
+    );
+  }
+  if (initial.kind !== current.kind) return true;
+  switch (current.kind) {
+    case "daily":
+      return initial.time !== current.time;
+    case "weekly": {
+      const leftDays = WEEKDAYS.filter((d) => initial.weekdays.includes(d));
+      const rightDays = WEEKDAYS.filter((d) => current.weekdays.includes(d));
+      return (
+        initial.time !== current.time ||
+        leftDays.join(",") !== rightDays.join(",")
+      );
+    }
+    case "every_n_hours":
+      return initial.intervalHours !== current.intervalHours;
+    case "every_n_minutes":
+      return initial.intervalMinutes !== current.intervalMinutes;
+    case "cron":
+      return (
+        initial.cronExpression.trim().replace(/\s+/gu, " ") !==
+        current.cronExpression.trim().replace(/\s+/gu, " ")
+      );
+    case "once":
+      return initial.runAt !== current.runAt;
+    case "once_wait":
+      return (
+        initial.waitEventSource !== current.waitEventSource ||
+        initial.waitEventKey.trim() !== current.waitEventKey.trim() ||
+        initial.waitEventKindsText.trim() !==
+          current.waitEventKindsText.trim() ||
+        initial.waitWorkflowConclusion !== current.waitWorkflowConclusion ||
+        initial.waitDeadlinePreset !== current.waitDeadlinePreset ||
+        initial.runAt !== current.runAt
+      );
+    default:
+      return false;
+  }
+}
+
+/**
  * Validates `runs_in_mode` + `results_to_mode` + target Agent against
- * TeamHub's `ValidateOrchestrationCombination` constraints.
+ * TeamHub's `ValidateOrchestrationCombination` constraints. Unknown future
+ * backend enum values pass through unchanged without blocking edits.
  */
 export function validateOrchestrationModes(
-  runsInMode: TeamHubRoutineRunsInMode,
-  resultsToMode: TeamHubRoutineResultsToMode,
+  runsInMode: RunsInModeValue,
+  resultsToMode: ResultsToModeValue,
   hasMention: boolean,
   t: Translate = translate,
 ): string | null {
+  if (
+    !KNOWN_RUNS_IN_MODES.has(runsInMode) ||
+    !KNOWN_RESULTS_TO_MODES.has(resultsToMode)
+  ) {
+    return null;
+  }
   if (runsInMode === "new_thread" && resultsToMode !== "thread") {
     return t(m.resultsToNewThreadLockedHint);
   }

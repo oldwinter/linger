@@ -177,7 +177,8 @@ describe("WebhooksManagementSection", () => {
     renderWebhooks(runtime);
 
     expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
-    expect(screen.getByText(/action = opened/)).toBeVisible();
+    expect(screen.getByText(/action = •••/)).toBeVisible();
+    expect(screen.queryByText(/action = opened/)).toBeNull();
 
     // Copy callback URL from existing card.
     fireEvent.click(screen.getByTestId(`webhook-copy-url-${existing.id}`));
@@ -591,11 +592,37 @@ describe("WebhooksManagementSection", () => {
       "/v0/tenants/{tenantId}/webhooks/{hookId}",
       ({ body }) => {
         patchCalls(body);
-        const patch = body as { filters?: WebhookEndpoint["filters"] };
-        endpoint = {
-          ...endpoint,
-          ...(patch.filters ? { filters: patch.filters } : {}),
+        const patch = body as {
+          filter_patch?: {
+            contains?: string | null;
+            pick?: string[] | null;
+            subject_from?: string | null;
+            where?: WebhookEndpoint["filters"]["where"] | null;
+          };
+          filters?: WebhookEndpoint["filters"];
         };
+        if (patch.filter_patch) {
+          const nextFilters: WebhookEndpoint["filters"] = {
+            ...(endpoint.filters ?? {}),
+          };
+          if ("where" in patch.filter_patch) {
+            if (patch.filter_patch.where) {
+              nextFilters.where = patch.filter_patch.where;
+            } else {
+              delete nextFilters.where;
+            }
+          }
+          if ("contains" in patch.filter_patch) {
+            if (patch.filter_patch.contains) {
+              nextFilters.contains = patch.filter_patch.contains;
+            } else {
+              delete nextFilters.contains;
+            }
+          }
+          endpoint = { ...endpoint, filters: nextFilters };
+        } else if (patch.filters) {
+          endpoint = { ...endpoint, filters: patch.filters };
+        }
         return endpoint;
       },
     );
@@ -620,9 +647,9 @@ describe("WebhooksManagementSection", () => {
     // Canceling leaves the rule intact.
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(patchCalls).not.toHaveBeenCalled();
-    expect(screen.getByText(/action = opened/)).toBeVisible();
+    expect(screen.getByText(/action = •••/)).toBeVisible();
 
-    // Confirming removes the rule.
+    // Confirming removes the rule via filter_patch { where: null }.
     fireEvent.click(removeChipBtn);
     const secondDialog = screen.getByRole("dialog", {
       name: "Remove filter rule?",
@@ -632,7 +659,10 @@ describe("WebhooksManagementSection", () => {
     );
 
     await waitFor(() => expect(patchCalls).toHaveBeenCalledTimes(1));
-    expect(screen.queryByText(/action = opened/)).toBeNull();
+    expect(patchCalls).toHaveBeenCalledWith({
+      filter_patch: { where: null },
+    });
+    expect(screen.queryByText(/action = •••/)).toBeNull();
     expect(screen.getByText("All signed events accepted")).toBeVisible();
   });
 
@@ -1114,21 +1144,55 @@ describe("WebhooksManagementSection", () => {
       })
       .on("PATCH", "/v0/tenants/{tenantId}/webhooks/{hookId}", ({ body }) => {
         capturedPatchBody = body;
-        const patch = body as { filters?: WebhookEndpoint["filters"] };
-        endpoint = { ...endpoint, filters: patch.filters ?? endpoint.filters };
+        const patch = body as {
+          filter_patch?: {
+            contains?: string | null;
+            pick?: string[] | null;
+            subject_from?: string | null;
+            where?: WebhookEndpoint["filters"]["where"] | null;
+          };
+          filters?: WebhookEndpoint["filters"];
+        };
+        if (patch.filter_patch) {
+          const nextFilters: WebhookEndpoint["filters"] = {
+            ...(endpoint.filters ?? {}),
+          };
+          if ("where" in patch.filter_patch) {
+            if (patch.filter_patch.where) {
+              nextFilters.where = patch.filter_patch.where;
+            } else {
+              delete nextFilters.where;
+            }
+          }
+          if ("contains" in patch.filter_patch) {
+            if (patch.filter_patch.contains) {
+              nextFilters.contains = patch.filter_patch.contains;
+            } else {
+              delete nextFilters.contains;
+            }
+          }
+          endpoint = { ...endpoint, filters: nextFilters };
+        } else if (patch.filters) {
+          endpoint = { ...endpoint, filters: patch.filters };
+        }
         endpoints[endpoints.length - 1] = endpoint;
         return endpoint;
       });
 
     renderWebhooks(runtime);
 
+    // P2-4: Overview card masks where rule values and hides raw contains text.
     const card = await screen.findByTestId(`webhook-card-${endpoint.id}`);
     expect(
-      within(card).getByText(/headers\.x-github-event = workflow_run/),
+      within(card).getByText(/headers\.x-github-event = •••/),
     ).toBeVisible();
-    expect(within(card).getByText(/Contains: “release-prod”/)).toBeVisible();
+    expect(
+      within(card).getByTestId(`webhook-contains-badge-${endpoint.id}`),
+    ).toHaveTextContent("Text filter active");
+    expect(within(card).queryByText(/workflow_run/)).toBeNull();
+    expect(within(card).queryByText(/release-prod/)).toBeNull();
 
-    // Create a new webhook with contains filter + headers.* rule
+    // P2-5: headers.* rules strictly keep numeric/boolean-looking tokens as strings (including `in`).
     fireEvent.click(screen.getByTestId("webhooks-create-btn"));
     const dialog = await screen.findByRole("dialog", {
       name: "Create inbound webhook",
@@ -1137,12 +1201,24 @@ describe("WebhooksManagementSection", () => {
       target: { value: "Alert Substring Hook" },
     });
     fireEvent.click(within(dialog).getByTestId("webhook-add-rule-btn"));
-    const ruleRow = within(dialog).getByTestId("webhook-rule-row-0");
-    fireEvent.change(within(ruleRow).getByLabelText("JSON path"), {
-      target: { value: "headers.x-custom-source" },
+    const ruleRow0 = within(dialog).getByTestId("webhook-rule-row-0");
+    fireEvent.change(within(ruleRow0).getByLabelText("JSON path"), {
+      target: { value: "headers.x-custom-id" },
     });
-    fireEvent.change(within(ruleRow).getByLabelText("Value"), {
-      target: { value: "pagerduty" },
+    fireEvent.change(within(ruleRow0).getByLabelText("Value"), {
+      target: { value: "123" },
+    });
+    fireEvent.click(within(dialog).getByTestId("webhook-add-rule-btn"));
+    const ruleRow1 = within(dialog).getByTestId("webhook-rule-row-1");
+    fireEvent.change(within(ruleRow1).getByLabelText("JSON path"), {
+      target: { value: "headers.x-flag-set" },
+    });
+    fireEvent.click(within(ruleRow1).getByLabelText("Operator"));
+    fireEvent.click(
+      await within(dialog).findByRole("option", { name: "in list" }),
+    );
+    fireEvent.change(within(ruleRow1).getByLabelText("Value"), {
+      target: { value: "123, 456, true" },
     });
     fireEvent.change(
       within(dialog).getByLabelText("Payload text contains (optional)"),
@@ -1159,14 +1235,19 @@ describe("WebhooksManagementSection", () => {
         where: [
           {
             op: "eq",
-            path: "headers.x-custom-source",
-            value: "pagerduty",
+            path: "headers.x-custom-id",
+            value: "123",
+          },
+          {
+            op: "in",
+            path: "headers.x-flag-set",
+            values: ["123", "456", "true"],
           },
         ],
       },
     });
 
-    // Removing the where rule on existing card must preserve filters.contains
+    // P2-6: Removing a where rule sends partial filter_patch { where: null } so contains stays untouched server-side.
     fireEvent.click(
       within(card).getByRole("button", {
         name: "Remove rule headers.x-github-event",
@@ -1179,10 +1260,33 @@ describe("WebhooksManagementSection", () => {
       within(confirmDialog).getByRole("button", { name: "Remove rule" }),
     );
     await waitFor(() => expect(capturedPatchBody).not.toBeNull());
-    expect(capturedPatchBody).toMatchObject({
-      filters: {
-        contains: "release-prod",
+    expect(capturedPatchBody).toEqual({
+      filter_patch: {
+        where: null,
       },
     });
+
+    // P2-6: Editing contains in dialog sends only filter_patch { contains: null } (not whole filters).
+    capturedPatchBody = null;
+    fireEvent.click(within(card).getByRole("button", { name: "Edit & rules" }));
+    const editDialog = await screen.findByRole("dialog", {
+      name: "Edit webhook",
+    });
+    fireEvent.change(
+      within(editDialog).getByLabelText("Payload text contains (optional)"),
+      { target: { value: "" } },
+    );
+    fireEvent.click(
+      within(editDialog).getByRole("button", { name: "Save changes" }),
+    );
+    await waitFor(() => expect(capturedPatchBody).not.toBeNull());
+    expect(capturedPatchBody).toEqual(
+      expect.objectContaining({
+        filter_patch: { contains: null },
+      }),
+    );
+    expect("filters" in (capturedPatchBody as Record<string, unknown>)).toBe(
+      false,
+    );
   });
 });

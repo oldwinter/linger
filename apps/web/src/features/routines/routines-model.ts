@@ -4,7 +4,10 @@ import type {
   TeamHubScheduledRoutine,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
-import { isScheduled } from "@/features/rooms/task-sidebar/routine-cadence";
+import {
+  isCompletedOneShotRoutine,
+  isScheduled,
+} from "@/features/rooms/task-sidebar/routine-cadence";
 
 export type RoutineFilterStatus =
   | "all"
@@ -59,21 +62,7 @@ export function routineDisplayName(
 }
 
 export function isRoutineDone(routine: TeamHubRoutine, nowMs: number): boolean {
-  if (routine.enabled || !isScheduled(routine)) return false;
-  if (routine.cadence.kind === "once") {
-    const at = Date.parse(
-      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
-    );
-    return !Number.isNaN(at) && at <= nowMs;
-  }
-  if (routine.cadence.kind === "once_wait") {
-    if (routine.watch_pr?.paused_reason) return true;
-    const at = Date.parse(
-      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
-    );
-    return !Number.isNaN(at) && at <= nowMs;
-  }
-  return false;
+  return isCompletedOneShotRoutine(routine, nowMs);
 }
 
 export function isEventWaitRoutine(routine: TeamHubRoutine): boolean {

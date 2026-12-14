@@ -45,6 +45,7 @@ import {
   describeCronExpression,
   formatTimeOfDay,
   formatWhen,
+  isCompletedOneShotRoutine,
   isEditableRoutine,
   isInspectableRoutine,
   isScheduled,
@@ -164,20 +165,10 @@ export function RemindersPanel({
   );
 }
 
-// A one-shot or event-wait Routine past its time is done and cannot run again;
-// one paused before its time can still be turned back on.
+// A one-shot or event-wait Routine past its time (or matched early by an event)
+// is done and cannot run again; one paused before its time can still be turned back on.
 function isDone(routine: TeamHubScheduledRoutine) {
-  if (routine.enabled) return false;
-  if (routine.cadence.kind === "once") {
-    return Date.parse(routine.cadence.run_at ?? "") <= Date.now();
-  }
-  if (routine.cadence.kind === "once_wait") {
-    return (
-      Boolean(routine.cadence.run_at) &&
-      Date.parse(routine.cadence.run_at!) <= Date.now()
-    );
-  }
-  return false;
+  return isCompletedOneShotRoutine(routine, Date.now());
 }
 
 function runTime(routine: TeamHubScheduledRoutine) {

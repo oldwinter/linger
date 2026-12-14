@@ -17,6 +17,7 @@ import { resolveHelperProfile } from "@/features/helpers/profile";
 import { agentLookAroundConfigQueryKey } from "../look-around/agent-look-around-section";
 import { agentLookAroundMessages as lm } from "@/features/look-around/agent-look-around.messages";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -41,6 +42,12 @@ export default function AutomationsLookAroundTab({
   readonly tenantId: string;
 }) {
   const t = useT();
+  const { client } = useTeamHubRuntime();
+  const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
+  const currentActorId = identityQuery.data?.actors.find(
+    (actor) => actor.tenant_id === tenantId,
+  )?.id;
+
   const activeAgents = agents.filter(
     (agent) => agent.actor?.id && !resolveHelperProfile({ agent }).archived,
   );
@@ -73,14 +80,20 @@ export default function AutomationsLookAroundTab({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {activeAgents.map((agent) => (
-            <AgentLookAroundFocusCard
-              agent={agent}
-              directRoomId={directRoomByAgentId.get(agent.actor.id)?.id}
-              key={agent.actor.id}
-              tenantId={tenantId}
-            />
-          ))}
+          {activeAgents.map((agent) => {
+            const canEdit =
+              Boolean(currentActorId) &&
+              agent.created_by?.id === currentActorId;
+            return (
+              <AgentLookAroundFocusCard
+                agent={agent}
+                canEdit={canEdit}
+                directRoomId={directRoomByAgentId.get(agent.actor.id)?.id}
+                key={agent.actor.id}
+                tenantId={tenantId}
+              />
+            );
+          })}
         </div>
       )}
     </section>
@@ -89,10 +102,12 @@ export default function AutomationsLookAroundTab({
 
 function AgentLookAroundFocusCard({
   agent,
+  canEdit,
   directRoomId,
   tenantId,
 }: {
   readonly agent: TeamHubTenantAgent;
+  readonly canEdit: boolean;
   readonly directRoomId?: string;
   readonly tenantId: string;
 }) {
@@ -101,6 +116,7 @@ function AgentLookAroundFocusCard({
   const queryClient = useQueryClient();
   const agentId = agent.actor.id;
   const focusFieldId = useId();
+  const focusErrorId = useId();
   const configKey = agentLookAroundConfigQueryKey(tenantId, agentId);
   const [focusDraft, setFocusDraft] = useState<string | null>(null);
 
@@ -119,14 +135,19 @@ function AgentLookAroundFocusCard({
   const config: LookAroundConfig | undefined = configQuery.data;
   const currentFocus = focusDraft ?? config?.focus_prompt ?? "";
   const savedFocus = config?.focus_prompt ?? "";
-  const isDirty =
-    focusDraft !== null && focusDraft.trim() !== savedFocus.trim();
+  const trimmedFocus = currentFocus.trim();
+  const isDirty = focusDraft !== null && trimmedFocus !== savedFocus.trim();
   const charCount = [...currentFocus].length;
+  const trimmedCharCount = [...trimmedFocus].length;
+  const isFocusTooLong = trimmedCharCount > FOCUS_MAX_LEN;
 
   const updateMutation = useMutation({
-    mutationFn: (
-      body: components["schemas"]["AgentLookAroundConfigUpdateRequest"],
-    ) =>
+    mutationFn: ({
+      body,
+    }: {
+      body: components["schemas"]["AgentLookAroundConfigUpdateRequest"];
+      submittedDraft: string;
+    }) =>
       teamHubData(
         client.api.PATCH(
           "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
@@ -143,9 +164,12 @@ function AgentLookAroundFocusCard({
         tone: "danger",
       });
     },
-    onSuccess: async (updated) => {
+    onSuccess: async (updated, variables) => {
       queryClient.setQueryData(configKey, updated);
-      setFocusDraft(null);
+      // Only clear the draft if the user has not typed newer input while saving.
+      setFocusDraft((current) =>
+        current === variables.submittedDraft ? null : current,
+      );
       showToast({ message: t(m.lookAroundFocusSaved), tone: "success" });
       await queryClient.invalidateQueries({ queryKey: configKey });
     },
@@ -220,21 +244,26 @@ function AgentLookAroundFocusCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            disabled={
-              configQuery.isLoading ||
-              runNowMutation.isPending ||
-              config?.last_status === "running"
-            }
-            loading={runNowMutation.isPending}
-            onClick={() => runNowMutation.mutate()}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            <Icon icon={RefreshIcon} size={12} />
-            <span>{t(lm.runNow)}</span>
-          </Button>
+          {canEdit ? (
+            <Button
+              disabled={
+                configQuery.isLoading ||
+                runNowMutation.isPending ||
+                config?.last_status === "running"
+              }
+              loading={runNowMutation.isPending}
+              onClick={() => {
+                if (!canEdit) return;
+                runNowMutation.mutate();
+              }}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={RefreshIcon} size={12} />
+              <span>{t(lm.runNow)}</span>
+            </Button>
+          ) : null}
           {agentHref ? (
             <Link
               className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -246,6 +275,15 @@ function AgentLookAroundFocusCard({
           ) : null}
         </div>
       </div>
+
+      {!canEdit ? (
+        <p
+          className="rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] leading-4 text-muted-foreground"
+          data-testid={`automations-look-around-readonly-${agentId}`}
+        >
+          {t(lm.ownerOnlyHint)}
+        </p>
+      ) : null}
 
       {configQuery.isLoading ? (
         <Skeleton className="h-20 w-full rounded-lg" />
@@ -261,39 +299,71 @@ function AgentLookAroundFocusCard({
               >
                 {t(m.lookAroundFocusLabel)}
               </label>
-              <span className="tabular-nums text-[11px] text-muted-foreground">
+              <span
+                className={
+                  isFocusTooLong
+                    ? "tabular-nums text-[11px] font-medium text-destructive"
+                    : "tabular-nums text-[11px] text-muted-foreground"
+                }
+                data-testid={`automations-look-around-counter-${agentId}`}
+              >
                 {charCount} / {FOCUS_MAX_LEN}
               </span>
             </div>
             <textarea
-              className="min-h-16 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              aria-describedby={isFocusTooLong ? focusErrorId : undefined}
+              aria-invalid={isFocusTooLong ? true : undefined}
+              className={`min-h-16 w-full rounded-md border bg-background px-2.5 py-1.5 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
+                isFocusTooLong
+                  ? "border-destructive focus:border-destructive"
+                  : "border-input focus:border-foreground"
+              }`}
               data-testid={`automations-look-around-focus-${agentId}`}
+              disabled={!canEdit}
               id={focusFieldId}
-              maxLength={FOCUS_MAX_LEN}
-              onChange={(event) => setFocusDraft(event.target.value)}
+              onChange={(event) => {
+                if (!canEdit) return;
+                setFocusDraft(event.target.value);
+              }}
               placeholder={t(m.lookAroundFocusPlaceholder)}
               value={currentFocus}
             />
+            {isFocusTooLong ? (
+              <p
+                className="text-[11px] text-destructive"
+                id={focusErrorId}
+                role="alert"
+              >
+                {t(lm.focusPromptTooLongError)}
+              </p>
+            ) : null}
           </div>
-          <div className="flex justify-end">
-            <Button
-              disabled={!isDirty || updateMutation.isPending}
-              loading={updateMutation.isPending}
-              onClick={() => {
-                const trimmed = currentFocus.trim();
-                updateMutation.mutate(
-                  trimmed
-                    ? { focus_prompt: trimmed }
-                    : { clear_focus_prompt: true },
-                );
-              }}
-              size="compact"
-              tone="primary"
-              type="button"
-            >
-              {t(m.lookAroundSaveFocus)}
-            </Button>
-          </div>
+          {canEdit ? (
+            <div className="flex justify-end">
+              <Button
+                disabled={
+                  !isDirty || isFocusTooLong || updateMutation.isPending
+                }
+                loading={updateMutation.isPending}
+                onClick={() => {
+                  if (!canEdit || isFocusTooLong) return;
+                  const submittedDraft = currentFocus;
+                  const submittedTrimmed = submittedDraft.trim();
+                  updateMutation.mutate({
+                    body: submittedTrimmed
+                      ? { focus_prompt: submittedTrimmed }
+                      : { clear_focus_prompt: true },
+                    submittedDraft,
+                  });
+                }}
+                size="compact"
+                tone="primary"
+                type="button"
+              >
+                {t(m.lookAroundSaveFocus)}
+              </Button>
+            </div>
+          ) : null}
         </div>
       )}
     </article>

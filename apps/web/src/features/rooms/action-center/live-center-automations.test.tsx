@@ -664,4 +664,69 @@ describe("LiveCenterAutomationsSection", () => {
       within(listenerRow).getByRole("button", { name: "Pause" }),
     ).toBeVisible();
   });
+
+  it("excludes early-matched once_wait routines (enabled=false, event_triggered, future run_at) as completed", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(
+      tenantId,
+      owner,
+      "room-codex",
+      "Codex",
+      "actor-codex",
+    );
+
+    const earlyMatchedWait = makeRoutine(tenantId, owner.id, {
+      cadence: {
+        kind: "once_wait",
+        run_at: "2027-01-10T12:00:00Z",
+        timezone: "UTC",
+        wait_event_key: "oldwinter/linger#77",
+        wait_event_source: "github",
+      },
+      enabled: false,
+      id: "rt-early-matched",
+      last_fire_status: "event_triggered",
+      name: "Early matched CI wait",
+      next_run_at: undefined,
+      room_id: "room-codex",
+    });
+    const manuallyPausedWait = makeRoutine(tenantId, owner.id, {
+      ...earlyMatchedWait,
+      id: "rt-paused-wait",
+      last_fire_status: undefined,
+      name: "Paused CI wait",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [earlyMatchedWait, manuallyPausedWait],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterAutomationsSection
+            agentActorId={null}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onJumpToRoom={vi.fn()}
+            query=""
+            rooms={[room]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("live-center-routine-rt-paused-wait"),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("live-center-routine-rt-early-matched"),
+    ).toBeNull();
+  });
 });

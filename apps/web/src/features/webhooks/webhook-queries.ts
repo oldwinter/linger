@@ -15,6 +15,7 @@ export type WebhookEndpoint = components["schemas"]["WebhookEndpoint"];
 export type WebhookEndpointWithSecret =
   components["schemas"]["WebhookEndpointWithSecret"];
 export type WebhookFilters = components["schemas"]["WebhookFilters"];
+export type WebhookFilterPatch = components["schemas"]["WebhookFilterPatch"];
 export type WebhookWhereOp = components["schemas"]["WebhookWhereOp"];
 export type WebhookWhereRule = components["schemas"]["WebhookWhereRule"];
 export type WebhookCreateRequest =
@@ -171,6 +172,10 @@ export function formatRuleValueForDraft(rule: WebhookWhereRule): string {
   return scalarToDisplayString(rule.value);
 }
 
+export function isHeaderFilterPath(path: string): boolean {
+  return path.trim().toLowerCase().startsWith("headers.");
+}
+
 export function parseScalarInput(raw: string): string | number | boolean {
   const trimmed = raw.trim();
   if (trimmed === "true") return true;
@@ -180,6 +185,88 @@ export function parseScalarInput(raw: string): string | number | boolean {
     if (Number.isFinite(num)) return num;
   }
   return trimmed;
+}
+
+/**
+ * Parses a filter rule scalar value according to its path. HTTP `headers.*`
+ * values are always strings on TeamHub and must never be coerced to numbers or
+ * booleans.
+ */
+export function parseFilterScalarForPath(
+  path: string,
+  raw: string,
+): string | number | boolean {
+  const trimmed = raw.trim();
+  if (isHeaderFilterPath(path)) {
+    return trimmed;
+  }
+  return parseScalarInput(trimmed);
+}
+
+function canonicalizeWhereRule(rule: WebhookWhereRule): WebhookWhereRule {
+  if (rule.op === "exists" || rule.op === "not_exists") {
+    return { op: rule.op, path: rule.path.trim() };
+  }
+  if (rule.op === "in") {
+    return {
+      op: rule.op,
+      path: rule.path.trim(),
+      values: Array.isArray(rule.values) ? [...rule.values] : [],
+    };
+  }
+  return {
+    op: rule.op,
+    path: rule.path.trim(),
+    value: rule.value,
+  };
+}
+
+/**
+ * Builds a minimal partial `filter_patch` comparing the previous endpoint
+ * filters with the edited filters. Only changed fields are included; cleared
+ * fields are explicitly set to `null`. Returns `undefined` when unchanged.
+ */
+export function buildWebhookFilterPatch(
+  previous: WebhookFilters | null | undefined,
+  next: WebhookFilters,
+): WebhookFilterPatch | undefined {
+  const prevWhere = (Array.isArray(previous?.where) ? previous.where : []).map(
+    canonicalizeWhereRule,
+  );
+  const nextWhere = (Array.isArray(next.where) ? next.where : []).map(
+    canonicalizeWhereRule,
+  );
+  const prevPick = Array.isArray(previous?.pick)
+    ? previous.pick.map((entry) => entry.trim()).filter(Boolean)
+    : [];
+  const nextPick = Array.isArray(next.pick)
+    ? next.pick.map((entry) => entry.trim()).filter(Boolean)
+    : [];
+  const prevSubject =
+    typeof previous?.subject_from === "string"
+      ? previous.subject_from.trim()
+      : "";
+  const nextSubject =
+    typeof next.subject_from === "string" ? next.subject_from.trim() : "";
+  const prevContains =
+    typeof previous?.contains === "string" ? previous.contains.trim() : "";
+  const nextContains =
+    typeof next.contains === "string" ? next.contains.trim() : "";
+
+  const patch: WebhookFilterPatch = {};
+  if (JSON.stringify(prevWhere) !== JSON.stringify(nextWhere)) {
+    patch.where = nextWhere.length > 0 ? nextWhere : null;
+  }
+  if (JSON.stringify(prevPick) !== JSON.stringify(nextPick)) {
+    patch.pick = nextPick.length > 0 ? nextPick : null;
+  }
+  if (prevSubject !== nextSubject) {
+    patch.subject_from = nextSubject || null;
+  }
+  if (prevContains !== nextContains) {
+    patch.contains = nextContains || null;
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
 export function whereRulesToDrafts(
@@ -193,18 +280,20 @@ export function whereRulesToDrafts(
   }));
 }
 
-export function formatWhereRuleSummary(rule: WebhookWhereRule): string {
+/**
+ * Formats a `where` filter rule for summary cards without exposing raw match
+ * values (which may hold token-like secrets or private header values).
+ */
+export function formatRedactedWhereRuleSummary(rule: WebhookWhereRule): string {
   if (rule.op === "exists") return `${rule.path} exists`;
   if (rule.op === "not_exists") return `${rule.path} !exists`;
   if (rule.op === "in") {
-    const list = (Array.isArray(rule.values) ? rule.values : [])
-      .map(scalarToDisplayString)
-      .join(", ");
-    return `${rule.path} in [${list}]`;
+    const count = Array.isArray(rule.values) ? rule.values.length : 0;
+    return `${rule.path} in (${count})`;
   }
   const opToken =
     rule.op === "eq" ? "=" : rule.op === "neq" ? "!=" : "contains";
-  return `${rule.path} ${opToken} ${scalarToDisplayString(rule.value)}`;
+  return `${rule.path} ${opToken} •••`;
 }
 
 export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {

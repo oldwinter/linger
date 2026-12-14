@@ -22,6 +22,7 @@ import type {
   TeamHubRoutineReasoningEffort,
   TeamHubRoutineResultsToMode,
   TeamHubRoutineRunsInMode,
+  TeamHubRoutineUpdateRequest,
   TeamHubRoutineWatchPrRequest,
   TeamHubScheduledRoutine,
   TeamHubWorkItem,
@@ -42,9 +43,13 @@ import {
   draftFromRoutine,
   emptyRoutineDraft,
   formatWhen,
+  hasCadenceDraftChanged,
+  KNOWN_RESULTS_TO_MODES,
+  KNOWN_RUNS_IN_MODES,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
   type RoutineDraft,
+  type RunsInModeValue,
   validateCronExpressionClient,
   validateOrchestrationModes,
   type WatchPrDurationPreset,
@@ -119,16 +124,23 @@ function routineName(draft: RoutineDraft) {
   return draft.instruction.trim().split("\n")[0]!.slice(0, 60).trim();
 }
 
-function countConfiguredAdvanced(draft: RoutineDraft): number {
+type PrimaryModeTab = "recurring" | "once" | "once_wait";
+
+function countConfiguredAdvanced(
+  draft: RoutineDraft,
+  options: { readonly isCreatingWatchPr: boolean },
+): number {
   let count = 0;
   if (draft.timezone && draft.timezone !== browserTimeZone()) count += 1;
   if (draft.modelOverride.trim()) count += 1;
   if (draft.reasoningEffortOverride) count += 1;
-  if (draft.precheckCommand.trim()) count += 1;
-  if (draft.missedRunGraceMinutes.trim()) count += 1;
-  if (draft.runsInMode !== "room") count += 1;
-  if (draft.resultsToMode !== "room") count += 1;
   if (draft.workItemId.trim()) count += 1;
+  if (!options.isCreatingWatchPr) {
+    if (draft.precheckCommand.trim()) count += 1;
+    if (draft.missedRunGraceMinutes.trim()) count += 1;
+    if (draft.runsInMode !== "room") count += 1;
+    if (draft.resultsToMode !== "room") count += 1;
+  }
   return count;
 }
 
@@ -206,6 +218,7 @@ export default function RoutineDialogContent({
   });
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [customTimezoneMode, setCustomTimezoneMode] = useState(false);
+  const [timezoneEdited, setTimezoneEdited] = useState(false);
   const [workItemSearch, setWorkItemSearch] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -219,7 +232,8 @@ export default function RoutineDialogContent({
 
   const effectiveHasMention = Boolean(mention.trim());
   const isEditingWatchPr = Boolean(routine?.watch_pr);
-  const advancedCount = countConfiguredAdvanced(draft);
+  const isCreatingWatchPr = !routine && draft.mode === "watch_pr";
+  const advancedCount = countConfiguredAdvanced(draft, { isCreatingWatchPr });
 
   const workItemsQuery = useQuery({
     enabled: Boolean(tenantId) && (advancedOpen || Boolean(draft.workItemId)),
@@ -292,6 +306,55 @@ export default function RoutineDialogContent({
 
   const save = useMutation({
     mutationFn: async () => {
+      const trimmedModel = draft.modelOverride.trim();
+      const trimmedPrecheck = draft.precheckCommand.trim();
+      const trimmedWorkItem = draft.workItemId.trim();
+      const trimmedTimezone = draft.timezone.trim() || browserTimeZone();
+
+      // Creating a new GitHub PR watch uses POST /watch-pr directly in a single
+      // atomic request with only the fields natively supported by that endpoint.
+      if (!routine && draft.mode === "watch_pr") {
+        const normalizedPr = normalizeGitHubPrReference(draft.watchPr);
+        if (!normalizedPr) {
+          throw new Error(t(m.watchPrInvalid));
+        }
+        const watchBody: TeamHubRoutineWatchPrRequest = {
+          pr: draft.watchPr.trim(),
+          max_attempts: draft.watchPrMaxAttempts,
+          timezone: trimmedTimezone,
+          ...(name.trim() ? { name: name.trim() } : {}),
+          ...(draft.instruction.trim()
+            ? { instruction: draft.instruction.trim() }
+            : {}),
+          ...(mention ? { mention_actor_id: mention } : {}),
+          ...(trimmedModel ? { model_override: trimmedModel } : {}),
+          ...(draft.reasoningEffortOverride
+            ? { reasoning_effort_override: draft.reasoningEffortOverride }
+            : {}),
+          ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
+          ...(draft.watchPrDurationPreset === "custom"
+            ? {
+                by: resolveWatchPrDeadlineIso(
+                  "custom",
+                  draft.runAt,
+                  Date.now(),
+                  {
+                    sourceRunAtIso: draft.sourceRunAtIso,
+                    sourceRunAtLocal: draft.sourceRunAtLocal,
+                  },
+                ),
+              }
+            : { for_duration: draft.watchPrDurationPreset }),
+        };
+
+        return teamHubData(
+          client.api.POST("/v0/rooms/{roomId}/routines/watch-pr", {
+            params: { path: { roomId } },
+            body: watchBody,
+          }),
+        );
+      }
+
       const graceMinutes = parseOptionalGraceMinutes(
         draft.missedRunGraceMinutes,
       );
@@ -305,12 +368,12 @@ export default function RoutineDialogContent({
         throw new Error(orchestrationError);
       }
 
-      const trimmedModel = draft.modelOverride.trim();
-      const trimmedPrecheck = draft.precheckCommand.trim();
-      const trimmedWorkItem = draft.workItemId.trim();
-      const trimmedTimezone = draft.timezone.trim() || browserTimeZone();
+      const initialRunsIn = routine?.runs_in_mode?.trim() || "room";
+      const initialResultsTo =
+        routine?.results_to_mode?.trim() ||
+        (initialRunsIn === "new_thread" ? "thread" : "room");
 
-      const advancedPatch = routine
+      const advancedPatch: Partial<TeamHubRoutineUpdateRequest> = routine
         ? {
             ...(trimmedModel !== (routine.model_override ?? "")
               ? { model_override: trimmedModel || null }
@@ -328,11 +391,16 @@ export default function RoutineDialogContent({
             ...(graceMinutes !== (routine.missed_run_grace_minutes ?? null)
               ? { missed_run_grace_minutes: graceMinutes }
               : {}),
-            ...(draft.runsInMode !== (routine.runs_in_mode ?? "room")
-              ? { runs_in_mode: draft.runsInMode }
+            ...(draft.runsInMode !== initialRunsIn
+              ? {
+                  runs_in_mode: draft.runsInMode as TeamHubRoutineRunsInMode,
+                }
               : {}),
-            ...(draft.resultsToMode !== (routine.results_to_mode ?? "room")
-              ? { results_to_mode: draft.resultsToMode }
+            ...(draft.resultsToMode !== initialResultsTo
+              ? {
+                  results_to_mode:
+                    draft.resultsToMode as TeamHubRoutineResultsToMode,
+                }
               : {}),
             ...(trimmedWorkItem !==
             (routine.work_item_id ?? routine.watch_pr?.work_item_id ?? "")
@@ -341,97 +409,92 @@ export default function RoutineDialogContent({
           }
         : {};
 
-      if (draft.mode === "watch_pr") {
-        const normalizedPr = normalizeGitHubPrReference(draft.watchPr);
-        if (!normalizedPr) {
-          throw new Error(t(m.watchPrInvalid));
-        }
+      const cadenceChanged = routine
+        ? hasCadenceDraftChanged(initial, draft)
+        : true;
 
-        const watchPrUnchangedCore =
-          Boolean(routine?.watch_pr) &&
-          routine?.watch_pr?.pr_subject === normalizedPr &&
-          routine?.watch_pr?.max_attempts === draft.watchPrMaxAttempts;
-
-        // If editing an existing watch-pr without changing PR or max_attempts,
-        // PATCH directly so revision concurrency & all orchestration fields update atomically.
-        if (routine && watchPrUnchangedCore) {
-          const deadlineIso = resolveWatchPrDeadlineIso(
-            draft.watchPrDurationPreset,
-            draft.runAt,
-          );
-          return teamHubData(
-            client.api.PATCH("/v0/routines/{routineId}", {
-              params: { path: { routineId: routine.id } },
-              body: {
-                expected_revision: routine.revision,
-                name: name.trim() || routine.name,
-                ...(draft.instruction.trim() &&
-                draft.instruction.trim() !== routine.instruction.trim()
-                  ? { instruction: draft.instruction.trim() }
-                  : {}),
+      // Editing an existing watch-pr ALWAYS goes through atomic PATCH with
+      // original ID + expected_revision (PR target, max_attempts, and target
+      // Agent are locked so state-machine fields are never reset or overwritten).
+      if (routine && isEditingWatchPr) {
+        const trimmedInstruction = draft.instruction.trim();
+        const nextName = name.trim() || routine.name;
+        const patchBody: TeamHubRoutineUpdateRequest = {
+          expected_revision: routine.revision,
+          ...(nextName !== routine.name ? { name: nextName } : {}),
+          ...(trimmedInstruction !== routine.instruction.trim()
+            ? trimmedInstruction
+              ? { instruction: trimmedInstruction }
+              : (() => {
+                  throw new Error(translate(m.instructionRequired));
+                })()
+            : {}),
+          ...(cadenceChanged
+            ? {
                 cadence: {
                   ...routine.cadence,
                   kind: "once_wait",
                   timezone: trimmedTimezone,
-                  run_at: deadlineIso,
+                  run_at: resolveWatchPrDeadlineIso(
+                    draft.watchPrDurationPreset,
+                    draft.runAt,
+                    Date.now(),
+                    {
+                      sourceRunAtIso: draft.sourceRunAtIso,
+                      sourceRunAtLocal: draft.sourceRunAtLocal,
+                    },
+                  ),
                   wait_event_source: "github",
-                  wait_event_key: normalizedPr,
+                  wait_event_key:
+                    routine.cadence.wait_event_key ??
+                    routine.watch_pr!.pr_subject,
                 },
-                mention_actor_id: mention || null,
-                ...advancedPatch,
-                enabled: routine.enabled,
-              },
-            }),
-          );
-        }
-
-        const watchBody: TeamHubRoutineWatchPrRequest = {
-          pr: draft.watchPr.trim(),
-          max_attempts: draft.watchPrMaxAttempts,
-          timezone: trimmedTimezone,
-          ...(name.trim() ? { name: name.trim() } : {}),
-          ...(draft.instruction.trim()
-            ? { instruction: draft.instruction.trim() }
+              }
             : {}),
-          ...(mention ? { mention_actor_id: mention } : {}),
-          ...(trimmedModel ? { model_override: trimmedModel } : {}),
-          ...(draft.reasoningEffortOverride
-            ? { reasoning_effort_override: draft.reasoningEffortOverride }
-            : {}),
-          ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
-          ...(draft.watchPrDurationPreset === "custom"
-            ? { by: resolveWatchPrDeadlineIso("custom", draft.runAt) }
-            : { for_duration: draft.watchPrDurationPreset }),
+          ...advancedPatch,
         };
-
-        const upserted = await teamHubData(
-          client.api.POST("/v0/rooms/{roomId}/routines/watch-pr", {
-            params: { path: { roomId } },
-            body: watchBody,
+        return teamHubData(
+          client.api.PATCH("/v0/routines/{routineId}", {
+            params: { path: { routineId: routine.id } },
+            body: patchBody,
           }),
         );
+      }
 
-        const needsFollowupPatch =
-          trimmedPrecheck !== (upserted.precheck_command ?? "") ||
-          graceMinutes !== (upserted.missed_run_grace_minutes ?? null) ||
-          draft.runsInMode !== (upserted.runs_in_mode ?? "room") ||
-          draft.resultsToMode !== (upserted.results_to_mode ?? "room");
-
-        if (needsFollowupPatch) {
-          return teamHubData(
-            client.api.PATCH("/v0/routines/{routineId}", {
-              params: { path: { routineId: upserted.id } },
-              body: {
-                expected_revision: upserted.revision,
-                precheck_command: trimmedPrecheck || null,
-                missed_run_grace_minutes: graceMinutes,
-                runs_in_mode: draft.runsInMode,
-                results_to_mode: draft.resultsToMode,
-              },
-            }),
-          );
+      if (routine) {
+        const trimmedInstruction = draft.instruction.trim();
+        if (!trimmedInstruction) {
+          throw new Error(translate(m.instructionRequired));
         }
-        return upserted;
+        const nextName = name.trim() || routineName(draft);
+        const nextCadence = cadenceChanged
+          ? cadenceFromDraft(draft)
+          : undefined;
+        if (
+          nextCadence &&
+          nextCadence.kind === "once" &&
+          Date.parse(nextCadence.run_at ?? "") <= Date.now()
+        ) {
+          throw new Error(pastTimeHint ?? translate(m.chooseFutureTime));
+        }
+        const patchBody: TeamHubRoutineUpdateRequest = {
+          expected_revision: routine.revision,
+          ...(nextName !== routine.name ? { name: nextName } : {}),
+          ...(trimmedInstruction !== routine.instruction.trim()
+            ? { instruction: trimmedInstruction }
+            : {}),
+          ...(nextCadence ? { cadence: nextCadence } : {}),
+          ...(mention !== (routine.mention_actor_id ?? "")
+            ? { mention_actor_id: mention || null }
+            : {}),
+          ...advancedPatch,
+        };
+        return teamHubData(
+          client.api.PATCH("/v0/routines/{routineId}", {
+            params: { path: { routineId: routine.id } },
+            body: patchBody,
+          }),
+        );
       }
 
       const cadence = cadenceFromDraft(draft);
@@ -446,22 +509,6 @@ export default function RoutineDialogContent({
       }
       const nextName = name.trim() || routineName(draft);
 
-      if (routine) {
-        return teamHubData(
-          client.api.PATCH("/v0/routines/{routineId}", {
-            params: { path: { routineId: routine.id } },
-            body: {
-              expected_revision: routine.revision,
-              name: nextName,
-              instruction: draft.instruction.trim(),
-              cadence,
-              mention_actor_id: mention || null,
-              ...advancedPatch,
-              enabled: routine.enabled,
-            },
-          }),
-        );
-      }
       return teamHubData(
         client.api.POST("/v0/rooms/{roomId}/routines", {
           params: { path: { roomId } },
@@ -479,10 +526,13 @@ export default function RoutineDialogContent({
               ? { missed_run_grace_minutes: graceMinutes }
               : {}),
             ...(draft.runsInMode !== "room"
-              ? { runs_in_mode: draft.runsInMode }
+              ? { runs_in_mode: draft.runsInMode as TeamHubRoutineRunsInMode }
               : {}),
             ...(draft.resultsToMode !== "room"
-              ? { results_to_mode: draft.resultsToMode }
+              ? {
+                  results_to_mode:
+                    draft.resultsToMode as TeamHubRoutineResultsToMode,
+                }
               : {}),
             ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
           },
@@ -538,6 +588,9 @@ export default function RoutineDialogContent({
 
   function handleModeChange(nextMode: AutomationEditorMode) {
     if (busy || nextMode === draft.mode) return;
+    // Existing routines cannot convert between regular automations and watch-pr.
+    if (isEditingWatchPr) return;
+    if (routine && nextMode === "watch_pr") return;
     setConfirmingDelete(false);
     setError(null);
     if (nextMode === "recurring") {
@@ -576,7 +629,7 @@ export default function RoutineDialogContent({
   }
 
   function handleMentionChange(nextMention: string) {
-    if (busy) return;
+    if (busy || isEditingWatchPr) return;
     setConfirmingDelete(false);
     setError(null);
     setMention(nextMention);
@@ -585,7 +638,7 @@ export default function RoutineDialogContent({
     );
   }
 
-  function handleRunsInChange(nextRunsIn: TeamHubRoutineRunsInMode) {
+  function handleRunsInChange(nextRunsIn: RunsInModeValue) {
     if (busy) return;
     if (nextRunsIn === "new_thread") {
       update({ runsInMode: nextRunsIn, resultsToMode: "thread" });
@@ -635,15 +688,16 @@ export default function RoutineDialogContent({
         ? cadenceLabel(cadence, t)
         : t(m.chooseTime);
 
-  const modeTabs: readonly SegmentedTab<AutomationEditorMode>[] = useMemo(
+  const modeTabs: readonly SegmentedTab<PrimaryModeTab>[] = useMemo(
     () => [
       { id: "recurring", label: t(m.modeRecurring) },
       { id: "once", label: t(m.modeOnce) },
       { id: "once_wait", label: t(m.modeEventWait) },
-      { id: "watch_pr", label: t(m.modeWatchPr) },
     ],
     [t],
   );
+  const activePrimaryModeTab: PrimaryModeTab =
+    draft.mode === "watch_pr" ? "once_wait" : draft.mode;
 
   return (
     <ModalDialog
@@ -765,25 +819,75 @@ export default function RoutineDialogContent({
 
           {/* Mode selector */}
           <div className="flex flex-col gap-1.5">
-            <SegmentedTabs
-              className="w-full"
-              disabled={busy || isEditingWatchPr}
-              items={modeTabs}
-              label={t(m.modeLabel)}
-              layout="responsive"
-              onChange={handleModeChange}
-              value={draft.mode}
-            />
+            {isEditingWatchPr ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs"
+                data-testid="routine-watch-pr-mode-locked"
+              >
+                <span className="font-medium text-foreground">
+                  {t(m.modeWatchPr)}
+                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {routine?.watch_pr?.pr_subject}
+                </span>
+              </div>
+            ) : (
+              <SegmentedTabs
+                className="w-full"
+                disabled={busy}
+                items={modeTabs}
+                label={t(m.modeLabel)}
+                layout="responsive"
+                onChange={(nextTab) => handleModeChange(nextTab)}
+                value={activePrimaryModeTab}
+              />
+            )}
           </div>
 
           {/* Mode-specific trigger / schedule section */}
           <div>
+            {!routine &&
+            (draft.mode === "once_wait" || draft.mode === "watch_pr") ? (
+              <div className="mb-3 flex flex-col gap-1.5">
+                <div
+                  aria-label={t(m.modeEventWait)}
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                >
+                  <button
+                    aria-pressed={draft.mode === "once_wait"}
+                    className="select-pill"
+                    data-testid="routine-wait-type-single"
+                    onClick={() => handleModeChange("once_wait")}
+                    type="button"
+                  >
+                    {t(m.waitModeSingleEvent)}
+                  </button>
+                  <button
+                    aria-pressed={draft.mode === "watch_pr"}
+                    className="select-pill"
+                    data-testid="routine-wait-type-watch-pr"
+                    onClick={() => handleModeChange("watch_pr")}
+                    type="button"
+                  >
+                    {t(m.waitModeTrackPr)}
+                  </button>
+                </div>
+                {draft.mode === "watch_pr" ? (
+                  <p className="text-[11px] leading-4 text-muted-foreground">
+                    {t(m.waitModeTrackPrHint)}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
             {draft.mode === "recurring" ? (
               <RecurringEditor
                 cronPreview={cronPreview}
                 cronValidationError={cronValidationError}
                 disabled={busy}
                 draft={draft}
+                timezoneEdited={timezoneEdited}
                 update={update}
               />
             ) : draft.mode === "once" ? (
@@ -806,6 +910,7 @@ export default function RoutineDialogContent({
               <WatchPrEditor
                 disabled={busy}
                 draft={draft}
+                isEditing={isEditingWatchPr}
                 normalizedPrPreview={normalizedWatchPrPreview}
                 update={update}
               />
@@ -858,7 +963,11 @@ export default function RoutineDialogContent({
               <Select
                 aria-label={t(m.mention)}
                 className="mt-1 w-full font-normal"
-                disabled={busy || (!routine && Boolean(mentionActorId))}
+                disabled={
+                  busy ||
+                  isEditingWatchPr ||
+                  (!routine && Boolean(mentionActorId))
+                }
                 onValueChange={handleMentionChange}
                 value={mention}
               >
@@ -917,9 +1026,10 @@ export default function RoutineDialogContent({
                       <input
                         aria-label={t(m.timezoneLabel)}
                         className={`${SMALL_FIELD} h-8 flex-1 font-mono`}
-                        onChange={(event) =>
-                          update({ timezone: event.target.value })
-                        }
+                        onChange={(event) => {
+                          setTimezoneEdited(true);
+                          update({ timezone: event.target.value });
+                        }}
                         placeholder={t(m.timezoneCustomPlaceholder)}
                         type="text"
                         value={draft.timezone}
@@ -943,6 +1053,7 @@ export default function RoutineDialogContent({
                           setCustomTimezoneMode(true);
                           return;
                         }
+                        setTimezoneEdited(true);
                         update({ timezone: value });
                       }}
                       value={draft.timezone || browserTimeZone()}
@@ -1010,147 +1121,169 @@ export default function RoutineDialogContent({
                   </div>
                 </div>
 
-                {/* Precheck command */}
-                <label className="flex flex-col gap-1 text-xs">
-                  <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                    <Icon
-                      className="text-muted-foreground"
-                      icon={CommandLineIcon}
-                      size={12}
-                    />
-                    <span>{t(m.precheckCommandLabel)}</span>
-                  </span>
-                  <input
-                    className={`${SMALL_FIELD} h-8 w-full font-mono`}
-                    maxLength={1000}
-                    onChange={(event) =>
-                      update({ precheckCommand: event.target.value })
-                    }
-                    placeholder={t(m.precheckCommandPlaceholder)}
-                    type="text"
-                    value={draft.precheckCommand}
-                  />
-                  <span className="text-[11px] font-normal leading-4 text-muted-foreground">
-                    {t(m.precheckSecurityHint)}
-                  </span>
-                </label>
-
-                {/* Missed-run grace window */}
-                <div className="flex flex-col gap-1.5 text-xs">
-                  <label
-                    className="font-medium text-foreground"
-                    htmlFor={`${formId}-grace`}
-                  >
-                    {t(m.missedRunGraceLabel)}
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
-                      id={`${formId}-grace`}
-                      max={10080}
-                      min={1}
-                      onChange={(event) =>
-                        update({ missedRunGraceMinutes: event.target.value })
-                      }
-                      placeholder={t(m.missedRunGracePlaceholder)}
-                      type="number"
-                      value={draft.missedRunGraceMinutes}
-                    />
-                    {GRACE_PRESETS.map(([presetValue, label]) => (
-                      <button
-                        aria-pressed={
-                          draft.missedRunGraceMinutes === presetValue
-                        }
-                        className="select-pill"
-                        key={presetValue || "none"}
-                        onClick={() =>
-                          update({ missedRunGraceMinutes: presetValue })
-                        }
-                        type="button"
-                      >
-                        {label || t(m.missedRunGraceNone)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Orchestration modes: runs_in_mode + results_to_mode */}
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className="flex flex-col gap-1 text-xs">
-                    <span className="font-medium text-foreground">
-                      {t(m.runsInModeLabel)}
-                    </span>
-                    <Select
-                      aria-label={t(m.runsInModeLabel)}
-                      className="h-8 w-full text-xs font-normal"
-                      disabled={busy}
-                      onValueChange={(value) =>
-                        handleRunsInChange(value as TeamHubRoutineRunsInMode)
-                      }
-                      value={draft.runsInMode}
-                    >
-                      <SelectItem value="room">{t(m.runsInRoom)}</SelectItem>
-                      <SelectItem value="new_thread">
-                        {t(m.runsInNewThread)}
-                      </SelectItem>
-                      <SelectItem
-                        disabled={!effectiveHasMention}
-                        value="fresh_session"
-                      >
-                        {t(m.runsInFreshSession)}
-                      </SelectItem>
-                    </Select>
-                  </div>
-
-                  <div className="flex flex-col gap-1 text-xs">
-                    <span className="font-medium text-foreground">
-                      {t(m.resultsToModeLabel)}
-                    </span>
-                    <Select
-                      aria-label={t(m.resultsToModeLabel)}
-                      className="h-8 w-full text-xs font-normal"
-                      disabled={busy || draft.runsInMode === "new_thread"}
-                      onValueChange={(value) =>
-                        update({
-                          resultsToMode: value as TeamHubRoutineResultsToMode,
-                        })
-                      }
-                      value={draft.resultsToMode}
-                    >
-                      <SelectItem
-                        disabled={draft.runsInMode === "new_thread"}
-                        value="room"
-                      >
-                        {t(m.resultsToRoom)}
-                      </SelectItem>
-                      <SelectItem
-                        disabled={draft.runsInMode === "fresh_session"}
-                        value="thread"
-                      >
-                        {t(m.resultsToThread)}
-                      </SelectItem>
-                      <SelectItem
-                        disabled={
-                          draft.runsInMode === "new_thread" ||
-                          !effectiveHasMention
-                        }
-                        value="none"
-                      >
-                        {t(m.resultsToNone)}
-                      </SelectItem>
-                    </Select>
-                  </div>
-                </div>
-
-                {draft.runsInMode === "new_thread" ? (
+                {isCreatingWatchPr ? (
                   <p className="text-[11px] leading-4 text-muted-foreground">
-                    {t(m.resultsToNewThreadLockedHint)}
+                    {t(m.watchPrCreateAdvancedHint)}
                   </p>
-                ) : !effectiveHasMention ? (
-                  <p className="text-[11px] leading-4 text-muted-foreground">
-                    {t(m.orchestrationRequiresAgentHint)}
-                  </p>
-                ) : null}
+                ) : (
+                  <>
+                    {/* Precheck command */}
+                    <label className="flex flex-col gap-1 text-xs">
+                      <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                        <Icon
+                          className="text-muted-foreground"
+                          icon={CommandLineIcon}
+                          size={12}
+                        />
+                        <span>{t(m.precheckCommandLabel)}</span>
+                      </span>
+                      <input
+                        className={`${SMALL_FIELD} h-8 w-full font-mono`}
+                        maxLength={1000}
+                        onChange={(event) =>
+                          update({ precheckCommand: event.target.value })
+                        }
+                        placeholder={t(m.precheckCommandPlaceholder)}
+                        type="text"
+                        value={draft.precheckCommand}
+                      />
+                      <span className="text-[11px] font-normal leading-4 text-muted-foreground">
+                        {t(m.precheckSecurityHint)}
+                      </span>
+                    </label>
+
+                    {/* Missed-run grace window */}
+                    <div className="flex flex-col gap-1.5 text-xs">
+                      <label
+                        className="font-medium text-foreground"
+                        htmlFor={`${formId}-grace`}
+                      >
+                        {t(m.missedRunGraceLabel)}
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
+                          id={`${formId}-grace`}
+                          max={10080}
+                          min={1}
+                          onChange={(event) =>
+                            update({
+                              missedRunGraceMinutes: event.target.value,
+                            })
+                          }
+                          placeholder={t(m.missedRunGracePlaceholder)}
+                          type="number"
+                          value={draft.missedRunGraceMinutes}
+                        />
+                        {GRACE_PRESETS.map(([presetValue, label]) => (
+                          <button
+                            aria-pressed={
+                              draft.missedRunGraceMinutes === presetValue
+                            }
+                            className="select-pill"
+                            key={presetValue || "none"}
+                            onClick={() =>
+                              update({ missedRunGraceMinutes: presetValue })
+                            }
+                            type="button"
+                          >
+                            {label || t(m.missedRunGraceNone)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Orchestration modes: runs_in_mode + results_to_mode */}
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1 text-xs">
+                        <span className="font-medium text-foreground">
+                          {t(m.runsInModeLabel)}
+                        </span>
+                        <Select
+                          aria-label={t(m.runsInModeLabel)}
+                          className="h-8 w-full text-xs font-normal"
+                          disabled={busy}
+                          onValueChange={(value) => handleRunsInChange(value)}
+                          value={draft.runsInMode}
+                        >
+                          <SelectItem value="room">
+                            {t(m.runsInRoom)}
+                          </SelectItem>
+                          <SelectItem value="new_thread">
+                            {t(m.runsInNewThread)}
+                          </SelectItem>
+                          <SelectItem
+                            disabled={!effectiveHasMention}
+                            value="fresh_session"
+                          >
+                            {t(m.runsInFreshSession)}
+                          </SelectItem>
+                          {draft.runsInMode &&
+                          !KNOWN_RUNS_IN_MODES.has(draft.runsInMode) ? (
+                            <SelectItem value={draft.runsInMode}>
+                              {draft.runsInMode}
+                            </SelectItem>
+                          ) : null}
+                        </Select>
+                      </div>
+
+                      <div className="flex flex-col gap-1 text-xs">
+                        <span className="font-medium text-foreground">
+                          {t(m.resultsToModeLabel)}
+                        </span>
+                        <Select
+                          aria-label={t(m.resultsToModeLabel)}
+                          className="h-8 w-full text-xs font-normal"
+                          disabled={busy || draft.runsInMode === "new_thread"}
+                          onValueChange={(value) =>
+                            update({
+                              resultsToMode: value,
+                            })
+                          }
+                          value={draft.resultsToMode}
+                        >
+                          <SelectItem
+                            disabled={draft.runsInMode === "new_thread"}
+                            value="room"
+                          >
+                            {t(m.resultsToRoom)}
+                          </SelectItem>
+                          <SelectItem
+                            disabled={draft.runsInMode === "fresh_session"}
+                            value="thread"
+                          >
+                            {t(m.resultsToThread)}
+                          </SelectItem>
+                          <SelectItem
+                            disabled={
+                              draft.runsInMode === "new_thread" ||
+                              !effectiveHasMention
+                            }
+                            value="none"
+                          >
+                            {t(m.resultsToNone)}
+                          </SelectItem>
+                          {draft.resultsToMode &&
+                          !KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) ? (
+                            <SelectItem value={draft.resultsToMode}>
+                              {draft.resultsToMode}
+                            </SelectItem>
+                          ) : null}
+                        </Select>
+                      </div>
+                    </div>
+
+                    {draft.runsInMode === "new_thread" ? (
+                      <p className="text-[11px] leading-4 text-muted-foreground">
+                        {t(m.resultsToNewThreadLockedHint)}
+                      </p>
+                    ) : !effectiveHasMention ? (
+                      <p className="text-[11px] leading-4 text-muted-foreground">
+                        {t(m.orchestrationRequiresAgentHint)}
+                      </p>
+                    ) : null}
+                  </>
+                )}
 
                 {/* Linked Work Item */}
                 {tenantId || draft.workItemId ? (
@@ -1226,6 +1359,7 @@ function resolveWatchPrDeadlineIso(
   preset: WatchPrDurationPreset,
   runAt: string,
   nowMs = Date.now(),
+  preserved?: { sourceRunAtIso?: string; sourceRunAtLocal?: string },
 ): string {
   const hoursByPreset: Record<
     Exclude<WatchPrDurationPreset, "custom">,
@@ -1237,6 +1371,16 @@ function resolveWatchPrDeadlineIso(
     "7d": 24 * 7,
   };
   if (preset === "custom") {
+    if (
+      preserved?.sourceRunAtIso &&
+      preserved.sourceRunAtLocal &&
+      runAt === preserved.sourceRunAtLocal
+    ) {
+      const parsedPreserved = Date.parse(preserved.sourceRunAtIso);
+      if (!Number.isNaN(parsedPreserved) && parsedPreserved > nowMs) {
+        return preserved.sourceRunAtIso;
+      }
+    }
     const parsed = new Date(runAt);
     if (!runAt || Number.isNaN(parsed.getTime()) || parsed.getTime() <= nowMs) {
       throw new Error(translate(m.waitTimeoutPastError));

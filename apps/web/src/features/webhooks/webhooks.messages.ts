@@ -63,7 +63,7 @@ export const webhooksMessages = defineMessages("webhooks", {
     other: "{count} picked fields",
   },
   subjectFromLabel: "Fold key: {path}",
-  containsSummaryBadge: "Contains: “{text}”",
+  containsConfiguredBadge: "Text filter active",
   openFullManagement: "Open in Apps",
   editWebhook: "Edit & rules",
   manageRules: "Edit rules",

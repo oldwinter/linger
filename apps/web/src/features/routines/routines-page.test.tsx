@@ -2,6 +2,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -866,6 +867,20 @@ describe("RoutinesPage", () => {
     const lookAroundPatches: unknown[] = [];
 
     runtime.server
+      .on("GET", "/v0/me", () => ({
+        account: {
+          email: "alice@example.test",
+          id: "acct-alice",
+        },
+        actors: [
+          {
+            display_name: "Alice",
+            id: "actor-human",
+            kind: "human",
+            tenant_id: TENANT_ID,
+          },
+        ],
+      }))
       .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
         items: sampleRoutines(),
         page: { has_more: false },
@@ -900,13 +915,15 @@ describe("RoutinesPage", () => {
         items: [
           {
             id: "run-hist-1",
+            tenant_id: TENANT_ID,
             routine_id: params.routineId!,
             room_id: "room-dm",
             status: "succeeded",
-            trigger_kind: "schedule",
+            trigger_kind: "scheduled",
             started_at: "2026-12-13T09:00:00Z",
             finished_at: "2026-12-13T09:00:12Z",
-            duration_ms: 12000,
+            created_at: "2026-12-13T09:00:00Z",
+            updated_at: "2026-12-13T09:00:12Z",
             summary: "Delivered morning digest",
           },
         ],
@@ -1014,10 +1031,13 @@ describe("RoutinesPage", () => {
       within(historyDialog).getByRole("button", { name: "Close" }),
     );
 
-    // Switch to Inbound Webhooks tab
+    // Switch to Inbound Webhooks tab (P2-4: filter values stay redacted on summary cards)
     fireEvent.click(screen.getByRole("tab", { name: "Inbound Webhooks" }));
     expect(await screen.findByText("GitHub CI Hook")).toBeVisible();
-    expect(screen.getByText(/Contains: “workflow_run”/)).toBeVisible();
+    expect(screen.getByTestId("webhook-contains-badge-wh_1")).toHaveTextContent(
+      "Text filter active",
+    );
+    expect(screen.queryByText(/Contains: “workflow_run”/)).toBeNull();
 
     // Switch to Look Around tab and update focus_prompt
     fireEvent.click(screen.getByRole("tab", { name: "Look Around" }));
@@ -1085,5 +1105,228 @@ describe("RoutinesPage", () => {
       results_to_mode: "thread",
       runs_in_mode: "new_thread",
     });
+  });
+
+  it("enforces Look Around canEdit for shared colleague Agents, preserves concurrent focus draft on save, and validates 1000 Unicode code points", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchCalls: Array<{ agentId: string; body: unknown }> = [];
+    const runCalls: string[] = [];
+    let resolveFirstPatch!: () => void;
+    let patchCount = 0;
+
+    runtime.server
+      .on("GET", "/v0/me", () => ({
+        account: { email: "alice@example.test", id: "acct-alice" },
+        actors: [
+          {
+            display_name: "Alice",
+            id: "actor-human",
+            kind: "human",
+            tenant_id: TENANT_ID,
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+        items: sampleRooms(),
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          {
+            actor: {
+              id: "actor-owned",
+              tenant_id: TENANT_ID,
+              kind: "agent",
+              display_name: "Owned Agent",
+            },
+            agent_management_id: "mgmt-owned",
+            agent_type: "general",
+            created_by: {
+              id: "actor-human",
+              tenant_id: TENANT_ID,
+              kind: "human",
+              display_name: "Alice",
+            },
+            status: "active",
+            tenant_id: TENANT_ID,
+          },
+          {
+            actor: {
+              id: "actor-shared",
+              tenant_id: TENANT_ID,
+              kind: "agent",
+              display_name: "Colleague Agent",
+            },
+            agent_management_id: "mgmt-shared",
+            agent_type: "general",
+            created_by: {
+              id: "actor-colleague",
+              tenant_id: TENANT_ID,
+              kind: "human",
+              display_name: "Bob",
+            },
+            status: "active",
+            tenant_id: TENANT_ID,
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ params }) => ({
+          agent_actor_id: params.agentId!,
+          enabled: true,
+          cadence_preset: "weekdays_4h",
+          interval_hours: 4,
+          weekdays_only: true,
+          active_hours_start: 8,
+          active_hours_end: 20,
+          timezone: "UTC",
+          max_duration_sec: 300,
+          consecutive_failures: 0,
+          focus_prompt: "Initial focus",
+          scope_repos: [],
+          scope_channels: [],
+          last_status: "succeeded",
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+        ({ body, params }) => {
+          patchCalls.push({ agentId: params.agentId!, body });
+          patchCount += 1;
+          const payload = body as { focus_prompt?: string };
+          const responseObj = {
+            agent_actor_id: params.agentId!,
+            enabled: true,
+            cadence_preset: "weekdays_4h",
+            interval_hours: 4,
+            weekdays_only: true,
+            active_hours_start: 8,
+            active_hours_end: 20,
+            timezone: "UTC",
+            max_duration_sec: 300,
+            consecutive_failures: 0,
+            focus_prompt: payload.focus_prompt ?? "",
+            scope_repos: [],
+            scope_channels: [],
+            last_status: "succeeded",
+          };
+          if (patchCount === 1) {
+            return new Promise((resolve) => {
+              resolveFirstPatch = () => resolve(responseObj);
+            });
+          }
+          return responseObj;
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+        ({ params }) => {
+          runCalls.push(params.agentId!);
+          return new Response(null, { status: 403 });
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+            <Routes>
+              <Route
+                element={<RoutinesPage />}
+                path="/t/:tenantId/automations"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Look Around" }));
+
+    // P2-7: Shared colleague Agent is view-only (hides Save & Run now, disables textarea, shows owner-only hint).
+    const sharedCard = await screen.findByTestId(
+      "automations-look-around-card-actor-shared",
+    );
+    expect(
+      await within(sharedCard).findByTestId(
+        "automations-look-around-readonly-actor-shared",
+      ),
+    ).toBeVisible();
+    expect(
+      within(sharedCard).getByTestId(
+        "automations-look-around-focus-actor-shared",
+      ),
+    ).toBeDisabled();
+    expect(
+      within(sharedCard).queryByRole("button", { name: "Save focus" }),
+    ).toBeNull();
+    expect(
+      within(sharedCard).queryByRole("button", { name: "Run sweep now" }),
+    ).toBeNull();
+    expect(runCalls).toHaveLength(0);
+
+    // P2-8: Typing draft B while draft A is saving must NOT wipe draft B when draft A resolves.
+    const ownedCard = screen.getByTestId(
+      "automations-look-around-card-actor-owned",
+    );
+    const ownedFocus = await within(ownedCard).findByTestId(
+      "automations-look-around-focus-actor-owned",
+    );
+    expect(ownedFocus).not.toHaveAttribute("maxlength");
+    fireEvent.change(ownedFocus, { target: { value: "Draft A" } });
+    fireEvent.click(
+      within(ownedCard).getByRole("button", { name: "Save focus" }),
+    );
+    await waitFor(() => expect(patchCalls).toHaveLength(1));
+
+    // User types Draft B while Draft A PATCH is still in flight.
+    fireEvent.change(ownedFocus, { target: { value: "Draft B concurrent" } });
+    await act(async () => {
+      resolveFirstPatch();
+    });
+    expect(ownedFocus).toHaveValue("Draft B concurrent");
+
+    // P2-9: Unicode code points (600 emojis = 1200 UTF-16 units <= 1000 runes allowed; 1001 emojis rejected).
+    const sixHundredEmojis = "🔥".repeat(600);
+    fireEvent.change(ownedFocus, { target: { value: sixHundredEmojis } });
+    expect(
+      within(ownedCard).getByTestId(
+        "automations-look-around-counter-actor-owned",
+      ),
+    ).toHaveTextContent("600 / 1000");
+    const saveBtn = within(ownedCard).getByRole("button", {
+      name: "Save focus",
+    });
+    expect(saveBtn).toBeEnabled();
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(patchCalls).toHaveLength(2));
+    expect(patchCalls[1]).toEqual({
+      agentId: "actor-owned",
+      body: { focus_prompt: sixHundredEmojis },
+    });
+
+    const tooManyEmojis = "🔥".repeat(1001);
+    fireEvent.change(ownedFocus, { target: { value: tooManyEmojis } });
+    expect(
+      within(ownedCard).getByTestId(
+        "automations-look-around-counter-actor-owned",
+      ),
+    ).toHaveTextContent("1001 / 1000");
+    expect(within(ownedCard).getByRole("alert")).toHaveTextContent(
+      "Focus guidance must be 1,000 characters or fewer.",
+    );
+    expect(saveBtn).toBeDisabled();
   });
 });

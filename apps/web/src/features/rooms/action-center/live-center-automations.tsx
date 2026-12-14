@@ -37,6 +37,7 @@ import {
 } from "../room-queries";
 import { formatCompactFutureTime } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import {
+  isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   waitEventSourceLabel,
@@ -271,20 +272,8 @@ function LiveCenterAutomationsSectionConnected({
       const room = roomsById.get(roomId);
       if (isRoomArchivedOrInactive(room)) continue;
 
-      if (scheduled) {
-        const cadenceKind = safeTrim(routine.cadence?.kind);
-        if (
-          !routine.enabled &&
-          (cadenceKind === "once" || cadenceKind === "once_wait")
-        ) {
-          if (routine.watch_pr?.paused_reason) continue;
-          const at = Date.parse(
-            typeof routine.cadence.run_at === "string"
-              ? routine.cadence.run_at
-              : "",
-          );
-          if (!Number.isNaN(at) && at <= nowMs) continue;
-        }
+      if (isCompletedOneShotRoutine(routine, nowMs)) {
+        continue;
       }
 
       if (
