@@ -22,6 +22,7 @@ import (
 // inputs, Local Runs, Sessions, and Local Computers.
 type Service struct {
 	pool             *pgxpool.Pool
+	memoryTidyDB     store.DBTX
 	hooksMu          sync.RWMutex
 	onlineHooks      []LocalComputerOnlineHook
 	workSettledHooks []AgentLocalWorkSettledHook

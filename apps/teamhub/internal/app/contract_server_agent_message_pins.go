@@ -13,7 +13,7 @@ import (
 )
 
 type agentMessagePinsService interface {
-	GetRoom(ctx context.Context, accountID, roomID string) (httpapi.Room, error)
+	agentRoomReadAuthorizer
 	ListMessagePins(ctx context.Context, accountID, roomID string) (httpapi.MessagePinList, error)
 	PutMessagePin(ctx context.Context, accountID, roomID, messageID string) error
 	DeleteMessagePin(ctx context.Context, accountID, roomID, messageID string) error
@@ -47,7 +47,7 @@ func (a *App) listAgentMessagePins(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Message pins service is unavailable")
 		return
 	}
-	if _, err := verifyAgentRoomInTenant(c.Request.Context(), svc, auth.SponsorAccountID, auth.TenantID, roomID); a.writeAgentMessagePinError(c, "verify message pins room tenant", err) {
+	if _, err := verifyAgentRoomReadAccess(c.Request.Context(), svc, auth, roomID); a.writeAgentMessagePinError(c, "verify message pins room access", err) {
 		return
 	}
 	pins, err := svc.ListMessagePins(c.Request.Context(), auth.SponsorAccountID, roomID)

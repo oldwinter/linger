@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
@@ -194,6 +195,70 @@ func TestTidyAgentMemoryErrorAndRateLimitMapping(t *testing.T) {
 		a.tidyAgentMemory(c)
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("cross_agent_tidy_requires_room_meta_and_anotherme_owner", func(t *testing.T) {
+		cases := []struct {
+			name string
+			auth agentauth.Authorization
+		}{
+			{
+				name: "missing_room_context",
+				auth: agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID: "ten_1", AgentActorID: "act_caller", AgentType: "general", SponsorActorID: "act_alice",
+					},
+				},
+			},
+			{
+				name: "task_context",
+				auth: agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID: "ten_1", AgentActorID: "act_caller", AgentType: "general", SponsorActorID: "act_alice",
+					},
+					Target:            agentauth.Target{Kind: "room", ID: "room_1"},
+					RoomID:            "room_1",
+					ParticipantTaskID: "task_1",
+				},
+			},
+			{
+				name: "external_non_owner_auth",
+				auth: agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID: "ten_1", AgentActorID: "act_caller", AgentType: "general", SponsorActorID: "act_alice",
+					},
+					Target:              agentauth.Target{Kind: "room", ID: "room_1"},
+					RoomID:              "room_1",
+					ExternalAttribution: agentauth.ExternalAttribution{ExternalNonOwner: true},
+				},
+			},
+			{
+				name: "anotherme_missing_user_artifact_owner_never_falls_back_to_sponsor",
+				auth: agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID: "ten_1", AgentActorID: "act_bob_anotherme", AgentType: "anotherme", SponsorActorID: "act_admin",
+					},
+					Target: agentauth.Target{Kind: "room", ID: "room_1"},
+					RoomID: "room_1",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				a := &App{
+					agentAuth: fakeTidyAuthorizer{auth: tc.auth},
+				}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/memory/tidy", strings.NewReader(`{"target_agent_id":"act_other_spec"}`))
+				c.Request.Header.Set("Authorization", "Bearer th_agent_test")
+				c.Request.Header.Set("Content-Type", "application/json")
+				a.tidyAgentMemory(c)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%s: status=%d want 403 body=%s", tc.name, rec.Code, rec.Body.String())
+				}
+			})
 		}
 	})
 

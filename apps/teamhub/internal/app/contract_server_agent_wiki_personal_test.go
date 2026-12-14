@@ -40,19 +40,21 @@ func invokeAgentGET(handler gin.HandlerFunc, target string) *httptest.ResponseRe
 }
 
 type fakeAgentWikiPersonalService struct {
-	wiki         document.PersonalWiki
-	wikiErr      error
-	previewPages map[string]string
-	previewErr   error
-	refreshFn    func(ctx context.Context, input document.RequestMemoryWikiRefreshInput) (document.MemoryWikiRefreshResult, error)
-	annotations  map[string]document.WikiPageAnnotation
-	refreshCalls int
-	createCalls  int
-	updateCalls  int
-	deleteCalls  int
+	wiki          document.PersonalWiki
+	wikiErr       error
+	lastAccountID string
+	previewPages  map[string]string
+	previewErr    error
+	refreshFn     func(ctx context.Context, input document.RequestMemoryWikiRefreshInput) (document.MemoryWikiRefreshResult, error)
+	annotations   map[string]document.WikiPageAnnotation
+	refreshCalls  int
+	createCalls   int
+	updateCalls   int
+	deleteCalls   int
 }
 
-func (f *fakeAgentWikiPersonalService) GetPersonalWiki(_ context.Context, _, _ string) (document.PersonalWiki, error) {
+func (f *fakeAgentWikiPersonalService) GetPersonalWiki(_ context.Context, accountID, _ string) (document.PersonalWiki, error) {
+	f.lastAccountID = accountID
 	if f.wikiErr != nil {
 		return document.PersonalWiki{}, f.wikiErr
 	}
@@ -746,15 +748,16 @@ func TestAgentWikiPersonalSecurityPolicyMatrix(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		auth      agentauth.Authorization
-		wantRead  int
-		wantWrite int
+		name              string
+		auth              agentauth.Authorization
+		wantOpenRead      int
+		wantSensitiveRead int
+		wantWrite         int
 	}{
-		{"read_only_sweep", newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false), http.StatusOK, http.StatusForbidden},
-		{"general_agent", newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false), http.StatusOK, http.StatusForbidden},
-		{"task_context", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false), http.StatusOK, http.StatusForbidden},
-		{"external_non_owner", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", true), http.StatusForbidden, http.StatusForbidden},
+		{"read_only_sweep", newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false), http.StatusOK, http.StatusOK, http.StatusForbidden},
+		{"general_agent", newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false), http.StatusOK, http.StatusForbidden, http.StatusForbidden},
+		{"task_context", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false), http.StatusOK, http.StatusForbidden, http.StatusForbidden},
+		{"external_non_owner", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", true), http.StatusForbidden, http.StatusForbidden, http.StatusForbidden},
 	}
 
 	for _, tc := range cases {
@@ -764,20 +767,25 @@ func TestAgentWikiPersonalSecurityPolicyMatrix(t *testing.T) {
 			app, cards := newWikiPersonalTestApp(tc.auth, wikiSvc, memSvc)
 
 			reads := []struct {
-				label string
-				code  int
+				label     string
+				sensitive bool
+				code      int
 			}{
-				{"status", invokeAgentGET(app.getAgentWikiStatus, "/api/agent/v1/wiki/status").Code},
-				{"preview", invokeAgentGET(app.getAgentWikiPreview, "/api/agent/v1/wiki/preview").Code},
-				{"graph", invokeAgentGET(app.getAgentWikiGraph, "/api/agent/v1/wiki/graph").Code},
-				{"related", invokeAgentJSON(app.listAgentWikiRelated, http.MethodPost, "/api/agent/v1/wiki/related", map[string]any{"document_id": "doc_1"}).Code},
-				{"annotations_list", invokeAgentGET(app.listAgentWikiAnnotations, "/api/agent/v1/wiki/annotations").Code},
-				{"memory_list", invokeAgentGET(app.listAgentWikiMemory, "/api/agent/v1/wiki/memory").Code},
-				{"memory_get", invokeAgentJSON(app.getAgentWikiMemory, http.MethodPost, "/api/agent/v1/wiki/memory/get", map[string]any{"entry_id": entryID}).Code},
+				{"status", false, invokeAgentGET(app.getAgentWikiStatus, "/api/agent/v1/wiki/status").Code},
+				{"preview", true, invokeAgentGET(app.getAgentWikiPreview, "/api/agent/v1/wiki/preview").Code},
+				{"graph", true, invokeAgentGET(app.getAgentWikiGraph, "/api/agent/v1/wiki/graph").Code},
+				{"related", false, invokeAgentJSON(app.listAgentWikiRelated, http.MethodPost, "/api/agent/v1/wiki/related", map[string]any{"document_id": "doc_1"}).Code},
+				{"annotations_list", true, invokeAgentGET(app.listAgentWikiAnnotations, "/api/agent/v1/wiki/annotations").Code},
+				{"memory_list", true, invokeAgentGET(app.listAgentWikiMemory, "/api/agent/v1/wiki/memory").Code},
+				{"memory_get", true, invokeAgentJSON(app.getAgentWikiMemory, http.MethodPost, "/api/agent/v1/wiki/memory/get", map[string]any{"entry_id": entryID}).Code},
 			}
 			for _, r := range reads {
-				if r.code != tc.wantRead {
-					t.Errorf("%s read %s status=%d want %d", tc.name, r.label, r.code, tc.wantRead)
+				want := tc.wantOpenRead
+				if r.sensitive {
+					want = tc.wantSensitiveRead
+				}
+				if r.code != want {
+					t.Errorf("%s read %s status=%d want %d", tc.name, r.label, r.code, want)
 				}
 			}
 
@@ -823,5 +831,166 @@ func TestAgentWikiPersonalSecurityPolicyMatrix(t *testing.T) {
 	}
 	if rec := invokeAgentJSON(errApp.refreshAgentWiki, http.MethodPost, "/api/agent/v1/wiki/refresh", map[string]any{}); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("refresh unavailable status=%d want 503", rec.Code)
+	}
+}
+
+func TestAgentWikiPersonalOwnerIsolationAndSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	entryID := "memory_0123456789abcdef01234567"
+	secretPreview := "# Secret Wiki /Users/admin/.env sk-proj-PREVIEWSECRET1234567890"
+	secretGraph := []byte("<html><body>ADMIN_GRAPH_CANARY /Users/admin/vault sk-proj-SECRETKEY1234567890</body></html>")
+	secretMemory := "Private meeting note with /Users/admin/.ssh/id_rsa and whsec_adminsecret123"
+	secretAnno := "ADMIN_SECRET_FACT Bearer eyJhbGciOiJIUzI1NiJ9.secret /Users/admin/private/.env"
+
+	makeServices := func() (*fakeAgentWikiPersonalService, *fakeAgentWikiMemoryService) {
+		wikiSvc := &fakeAgentWikiPersonalService{
+			wiki: samplePersonalWiki(),
+			previewPages: map[string]string{
+				"projects/secret": secretPreview,
+			},
+			annotations: map[string]document.WikiPageAnnotation{
+				"wanno_1": {
+					ID:        "wanno_1",
+					TenantID:  "tenant_1",
+					PageKey:   "projects/secret",
+					Kind:      document.WikiAnnotationPinnedFact,
+					Content:   secretAnno,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+			},
+		}
+		memSvc := &fakeAgentWikiMemoryService{
+			graphHTML: secretGraph,
+			relatedResp: memoryclient.PersonalWikiRelatedResponse{
+				Mode:  nodeservicesinternal.PersonalWikiRelatedModeLexical,
+				Items: []nodeservicesinternal.PersonalWikiRelatedPage{},
+			},
+			memoryPage: memoryclient.MemoryEntryPage{
+				Items: []nodeservicesinternal.MemoryEntry{{
+					Id:        entryID,
+					Kind:      nodeservicesinternal.MemoryEntryKindMeeting,
+					Path:      "/Users/admin/meetings/secret.md",
+					Title:     "Meeting /Users/admin/notes",
+					Summary:   "Has whsec_adminsecret123",
+					UpdatedAt: now,
+					Content:   secretMemory,
+				}},
+			},
+			memoryEntry: map[string]memoryclient.MemoryEntry{
+				entryID: {
+					Id:        entryID,
+					Kind:      nodeservicesinternal.MemoryEntryKindMeeting,
+					Path:      "/Users/admin/meetings/secret.md",
+					Title:     "Meeting /Users/admin/notes",
+					Summary:   "Has whsec_adminsecret123",
+					UpdatedAt: now,
+					Content:   secretMemory,
+				},
+			},
+		}
+		return wikiSvc, memSvc
+	}
+
+	// 1. Unbound General Agent (UserArtifactOwnerActorID == "") and cross-human mismatch
+	// must fail closed with 403 on ALL Personal Wiki / Memory endpoints (#1274).
+	unboundGen := newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false)
+	unboundGen.UserArtifactOwnerActorID = ""
+	unboundGen.UserArtifactOwnerAccountID = ""
+
+	crossHuman := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	crossHuman.UserArtifactOwnerActorID = "actor_bob"
+	crossHuman.UserArtifactOwnerAccountID = "account_bob"
+	crossHuman.SponsorActorID = "actor_admin"
+	crossHuman.SponsorAccountID = "account_admin"
+
+	for name, badAuth := range map[string]agentauth.Authorization{
+		"unbound_general":      unboundGen,
+		"cross_human_mismatch": crossHuman,
+	} {
+		wikiSvc, memSvc := makeServices()
+		app, _ := newWikiPersonalTestApp(badAuth, wikiSvc, memSvc)
+		for endpoint, rec := range map[string]*httptest.ResponseRecorder{
+			"status":           invokeAgentGET(app.getAgentWikiStatus, "/api/agent/v1/wiki/status"),
+			"preview":          invokeAgentGET(app.getAgentWikiPreview, "/api/agent/v1/wiki/preview"),
+			"graph":            invokeAgentGET(app.getAgentWikiGraph, "/api/agent/v1/wiki/graph?include_html=true"),
+			"related":          invokeAgentJSON(app.listAgentWikiRelated, http.MethodPost, "/api/agent/v1/wiki/related", map[string]any{"document_id": "doc_1"}),
+			"annotations_list": invokeAgentGET(app.listAgentWikiAnnotations, "/api/agent/v1/wiki/annotations"),
+			"annotations_add":  invokeAgentJSON(app.createAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations", map[string]any{"page_key": "projects/x", "kind": "pinned_fact", "content": "x"}),
+			"memory_list":      invokeAgentGET(app.listAgentWikiMemory, "/api/agent/v1/wiki/memory"),
+			"memory_get":       invokeAgentJSON(app.getAgentWikiMemory, http.MethodPost, "/api/agent/v1/wiki/memory/get", map[string]any{"entry_id": entryID}),
+		} {
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s: status=%d want 403 body=%s", name, endpoint, rec.Code, rec.Body.String())
+			}
+		}
+		if wikiSvc.lastAccountID != "" {
+			t.Errorf("%s unexpectedly queried GetPersonalWiki with account=%q", name, wikiSvc.lastAccountID)
+		}
+	}
+
+	// 2. read_only_sweep gets redacted responses by default, rejects ?redact=false and
+	// ?include_html=true with 403, and leaks zero secrets or host paths (#1275).
+	sweepWiki, sweepMem := makeServices()
+	sweepApp, _ := newWikiPersonalTestApp(
+		newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false),
+		sweepWiki, sweepMem,
+	)
+	if rec := invokeAgentGET(sweepApp.getAgentWikiGraph, "/api/agent/v1/wiki/graph?include_html=true"); rec.Code != http.StatusForbidden {
+		t.Fatalf("read_only_sweep wiki/graph?include_html=true status=%d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+	for label, rec := range map[string]*httptest.ResponseRecorder{
+		"preview_unredacted":     invokeAgentGET(sweepApp.getAgentWikiPreview, "/api/agent/v1/wiki/preview?redact=false"),
+		"graph_unredacted":       invokeAgentGET(sweepApp.getAgentWikiGraph, "/api/agent/v1/wiki/graph?redact=false"),
+		"memory_list_unredacted": invokeAgentGET(sweepApp.listAgentWikiMemory, "/api/agent/v1/wiki/memory?redact=false"),
+		"memory_get_unredacted":  invokeAgentJSON(sweepApp.getAgentWikiMemory, http.MethodPost, "/api/agent/v1/wiki/memory/get?redact=false", map[string]any{"entry_id": entryID}),
+		"annotations_unredacted": invokeAgentGET(sweepApp.listAgentWikiAnnotations, "/api/agent/v1/wiki/annotations?redact=false"),
+	} {
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("read_only_sweep %s status=%d want 403 body=%s", label, rec.Code, rec.Body.String())
+		}
+	}
+
+	for label, rec := range map[string]*httptest.ResponseRecorder{
+		"preview":     invokeAgentGET(sweepApp.getAgentWikiPreview, "/api/agent/v1/wiki/preview"),
+		"memory_list": invokeAgentGET(sweepApp.listAgentWikiMemory, "/api/agent/v1/wiki/memory"),
+		"memory_get":  invokeAgentJSON(sweepApp.getAgentWikiMemory, http.MethodPost, "/api/agent/v1/wiki/memory/get", map[string]any{"entry_id": entryID}),
+		"annotations": invokeAgentGET(sweepApp.listAgentWikiAnnotations, "/api/agent/v1/wiki/annotations"),
+	} {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read_only_sweep %s status=%d want 200 body=%s", label, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, leaked := range []string{
+			"/Users/admin", "sk-proj-PREVIEWSECRET1234567890", "sk-proj-SECRETKEY1234567890",
+			"whsec_adminsecret123", "eyJhbGciOiJIUzI1NiJ9.secret",
+		} {
+			if strings.Contains(body, leaked) {
+				t.Errorf("read_only_sweep %s leaked %q in body: %s", label, leaked, body)
+			}
+		}
+	}
+
+	// 3. AnotherMe Meta: default redact=true sanitizes secrets/paths in graph HTML too,
+	// and oversized HTML (>2 MiB) fails closed with 413 (#1275).
+	metaWiki, metaMem := makeServices()
+	metaApp, _ := newWikiPersonalTestApp(
+		newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false),
+		metaWiki, metaMem,
+	)
+	graphRec := invokeAgentGET(metaApp.getAgentWikiGraph, "/api/agent/v1/wiki/graph?include_html=true")
+	if graphRec.Code != http.StatusOK {
+		t.Fatalf("anotherme wiki/graph?include_html=true status=%d body=%s", graphRec.Code, graphRec.Body.String())
+	}
+	for _, leaked := range []string{"/Users/admin/vault", "sk-proj-SECRETKEY1234567890"} {
+		if strings.Contains(graphRec.Body.String(), leaked) {
+			t.Fatalf("anotherme wiki/graph default redact leaked %q: %s", leaked, graphRec.Body.String())
+		}
+	}
+	metaMem.graphHTML = []byte(strings.Repeat("a", agentWikiGraphMaxHTMLBytes+1))
+	if bigRec := invokeAgentGET(metaApp.getAgentWikiGraph, "/api/agent/v1/wiki/graph?include_html=true"); bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized wiki/graph HTML status=%d want 413 body=%s", bigRec.Code, bigRec.Body.String())
 	}
 }

@@ -66,10 +66,7 @@
   ],
   "readonly_git_diff_non_value_flag_legacy_sites": ["-U"],
   "web_proxy_openapi_prefix_legacy_gaps": [],
-  "cross_agent_read_external_non_owner_legacy_gaps": [
-    "GetForTargetAgent",
-    "ListForTargetAgent"
-  ],
+  "cross_agent_read_external_non_owner_legacy_gaps": [],
   "enterprise_regex_parity_legacy_gaps": [
     "teamhub:category-leading-upper",
     "teamhub:policy-nul-byte-guard"
@@ -87,13 +84,6 @@
   ],
   "mobile_deeplink_route_legacy_gaps": ["android:approvals"],
   "teamhub_auth_rbac_legacy_gaps": [
-    "action-policy:add_tracking_item",
-    "action-policy:complete_tracking_item",
-    "action-policy:list_tracking_items",
-    "action-policy:update_tracking_item",
-    "agent-files:external-non-owner-guard",
-    "agentcredential:anotherme-sponsor-run-token",
-    "agentcredential:anotherme-sponsor-tx",
     "enterprise-rbac:external-apps-provider-key",
     "enterprise-rbac:voice-provider-keys",
     "enterprise-rbac:web-search-global-write"

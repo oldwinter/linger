@@ -59,6 +59,7 @@ func (f *fakeAgentInboxService) Unsnooze(ctx context.Context, accountID, tenantI
 
 type fakeAgentRoomLifecycleService struct {
 	rooms       map[string]httpapi.Room
+	memberRooms map[string]bool
 	updateErr   error
 	archiveErr  error
 	preflightFn func(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
@@ -66,6 +67,14 @@ type fakeAgentRoomLifecycleService struct {
 	updateCalls int
 	archiveCall int
 	deleteCalls int
+}
+
+func (f *fakeAgentRoomLifecycleService) IsAgentActiveRoomMember(_ context.Context, _, _, roomID string) (bool, error) {
+	if f.memberRooms != nil {
+		return f.memberRooms[roomID], nil
+	}
+	_, ok := f.rooms[roomID]
+	return ok, nil
 }
 
 func (f *fakeAgentRoomLifecycleService) GetRoom(_ context.Context, _, roomID string) (httpapi.Room, error) {
@@ -140,13 +149,22 @@ func (f *fakeAgentRoomLifecycleService) DeleteRoom(_ context.Context, _, roomID 
 }
 
 type fakeAgentMessagePinsService struct {
-	rooms      map[string]httpapi.Room
-	pinsByRoom map[string][]httpapi.MessagePin
-	listCalls  int
-	pinCalls   int
-	unpinCalls int
-	pinErr     error
-	unpinErr   error
+	rooms       map[string]httpapi.Room
+	memberRooms map[string]bool
+	pinsByRoom  map[string][]httpapi.MessagePin
+	listCalls   int
+	pinCalls    int
+	unpinCalls  int
+	pinErr      error
+	unpinErr    error
+}
+
+func (f *fakeAgentMessagePinsService) IsAgentActiveRoomMember(_ context.Context, _, _, roomID string) (bool, error) {
+	if f.memberRooms != nil {
+		return f.memberRooms[roomID], nil
+	}
+	_, ok := f.rooms[roomID]
+	return ok, nil
 }
 
 func (f *fakeAgentMessagePinsService) GetRoom(_ context.Context, _, roomID string) (httpapi.Room, error) {
@@ -190,17 +208,19 @@ func (f *fakeAgentMessagePinsService) DeleteMessagePin(_ context.Context, _, roo
 func newParityPolicyAuth(agentType, policyMode, taskID string, externalNonOwner bool) agentauth.Authorization {
 	return agentauth.Authorization{
 		Principal: &agentcredential.Principal{
-			TenantID:       "tenant_1",
-			AgentID:        "agent_1",
-			AgentActorID:   "actor_agent_1",
-			AgentType:      agentType,
-			SponsorActorID: "actor_sponsor_1",
+			TenantID:                 "tenant_1",
+			AgentID:                  "agent_1",
+			AgentActorID:             "actor_agent_1",
+			AgentType:                agentType,
+			UserArtifactOwnerActorID: "actor_sponsor_1",
+			SponsorActorID:           "actor_sponsor_1",
 		},
-		SponsorAccountID:    "account_sponsor_1",
-		RoomID:              "room_ctx",
-		PolicyMode:          policyMode,
-		ParticipantTaskID:   taskID,
-		ExternalAttribution: agentauth.ExternalAttribution{ExternalNonOwner: externalNonOwner},
+		SponsorAccountID:           "account_sponsor_1",
+		UserArtifactOwnerAccountID: "account_sponsor_1",
+		RoomID:                     "room_ctx",
+		PolicyMode:                 policyMode,
+		ParticipantTaskID:          taskID,
+		ExternalAttribution:        agentauth.ExternalAttribution{ExternalNonOwner: externalNonOwner},
 	}
 }
 
@@ -789,16 +809,17 @@ func TestAgentInboxRoomPinsActionPolicyMatrix(t *testing.T) {
 	}
 
 	profiles := []struct {
-		name    string
-		auth    agentauth.Authorization
-		allowA  bool
-		allowBC bool
+		name        string
+		auth        agentauth.Authorization
+		allowA      bool
+		allowInboxA bool
+		allowBC     bool
 	}{
-		{"anotherme_meta", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false), true, true},
-		{"general_agent", newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false), true, false},
-		{"read_only_sweep", newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false), true, false},
-		{"task_context", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false), true, false},
-		{"external_non_owner", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", true), false, false},
+		{"anotherme_meta", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false), true, true, true},
+		{"general_agent", newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false), true, false, false},
+		{"read_only_sweep", newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false), true, true, false},
+		{"task_context", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false), true, false, false},
+		{"external_non_owner", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", true), false, false, false},
 	}
 
 	for _, profile := range profiles {
@@ -812,7 +833,9 @@ func TestAgentInboxRoomPinsActionPolicyMatrix(t *testing.T) {
 			app, _ := newInboxRoomPinsTestApp(profile.auth, &fakeAgentInboxService{}, roomSvc, pinsSvc)
 			rec := tc.invoke(app)
 			wantOK := profile.allowBC
-			if tc.tier == "A" {
+			if tc.name == "inbox_list" {
+				wantOK = profile.allowInboxA
+			} else if tc.tier == "A" {
 				wantOK = profile.allowA
 			}
 			if wantOK && rec.Code != http.StatusOK {
@@ -824,9 +847,10 @@ func TestAgentInboxRoomPinsActionPolicyMatrix(t *testing.T) {
 		}
 	}
 
-	// Missing Sponsor must be rejected with 403 on every route.
+	// Missing Sponsor / owner must be rejected with 403 on every route.
 	noSponsor := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
 	noSponsor.SponsorAccountID = ""
+	noSponsor.UserArtifactOwnerAccountID = ""
 	for _, tc := range cases {
 		roomSvc := &fakeAgentRoomLifecycleService{
 			rooms: map[string]httpapi.Room{"room_ctx": sampleRoom("room_ctx", "tenant_1", "Ops")},
@@ -873,5 +897,134 @@ func TestAgentInboxRoomPinsActionPolicyMatrix(t *testing.T) {
 	errRec := invokeAgentJSON(errApp.getAgentNeedsYouInbox, http.MethodGet, "/api/agent/v1/inbox/needs-you", nil)
 	if errRec.Code != http.StatusInternalServerError || strings.Contains(errRec.Body.String(), "secret") {
 		t.Fatalf("unexpected internal error response: status=%d body=%s", errRec.Code, errRec.Body.String())
+	}
+}
+
+func TestAgentRoomPinsCrossRoomIDORAndInboxSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 10, 30, 0, 0, time.UTC)
+	seq := int64(5)
+	secretDesc := "Acquisition price $50M"
+	secretRoom := sampleRoom("room_secret", "tenant_1", "Executive M&A Confidential")
+	secretRoom.Description = &secretDesc
+	publicRoom := sampleRoom("room_public", "tenant_1", "Public Standup")
+	otherJoinedRoom := sampleRoom("room_other_joined", "tenant_1", "Other Joined Room")
+
+	roomSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{
+			"room_public":       publicRoom,
+			"room_secret":       secretRoom,
+			"room_other_joined": otherJoinedRoom,
+		},
+		memberRooms: map[string]bool{
+			"room_public":       true,
+			"room_other_joined": true,
+		},
+	}
+	pinsSvc := &fakeAgentMessagePinsService{
+		rooms: map[string]httpapi.Room{
+			"room_public":       publicRoom,
+			"room_secret":       secretRoom,
+			"room_other_joined": otherJoinedRoom,
+		},
+		memberRooms: map[string]bool{
+			"room_public":       true,
+			"room_other_joined": true,
+		},
+		pinsByRoom: map[string][]httpapi.MessagePin{
+			"room_public": {{
+				Message: httpapi.Message{
+					Id: "msg_pub_pin", RoomId: "room_public", RoomSeq: &seq,
+					RawMessage: "Standup at 10am",
+					Author:     httpapi.ActorRef{Id: "actor_sponsor_1", TenantId: "tenant_1", Kind: httpapi.ActorKindHuman, DisplayName: "Alice"},
+					CreatedAt:  now,
+				},
+				PinnedByActorId: "actor_sponsor_1", PinnedAt: now,
+			}},
+			"room_secret": {{
+				Message: httpapi.Message{
+					Id: "msg_sec_pin", RoomId: "room_secret", RoomSeq: &seq,
+					RawMessage: "CONFIDENTIAL: Board approved Project Titan acquisition terms",
+					Author:     httpapi.ActorRef{Id: "actor_sponsor_1", TenantId: "tenant_1", Kind: httpapi.ActorKindHuman, DisplayName: "Alice"},
+					CreatedAt:  now,
+				},
+				PinnedByActorId: "actor_sponsor_1", PinnedAt: now,
+			}},
+		},
+	}
+	inboxSvc := &fakeAgentInboxService{
+		getFn: func(_ context.Context, _, _ string, _ bool, _ int32) (needsyouinbox.Inbox, error) {
+			return needsyouinbox.Inbox{
+				GeneratedAt: now,
+				HerdrTerminals: []needsyouinbox.HerdrTerminalItem{{
+					ID:           "comp_1/term_secret_1",
+					ComputerID:   "comp_1",
+					ComputerName: "Mac Studio",
+					Address:      "term_secret_1",
+					Cwd:          "/users/alice/code",
+					Tail:         "Authorization: Bearer sk-live-SUPERSECRET99999 running in /users/alice/code",
+					UpdatedAt:    now,
+				}},
+			}, nil
+		},
+	}
+
+	// 1. General Agent member of room_public ONLY (#1235).
+	genAuth := newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false)
+	genAuth.RoomID = "room_public"
+	genApp, _ := newInboxRoomPinsTestApp(genAuth, inboxSvc, roomSvc, pinsSvc)
+
+	if rec := invokeAgentJSON(genApp.getAgentRoom, http.MethodPost, "/api/agent/v1/rooms/get", map[string]any{"room_id": "room_public"}); rec.Code != http.StatusOK {
+		t.Fatalf("general agent reading own room_public: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := invokeAgentJSON(genApp.listAgentMessagePins, http.MethodPost, "/api/agent/v1/messages/pins/list", map[string]any{"room_id": "room_public"}); rec.Code != http.StatusOK {
+		t.Fatalf("general agent listing pins in own room_public: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Non-member room_secret must fail closed with 404 and leak zero metadata or pin body.
+	secRoomRec := invokeAgentJSON(genApp.getAgentRoom, http.MethodPost, "/api/agent/v1/rooms/get", map[string]any{"room_id": "room_secret"})
+	if secRoomRec.Code != http.StatusNotFound || strings.Contains(secRoomRec.Body.String(), "Executive M&A") || strings.Contains(secRoomRec.Body.String(), "$50M") {
+		t.Fatalf("general agent cross-room /rooms/get leaked secret room: status=%d body=%s", secRoomRec.Code, secRoomRec.Body.String())
+	}
+	callsBefore := pinsSvc.listCalls
+	secPinsRec := invokeAgentJSON(genApp.listAgentMessagePins, http.MethodPost, "/api/agent/v1/messages/pins/list", map[string]any{"room_id": "room_secret"})
+	if secPinsRec.Code != http.StatusNotFound || pinsSvc.listCalls != callsBefore || strings.Contains(secPinsRec.Body.String(), "Project Titan") {
+		t.Fatalf("general agent cross-room /messages/pins/list leaked secret pins: status=%d calls=%d/%d body=%s", secPinsRec.Code, pinsSvc.listCalls, callsBefore, secPinsRec.Body.String())
+	}
+	// General Agent must be denied Sponsor Needs You inbox (#1235).
+	if inboxRec := invokeAgentJSON(genApp.getAgentNeedsYouInbox, http.MethodGet, "/api/agent/v1/inbox/needs-you", nil); inboxRec.Code != http.StatusForbidden {
+		t.Fatalf("general agent /inbox/needs-you: status=%d want 403 body=%s", inboxRec.Code, inboxRec.Body.String())
+	}
+
+	// 2. alter_ego Task scoped to room_public cannot inspect room_other_joined or inbox (#1235).
+	taskAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false)
+	taskAuth.RoomID = "room_public"
+	taskApp, _ := newInboxRoomPinsTestApp(taskAuth, inboxSvc, roomSvc, pinsSvc)
+	if rec := invokeAgentJSON(taskApp.getAgentRoom, http.MethodPost, "/api/agent/v1/rooms/get", map[string]any{"room_id": "room_public"}); rec.Code != http.StatusOK {
+		t.Fatalf("task reading its own room_public: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := invokeAgentJSON(taskApp.getAgentRoom, http.MethodPost, "/api/agent/v1/rooms/get", map[string]any{"room_id": "room_other_joined"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("task reading another room: status=%d want 404 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := invokeAgentJSON(taskApp.listAgentMessagePins, http.MethodPost, "/api/agent/v1/messages/pins/list", map[string]any{"room_id": "room_other_joined"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("task listing pins in another room: status=%d want 404 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := invokeAgentJSON(taskApp.getAgentNeedsYouInbox, http.MethodGet, "/api/agent/v1/inbox/needs-you", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("task /inbox/needs-you: status=%d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. AnotherMe Meta can read inbox, and secrets + lowercase host paths are redacted (#1235).
+	metaAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	metaApp, _ := newInboxRoomPinsTestApp(metaAuth, inboxSvc, roomSvc, pinsSvc)
+	metaInboxRec := invokeAgentJSON(metaApp.getAgentNeedsYouInbox, http.MethodGet, "/api/agent/v1/inbox/needs-you", nil)
+	if metaInboxRec.Code != http.StatusOK {
+		t.Fatalf("anotherme /inbox/needs-you: status=%d body=%s", metaInboxRec.Code, metaInboxRec.Body.String())
+	}
+	body := metaInboxRec.Body.String()
+	for _, forbidden := range []string{"sk-live-SUPERSECRET99999", "/users/alice/code"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("anotherme /inbox/needs-you leaked %q: %s", forbidden, body)
+		}
 	}
 }

@@ -38,8 +38,12 @@ func (a *App) registerWikiPersonalCliActionHandlers() {
 }
 
 func (a *App) listAgentWikiAnnotations(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_annotations_list", "Personal Wiki annotations")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_annotations_list", "Personal Wiki annotations")
 	if !ok {
+		return
+	}
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
+	if !allowed {
 		return
 	}
 	pageKey := strings.TrimSpace(c.Query("page_key"))
@@ -51,20 +55,20 @@ func (a *App) listAgentWikiAnnotations(c *gin.Context) {
 	if !ok {
 		return
 	}
-	items, err := svc.ListWikiPageAnnotations(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, pageKey)
+	items, err := svc.ListWikiPageAnnotations(c.Request.Context(), ownerAccountID, auth.TenantID, pageKey)
 	if a.writeAgentWikiPersonalError(c, "list agent Personal Wiki annotations", err) {
 		return
 	}
 	out := make([]teamhubagentapi.AgentWikiAnnotation, 0, len(items))
 	for _, item := range items {
-		out = append(out, projectAgentWikiAnnotation(item))
+		out = append(out, projectAgentWikiAnnotation(item, redact))
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentWikiAnnotationListResponse{Items: out})
 }
 
 func (a *App) createAgentWikiAnnotation(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_annotations_add", "Personal Wiki annotation create")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_annotations_add", "Personal Wiki annotation create")
 	if !ok {
 		return
 	}
@@ -83,7 +87,7 @@ func (a *App) createAgentWikiAnnotation(c *gin.Context) {
 	}
 	created, err := svc.CreateWikiPageAnnotation(
 		c.Request.Context(),
-		auth.SponsorAccountID,
+		ownerAccountID,
 		auth.TenantID,
 		document.CreateWikiPageAnnotationInput{
 			PageKey:       req.PageKey,
@@ -96,11 +100,11 @@ func (a *App) createAgentWikiAnnotation(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusCreated, projectAgentWikiAnnotation(created))
+	c.JSON(http.StatusCreated, projectAgentWikiAnnotation(created, false))
 }
 
 func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_annotations_update", "Personal Wiki annotation update")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_annotations_update", "Personal Wiki annotation update")
 	if !ok {
 		return
 	}
@@ -135,7 +139,7 @@ func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
 	}
 	updated, err := svc.UpdateWikiPageAnnotation(
 		c.Request.Context(),
-		auth.SponsorAccountID,
+		ownerAccountID,
 		auth.TenantID,
 		annotationID,
 		input,
@@ -144,11 +148,11 @@ func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, projectAgentWikiAnnotation(updated))
+	c.JSON(http.StatusOK, projectAgentWikiAnnotation(updated, false))
 }
 
 func (a *App) deleteAgentWikiAnnotation(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_annotations_delete", "Personal Wiki annotation delete")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_annotations_delete", "Personal Wiki annotation delete")
 	if !ok {
 		return
 	}
@@ -165,7 +169,7 @@ func (a *App) deleteAgentWikiAnnotation(c *gin.Context) {
 	if !ok {
 		return
 	}
-	existing, err := svc.GetWikiPageAnnotation(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, annotationID)
+	existing, err := svc.GetWikiPageAnnotation(c.Request.Context(), ownerAccountID, auth.TenantID, annotationID)
 	if a.writeAgentWikiPersonalError(c, "preflight delete agent Personal Wiki annotation", err) {
 		return
 	}
@@ -189,7 +193,7 @@ func (a *App) deleteAgentWikiAnnotation(c *gin.Context) {
 			{Field: "annotation_id", Before: existing.ID, After: "deleted"},
 			{Field: "page_key", Before: existing.PageKey, After: existing.PageKey},
 			{Field: "kind", Before: string(existing.Kind), After: "deleted"},
-			{Field: "content", Before: truncateRunesStr(StripHostPaths(existing.Content), 160), After: ""},
+			{Field: "content", Before: truncateRunesStr(SanitizeAgentSensitiveText(existing.Content), 160), After: ""},
 		},
 		AgentRationale: derefString(req.Rationale),
 		TargetSummary:  summary,
@@ -284,15 +288,15 @@ func wikiAnnotationStateVersion(item document.WikiPageAnnotation) string {
 	return "wannov1:" + hex.EncodeToString(sum[:16])
 }
 
-func projectAgentWikiAnnotation(item document.WikiPageAnnotation) teamhubagentapi.AgentWikiAnnotation {
+func projectAgentWikiAnnotation(item document.WikiPageAnnotation, redact bool) teamhubagentapi.AgentWikiAnnotation {
 	return teamhubagentapi.AgentWikiAnnotation{
 		Id:               item.ID,
 		TenantId:         item.TenantID,
 		OwnerActorId:     item.OwnerActorID,
 		PageKey:          item.PageKey,
 		Kind:             teamhubagentapi.AgentWikiAnnotationKind(item.Kind),
-		TargetSection:    item.TargetSection,
-		Content:          item.Content,
+		TargetSection:    sanitizeAgentWikiText(item.TargetSection, redact),
+		Content:          sanitizeAgentWikiText(item.Content, redact),
 		CreatedByActorId: item.CreatedByActorID,
 		CreatedAt:        item.CreatedAt,
 		UpdatedAt:        item.UpdatedAt,

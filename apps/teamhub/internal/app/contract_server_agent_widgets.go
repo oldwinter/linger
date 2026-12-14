@@ -153,7 +153,7 @@ func scanWidgetContentForSecrets(title, htmlFragment string, summary *pinnedwidg
 }
 
 func (a *App) listAgentPinnedWidgets(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "widgets_list", "Pinned widgets")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "widgets_list", "Pinned widgets")
 	if !ok {
 		return
 	}
@@ -167,7 +167,7 @@ func (a *App) listAgentPinnedWidgets(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := svc.List(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
+	result, err := svc.List(c.Request.Context(), auth.TenantID, ownerActorID)
 	if a.writeAgentPinnedWidgetError(c, "list agent pinned widgets", err) {
 		return
 	}
@@ -185,7 +185,7 @@ func (a *App) listAgentPinnedWidgets(c *gin.Context) {
 }
 
 func (a *App) createAgentPinnedWidget(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "widgets_create", "Pinned widget create")
+	auth, _, _, ok := a.authorizeUserArtifactOwnerAction(c, "widgets_create", "Pinned widget create")
 	if !ok {
 		return
 	}
@@ -260,7 +260,7 @@ func (a *App) createAgentPinnedWidget(c *gin.Context) {
 }
 
 func (a *App) updateAgentPinnedWidget(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "widgets_update", "Pinned widget update")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "widgets_update", "Pinned widget update")
 	if !ok {
 		return
 	}
@@ -286,7 +286,7 @@ func (a *App) updateAgentPinnedWidget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	existing, err := svc.Get(c.Request.Context(), auth.TenantID, auth.SponsorActorID, widgetID)
+	existing, err := svc.Get(c.Request.Context(), auth.TenantID, ownerActorID, widgetID)
 	if a.writeAgentPinnedWidgetError(c, "preflight update agent pinned widget", err) {
 		return
 	}
@@ -341,7 +341,7 @@ func (a *App) updateAgentPinnedWidget(c *gin.Context) {
 }
 
 func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "widgets_delete", "Pinned widget delete")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "widgets_delete", "Pinned widget delete")
 	if !ok {
 		return
 	}
@@ -358,7 +358,7 @@ func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	existing, err := svc.Get(c.Request.Context(), auth.TenantID, auth.SponsorActorID, widgetID)
+	existing, err := svc.Get(c.Request.Context(), auth.TenantID, ownerActorID, widgetID)
 	if a.writeAgentPinnedWidgetError(c, "preflight delete agent pinned widget", err) {
 		return
 	}

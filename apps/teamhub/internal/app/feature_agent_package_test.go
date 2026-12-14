@@ -426,10 +426,11 @@ func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *te
 			t.Fatalf("general agent must not invoke ExportBundleForSponsor")
 		}
 
-		// Another Me succeeds with bundle=true + workspace flags.
+		// Another Me succeeds with bundle=true + workspace flags when bound to its Human owner.
 		anotherMeAuth := auth
 		pCopy := *auth.Principal
 		pCopy.AgentType = "anotherme"
+		pCopy.UserArtifactOwnerActorID = pCopy.SponsorActorID
 		anotherMeAuth.Principal = &pCopy
 		application.agentAuth = stubConnectorAuthorizer{auth: anotherMeAuth}
 		rec = httptest.NewRecorder()
@@ -444,6 +445,28 @@ func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *te
 		if len(pkgSvc.bundleExportCalls) != 1 || !pkgSvc.bundleExportCalls[0].IncludePersonalProfile || !pkgSvc.bundleExportCalls[0].IncludeMyRules || !pkgSvc.bundleExportCalls[0].IncludeAccountSettings || !pkgSvc.bundleExportCalls[0].RedactSecrets {
 			t.Fatalf("unexpected bundle export opts: %+v", pkgSvc.bundleExportCalls)
 		}
+
+		// Cross-human Sponsor/owner mismatch (e.g. admin-provisioned AnotherMe with
+		// conflicting SponsorActorID vs UserArtifactOwnerActorID) must fail closed with 403 (#1316).
+		mismatchedAuth := anotherMeAuth
+		mismatchCopy := *anotherMeAuth.Principal
+		mismatchCopy.UserArtifactOwnerActorID = "actor_bob"
+		mismatchCopy.SponsorActorID = "actor_admin"
+		mismatchedAuth.Principal = &mismatchCopy
+		application.agentAuth = stubConnectorAuthorizer{auth: mismatchedAuth}
+		rec = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(rec)
+		req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{"bundle":true}`))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+		application.exportAgentCliPackage(c)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-human anotherme bundle export status=%d want 403 body=%s", rec.Code, rec.Body.String())
+		}
+		if len(pkgSvc.bundleExportCalls) != 1 {
+			t.Fatalf("cross-human anotherme must not invoke ExportBundleForSponsor, calls=%d", len(pkgSvc.bundleExportCalls))
+		}
+		application.agentAuth = stubConnectorAuthorizer{auth: anotherMeAuth}
 
 		// Passphrase required maps to 422 passphrase_required.
 		pkgSvc.importErr = agentpackage.ErrPassphraseRequired
@@ -475,11 +498,12 @@ func TestImportAgentCliPackageBlocksGeneralAgentPrivilegeEscalation(t *testing.T
 	}
 	anotherMeAuth := agentauth.Authorization{
 		Principal: &agentcredential.Principal{
-			TenantID:       "tenant_1",
-			AgentID:        "agent_anotherme_1",
-			AgentActorID:   "actor_anotherme_1",
-			AgentType:      "anotherme",
-			SponsorActorID: "actor_sponsor_1",
+			TenantID:                 "tenant_1",
+			AgentID:                  "agent_anotherme_1",
+			AgentActorID:             "actor_anotherme_1",
+			AgentType:                "anotherme",
+			UserArtifactOwnerActorID: "actor_sponsor_1",
+			SponsorActorID:           "actor_sponsor_1",
 		},
 		RoomID: "room_1",
 	}

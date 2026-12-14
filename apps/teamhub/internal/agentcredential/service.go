@@ -340,6 +340,31 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, token string) (Princi
 	return principal, tx.Commit(ctx)
 }
 
+// ResolvePrincipalSponsorActorID returns the authoritative Human Sponsor actor
+// for an authenticated Agent registration. For anotherme Agents, the Sponsor is
+// always the represented Human (user_artifact_owner_actor_id or
+// represented_human_actor_id), never the admin creator in created_by_actor_id.
+func ResolvePrincipalSponsorActorID(agentType, representedHumanActorID, userArtifactOwnerActorID, createdByActorID string) string {
+	if strings.TrimSpace(agentType) == "anotherme" {
+		if owner := strings.TrimSpace(userArtifactOwnerActorID); owner != "" {
+			return owner
+		}
+		return strings.TrimSpace(representedHumanActorID)
+	}
+	return strings.TrimSpace(createdByActorID)
+}
+
+func bindPrincipalSponsorActorID(p *Principal, representedHumanActorID, createdByActorID string) {
+	if p == nil {
+		return
+	}
+	if strings.TrimSpace(p.AgentType) == "anotherme" {
+		p.SponsorActorID = ResolvePrincipalSponsorActorID(p.AgentType, representedHumanActorID, p.UserArtifactOwnerActorID, createdByActorID)
+		return
+	}
+	p.SponsorActorID = strings.TrimSpace(createdByActorID)
+}
+
 // AuthenticateInTx validates a durable th_agent_* credential or short-lived
 // th_run_* Run Token inside tx. The shared row locks keep Agent deactivation
 // ordered with a business transaction that authorizes and commits using this
@@ -356,21 +381,23 @@ func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, 
 	}
 	digest := sha256.Sum256([]byte(token))
 	var p Principal
+	var representedHumanActorID, createdByActorID string
 	err := tx.QueryRow(ctx, `SELECT credential.id,registration.tenant_id,registration.actor_id,
  registration.agent_management_id,registration.agent_type,COALESCE(registration.user_artifact_owner_actor_id,''),
- registration.created_by_actor_id,credential.assignment_revision IS NOT NULL
+ COALESCE(registration.represented_human_actor_id,''),registration.created_by_actor_id,credential.assignment_revision IS NOT NULL
  FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
  WHERE credential.token_hash=$1 AND `+LiveSQL+`
  FOR SHARE OF credential,registration`, digest[:]).Scan(
-		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &p.SponsorActorID, &p.PlacementBound)
+		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &p.PlacementBound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
 	}
 	if err != nil {
 		return Principal{}, err
 	}
+	bindPrincipalSponsorActorID(&p, representedHumanActorID, createdByActorID)
 	p.tokenHash = append([]byte(nil), digest[:]...)
 	if err := validateExpectedIdentity(ctx, p); err != nil {
 		return Principal{}, err

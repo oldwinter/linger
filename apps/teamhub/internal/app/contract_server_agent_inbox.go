@@ -52,7 +52,7 @@ func (a *App) authorizeSponsorScopedAction(c *gin.Context, action, domainLabel s
 }
 
 func (a *App) getAgentNeedsYouInbox(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "inbox_needs_you_list", "Needs You inbox")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "inbox_needs_you_list", "Needs You inbox")
 	if !ok {
 		return
 	}
@@ -79,7 +79,7 @@ func (a *App) getAgentNeedsYouInbox(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Needs You inbox service is unavailable")
 		return
 	}
-	inbox, err := svc.GetInbox(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, includeSnoozed, limit)
+	inbox, err := svc.GetInbox(c.Request.Context(), ownerAccountID, auth.TenantID, includeSnoozed, limit)
 	if a.writeAgentInboxError(c, "read agent Needs You inbox", err) {
 		return
 	}
@@ -88,7 +88,7 @@ func (a *App) getAgentNeedsYouInbox(c *gin.Context) {
 }
 
 func (a *App) snoozeAgentNeedsYouInboxItem(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "inbox_needs_you_snooze", "Needs You inbox")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "inbox_needs_you_snooze", "Needs You inbox")
 	if !ok {
 		return
 	}
@@ -107,7 +107,7 @@ func (a *App) snoozeAgentNeedsYouInboxItem(c *gin.Context) {
 	}
 	result, err := svc.Snooze(
 		c.Request.Context(),
-		auth.SponsorAccountID,
+		ownerAccountID,
 		auth.TenantID,
 		string(req.ItemKind),
 		strings.TrimSpace(req.ItemId),
@@ -126,7 +126,7 @@ func (a *App) snoozeAgentNeedsYouInboxItem(c *gin.Context) {
 }
 
 func (a *App) unsnoozeAgentNeedsYouInboxItem(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "inbox_needs_you_unsnooze", "Needs You inbox")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "inbox_needs_you_unsnooze", "Needs You inbox")
 	if !ok {
 		return
 	}
@@ -145,7 +145,7 @@ func (a *App) unsnoozeAgentNeedsYouInboxItem(c *gin.Context) {
 	}
 	result, err := svc.Unsnooze(
 		c.Request.Context(),
-		auth.SponsorAccountID,
+		ownerAccountID,
 		auth.TenantID,
 		string(req.ItemKind),
 		strings.TrimSpace(req.ItemId),
@@ -237,7 +237,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			Snoozed:                   entry.Snoozed,
 			RoomMemberDecisionAllowed: entry.RoomMemberDecisionAllowed,
 			CardKind:                  cardKind,
-			CardTitle:                 truncateRunesStr(StripHostPaths(card.Title), 300),
+			CardTitle:                 truncateRunesStr(SanitizeAgentSensitiveText(card.Title), 300),
 			CardStatus:                cardStatus,
 			ExpiresAt:                 card.ExpiresAt,
 		}
@@ -258,7 +258,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 		copy(pendingIDs, entry.PendingDecisionIDs)
 		var waitReason *string
 		if entry.WorkItem.WaitReason != nil && strings.TrimSpace(*entry.WorkItem.WaitReason) != "" {
-			clean := truncateRunesStr(StripHostPaths(strings.TrimSpace(*entry.WorkItem.WaitReason)), 500)
+			clean := truncateRunesStr(SanitizeAgentSensitiveText(strings.TrimSpace(*entry.WorkItem.WaitReason)), 500)
 			waitReason = &clean
 		}
 		var taskStatus *string
@@ -270,7 +270,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			WorkItemId:         entry.WorkItem.ID,
 			Number:             entry.WorkItem.Number,
 			Kind:               entry.WorkItem.Kind,
-			Title:              truncateRunesStr(StripHostPaths(entry.WorkItem.Title), 240),
+			Title:              truncateRunesStr(SanitizeAgentSensitiveText(entry.WorkItem.Title), 240),
 			State:              entry.WorkItem.State,
 			Priority:           entry.WorkItem.Priority,
 			OriginRoomId:       entry.WorkItem.OriginRoomID,
@@ -318,10 +318,10 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 		trackingItems = append(trackingItems, teamhubagentapi.AgentNeedsYouInboxTrackingItem{
 			Id:           entry.ID,
 			Kind:         teamhubagentapi.AgentNeedsYouInboxTrackingItemKind(entry.Kind),
-			Content:      truncateRunesStr(StripHostPaths(entry.Content), 240),
+			Content:      truncateRunesStr(SanitizeAgentSensitiveText(entry.Content), 240),
 			DueAt:        entry.DueAt,
 			DueText:      entry.DueText,
-			SourceRef:    truncateRunesStr(StripHostPaths(entry.SourceRef), 2048),
+			SourceRef:    truncateRunesStr(SanitizeAgentSensitiveText(entry.SourceRef), 2048),
 			Overdue:      entry.Overdue,
 			CreatedAt:    entry.CreatedAt,
 			UpdatedAt:    entry.UpdatedAt,
@@ -350,7 +350,7 @@ func sanitizedOptionalString(raw string, maxRunes int) *string {
 	if trimmed == "" {
 		return nil
 	}
-	clean := truncateRunesStr(StripHostPaths(trimmed), maxRunes)
+	clean := truncateRunesStr(SanitizeAgentSensitiveText(trimmed), maxRunes)
 	return &clean
 }
 

@@ -52,13 +52,13 @@ var (
 
 	hostPathPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bfile://[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`/Library/Application Support/LingerX(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`~/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`(?:/Users|/home|/private|/var/folders)/[^\s"'` + "`" + `<>|;,)\]}]+`),
+		regexp.MustCompile(`(?i)/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`(?i)/Library/Application Support/LingerX(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`(?i)~/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`(?i)(?:/Users|/home|/private|/var/folders)/[^\s"'` + "`" + `<>|;,)\]}]+`),
 		regexp.MustCompile(`~/(?:\.[A-Za-z0-9_.-]+|Library)(?:/[^\s"'` + "`" + `<>|;,)\]}]*)?`),
-		regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`[A-Za-z]:/Users/[^\s"'` + "`" + `<>|;,)\]}]+`),
+		regexp.MustCompile(`(?i)[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>|;,)\]}]+`),
+		regexp.MustCompile(`(?i)[A-Za-z]:/Users/[^\s"'` + "`" + `<>|;,)\]}]+`),
 	}
 )
 

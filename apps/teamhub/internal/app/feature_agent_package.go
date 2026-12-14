@@ -433,7 +433,12 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Full-machine bundle and workspace module exports require Another Me authority")
 			return
 		}
-		accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
+		sponsorActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
+		if sponsorActorID == "" || (strings.TrimSpace(auth.SponsorActorID) != "" && strings.TrimSpace(auth.SponsorActorID) != sponsorActorID) {
+			a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Full-machine bundle export requires a bound Another Me owner")
+			return
+		}
+		accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, sponsorActorID)
 		if a.writeCLIAgentPackageError(c, "resolve sponsor account", err) {
 			return
 		}
@@ -492,7 +497,15 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 		}
 	}
 	targetActorID := auth.AgentActorID
-	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
+	sponsorActorID := strings.TrimSpace(auth.SponsorActorID)
+	if auth.AgentType == "anotherme" {
+		sponsorActorID = strings.TrimSpace(auth.UserArtifactOwnerActorID)
+		if sponsorActorID == "" || (strings.TrimSpace(auth.SponsorActorID) != "" && strings.TrimSpace(auth.SponsorActorID) != sponsorActorID) {
+			a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent package export requires a bound Another Me owner")
+			return
+		}
+	}
+	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, sponsorActorID)
 	if a.writeCLIAgentPackageError(c, "resolve sponsor account", err) {
 		return
 	}
@@ -570,6 +583,11 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent CLI package import requires Another Me authority")
 		return
 	}
+	sponsorActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	if sponsorActorID == "" || (strings.TrimSpace(auth.SponsorActorID) != "" && strings.TrimSpace(auth.SponsorActorID) != sponsorActorID) {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent CLI package import requires a bound Another Me owner")
+		return
+	}
 	var req api.AgentPackageCliImportRequest
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentCLIImportBytes)
 	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
@@ -604,7 +622,7 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent package archive exceeds maximum size")
 		return
 	}
-	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
+	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, sponsorActorID)
 	if a.writeCLIAgentPackageError(c, "resolve sponsor account", err) {
 		return
 	}

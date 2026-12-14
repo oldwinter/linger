@@ -446,9 +446,9 @@ func TestPropertyCrossAgentRoutineWriteExternalTaintBlock(t *testing.T) {
 			if !errors.Is(err, ErrForbidden) || got != "" {
 				t.Fatalf("external non-owner taint: got (%q, %v), want (\"\", ErrForbidden)", got, err)
 			}
-			// Read-only context check stays distinct from write taint blocking.
-			if readTarget, readErr := validateCrossAgentContext(auth, targetAgent); readErr != nil || readTarget != trimmedTarget {
-				t.Fatalf("validateCrossAgentContext(tainted read) = (%q, %v), want (%q, nil)", readTarget, readErr, trimmedTarget)
+			// Cross-Agent reads must also reject external non-owner taint (#1296).
+			if readTarget, readErr := validateCrossAgentContext(auth, targetAgent); !errors.Is(readErr, ErrForbidden) || readTarget != "" {
+				t.Fatalf("validateCrossAgentContext(tainted read) = (%q, %v), want (\"\", ErrForbidden)", readTarget, readErr)
 			}
 		default:
 			if err != nil || got != trimmedTarget {

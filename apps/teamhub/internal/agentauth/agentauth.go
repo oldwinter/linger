@@ -42,6 +42,7 @@ type Authorization struct {
 	RoomID, ParticipantTaskID, DocumentID string
 	PersonalKnowledgeAgentID              string
 	SponsorAccountID                      string
+	UserArtifactOwnerAccountID            string
 	// RunID is the server-verified Run identifier bound to this authorization.
 	RunID string
 	// PolicyMode is the server-enforced execution policy ("default" or "read_only_sweep").
@@ -430,6 +431,21 @@ func authorizeAgentPrincipalWithLookup(
 		return Authorization{}, ErrForbidden
 	}
 	knowledge := knowledgeAction(action)
+	ownerScoped := userArtifactOwnerAction(action)
+	if ownerScoped {
+		ownerActorID := strings.TrimSpace(p.UserArtifactOwnerActorID)
+		sponsorActorID := strings.TrimSpace(p.SponsorActorID)
+		if ownerActorID == "" || (sponsorActorID != "" && ownerActorID != sponsorActorID) {
+			return Authorization{}, ErrForbidden
+		}
+		i.UserArtifactOwnerAccountID, err = resolveSponsorAccountID(ctx, store.New(tx), p.TenantID, ownerActorID)
+		if err != nil {
+			return Authorization{}, err
+		}
+		if policy.Tier != ActionTierLegacy && i.UserArtifactOwnerAccountID == "" {
+			return Authorization{}, ErrForbidden
+		}
+	}
 	if knowledge {
 		i.PersonalKnowledgeAgentID, err = resolvePersonalKnowledgeAgentID(ctx, store.New(tx), p.TenantID, p.UserArtifactOwnerActorID)
 		if err != nil {
@@ -442,7 +458,7 @@ func authorizeAgentPrincipalWithLookup(
 			return Authorization{}, err
 		}
 	}
-	if !businessCapabilityForPolicy(i, action, policy) || (knowledge && p.UserArtifactOwnerActorID == "") {
+	if !businessCapabilityForPolicy(i, action, policy) || (ownerScoped && strings.TrimSpace(p.UserArtifactOwnerActorID) == "") {
 		return Authorization{}, ErrForbidden
 	}
 	return i, nil
@@ -455,11 +471,32 @@ func businessAction(action string) bool {
 	return ok
 }
 
-// Knowledge actions read the Agent owner's personal knowledge and tracking items.
+// Knowledge actions read or mutate the Agent owner's personal knowledge,
+// Personal Wiki, Personal Memory, and tracking items.
 func knowledgeAction(action string) bool {
 	switch action {
 	case "search_knowledge", "read_knowledge", "list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item",
-		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export", "wiki_propose":
+		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export", "wiki_propose",
+		"wiki_status", "wiki_refresh", "wiki_preview", "wiki_graph", "wiki_related",
+		"wiki_annotations_list", "wiki_annotations_add", "wiki_annotations_update", "wiki_annotations_delete",
+		"wiki_memory_list", "wiki_memory_get":
+		return true
+	}
+	return false
+}
+
+// userArtifactOwnerAction reports whether action accesses Human-owned personal
+// artifacts that strictly require a bound UserArtifactOwnerActorID without ever
+// falling back to created_by_actor_id.
+func userArtifactOwnerAction(action string) bool {
+	if knowledgeAction(action) {
+		return true
+	}
+	switch action {
+	case "alchemy_status", "alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
+		"studio_snapshot", "studio_timelapse",
+		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
+		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze":
 		return true
 	}
 	return false
@@ -503,6 +540,13 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return false
 	}
 	if policy.Tier != ActionTierLegacy {
+		if userArtifactOwnerAction(action) {
+			ownerActorID := strings.TrimSpace(i.UserArtifactOwnerActorID)
+			sponsorActorID := strings.TrimSpace(i.SponsorActorID)
+			if ownerActorID == "" || (sponsorActorID != "" && ownerActorID != sponsorActorID) {
+				return false
+			}
+		}
 		if policy.CommentAction {
 			return i.Target.Kind == "document"
 		}
@@ -559,7 +603,9 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"
-	case "apply_document_semantic_mutation":
+	case "apply_document_semantic_mutation",
+		"list_agent_files", "download_agent_file", "download_agent_document_asset",
+		"replace_agent_document_body", "upload_agent_document_asset":
 		return true
 	case "send_direct_message":
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"

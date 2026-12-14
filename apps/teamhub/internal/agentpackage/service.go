@@ -665,7 +665,7 @@ func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponso
 		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
 		WHERE r.tenant_id = $1
 		  AND r.status = 'active'
-		  AND (r.created_by_actor_id = $2 OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
+		  AND ((r.agent_type <> 'anotherme' AND r.created_by_actor_id = $2) OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
 		ORDER BY CASE WHEN r.agent_type = 'anotherme' THEN 0 ELSE 1 END, lower(a.display_name), r.actor_id
 	`, tenantID, sponsorActorID)
 	if err != nil {
@@ -690,7 +690,7 @@ func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, spons
 		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
 		WHERE r.tenant_id = $1
 		  AND r.status = 'active'
-		  AND (r.created_by_actor_id = $2 OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
+		  AND ((r.agent_type <> 'anotherme' AND r.created_by_actor_id = $2) OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
 		ORDER BY CASE WHEN r.agent_type = 'anotherme' THEN 0 ELSE 1 END, r.created_at ASC
 	`, tenantID, sponsorActorID)
 	if err != nil {
@@ -786,7 +786,12 @@ func (s *Service) loadExportSourceForAgent(
 	if err != nil {
 		return ExportSource{}, err
 	}
-	isOwner := createdBy == callerActorID || (agentType == "anotherme" && representedHuman.Valid && representedHuman.String == callerActorID)
+	var isOwner bool
+	if agentType == "anotherme" {
+		isOwner = representedHuman.Valid && representedHuman.String == callerActorID
+	} else {
+		isOwner = createdBy == callerActorID
+	}
 	if !isOwner {
 		return ExportSource{}, ErrForbidden
 	}

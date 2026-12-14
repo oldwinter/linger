@@ -177,9 +177,28 @@ func TestAgentContextReadsCurrentAuthorityWithoutRun(t *testing.T) {
 	if code != http.StatusNoContent {
 		t.Fatalf("revoke fragment reader: %d %s", code, body)
 	}
+	// Claiming the revoked Room context header fails closed with 403.
 	code, body = request(http.MethodGet, "/api/agent/v1/files/"+fragmentDocumentID+"/content", nil)
-	if code != http.StatusOK || string(body) != fragmentHTML {
-		t.Fatalf("fragment read after leaving the Room: %d %s", code, body)
+	if code != http.StatusForbidden {
+		t.Fatalf("fragment read with revoked Room context header: %d %s", code, body)
+	}
+	// Without a revoked Room context header, the Agent still reads the Document with its Human's access.
+	noCtxReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, env.server.URL+"/api/agent/v1/files/"+fragmentDocumentID+"/content", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noCtxReq.Header.Set("Authorization", "Bearer "+requestToken)
+	noCtxResp, err := http.DefaultClient.Do(noCtxReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noCtxResp.Body.Close()
+	noCtxBody, err := io.ReadAll(noCtxResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noCtxResp.StatusCode != http.StatusOK || string(noCtxBody) != fragmentHTML {
+		t.Fatalf("fragment read after leaving the Room: %d %s", noCtxResp.StatusCode, noCtxBody)
 	}
 	requestToken = credential.AccessToken
 	code, body = request(http.MethodGet, "/api/agent/v1/files/document_not_visible/content", nil)

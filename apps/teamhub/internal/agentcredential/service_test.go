@@ -37,3 +37,68 @@ func TestExpectedIdentityConstrainsButNeverGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResolvePrincipalSponsorActorID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name             string
+		agentType        string
+		represented      string
+		artifactOwner    string
+		createdBy        string
+		wantSponsorActor string
+	}{
+		{
+			name:             "admin provisioned anotherme binds sponsor to represented human not creator",
+			agentType:        "anotherme",
+			represented:      "actor_bob",
+			artifactOwner:    "actor_bob",
+			createdBy:        "actor_admin",
+			wantSponsorActor: "actor_bob",
+		},
+		{
+			name:             "anotherme falls back to represented human if artifact owner blank",
+			agentType:        "anotherme",
+			represented:      "actor_bob",
+			artifactOwner:    "",
+			createdBy:        "actor_admin",
+			wantSponsorActor: "actor_bob",
+		},
+		{
+			name:             "anotherme fails closed when both artifact owner and represented human are blank",
+			agentType:        "anotherme",
+			represented:      "",
+			artifactOwner:    "",
+			createdBy:        "actor_admin",
+			wantSponsorActor: "",
+		},
+		{
+			name:             "general agent keeps created_by sponsor even when unbound",
+			agentType:        "general",
+			represented:      "",
+			artifactOwner:    "",
+			createdBy:        "actor_admin",
+			wantSponsorActor: "actor_admin",
+		},
+		{
+			name:             "bound general agent keeps created_by sponsor",
+			agentType:        "general",
+			represented:      "",
+			artifactOwner:    "actor_alice",
+			createdBy:        "actor_alice",
+			wantSponsorActor: "actor_alice",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ResolvePrincipalSponsorActorID(tc.agentType, tc.represented, tc.artifactOwner, tc.createdBy)
+			if got != tc.wantSponsorActor {
+				t.Fatalf("ResolvePrincipalSponsorActorID(%q, %q, %q, %q) = %q, want %q",
+					tc.agentType, tc.represented, tc.artifactOwner, tc.createdBy, got, tc.wantSponsorActor)
+			}
+		})
+	}
+}

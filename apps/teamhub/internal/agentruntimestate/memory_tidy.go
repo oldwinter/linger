@@ -71,32 +71,81 @@ type MemoryTidyResult struct {
 type MemoryTidyTrigger func(ctx context.Context, agentManagementID string) (MemoryTidyTriggerResult, error)
 
 // ResolveMemoryTidyTarget resolves the target Agent for a manual memory tidy
-// request and enforces strict same-Tenant / same-Sponsor isolation when
-// targetAgentActorID names a specialist Agent other than the caller.
+// request and enforces strict same-Tenant / same-Sponsor / active-Room-member /
+// non-external-taint isolation when targetAgentActorID names a specialist Agent
+// other than the caller.
 func (s *Service) ResolveMemoryTidyTarget(
 	ctx context.Context,
-	tenantID, callerAgentActorID, callerSponsorActorID, targetAgentActorID string,
+	tenantID, callerAgentActorID, callerSponsorActorID, roomID, targetAgentActorID string,
 ) (MemoryTidyTarget, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	callerAgentActorID = strings.TrimSpace(callerAgentActorID)
 	callerSponsorActorID = strings.TrimSpace(callerSponsorActorID)
+	roomID = strings.TrimSpace(roomID)
 	targetAgentActorID = strings.TrimSpace(targetAgentActorID)
 	if tenantID == "" || callerAgentActorID == "" {
 		return MemoryTidyTarget{}, ErrInvalid
 	}
+	var db store.DBTX
+	if s != nil {
+		if s.memoryTidyDB != nil {
+			db = s.memoryTidyDB
+		} else if s.pool != nil {
+			db = s.pool
+		}
+	}
+	if db == nil {
+		return MemoryTidyTarget{}, ErrMemoryTidyUnavailable
+	}
+	queries := store.New(db)
 	resolvedActorID := callerAgentActorID
 	crossAgent := false
 	if targetAgentActorID != "" && targetAgentActorID != callerAgentActorID {
-		if callerSponsorActorID == "" {
+		if callerSponsorActorID == "" || roomID == "" {
 			return MemoryTidyTarget{}, ErrMemoryForbidden
+		}
+		callerMember, err := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+			RoomID:   roomID,
+			TenantID: tenantID,
+			ActorID:  callerAgentActorID,
+		})
+		if err != nil {
+			return MemoryTidyTarget{}, err
+		}
+		if !callerMember {
+			return MemoryTidyTarget{}, ErrMemoryForbidden
+		}
+		sponsorMemberParams := store.IsActiveRoomMemberParams{
+			RoomID:   roomID,
+			TenantID: tenantID,
+			ActorID:  callerSponsorActorID,
+		}
+		sponsorMember, err := queries.IsActiveRoomMember(ctx, sponsorMemberParams)
+		if err != nil {
+			return MemoryTidyTarget{}, err
+		}
+		if !sponsorMember {
+			return MemoryTidyTarget{}, ErrMemoryForbidden
+		}
+		_, linkErr := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+			TenantID:     tenantID,
+			AgentActorID: callerAgentActorID,
+			RoomID:       roomID,
+		})
+		if linkErr == nil {
+			return MemoryTidyTarget{}, ErrMemoryForbidden
+		}
+		if !errors.Is(linkErr, pgx.ErrNoRows) {
+			return MemoryTidyTarget{}, linkErr
 		}
 		resolvedActorID = targetAgentActorID
 		crossAgent = true
 	}
-	reg, err := store.New(s.pool).GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+	regParams := store.GetAgentRegistrationByActorParams{
 		ActorID:  resolvedActorID,
 		TenantID: tenantID,
-	})
+	}
+	reg, err := queries.GetAgentRegistrationByActor(ctx, regParams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if crossAgent {
 			return MemoryTidyTarget{}, ErrMemoryForbidden

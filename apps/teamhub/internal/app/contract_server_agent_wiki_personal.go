@@ -20,6 +20,7 @@ import (
 
 const (
 	agentWikiPreviewMaxBytes     = 256 * 1024
+	agentWikiGraphMaxHTMLBytes   = 2 * 1024 * 1024
 	agentWikiRefreshMaxPageKeys  = 50
 	agentWikiRefreshMaxDocIDs    = 100
 	agentWikiMemoryMaxLimit      = 100
@@ -87,7 +88,7 @@ func (a *App) requireWikiPersonalService(c *gin.Context) (agentWikiPersonalServi
 }
 
 func (a *App) getAgentWikiStatus(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_status", "Personal Wiki")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_status", "Personal Wiki")
 	if !ok {
 		return
 	}
@@ -95,7 +96,7 @@ func (a *App) getAgentWikiStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "get agent Personal Wiki status", err) {
 		return
 	}
@@ -104,7 +105,7 @@ func (a *App) getAgentWikiStatus(c *gin.Context) {
 }
 
 func (a *App) refreshAgentWiki(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_refresh", "Personal Wiki refresh")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_refresh", "Personal Wiki refresh")
 	if !ok {
 		return
 	}
@@ -122,7 +123,7 @@ func (a *App) refreshAgentWiki(c *gin.Context) {
 	if !ok {
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent Personal Wiki refresh", err) {
 		return
 	}
@@ -168,8 +169,12 @@ func (a *App) refreshAgentWiki(c *gin.Context) {
 }
 
 func (a *App) getAgentWikiPreview(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_preview", "Personal Wiki preview")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_preview", "Personal Wiki preview")
 	if !ok {
+		return
+	}
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
+	if !allowed {
 		return
 	}
 	refreshID := strings.TrimSpace(c.Query("refresh_id"))
@@ -181,7 +186,7 @@ func (a *App) getAgentWikiPreview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent Personal Wiki preview", err) {
 		return
 	}
@@ -204,7 +209,7 @@ func (a *App) getAgentWikiPreview(c *gin.Context) {
 	totalBytes := 0
 	truncated := false
 	for _, key := range keys {
-		markdown := rawPages[key]
+		markdown := sanitizeAgentWikiText(rawPages[key], redact)
 		size := len(markdown)
 		if totalBytes > 0 && totalBytes+size > agentWikiPreviewMaxBytes {
 			truncated = true
@@ -236,8 +241,12 @@ func (a *App) getAgentWikiPreview(c *gin.Context) {
 }
 
 func (a *App) getAgentWikiGraph(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_graph", "Personal Knowledge Graph")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_graph", "Personal Knowledge Graph")
 	if !ok {
+		return
+	}
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
+	if !allowed {
 		return
 	}
 	includeHTML := false
@@ -249,13 +258,22 @@ func (a *App) getAgentWikiGraph(c *gin.Context) {
 		}
 		includeHTML = parsed
 	}
+	if includeHTML && (auth.AgentType != "anotherme" || auth.IsReadOnlySweep() || auth.ParticipantTaskID != "" || auth.ExternalAttribution.ExternalNonOwner) {
+		a.writeAgentAPIError(
+			c,
+			http.StatusForbidden,
+			teamhubagentapi.AgentApiErrorCodeOperationForbidden,
+			"Raw Knowledge Graph HTML is forbidden in restricted Agent contexts; omit include_html or set include_html=false",
+		)
+		return
+	}
 	svc := a.wikiPersonalService()
 	mem := a.wikiMemoryService()
 	if svc == nil || mem == nil {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Personal Knowledge Graph is unavailable")
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent Personal Knowledge Graph", err) {
 		return
 	}
@@ -271,16 +289,25 @@ func (a *App) getAgentWikiGraph(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Personal Knowledge Graph is unavailable")
 		return
 	}
-	sum := sha256.Sum256(htmlBytes)
+	if includeHTML && len(htmlBytes) > agentWikiGraphMaxHTMLBytes {
+		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubagentapi.AgentApiErrorCodePayloadTooLarge, "Personal Knowledge Graph HTML exceeds maximum allowed size")
+		return
+	}
+	payloadBytes := htmlBytes
+	var htmlStr string
+	if includeHTML {
+		htmlStr = sanitizeAgentWikiText(string(htmlBytes), redact)
+		payloadBytes = []byte(htmlStr)
+	}
+	sum := sha256.Sum256(payloadBytes)
 	resp := teamhubagentapi.AgentWikiGraphResponse{
 		Available:    true,
 		ContentType:  "text/html; charset=utf-8",
-		Bytes:        len(htmlBytes),
+		Bytes:        len(payloadBytes),
 		Sha256:       hex.EncodeToString(sum[:]),
 		HtmlIncluded: includeHTML,
 	}
 	if includeHTML {
-		htmlStr := string(htmlBytes)
 		resp.Html = &htmlStr
 	}
 	c.Header("Cache-Control", "no-store")
@@ -288,7 +315,7 @@ func (a *App) getAgentWikiGraph(c *gin.Context) {
 }
 
 func (a *App) listAgentWikiRelated(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_related", "Personal Wiki related pages")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_related", "Personal Wiki related pages")
 	if !ok {
 		return
 	}
@@ -330,7 +357,7 @@ func (a *App) listAgentWikiRelated(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Related Personal Wiki pages are unavailable")
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent related Personal Wiki pages", err) {
 		return
 	}
@@ -355,8 +382,12 @@ func (a *App) listAgentWikiRelated(c *gin.Context) {
 }
 
 func (a *App) listAgentWikiMemory(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_memory_list", "Personal Memory")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_memory_list", "Personal Memory")
 	if !ok {
+		return
+	}
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
+	if !allowed {
 		return
 	}
 	var kind *string
@@ -396,7 +427,7 @@ func (a *App) listAgentWikiMemory(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Personal Memory is unavailable")
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent Personal Memory list", err) {
 		return
 	}
@@ -413,12 +444,16 @@ func (a *App) listAgentWikiMemory(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, projectAgentWikiMemoryPage(page))
+	c.JSON(http.StatusOK, projectAgentWikiMemoryPage(page, redact))
 }
 
 func (a *App) getAgentWikiMemory(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "wiki_memory_get", "Personal Memory")
+	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "wiki_memory_get", "Personal Memory")
 	if !ok {
+		return
+	}
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
+	if !allowed {
 		return
 	}
 	var req teamhubagentapi.AgentWikiMemoryGetRequest
@@ -436,7 +471,7 @@ func (a *App) getAgentWikiMemory(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Personal Memory is unavailable")
 		return
 	}
-	wiki, err := svc.GetPersonalWiki(c.Request.Context(), auth.SponsorAccountID, auth.TenantID)
+	wiki, err := svc.GetPersonalWiki(c.Request.Context(), ownerAccountID, auth.TenantID)
 	if a.writeAgentWikiPersonalError(c, "authorize agent Personal Memory entry", err) {
 		return
 	}
@@ -453,7 +488,7 @@ func (a *App) getAgentWikiMemory(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, projectAgentWikiMemoryEntry(entry))
+	c.JSON(http.StatusOK, projectAgentWikiMemoryEntry(entry, redact))
 }
 
 func normalizeAgentWikiStringList(raw *[]string, maxItems, maxBytes int) ([]string, bool) {
@@ -565,7 +600,7 @@ func projectAgentWikiDiagnostics(diag *document.WikiRefreshDiagnostics) *teamhub
 		deferred = append(deferred, teamhubagentapi.AgentWikiDeferredSourceSample{
 			SourceId:   sample.SourceID,
 			SourceKind: teamhubagentapi.AgentWikiDeferredSourceKind(sample.SourceKind),
-			Title:      sample.Title,
+			Title:      SanitizeAgentSensitiveText(sample.Title),
 			Status:     teamhubagentapi.AgentWikiDeferredSourceStatus(sample.Status),
 			Tries:      sample.Tries,
 		})
@@ -574,8 +609,8 @@ func projectAgentWikiDiagnostics(diag *document.WikiRefreshDiagnostics) *teamhub
 	for _, sample := range diag.Sources.ExcludedSamples {
 		item := teamhubagentapi.AgentWikiExcludedSourceSample{
 			DocumentId: sample.DocumentID,
-			Title:      sample.Title,
-			Source:     sample.Source,
+			Title:      SanitizeAgentSensitiveText(sample.Title),
+			Source:     SanitizeAgentSensitiveText(sample.Source),
 			Reason:     teamhubagentapi.AgentWikiSourceRejectionReason(sample.Reason),
 		}
 		if sample.DecidedAt != nil {
@@ -646,8 +681,8 @@ func projectAgentWikiRelated(src memoryclient.PersonalWikiRelatedResponse) teamh
 		item := teamhubagentapi.AgentWikiRelatedPage{
 			PageKey:    page.PageKey,
 			Collection: page.Collection,
-			Title:      page.Title,
-			Summary:    page.Summary,
+			Title:      SanitizeAgentSensitiveText(page.Title),
+			Summary:    SanitizeAgentSensitiveText(page.Summary),
 			Similarity: page.Similarity,
 			MatchMode:  teamhubagentapi.AgentWikiRelatedMatchMode(page.MatchMode),
 		}
@@ -668,10 +703,25 @@ func projectAgentWikiRelated(src memoryclient.PersonalWikiRelatedResponse) teamh
 	return out
 }
 
-func projectAgentWikiMemoryPage(page memoryclient.MemoryEntryPage) teamhubagentapi.AgentWikiMemoryListResponse {
+func sanitizeAgentWikiText(value string, redact bool) string {
+	if redact {
+		return SanitizeAgentSensitiveText(value)
+	}
+	return StripHostPaths(value)
+}
+
+func sanitizeOptionalAgentWikiText(raw *string, redact bool) *string {
+	if raw == nil {
+		return nil
+	}
+	clean := sanitizeAgentWikiText(*raw, redact)
+	return &clean
+}
+
+func projectAgentWikiMemoryPage(page memoryclient.MemoryEntryPage, redact bool) teamhubagentapi.AgentWikiMemoryListResponse {
 	items := make([]teamhubagentapi.AgentWikiMemoryEntry, 0, len(page.Items))
 	for _, entry := range page.Items {
-		items = append(items, projectAgentWikiMemoryEntry(entry))
+		items = append(items, projectAgentWikiMemoryEntry(entry, redact))
 	}
 	out := teamhubagentapi.AgentWikiMemoryListResponse{Items: items}
 	if page.NextCursor != nil {
@@ -681,16 +731,16 @@ func projectAgentWikiMemoryPage(page memoryclient.MemoryEntryPage) teamhubagenta
 	return out
 }
 
-func projectAgentWikiMemoryEntry(entry memoryclient.MemoryEntry) teamhubagentapi.AgentWikiMemoryEntry {
+func projectAgentWikiMemoryEntry(entry memoryclient.MemoryEntry, redact bool) teamhubagentapi.AgentWikiMemoryEntry {
 	out := teamhubagentapi.AgentWikiMemoryEntry{
 		Id:        entry.Id,
 		Kind:      teamhubagentapi.AgentWikiMemoryEntryKind(entry.Kind),
-		Path:      entry.Path,
-		Title:     entry.Title,
-		Summary:   entry.Summary,
+		Path:      sanitizeAgentWikiText(entry.Path, redact),
+		Title:     sanitizeAgentWikiText(entry.Title, redact),
+		Summary:   sanitizeAgentWikiText(entry.Summary, redact),
 		UpdatedAt: entry.UpdatedAt,
 		Date:      entry.Date,
-		Content:   entry.Content,
+		Content:   sanitizeAgentWikiText(entry.Content, redact),
 	}
 	if entry.Meeting != nil {
 		out.Meeting = &teamhubagentapi.AgentWikiMemoryMeetingFiles{
@@ -698,12 +748,12 @@ func projectAgentWikiMemoryEntry(entry memoryclient.MemoryEntry) teamhubagentapi
 			StartedAt:            entry.Meeting.StartedAt,
 			RecordingDocumentId:  entry.Meeting.RecordingDocumentId,
 			RecordingVersionId:   entry.Meeting.RecordingVersionId,
-			RecordingFilename:    entry.Meeting.RecordingFilename,
+			RecordingFilename:    sanitizeAgentWikiText(entry.Meeting.RecordingFilename, redact),
 			TranscriptDocumentId: entry.Meeting.TranscriptDocumentId,
 			TranscriptVersionId:  entry.Meeting.TranscriptVersionId,
 			SummaryReady:         entry.Meeting.SummaryReady,
-			SummaryPath:          entry.Meeting.SummaryPath,
-			Title:                entry.Meeting.Title,
+			SummaryPath:          sanitizeOptionalAgentWikiText(entry.Meeting.SummaryPath, redact),
+			Title:                sanitizeOptionalAgentWikiText(entry.Meeting.Title, redact),
 		}
 	}
 	return out
