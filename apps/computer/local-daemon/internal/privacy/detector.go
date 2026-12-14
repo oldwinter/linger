@@ -312,6 +312,7 @@ type DetectorConfig struct {
 type HybridDetector struct {
 	mu                   sync.RWMutex
 	glossary             []GlossaryEntry
+	regexMatcher         *OrgRegexMatcher
 	classifier           LocalClassifier
 	enableHighEntropy    bool
 	minHighEntropyLength int
@@ -351,6 +352,30 @@ func (d *HybridDetector) Glossary() []GlossaryEntry {
 	return append([]GlossaryEntry(nil), d.glossary...)
 }
 
+// SetRegexRules validates, compiles, and installs custom linear-time RE2 rules
+// on the detector. Passing an empty slice clears custom regex matching.
+// Invalid rules return an error without mutating the active matcher.
+func (d *HybridDetector) SetRegexRules(rules []OrgRegexRule) error {
+	if len(rules) == 0 {
+		d.mu.Lock()
+		d.regexMatcher = nil
+		d.mu.Unlock()
+		return nil
+	}
+	matcher, err := CompileOrgRegexRules(rules)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if matcher.RuleCount() == 0 {
+		d.regexMatcher = nil
+	} else {
+		d.regexMatcher = matcher
+	}
+	d.mu.Unlock()
+	return nil
+}
+
 // SetLocalClassifier updates the optional loopback L2 privacy classifier safely.
 func (d *HybridDetector) SetLocalClassifier(classifier LocalClassifier) {
 	d.mu.Lock()
@@ -376,6 +401,7 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 
 	d.mu.RLock()
 	glossary := append([]GlossaryEntry(nil), d.glossary...)
+	regexMatcher := d.regexMatcher
 	classifier := d.classifier
 	enableHighEntropy := d.enableHighEntropy
 	minLen := d.minHighEntropyLength
@@ -392,6 +418,9 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	raw = append(raw, detectCNResidentIDs(text)...)
 	raw = append(raw, detectPhones(text)...)
 	raw = append(raw, detectGlossary(text, glossary)...)
+	if regexMatcher != nil {
+		raw = append(raw, regexMatcher.Detect(text)...)
+	}
 
 	result := DetectResult{}
 	if classifier != nil {
