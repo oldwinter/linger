@@ -104,11 +104,14 @@ import {
   UpdateDriverDialog,
   type DriverUpdateReason,
 } from "./local-model-driver-dialog";
-import {
-  parseBusyAgentNames,
-  UpgradeEngineDialog,
-} from "./local-model-engine-upgrade";
+import { UpgradeEngineDialog } from "./local-model-engine-upgrade";
 import { useDesktopDriverUpdate } from "./desktop-driver-update";
+import {
+  useLocalModelAction,
+  type AcceptedLocalModelAction,
+  type LocalModelActionFailure,
+  type LocalModelPendingSwitch,
+} from "./use-local-model-action";
 import { useLocalModelHandoff } from "./use-local-model-handoff";
 import { prewarmDesktopPi } from "./desktop-pi-prewarm";
 import {
@@ -124,10 +127,8 @@ import {
 import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
-  actOnLocalComputerModel,
   actOnLocalComputerMultimodal,
   invalidateOfflineComputer,
-  localModelActionMutationKey,
   localModelsQueryKey,
   localModelsQueryOptions,
   localModelsRefreshMutationKey,
@@ -151,11 +152,9 @@ import {
   joinList,
   loadCheck,
   modelEntries,
-  parseLocalModelRefusalDetails,
   poolFreeBytes,
   poolOf,
   requiredLoadBytes,
-  type LocalModelRefusalDetails,
   type ModelCardGroup,
   type ModelEntry,
   type ModelStatus,
@@ -1372,30 +1371,15 @@ function Library({
   const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [failure, setFailure] = useState<{
-    code?: string;
-    modelId: string;
-    refusal?: LocalModelRefusalDetails;
-  } | null>(null);
+  const [failure, setFailure] = useState<LocalModelActionFailure | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
-  const [pendingSwitch, setPendingSwitch] = useState<{
-    agentIds: string[];
-    modelId: string;
-  } | null>(null);
+  const [pendingSwitch, setPendingSwitch] =
+    useState<LocalModelPendingSwitch | null>(null);
   const completedSwitchKeyRef = useRef<string | null>(null);
   // An action the Computer accepted, shown on its row until a snapshot moves
   // the model on: a different status, error, or a newer snapshot.
   const [accepted, setAccepted] = useState<
-    Record<
-      string,
-      {
-        action: LocalModelAction;
-        errorCode?: string;
-        from?: ModelStatus;
-        observedAt?: string;
-        upgradeState?: string;
-      }
-    >
+    Record<string, AcceptedLocalModelAction>
   >({});
   const identityQuery = useQuery({
     ...teamHubIdentityQueryOptions(client),
@@ -1499,74 +1483,19 @@ function Library({
   });
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
-  const mutationKey = localModelActionMutationKey(tenantId, computerId);
-  const pendingActionsRef = useRef<Set<string>>(new Set());
-  const action = useMutation({
-    mutationFn: (input: LocalModelActionInput) =>
-      actOnLocalComputerModel(client, tenantId, computerId, input),
-    mutationKey,
-    onError: (error, input) => {
-      if (
-        input.action === "upgrade_engine" &&
-        error instanceof TeamHubError &&
-        (error.code === "AGENT_HAS_ACTIVE_RUNS" || error.code === "MODEL_BUSY")
-      ) {
-        setFailure(null);
-        setDialog({
-          busyAgents: parseBusyAgentNames(error.details),
-          busyCode: error.code,
-          kind: "upgradeEngine",
-          modelId: input.modelId,
-        });
-        return;
-      }
-      setFailure({
-        code: error instanceof TeamHubError ? error.code : undefined,
-        modelId: input.modelId,
-        refusal:
-          error instanceof TeamHubError
-            ? parseLocalModelRefusalDetails(error.details)
-            : undefined,
-      });
-      handoff.cancel(input);
-      setPendingSwitch((current) =>
-        current?.modelId === input.modelId ? null : current,
-      );
-    },
-    onMutate: (input) => {
-      setFailure(null);
-      const current = find(input.modelId);
-      return {
-        errorCode: current?.model.error?.code,
-        from: current?.status,
-        observedAt: view.observed_at,
-        upgradeState: current?.model.engine_update?.upgrade_state,
-      };
-    },
-    onSuccess: (_result, input, started) =>
-      setAccepted((current) => ({
-        ...current,
-        [input.modelId]: {
-          action: input.action,
-          errorCode: started?.errorCode,
-          from: started?.from,
-          observedAt: started?.observedAt,
-          upgradeState: started?.upgradeState,
-        },
-      })),
-    // The Computer answers at once; a fresh read shows what it started even
-    // before its next snapshot hint.
-    onSettled: async (_result, error, input) => {
-      try {
-        const queryKey = localModelsQueryKey(tenantId, computerId);
-        const revision =
-          queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-        await queryClient.invalidateQueries({ queryKey });
-        if (!error) handoff.confirm(input, revision);
-      } finally {
-        pendingActionsRef.current.delete(`${input.modelId}:${input.action}`);
-      }
-    },
+  const { dispatch: dispatchModelAction, mutationKey } = useLocalModelAction({
+    client,
+    computerId,
+    find,
+    handoff,
+    observedAt: view.observed_at,
+    onUpgradeEngineBusy: ({ busyAgents, busyCode, modelId }) =>
+      setDialog({ busyAgents, busyCode, kind: "upgradeEngine", modelId }),
+    queryClient,
+    setAccepted,
+    setFailure,
+    setPendingSwitch,
+    tenantId,
   });
   const assignMutation = useMutation({
     mutationFn: ({
@@ -1866,22 +1795,20 @@ function Library({
   }
 
   function act(input: LocalModelActionInput) {
-    const actionKey = `${input.modelId}:${input.action}`;
-    if (pendingActionsRef.current.has(actionKey)) return;
-    pendingActionsRef.current.add(actionKey);
-    setDialog(null);
-    if (
-      input.action === "cancel" ||
-      input.action === "remove" ||
-      input.action === "unload"
-    ) {
-      handoff.cancel(input);
-      if (pendingSwitch?.modelId === input.modelId) setPendingSwitch(null);
-    }
-    if (input.action === "download" || input.action === "load") {
-      onLocalModelIntent?.();
-    }
-    action.mutate(input);
+    dispatchModelAction(input, () => {
+      setDialog(null);
+      if (
+        input.action === "cancel" ||
+        input.action === "remove" ||
+        input.action === "unload"
+      ) {
+        handoff.cancel(input);
+        if (pendingSwitch?.modelId === input.modelId) setPendingSwitch(null);
+      }
+      if (input.action === "download" || input.action === "load") {
+        onLocalModelIntent?.();
+      }
+    });
   }
 
   function load(entry: ModelEntry) {
