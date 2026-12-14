@@ -342,6 +342,7 @@ describe("UpdaterModule", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Update signature does not match",
+      phase: "check",
     });
     expect(feed.requested).toHaveLength(2);
   });
@@ -353,6 +354,8 @@ describe("UpdaterModule", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Update package does not match its checksum",
+      phase: "download",
+      version: "0.17.0",
     });
     expect(readdirSync(downloads)).toEqual([]);
     expect(readdirSync(applications)).toEqual(["LingerX.app"]);
@@ -732,6 +735,7 @@ describe("UpdaterModule", () => {
     expect(plain.updater.state()).toEqual({
       kind: "failed",
       error: "The update feed must use https",
+      phase: "check",
     });
   });
 
@@ -876,6 +880,8 @@ describe("UpdaterModule", () => {
     expect(bad.updater.state()).toEqual({
       kind: "failed",
       error: "Update package has no app",
+      phase: "download",
+      version: "0.17.0",
     });
     expect(readdirSync(bad.downloads)).toEqual([]);
     expect(readdirSync(bad.applications)).toEqual(["LingerX.app"]);
@@ -1019,6 +1025,8 @@ describe("UpdaterModule", () => {
       expect(rollbackRun.updater.state()).toEqual({
         kind: "failed",
         error: "Error: EACCES: permission denied",
+        phase: "install",
+        version: "0.17.0",
       });
       expect(rollbackRun.restarts()).toBe(0);
       expect(existsSync(rollbackRun.bundle)).toBe(true);
@@ -1067,6 +1075,8 @@ describe("UpdaterModule", () => {
       expect(crossRollback.updater.state()).toEqual({
         kind: "failed",
         error: "Error: EACCES: fallback promotion denied",
+        phase: "install",
+        version: "0.17.0",
       });
       expect(crossRollback.restarts()).toBe(0);
       expect(existsSync(crossRollback.bundle)).toBe(true);
@@ -1097,6 +1107,8 @@ describe("UpdaterModule", () => {
       expect(run.updater.state()).toEqual({
         kind: "failed",
         error: "Staged update is missing; check for updates again.",
+        phase: "install",
+        version: "0.17.0",
       });
       expect(renameSpy).not.toHaveBeenCalled();
       expect(run.restarts()).toBe(0);
@@ -1131,6 +1143,8 @@ describe("UpdaterModule", () => {
       expect(run.updater.state()).toEqual({
         kind: "failed",
         error: "Staged update is missing; check for updates again.",
+        phase: "install",
+        version: "0.17.0",
       });
       expect(symlinkRenameSpy).not.toHaveBeenCalled();
       expect(run.restarts()).toBe(0);
@@ -1157,6 +1171,8 @@ describe("UpdaterModule", () => {
       expect(run.updater.state()).toEqual({
         kind: "failed",
         error: "Staged update is missing; check for updates again.",
+        phase: "install",
+        version: "0.17.0",
       });
       expect(wrapperRenameSpy).not.toHaveBeenCalled();
       expect(run.restarts()).toBe(0);
@@ -1414,6 +1430,8 @@ describe("UpdaterModule with the Windows setup program", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Update package does not match its checksum",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(calls).toEqual([]);
     expect(quits()).toBe(0);
@@ -1431,6 +1449,8 @@ describe("UpdaterModule with the Windows setup program", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Error: spawn EACCES",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(quits()).toBe(0);
   });
@@ -1742,6 +1762,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
       expect(updater.state()).toEqual({
         kind: "failed",
         error: expectedError,
+        phase: "download",
+        version: "0.17.0",
       });
       expect(prepareUpdate).not.toHaveBeenCalled();
       expect(readdirSync(programs)).toEqual(["Linger"]);
@@ -1893,6 +1915,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
     expect(failRun.updater.state()).toEqual({
       kind: "failed",
       error: "Error: spawn EPERM",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(readdirSync(failRun.downloads)).toEqual([]);
     await failRun.host.stop("quit");
@@ -1913,6 +1937,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
     expect(run1.updater.state()).toEqual({
       kind: "failed",
       error: "Update package has no LingerX.exe",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(calls1).toEqual([]);
     expect(run1.quits()).toBe(0);
@@ -1947,6 +1973,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
     expect(run2.updater.state()).toEqual({
       kind: "failed",
       error: "Update package has an invalid helper directory",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(calls2).toEqual([]);
     expect(run2.quits()).toBe(0);
@@ -2003,6 +2031,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Error: spawn EPERM",
+      phase: "install",
+      version: "0.17.0",
     });
     expect(quits()).toBe(0);
     expect(readdirSync(downloads)).toEqual([]);
@@ -3755,6 +3785,8 @@ describe("UpdaterModule ready-state re-check", () => {
     expect(run1.updater.state()).toEqual({
       kind: "failed",
       error: expect.stringContaining("returned 403"),
+      phase: "download",
+      version: "0.17.0",
     });
     // Non-retryable 403 must keep the valid 10-byte .part prefix intact.
     expect(lstatSync(path.join(run1.downloads, partName)).size).toBe(10);
@@ -5569,6 +5601,8 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     expect(updater.state()).toEqual({
       kind: "failed",
       error: "Update partial file is not a regular file",
+      phase: "download",
+      version: "0.17.0",
     });
     expect(readFileSync(victimFile, "utf8")).toBe("original-secret");
     expect(existsSync(path.join(downloads, partName))).toBe(false);
@@ -6137,6 +6171,8 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       expect(tampered.updater.state()).toEqual({
         kind: "failed",
         error: "Update package does not match its checksum",
+        phase: "download",
+        version: "0.17.0",
       });
       expect(
         renameSpy.mock.calls.some(([src]) => String(src) === partPath),
@@ -6213,6 +6249,8 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         expect(updater.state()).toEqual({
           kind: "failed",
           error: "Update partial file has unsafe permissions",
+          phase: "download",
+          version: "0.17.0",
         });
         expect(existsSync(partPath)).toBe(false);
       } finally {
@@ -6967,6 +7005,89 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       await host.stop("quit");
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("emits phase: 'check' without a version when 0.7.0 fails manifest check, stays idle when 0.7.0 is already latest, and sets phase: 'download' with version only after finding a newer release", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicKeyPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const buildSignedManifest = (version: string) => {
+      const manifest = Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          version,
+          packages: {
+            "darwin-arm64": {
+              file: `LingerX-${version}-macos-arm64.app.tar.gz`,
+              sha256: createHash("sha256").update(PACKAGE).digest("hex"),
+              size: PACKAGE.length,
+            },
+          },
+        }),
+      );
+      const sig = Buffer.from(
+        sign(null, manifest, privateKey).toString("base64"),
+      );
+      return { manifest, sig };
+    };
+    const manifest070 = buildSignedManifest("0.7.0");
+    const manifest080 = buildSignedManifest("0.8.0");
+    let mode: "restricted-ip" | "up-to-date" | "download-fail" =
+      "restricted-ip";
+    const { updater, host } = await setup(
+      release("0.7.0", { channel: "latest" }),
+      {
+        version: "0.7.0",
+        publicKey: publicKeyPem,
+        fetch: async (url) => {
+          if (mode === "restricted-ip") {
+            throw new Error(
+              "Refusing direct update connection to restricted IP address",
+            );
+          }
+          const active = mode === "up-to-date" ? manifest070 : manifest080;
+          if (url.pathname.endsWith("/latest/download/manifest.json")) {
+            return new Response(new Uint8Array(active.manifest));
+          }
+          if (url.pathname.endsWith("/latest/download/manifest.json.sig")) {
+            return new Response(new Uint8Array(active.sig));
+          }
+          if (url.pathname.endsWith(".tar.gz")) {
+            return new Response("forbidden", { status: 403 });
+          }
+          return new Response("missing", { status: 404 });
+        },
+        downloadMaxAttempts: 1,
+        downloadRetryDelayMs: 0,
+      },
+      { updateChannel: "latest" },
+    );
+
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({
+        kind: "failed",
+        error:
+          "Error: Refusing direct update connection to restricted IP address",
+        phase: "check",
+      });
+
+      mode = "up-to-date";
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "idle" });
+
+      mode = "download-fail";
+      await updater.check();
+      expect(updater.state()).toEqual({
+        kind: "failed",
+        error: expect.stringContaining("returned 403"),
+        phase: "download",
+        version: "0.8.0",
+      });
+    } finally {
+      await host.stop("quit");
     }
   });
 });

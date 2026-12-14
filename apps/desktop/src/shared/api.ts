@@ -538,6 +538,8 @@ export interface DeferredBackgroundUpgradeState {
   readonly error?: string;
 }
 
+export type DesktopUpdateFailurePhase = "check" | "download" | "install";
+
 // The updater's progress as the page sees it; the same states the tray shows.
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
@@ -562,7 +564,12 @@ export type DesktopUpdateState =
         readonly changedModules?: readonly string[];
       };
     }
-  | { readonly kind: "failed"; readonly error: string };
+  | {
+      readonly kind: "failed";
+      readonly error: string;
+      readonly phase?: DesktopUpdateFailurePhase;
+      readonly version?: string;
+    };
 
 // A rectangle in the page's CSS pixels, relative to its viewport.
 export interface PreviewBounds {

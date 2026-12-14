@@ -1107,7 +1107,7 @@ export class DesktopIpcModule implements Module {
       const cfg = ctx.config.get();
       return this.#changelog.getChangelog({
         feedUrl: configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL,
-        channel: resolveBundleUpdateChannel(cfg.updateChannel),
+        channel: resolveBundleUpdateChannel(configuredUpdateChannel(cfg)),
       });
     });
     handle(IPC.updateMarkChangelogSeen, async (version) => {

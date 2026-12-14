@@ -277,6 +277,8 @@ export interface DeferredBackgroundUpgradeState {
   readonly error?: string;
 }
 
+export type DesktopUpdateFailurePhase = "check" | "download" | "install";
+
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
@@ -295,7 +297,12 @@ export type DesktopUpdateState =
       readonly packageSize?: number;
       readonly progress?: DesktopUpdateProgress;
     }
-  | { readonly kind: "failed"; readonly error: string };
+  | {
+      readonly kind: "failed";
+      readonly error: string;
+      readonly phase?: DesktopUpdateFailurePhase;
+      readonly version?: string;
+    };
 
 export interface DesktopUpdateApi {
   getState(): Promise<DesktopUpdateState>;

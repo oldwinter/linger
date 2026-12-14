@@ -12,6 +12,7 @@ import type {
   ReleaseInfraPaths,
 } from "@linger/local-installation/release-descriptor";
 
+import type { DesktopUpdateFailurePhase } from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import {
   allowLoopbackUpdateFeed,
@@ -39,6 +40,7 @@ import {
   isAllowedUpdateFeedUrl,
   isInRolloutBucket,
   isRestrictedNetworkHost,
+  isValidVersion,
   resolveArtifactUrl,
   resolveBundleUpdateChannel,
   verifyAppManifestV3,
@@ -68,7 +70,12 @@ export type BundleUpdaterState =
       readonly version: string;
       readonly minShellVersion: string;
     }
-  | { readonly kind: "failed"; readonly error: string };
+  | {
+      readonly kind: "failed";
+      readonly error: string;
+      readonly phase?: DesktopUpdateFailurePhase;
+      readonly version?: string;
+    };
 
 export interface BundleUpdaterDiagnostics {
   readonly consecutiveFailures: number;
@@ -353,6 +360,8 @@ export class BundleUpdaterModule implements Module {
       this.#setState({ kind: "checking" });
     }
     let manifestTargetUrl: URL | undefined;
+    let failurePhase: DesktopUpdateFailurePhase = "check";
+    let targetVersion: string | undefined;
     try {
       const urls = channelFeedUrls(feed, channel);
       manifestTargetUrl = urls.manifest;
@@ -418,9 +427,19 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      if (
+      const installedVersion =
         currentPtr &&
-        compareVersions(resolved.appVersion, currentPtr.appVersion) <= 0
+        isValidVersion(currentPtr.appVersion) &&
+        (!isValidVersion(this.#options.shellVersion) ||
+          compareVersions(currentPtr.appVersion, this.#options.shellVersion) >=
+            0)
+          ? currentPtr.appVersion
+          : isValidVersion(this.#options.shellVersion)
+            ? this.#options.shellVersion
+            : currentPtr?.appVersion;
+      if (
+        installedVersion &&
+        compareVersions(resolved.appVersion, installedVersion) <= 0
       ) {
         this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
@@ -476,6 +495,8 @@ export class BundleUpdaterModule implements Module {
         return;
       }
 
+      failurePhase = "download";
+      targetVersion = resolved.appVersion;
       const changedModules = await this.#downloadAndStageDiff(
         resolved,
         feed,
@@ -529,6 +550,8 @@ export class BundleUpdaterModule implements Module {
         manifestTargetUrl,
         channel,
         preserveState,
+        failurePhase,
+        targetVersion,
       );
     }
   }
@@ -1235,6 +1258,8 @@ export class BundleUpdaterModule implements Module {
     fallbackUrl: URL | undefined,
     channel: UpdateChannel,
     preserveState = false,
+    phase: DesktopUpdateFailurePhase = "check",
+    version?: string,
   ): void {
     this.#consecutiveFailures += 1;
     this.#lastCheckSucceeded = false;
@@ -1303,7 +1328,12 @@ export class BundleUpdaterModule implements Module {
       ...(diagnosticSummary ? { lastDiagnostic: diagnosticSummary } : {}),
     };
     if (!preserveState) {
-      this.#setState({ kind: "failed", error: diag.message });
+      this.#setState({
+        kind: "failed",
+        error: diag.message,
+        phase,
+        ...(version ? { version } : {}),
+      });
     }
   }
 

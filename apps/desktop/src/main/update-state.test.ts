@@ -289,4 +289,59 @@ describe("update-state merging", () => {
       version: "0.2.4",
     });
   });
+
+  it("preserves failure phase and version across merge, tray projection, and tray signature", () => {
+    const checkFailed = mergeDesktopUpdateState({
+      shellState: shellUpdateView({
+        kind: "failed",
+        error: "Refusing direct update connection to restricted IP address",
+        phase: "check",
+      }),
+      bundleState: {
+        kind: "failed",
+        error: "Refusing direct update connection to restricted IP address",
+        phase: "check",
+      },
+      hasCustomV2Feed: false,
+    });
+    expect(checkFailed).toEqual({
+      kind: "failed",
+      error: "Refusing direct update connection to restricted IP address",
+      phase: "check",
+    });
+    expect(toTrayUpdateState(checkFailed)).toEqual(checkFailed);
+
+    // A specific bundle download failure supersedes a generic shell check failure.
+    const downloadFailed = mergeDesktopUpdateState({
+      shellState: shellUpdateView({
+        kind: "failed",
+        error: "DNS failed",
+        phase: "check",
+      }),
+      bundleState: {
+        kind: "failed",
+        error: "Checksum mismatch",
+        phase: "download",
+        version: "0.7.1",
+      },
+      hasCustomV2Feed: false,
+    });
+    expect(downloadFailed).toEqual({
+      kind: "failed",
+      error: "Checksum mismatch",
+      phase: "download",
+      version: "0.7.1",
+    });
+    expect(toTrayUpdateState(downloadFailed)).toEqual(downloadFailed);
+    expect(trayUpdateSignature(toTrayUpdateState(checkFailed))).not.toBe(
+      trayUpdateSignature(
+        toTrayUpdateState({
+          kind: "failed",
+          error: "Refusing direct update connection to restricted IP address",
+          phase: "download",
+          version: "0.8.0",
+        }),
+      ),
+    );
+  });
 });

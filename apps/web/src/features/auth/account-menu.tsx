@@ -109,7 +109,10 @@ function updatePresentation(
       };
     case "failed":
       return {
-        status: t(m.failed, { error: state.error }),
+        status:
+          state.phase === "check"
+            ? t(m.checkFailed, { error: state.error })
+            : t(m.failed, { error: state.error }),
         tone: "danger",
         detail: state.error,
         action: "check",

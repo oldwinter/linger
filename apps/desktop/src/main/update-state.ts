@@ -63,6 +63,17 @@ export interface MergeUpdateStateInput {
   readonly hasCustomV2Feed: boolean;
 }
 
+function projectBundleFailure(
+  bundleState: Extract<BundleUpdaterState, { kind: "failed" }>,
+): Extract<DesktopUpdateState, { kind: "failed" }> {
+  return {
+    kind: "failed",
+    error: bundleState.error,
+    ...(bundleState.phase ? { phase: bundleState.phase } : {}),
+    ...(bundleState.version ? { version: bundleState.version } : {}),
+  };
+}
+
 /**
  * Merges Shell updater, V2 BundleUpdater, and V2 ReleaseOrchestrator states
  * into one canonical `DesktopUpdateState` used by both IPC and the Tray menu.
@@ -131,16 +142,23 @@ export function mergeDesktopUpdateState({
   if (shellState.kind === "failed") {
     if (hasCustomV2Feed) {
       if (bundleState?.kind === "failed") {
-        return { kind: "failed", error: bundleState.error };
+        return projectBundleFailure(bundleState);
       }
       if (bundleLastCheckSucceeded) {
         return { kind: "idle" };
       }
     }
+    if (
+      shellState.phase === "check" &&
+      bundleState?.kind === "failed" &&
+      bundleState.phase !== "check"
+    ) {
+      return projectBundleFailure(bundleState);
+    }
     return shellState;
   }
   if (bundleState?.kind === "failed") {
-    return { kind: "failed", error: bundleState.error };
+    return projectBundleFailure(bundleState);
   }
   return { kind: "idle" };
 }
@@ -258,7 +276,7 @@ export async function openDesktopUpdateDownloadPage({
   };
 }): Promise<void> {
   const shellState = updater.state();
-  if ("version" in shellState) {
+  if ("version" in shellState && shellState.version) {
     await updater.openDownloadPage?.(shellState.version);
     return;
   }
@@ -293,7 +311,12 @@ export function toTrayUpdateState(
         scope: state.scope ?? "shell",
       };
     case "failed":
-      return { kind: "failed", error: state.error };
+      return {
+        kind: "failed",
+        error: state.error,
+        ...(state.phase ? { phase: state.phase } : {}),
+        ...(state.version ? { version: state.version } : {}),
+      };
     case "checking":
       return { kind: "checking" };
     case "idle":
@@ -315,7 +338,7 @@ export function trayUpdateSignature(state: TrayUpdateState): string {
     case "installing":
       return `${state.kind}:${state.version}:${state.scope ?? ""}`;
     case "failed":
-      return `failed:${state.error}`;
+      return `failed:${state.phase ?? ""}:${state.version ?? ""}:${state.error}`;
     case "checking":
     case "idle":
       return state.kind;

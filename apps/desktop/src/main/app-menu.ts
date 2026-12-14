@@ -150,7 +150,11 @@ function updateMenuItems(
     case "failed":
       return [
         {
-          label: t(tm.tryUpdatingAgain),
+          label: t(
+            update.phase === "check"
+              ? tm.checkForUpdatesAgain
+              : tm.tryUpdatingAgain,
+          ),
           click: () => actions.checkForUpdates(),
         },
       ];

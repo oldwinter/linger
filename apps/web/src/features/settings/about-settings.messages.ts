@@ -48,6 +48,7 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
     "Waiting for running tasks to become idle before updating services.",
   statusInstalling: "Installing LingerX {version}…",
   statusFailed: "Update check failed: {error}",
+  statusUpdateFailed: "Update failed: {error}",
   rollbackNotice: "Rolled back from {fromVersion} to {toVersion} ({reason}).",
   dismissNotice: "Dismiss",
   updatesHeading: "Updates",

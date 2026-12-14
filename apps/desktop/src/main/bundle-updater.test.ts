@@ -2418,4 +2418,138 @@ describe("BundleUpdaterModule", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reports phase: 'check' on manifest errors, stays idle when manifest version <= shellVersion even without current.json, and reports phase: 'download' with version when artifact download fails", async () => {
+    const home = await makeTempDir("linger-bundle-v070-guard-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const dummyRef = {
+      artifactId: "web-070",
+      format: "tar.zst" as const,
+      url: "https://cdn.example.com/linger/bundles/web/web-070.tar.zst",
+      sha256: "a".repeat(64),
+      size: 16,
+    };
+    const mkManifest = (appVersion: string) => ({
+      schema: 3 as const,
+      channel: "canary" as const,
+      releaseId: `rel-${appVersion}`,
+      appVersion,
+      publishedAt: "2026-12-14T10:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.7.0",
+        minNativeDepsHash: `sha256:${"b".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 1,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch" as const,
+          originAppVersion: appVersion,
+          inputHash: "1".repeat(64),
+          artifact: dummyRef,
+        },
+        backend: {
+          arch: "per-target" as const,
+          originAppVersion: appVersion,
+          inputHash: "2".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+        "node-native-deps": {
+          arch: "per-target" as const,
+          originAppVersion: appVersion,
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+      },
+    });
+    const signed070 = makeSignedPayload(mkManifest("0.7.0"), privateKey);
+    const signed071 = makeSignedPayload(mkManifest("0.7.1"), privateKey);
+    let mode: "restricted-ip" | "same-version" | "download-fail" =
+      "restricted-ip";
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "latest",
+      installId: "v070-guard-test",
+    });
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.7.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (mode === "restricted-ip") {
+          throw new Error(
+            "Refusing direct update connection to restricted IP address",
+          );
+        }
+        if (mode === "same-version") {
+          return u.endsWith(".sig")
+            ? new Response(signed070.sig, { status: 200 })
+            : new Response(new Uint8Array(signed070.bytes), { status: 200 });
+        }
+        if (u.endsWith(".sig")) {
+          return new Response(signed071.sig, { status: 200 });
+        }
+        if (u.endsWith("app-manifest.json")) {
+          return new Response(new Uint8Array(signed071.bytes), { status: 200 });
+        }
+        return new Response("upstream error", { status: 503 });
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus: new EventBus() },
+    );
+    await host.start();
+    try {
+      // 1. Manifest fetch error produces phase: "check" without version.
+      await updater.check();
+      expect(updater.state()).toEqual({
+        kind: "failed",
+        error: "Refusing direct update connection to restricted IP address",
+        phase: "check",
+      });
+
+      // 2. Without current.json seeded, manifest appVersion 0.7.0 <= shellVersion 0.7.0 stays idle.
+      mode = "same-version";
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(updater.lastCheckSucceeded()).toBe(true);
+
+      // 3. Newer manifest 0.7.1 failing artifact download emits phase: "download" with version.
+      mode = "download-fail";
+      await updater.check();
+      expect(updater.state()).toEqual({
+        kind: "failed",
+        error: expect.stringContaining("503"),
+        phase: "download",
+        version: "0.7.1",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

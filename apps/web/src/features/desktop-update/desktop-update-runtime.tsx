@@ -1,6 +1,7 @@
 import "./desktop-update.css";
 
 import {
+  AlertCircleIcon,
   ArrowDown02Icon,
   ArrowUp02Icon,
   GiftIcon,
@@ -133,8 +134,9 @@ function findReleaseEntry(
 /**
  * Lazy-loaded v11 desktop update controller. Renders the 28×28 porcelain orb
  * above the bottom-left avatar only when an update is downloading, ready,
- * available, waiting, installing, failed, or rolled back, and hosts the
- * lazy-loaded centered macOS Software Update sheet on demand.
+ * available, waiting, installing, failed during download/install, or rolled
+ * back (never for background/manual check failures where no update is known),
+ * and hosts the lazy-loaded centered macOS Software Update sheet on demand.
  */
 export function DesktopUpdateRuntime() {
   const { language, t } = useTranslation();
@@ -311,10 +313,11 @@ export function DesktopUpdateRuntime() {
           : "";
   const rollbackNotice = info?.rollbackNotice;
 
+  const isCheckFailed = state?.kind === "failed" && state.phase === "check";
+
   const orbKind = useMemo(() => {
     if (state) {
       if (
-        state.kind === "failed" ||
         state.kind === "installing" ||
         state.kind === "ready" ||
         state.kind === "waiting" ||
@@ -322,6 +325,9 @@ export function DesktopUpdateRuntime() {
         state.kind === "available"
       ) {
         return state.kind;
+      }
+      if (state.kind === "failed" && state.phase !== "check") {
+        return "failed";
       }
     }
     if (rollbackNotice) return "rollback";
@@ -528,7 +534,8 @@ export function DesktopUpdateRuntime() {
         state.kind === "ready" ||
         state.kind === "waiting" ||
         state.kind === "installing" ||
-        state.kind === "available") &&
+        state.kind === "available" ||
+        (state.kind === "failed" && state.phase !== "check")) &&
       typeof state.version === "string" &&
       state.version.trim()
     ) {
@@ -550,7 +557,9 @@ export function DesktopUpdateRuntime() {
     (changelogResult.matched || changelogResult.attempt === openCount);
 
   useEffect(() => {
-    if (!open || !api?.getChangelog || hasSettledChangelog) return;
+    if (!open || isCheckFailed || !api?.getChangelog || hasSettledChangelog) {
+      return;
+    }
     let active = true;
     void api
       .getChangelog()
@@ -576,10 +585,10 @@ export function DesktopUpdateRuntime() {
     return () => {
       active = false;
     };
-  }, [api, cacheKey, hasSettledChangelog, open, openCount]);
+  }, [api, cacheKey, hasSettledChangelog, isCheckFailed, open, openCount]);
 
   const changelogLoading = Boolean(
-    open && api?.getChangelog && !hasSettledChangelog,
+    open && !isCheckFailed && api?.getChangelog && !hasSettledChangelog,
   );
   const changelog = changelogResult?.feed ?? null;
 
@@ -691,7 +700,9 @@ export function DesktopUpdateRuntime() {
       case "rollback":
         return t(m.tooltipRollback);
       case "failed":
-        return t(m.tooltipFailed);
+        return state?.kind === "failed" && state.version
+          ? t(m.tooltipFailedVersion, { version: state.version })
+          : t(m.tooltipFailed);
       default:
         return t(m.tooltipAvailable, { version: targetVersion });
     }
@@ -755,7 +766,13 @@ export function DesktopUpdateRuntime() {
             />
           )}
           <Icon
-            icon={isDownloading ? ArrowDown02Icon : ArrowUp02Icon}
+            icon={
+              isErrorTone
+                ? AlertCircleIcon
+                : isDownloading
+                  ? ArrowDown02Icon
+                  : ArrowUp02Icon
+            }
             size={13}
           />
           <span aria-hidden="true" className="linger-upd-orb-tooltip">

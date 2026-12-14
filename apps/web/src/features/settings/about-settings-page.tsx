@@ -224,10 +224,12 @@ export function buildTroubleshootingSummary(params: {
     }
     if (updateState) {
       const stateDetail =
-        "version" in updateState
-          ? `${updateState.kind} (${updateState.version})`
-          : updateState.kind === "failed"
-            ? `failed (${updateState.error})`
+        updateState.kind === "failed"
+          ? `${updateState.phase === "check" ? "check_failed" : "failed"}${
+              updateState.version ? ` (${updateState.version})` : ""
+            } (${updateState.error})`
+          : "version" in updateState
+            ? `${updateState.kind} (${updateState.version})`
             : updateState.kind;
       lines.push(`Update state: ${stateDetail}`);
     }
@@ -548,7 +550,10 @@ export function AboutSettingsPage() {
       case "installing":
         return t(m.statusInstalling, { version: updateState.version });
       case "failed":
-        return t(m.statusFailed, { error: updateState.error });
+        return updateState.phase === "download" ||
+          updateState.phase === "install"
+          ? t(m.statusUpdateFailed, { error: updateState.error })
+          : t(m.statusFailed, { error: updateState.error });
     }
   })();
 

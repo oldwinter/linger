@@ -36,6 +36,7 @@ import type {
   DesktopRollbackResult,
   DesktopRollbackUnavailableReason,
   DesktopSigningInfo,
+  DesktopUpdateFailurePhase,
   DesktopUpdateWaitingReason,
   UpdateScope,
 } from "../shared/api.js";
@@ -140,7 +141,12 @@ export type UpdateState =
       readonly downloadPending?: boolean;
       readonly packageSize?: number;
     }
-  | { readonly kind: "failed"; readonly error: string };
+  | {
+      readonly kind: "failed";
+      readonly error: string;
+      readonly phase?: DesktopUpdateFailurePhase;
+      readonly version?: string;
+    };
 
 export interface UpdaterDiagnostics {
   readonly lastCheckedAt?: string;
@@ -2187,7 +2193,7 @@ export class UpdaterModule implements Module {
 
   #currentDownloadPageVersion(): string | undefined {
     const state = this.#state;
-    if ("version" in state) return state.version;
+    if ("version" in state && state.version) return state.version;
     return this.#lastKnownVersion;
   }
 
@@ -2623,7 +2629,7 @@ export class UpdaterModule implements Module {
     } catch (error) {
       this.#options.prepareQuit?.({ reset: true });
       this.#releaseDrainFence();
-      this.#fail("update.install_failed", error);
+      this.#fail("update.install_failed", error, version);
     }
   }
 
@@ -2676,6 +2682,8 @@ export class UpdaterModule implements Module {
       this.#setState({ kind: "checking" });
     }
     let manifestTargetUrl: URL | undefined;
+    let failurePhase: DesktopUpdateFailurePhase = "check";
+    let targetVersion: string | undefined;
     try {
       const feedUrl = new URL(feed);
       if (
@@ -2759,6 +2767,8 @@ export class UpdaterModule implements Module {
         return;
       }
       const version = manifest.version;
+      failurePhase = "download";
+      targetVersion = version;
       this.#lastKnownVersion = version;
       if (install.kind === "download") {
         this.#clearCheckFailures();
@@ -3044,6 +3054,8 @@ export class UpdaterModule implements Module {
         error,
         manifestTargetUrl,
         keepPriorReady() || keepPriorAvailable(),
+        failurePhase,
+        targetVersion,
       );
     } finally {
       parentSignal?.removeEventListener("abort", forwardParentAbort);
@@ -4805,7 +4817,13 @@ export class UpdaterModule implements Module {
   // Deduplicates repeated identical check errors so an offline or blocked
   // environment does not flood desktop logs across backoff retries, while
   // attaching structured target/status metadata and escalating persistent runs.
-  #failCheck(error: unknown, fallbackUrl?: URL, preserveReady = false): void {
+  #failCheck(
+    error: unknown,
+    fallbackUrl?: URL,
+    preserveReady = false,
+    phase: DesktopUpdateFailurePhase = "check",
+    version?: string,
+  ): void {
     const diag = classifyUpdateCheckError(error, { url: fallbackUrl });
     const rawMessage =
       error instanceof UpdateError ||
@@ -4859,18 +4877,28 @@ export class UpdaterModule implements Module {
       });
     }
     if (!preserveReady) {
-      this.#setState({ kind: "failed", error: message });
+      this.#setState({
+        kind: "failed",
+        error: message,
+        phase,
+        ...(version ? { version } : {}),
+      });
     }
   }
 
-  #fail(event: string, error: unknown): void {
+  #fail(event: string, error: unknown, version?: string): void {
     const rawMessage =
       error instanceof UpdateError || error instanceof ManifestError
         ? error.message
         : String(error);
     const message = redactDiagnostics(rawMessage);
     this.#ctx!.log.warn(event, { error: message });
-    this.#setState({ kind: "failed", error: message });
+    this.#setState({
+      kind: "failed",
+      error: message,
+      phase: "install",
+      ...(version ? { version } : {}),
+    });
   }
 
   #setState(state: UpdateState): void {
