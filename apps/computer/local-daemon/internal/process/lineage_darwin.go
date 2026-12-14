@@ -10,11 +10,44 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-const darwinProcZombie = 5
+const (
+	darwinProcZombie = 5
+	// XNU SYS_proc_info constants for PROC_PIDVNODEPATHINFO (see <sys/proc_info.h>).
+	darwinProcInfoCallPIDInfo  = 2
+	darwinProcPIDVnodePathInfo = 9
+	darwinProcVnodePathInfoLen = 2352
+	darwinProcVnodeCwdOffset   = 152
+	darwinProcVnodeCwdMaxLen   = 1024
+)
+
+func darwinProcessCWD(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	var buf [darwinProcVnodePathInfoLen]byte
+	ret, _, errno := unix.Syscall6(
+		unix.SYS_PROC_INFO,
+		darwinProcInfoCallPIDInfo,
+		uintptr(pid),
+		darwinProcPIDVnodePathInfo,
+		0,
+		uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // G103: PROC_PIDVNODEPATHINFO writes struct proc_vnodepathinfo into this fixed stack buffer.
+		uintptr(len(buf)),
+	)
+	if errno != 0 || int(ret) < darwinProcVnodeCwdOffset+1 {
+		return ""
+	}
+	raw := buf[darwinProcVnodeCwdOffset : darwinProcVnodeCwdOffset+darwinProcVnodeCwdMaxLen]
+	if idx := bytes.IndexByte(raw, 0); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return string(raw)
+}
 
 func formatDarwinStartToken(tv unix.Timeval) (string, bool) {
 	if tv.Sec <= 0 {
@@ -69,6 +102,7 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 			info.Args = args
 			info.Env = env
 		}
+		info.CWD = darwinProcessCWD(pid)
 		out = append(out, info)
 	}
 	return out, nil
@@ -131,23 +165,27 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 	return execPath, args, env
 }
 
-func verifyProcessIdentity(pid int, expectedStartToken string) bool {
-	if pid <= 1 || expectedStartToken == "" {
-		return false
+func lookupProcessStartToken(pid int) (string, bool) {
+	if pid <= 1 {
+		return "", false
 	}
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {
 		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {
-			return false
+			return "", false
 		}
+		return "", false
+	}
+	if kp == nil || kp.Proc.P_stat == darwinProcZombie || int(kp.Proc.P_pid) != pid {
+		return "", false
+	}
+	return formatDarwinStartToken(kp.Proc.P_starttime)
+}
+
+func verifyProcessIdentity(pid int, expectedStartToken string) bool {
+	if pid <= 1 || expectedStartToken == "" {
 		return false
 	}
-	if kp == nil || int(kp.Proc.P_pid) != pid {
-		return false
-	}
-	if kp.Proc.P_stat == darwinProcZombie {
-		return false
-	}
-	token, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+	token, ok := lookupProcessStartToken(pid)
 	return ok && token == expectedStartToken
 }

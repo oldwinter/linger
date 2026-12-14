@@ -16,6 +16,7 @@ import {
 } from "./airgap-guard.js";
 import { dialogMessages as m } from "./dialogs.messages.js";
 import { hasControlChars } from "./navigation.js";
+import { createSafeDirectLookup } from "./update-fetch.js";
 import { isRestrictedNetworkHost } from "./update-manifest.js";
 
 // Sends the diagnostics zip to a receiver that implements
@@ -93,6 +94,7 @@ const errorEnvelope = z.object({
 // Set by the client itself; a receiver cannot override them.
 const RESERVED_HEADERS = new Set([
   "host",
+  "authorization",
   "content-length",
   "transfer-encoding",
   "connection",
@@ -328,7 +330,7 @@ export const uploadDiagnostics = async (
     headers[name] = value;
     headerCount += 1;
   }
-  await put(ticket.data.upload.url, headers, options);
+  await put(ticket.data.upload.url, headers, options, endpointIsPublic);
   return ticket.data.reportId;
 };
 
@@ -338,6 +340,7 @@ const put = async (
   url: string,
   headers: Record<string, string>,
   options: DiagnosticsUploadOptions,
+  enforcePublicDialGuard: boolean,
 ): Promise<void> => {
   if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(url)) {
     recordDesktopAirgapBlocked("sync", "diagnostics", url);
@@ -373,12 +376,14 @@ const put = async (
       reject(new DiagnosticsUploadError(message, retryable));
     };
 
+    const requestOptions: https.RequestOptions = {
+      method: "PUT",
+      headers: { ...headers, "content-length": String(options.bytes) },
+      ...(enforcePublicDialGuard ? { lookup: createSafeDirectLookup() } : {}),
+    };
     const request = (target.protocol === "https:" ? https : http).request(
       target,
-      {
-        method: "PUT",
-        headers: { ...headers, "content-length": String(options.bytes) },
-      },
+      requestOptions,
       (response) => {
         response.resume();
         const status = response.statusCode ?? 0;
@@ -396,7 +401,12 @@ const put = async (
     request.setTimeout(60_000, () =>
       request.destroy(new Error("The upload stalled")),
     );
-    request.on("error", (error) => fail(`The upload failed: ${error.message}`));
+    request.on("error", (error: NodeJS.ErrnoException) =>
+      fail(
+        `The upload failed: ${error.message}`,
+        error.code !== "ERR_UPDATE_RESTRICTED_IP",
+      ),
+    );
     let sent = 0;
     source.on("data", (chunk) => {
       sent += chunk.length;

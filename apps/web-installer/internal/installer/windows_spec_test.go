@@ -128,17 +128,76 @@ func TestBuildWindowsUninstallScriptStopsProcessesAndAvoidsBrokenNestedQuotes(t 
 		`reg delete "HKCU\Software\Classes\lingerx" /f`,
 		`reg delete "HKCU\Software\Classes\linger" /f`,
 		`reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "dev.oldwinter.lingerx.desktop" /f`,
+		`set "LINGERX_BIN_DIR=%INSTALL_DIR%\bin"`,
+		`powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "`,
+		`DoNotExpandEnvironmentNames`,
+		`ExpandString`,
 		`del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\LingerX.lnk"`,
 		`set "LINGERX_UNINSTALL_DIR=%INSTALL_DIR%"`,
 		`cd /d "%TEMP%"`,
-		`start "" /b cmd /d /s /c "for /L %%i in (1,1,10) do (timeout /t 1 /nobreak >nul & rmdir /s /q "%%LINGERX_UNINSTALL_DIR%%" 2>nul & if not exist "%%LINGERX_UNINSTALL_DIR%%" exit /b 0)"`,
+		`start "" /b cmd /d /s /c "for /L %%i in (1,1,10) do (ping -n 2 127.0.0.1 >nul 2>&1 & rmdir /s /q "%%LINGERX_UNINSTALL_DIR%%" 2>nul & if not exist "%%LINGERX_UNINSTALL_DIR%%" exit /b 0)"`,
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("uninstall script missing required statement %q:\n%s", required, script)
 		}
 	}
+	// Must never use timeout.exe (fails immediately when stdin is redirected or detached).
+	if strings.Contains(strings.ToLower(script), "timeout ") {
+		t.Fatalf("uninstall script must not rely on timeout.exe (fails under redirected stdin):\n%s", script)
+	}
 	// Must never emit the old broken unescaped nested-quote rmdir command.
 	if strings.Contains(script, `rmdir /s /q "`+"`") || strings.Contains(script, `""\r\n`) {
 		t.Fatalf("uninstall script contains broken double-quote termination:\n%s", script)
+	}
+}
+
+func TestWindowsUninstallRegistryValuesUseCmdExeWrapper(t *testing.T) {
+	uninstallCmd := `C:\Users\Alice & Bob\AppData\Local\Programs\LingerX\uninstall-lingerx.cmd`
+	vals := windowsUninstallRegistryValues(
+		`C:\Users\Alice & Bob\AppData\Local\Programs\LingerX`,
+		`C:\Users\Alice & Bob\AppData\Local\Programs\LingerX\LingerX.exe`,
+		uninstallCmd,
+		"0.6.1",
+	)
+	wantCmd := `cmd.exe /c "` + uninstallCmd + `"`
+	if vals["UninstallString"] != wantCmd {
+		t.Fatalf("UninstallString = %q, want %q", vals["UninstallString"], wantCmd)
+	}
+	if vals["QuietUninstallString"] != wantCmd {
+		t.Fatalf("QuietUninstallString = %q, want %q", vals["QuietUninstallString"], wantCmd)
+	}
+}
+
+func TestWindowsUserPathHelpersIdempotentNonTruncatingAndSafeRemoval(t *testing.T) {
+	binDir := `C:\Users\alice\AppData\Local\Programs\LingerX\bin`
+	// Preserve %VAR% unexpanded entries and values exceeding 1024 chars without truncation.
+	longPrefix := `%USERPROFILE%\.cargo\bin;` + strings.Repeat(`C:\Tools\VeryLongDirectorySegment\`, 40) + `bin`
+	if len(longPrefix) <= 1024 {
+		t.Fatalf("expected longPrefix > 1024 chars, got %d", len(longPrefix))
+	}
+
+	added, changed := addWindowsUserPathEntry(longPrefix, binDir)
+	if !changed {
+		t.Fatal("expected addWindowsUserPathEntry to report changed=true")
+	}
+	if !strings.HasPrefix(added, longPrefix+";") || !strings.HasSuffix(added, binDir) {
+		t.Fatalf("unexpected added PATH length=%d", len(added))
+	}
+
+	// Idempotent across case and trailing backslash differences.
+	if again, changedAgain := addWindowsUserPathEntry(added, strings.ToLower(binDir)+`\`); changedAgain || again != added {
+		t.Fatalf("expected idempotent PATH add, got changed=%v", changedAgain)
+	}
+
+	// Removal drops matching entry (case & trailing slash insensitive) while keeping everything else intact.
+	removed, removedChanged := removeWindowsUserPathEntry(added, strings.ToUpper(binDir)+`\`)
+	if !removedChanged {
+		t.Fatal("expected removeWindowsUserPathEntry to report changed=true")
+	}
+	if removed != longPrefix {
+		t.Fatalf("removed PATH mismatch:\ngot:  %q\nwant: %q", removed, longPrefix)
+	}
+	if again, changedAgain := removeWindowsUserPathEntry(removed, binDir); changedAgain || again != removed {
+		t.Fatalf("expected second removal to be no-op, got changed=%v", changedAgain)
 	}
 }

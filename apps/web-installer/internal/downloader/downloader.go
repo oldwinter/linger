@@ -124,17 +124,22 @@ func (c *Client) buildHTTPClient() *http.Client {
 			if c.AllowLoopback && manifest.IsLoopbackHost(host) {
 				return dialer.DialContext(ctx, network, address)
 			}
-			// Guard against DNS rebinding into loopback, private, or cloud metadata ranges.
+			// Guard against DNS rebinding into loopback, private, tunneled/translated
+			// IPv6, or cloud metadata ranges: fail closed if ANY resolved IP is restricted.
 			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 			if err != nil {
 				return nil, err
 			}
+			if !c.AllowLoopback {
+				for _, ip := range ips {
+					if manifest.IsRestrictedAddr(ip) {
+						return nil, fmt.Errorf("refusing connection to restricted IP %s for host %s", ip.String(), host)
+					}
+				}
+			}
 			var lastErr error
 			for _, ip := range ips {
-				if !c.AllowLoopback && manifest.IsRestrictedAddr(ip) {
-					return nil, fmt.Errorf("refusing connection to restricted IP %s for host %s", ip.String(), host)
-				}
-				targetAddr := net.JoinHostPort(ip.String(), port)
+				targetAddr := net.JoinHostPort(ip.Unmap().String(), port)
 				conn, dialErr := dialer.DialContext(ctx, network, targetAddr)
 				if dialErr == nil {
 					return conn, nil

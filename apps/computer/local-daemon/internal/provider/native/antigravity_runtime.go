@@ -1218,6 +1218,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				defaultModel = acpConfigValue(freshSession.ConfigOptions, "model")
 				defaultEffort = acpConfigValue(freshSession.ConfigOptions, "thought_level")
 				offeredModels, offeredPairs, offeredEfforts = antigravitySessionOfferedOptions(freshSession)
+				offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
+					sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
+				)
 				appliedModel = defaultModel
 				appliedEffort = defaultEffort
 				explicitModelSet = false

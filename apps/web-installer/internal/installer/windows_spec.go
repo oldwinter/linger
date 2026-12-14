@@ -10,6 +10,7 @@ import (
 const (
 	winUninstallSubkey   = `Software\Microsoft\Windows\CurrentVersion\Uninstall\LingerX`
 	winRunSubkey         = `Software\Microsoft\Windows\CurrentVersion\Run`
+	winEnvironmentSubkey = `Environment`
 	winAppID             = `dev.oldwinter.lingerx.desktop`
 	winProtocolClassRoot = `Software\Classes`
 	winCreateNoWindow    = 0x08000000
@@ -24,7 +25,100 @@ const (
 		`$s.WorkingDirectory = $env:LINGERX_SHORTCUT_WORKDIR; ` +
 		`$s.IconLocation = $env:LINGERX_SHORTCUT_TARGET; ` +
 		`$s.Save()`
+
+	// Removes $env:LINGERX_BIN_DIR from HKCU\Environment\Path without expanding
+	// %VAR% tokens or truncating PATH values longer than 1024 characters. Uses
+	// single quotes only and avoids '%' so it embeds safely inside cmd.exe.
+	windowsRemoveUserPathScript = `$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); ` +
+		`if ($k) { ` +
+		`$raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); ` +
+		`$target = $env:LINGERX_BIN_DIR.Trim().TrimEnd('\','/').ToLowerInvariant(); ` +
+		`$kept = @($raw.Split(';') | Where-Object { $_ -ne '' -and $_.Trim().TrimEnd('\','/').ToLowerInvariant() -ne $target }); ` +
+		`$next = $kept -join ';'; ` +
+		`if ($next -ne $raw) { $k.SetValue('Path', $next, [Microsoft.Win32.RegistryValueKind]::ExpandString) }; ` +
+		`$k.Close() ` +
+		`}`
 )
+
+func windowsUninstallCommand(uninstallCmd string) string {
+	return fmt.Sprintf(`cmd.exe /c "%s"`, uninstallCmd)
+}
+
+func windowsUninstallRegistryValues(installDir, exePath, uninstallCmd, version string) map[string]string {
+	cmd := windowsUninstallCommand(uninstallCmd)
+	return map[string]string{
+		"DisplayName":          "LingerX",
+		"DisplayVersion":       version,
+		"Publisher":            "LingerX",
+		"InstallLocation":      installDir,
+		"DisplayIcon":          exePath,
+		"UninstallString":      cmd,
+		"QuietUninstallString": cmd,
+	}
+}
+
+func normalizeWindowsPathEntry(entry string) string {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimRight(trimmed, `\/`)
+	if len(trimmed) == 2 && trimmed[1] == ':' {
+		trimmed += `\`
+	}
+	return strings.ToLower(trimmed)
+}
+
+// addWindowsUserPathEntry idempotently appends binDir to a semicolon-delimited
+// Windows user PATH value without truncating long PATHs or expanding %VAR% tokens.
+func addWindowsUserPathEntry(currentPath, binDir string) (string, bool) {
+	cleanBin := strings.TrimSpace(binDir)
+	want := normalizeWindowsPathEntry(cleanBin)
+	if want == "" {
+		return currentPath, false
+	}
+	rawParts := strings.Split(currentPath, ";")
+	kept := make([]string, 0, len(rawParts)+1)
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if normalizeWindowsPathEntry(trimmed) == want {
+			return currentPath, false
+		}
+		kept = append(kept, trimmed)
+	}
+	kept = append(kept, cleanBin)
+	return strings.Join(kept, ";"), true
+}
+
+// removeWindowsUserPathEntry removes binDir (case- and trailing-separator-insensitively)
+// from a semicolon-delimited Windows user PATH value while preserving all other entries.
+func removeWindowsUserPathEntry(currentPath, binDir string) (string, bool) {
+	want := normalizeWindowsPathEntry(binDir)
+	if want == "" || strings.TrimSpace(currentPath) == "" {
+		return currentPath, false
+	}
+	rawParts := strings.Split(currentPath, ";")
+	kept := make([]string, 0, len(rawParts))
+	changed := false
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if normalizeWindowsPathEntry(trimmed) == want {
+			changed = true
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	if !changed {
+		return currentPath, false
+	}
+	return strings.Join(kept, ";"), true
+}
 
 type windowsURLProtocolSpec struct {
 	Scheme            string
@@ -125,10 +219,12 @@ func buildWindowsUninstallScript() string {
 		`reg delete "HKCU\` + winProtocolClassRoot + `\lingerx" /f >nul 2>&1`,
 		`reg delete "HKCU\` + winProtocolClassRoot + `\linger" /f >nul 2>&1`,
 		`reg delete "HKCU\` + winRunSubkey + `" /v "` + winAppID + `" /f >nul 2>&1`,
+		`set "LINGERX_BIN_DIR=%INSTALL_DIR%\bin"`,
+		`powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "` + windowsRemoveUserPathScript + `" >nul 2>&1`,
 		`del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\LingerX.lnk" >nul 2>&1`,
 		`set "LINGERX_UNINSTALL_DIR=%INSTALL_DIR%"`,
 		`cd /d "%TEMP%" >nul 2>&1`,
-		`start "" /b cmd /d /s /c "for /L %%i in (1,1,10) do (timeout /t 1 /nobreak >nul & rmdir /s /q "%%LINGERX_UNINSTALL_DIR%%" 2>nul & if not exist "%%LINGERX_UNINSTALL_DIR%%" exit /b 0)"`,
+		`start "" /b cmd /d /s /c "for /L %%i in (1,1,10) do (ping -n 2 127.0.0.1 >nul 2>&1 & rmdir /s /q "%%LINGERX_UNINSTALL_DIR%%" 2>nul & if not exist "%%LINGERX_UNINSTALL_DIR%%" exit /b 0)"`,
 	}
 	return strings.Join(lines, "\r\n") + "\r\n"
 }

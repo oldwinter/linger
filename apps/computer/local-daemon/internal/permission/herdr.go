@@ -88,15 +88,35 @@ func HerdrDelegations(command string) (delegations []Delegation, unread bool) {
 	if !ok {
 		return nil, herdrWord.MatchString(command) && herdrDelegatingWord.MatchString(command)
 	}
+	return herdrDelegationsFromSteps(steps), false
+}
+
+// HerdrPowerShellDelegations returns the text each herdr step of a PowerShell
+// command hands to a pane, falling back to unread=true when the command uses
+// PowerShell syntax parsePowerShellSteps does not interpret.
+func HerdrPowerShellDelegations(command string) (delegations []Delegation, unread bool) {
+	steps, ok := parsePowerShellSteps(command)
+	if !ok {
+		return nil, herdrWord.MatchString(command) && herdrDelegatingWord.MatchString(command)
+	}
+	return herdrDelegationsFromSteps(steps), false
+}
+
+func herdrDelegationsFromSteps(steps []shellStep) []Delegation {
+	var delegations []Delegation
 	for _, step := range steps {
-		if step.words[0] != "herdr" {
+		if len(step.words) == 0 || !isHerdrBinary(step.words[0]) {
 			continue
 		}
 		if delegation, ok := herdrDelegation(step.words[1:]); ok {
 			delegations = append(delegations, delegation)
 		}
 	}
-	return delegations, false
+	return delegations
+}
+
+func isHerdrBinary(word string) bool {
+	return baseCommandName(word) == "herdr"
 }
 
 // herdrGlobalOptions take a value and may precede the command group.

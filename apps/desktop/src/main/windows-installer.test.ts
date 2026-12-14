@@ -515,3 +515,28 @@ it("keeps English and SimpChinese NSIS LangStrings and placeholders in 1-to-1 pa
     );
   }
 });
+
+it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ with WM_SETTINGCHANGE (#1223)", () => {
+  const installSection = block('Section "LingerX"', "SectionEnd");
+  order(
+    installSection,
+    'FileOpen $0 "$INSTDIR\\bin\\linger.cmd" w',
+    'FileOpen $0 "$INSTDIR\\bin\\lingerx.cmd" w',
+    'SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\\bin")',
+    "DoNotExpandEnvironmentNames",
+    "ExpandString",
+    'SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)',
+    'SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment"',
+  );
+
+  const uninstallSection = block('Section "Uninstall"', "SectionEnd");
+  order(
+    uninstallSection,
+    'DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"',
+    'SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\\bin")',
+    "DoNotExpandEnvironmentNames",
+    "ExpandString",
+    'SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)',
+    'SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment"',
+  );
+});

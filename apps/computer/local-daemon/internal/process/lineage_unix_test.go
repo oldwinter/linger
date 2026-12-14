@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -282,5 +283,238 @@ func TestReapDaemonLineageOnlyTargetsSpecifiedInstance(t *testing.T) {
 	}
 	if !pidIsAlive(otherB.Process.Pid) {
 		t.Fatal("ReapDaemonLineage killed instance B child")
+	}
+}
+
+func TestSnapshotLineageProcessesPopulatesCWDForSystemBinary(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "cwd-probe-target")
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	wantCWD, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		wantCWD = filepath.Clean(workDir)
+	}
+
+	cmd := exec.Command("/bin/sleep", "30")
+	cmd.Dir = workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start /bin/sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
+	})
+
+	var found *lineageProcessInfo
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snapshot, err := snapshotLineageProcesses()
+		if err != nil {
+			t.Fatalf("snapshotLineageProcesses: %v", err)
+		}
+		for i := range snapshot {
+			if snapshot[i].PID == cmd.Process.Pid {
+				found = &snapshot[i]
+				break
+			}
+		}
+		if found != nil && found.CWD != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if found == nil {
+		t.Fatalf("did not observe /bin/sleep pid=%d in snapshot", cmd.Process.Pid)
+	}
+	gotCWD := filepath.Clean(found.CWD)
+	if resolved, err := filepath.EvalSymlinks(gotCWD); err == nil && resolved != "" {
+		gotCWD = filepath.Clean(resolved)
+	}
+	if gotCWD != filepath.Clean(wantCWD) {
+		t.Fatalf("snapshot info.CWD = %q (resolved %q), want %q", found.CWD, gotCWD, wantCWD)
+	}
+}
+
+func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.T) {
+	regDir := t.TempDir()
+	SetLineageRegistryDir(regDir)
+	t.Cleanup(func() {
+		SetLineageRegistryDir("")
+	})
+
+	opID := fmt.Sprintf("op-sip-reap-%d", time.Now().UnixNano())
+
+	// 1. Tracked /bin/sh + /bin/sleep started via process.Start (and Setsid-escaped /bin/sleep).
+	shCmd := exec.Command("/bin/sh", "-c", "sleep 30")
+	shCmd.Env = append(os.Environ(),
+		EnvManaged+"=1",
+		EnvDaemonInstance+"="+CurrentDaemonInstanceID(),
+		EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
+		EnvOperationID+"="+opID,
+	)
+	if err := Start(shCmd); err != nil {
+		t.Fatalf("Start(/bin/sh): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = Signal(shCmd, syscall.SIGKILL)
+		_ = shCmd.Wait()
+		Release(shCmd)
+	})
+
+	// Also start a standalone Setsid /bin/sleep (and /bin/zsh when present)
+	// registered directly via TrackOperationProcess (mirrors SIP envp-stripped
+	// Apple system binaries on macOS).
+	setsidSleep := exec.Command("/bin/sleep", "30")
+	setsidSleep.Env = append(os.Environ(),
+		EnvManaged+"=1",
+		EnvDaemonInstance+"="+CurrentDaemonInstanceID(),
+		EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
+		EnvOperationID+"="+opID,
+	)
+	setsidSleep.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := setsidSleep.Start(); err != nil {
+		t.Fatalf("start setsid /bin/sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(setsidSleep.Process.Pid, syscall.SIGKILL)
+		_ = setsidSleep.Wait()
+	})
+	TrackOperationProcess(opID, setsidSleep.Process.Pid)
+
+	var zshCmd *exec.Cmd
+	if _, err := os.Stat("/bin/zsh"); err == nil {
+		zshCmd = exec.Command("/bin/zsh", "-c", "sleep 30")
+		zshCmd.Env = append(os.Environ(),
+			EnvManaged+"=1",
+			EnvDaemonInstance+"="+CurrentDaemonInstanceID(),
+			EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
+			EnvOperationID+"="+opID,
+		)
+		zshCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := zshCmd.Start(); err != nil {
+			t.Fatalf("start setsid /bin/zsh: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = syscall.Kill(zshCmd.Process.Pid, syscall.SIGKILL)
+			_ = zshCmd.Wait()
+		})
+		TrackOperationProcess(opID, zshCmd.Process.Pid)
+	}
+
+	// 2. Untagged Setsid /bin/sleep anchored in an isolated workitem_*/wt directory
+	// (no envp visibility under macOS SIP, recovered via PROC_PIDVNODEPATHINFO CWD).
+	worktreeDir := filepath.Join(t.TempDir(), "task-workspaces", "tenant1", "agent1", "workitem_1302", "wt")
+	if err := os.MkdirAll(worktreeDir, 0o750); err != nil {
+		t.Fatalf("mkdir worktreeDir: %v", err)
+	}
+	wtSleep := exec.Command("/bin/sleep", "30")
+	wtSleep.Dir = worktreeDir
+	wtSleep.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := wtSleep.Start(); err != nil {
+		t.Fatalf("start worktree /bin/sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(wtSleep.Process.Pid, syscall.SIGKILL)
+		_ = wtSleep.Wait()
+	})
+
+	time.Sleep(60 * time.Millisecond)
+
+	// Snapshot descendants before signaling root, then reap operation lineage.
+	// Signal(shCmd, SIGTERM) may terminate shCmd before ReapOperationLineage
+	// scans the process table, whereas the Setsid-isolated processes
+	// (setsidSleep, wtSleep, and zshCmd when /bin/zsh exists) are immune to
+	// shCmd's PGID signal and must be matched and reaped by ReapOperationLineage.
+	wantMinMatched := 2
+	if zshCmd != nil {
+		wantMinMatched++
+	}
+	_ = Signal(shCmd, syscall.SIGTERM)
+	report := ReapOperationLineage(opID, worktreeDir)
+	if report.Matched < wantMinMatched || report.Remaining != 0 {
+		t.Fatalf("ReapOperationLineage(%q, worktree) = %+v, want Matched>=%d and Remaining==0", opID, report, wantMinMatched)
+	}
+	_ = shCmd.Wait()
+	_ = setsidSleep.Wait()
+	_ = wtSleep.Wait()
+	if zshCmd != nil {
+		_ = zshCmd.Wait()
+		if pidIsAlive(zshCmd.Process.Pid) {
+			t.Fatalf("expected zshCmd (pid=%d) to be reaped", zshCmd.Process.Pid)
+		}
+	}
+	Release(shCmd)
+
+	for name, pid := range map[string]int{
+		"shCmd":       shCmd.Process.Pid,
+		"setsidSleep": setsidSleep.Process.Pid,
+		"wtSleep":     wtSleep.Process.Pid,
+	} {
+		if pidIsAlive(pid) {
+			t.Fatalf("expected %s (pid=%d) to be reaped", name, pid)
+		}
+	}
+
+	// 3. Simulate daemon crash & restart: persisted registry reaps dead-daemon /bin/sleep
+	// while preserving live foreign daemon's tracked /bin/sleep.
+	deadCmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := deadCmd.Run(); err != nil {
+		t.Fatalf("dead dummy cmd: %v", err)
+	}
+	deadPID := deadCmd.Process.Pid
+
+	liveForeignDaemon := startHelperSleeper(t)
+
+	staleSleep := exec.Command("/bin/sleep", "30")
+	staleSleep.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := staleSleep.Start(); err != nil {
+		t.Fatalf("start stale /bin/sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(staleSleep.Process.Pid, syscall.SIGKILL)
+		_ = staleSleep.Wait()
+	})
+
+	liveForeignSleep := exec.Command("/bin/sleep", "30")
+	liveForeignSleep.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := liveForeignSleep.Start(); err != nil {
+		t.Fatalf("start live foreign /bin/sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(liveForeignSleep.Process.Pid, syscall.SIGKILL)
+		_ = liveForeignSleep.Wait()
+	})
+
+	trackLineageProcessPlatform(staleSleep.Process.Pid, LineageTags{
+		DaemonInstance: "daemon-crashed-1302",
+		DaemonPID:      deadPID,
+		OperationID:    "op-crashed-1302",
+	})
+	trackLineageProcessPlatform(liveForeignSleep.Process.Pid, LineageTags{
+		DaemonInstance: "daemon-live-foreign-1302",
+		DaemonPID:      liveForeignDaemon.Process.Pid,
+		OperationID:    "op-live-foreign-1302",
+	})
+
+	// Clear in-memory registry cache to force reload from persisted JSON on disk.
+	lineageRegistry.mu.Lock()
+	lineageRegistry.entries = make(map[string]lineageRegistryEntry)
+	lineageRegistry.loadedDir = ""
+	lineageRegistry.mu.Unlock()
+
+	staleReport := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), "")
+	if staleReport.Matched < 1 || staleReport.Remaining != 0 {
+		t.Fatalf("ReapStaleOrphans with persisted registry = %+v, want Matched>=1 Remaining==0", staleReport)
+	}
+	_ = staleSleep.Wait()
+	if pidIsAlive(staleSleep.Process.Pid) {
+		t.Fatal("expected persisted dead-daemon /bin/sleep to be reaped after reload")
+	}
+	if !pidIsAlive(liveForeignSleep.Process.Pid) {
+		t.Fatal("ReapStaleOrphans killed live foreign daemon's tracked /bin/sleep")
 	}
 }

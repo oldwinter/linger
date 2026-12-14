@@ -152,16 +152,21 @@ func (p lineageProcessInfo) envValue(key string) string {
 }
 
 func (p lineageProcessInfo) isDaemonBinary() bool {
-	if isDaemonExecutableName(p.Name) || isDaemonExecutableName(p.ExecPath) {
+	if isFullDaemonExecutableName(p.ExecPath) {
 		return true
 	}
-	if len(p.Args) > 0 && isDaemonExecutableName(p.Args[0]) {
+	if len(p.Args) > 0 && isFullDaemonExecutableName(p.Args[0]) {
 		return true
 	}
-	return false
+	// Only fall back to kernel-truncated comm names when ExecPath is unavailable,
+	// preventing an unrelated binary from spoofing a daemon name via comm.
+	if p.ExecPath != "" {
+		return false
+	}
+	return isDaemonExecutableName(p.Name)
 }
 
-func isDaemonExecutableName(value string) bool {
+func isFullDaemonExecutableName(value string) bool {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return false
@@ -171,16 +176,106 @@ func isDaemonExecutableName(value string) bool {
 	return base == "linger-computer-daemon" || strings.HasPrefix(base, "linger-computer-daemon-")
 }
 
+func isDaemonExecutableName(value string) bool {
+	if isFullDaemonExecutableName(value) {
+		return true
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	base = strings.TrimSuffix(base, ".exe")
+	// Kernel comm fields truncate executable names to 16 chars on macOS
+	// ("linger-computer-") and 15 chars on Linux ("linger-computer").
+	return base == "linger-computer-" || base == "linger-computer"
+}
+
+// SetLineageRegistryDir configures the directory where tracked process lineage
+// identities (PID + StartToken + owner daemon/operation) are persisted so
+// restart orphan cleanup survives macOS SIP envp stripping on Apple binaries.
+func SetLineageRegistryDir(dir string) {
+	setLineageRegistryDirPlatform(strings.TrimSpace(dir))
+}
+
+// TrackOperationProcess records a live process's PID and kernel start token
+// under opID so ReapOperationLineage and ReapStaleOrphans can still verify and
+// reap it and its descendants when macOS SIP strips envp from system binaries.
+func TrackOperationProcess(opID string, pid int) {
+	opID = strings.TrimSpace(opID)
+	if opID == "" || pid <= 1 {
+		return
+	}
+	trackLineageProcessPlatform(pid, LineageTags{
+		DaemonInstance: CurrentDaemonInstanceID(),
+		DaemonPID:      os.Getpid(),
+		OperationID:    opID,
+	})
+}
+
+// SnapshotOperationLineage scans the live process table for opID (matching
+// env-tagged and already-tracked processes), expands their PPID descendants,
+// and records each descendant's verified PID+StartToken in the lineage registry
+// before parent processes exit and reparent SIP-stripped children to PID 1.
+func SnapshotOperationLineage(opID string) {
+	opID = strings.TrimSpace(opID)
+	if opID == "" {
+		return
+	}
+	snapshotOperationLineagePlatform(opID)
+}
+
+func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
+	var tags LineageTags
+	managed := false
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch strings.ToUpper(strings.TrimSpace(k)) {
+		case EnvManaged:
+			if v == "1" {
+				managed = true
+			}
+		case EnvDaemonInstance:
+			tags.DaemonInstance = v
+		case EnvDaemonPID:
+			if parsed, err := strconv.Atoi(v); err == nil && parsed > 1 {
+				tags.DaemonPID = parsed
+			}
+		case EnvOperationID:
+			tags.OperationID = v
+		case EnvAgentID:
+			tags.AgentID = v
+		case EnvWorkitemID:
+			tags.WorkitemID = v
+		}
+	}
+	if !managed {
+		return LineageTags{}, false
+	}
+	if tags.DaemonInstance == "" {
+		tags.DaemonInstance = CurrentDaemonInstanceID()
+	}
+	if tags.DaemonPID <= 1 {
+		tags.DaemonPID = os.Getpid()
+	}
+	return tags, true
+}
+
 // ReapOperationLineage terminates any surviving same-UID processes tagged with
 // LINGERX_MANAGED=1 and LINGERX_OP_ID=opID (including processes that escaped
-// into a separate PGID or session via setsid/setpgid), plus their descendants.
+// into a separate PGID or session via setsid/setpgid), tracked PID/StartToken
+// entries for opID, processes anchored in an isolated workitem worktreePath,
+// and their descendants.
 func ReapOperationLineage(opID, worktreePath string) ReapReport {
 	opID = strings.TrimSpace(opID)
 	if opID == "" {
 		return ReapReport{}
 	}
-	_ = worktreePath
-	return reapOperationLineagePlatform(opID)
+	return reapOperationLineagePlatform(opID, strings.TrimSpace(worktreePath))
 }
 
 // ReapDaemonLineage terminates any surviving same-UID processes tagged with
@@ -273,6 +368,64 @@ func processTargetsManagedWorktree(p lineageProcessInfo, taskWorkspacesRoot stri
 			return true
 		}
 		if _, rhs, ok := strings.Cut(arg, "="); ok && isManagedWorktreePath(rhs, taskWorkspacesRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIsolatedWorkitemWorktreePath(worktreePath string) bool {
+	trimmed := strings.TrimSpace(worktreePath)
+	if trimmed == "" {
+		return false
+	}
+	return hasWorkitemWtSegment(filepath.Clean(trimmed))
+}
+
+func pathWithinDirectory(candidate, dir string) bool {
+	candidate = strings.TrimSpace(candidate)
+	dir = strings.TrimSpace(dir)
+	if candidate == "" || dir == "" {
+		return false
+	}
+	roots := uniqueCleanRoots(dir)
+	cleanCandidate := filepath.Clean(candidate)
+	candidates := []string{cleanCandidate}
+	if resolved, err := filepath.EvalSymlinks(cleanCandidate); err == nil && resolved != "" && resolved != cleanCandidate {
+		candidates = append(candidates, filepath.Clean(resolved))
+	}
+	for _, r := range roots {
+		for _, c := range candidates {
+			rel, err := filepath.Rel(r, c)
+			if err != nil {
+				continue
+			}
+			if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func processTargetsExactWorktree(p lineageProcessInfo, worktreePath string) bool {
+	if !isIsolatedWorkitemWorktreePath(worktreePath) {
+		return false
+	}
+	if pathWithinDirectory(p.CWD, worktreePath) {
+		return true
+	}
+	if pathWithinDirectory(p.envValue("PWD"), worktreePath) {
+		return true
+	}
+	if pathWithinDirectory(p.ExecPath, worktreePath) {
+		return true
+	}
+	for _, arg := range p.Args {
+		if pathWithinDirectory(arg, worktreePath) {
+			return true
+		}
+		if _, rhs, ok := strings.Cut(arg, "="); ok && pathWithinDirectory(rhs, worktreePath) {
 			return true
 		}
 	}

@@ -93,3 +93,49 @@ func TestIsManagedWorktreePath(t *testing.T) {
 		t.Fatalf("expected path without wt %q not to match root %q", missingWt, root)
 	}
 }
+
+func TestIsDaemonBinaryHandlesTruncatedKernelComm(t *testing.T) {
+	cases := []struct {
+		name string
+		info lineageProcessInfo
+		want bool
+	}{
+		{
+			name: "darwin_16_char_comm_fallback",
+			info: lineageProcessInfo{Name: "linger-computer-"},
+			want: true,
+		},
+		{
+			name: "linux_15_char_comm_fallback",
+			info: lineageProcessInfo{Name: "linger-computer"},
+			want: true,
+		},
+		{
+			name: "full_exec_path_with_truncated_comm",
+			info: lineageProcessInfo{ExecPath: "/usr/local/bin/linger-computer-daemon", Name: "linger-computer-"},
+			want: true,
+		},
+		{
+			name: "versioned_daemon_binary",
+			info: lineageProcessInfo{ExecPath: "/opt/linger/linger-computer-daemon-darwin-arm64"},
+			want: true,
+		},
+		{
+			name: "spoofed_comm_rejected_when_exec_path_differs",
+			info: lineageProcessInfo{ExecPath: "/bin/sleep", Name: "linger-computer"},
+			want: false,
+		},
+		{
+			name: "unrelated_binary",
+			info: lineageProcessInfo{ExecPath: "/bin/sh", Name: "sh"},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.info.isDaemonBinary(); got != tc.want {
+				t.Fatalf("%+v.isDaemonBinary() = %v, want %v", tc.info, got, tc.want)
+			}
+		})
+	}
+}

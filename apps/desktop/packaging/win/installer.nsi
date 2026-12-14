@@ -408,6 +408,13 @@ Section "LingerX"
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
   FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
   FileClose $0
+  ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
+  ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\bin")'
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); if ($$k) { $$raw = [string]$$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$bin = $$env:LINGERX_BIN_DIR.Trim(); $$target = $$bin.TrimEnd('\','/').ToLowerInvariant(); $$parts = @($$raw.Split(';') | Where-Object { $$_ -ne '' }); $$exists = $$false; foreach ($$p in $$parts) { if ($$p.Trim().TrimEnd('\','/').ToLowerInvariant() -eq $$target) { $$exists = $$true; break } }; if (-not $$exists -and $$bin -ne '') { $$next = (@($$parts + $$bin)) -join ';'; $$k.SetValue('Path', $$next, [Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close() }"`
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)'
+  System::Call 'User32::SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment", i 0x0002, i 5000, *p 0)'
 SectionEnd
 
 ; Neither a silent install nor an update shows the finish page to start
@@ -448,4 +455,10 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Classes\linger"
   ; "Open at login", named after the app id (index.ts).
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
+  ; Safely remove $INSTDIR\bin from HKCU\Environment\Path without truncating or expanding %VAR%.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\bin")'
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); if ($$k) { $$raw = [string]$$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$target = $$env:LINGERX_BIN_DIR.Trim().TrimEnd('\','/').ToLowerInvariant(); $$kept = @($$raw.Split(';') | Where-Object { $$_ -ne '' -and $$_.Trim().TrimEnd('\','/').ToLowerInvariant() -ne $$target }); $$next = $$kept -join ';'; if ($$next -ne $$raw) { $$k.SetValue('Path', $$next, [Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close() }"`
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)'
+  System::Call 'User32::SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment", i 0x0002, i 5000, *p 0)'
 SectionEnd

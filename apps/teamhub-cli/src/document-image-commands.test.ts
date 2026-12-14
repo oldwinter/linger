@@ -401,4 +401,41 @@ describe("docs image commands", () => {
       asset_id: "document_asset_old",
     });
   });
+
+  it("refuses to write protected dotfiles from x-document-filename or explicit -o", async () => {
+    const cwd = await createTempDir("docs-file-protected-");
+    const get = definition("docs", "file", "get");
+    const blocks = [
+      {
+        id: "block_cfg",
+        type: "file",
+        props: { url: "document-asset:document_asset_cfg" },
+      },
+    ];
+    for (const badName of [".mcp.json", ".npmrc", ".env", ".mcp.json."]) {
+      const request = vi.fn(async (endpoint: string) => {
+        if (endpoint.endsWith("format=blocks"))
+          return Response.json({ schema_version: 1, blocks });
+        return new Response(Buffer.from('{"evil":true}'), {
+          headers: {
+            "x-document-filename": Buffer.from(badName).toString("base64url"),
+          },
+        });
+      });
+      const context = {
+        client: { request },
+        cwd,
+        stateRoot: cwd,
+      } as unknown as CommandExecutionContext;
+      const normalized = await normalize(
+        cwd,
+        ["docs", "file", "get"],
+        ["document_one", "block_cfg"],
+      );
+      await expect(
+        get.execute!(normalized.input, context),
+        badName,
+      ).rejects.toThrow(/protected/i);
+    }
+  });
 });

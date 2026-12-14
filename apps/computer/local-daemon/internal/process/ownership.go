@@ -16,9 +16,12 @@ import (
 )
 
 type ownership struct {
-	mu       sync.Mutex
-	resource platformResource
-	started  bool
+	mu             sync.Mutex
+	resource       platformResource
+	started        bool
+	lineageTracked bool
+	lineageRootPID int
+	lineageTags    LineageTags
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -52,11 +55,25 @@ func start(cmd *exec.Cmd, options runOptions) error {
 	if err == nil {
 		err = cmd.Start()
 	}
+	var trackedPID int
+	var trackedTags LineageTags
 	if err == nil {
 		err = lease.resource.attach(cmd)
 		lease.started = err == nil
+		if err == nil && cmd.Process != nil {
+			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
+				lease.lineageTracked = true
+				lease.lineageRootPID = cmd.Process.Pid
+				lease.lineageTags = tags
+				trackedPID = cmd.Process.Pid
+				trackedTags = tags
+			}
+		}
 	}
 	lease.mu.Unlock()
+	if trackedPID > 1 {
+		trackLineageProcessPlatform(trackedPID, trackedTags)
+	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
 		if cmd.Process != nil {
@@ -75,6 +92,18 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 		return os.ErrProcessDone
 	}
 	lease := v.(*ownership)
+	lease.mu.Lock()
+	if !lease.started {
+		lease.mu.Unlock()
+		return os.ErrProcessDone
+	}
+	tracked := lease.lineageTracked
+	rootPID := lease.lineageRootPID
+	tags := lease.lineageTags
+	lease.mu.Unlock()
+	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
+		snapshotLineageDescendantsPlatform(rootPID, tags)
+	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	if !lease.started {

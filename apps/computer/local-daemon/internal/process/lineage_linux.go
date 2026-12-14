@@ -119,17 +119,25 @@ func parseLinuxEnviron(raw []byte) map[string]string {
 	return env
 }
 
+func lookupProcessStartToken(pid int) (string, bool) {
+	if pid <= 1 {
+		return "", false
+	}
+	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return "", false
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "Z" || state == "X" {
+		return "", false
+	}
+	return startToken, true
+}
+
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
 	}
-	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return false
-	}
-	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
-	if !ok || state == "Z" || state == "X" {
-		return false
-	}
-	return startToken == expectedStartToken
+	startToken, ok := lookupProcessStartToken(pid)
+	return ok && startToken == expectedStartToken
 }

@@ -208,6 +208,11 @@ export function validateWorkspaceGrantPath(
       "Refusing to grant Windows device namespace path as a workspace",
     );
   }
+  if (platform === "win32" && isDisallowedWindowsWorkspaceRoot(resolvedPath)) {
+    throw new Error(
+      "Refusing to grant disallowed Windows root directory as a workspace",
+    );
+  }
   if (!isAbsolutePlatformPath(resolvedPath, platform)) {
     throw new Error("Workspace path is invalid");
   }
@@ -227,9 +232,12 @@ export function validateWorkspaceGrantPath(
 
   if (
     normalizedHome &&
-    sameWorkspaceGrantPath(normalized, normalizedHome, platform)
+    (sameWorkspaceGrantPath(normalized, normalizedHome, platform) ||
+      isWithinWorkspaceGrant(normalized, normalizedHome, platform))
   ) {
-    throw new Error("Refusing to grant the home directory root as a workspace");
+    throw new Error(
+      "Refusing to grant the home directory root or an ancestor of it as a workspace",
+    );
   }
 
   const blockedSubtrees: string[] = [];
@@ -328,6 +336,11 @@ export function validateWorkspaceGrantPath(
       if (insideSandboxedTempDir) continue;
       throw new Error(
         "Refusing to grant sensitive system or credential directory as a workspace",
+      );
+    }
+    if (isWithinWorkspaceGrant(normalized, canonicalBlocked, platform)) {
+      throw new Error(
+        "Refusing to grant an ancestor directory enclosing a sensitive system or credential path as a workspace",
       );
     }
   }

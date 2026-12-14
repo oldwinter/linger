@@ -16,20 +16,30 @@ import (
 
 const (
 	hkeyCurrentUser = uintptr(0x80000001)
+	keyRead         = uintptr(0x20019)
 	keyWrite        = uintptr(0x20006)
+	keyReadWrite    = keyRead | keyWrite
 	regSZ           = uintptr(1)
+	regExpandSZ     = uintptr(2)
 	regDWORD        = uintptr(4)
+	errFileNotFound = uintptr(2)
+	hwndBroadcast   = uintptr(0xffff)
+	wmSettingChange = uintptr(0x001A)
+	smtoAbortIfHung = uintptr(0x0002)
 )
 
 var (
-	advapi32           = syscall.NewLazyDLL("advapi32.dll")
-	procRegCreateKey   = advapi32.NewProc("RegCreateKeyExW")
-	procRegOpenKeyEx   = advapi32.NewProc("RegOpenKeyExW")
-	procRegSetValue    = advapi32.NewProc("RegSetValueExW")
-	procRegDeleteKey   = advapi32.NewProc("RegDeleteKeyW")
-	procRegDeleteTree  = advapi32.NewProc("RegDeleteTreeW")
-	procRegDeleteValue = advapi32.NewProc("RegDeleteValueW")
-	procRegCloseKey    = advapi32.NewProc("RegCloseKey")
+	advapi32               = syscall.NewLazyDLL("advapi32.dll")
+	procRegCreateKey       = advapi32.NewProc("RegCreateKeyExW")
+	procRegOpenKeyEx       = advapi32.NewProc("RegOpenKeyExW")
+	procRegQueryValueEx    = advapi32.NewProc("RegQueryValueExW")
+	procRegSetValue        = advapi32.NewProc("RegSetValueExW")
+	procRegDeleteKey       = advapi32.NewProc("RegDeleteKeyW")
+	procRegDeleteTree      = advapi32.NewProc("RegDeleteTreeW")
+	procRegDeleteValue     = advapi32.NewProc("RegDeleteValueW")
+	procRegCloseKey        = advapi32.NewProc("RegCloseKey")
+	user32                 = syscall.NewLazyDLL("user32.dll")
+	procSendMessageTimeout = user32.NewProc("SendMessageTimeoutW")
 )
 
 // DefaultInstallDir returns %LOCALAPPDATA%\Programs\LingerX (per-user, no UAC).
@@ -61,6 +71,12 @@ func ApplyPlatformIntegration(installDir, version string) ([]string, error) {
 		notes = append(notes, "CLI wrappers skipped: "+err.Error())
 	} else if len(wrappers) > 0 {
 		notes = append(notes, fmt.Sprintf("Installed CLI wrappers (%s)", strings.Join(wrappers, ", ")))
+		binDir := filepath.Join(installDir, "bin")
+		if added, pathErr := ensureWindowsUserPath(binDir); pathErr != nil {
+			notes = append(notes, "User PATH registration skipped: "+pathErr.Error())
+		} else if added {
+			notes = append(notes, fmt.Sprintf(`Added %s to user PATH (HKCU\%s\Path)`, binDir, winEnvironmentSubkey))
+		}
 	}
 
 	if err := registerHKCUUninstall(installDir, exePath, uninstallHelper, version); err != nil {
@@ -118,15 +134,7 @@ func registerHKCUUninstall(installDir, exePath, uninstallCmd, version string) er
 	}
 	defer func() { _, _, _ = procRegCloseKey.Call(handle) }()
 
-	stringsToSet := map[string]string{
-		"DisplayName":     "LingerX",
-		"DisplayVersion":  version,
-		"Publisher":       "LingerX",
-		"InstallLocation": installDir,
-		"DisplayIcon":     exePath,
-		"UninstallString": fmt.Sprintf(`"%s"`, uninstallCmd),
-	}
-	for name, val := range stringsToSet {
+	for name, val := range windowsUninstallRegistryValues(installDir, exePath, uninstallCmd, version) {
 		if err := regSetSZ(handle, name, val); err != nil {
 			return err
 		}
@@ -211,6 +219,14 @@ func regDeleteValue(subkey, valueName string) {
 }
 
 func regSetSZ(handle uintptr, name, value string) error {
+	return regSetStringValue(handle, name, value, regSZ)
+}
+
+func regSetExpandSZ(handle uintptr, name, value string) error {
+	return regSetStringValue(handle, name, value, regExpandSZ)
+}
+
+func regSetStringValue(handle uintptr, name, value string, valueType uintptr) error {
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return err
@@ -224,7 +240,7 @@ func regSetSZ(handle uintptr, name, value string) error {
 		handle,
 		uintptr(unsafe.Pointer(namePtr)),
 		0,
-		regSZ,
+		valueType,
 		uintptr(unsafe.Pointer(&utf16Val[0])),
 		uintptr(byteLen),
 	)
@@ -232,6 +248,130 @@ func regSetSZ(handle uintptr, name, value string) error {
 		return fmt.Errorf("RegSetValueExW(%s) failed (%d): %v", name, r1, callErr)
 	}
 	return nil
+}
+
+func regQueryStringValue(handle uintptr, name string) (string, bool, error) {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return "", false, err
+	}
+	var valueType uint32
+	var byteLen uint32
+	r1, _, callErr := procRegQueryValueEx.Call(
+		handle,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valueType)),
+		0,
+		uintptr(unsafe.Pointer(&byteLen)),
+	)
+	if r1 == errFileNotFound {
+		return "", false, nil
+	}
+	if r1 != 0 {
+		return "", false, fmt.Errorf("RegQueryValueExW(%s) size failed (%d): %v", name, r1, callErr)
+	}
+	if byteLen == 0 {
+		return "", true, nil
+	}
+	buf := make([]uint16, (byteLen+1)/2)
+	r1, _, callErr = procRegQueryValueEx.Call(
+		handle,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valueType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&byteLen)),
+	)
+	if r1 != 0 {
+		return "", false, fmt.Errorf("RegQueryValueExW(%s) read failed (%d): %v", name, r1, callErr)
+	}
+	return syscall.UTF16ToString(buf), true, nil
+}
+
+func regOpenKeyReadWrite(subkey string) (uintptr, error) {
+	subkeyPtr, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return 0, err
+	}
+	var handle uintptr
+	var disposition uint32
+	r1, _, callErr := procRegCreateKey.Call(
+		hkeyCurrentUser,
+		uintptr(unsafe.Pointer(subkeyPtr)),
+		0,
+		0,
+		0,
+		keyReadWrite,
+		0,
+		uintptr(unsafe.Pointer(&handle)),
+		uintptr(unsafe.Pointer(&disposition)),
+	)
+	if r1 != 0 {
+		return 0, fmt.Errorf("RegCreateKeyExW(%s) failed (%d): %v", subkey, r1, callErr)
+	}
+	return handle, nil
+}
+
+func broadcastWindowsEnvironmentChange() {
+	envPtr, err := syscall.UTF16PtrFromString("Environment")
+	if err != nil {
+		return
+	}
+	var result uintptr
+	_, _, _ = procSendMessageTimeout.Call(
+		hwndBroadcast,
+		wmSettingChange,
+		0,
+		uintptr(unsafe.Pointer(envPtr)),
+		smtoAbortIfHung,
+		5000,
+		uintptr(unsafe.Pointer(&result)),
+	)
+}
+
+func ensureWindowsUserPath(binDir string) (bool, error) {
+	handle, err := regOpenKeyReadWrite(winEnvironmentSubkey)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _, _, _ = procRegCloseKey.Call(handle) }()
+
+	current, _, err := regQueryStringValue(handle, "Path")
+	if err != nil {
+		return false, err
+	}
+	next, changed := addWindowsUserPathEntry(current, binDir)
+	if !changed {
+		return false, nil
+	}
+	if err := regSetExpandSZ(handle, "Path", next); err != nil {
+		return false, err
+	}
+	broadcastWindowsEnvironmentChange()
+	return true, nil
+}
+
+func removeWindowsUserPath(binDir string) (bool, error) {
+	handle, err := regOpenKeyReadWrite(winEnvironmentSubkey)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _, _, _ = procRegCloseKey.Call(handle) }()
+
+	current, exists, err := regQueryStringValue(handle, "Path")
+	if err != nil || !exists {
+		return false, err
+	}
+	next, changed := removeWindowsUserPathEntry(current, binDir)
+	if !changed {
+		return false, nil
+	}
+	if err := regSetExpandSZ(handle, "Path", next); err != nil {
+		return false, err
+	}
+	broadcastWindowsEnvironmentChange()
+	return true, nil
 }
 
 func regSetDWORD(handle uintptr, name string, value uint32) error {
@@ -337,6 +477,9 @@ func Uninstall(installDir string) ([]string, error) {
 	}
 	notes = append(notes, `Removed lingerx:// and linger:// URL protocol handlers`)
 	regDeleteValue(winRunSubkey, winAppID)
+	if removed, err := removeWindowsUserPath(filepath.Join(installDir, "bin")); err == nil && removed {
+		notes = append(notes, fmt.Sprintf(`Removed %s from user PATH (HKCU\%s\Path)`, filepath.Join(installDir, "bin"), winEnvironmentSubkey))
+	}
 
 	var removeErr error
 	for attempt := 0; attempt < 10; attempt++ {

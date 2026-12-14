@@ -56,15 +56,8 @@
   "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
   "slim_pack_wiring_legacy_gaps": [],
   "go_casefold_slice_legacy_sites": {},
-  "ipv6_ssrf_parity_legacy_gaps": [
-    "web-installer:6to4",
-    "web-installer:nat64_local_use",
-    "web-installer:nat64_well_known",
-    "web-installer:site_local",
-    "web-installer:teredo",
-    "web-installer:zone_id"
-  ],
-  "readonly_git_diff_non_value_flag_legacy_sites": ["-U"],
+  "ipv6_ssrf_parity_legacy_gaps": [],
+  "readonly_git_diff_non_value_flag_legacy_sites": [],
   "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [],
   "enterprise_regex_parity_legacy_gaps": [
@@ -78,10 +71,7 @@
     "reminder-run-error-message",
     "terminal-local-run-summary"
   ],
-  "daemon_lineage_reaper_legacy_gaps": [
-    "daemon-comm-truncation",
-    "darwin-lineage-cwd"
-  ],
+  "daemon_lineage_reaper_legacy_gaps": [],
   "mobile_deeplink_route_legacy_gaps": ["android:approvals"],
   "teamhub_auth_rbac_legacy_gaps": [
     "enterprise-rbac:external-apps-provider-key",

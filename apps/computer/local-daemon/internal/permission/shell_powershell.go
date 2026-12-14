@@ -352,3 +352,137 @@ func isPowerShellSmartDoubleQuote(r rune) bool {
 func isPowerShellSmartDash(r rune) bool {
 	return r >= '\u2013' && r <= '\u2015'
 }
+
+// parsePowerShellSteps tokenizes a PowerShell command string into simple
+// command steps for delegation evidence extraction (herdr / hc / herdr-core /
+// teamhub computer hc). It fails closed (returns ok=false so callers emit an
+// unread-delegation warning) on variable expansion, subexpressions, backtick
+// escapes, smart quotes, or unclosed strings. Never use this for auto-allow.
+func parsePowerShellSteps(command string) ([]shellStep, bool) {
+	var steps []shellStep
+	var words []string
+	i := 0
+	for {
+		i = skipPowerShellHorizontal(command, i)
+		if i >= len(command) {
+			if len(words) > 0 {
+				steps = append(steps, shellStep{words: words})
+			}
+			return steps, len(steps) > 0
+		}
+		if sepLen := powerShellSeparatorLen(command[i:]); sepLen > 0 {
+			if len(words) > 0 {
+				steps = append(steps, shellStep{words: words})
+				words = nil
+			}
+			i += sepLen
+			continue
+		}
+		if len(words) == 0 && strings.HasPrefix(command[i:], "@'") {
+			next, ok := skipPowerShellHereStringPipe(command, i)
+			if !ok {
+				return nil, false
+			}
+			i = next
+			continue
+		}
+		if strings.HasPrefix(command[i:], "2>&1") && isPowerShellTokenBoundary(command[i+4:]) {
+			i += 4
+			continue
+		}
+		word, next, ok := parsePowerShellDelegationWord(command, i)
+		if !ok {
+			return nil, false
+		}
+		words = append(words, word)
+		i = next
+	}
+}
+
+func parsePowerShellDelegationWord(s string, i int) (string, int, bool) {
+	var b strings.Builder
+	started := false
+	for i < len(s) {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || powerShellSeparatorLen(s[i:]) > 0 {
+			break
+		}
+		switch s[i] {
+		case '\'':
+			started = true
+			i++
+			closed := false
+			for i < len(s) {
+				r, size := utf8.DecodeRuneInString(s[i:])
+				if r == utf8.RuneError && size == 1 {
+					return "", 0, false
+				}
+				switch {
+				case r == '\'':
+					if i+1 < len(s) && s[i+1] == '\'' {
+						b.WriteByte('\'')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+				case isPowerShellLineBreak(r), isPowerShellSmartSingleQuote(r), unicode.IsControl(r):
+					return "", 0, false
+				default:
+					b.WriteRune(r)
+					i += size
+				}
+				if closed {
+					break
+				}
+			}
+			if !closed {
+				return "", 0, false
+			}
+		case '"':
+			started = true
+			i++
+			closed := false
+			for i < len(s) {
+				r, size := utf8.DecodeRuneInString(s[i:])
+				if r == utf8.RuneError && size == 1 {
+					return "", 0, false
+				}
+				switch {
+				case r == '"':
+					i++
+					closed = true
+				case r == '$', r == '`', isPowerShellLineBreak(r), isPowerShellSmartDoubleQuote(r), unicode.IsControl(r):
+					return "", 0, false
+				default:
+					b.WriteRune(r)
+					i += size
+				}
+				if closed {
+					break
+				}
+			}
+			if !closed {
+				return "", 0, false
+			}
+		default:
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				return "", 0, false
+			}
+			switch r {
+			case '$', '`', '(', ')', '<', '>', '&', '|', ';':
+				return "", 0, false
+			}
+			if unicode.IsControl(r) || isPowerShellSmartSingleQuote(r) || isPowerShellSmartDoubleQuote(r) || isPowerShellSmartDash(r) {
+				return "", 0, false
+			}
+			started = true
+			b.WriteRune(r)
+			i += size
+		}
+	}
+	if !started {
+		return "", 0, false
+	}
+	return b.String(), i, true
+}
