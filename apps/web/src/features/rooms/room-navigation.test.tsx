@@ -549,6 +549,46 @@ describe("Room navigation", () => {
     expect(moreTrigger.querySelector("svg.room-rail-glyph")).not.toBeNull();
   });
 
+  it("renders every primary rail glyph as a direct child of .room-rail-link so Terminal aligns with sibling stops", async () => {
+    const fixture = await navigationFixture();
+    const primaryNavTest = () =>
+      screen.getByRole("navigation", { name: "Primary navigation" });
+
+    renderNavigation(
+      fixture,
+      new QueryClient(),
+      `/t/${fixture.tenant.id}/rooms/${fixture.rooms[0]!.id}/chat`,
+      undefined,
+    );
+
+    const railLinks = primaryNavTest().querySelectorAll(
+      ".primary-navigation-items .room-rail-link",
+    );
+    expect(railLinks.length).toBeGreaterThanOrEqual(8);
+    for (const link of railLinks) {
+      const directSvg = Array.from(link.children).find(
+        (child) =>
+          child.tagName.toLowerCase() === "svg" &&
+          child.classList.contains("room-rail-glyph"),
+      );
+      expect(
+        directSvg,
+        `expected direct child svg.room-rail-glyph inside rail item "${link.getAttribute("aria-label") ?? ""}"`,
+      ).toBeDefined();
+    }
+
+    const terminalBtn = within(primaryNavTest()).getByRole("button", {
+      name: /^Terminal/,
+    });
+    expect(terminalBtn).toHaveAttribute("data-rail-item", "terminal");
+    expect(terminalBtn).toHaveClass("relative");
+    expect(
+      Array.from(terminalBtn.children).some(
+        (child) => child.tagName.toLowerCase() === "svg",
+      ),
+    ).toBe(true);
+  });
+
   it("keeps Members inside the shared primary navigation", async () => {
     const fixture = await navigationFixture();
 

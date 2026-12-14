@@ -1445,6 +1445,7 @@ export function RoomNavigation({
                 : null}
               {coreModules.isEnabled("terminal-workspace") ? (
                 <TerminalRailButton
+                  expanded={railExpanded}
                   pending={actionCenterSummary.activeTerminals[0]}
                   accountId={accountId}
                   roomId={roomId}

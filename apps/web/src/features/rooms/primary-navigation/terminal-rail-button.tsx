@@ -17,11 +17,23 @@ import {
 import { navigationMessages } from "../room-navigation.messages";
 
 const railButton =
-  "room-rail-link flex cursor-pointer select-none items-center text-app-muted";
+  "room-rail-link relative flex cursor-pointer select-none items-center";
+
+const loadProjectTerminalDialog = () =>
+  import("@/features/herdr-core/herdr-core-room-panel");
+
+let terminalChunksPrefetched = false;
+function prefetchTerminalChunks(): void {
+  if (terminalChunksPrefetched) return;
+  terminalChunksPrefetched = true;
+  void loadProjectTerminalDialog().catch(() => {
+    terminalChunksPrefetched = false;
+  });
+  void import("@/features/herdr-core/lazy-xterm-view").catch(() => {});
+}
 
 const ProjectTerminalDialog = lazy(async () => ({
-  default: (await import("@/features/herdr-core/herdr-core-room-panel"))
-    .ProjectTerminalDialog,
+  default: (await loadProjectTerminalDialog()).ProjectTerminalDialog,
 }));
 export function RoomRailGlyph({ icon }: { icon: IconSvgElement }) {
   return (
@@ -35,6 +47,7 @@ export function RoomRailGlyph({ icon }: { icon: IconSvgElement }) {
 
 export function TerminalRailButton({
   accountId,
+  expanded = false,
   roomId,
   tenantId,
   inert,
@@ -42,6 +55,7 @@ export function TerminalRailButton({
   pending,
 }: {
   accountId?: string;
+  expanded?: boolean;
   roomId?: string;
   tenantId: string;
   inert: boolean;
@@ -100,7 +114,12 @@ export function TerminalRailButton({
       <button
         aria-keyshortcuts="Control+`"
         aria-label={triggerLabel}
-        className={railButton}
+        aria-pressed={terminalOpen}
+        className={`${railButton} ${
+          terminalOpen ? "text-app-ink" : "text-app-muted"
+        }`}
+        data-active={terminalOpen || undefined}
+        data-rail-item="terminal"
         onClick={() =>
           pending
             ? openTerminals({
@@ -109,6 +128,8 @@ export function TerminalRailButton({
               })
             : openTerminals()
         }
+        onFocus={prefetchTerminalChunks}
+        onPointerEnter={prefetchTerminalChunks}
         title={
           pending
             ? t(navigationMessages.terminalWaiting)
@@ -116,21 +137,23 @@ export function TerminalRailButton({
         }
         type="button"
       >
-        <span className="relative inline-flex shrink-0">
-          <RoomRailGlyph icon={ComputerTerminal01Icon} />
-          {pending ? (
-            <span
-              aria-hidden="true"
-              className="absolute -top-1 -right-1 grid size-3.5 place-items-center rounded-full bg-[var(--app-status-warning-surface)] text-[9px] font-bold text-app-warning ring-1 ring-app-sidebar"
-              data-testid="terminal-waiting-badge"
-            >
-              !
-            </span>
-          ) : null}
-        </span>
+        <RoomRailGlyph icon={ComputerTerminal01Icon} />
         <span className="primary-navigation-label truncate">
           {t(navigationMessages.terminal)}
         </span>
+        {pending ? (
+          <span
+            aria-hidden="true"
+            className={
+              expanded
+                ? "ml-auto mr-2.5 grid size-4 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
+                : "room-rail-badge pointer-events-none absolute top-1 right-1 grid size-3.5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
+            }
+            data-testid="terminal-waiting-badge"
+          >
+            !
+          </span>
+        ) : null}
       </button>
       {hasOpened ? (
         <Suspense fallback={null}>
@@ -162,7 +185,7 @@ export function RailSearchButton({
     <button
       aria-keyshortcuts="Control+k Meta+k"
       aria-label={t(navigationMessages.search)}
-      className={railButton}
+      className={`${railButton} text-app-muted`}
       onClick={onClick}
       title={t(navigationMessages.searchShortcut, { shortcut })}
       type="button"
