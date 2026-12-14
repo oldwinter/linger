@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -38,6 +38,7 @@ export function useMyDocumentsFolderEdits({
     string | null
   >(null);
   const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
+  const deletingFolderRef = useRef(false);
   const treeQueryKey = myDocumentTreeQueryKey(tenantId);
 
   async function movePlacement(
@@ -121,7 +122,8 @@ export function useMyDocumentsFolderEdits({
   }
 
   async function deleteFolder(folderId: string) {
-    if (deletingFolderId) return;
+    if (deletingFolderRef.current || deletingFolderId) return;
+    deletingFolderRef.current = true;
     setDeletingFolderId(folderId);
     setError(null);
     const rollback = updateMyDocumentTreeCache(
@@ -145,18 +147,19 @@ export function useMyDocumentsFolderEdits({
           : t(m.folderNotDeleted),
       );
     } finally {
+      deletingFolderRef.current = false;
       setDeletingFolderId(null);
       setConfirmingDeleteFolderId(null);
     }
   }
 
   function requestDeleteFolder(folderId: string) {
-    if (deletingFolderId) return;
+    if (deletingFolderRef.current || deletingFolderId) return;
     setConfirmingDeleteFolderId(folderId);
   }
 
   function cancelDeleteFolder() {
-    if (deletingFolderId) return;
+    if (deletingFolderRef.current || deletingFolderId) return;
     setConfirmingDeleteFolderId(null);
   }
 

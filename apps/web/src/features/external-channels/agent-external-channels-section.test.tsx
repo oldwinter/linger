@@ -471,4 +471,155 @@ describe("AgentExternalChannelsSection", () => {
     expect(screen.queryByText(/undefined/i)).toBeNull();
     expect(screen.queryByRole("link", { name: "Open in Linger" })).toBeNull();
   });
+
+  it("deduplicates synchronous rapid double-submits for allow-asker, create-binding, and destructive confirm (#1194)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let allowPosts = 0;
+    let bindingPosts = 0;
+    let revokeDeletes = 0;
+
+    let resolveAllow!: () => void;
+    let resolveBinding!: () => void;
+    let resolveRevoke!: () => void;
+
+    runtime.server
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        async () => {
+          allowPosts += 1;
+          await new Promise<void>((resolve) => {
+            resolveAllow = resolve;
+          });
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            display_name: "Dana",
+            external_user_id: "U777",
+            granted_by_actor_id: "actor-owner",
+            id: "asker-dana",
+            provider: "slack" as const,
+            status: "active" as const,
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: "T777",
+          };
+        },
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => ({
+          active_count: allowPosts > 0 && revokeDeletes === 0 ? 1 : 0,
+          items:
+            allowPosts > 0 && revokeDeletes === 0
+              ? [
+                  {
+                    agent_id: "agent-codex",
+                    created_at: "2026-12-01T00:00:00Z",
+                    display_name: "Dana",
+                    external_user_id: "U777",
+                    granted_by_actor_id: "actor-owner",
+                    id: "asker-dana",
+                    provider: "slack" as const,
+                    status: "active" as const,
+                    tenant_id: runtime.seed.tenant.id,
+                    updated_at: "2026-12-01T00:00:00Z",
+                    workspace_id: "T777",
+                  },
+                ]
+              : [],
+          max_active: 200,
+        }),
+      )
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}",
+        async () => {
+          revokeDeletes += 1;
+          await new Promise<void>((resolve) => {
+            resolveRevoke = resolve;
+          });
+          return { ok: true };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        async () => {
+          bindingPosts += 1;
+          await new Promise<void>((resolve) => {
+            resolveBinding = resolve;
+          });
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: false },
+            enabled: true,
+            id: "binding-dana",
+            provider: "slack" as const,
+            relay_route_id: "route-dana",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: "T777",
+            workspace_name: "Dana Team",
+          };
+        },
+      );
+
+    renderSection(runtime);
+    expect(
+      await screen.findByText(/Only you can trigger this Agent externally/),
+    ).toBeVisible();
+
+    // 1. Rapid double-submit on Allow person form fires only 1 POST.
+    fireEvent.click(screen.getByRole("button", { name: "Allow person" }));
+    const askerWorkspace = screen.getByLabelText("Workspace or repository ID");
+    fireEvent.change(askerWorkspace, { target: { value: "T777" } });
+    fireEvent.change(screen.getByLabelText("External user ID or handle"), {
+      target: { value: "U777" },
+    });
+    const askerForm = askerWorkspace.closest("form")!;
+    fireEvent.submit(askerForm);
+    fireEvent.submit(askerForm);
+    await waitFor(() => expect(allowPosts).toBe(1));
+    resolveAllow();
+    expect(await screen.findByText("Dana")).toBeVisible();
+
+    // 2. Rapid double-submit on Connect channel form fires only 1 POST.
+    fireEvent.click(screen.getByRole("button", { name: "Connect channel" }));
+    const bindingWorkspace = screen.getByLabelText("Workspace / repo / org ID");
+    fireEvent.change(bindingWorkspace, { target: { value: "T777" } });
+    const bindingForm = bindingWorkspace.closest("form")!;
+    fireEvent.submit(bindingForm);
+    fireEvent.submit(bindingForm);
+    await waitFor(() => expect(bindingPosts).toBe(1));
+    resolveBinding();
+    await waitFor(() =>
+      expect(
+        screen.queryByLabelText("Workspace / repo / org ID"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // 3. Rapid double-click on ConfirmDialog confirm button fires only 1 DELETE.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Revoke access for Dana" }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: "Revoke access for Dana?",
+    });
+    const confirmButton = within(dialog).getByRole("button", {
+      name: "Revoke access",
+    });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    await waitFor(() => expect(revokeDeletes).toBe(1));
+    resolveRevoke();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(allowPosts).toBe(1);
+    expect(bindingPosts).toBe(1);
+    expect(revokeDeletes).toBe(1);
+  });
 });
