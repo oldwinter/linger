@@ -19,6 +19,8 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** Seam over CoreBridge so WorkController stays testable and preview-safe. */
 interface WorkCoreGateway {
@@ -84,6 +86,13 @@ data class WorkUiState(
     val routineRunBusyId: String? = null,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
+    val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
+    val routineRunsNextCursorById: Map<String, String> = emptyMap(),
+    val routineRunsHasMoreById: Map<String, Boolean> = emptyMap(),
+    val routineRunsLoadingId: String? = null,
+    val routineRunsLoadingMoreId: String? = null,
+    val routineRunsErrorById: Map<String, String?> = emptyMap(),
+    val routineRunCancelBusyId: String? = null,
 
     // Pocket Notes
     val pocketToday: String = LocalDate.now().toString(),
@@ -127,21 +136,33 @@ data class WorkUiState(
  * and Pocket Notes with outbox durability, on-device structuring, and Send to Another Me).
  */
 class WorkController(
-    private val scope: CoroutineScope,
-    private val gateway: WorkCoreGateway,
-    private val onToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    internal val scope: CoroutineScope,
+    internal val gateway: WorkCoreGateway,
+    internal val onToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    internal val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    internal val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val pocketDebounceMs: Long = 650L,
     private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
-    private val beginRoutine: () -> ActionReceipt? = { null },
+    internal val beginRoutine: () -> ActionReceipt? = { null },
+    internal val strings: (Int) -> String = { "" },
 ) {
-    private val _state = MutableStateFlow(WorkUiState())
+    internal val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
 
     private var pocketDebounceJob: Job? = null
     private var pocketSaveSeq: Long = 0L
-    private var previewSeq: Int = 100
+    internal var previewSeq: Int = 100
+    private val routineRunsGenerationById = ConcurrentHashMap<String, AtomicLong>()
+
+    internal fun nextRoutineRunsGeneration(routineId: String): Long =
+        routineRunsGenerationById.computeIfAbsent(routineId) { AtomicLong(0L) }.incrementAndGet()
+
+    internal fun currentRoutineRunsGeneration(routineId: String): Long =
+        routineRunsGenerationById[routineId]?.get() ?: 0L
+
+    internal fun clearRoutineRunsGeneration(routineId: String) {
+        routineRunsGenerationById.remove(routineId)
+    }
 
     fun refreshAll() {
         refreshIssues()
@@ -804,271 +825,38 @@ class WorkController(
         _state.update { it.copy(routinesError = null, routineSaveError = null) }
     }
 
-    fun refreshRoutines(refresh: Boolean = false) {
-        if (!gateway.isActive) {
-            _state.update { it.copy(routinesLoading = false, routinesLoaded = true, routinesError = null) }
-            return
-        }
-        _state.update { it.copy(routinesLoading = true, routinesError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("work.routine.list", buildJsonObject { if (refresh) put("refresh", true) })
-            if (resp.ok && resp.data != null) {
-                val decoded = runCatching {
-                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineListResultDto>(resp.data)
-                }.getOrNull()
-                _state.update { prev ->
-                    if (decoded != null) {
-                        prev.copy(
-                            routines = decoded.items,
-                            routinesOffline = decoded.offline,
-                            routinesLoading = false,
-                            routinesLoaded = true,
-                            routinesError = null,
-                        )
-                    } else {
-                        prev.copy(routinesLoading = false, routinesLoaded = true)
-                    }
-                }
-            } else {
-                _state.update {
-                    it.copy(
-                        routinesLoading = false,
-                        routinesLoaded = true,
-                        routinesError = resp.message?.takeIf { m -> m.isNotBlank() },
-                    )
-                }
-            }
-        }
-    }
+    fun refreshRoutines(refresh: Boolean = false) = refreshRoutinesImpl(refresh)
 
     fun saveRoutine(
         draft: RoutineFormDraft,
         successToast: String,
         onSuccess: () -> Unit = {},
-    ) {
-        if (_state.value.routineSaveBusy) return
-        val cadence = RoutineCadenceCodec.buildCadence(draft)
-        val cleanName = draft.name.trim()
-        val cleanInstr = draft.instruction.trim()
-
-        if (!gateway.isActive) {
-            val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
-            val saved = if (draft.isEditing) {
-                val existing = _state.value.routines.firstOrNull { it.id == draft.editingId }
-                (existing ?: RoutineRecordDto(id = draft.editingId, roomId = draft.roomId)).copy(
-                    name = cleanName,
-                    instruction = cleanInstr,
-                    cadence = cadenceEl,
-                    revision = draft.editingRevision + 1,
-                    updatedAt = Instant.now().toString(),
-                )
-            } else {
-                previewSeq += 1
-                RoutineRecordDto(
-                    id = "rt_preview_$previewSeq",
-                    roomId = draft.roomId,
-                    name = cleanName,
-                    instruction = cleanInstr,
-                    enabled = true,
-                    revision = 1L,
-                    cadence = cadenceEl,
-                    createdAt = Instant.now().toString(),
-                    updatedAt = Instant.now().toString(),
-                )
-            }
-            _state.update { prev ->
-                prev.copy(
-                    routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
-                    routineSaveBusy = false,
-                    routineSaveError = null,
-                )
-            }
-            onToast(successToast, false)
-            onSuccess()
-            return
-        }
-
-        _state.update { it.copy(routineSaveBusy = true, routineSaveError = null) }
-        val receipt = beginRoutine()
-        scope.launch(ioDispatcher) {
-            val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
-            val resp = if (draft.isEditing) {
-                gateway.dispatch(
-                    "work.routine.update",
-                    buildJsonObject {
-                        put("routine_id", draft.editingId)
-                        put("expected_revision", draft.editingRevision.coerceAtLeast(1L))
-                        put("name", cleanName)
-                        put("instruction", cleanInstr)
-                        put("cadence", cadenceEl)
-                    },
-                )
-            } else {
-                gateway.dispatch(
-                    "work.routine.create",
-                    buildJsonObject {
-                        put("room_id", draft.roomId)
-                        put("name", cleanName)
-                        put("instruction", cleanInstr)
-                        put("cadence", cadenceEl)
-                    },
-                )
-            }
-            val saved = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-            }
-            if (resp.ok && saved != null) {
-                receipt?.success()
-                _state.update { prev ->
-                    prev.copy(
-                        routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
-                        routineSaveBusy = false,
-                        routineSaveError = null,
-                    )
-                }
-                withContext(mainDispatcher) {
-                    onToast(successToast, false)
-                    onSuccess()
-                }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not save automation"
-                _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
-            }
-        }
-    }
+    ) = saveRoutineImpl(draft, successToast, onSuccess)
 
     fun toggleRoutineEnabled(
         rt: RoutineRecordDto,
         enabled: Boolean,
         successToast: String = "",
-    ) {
-        if (_state.value.routineBusyId != null) return
-        if (!gateway.isActive) {
-            _state.update { prev ->
-                prev.copy(
-                    routines = upsertRoutine(prev.routines, rt.copy(enabled = enabled, revision = rt.revision + 1)),
-                )
-            }
-            if (successToast.isNotBlank()) onToast(successToast, false)
-            return
-        }
+    ) = toggleRoutineEnabledImpl(rt, enabled, successToast)
 
-        // Optimistically flip the switch so the toggle responds immediately, with rollback on failure.
-        val optimistic = rt.copy(enabled = enabled)
-        _state.update { prev ->
-            prev.copy(
-                routines = upsertRoutine(prev.routines, optimistic),
-                routineBusyId = rt.id,
-                routinesError = null,
-            )
-        }
-        val receipt = beginRoutine()
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
-                "work.routine.update",
-                buildJsonObject {
-                    put("routine_id", rt.id)
-                    put("expected_revision", rt.revision.coerceAtLeast(1L))
-                    put("enabled", enabled)
-                },
-            )
-            val updated = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-            }
-            if (resp.ok && updated != null) {
-                receipt?.success()
-                _state.update { prev ->
-                    prev.copy(routines = upsertRoutine(prev.routines, updated), routineBusyId = null)
-                }
-                if (successToast.isNotBlank()) {
-                    withContext(mainDispatcher) { onToast(successToast, false) }
-                }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update automation"
-                _state.update { prev ->
-                    prev.copy(
-                        routines = upsertRoutine(prev.routines, rt),
-                        routineBusyId = null,
-                        routinesError = msg,
-                    )
-                }
-                withContext(mainDispatcher) { onToast(msg, true) }
-            }
-        }
-    }
+    fun runRoutineNow(rt: RoutineRecordDto, triggeredToast: String) =
+        runRoutineNowImpl(rt, triggeredToast)
 
-    fun runRoutineNow(rt: RoutineRecordDto, triggeredToast: String) {
-        if (_state.value.routineRunBusyId != null) return
-        if (!gateway.isActive) {
-            _state.update { prev ->
-                prev.copy(routines = upsertRoutine(prev.routines, rt.copy(updatedAt = Instant.now().toString())))
-            }
-            onToast(triggeredToast, false)
-            return
-        }
+    fun deleteRoutine(rt: RoutineRecordDto, deletedToast: String) =
+        deleteRoutineImpl(rt, deletedToast)
 
-        _state.update { it.copy(routineRunBusyId = rt.id, routinesError = null) }
-        val receipt = beginRoutine()
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
-                "work.routine.runNow",
-                buildJsonObject { put("routine_id", rt.id) },
-            )
-            val updated = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-            }
-            if (resp.ok) {
-                receipt?.success()
-                _state.update { prev ->
-                    val nextRoutines = if (updated != null) upsertRoutine(prev.routines, updated) else prev.routines
-                    prev.copy(routines = nextRoutines, routineRunBusyId = null)
-                }
-                withContext(mainDispatcher) { onToast(triggeredToast, false) }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not trigger automation"
-                _state.update { it.copy(routineRunBusyId = null, routinesError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
-            }
-        }
-    }
+    fun loadRoutineRuns(routineId: String, limit: Int = 20) =
+        loadRoutineRunsImpl(routineId, limit)
 
-    fun deleteRoutine(rt: RoutineRecordDto, deletedToast: String) {
-        if (_state.value.routineBusyId != null) return
-        if (!gateway.isActive) {
-            _state.update { prev ->
-                prev.copy(routines = prev.routines.filterNot { it.id == rt.id })
-            }
-            onToast(deletedToast, false)
-            return
-        }
+    fun loadMoreRoutineRuns(routineId: String, limit: Int = 20) =
+        loadMoreRoutineRunsImpl(routineId, limit)
 
-        _state.update { it.copy(routineBusyId = rt.id, routinesError = null) }
-        val receipt = beginRoutine()
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
-                "work.routine.delete",
-                buildJsonObject {
-                    put("routine_id", rt.id)
-                    put("expected_revision", rt.revision.coerceAtLeast(1L))
-                },
-            )
-            if (resp.ok) {
-                receipt?.success()
-                _state.update { prev ->
-                    prev.copy(
-                        routines = prev.routines.filterNot { it.id == rt.id },
-                        routineBusyId = null,
-                    )
-                }
-                withContext(mainDispatcher) { onToast(deletedToast, false) }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete automation"
-                _state.update { it.copy(routineBusyId = null, routinesError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
-            }
-        }
-    }
+    fun cancelRoutineRun(
+        routineId: String,
+        runId: String,
+        canceledToast: String,
+        acceptedToast: String,
+    ) = cancelRoutineRunImpl(routineId, runId, canceledToast, acceptedToast)
 
     // --- Pocket Notes ---
 
@@ -1460,7 +1248,7 @@ class WorkController(
         return if (prepend) listOf(item) + list else list + item
     }
 
-    private fun upsertRoutine(
+    internal fun upsertRoutine(
         list: List<RoutineRecordDto>,
         item: RoutineRecordDto,
         prepend: Boolean = false,
@@ -1470,6 +1258,37 @@ class WorkController(
             return list.toMutableList().also { it[idx] = item }
         }
         return if (prepend) listOf(item) + list else list + item
+    }
+
+    internal fun upsertRoutineRun(
+        list: List<RoutineRunDto>,
+        run: RoutineRunDto,
+    ): List<RoutineRunDto> {
+        val idx = list.indexOfFirst { it.id == run.id }
+        if (idx >= 0) {
+            return list.toMutableList().also { it[idx] = run }
+        }
+        return listOf(run) + list
+    }
+
+    internal fun mergeRoutineRunsPage(
+        existing: List<RoutineRunDto>,
+        incoming: List<RoutineRunDto>,
+    ): List<RoutineRunDto> {
+        if (existing.isEmpty()) return incoming.distinctBy { it.id }
+        val seen = LinkedHashSet<String>(existing.size + incoming.size)
+        val merged = ArrayList<RoutineRunDto>(existing.size + incoming.size)
+        existing.forEach { run ->
+            if (run.id.isBlank() || seen.add(run.id)) {
+                merged.add(run)
+            }
+        }
+        incoming.forEach { run ->
+            if (run.id.isBlank() || seen.add(run.id)) {
+                merged.add(run)
+            }
+        }
+        return merged
     }
 
     private fun upsertPocketNote(

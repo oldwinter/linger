@@ -28,11 +28,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -90,12 +92,14 @@ fun WorkScreen(
     val haptics = TownTheme.haptics
     val scope = rememberCoroutineScope()
     val modes = LocalModes.current
+    val latestContext by rememberUpdatedState(LocalContext.current)
     val controller = remember(nativeCoreActive) {
         WorkController(
             beginRoutine = { modes?.begin?.invoke(AdvancedAction.ROUTINE) },
             scope = scope,
             gateway = workCoreGateway(nativeCoreActive),
             onToast = onShowToast,
+            strings = { resId -> latestContext.getString(resId) },
         )
     }
     val ui by controller.state.collectAsState()
@@ -233,6 +237,7 @@ fun WorkScreen(
                             ui = ui,
                             controller = controller,
                             availableRooms = availableRooms,
+                            availableActors = availableActors,
                             modifier = Modifier.fillMaxSize(),
                         )
 

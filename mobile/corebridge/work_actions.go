@@ -71,6 +71,23 @@ type WorkRoutineListResultDTO struct {
 	Demo    bool          `json:"demo,omitempty"`
 }
 
+// WorkRoutineRunListResultDTO is returned by work.routine.runs.
+type WorkRoutineRunListResultDTO struct {
+	RoutineID  string           `json:"routine_id"`
+	Items      []api.RoutineRun `json:"items"`
+	NextCursor string           `json:"next_cursor,omitempty"`
+	HasMore    bool             `json:"has_more"`
+	Demo       bool             `json:"demo,omitempty"`
+}
+
+// WorkRoutineRunCancelResultDTO is returned by work.routine.runCancel.
+type WorkRoutineRunCancelResultDTO struct {
+	Run        api.RoutineRun `json:"run"`
+	StatusCode int            `json:"status_code"`
+	Accepted   bool           `json:"accepted"`
+	Demo       bool           `json:"demo,omitempty"`
+}
+
 // WorkPocketListResultDTO is returned by work.pocket.list.
 type WorkPocketListResultDTO struct {
 	Today             string                 `json:"today"`
@@ -132,6 +149,7 @@ type workDemoData struct {
 	taskConvs   map[string]api.TaskConversation
 	taskRuns    map[string]api.TaskRuntimePresentationRunPage
 	routines    []api.Routine
+	routineRuns map[string][]api.RoutineRun
 	pocketToday string
 	pocketNotes []api.PocketNoteRecord
 }
@@ -224,6 +242,12 @@ func (r *Runtime) dispatchWorkAction(
 		return data, code, true, err
 	case "work.routine.delete":
 		data, code, err := r.handleWorkRoutineDelete(ctx, payload)
+		return data, code, true, err
+	case "work.routine.runs":
+		data, code, err := r.handleWorkRoutineRuns(ctx, payload)
+		return data, code, true, err
+	case "work.routine.runCancel":
+		data, code, err := r.handleWorkRoutineRunCancel(ctx, payload)
 		return data, code, true, err
 
 	// Pocket notes
@@ -1161,305 +1185,6 @@ func (r *Runtime) handleWorkCommentDelete(ctx context.Context, payload json.RawM
 	return map[string]any{"comment": cm}, "", nil
 }
 
-// --- Routines ---
-
-func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMessage) (any, string, error) {
-	var p struct {
-		Refresh bool   `json:"refresh,omitempty"`
-		RoomID  string `json:"room_id,omitempty"`
-	}
-	if err := decodePayload(payload, &p); err != nil {
-		return nil, "INVALID_PAYLOAD", err
-	}
-	roomFilter := strings.TrimSpace(p.RoomID)
-
-	if r.hasDemo() {
-		ws := r.workState()
-		demo := r.workDemo()
-		ws.mu.Lock()
-		all := append([]api.Routine(nil), demo.routines...)
-		ws.mu.Unlock()
-		out := filterRoutinesByRoom(all, roomFilter)
-		return WorkRoutineListResultDTO{Items: nonNilSlice(out), Demo: true}, "", nil
-	}
-
-	snap := r.store.Snapshot()
-	client := r.store.Client()
-	if roomFilter != "" && client != nil {
-		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online)
-		if err != nil {
-			return nil, "", err
-		}
-		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: offline}, "", nil
-	}
-	if client == nil || !snap.Online {
-		items := filterRoutinesByRoom(snap.Routines, roomFilter)
-		if roomFilter == "" {
-			items = filterGlobalRoutinesForActiveHelpers(snap, items)
-		}
-		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: true}, "", nil
-	}
-
-	if p.Refresh {
-		if err := r.store.RefreshRoutines(ctx); err != nil {
-			return nil, "", err
-		}
-		snap = r.store.Snapshot()
-	}
-	return WorkRoutineListResultDTO{Items: nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines))}, "", nil
-}
-
-func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
-	var p struct {
-		RoomID         string             `json:"room_id"`
-		Name           string             `json:"name"`
-		Instruction    string             `json:"instruction"`
-		Cadence        api.RoutineCadence `json:"cadence"`
-		Enabled        *bool              `json:"enabled,omitempty"`
-		MentionActorID *string            `json:"mention_actor_id,omitempty"`
-	}
-	if err := decodePayload(payload, &p); err != nil {
-		return nil, "INVALID_PAYLOAD", err
-	}
-	roomID := strings.TrimSpace(p.RoomID)
-	name := strings.TrimSpace(p.Name)
-	instr := strings.TrimSpace(p.Instruction)
-	if roomID == "" || name == "" || instr == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.create requires room_id, name, and instruction")
-	}
-	cadence := normalizeRoutineCadence(p.Cadence)
-
-	if r.hasDemo() {
-		ws := r.workState()
-		demo := r.workDemo()
-		cadRaw, _ := json.Marshal(cadence)
-		enabled := true
-		if p.Enabled != nil {
-			enabled = *p.Enabled
-		}
-		now := time.Now().UTC()
-		next := now.Add(time.Hour)
-		ws.mu.Lock()
-		demo.seq++
-		rt := api.Routine{
-			ID:               fmt.Sprintf("rt_demo_%d", demo.seq),
-			RoomID:           roomID,
-			Name:             name,
-			Instruction:      instr,
-			Enabled:          enabled,
-			Revision:         1,
-			MentionActorID:   p.MentionActorID,
-			Cadence:          cadRaw,
-			NextRunAt:        &next,
-			CreatedByActorID: "act_alex",
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		demo.routines = append([]api.Routine{rt}, demo.routines...)
-		ws.mu.Unlock()
-		r.coalescer.MarkDirty("work")
-		return map[string]any{"routine": rt, "demo": true}, "", nil
-	}
-
-	client := r.store.Client()
-	if client == nil {
-		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
-	}
-	saved, err := client.CreateRoomRoutineTyped(ctx, roomID, api.RoutineCreateInput{
-		Name:           name,
-		Instruction:    instr,
-		Cadence:        cadence,
-		Enabled:        p.Enabled,
-		MentionActorID: p.MentionActorID,
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	r.store.ApplyRoutineChange(ctx, client, saved.ID, &saved)
-	r.coalescer.MarkDirty("work")
-	return map[string]any{"routine": saved}, "", nil
-}
-
-func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawMessage) (any, string, error) {
-	var p struct {
-		RoutineID        string              `json:"routine_id"`
-		ExpectedRevision int64               `json:"expected_revision"`
-		Name             *string             `json:"name,omitempty"`
-		Instruction      *string             `json:"instruction,omitempty"`
-		Cadence          *api.RoutineCadence `json:"cadence,omitempty"`
-		Enabled          *bool               `json:"enabled,omitempty"`
-	}
-	if err := decodePayload(payload, &p); err != nil {
-		return nil, "INVALID_PAYLOAD", err
-	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires routine_id")
-	}
-	var namePtr *string
-	if p.Name != nil {
-		trimmed := strings.TrimSpace(*p.Name)
-		if trimmed == "" {
-			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine name cannot be empty")
-		}
-		namePtr = &trimmed
-	}
-	var instrPtr *string
-	if p.Instruction != nil {
-		trimmed := strings.TrimSpace(*p.Instruction)
-		if trimmed == "" {
-			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine instruction cannot be empty")
-		}
-		instrPtr = &trimmed
-	}
-	var cadPtr *api.RoutineCadence
-	if p.Cadence != nil {
-		norm := normalizeRoutineCadence(*p.Cadence)
-		cadPtr = &norm
-	}
-	if namePtr == nil && instrPtr == nil && cadPtr == nil && p.Enabled == nil {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires at least one field")
-	}
-
-	if r.hasDemo() {
-		ws := r.workState()
-		demo := r.workDemo()
-		ws.mu.Lock()
-		defer ws.mu.Unlock()
-		for i := range demo.routines {
-			if demo.routines[i].ID == routineID {
-				if namePtr != nil {
-					demo.routines[i].Name = *namePtr
-				}
-				if instrPtr != nil {
-					demo.routines[i].Instruction = *instrPtr
-				}
-				if p.Enabled != nil {
-					demo.routines[i].Enabled = *p.Enabled
-				}
-				if cadPtr != nil {
-					raw, _ := json.Marshal(*cadPtr)
-					demo.routines[i].Cadence = raw
-				}
-				demo.routines[i].Revision++
-				demo.routines[i].UpdatedAt = time.Now().UTC()
-				updated := demo.routines[i]
-				r.coalescer.MarkDirty("work")
-				return map[string]any{"routine": updated, "demo": true}, "", nil
-			}
-		}
-		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
-	}
-
-	client := r.store.Client()
-	if client == nil {
-		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
-	}
-	rev := r.resolveRoutineRevision(routineID, p.ExpectedRevision)
-	updated, err := client.UpdateRoutineTyped(ctx, routineID, api.RoutineUpdateInput{
-		ExpectedRevision: rev,
-		Name:             namePtr,
-		Instruction:      instrPtr,
-		Cadence:          cadPtr,
-		Enabled:          p.Enabled,
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
-	r.coalescer.MarkDirty("work")
-	return map[string]any{"routine": updated}, "", nil
-}
-
-func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawMessage) (any, string, error) {
-	var p struct {
-		RoutineID string `json:"routine_id"`
-	}
-	if err := decodePayload(payload, &p); err != nil {
-		return nil, "INVALID_PAYLOAD", err
-	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runNow requires routine_id")
-	}
-
-	if r.hasDemo() {
-		ws := r.workState()
-		demo := r.workDemo()
-		ws.mu.Lock()
-		defer ws.mu.Unlock()
-		for i := range demo.routines {
-			if demo.routines[i].ID == routineID {
-				demo.routines[i].UpdatedAt = time.Now().UTC()
-				updated := demo.routines[i]
-				r.coalescer.MarkDirty("work")
-				return map[string]any{"routine": updated, "demo": true}, "", nil
-			}
-		}
-		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
-	}
-
-	client := r.store.Client()
-	if client == nil {
-		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
-	}
-	updated, err := client.RunRoutineNowTyped(ctx, routineID)
-	if err != nil {
-		return nil, "", err
-	}
-	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
-	r.coalescer.MarkDirty("work")
-	return map[string]any{"routine": updated}, "", nil
-}
-
-func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawMessage) (any, string, error) {
-	var p struct {
-		RoutineID        string `json:"routine_id"`
-		ExpectedRevision int64  `json:"expected_revision"`
-	}
-	if err := decodePayload(payload, &p); err != nil {
-		return nil, "INVALID_PAYLOAD", err
-	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.delete requires routine_id")
-	}
-
-	if r.hasDemo() {
-		ws := r.workState()
-		demo := r.workDemo()
-		ws.mu.Lock()
-		defer ws.mu.Unlock()
-		kept := make([]api.Routine, 0, len(demo.routines))
-		found := false
-		for _, rt := range demo.routines {
-			if rt.ID == routineID {
-				found = true
-				continue
-			}
-			kept = append(kept, rt)
-		}
-		if !found {
-			return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
-		}
-		demo.routines = kept
-		r.coalescer.MarkDirty("work")
-		return map[string]any{"deleted": true, "routine_id": routineID, "demo": true}, "", nil
-	}
-
-	client := r.store.Client()
-	if client == nil {
-		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
-	}
-	rev := r.resolveRoutineRevision(routineID, p.ExpectedRevision)
-	if err := client.DeleteRoutineWithRevision(ctx, routineID, rev); err != nil {
-		return nil, "", err
-	}
-	r.store.ApplyRoutineChange(ctx, client, routineID, nil)
-	r.coalescer.MarkDirty("work")
-	return map[string]any{"deleted": true, "routine_id": routineID}, "", nil
-}
-
 // --- Pocket Notes ---
 
 func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -2069,19 +1794,6 @@ func filterWorkItemsLocally(items []api.WorkItem, opts api.WorkItemListOptions, 
 	return out
 }
 
-func filterRoutinesByRoom(items []api.Routine, roomID string) []api.Routine {
-	if roomID == "" {
-		return items
-	}
-	out := make([]api.Routine, 0, len(items))
-	for _, rt := range items {
-		if rt.RoomID == roomID {
-			out = append(out, rt)
-		}
-	}
-	return out
-}
-
 func mergeWorkItemsByID(primary, secondary []api.WorkItem) []api.WorkItem {
 	seen := make(map[string]struct{}, len(primary)+len(secondary))
 	out := make([]api.WorkItem, 0, len(primary)+len(secondary))
@@ -2192,18 +1904,6 @@ func normalizeWorkPriority(prio *string) string {
 	default:
 		return "medium"
 	}
-}
-
-func normalizeRoutineCadence(cad api.RoutineCadence) api.RoutineCadence {
-	cad.Kind = strings.TrimSpace(cad.Kind)
-	if cad.Kind == "" {
-		cad.Kind = "daily"
-	}
-	cad.Timezone = strings.TrimSpace(cad.Timezone)
-	if cad.Timezone == "" {
-		cad.Timezone = "UTC"
-	}
-	return cad
 }
 
 func cleanUniqueIDs(ids []string) []string {
@@ -2488,23 +2188,68 @@ func newWorkDemoData(d *demoState) *workDemoData {
 	h9, m0 := 9, 0
 	h17, m30 := 17, 30
 	iv6 := 6
+	grace60 := 60
+	waitDeadline := now.Add(6 * time.Hour)
+	ghSrc := "github"
+	ghKey := "oldwinter/linger#1245"
+	prKey := "oldwinter/linger#1265"
+	modelSonnet := "claude-sonnet-4"
+	effortHigh := "high"
+	runsInThread := "new_thread"
+	resultsToThread := "thread"
+	precheckCmd := "git status --porcelain"
+	fireStatusFired := "fired"
+	fireStatusPrecheck := "skipped_precheck"
+	fireStatusEvent := "event_triggered"
+	fireAt1 := now.Add(-2 * time.Hour)
+	fireAt2 := now.Add(-5 * time.Hour)
+	headSHA := "6dc7f0170"
+	wiDemo1 := "wi_demo_1"
+	runSum1 := "Scanning overnight CI pipelines"
+	runSum2 := "Posted morning standup digest with 2 active tasks"
+	runErr1 := "Precheck command exited with status 1 (clean working tree)"
 	dailyCad, _ := json.Marshal(api.RoutineCadence{Kind: "daily", Timezone: "Asia/Shanghai", Hour: &h9, Minute: &m0})
 	weeklyCad, _ := json.Marshal(api.RoutineCadence{Kind: "weekly", Timezone: "UTC", Hour: &h17, Minute: &m30, Weekdays: []string{"monday", "friday"}})
 	intervalCad, _ := json.Marshal(api.RoutineCadence{Kind: "every_n_hours", Timezone: "UTC", IntervalHours: &iv6})
+	onceWaitCad, _ := json.Marshal(api.RoutineCadence{
+		Kind:            "once_wait",
+		Timezone:        "UTC",
+		RunAt:           &waitDeadline,
+		WaitEventSource: &ghSrc,
+		WaitEventKey:    &ghKey,
+		WaitEventKinds:  []string{"workflow_finished:failure", "ci_passed"},
+	})
+	watchPrCad, _ := json.Marshal(api.RoutineCadence{
+		Kind:            "once_wait",
+		Timezone:        "UTC",
+		RunAt:           &waitDeadline,
+		WaitEventSource: &ghSrc,
+		WaitEventKey:    &prKey,
+		WaitEventKinds:  []string{"ci_failed", "ci_passed", "pr_merged"},
+	})
 
 	routines := []api.Routine{
 		{
-			ID:               "rt_demo_1",
-			RoomID:           "room_acme",
-			Name:             "Morning release standup digest",
-			Instruction:      "Summarize overnight CI status, open blockers, and pending approval cards.",
-			Enabled:          true,
-			Revision:         2,
-			Cadence:          dailyCad,
-			NextRunAt:        timePtr(now.Add(6 * time.Hour)),
-			CreatedByActorID: human.ID,
-			CreatedAt:        now.Add(-72 * time.Hour),
-			UpdatedAt:        now.Add(-2 * time.Hour),
+			ID:                      "rt_demo_1",
+			RoomID:                  "room_acme",
+			Name:                    "Morning release standup digest",
+			Instruction:             "Summarize overnight CI status, open blockers, and pending approval cards.",
+			Enabled:                 true,
+			Revision:                2,
+			MentionActorID:          &scout.ID,
+			Cadence:                 dailyCad,
+			ModelOverride:           &modelSonnet,
+			ReasoningEffortOverride: &effortHigh,
+			WorkItemID:              &wiDemo1,
+			MissedRunGraceMinutes:   &grace60,
+			RunsInMode:              &runsInThread,
+			ResultsToMode:           &resultsToThread,
+			LastFireStatus:          &fireStatusFired,
+			LastFireAt:              &fireAt1,
+			NextRunAt:               timePtr(now.Add(6 * time.Hour)),
+			CreatedByActorID:        human.ID,
+			CreatedAt:               now.Add(-72 * time.Hour),
+			UpdatedAt:               now.Add(-2 * time.Hour),
 		},
 		{
 			ID:               "rt_demo_2",
@@ -2514,6 +2259,9 @@ func newWorkDemoData(d *demoState) *workDemoData {
 			Enabled:          true,
 			Revision:         1,
 			Cadence:          weeklyCad,
+			PrecheckCommand:  &precheckCmd,
+			LastFireStatus:   &fireStatusPrecheck,
+			LastFireAt:       &fireAt2,
 			NextRunAt:        timePtr(now.Add(24 * time.Hour)),
 			CreatedByActorID: human.ID,
 			CreatedAt:        now.Add(-48 * time.Hour),
@@ -2530,6 +2278,88 @@ func newWorkDemoData(d *demoState) *workDemoData {
 			CreatedByActorID: human.ID,
 			CreatedAt:        now.Add(-96 * time.Hour),
 			UpdatedAt:        now.Add(-14 * time.Hour),
+		},
+		{
+			ID:               "rt_demo_4",
+			RoomID:           "room_release",
+			Name:             "Wait for Wave 2A workflow completion",
+			Instruction:      "Report CI outcome for PR #1245 as soon as the workflow finishes.",
+			Enabled:          true,
+			Revision:         1,
+			Cadence:          onceWaitCad,
+			LastFireStatus:   &fireStatusEvent,
+			LastFireAt:       &fireAt1,
+			NextRunAt:        &waitDeadline,
+			CreatedByActorID: human.ID,
+			CreatedAt:        now.Add(-3 * time.Hour),
+			UpdatedAt:        now.Add(-30 * time.Minute),
+		},
+		{
+			ID:          "rt_demo_5",
+			RoomID:      "room_release",
+			Name:        "Watch PR #1265 CI & merge readiness",
+			Instruction: "Monitor PR #1265 CI failures and repair within bounded attempts.",
+			Enabled:     true,
+			Revision:    2,
+			Cadence:     watchPrCad,
+			WorkItemID:  &wiDemo1,
+			NextRunAt:   &waitDeadline,
+			WatchPR: &api.RoutineWatchPrState{
+				PRSubject:    prKey,
+				Attempt:      1,
+				MaxAttempts:  3,
+				LastHeadSHA:  &headSHA,
+				AwaitingPush: false,
+				WorkItemID:   &wiDemo1,
+			},
+			CreatedByActorID: human.ID,
+			CreatedAt:        now.Add(-4 * time.Hour),
+			UpdatedAt:        now.Add(-15 * time.Minute),
+		},
+	}
+
+	routineRuns := map[string][]api.RoutineRun{
+		"rt_demo_1": {
+			{
+				ID:          "rrun_demo_1",
+				TenantID:    demoTenantID,
+				RoomID:      "room_acme",
+				RoutineID:   "rt_demo_1",
+				TriggerKind: "scheduled",
+				Status:      "running",
+				StartedAt:   now.Add(-1 * time.Minute),
+				Summary:     &runSum1,
+				CreatedAt:   now.Add(-1 * time.Minute),
+				UpdatedAt:   now.Add(-30 * time.Second),
+			},
+			{
+				ID:          "rrun_demo_2",
+				TenantID:    demoTenantID,
+				RoomID:      "room_acme",
+				RoutineID:   "rt_demo_1",
+				TriggerKind: "manual",
+				Status:      "succeeded",
+				StartedAt:   now.Add(-2 * time.Hour),
+				FinishedAt:  timePtr(now.Add(-2*time.Hour + 32*time.Second)),
+				Summary:     &runSum2,
+				CreatedAt:   now.Add(-2 * time.Hour),
+				UpdatedAt:   now.Add(-2*time.Hour + 32*time.Second),
+			},
+		},
+		"rt_demo_2": {
+			{
+				ID:           "rrun_demo_3",
+				TenantID:     demoTenantID,
+				RoomID:       "room_release",
+				RoutineID:    "rt_demo_2",
+				TriggerKind:  "scheduled",
+				Status:       "skipped_precheck",
+				StartedAt:    now.Add(-5 * time.Hour),
+				FinishedAt:   timePtr(now.Add(-5*time.Hour + 2*time.Second)),
+				ErrorMessage: &runErr1,
+				CreatedAt:    now.Add(-5 * time.Hour),
+				UpdatedAt:    now.Add(-5*time.Hour + 2*time.Second),
+			},
 		},
 	}
 
@@ -2563,6 +2393,7 @@ func newWorkDemoData(d *demoState) *workDemoData {
 		taskConvs:   taskConvs,
 		taskRuns:    taskRuns,
 		routines:    routines,
+		routineRuns: routineRuns,
 		pocketToday: today,
 		pocketNotes: pocketNotes,
 	}

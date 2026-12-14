@@ -1,0 +1,671 @@
+package corebridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+)
+
+var routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+
+// --- Routines ---
+
+func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		Refresh bool   `json:"refresh,omitempty"`
+		RoomID  string `json:"room_id,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomFilter := strings.TrimSpace(p.RoomID)
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		all := append([]api.Routine(nil), demo.routines...)
+		ws.mu.Unlock()
+		out := filterRoutinesByRoom(all, roomFilter)
+		return WorkRoutineListResultDTO{Items: nonNilSlice(out), Demo: true}, "", nil
+	}
+
+	snap := r.store.Snapshot()
+	client := r.store.Client()
+	if roomFilter != "" && client != nil {
+		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online)
+		if err != nil {
+			code, mappedErr := classifyRoutineAPIError(client, err, false)
+			return nil, code, mappedErr
+		}
+		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: offline}, "", nil
+	}
+	if client == nil || !snap.Online {
+		items := filterRoutinesByRoom(snap.Routines, roomFilter)
+		if roomFilter == "" {
+			items = filterGlobalRoutinesForActiveHelpers(snap, items)
+		}
+		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: true}, "", nil
+	}
+
+	if p.Refresh {
+		if err := r.store.RefreshRoutines(ctx); err != nil {
+			code, mappedErr := classifyRoutineAPIError(client, err, false)
+			return nil, code, mappedErr
+		}
+		snap = r.store.Snapshot()
+	}
+	return WorkRoutineListResultDTO{Items: nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines))}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoomID                  string             `json:"room_id"`
+		Name                    string             `json:"name"`
+		Instruction             string             `json:"instruction"`
+		Cadence                 api.RoutineCadence `json:"cadence"`
+		Enabled                 *bool              `json:"enabled,omitempty"`
+		MentionActorID          *string            `json:"mention_actor_id,omitempty"`
+		ModelOverride           *string            `json:"model_override,omitempty"`
+		ReasoningEffortOverride *string            `json:"reasoning_effort_override,omitempty"`
+		WorkItemID              *string            `json:"work_item_id,omitempty"`
+		MissedRunGraceMinutes   *int               `json:"missed_run_grace_minutes,omitempty"`
+		RunsInMode              *string            `json:"runs_in_mode,omitempty"`
+		ResultsToMode           *string            `json:"results_to_mode,omitempty"`
+		PrecheckCommand         *string            `json:"precheck_command,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomID := strings.TrimSpace(p.RoomID)
+	name := strings.TrimSpace(p.Name)
+	instr := strings.TrimSpace(p.Instruction)
+	if roomID == "" || name == "" || instr == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.create requires room_id, name, and instruction")
+	}
+	cadence, cadErr := normalizeRoutineCadence(p.Cadence)
+	if cadErr != nil {
+		return nil, "INVALID_PAYLOAD", cadErr
+	}
+	mentionPtr := trimOptionalStringPtr(p.MentionActorID)
+	modelPtr := trimOptionalStringPtr(p.ModelOverride)
+	effortPtr := trimLowerOptionalStringPtr(p.ReasoningEffortOverride)
+	workItemPtr := trimOptionalStringPtr(p.WorkItemID)
+	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
+	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	precheckPtr := trimOptionalStringPtr(p.PrecheckCommand)
+	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineOptionalFields(modelPtr, precheckPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		cadRaw, _ := json.Marshal(cadence)
+		enabled := true
+		if p.Enabled != nil {
+			enabled = *p.Enabled
+		}
+		now := time.Now().UTC()
+		next := now.Add(time.Hour)
+		ws.mu.Lock()
+		demo.seq++
+		rt := api.Routine{
+			ID:                      fmt.Sprintf("rt_demo_%d", demo.seq),
+			RoomID:                  roomID,
+			Name:                    name,
+			Instruction:             instr,
+			Enabled:                 enabled,
+			Revision:                1,
+			MentionActorID:          mentionPtr,
+			Cadence:                 cadRaw,
+			ModelOverride:           modelPtr,
+			ReasoningEffortOverride: effortPtr,
+			WorkItemID:              workItemPtr,
+			MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
+			RunsInMode:              runsInPtr,
+			ResultsToMode:           resultsToPtr,
+			PrecheckCommand:         precheckPtr,
+			NextRunAt:               &next,
+			CreatedByActorID:        "act_alex",
+			CreatedAt:               now,
+			UpdatedAt:               now,
+		}
+		demo.routines = append([]api.Routine{rt}, demo.routines...)
+		ws.mu.Unlock()
+		r.coalescer.MarkDirty("work")
+		return map[string]any{"routine": rt, "demo": true}, "", nil
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	saved, err := client.CreateRoomRoutineTyped(ctx, roomID, api.RoutineCreateInput{
+		Name:                    name,
+		Instruction:             instr,
+		Cadence:                 cadence,
+		Enabled:                 p.Enabled,
+		MentionActorID:          mentionPtr,
+		ModelOverride:           modelPtr,
+		ReasoningEffortOverride: effortPtr,
+		WorkItemID:              workItemPtr,
+		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
+		RunsInMode:              runsInPtr,
+		ResultsToMode:           resultsToPtr,
+		PrecheckCommand:         precheckPtr,
+	})
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	r.store.ApplyRoutineChange(ctx, client, saved.ID, &saved)
+	r.coalescer.MarkDirty("work")
+	return map[string]any{"routine": saved}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID               string              `json:"routine_id"`
+		ExpectedRevision        int64               `json:"expected_revision"`
+		Name                    *string             `json:"name,omitempty"`
+		Instruction             *string             `json:"instruction,omitempty"`
+		Cadence                 *api.RoutineCadence `json:"cadence,omitempty"`
+		Enabled                 *bool               `json:"enabled,omitempty"`
+		MentionActorID          api.OptionalString  `json:"mention_actor_id"`
+		ModelOverride           api.OptionalString  `json:"model_override"`
+		ReasoningEffortOverride api.OptionalString  `json:"reasoning_effort_override"`
+		WorkItemID              api.OptionalString  `json:"work_item_id"`
+		MissedRunGraceMinutes   api.OptionalInt     `json:"missed_run_grace_minutes"`
+		RunsInMode              *string             `json:"runs_in_mode,omitempty"`
+		ResultsToMode           *string             `json:"results_to_mode,omitempty"`
+		PrecheckCommand         api.OptionalString  `json:"precheck_command"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID := strings.TrimSpace(p.RoutineID)
+	if routineID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires routine_id")
+	}
+	var namePtr *string
+	if p.Name != nil {
+		trimmed := strings.TrimSpace(*p.Name)
+		if trimmed == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine name cannot be empty")
+		}
+		namePtr = &trimmed
+	}
+	var instrPtr *string
+	if p.Instruction != nil {
+		trimmed := strings.TrimSpace(*p.Instruction)
+		if trimmed == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine instruction cannot be empty")
+		}
+		instrPtr = &trimmed
+	}
+	var cadPtr *api.RoutineCadence
+	if p.Cadence != nil {
+		norm, cadErr := normalizeRoutineCadence(*p.Cadence)
+		if cadErr != nil {
+			return nil, "INVALID_PAYLOAD", cadErr
+		}
+		cadPtr = &norm
+	}
+	mentionOpt := normalizeOptionalString(p.MentionActorID, false)
+	modelOpt := normalizeOptionalString(p.ModelOverride, false)
+	effortOpt := normalizeOptionalString(p.ReasoningEffortOverride, true)
+	workItemOpt := normalizeOptionalString(p.WorkItemID, false)
+	precheckOpt := normalizeOptionalString(p.PrecheckCommand, false)
+	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
+	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineOptionalFields(modelOpt.Value, precheckOpt.Value); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	hasField := namePtr != nil || instrPtr != nil || cadPtr != nil || p.Enabled != nil ||
+		mentionOpt.Set || modelOpt.Set || effortOpt.Set || workItemOpt.Set ||
+		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil || precheckOpt.Set
+	if !hasField {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires at least one field")
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		for i := range demo.routines {
+			if demo.routines[i].ID == routineID {
+				if namePtr != nil {
+					demo.routines[i].Name = *namePtr
+				}
+				if instrPtr != nil {
+					demo.routines[i].Instruction = *instrPtr
+				}
+				if p.Enabled != nil {
+					demo.routines[i].Enabled = *p.Enabled
+				}
+				if cadPtr != nil {
+					raw, _ := json.Marshal(*cadPtr)
+					demo.routines[i].Cadence = raw
+				}
+				if mentionOpt.Set {
+					demo.routines[i].MentionActorID = mentionOpt.Value
+				}
+				if modelOpt.Set {
+					demo.routines[i].ModelOverride = modelOpt.Value
+				}
+				if effortOpt.Set {
+					demo.routines[i].ReasoningEffortOverride = effortOpt.Value
+				}
+				if workItemOpt.Set {
+					demo.routines[i].WorkItemID = workItemOpt.Value
+				}
+				if p.MissedRunGraceMinutes.Set {
+					demo.routines[i].MissedRunGraceMinutes = p.MissedRunGraceMinutes.Value
+				}
+				if runsInPtr != nil {
+					demo.routines[i].RunsInMode = runsInPtr
+				}
+				if resultsToPtr != nil {
+					demo.routines[i].ResultsToMode = resultsToPtr
+				}
+				if precheckOpt.Set {
+					demo.routines[i].PrecheckCommand = precheckOpt.Value
+				}
+				demo.routines[i].Revision++
+				demo.routines[i].UpdatedAt = time.Now().UTC()
+				updated := demo.routines[i]
+				r.coalescer.MarkDirty("work")
+				return map[string]any{"routine": updated, "demo": true}, "", nil
+			}
+		}
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	rev := r.resolveRoutineRevision(routineID, p.ExpectedRevision)
+	updated, err := client.UpdateRoutineTyped(ctx, routineID, api.RoutineUpdateInput{
+		ExpectedRevision:        rev,
+		Name:                    namePtr,
+		Instruction:             instrPtr,
+		Cadence:                 cadPtr,
+		Enabled:                 p.Enabled,
+		MentionActorID:          mentionOpt,
+		ModelOverride:           modelOpt,
+		ReasoningEffortOverride: effortOpt,
+		WorkItemID:              workItemOpt,
+		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
+		RunsInMode:              runsInPtr,
+		ResultsToMode:           resultsToPtr,
+		PrecheckCommand:         precheckOpt,
+	})
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
+	r.coalescer.MarkDirty("work")
+	return map[string]any{"routine": updated}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID string `json:"routine_id"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID := strings.TrimSpace(p.RoutineID)
+	if routineID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runNow requires routine_id")
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		for i := range demo.routines {
+			if demo.routines[i].ID == routineID {
+				demo.routines[i].UpdatedAt = time.Now().UTC()
+				updated := demo.routines[i]
+				r.coalescer.MarkDirty("work")
+				return map[string]any{"routine": updated, "demo": true}, "", nil
+			}
+		}
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	updated, err := client.RunRoutineNowTyped(ctx, routineID)
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
+	r.coalescer.MarkDirty("work")
+	return map[string]any{"routine": updated}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID        string `json:"routine_id"`
+		ExpectedRevision int64  `json:"expected_revision"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID := strings.TrimSpace(p.RoutineID)
+	if routineID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.delete requires routine_id")
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		kept := make([]api.Routine, 0, len(demo.routines))
+		found := false
+		for _, rt := range demo.routines {
+			if rt.ID == routineID {
+				found = true
+				continue
+			}
+			kept = append(kept, rt)
+		}
+		if !found {
+			return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
+		}
+		demo.routines = kept
+		r.coalescer.MarkDirty("work")
+		return map[string]any{"deleted": true, "routine_id": routineID, "demo": true}, "", nil
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	rev := r.resolveRoutineRevision(routineID, p.ExpectedRevision)
+	if err := client.DeleteRoutineWithRevision(ctx, routineID, rev); err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	r.store.ApplyRoutineChange(ctx, client, routineID, nil)
+	r.coalescer.MarkDirty("work")
+	return map[string]any{"deleted": true, "routine_id": routineID}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineRuns(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID string `json:"routine_id"`
+		Limit     int    `json:"limit,omitempty"`
+		Cursor    string `json:"cursor,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID := strings.TrimSpace(p.RoutineID)
+	if routineID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runs requires routine_id")
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		items := append([]api.RoutineRun(nil), demo.routineRuns[routineID]...)
+		ws.mu.Unlock()
+		return WorkRoutineRunListResultDTO{
+			RoutineID: routineID,
+			Items:     nonNilSlice(items),
+			Demo:      true,
+		}, "", nil
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	page, err := client.ListRoutineRuns(ctx, routineID, limit, strings.TrimSpace(p.Cursor))
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	nextCursor := ""
+	if page.Page.NextCursor != nil {
+		nextCursor = strings.TrimSpace(*page.Page.NextCursor)
+	}
+	return WorkRoutineRunListResultDTO{
+		RoutineID:  routineID,
+		Items:      nonNilSlice(page.Items),
+		NextCursor: nextCursor,
+		HasMore:    page.Page.HasMore,
+	}, "", nil
+}
+
+func (r *Runtime) handleWorkRoutineRunCancel(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID string `json:"routine_id"`
+		RunID     string `json:"run_id"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID := strings.TrimSpace(p.RoutineID)
+	runID := strings.TrimSpace(p.RunID)
+	if routineID == "" || runID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runCancel requires routine_id and run_id")
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		runs := demo.routineRuns[routineID]
+		for i := range runs {
+			if runs[i].ID == runID {
+				if runs[i].Status != "running" {
+					return nil, "CONFLICT", errors.New("corebridge: demo routine run is no longer running")
+				}
+				now := time.Now().UTC()
+				if strings.HasSuffix(runID, "_async") {
+					runs[i].CancellationRequestedAt = &now
+					runs[i].UpdatedAt = now
+					demo.routineRuns[routineID] = runs
+					r.coalescer.MarkDirty("work")
+					return WorkRoutineRunCancelResultDTO{
+						Run:        runs[i],
+						StatusCode: http.StatusAccepted,
+						Accepted:   true,
+						Demo:       true,
+					}, "", nil
+				}
+				runs[i].Status = "canceled"
+				runs[i].FinishedAt = &now
+				runs[i].UpdatedAt = now
+				demo.routineRuns[routineID] = runs
+				r.coalescer.MarkDirty("work")
+				return WorkRoutineRunCancelResultDTO{
+					Run:        runs[i],
+					StatusCode: http.StatusOK,
+					Accepted:   false,
+					Demo:       true,
+				}, "", nil
+			}
+		}
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine run %q not found", runID)
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	run, statusCode, err := client.CancelRoutineRun(ctx, routineID, runID)
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, true)
+		return nil, code, mappedErr
+	}
+	r.coalescer.MarkDirty("work")
+	return WorkRoutineRunCancelResultDTO{
+		Run:        run,
+		StatusCode: statusCode,
+		Accepted:   statusCode == http.StatusAccepted,
+	}, "", nil
+}
+
+func filterRoutinesByRoom(items []api.Routine, roomID string) []api.Routine {
+	if roomID == "" {
+		return items
+	}
+	out := make([]api.Routine, 0, len(items))
+	for _, rt := range items {
+		if rt.RoomID == roomID {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error) {
+	cad.Kind = strings.ToLower(strings.TrimSpace(cad.Kind))
+	if cad.Kind == "" {
+		return api.RoutineCadence{}, errors.New("corebridge: cadence.kind is required")
+	}
+	cad.Timezone = strings.TrimSpace(cad.Timezone)
+	if cad.Timezone == "" {
+		cad.Timezone = "UTC"
+	}
+	cad.WaitEventSource = trimLowerOptionalStringPtr(cad.WaitEventSource)
+	cad.WaitEventKey = trimOptionalStringPtr(cad.WaitEventKey)
+	if len(cad.WaitEventKinds) > 0 {
+		cleaned := make([]string, 0, len(cad.WaitEventKinds))
+		for _, k := range cad.WaitEventKinds {
+			v := strings.ToLower(strings.TrimSpace(k))
+			if v != "" && !slices.Contains(cleaned, v) {
+				cleaned = append(cleaned, v)
+			}
+		}
+		cad.WaitEventKinds = cleaned
+	}
+	return cad, nil
+}
+
+func trimOptionalStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*v)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
+func trimLowerOptionalStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*v))
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
+func normalizeOptionalString(opt api.OptionalString, lower bool) api.OptionalString {
+	if !opt.Set {
+		return opt
+	}
+	if lower {
+		return api.OptionalString{Set: true, Value: trimLowerOptionalStringPtr(opt.Value)}
+	}
+	return api.OptionalString{Set: true, Value: trimOptionalStringPtr(opt.Value)}
+}
+
+func validateRoutineOrchestrationModes(runsIn, resultsTo *string) error {
+	if runsIn == nil || resultsTo == nil {
+		return nil
+	}
+	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none") {
+		return errors.New("corebridge: runs_in_mode=new_thread requires results_to_mode=thread")
+	}
+	if *runsIn == "fresh_session" && *resultsTo == "thread" {
+		return errors.New("corebridge: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread")
+	}
+	return nil
+}
+
+func validateRoutineOptionalFields(modelOverride, precheckCommand *string) error {
+	if modelOverride != nil && !routineModelOverridePattern.MatchString(*modelOverride) {
+		return errors.New("corebridge: model_override cannot contain whitespace and must be a valid model identifier")
+	}
+	if precheckCommand != nil {
+		if utf8.RuneCountInString(*precheckCommand) > 1000 || strings.ContainsAny(*precheckCommand, "\r\n\x00") {
+			return errors.New("corebridge: precheck_command must be a single line up to 1000 characters")
+		}
+	}
+	return nil
+}
+
+func classifyRoutineAPIError(client *api.Client, err error, isRunCancel bool) (string, error) {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) {
+		return "", err
+	}
+	if isRunCancel {
+		if (apiErr.StatusCode == http.StatusForbidden && apiErr.IsCode("FORBIDDEN_PATH")) ||
+			(apiErr.StatusCode == http.StatusNotFound && client != nil && client.Mode() != api.AuthModeDirect && !apiErr.IsCode("NOT_FOUND")) {
+			return "CANCEL_UNSUPPORTED_VIA_GATEWAY", errors.New(i18n.T("work.routines.err.cancel_unsupported_gateway"))
+		}
+	}
+	code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+	switch code {
+	case "ROUTINE_APP_LISTENER", "ROUTINE_AGENT_UNAVAILABLE", "REMINDER_LIMIT_REACHED", "ROOM_ARCHIVED":
+		return code, err
+	}
+	switch {
+	case apiErr.IsUnauthenticated():
+		return "UNAUTHORIZED", err
+	case apiErr.IsConflict():
+		return "CONFLICT", err
+	case apiErr.StatusCode == http.StatusNotFound || code == "NOT_FOUND":
+		return "NOT_FOUND", err
+	case apiErr.StatusCode == http.StatusForbidden || code == "FORBIDDEN":
+		return "FORBIDDEN", err
+	case apiErr.StatusCode == http.StatusTooManyRequests || code == "RATE_LIMITED":
+		return "RATE_LIMITED", err
+	case apiErr.StatusCode == http.StatusBadRequest || code == "INVALID_REQUEST":
+		return "INVALID_REQUEST", err
+	default:
+		return "", err
+	}
+}

@@ -1864,6 +1864,10 @@ func decodePayload(raw json.RawMessage, dst any) error {
 }
 
 func classifyErrorCode(err error) string {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.IsConflict() {
+		return "CONFLICT"
+	}
 	switch {
 	case errors.Is(err, api.ErrUnauthorized):
 		return "UNAUTHORIZED"
