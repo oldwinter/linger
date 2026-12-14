@@ -1,11 +1,14 @@
 package precheck
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func setupTestGrantRoot(t *testing.T) (string, string) {
@@ -39,11 +42,23 @@ func TestParseAndValidateAcceptsSafeReadOnlyCommands(t *testing.T) {
 	}{
 		{"git_status", "git status --porcelain", 1},
 		{"git_log_single_quoted_format", "git log -n 5 --format='%h %s'", 1},
+		{"git_log_pickaxe_attached", "git log -S'foo'", 1},
+		{"git_log_pickaxe_space", "git log -S foo", 1},
+		{"git_log_pickaxe_with_O", "git log -S'OrderBy'", 1},
+		{"git_log_line_range_safe", "git log -L 1,5:README.md", 1},
 		{"git_diff_stat", "git diff --stat", 1},
+		{"git_diff_pickaxe_attached", "git diff -S'foo'", 1},
+		{"git_diff_pickaxe_space", "git diff -S foo", 1},
+		{"git_diff_pickaxe_with_O", "git diff -S'OrderBy'", 1},
 		{"git_rev_parse", "git rev-parse HEAD", 1},
 		{"git_branch_all", "git branch -a", 1},
 		{"git_ls_files", "git ls-files", 1},
+		{"git_ls_files_exclude_pattern_X", "git ls-files -x '*.XML'", 1},
+		{"git_blame_plain", "git blame README.md", 1},
 		{"git_blame_safe", "git blame -L 1,10 README.md", 1},
+		{"git_blame_func_with_S", "git blame -L:SearchFunc README.md", 1},
+		{"git_blame_copy_flag", "git blame -C README.md", 1},
+		{"git_blame_no_pager", "git --no-pager blame -L 1,5 README.md", 1},
 		{"git_C_inside_grant", "git -C src status --short", 1},
 		{"gh_pr_list", "gh pr list --state open --json number,title", 1},
 		{"gh_issue_view", "gh issue view 42", 1},
@@ -161,8 +176,43 @@ func TestParseAndValidateRejectsUnsafeShellConstructsAndMutations(t *testing.T) 
 		{"git_blame_mailmap", "git blame --mailmap README.md"},
 		{"git_ls_files_pathspec_from_file", "git ls-files --pathspec-from-file=../secret.txt"},
 		{"git_ls_files_short_X", "git ls-files -X ../secret.txt"},
+		{"git_ls_files_bundled_mX", "git ls-files -mX../secret.txt"},
+		{"git_ls_files_bundled_iX_dotenv", "git ls-files -iX.env"},
+		{"git_ls_files_abbrev_exclude_f", "git ls-files --exclude-f=../secret.txt"},
+		{"git_ls_files_abbrev_exclude_p", "git ls-files --exclude-p=.env"},
+		{"git_blame_short_S_sticky_abs", "git blame -S/etc/passwd README.md"},
+		{"git_blame_short_S_space_abs", "git blame -S /etc/passwd README.md"},
+		{"git_blame_short_S_sticky_parent", "git blame -S../secret.txt README.md"},
+		{"git_blame_short_S_space_parent", "git blame -S ../secret.txt README.md"},
+		{"git_blame_short_S_sticky_dotenv", "git blame -S.env README.md"},
+		{"git_blame_short_S_space_dotenv", "git blame -S .env README.md"},
+		{"git_blame_short_nS_dotenv", "git blame -nS.env README.md"},
+		{"git_blame_short_wS_space_outside", "git blame -wS ../secret.txt README.md"},
+		{"git_blame_short_bnS_parent", "git blame -bnS../secret.txt README.md"},
+		{"git_no_pager_blame_short_S_dotenv", "git --no-pager blame -S.env README.md"},
+		{"git_literal_pathspecs_blame_short_S", "git --literal-pathspecs blame -S../secret.txt README.md"},
+		{"git_C_src_blame_short_S_dotenv", "git -C src blame -S.env README.md"},
+		{"git_annotate_short_S_dotenv", "git annotate -S.env README.md"},
+		{"git_P_annotate_short_S_hosts", "git -P annotate -S/etc/hosts README.md"},
+		{"git_diff_bundled_wO_outside", "git diff -wO../secret.txt"},
+		{"git_diff_bundled_pO_dotenv", "git diff -pO .env"},
+		{"git_log_bundled_wO_outside", "git log -1 -p -wO../secret.txt"},
+		{"git_show_bundled_uO_dotenv", "git show -uO.env HEAD"},
+		{"git_diff_implicit_no_index_dev_null", "git diff /dev/null ../secret.txt"},
+		{"git_diff_implicit_no_index_parent", "git diff README.md ../secret.txt"},
+		{"git_diff_implicit_no_index_double_dash", "git diff -- README.md ../secret.txt"},
+		{"git_diff_skip_to_dotenv", "git diff --skip-to .env"},
+		{"git_diff_relative_dotenv", "git diff --relative=.env"},
+		{"git_diff_relative_outside", "git diff --relative=../secret.txt"},
 		{"git_show_head_dotenv", "git show HEAD:.env"},
+		{"git_show_stage0_dotenv", "git show :0:.env"},
+		{"git_show_stage0_dot_dotenv", "git show :0:./.env"},
 		{"git_show_head_parent_escape", "git show HEAD:../secret.txt"},
+		{"git_log_L_sticky_dotenv", "git log -L1,1:.env"},
+		{"git_log_L_func_dotenv", "git log -L :SECRET:.env"},
+		{"git_log_L_outside", "git log -L 1,1:../secret.txt"},
+		{"git_log_use_mailmap", "git log --use-mailmap -1"},
+		{"git_rev_parse_resolve_git_dir", "git rev-parse --resolve-git-dir ../secret.txt"},
 		{"gh_api_dot_graphql", "gh api ./graphql"},
 		{"gh_api_parent_graphql", "gh api /repos/../graphql"},
 		{"gh_api_url_parent_graphql", "gh api https://api.github.com/repos/../graphql"},
@@ -196,5 +246,103 @@ func TestConfinePathRejectsSymlinkEscape(t *testing.T) {
 		t.Fatal("expected symlink pointing outside WorkspaceGrant to be rejected")
 	} else if !strings.Contains(strings.ToLower(err.Error()), "escapes workspace grant") {
 		t.Fatalf("unexpected error for symlink escape: %v", err)
+	}
+}
+
+func TestRunGitBlameShortSAndFileReadAttacksZeroLeak(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	outer, grant := setupTestGrantRoot(t)
+
+	const (
+		outsideSecret = "SYNTH_OUTSIDE_SECRET_1149_9991"
+		dotenvSecret  = "SYNTH_DOTENV_SECRET_1149_7772"
+	)
+	outsideFile := filepath.Join(outer, "outside_secret.txt")
+	if err := os.WriteFile(outsideFile, []byte(outsideSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write outside_secret.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grant, ".env"), []byte("APP_TOKEN="+dotenvSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = grant
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.test",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.test",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	runGit("add", "README.md")
+	runGit("commit", "-q", "-m", "initial commit")
+
+	attackCommands := []string{
+		"git blame '-S" + outsideFile + "' README.md",
+		"git blame -S '" + outsideFile + "' README.md",
+		"git blame -S../outside_secret.txt README.md",
+		"git blame -S.env README.md",
+		"git blame -S .env README.md",
+		"git blame -nS.env README.md",
+		"git blame -wS '" + outsideFile + "' README.md",
+		"git blame -bnS../outside_secret.txt README.md",
+		"git --no-pager blame -S.env README.md",
+		"git annotate -S.env README.md",
+		"git -P annotate '-S" + outsideFile + "' README.md",
+		"git diff /dev/null '" + outsideFile + "'",
+		"git diff README.md ../outside_secret.txt",
+		"git log -L1,1:.env",
+		"git show :0:.env",
+	}
+
+	for _, cmd := range attackCommands {
+		if parsed, err := ParseAndValidate(cmd, grant); err == nil {
+			t.Fatalf("ParseAndValidate(%q) unexpectedly succeeded: %+v", cmd, parsed)
+		}
+		res, err := Run(context.Background(), Request{
+			Command:   cmd,
+			GrantRoot: grant,
+			Timeout:   5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run(%q) returned unexpected err: %v", cmd, err)
+		}
+		if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+			t.Fatalf("Run(%q) = %+v, want RejectedByPolicy=true Passed=false ExitCode=-1", cmd, res)
+		}
+		combined := res.Output + "\n" + res.Detail
+		if strings.Contains(combined, outsideSecret) || strings.Contains(combined, dotenvSecret) {
+			t.Fatalf("Run(%q) leaked secret in output/detail: %q", cmd, combined)
+		}
+	}
+
+	// Verify legitimate git blame and git log -S pickaxe searches still succeed.
+	safeCommands := []string{
+		"git blame README.md",
+		"git blame -L 1,1 README.md",
+		"git log -S'repo' --oneline",
+		"git log -S repo --oneline",
+	}
+	for _, cmd := range safeCommands {
+		res, err := Run(context.Background(), Request{
+			Command:   cmd,
+			GrantRoot: grant,
+			Timeout:   5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run(%q) returned unexpected err: %v", cmd, err)
+		}
+		if !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 {
+			t.Fatalf("safe command %q failed unexpectedly: %+v", cmd, res)
+		}
 	}
 }
