@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { requestBodyText } from "@linger/service-kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -171,7 +173,8 @@ vi.mock("../shell/messages.html", () => ({
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
-const { EventBus } = await import("./modules.js");
+const { ConfigStore } = await import("./config.js");
+const { EventBus, ModuleHost } = await import("./modules.js");
 const { LanguageModule } = await import("./language.js");
 const {
   AUTO_CLOSE_MS,
@@ -184,7 +187,8 @@ const {
   quickPanelResizedBounds,
   quickPanelWindowOptions,
 } = await import("./quick-note.js");
-const { stubModule, testHost } = await import("./test-support.js");
+const { silentLog, stubModule, tempDirectory, testHost } =
+  await import("./test-support.js");
 
 const SERVER = "http://localhost:3000";
 const TENANT = "tenant-1";
@@ -995,5 +999,455 @@ describe("QuickNoteModule", () => {
     });
 
     await host.stop("quit");
+  });
+
+  it("scopes Another Me room cache by (serverUrl, tenantId) across server.changed and direct scope switches", async () => {
+    const SERVER_A = "https://server-a.example.test";
+    const SERVER_B = "https://server-b.example.test";
+    const requests: { origin: string; method: string; path: string }[] = [];
+    const json = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      requests.push({ origin: url.origin, method, path: url.pathname });
+      if (
+        url.origin === SERVER_A &&
+        url.pathname === "/v0/tenants/tenant-a/another-me"
+      ) {
+        return json({ agent_actor_id: "actor-a", room_id: "room_tenant_a" });
+      }
+      if (
+        url.origin === SERVER_B &&
+        url.pathname === "/v0/tenants/tenant-b/another-me"
+      ) {
+        return json({ agent_actor_id: "actor-b", room_id: "room_tenant_b" });
+      }
+      if (
+        url.origin === SERVER_B &&
+        url.pathname === "/v0/tenants/tenant-c/another-me"
+      ) {
+        return json({ agent_actor_id: "actor-c", room_id: "room_tenant_c" });
+      }
+      if (
+        url.pathname.endsWith("/agents") ||
+        url.pathname.endsWith("/local-computers")
+      ) {
+        return json({ items: [] });
+      }
+      if (method === "GET" && url.pathname.endsWith("/side-chats")) {
+        return json({ items: [] });
+      }
+      if (method === "POST" && url.pathname.endsWith("/side-chats")) {
+        return json(
+          {
+            id: `sc-${url.pathname.split("/")[3]}`,
+            title: "Quick Ask",
+            run_state: "running",
+            updated_at: "2026-12-14T10:00:00Z",
+          },
+          201,
+        );
+      }
+      if (method === "PATCH" && url.pathname.includes("/side-chats/")) {
+        return json({ id: "sc-room_tenant_b", title: "Quick Ask" });
+      }
+      if (
+        url.pathname.endsWith("/messages") ||
+        url.pathname.endsWith("/run-statuses")
+      ) {
+        return json({ items: [] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
+      serverUrl: SERVER_A,
+      tenantId: "tenant-a",
+      computerId: "computer-1",
+    });
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new QuickNoteModule({
+      preload: "/preload/quick-note.cjs",
+      sessionCookie: vi.fn(async () => COOKIE),
+      openInMainWindow: vi.fn(),
+      fetcher,
+    });
+    const host = new ModuleHost([stubModule("Config"), language, module], {
+      config,
+      log: silentLog,
+      bus,
+    });
+    await host.start();
+    module.show("ask");
+    const win = fake.windows.at(-1)!;
+    const event = {
+      sender: win.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+
+    // Prime cache on Server A / Tenant A.
+    const askA = (await fake.handlers.get(QUICK_NOTE_IPC.askStart)!(event, {
+      prompt: "Hello A",
+    })) as { ok: boolean };
+    expect(askA.ok).toBe(true);
+    expect(requests).toContainEqual({
+      origin: SERVER_A,
+      method: "POST",
+      path: "/v0/rooms/room_tenant_a/side-chats",
+    });
+
+    // Switch via server.changed to Server B / Tenant B.
+    config.update({ serverUrl: SERVER_B, tenantId: "tenant-b" });
+    bus.emit("server.changed", SERVER_B);
+
+    const askB = (await fake.handlers.get(QUICK_NOTE_IPC.askStart)!(event, {
+      prompt: "Hello B",
+    })) as { ok: boolean };
+    expect(askB.ok).toBe(true);
+    expect(requests).toContainEqual({
+      origin: SERVER_B,
+      method: "GET",
+      path: "/v0/tenants/tenant-b/another-me",
+    });
+    expect(requests).toContainEqual({
+      origin: SERVER_B,
+      method: "POST",
+      path: "/v0/rooms/room_tenant_b/side-chats",
+    });
+    expect(
+      requests.some(
+        (r) => r.origin === SERVER_B && r.path.includes("room_tenant_a"),
+      ),
+    ).toBe(false);
+
+    // Promote on Server B also targets room_tenant_b.
+    const promoteB = (await fake.handlers.get(QUICK_NOTE_IPC.askPromote)!(
+      event,
+      "sc-room_tenant_b",
+    )) as { ok: boolean };
+    expect(promoteB.ok).toBe(true);
+    expect(requests).toContainEqual({
+      origin: SERVER_B,
+      method: "PATCH",
+      path: "/v0/rooms/room_tenant_b/side-chats/sc-room_tenant_b",
+    });
+
+    // Switch tenant directly WITHOUT emitting server.changed: scoped cache still misses.
+    module.show("dispatch");
+    const win2 = fake.windows.at(-1)!;
+    const event2 = {
+      sender: win2.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+    config.update({ serverUrl: SERVER_B, tenantId: "tenant-c" });
+    const dispatchC = (await fake.handlers.get(QUICK_NOTE_IPC.dispatch)!(
+      event2,
+      "Run task on tenant C",
+    )) as { ok: boolean };
+    expect(dispatchC.ok).toBe(true);
+    expect(requests).toContainEqual({
+      origin: SERVER_B,
+      method: "GET",
+      path: "/v0/tenants/tenant-c/another-me",
+    });
+    expect(requests).toContainEqual({
+      origin: SERVER_B,
+      method: "POST",
+      path: "/v0/rooms/room_tenant_c/side-chats",
+    });
+    expect(
+      requests.some(
+        (r) =>
+          r.origin === SERVER_B &&
+          r.method === "POST" &&
+          r.path === "/v0/rooms/room_tenant_b/side-chats" &&
+          requests.indexOf(r) >
+            requests.findIndex(
+              (x) => x.path === "/v0/tenants/tenant-c/another-me",
+            ),
+      ),
+    ).toBe(false);
+
+    // stop() clears cached roomId so restarting the module re-resolves /another-me.
+    const resolveCountBeforeStop = requests.filter(
+      (r) => r.path === "/v0/tenants/tenant-c/another-me",
+    ).length;
+    await host.stop("quit");
+    const restartedHost = new ModuleHost(
+      [stubModule("Config"), language, module],
+      { config, log: silentLog, bus },
+    );
+    await restartedHost.start();
+    module.show("dispatch");
+    const win3 = fake.windows.at(-1)!;
+    const event3 = {
+      sender: win3.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+    const dispatchAfterRestart = (await fake.handlers.get(
+      QUICK_NOTE_IPC.dispatch,
+    )!(event3, "After restart")) as { ok: boolean };
+    expect(dispatchAfterRestart.ok).toBe(true);
+    expect(
+      requests.filter((r) => r.path === "/v0/tenants/tenant-c/another-me")
+        .length,
+    ).toBe(resolveCountBeforeStop + 1);
+    await restartedHost.stop("quit");
+  });
+
+  it("ignores late in-flight /another-me resolution and stops polling across server.changed", async () => {
+    vi.useFakeTimers();
+    const SERVER_A = "https://server-a.example.test";
+    const SERVER_B = "https://server-b.example.test";
+    const requests: string[] = [];
+    let releaseServerAAnotherMe!: (res: Response) => void;
+    const serverAAnotherMeDeferred = new Promise<Response>((resolve) => {
+      releaseServerAAnotherMe = resolve;
+    });
+    let deferServerA = false;
+    const json = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      requests.push(`${method} ${url.origin}${url.pathname}`);
+      if (
+        url.origin === SERVER_A &&
+        url.pathname === "/v0/tenants/tenant-a/another-me"
+      ) {
+        if (deferServerA) return serverAAnotherMeDeferred;
+        return json({ agent_actor_id: "actor-a", room_id: "room_a" });
+      }
+      if (
+        url.origin === SERVER_B &&
+        url.pathname === "/v0/tenants/tenant-b/another-me"
+      ) {
+        return json({ agent_actor_id: "actor-b", room_id: "room_b" });
+      }
+      if (
+        url.pathname.endsWith("/agents") ||
+        url.pathname.endsWith("/local-computers")
+      ) {
+        return json({ items: [] });
+      }
+      if (method === "GET" && url.pathname.endsWith("/side-chats")) {
+        return json({ items: [] });
+      }
+      if (method === "POST" && url.pathname.endsWith("/side-chats")) {
+        return json(
+          {
+            id: url.origin === SERVER_A ? "sc-a" : "sc-b",
+            title: "Ask",
+            run_state: "running",
+            updated_at: "2026-12-14T10:00:00Z",
+          },
+          201,
+        );
+      }
+      if (url.pathname.endsWith("/messages")) {
+        return json({ items: [] });
+      }
+      if (url.pathname.endsWith("/run-statuses")) {
+        return json({ items: [{ status: "active", replied: false }] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
+      serverUrl: SERVER_A,
+      tenantId: "tenant-a",
+      computerId: "computer-1",
+    });
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new QuickNoteModule({
+      preload: "/preload/quick-note.cjs",
+      sessionCookie: vi.fn(async () => COOKIE),
+      fetcher,
+    });
+    const host = new ModuleHost([stubModule("Config"), language, module], {
+      config,
+      log: silentLog,
+      bus,
+    });
+    await host.start();
+    module.show("ask");
+    const win = fake.windows.at(-1)!;
+    const event = {
+      sender: win.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    };
+
+    // Start polling on Server A, then emit server.changed -> polling stops immediately.
+    const startedA = (await fake.handlers.get(QUICK_NOTE_IPC.askStart)!(event, {
+      prompt: "Watch me",
+    })) as { ok: boolean };
+    expect(startedA.ok).toBe(true);
+    const reqCountBeforeSwitch = requests.length;
+    config.update({ serverUrl: SERVER_B, tenantId: "tenant-b" });
+    bus.emit("server.changed", SERVER_B);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(requests.length).toBe(reqCountBeforeSwitch);
+    expect(win.webContents.send).not.toHaveBeenCalledWith(
+      QUICK_NOTE_IPC.askSnapshot,
+      expect.anything(),
+    );
+
+    // Switch back to Server A with a deferred /another-me, then switch to Server B before it resolves.
+    config.update({ serverUrl: SERVER_A, tenantId: "tenant-a" });
+    bus.emit("server.changed", SERVER_A);
+    deferServerA = true;
+    const staleAskPromise = fake.handlers.get(QUICK_NOTE_IPC.askStart)!(event, {
+      prompt: "In-flight on A",
+    }) as Promise<{ ok: boolean }>;
+    await vi.waitFor(() =>
+      expect(requests).toContain(
+        `GET ${SERVER_A}/v0/tenants/tenant-a/another-me`,
+      ),
+    );
+
+    // Switch to Server B and prime room_b while Server A's /another-me is still in-flight.
+    config.update({ serverUrl: SERVER_B, tenantId: "tenant-b" });
+    bus.emit("server.changed", SERVER_B);
+    const freshDispatchB = (await fake.handlers.get(QUICK_NOTE_IPC.dispatch)!(
+      event,
+      "Fresh on B",
+    )) as { ok: boolean };
+    expect(freshDispatchB.ok).toBe(true);
+
+    // Late resolution from Server A must abort without posting to room_a or clobbering Server B's cache.
+    releaseServerAAnotherMe(
+      json({ agent_actor_id: "actor-a", room_id: "room_a" }),
+    );
+    expect((await staleAskPromise).ok).toBe(false);
+    expect(
+      requests.filter(
+        (r) => r === `POST ${SERVER_A}/v0/rooms/room_a/side-chats`,
+      ),
+    ).toHaveLength(1);
+
+    const secondDispatchB = (await fake.handlers.get(QUICK_NOTE_IPC.dispatch)!(
+      event,
+      "Still on B",
+    )) as { ok: boolean };
+    expect(secondDispatchB.ok).toBe(true);
+    expect(
+      requests.filter(
+        (r) => r === `POST ${SERVER_B}/v0/rooms/room_b/side-chats`,
+      ),
+    ).toHaveLength(2);
+    expect(
+      requests.some((r) => r.startsWith(`POST ${SERVER_B}/v0/rooms/room_a`)),
+    ).toBe(false);
+    await host.stop("quit");
+  });
+
+  it("guards stop(), setModuleSuspended(true), auto-close timer, and close/cancel when BrowserWindow is already destroyed", async () => {
+    vi.useFakeTimers();
+    const markDestroyed = (win: InstanceType<typeof fake.FakeWindow>) => {
+      win.isDestroyed.mockReturnValue(true);
+      const destroyedError = () => {
+        throw new TypeError("Object has been destroyed");
+      };
+      win.destroy.mockImplementation(destroyedError);
+      win.close.mockImplementation(destroyedError);
+      win.hide.mockImplementation(destroyedError);
+      win.show.mockImplementation(destroyedError);
+      win.focus.mockImplementation(destroyedError);
+      win.setTitle.mockImplementation(destroyedError);
+      win.setBackgroundColor.mockImplementation(destroyedError);
+    };
+
+    // 1) stop() with externally destroyed window does not throw.
+    const f1 = await fixture();
+    markDestroyed(f1.window);
+    await expect(f1.host.stop("quit")).resolves.toBeUndefined();
+    expect(f1.window.destroy).not.toHaveBeenCalled();
+
+    // 2) setModuleSuspended(true) with externally destroyed window does not throw.
+    const f2 = await fixture();
+    markDestroyed(f2.window);
+    expect(() => f2.module.setModuleSuspended(true)).not.toThrow();
+    expect(f2.window.destroy).not.toHaveBeenCalled();
+    expect(f2.module.isWindowAlive()).toBe(false);
+    await f2.host.stop("quit");
+
+    // 3) #armCloseTimer() callback firing after external window destruction does not throw.
+    respond([pageResponse("Earlier"), pageResponse("")]);
+    const f3 = await fixture();
+    expect(await f3.invoke("Auto-close safety")).toEqual({ ok: true });
+    markDestroyed(f3.window);
+    expect(() => vi.advanceTimersByTime(AUTO_CLOSE_MS)).not.toThrow();
+    expect(f3.window.close).not.toHaveBeenCalled();
+    await f3.host.stop("quit");
+
+    // 4) cancel IPC listener and direct #close() path (via mid-flight askPromote) do not throw when destroyed.
+    const f4 = await fixture();
+    const destroyedContents = f4.window.webContents;
+    markDestroyed(f4.window);
+    expect(() =>
+      fake.listeners.get(QUICK_NOTE_IPC.cancel)!({
+        sender: destroyedContents,
+        senderFrame: { url: QUICK_NOTE_URL },
+      }),
+    ).not.toThrow();
+    expect(f4.window.close).not.toHaveBeenCalled();
+    await f4.host.stop("quit");
+
+    let releasePromote!: (res: Response) => void;
+    const promoteDeferred = new Promise<Response>((resolve) => {
+      releasePromote = resolve;
+    });
+    const promoteFetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/v0/tenants/${TENANT}/another-me`) {
+        return new Response(
+          JSON.stringify({ agent_actor_id: "actor-am", room_id: "room-am" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (init?.method === "PATCH") {
+        return promoteDeferred;
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module5 = new QuickNoteModule({
+      preload: "/preload/quick-note.cjs",
+      sessionCookie: vi.fn(async () => COOKIE),
+      openInMainWindow: vi.fn(),
+      fetcher: promoteFetcher,
+    });
+    const host5 = testHost(
+      [stubModule("Config"), language, module5],
+      { serverUrl: SERVER, tenantId: TENANT, computerId: "computer-1" },
+      new EventBus(),
+    );
+    await host5.start();
+    module5.show("ask");
+    const win5 = fake.windows.at(-1)!;
+    const promotePromise = fake.handlers.get(QUICK_NOTE_IPC.askPromote)!(
+      { sender: win5.webContents, senderFrame: { url: QUICK_NOTE_URL } },
+      "sc-promote-1",
+    ) as Promise<{ ok: boolean }>;
+    await vi.waitFor(() => expect(promoteFetcher).toHaveBeenCalledTimes(2));
+    markDestroyed(win5);
+    releasePromote(
+      new Response(JSON.stringify({ id: "sc-promote-1", title: "Done" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(promotePromise).resolves.toEqual({ ok: true });
+    expect(win5.close).not.toHaveBeenCalled();
+    await host5.stop("quit");
   });
 });
