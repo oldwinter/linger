@@ -1,9 +1,17 @@
 import { QuoteDownIcon } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { createPortal } from "react-dom";
 
-import { Button } from "@/components/ui/button";
+import {
+  computeSelectionPopoverPlacement,
+  readMeasuredPopoverSize,
+  sameSelectionPopoverPlacement,
+  SELECTION_POPOVER_BUTTON_CLASS,
+  SELECTION_POPOVER_LAYER_CLASS,
+  SELECTION_POPOVER_SURFACE_CLASS,
+  type SelectionPopoverPlacement,
+} from "../selection-popover-placement";
 import { readVisibleQuote } from "../../documents/document-voice-selection-control";
 import { useOptionalVoiceMaterials } from "./voice-materials-context";
 import { useT } from "@/i18n/use-translation";
@@ -19,8 +27,6 @@ const excludedContent = [
   "[role=dialog]",
   controlSelector,
 ].join(",");
-
-type Placement = { top: number; left: number } | null;
 
 interface SelectedMessageQuote {
   messageId: string;
@@ -40,8 +46,11 @@ export function MessageVoiceSelectionControl({
   const enabled = materials?.voiceModeEntered === true;
   const [selection, setSelection] = useState<SelectedMessageQuote | null>(null);
   const [failed, setFailed] = useState(false);
-  const [placement, setPlacement] = useState<Placement>(null);
+  const [placement, setPlacement] = useState<SelectionPopoverPlacement | null>(
+    null,
+  );
   const selectedKey = useRef<string | undefined>(undefined);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!enabled || !root) return;
@@ -107,21 +116,48 @@ export function MessageVoiceSelectionControl({
   }, [enabled, root]);
 
   // Follow the selected text while the timeline scrolls or the window resizes.
-  useEffect(() => {
-    if (!selection || !root) {
+  useLayoutEffect(() => {
+    if (!enabled || !selection || !root) {
       setPlacement(null);
       return;
     }
     const view = root.ownerDocument.defaultView;
-    const place = () => setPlacement(placementFor(selection.range, root));
+    const visualViewport = view?.visualViewport;
+    const place = () => {
+      const next = computeSelectionPopoverPlacement({
+        popoverSize: readMeasuredPopoverSize(popoverRef.current),
+        range: selection.range,
+        root,
+      });
+      setPlacement((prev) =>
+        sameSelectionPopoverPlacement(prev, next) ? prev : next,
+      );
+    };
     place();
     root.addEventListener("scroll", place, { passive: true });
     view?.addEventListener("resize", place);
+    visualViewport?.addEventListener("resize", place);
+    visualViewport?.addEventListener("scroll", place);
     return () => {
       root.removeEventListener("scroll", place);
       view?.removeEventListener("resize", place);
+      visualViewport?.removeEventListener("resize", place);
+      visualViewport?.removeEventListener("scroll", place);
     };
-  }, [root, selection]);
+  }, [enabled, root, selection]);
+
+  const hasPlacement = placement !== null;
+  useLayoutEffect(() => {
+    if (!enabled || !selection || !root || !hasPlacement) return;
+    const next = computeSelectionPopoverPlacement({
+      popoverSize: readMeasuredPopoverSize(popoverRef.current),
+      range: selection.range,
+      root,
+    });
+    setPlacement((prev) =>
+      sameSelectionPopoverPlacement(prev, next) ? prev : next,
+    );
+  }, [enabled, failed, hasPlacement, root, selection]);
 
   if (!materials || !selection || !root || !placement) return null;
 
@@ -146,30 +182,36 @@ export function MessageVoiceSelectionControl({
     } else setFailed(true);
   };
 
-  // A fixed, portaled button just below the selection: it never resizes the
-  // timeline (which would re-pin it and move text under the pointer).
+  // A fixed, portaled opaque pill floating above the selection (flipping below
+  // near the top edge): it never resizes the timeline or bleeds over body text.
   return createPortal(
     <div
-      className="fixed z-50 flex flex-col items-start gap-1"
+      className={`${SELECTION_POPOVER_LAYER_CLASS} flex flex-col items-start gap-1`}
       data-message-voice-selection-control
+      data-placement={placement.side}
+      ref={popoverRef}
       role="group"
       aria-label={t(m.messageSelection)}
       style={{ top: placement.top, left: placement.left }}
     >
-      <Button
-        className="shadow-md"
-        onClick={addSelection}
-        onMouseDown={(event) => event.preventDefault()}
-        size="compact"
-        tone="secondary"
-        type="button"
-      >
-        <Icon icon={QuoteDownIcon} size={14} />
-        {t(m.addToVoice)}
-      </Button>
+      <div className={SELECTION_POPOVER_SURFACE_CLASS}>
+        <button
+          className={SELECTION_POPOVER_BUTTON_CLASS}
+          onClick={addSelection}
+          onMouseDown={(event) => event.preventDefault()}
+          type="button"
+        >
+          <Icon
+            className="shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+            icon={QuoteDownIcon}
+            size={14}
+          />
+          {t(m.addToVoice)}
+        </button>
+      </div>
       {failed ? (
         <p
-          className="max-w-64 rounded bg-app-surface px-2 py-1 text-xs text-app-danger shadow"
+          className="max-w-64 rounded-lg border border-app-danger-border bg-popover px-2.5 py-1 text-xs text-app-danger shadow-lg"
           role="alert"
         >
           {materials.error || t(m.addFailed)}
@@ -178,31 +220,6 @@ export function MessageVoiceSelectionControl({
     </div>,
     root.ownerDocument.body,
   );
-}
-
-const buttonGapPx = 6;
-const viewportMarginPx = 8;
-const buttonWidthPx = 132;
-const buttonHeightPx = 32;
-
-/** Below the selection's last line, kept on screen; null once scrolled away. */
-function placementFor(range: Range, root: HTMLElement): Placement {
-  const rect = range.getBoundingClientRect();
-  const bounds = root.getBoundingClientRect();
-  if (rect.bottom < bounds.top || rect.top > bounds.bottom) return null;
-  const view = root.ownerDocument.defaultView;
-  const width = view?.innerWidth ?? Infinity;
-  const height = view?.innerHeight ?? Infinity;
-  return {
-    top: Math.min(
-      rect.bottom + buttonGapPx,
-      height - buttonHeightPx - viewportMarginPx,
-    ),
-    left: Math.max(
-      viewportMarginPx,
-      Math.min(rect.left, width - buttonWidthPx - viewportMarginPx),
-    ),
-  };
 }
 
 function readMessageQuote(root: HTMLElement, range: Range) {

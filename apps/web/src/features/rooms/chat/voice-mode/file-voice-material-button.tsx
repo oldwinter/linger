@@ -1,6 +1,9 @@
 import { QuoteDownIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  SELECTION_POPOVER_BUTTON_CLASS,
+  SELECTION_POPOVER_STATIC_SURFACE_CLASS,
+} from "../selection-popover-placement";
 import { useOptionalVoiceMaterials } from "./voice-materials-context";
 import { useT } from "@/i18n/use-translation";
 import { voiceChatMessages as m } from "./voice-chat.messages";
@@ -11,7 +14,8 @@ import { voiceChatMessages as m } from "./voice-chat.messages";
  * the card (`group/file`) is hovered or the button has keyboard focus; touch
  * screens without hover always show it. Top padding, not margin, bridges the
  * gap so the pointer can travel from the card to the button.
- * Positioning lives on the wrapper because Button already carries `relative`.
+ * Positioning lives on the wrapper so the opaque floating pill stays crisp over
+ * neighboring timeline content.
  */
 export function FileVoiceMaterialButton({
   documentId,
@@ -31,32 +35,40 @@ export function FileVoiceMaterialButton({
   );
   return (
     <span
-      className="absolute left-1/2 top-full z-10 -translate-x-1/2 pt-1.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100"
+      className="absolute left-1/2 top-full z-20 -translate-x-1/2 pt-1.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100"
       data-file-voice-material
     >
-      <Button
-        aria-label={t(added ? m.fileAdded : m.addFile, { filename })}
-        className="shadow-md"
-        disabled={added}
-        onClick={() =>
-          materials.addSelection({
-            documentId,
-            quote: "",
-            title: filename,
-            ...(versionId ? { versionId } : {}),
-          })
-        }
-        size="compact"
-        tone="secondary"
-        type="button"
-      >
-        {added ? (
-          <Icon icon={Tick02Icon} size={14} />
-        ) : (
-          <Icon icon={QuoteDownIcon} size={14} />
-        )}
-        {t(added ? m.addedToVoice : m.addToVoice)}
-      </Button>
+      <span className={SELECTION_POPOVER_STATIC_SURFACE_CLASS}>
+        <button
+          aria-label={t(added ? m.fileAdded : m.addFile, { filename })}
+          className={SELECTION_POPOVER_BUTTON_CLASS}
+          disabled={added}
+          onClick={() =>
+            materials.addSelection({
+              documentId,
+              quote: "",
+              title: filename,
+              ...(versionId ? { versionId } : {}),
+            })
+          }
+          type="button"
+        >
+          {added ? (
+            <Icon
+              className="shrink-0 text-muted-foreground"
+              icon={Tick02Icon}
+              size={14}
+            />
+          ) : (
+            <Icon
+              className="shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+              icon={QuoteDownIcon}
+              size={14}
+            />
+          )}
+          {t(added ? m.addedToVoice : m.addToVoice)}
+        </button>
+      </span>
     </span>
   );
 }
