@@ -65,6 +65,12 @@ import {
   type LocalRoutinePrecheckResult,
 } from "./runner-routine-precheck.js";
 import {
+  LocalAgentRunnerReadinessError,
+  LocalComputerOfflineError,
+  LocalComputerPlacementError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "./runner-gateway-errors.js";
+import {
   LocalLookAroundProbeError,
   type LocalLookAroundProbeCommand,
   type LocalLookAroundProbeResult,
@@ -586,42 +592,12 @@ export interface LocalAgentRunnerManagement extends LocalComputerManagement {
   finalizeDeletedLocalAgentRunner(agentId: string): Promise<void>;
 }
 
-export class LocalComputerPlacementError extends Error {
-  constructor(message = "Local Computer is unavailable") {
-    super(message);
-    this.name = "LocalComputerPlacementError";
-  }
-}
-
-export class LocalComputerOfflineError extends LocalComputerPlacementError {
-  constructor(message = "Local Computer is offline") {
-    super(message);
-    this.name = "LocalComputerOfflineError";
-  }
-}
-
-/** A new-runtime admission diagnostic, not proof that an active Turn stopped. */
-export class LocalRuntimeAdmissionUnavailableError extends LocalComputerOfflineError {
-  readonly diagnosticStatus?: string;
-  readonly diagnosticCode?: string;
-
-  constructor(
-    message = "Local Computer runtime is unavailable",
-    details?: {
-      readonly diagnosticStatus?: string;
-      readonly diagnosticCode?: string;
-    },
-  ) {
-    super(message);
-    this.name = "LocalRuntimeAdmissionUnavailableError";
-    if (details?.diagnosticStatus) {
-      this.diagnosticStatus = details.diagnosticStatus;
-    }
-    if (details?.diagnosticCode) {
-      this.diagnosticCode = details.diagnosticCode;
-    }
-  }
-}
+export {
+  LocalAgentRunnerReadinessError,
+  LocalComputerOfflineError,
+  LocalComputerPlacementError,
+  LocalRuntimeAdmissionUnavailableError,
+};
 
 /** Only pure offline failures are waiting; mixed cleanup/provider failures still alert. */
 export const isLocalComputerOfflineError = (error: unknown): boolean =>
@@ -706,13 +682,6 @@ export function localComputerRunFailure(
     return error.failure;
   }
   return null;
-}
-
-export class LocalAgentRunnerReadinessError extends LocalComputerPlacementError {
-  constructor(message = "Local Agent Runner is not ready") {
-    super(message);
-    this.name = "LocalAgentRunnerReadinessError";
-  }
 }
 
 export class LocalComputerNotFoundError extends Error {

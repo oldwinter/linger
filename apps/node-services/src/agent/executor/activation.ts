@@ -48,7 +48,7 @@ import {
 } from "../prompt/instruction-tier.js";
 import { isWindowsShellDialect, type ShellDialect } from "../prompt/index.js";
 import { mapProviderStartRunError } from "../runner-gateway/remote-run-failure.js";
-import { safeMcpContextError } from "./run-failure-classification.js";
+import { safeMcpContextError } from "./mcp-context-error.js";
 import {
   isLocalComputerOfflineError,
   localComputerRunFailure,
