@@ -109,6 +109,11 @@ export function RoomChatTimelineSection({
   useEffect(() => {
     if (conversation.pendingMessages.length > 0) setAsOf(undefined);
   }, [conversation.pendingMessages.length]);
+  // Explicit source jumps must reveal the full timeline rather than hiding
+  // newer messages behind an earlier-conversation rewind window.
+  useEffect(() => {
+    if (linkedMessageId) setAsOf(undefined);
+  }, [linkedMessageId, navigation.linkedJumpNonce]);
   const unreadDivider = useMemo(
     () =>
       readBoundary
@@ -224,10 +229,12 @@ export function RoomChatTimelineSection({
   );
   const viewportOnScroll = useCallback(
     (event: Parameters<NonNullable<ComponentProps<"div">["onScroll"]>>[0]) => {
-      recordTimelineScroll(event.currentTarget);
-      loadOlderNearTop(event.currentTarget);
+      const userScrolled = recordTimelineScroll(event.currentTarget);
+      if (userScrolled && !(linkedMessageId && !linkedInTimeline)) {
+        loadOlderNearTop(event.currentTarget);
+      }
     },
-    [loadOlderNearTop, recordTimelineScroll],
+    [linkedInTimeline, linkedMessageId, loadOlderNearTop, recordTimelineScroll],
   );
   const {
     data: linkedMessageData,
@@ -377,6 +384,10 @@ export function RoomChatTimelineSection({
         focusedMessageId={linkedInTimeline ? linkedMessageId : undefined}
         focusedMessageHighlight={
           linkedInTimeline ? navigation.linkedMessageHighlight : undefined
+        }
+        focusedMessageNonce={navigation.linkedJumpNonce}
+        linkedSourceHighlight={
+          !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
         }
         onJumpToUnread={timeline.jumpToUnreadDivider}
         showUnreadJump={

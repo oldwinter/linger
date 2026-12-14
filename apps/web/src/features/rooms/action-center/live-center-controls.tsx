@@ -6,7 +6,6 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import type { Dispatch, RefObject, SetStateAction } from "react";
-import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -16,6 +15,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { SourceJumpLink } from "../source-jump-link";
 import type { AgentSidebarStatusFilter } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import { formatTaskElapsed, type RecentlyCompletedTask } from "../working-now";
 import { roomDisplayName } from "./action-center-room-avatar";
@@ -407,16 +407,16 @@ export function LiveCenterRecentlyCompletedSection({
                       .join(" · ")}
                   </p>
                 </div>
-                <Link
+                <SourceJumpLink
                   aria-label={t(m.openChatAria, {
                     name: originRoomName ?? item.originRoomId,
                   })}
                   className="inline-flex h-7 shrink-0 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                  onClick={onNavigate}
+                  onNavigate={onNavigate}
                   to={liveCenterRoomChatPath(tenantId, item.originRoomId)}
                 >
                   {t(m.openRoom)}
-                </Link>
+                </SourceJumpLink>
               </li>
             );
           })}

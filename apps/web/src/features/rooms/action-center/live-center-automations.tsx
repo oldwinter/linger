@@ -1,5 +1,6 @@
 import {
   AlarmClockIcon,
+  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Clock01Icon,
   PauseIcon,
@@ -53,11 +54,93 @@ import {
 
 const MAX_OVERVIEW_ROUTINES = 6;
 
-interface AggregatedRoutineEntry {
+export interface AggregatedRoutineEntry {
   readonly room?: TeamHubRoomListItem;
   readonly roomId: string;
   readonly roomName: string;
   readonly routine: TeamHubRoutine;
+}
+
+/**
+ * Projects tenant-level routines into the exact sorted Automations & Waits list
+ * shared by the Live Center Schedule tab count badge and the section feed.
+ */
+export function selectLiveCenterAutomations({
+  agentActorId,
+  nowMs,
+  query,
+  rooms,
+  routines,
+}: {
+  agentActorId: string | null;
+  nowMs: number;
+  query: string;
+  rooms: readonly TeamHubRoomListItem[];
+  routines: readonly TeamHubRoutine[] | undefined;
+}): AggregatedRoutineEntry[] {
+  const roomsById = new Map<string, TeamHubRoomListItem>();
+  for (const room of Array.isArray(rooms) ? rooms : []) {
+    if (room?.id) roomsById.set(room.id, room);
+  }
+  const q = safeTrim(query).toLowerCase();
+  const items = Array.isArray(routines) ? routines : [];
+  const collected: AggregatedRoutineEntry[] = [];
+
+  for (const routine of items) {
+    if (!routine || typeof routine !== "object" || !routine.id) continue;
+    const scheduled = isScheduled(routine);
+    const listener = isListenerRoutine(routine);
+    if (!scheduled && !listener) continue;
+
+    const roomId = safeTrim(routine.room_id);
+    if (!roomId) continue;
+    const room = roomsById.get(roomId);
+    if (isRoomArchivedOrInactive(room)) continue;
+
+    if (isCompletedOneShotRoutine(routine, nowMs)) {
+      continue;
+    }
+
+    if (
+      agentActorId &&
+      routine.created_by_actor_id !== agentActorId &&
+      routine.mention_actor_id !== agentActorId &&
+      !(room?.kind === "direct" && room.direct_peer?.id === agentActorId)
+    ) {
+      continue;
+    }
+
+    const rawRoomName = room ? roomDisplayName(room) : "";
+    const roomName = typeof rawRoomName === "string" ? rawRoomName : "";
+    const listenerApp = listener
+      ? connectedAppDisplayName(routine.listener?.app)
+      : "";
+
+    if (q) {
+      const hay = [
+        safeTrim(routine.name),
+        safeTrim(routine.instruction),
+        roomName,
+        listenerApp,
+        safeTrim(routine.cadence?.wait_event_source),
+        safeTrim(routine.watch_pr?.pr_subject),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    collected.push({ room, roomId, roomName, routine });
+  }
+
+  return collected.sort((left, right) => {
+    if (left.routine.enabled !== right.routine.enabled) {
+      return left.routine.enabled ? -1 : 1;
+    }
+    const leftNext = parseTimestampOrInfinity(left.routine.next_run_at);
+    const rightNext = parseTimestampOrInfinity(right.routine.next_run_at);
+    return leftNext - rightNext;
+  });
 }
 
 /**
@@ -71,6 +154,7 @@ export interface LiveCenterAutomationsSectionProps {
   compact?: boolean;
   nowMs: number;
   onJumpToRoom: (roomId: string) => void;
+  onViewAll?: () => void;
   query: string;
   rooms: readonly TeamHubRoomListItem[];
   tenantId: string;
@@ -119,6 +203,7 @@ function LiveCenterAutomationsSectionConnected({
   compact = false,
   nowMs,
   onJumpToRoom,
+  onViewAll,
   query,
   rooms,
   tenantId,
@@ -161,14 +246,6 @@ function LiveCenterAutomationsSectionConnected({
   const canFetch = Boolean(
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
-
-  const roomsById = useMemo(() => {
-    const map = new Map<string, TeamHubRoomListItem>();
-    for (const room of Array.isArray(rooms) ? rooms : []) {
-      if (room?.id) map.set(room.id, room);
-    }
-    return map;
-  }, [rooms]);
 
   const routinesQuery = useQuery({
     ...(canFetch && runtime
@@ -255,73 +332,23 @@ function LiveCenterAutomationsSectionConnected({
     runRoutineNow.mutate(entry);
   };
 
-  const entries = useMemo(() => {
-    const q = safeTrim(query).toLowerCase();
-    const rawItems = routinesQuery.data?.items;
-    const items = Array.isArray(rawItems) ? rawItems : [];
-    const collected: AggregatedRoutineEntry[] = [];
-
-    for (const routine of items) {
-      if (!routine || typeof routine !== "object" || !routine.id) continue;
-      const scheduled = isScheduled(routine);
-      const listener = isListenerRoutine(routine);
-      if (!scheduled && !listener) continue;
-
-      const roomId = safeTrim(routine.room_id);
-      if (!roomId) continue;
-      const room = roomsById.get(roomId);
-      if (isRoomArchivedOrInactive(room)) continue;
-
-      if (isCompletedOneShotRoutine(routine, nowMs)) {
-        continue;
-      }
-
-      if (
-        agentActorId &&
-        routine.created_by_actor_id !== agentActorId &&
-        routine.mention_actor_id !== agentActorId &&
-        !(room?.kind === "direct" && room.direct_peer?.id === agentActorId)
-      ) {
-        continue;
-      }
-
-      const rawRoomName = room ? roomDisplayName(room) : "";
-      const roomName = typeof rawRoomName === "string" ? rawRoomName : "";
-      const listenerApp = listener
-        ? connectedAppDisplayName(routine.listener?.app)
-        : "";
-
-      if (q) {
-        const hay = [
-          safeTrim(routine.name),
-          safeTrim(routine.instruction),
-          roomName,
-          listenerApp,
-          safeTrim(routine.cadence?.wait_event_source),
-          safeTrim(routine.watch_pr?.pr_subject),
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) continue;
-      }
-      collected.push({ room, roomId, roomName, routine });
-    }
-
-    return collected.sort((left, right) => {
-      if (left.routine.enabled !== right.routine.enabled) {
-        return left.routine.enabled ? -1 : 1;
-      }
-      const leftNext = parseTimestampOrInfinity(left.routine.next_run_at);
-      const rightNext = parseTimestampOrInfinity(right.routine.next_run_at);
-      return leftNext - rightNext;
-    });
-  }, [agentActorId, nowMs, query, roomsById, routinesQuery.data?.items]);
+  const entries = useMemo(
+    () =>
+      selectLiveCenterAutomations({
+        agentActorId,
+        nowMs,
+        query,
+        rooms,
+        routines: routinesQuery.data?.items,
+      }),
+    [agentActorId, nowMs, query, rooms, routinesQuery.data?.items],
+  );
 
   const isLoading = routinesQuery.isLoading && !routinesQuery.data;
   const visibleEntries = compact
     ? entries.slice(0, MAX_OVERVIEW_ROUTINES)
     : entries;
+  const remainingCount = Math.max(0, entries.length - visibleEntries.length);
 
   if (compact && visibleEntries.length === 0) {
     return null;
@@ -501,6 +528,19 @@ function LiveCenterAutomationsSectionConnected({
               </div>
             );
           })}
+          {remainingCount > 0 && onViewAll ? (
+            <button
+              className="flex h-7 w-full items-center justify-between gap-2 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-testid="live-center-automations-view-all"
+              onClick={onViewAll}
+              type="button"
+            >
+              <span className="truncate">
+                {t(m.viewMoreItems, { count: remainingCount })}
+              </span>
+              <Icon className="shrink-0" icon={ArrowRight01Icon} size={12} />
+            </button>
+          ) : null}
         </div>
       )}
 

@@ -15,7 +15,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -39,6 +38,7 @@ import { formatDateTime } from "@/lib/date-format";
 import { DecisionCard } from "../cards/decision-card";
 import { createRoomCardDecisionController } from "../cards/room-card-decision-controller";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
+import { SourceJumpLink } from "../source-jump-link";
 import type { TenantRunningTask } from "../use-room-activity";
 import { formatTaskElapsed } from "../working-now";
 import { actionCenterMessages as m } from "./action-center.messages";
@@ -311,15 +311,15 @@ export function InboxDecisionCardRow({
           ) : onSnooze ? (
             <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
           ) : null}
-          <Link
+          <SourceJumpLink
             aria-label={t(m.openRoomAria, { name: item.room_name })}
             className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             to={roomMessageHref}
           >
             <span>{t(m.openInRoom)}</span>
             <Icon icon={ArrowRight01Icon} size={12} />
-          </Link>
+          </SourceJumpLink>
         </div>
       </div>
 
@@ -435,12 +435,12 @@ export function InboxHerdrTerminalRow({
             </button>
           ) : null}
           {item.room_id ? (
-            <Link
+            <SourceJumpLink
               aria-label={t(m.openRoomAria, {
                 name: item.room_name ?? item.room_id,
               })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-              onClick={() => {
+              onNavigate={() => {
                 onOpenRoomTerminals?.();
                 onNavigate();
               }}
@@ -448,19 +448,19 @@ export function InboxHerdrTerminalRow({
             >
               <span>{onOpenTerminal ? t(m.openRoom) : t(m.openTerminal)}</span>
               <Icon icon={ArrowRight01Icon} size={12} />
-            </Link>
+            </SourceJumpLink>
           ) : (
-            <Link
+            <SourceJumpLink
               aria-label={t(m.openComputerAria, { name: item.computer_name })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-              onClick={onNavigate}
+              onNavigate={onNavigate}
               to={`/t/${encodeURIComponent(tenantId)}/settings/computers?computer=${encodeURIComponent(item.computer_id)}&terminals=open`}
             >
               <span>
                 {onOpenTerminal ? t(m.openComputer) : t(m.openTerminal)}
               </span>
               <Icon icon={ArrowRight01Icon} size={12} />
-            </Link>
+            </SourceJumpLink>
           )}
         </div>
       </div>
@@ -613,28 +613,32 @@ export function InboxWaitingWorkItemRow({
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {item.origin_room_id ? (
-            <Link
+            <SourceJumpLink
               aria-label={t(m.openRoomAria, {
                 name: entry.origin_room_name ?? item.origin_room_id,
               })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
-              onClick={onNavigate}
+              onNavigate={onNavigate}
               title={entry.origin_room_name ?? t(m.openRoom)}
-              to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat`}
+              to={
+                item.origin_message_id
+                  ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat?message=${encodeURIComponent(item.origin_message_id)}`
+                  : `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat`
+              }
             >
               <span className="truncate">
                 {entry.origin_room_name ?? t(m.openRoom)}
               </span>
-            </Link>
+            </SourceJumpLink>
           ) : null}
-          <Link
+          <SourceJumpLink
             className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(item.id)}`}
           >
             <span>{t(m.openWorkItem)}</span>
             <Icon icon={ArrowRight01Icon} size={12} />
-          </Link>
+          </SourceJumpLink>
         </div>
       </div>
     </li>
@@ -716,27 +720,27 @@ export function ActionCenterRunningTaskRow({
           ) : null}
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <Link
+          <SourceJumpLink
             aria-label={t(m.openRoomAria, {
               name: originRoomName ?? task.origin_room_id,
             })}
             className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             title={originRoomName ?? t(m.openOriginRoom)}
             to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.origin_room_id)}/chat`}
           >
             <span className="truncate">
               {originRoomName ?? t(m.openOriginRoom)}
             </span>
-          </Link>
-          <Link
+          </SourceJumpLink>
+          <SourceJumpLink
             className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-            onClick={onNavigate}
+            onNavigate={onNavigate}
             to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(task.work_item_id)}`}
           >
             <span>{t(m.openTaskDetails)}</span>
             <Icon icon={ArrowRight01Icon} size={12} />
-          </Link>
+          </SourceJumpLink>
         </div>
       </div>
     </li>

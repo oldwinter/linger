@@ -20,6 +20,7 @@ import type {
 
 import { useRoomOutletContext } from "../room-connectivity";
 import { messageLinkId } from "../message-link";
+import { readSourceJumpNonce } from "../source-jump";
 import { artifactPreviewCache } from "../files/artifact-preview-cache";
 import { prefetchArtifactPreview } from "../files/artifact-preview-loader";
 import { documentCardVersionQueryKey } from "../files/use-document-card-metadata";
@@ -111,6 +112,7 @@ export function useRoomChatNavigation(
     }
 
     const threadRootId = searchParams.get("thread") || null;
+    const linkedJumpNonce = readSourceJumpNonce(location.state);
 
     return {
       closeLinkedMessage() {
@@ -123,6 +125,7 @@ export function useRoomChatNavigation(
       // When ?thread= is active, ?message= names a reply inside the Thread,
       // while the parent Room timeline should focus the thread's root message.
       linkedMessageId: threadRootId ?? messageLinkId(location.search),
+      linkedJumpNonce,
       // Global search hands over the keyword it matched so the linked Message
       // can show it as selected text. Thread hits highlight inside ThreadPanel.
       linkedMessageHighlight: threadRootId
@@ -278,6 +281,7 @@ export function useRoomChatNavigation(
     roomId,
     queryClient,
     location.search,
+    location.state,
     searchParams,
     setSearchParams,
     openPanelTab,

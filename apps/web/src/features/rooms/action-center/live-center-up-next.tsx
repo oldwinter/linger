@@ -1,4 +1,5 @@
 import {
+  ArrowRight01Icon,
   Cancel01Icon,
   PlayIcon,
   RefreshIcon,
@@ -61,6 +62,7 @@ export interface LiveCenterUpNextSectionProps {
   agentOptions: readonly LiveCenterUpNextAgentOption[];
   compact?: boolean;
   onPromoted?: (workItemId: string) => void;
+  onViewAll?: () => void;
   query: string;
   tenantId: string;
 }
@@ -92,6 +94,7 @@ function LiveCenterUpNextSectionConnected({
   agentOptions,
   compact = false,
   onPromoted,
+  onViewAll,
   query,
   tenantId,
 }: LiveCenterUpNextSectionProps) {
@@ -415,6 +418,10 @@ function LiveCenterUpNextSectionConnected({
   const visibleSuggestions = compact
     ? suggestions.slice(0, MAX_COMPACT_SUGGESTIONS)
     : suggestions;
+  const remainingCount = Math.max(
+    0,
+    suggestions.length - visibleSuggestions.length,
+  );
 
   if (compact && visibleSuggestions.length === 0 && !anyLooking) {
     return null;
@@ -519,6 +526,19 @@ function LiveCenterUpNextSectionConnected({
               </div>
             );
           })}
+          {remainingCount > 0 && onViewAll ? (
+            <button
+              className="flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-testid="live-center-up-next-view-all"
+              onClick={onViewAll}
+              type="button"
+            >
+              <span className="truncate">
+                {t(m.viewMoreItems, { count: remainingCount })}
+              </span>
+              <Icon className="shrink-0" icon={ArrowRight01Icon} size={12} />
+            </button>
+          ) : null}
         </div>
       )}
     </section>

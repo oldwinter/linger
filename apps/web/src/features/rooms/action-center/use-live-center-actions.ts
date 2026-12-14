@@ -22,6 +22,7 @@ import {
   roomRunStatusesQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
+  tenantRoutinesQueryKey,
 } from "../room-queries";
 import {
   type AgentSidebarSnoozePreset,
@@ -395,6 +396,9 @@ export function useLiveCenterActions({
           }),
           queryClient.invalidateQueries({
             queryKey: ["teamhub", tenantId, "rooms"],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantRoutinesQueryKey(tenantId),
           }),
           queryClient.invalidateQueries({
             queryKey: ["agent-look-around-suggestions", tenantId],

@@ -11,6 +11,7 @@ function Timeline({
   scope,
   firstMessageId = "first",
   leadingMessageId = null,
+  linkedJumpNonce = null,
   linkedMessageId = null,
   messageCount = 10,
   pendingMessageCount = 0,
@@ -22,6 +23,7 @@ function Timeline({
   scope?: { accountId: string; tenantId: string; roomId: string };
   firstMessageId?: string;
   leadingMessageId?: string | null;
+  linkedJumpNonce?: number | null;
   linkedMessageId?: string | null;
   messageCount?: number;
   pendingMessageCount?: number;
@@ -32,6 +34,7 @@ function Timeline({
   const scroll = useRoomTimelineScroll({
     firstMessageId,
     leadingMessageId,
+    linkedJumpNonce,
     linkedMessageId,
     linkedMessageReady:
       linkedMessageId !== null && messageIds.includes(linkedMessageId),
@@ -186,6 +189,40 @@ describe("Message deep-link positioning", () => {
     view.rerender(<Timeline {...props} />);
     view.rerender(<Timeline {...props} linkedMessageId="one" />);
     expect(position).toHaveBeenCalledTimes(5);
+  });
+
+  it("re-positions the same linked target when linkedJumpNonce increments after manual scroll", () => {
+    const position = setup();
+    const scope = { accountId: "reader", tenantId: "space", roomId: "linked" };
+    const props = {
+      visible: true,
+      scope,
+      linkedMessageId: "target",
+      messageIds: ["target"],
+    };
+    const view = render(<Timeline {...props} linkedJumpNonce={1} />);
+    expect(position).toHaveBeenCalledTimes(1);
+    const timeline = screen.getByLabelText("Room timeline");
+    expect(timeline.scrollTop).toBe(400);
+
+    // User scrolls away manually.
+    timeline.scrollTop = 120;
+    fireEvent.scroll(timeline);
+    expect(timeline.scrollTop).toBe(120);
+
+    // Second click on the same source link bumps linkedJumpNonce -> re-scrolls to target.
+    view.rerender(<Timeline {...props} linkedJumpNonce={2} />);
+    expect(position).toHaveBeenCalledTimes(2);
+    expect(timeline.scrollTop).toBe(400);
+
+    // Unrelated progress update does not re-position.
+    timeline.scrollTop = 180;
+    fireEvent.scroll(timeline);
+    view.rerender(
+      <Timeline {...props} linkedJumpNonce={2} progressVersion="tool-2" />,
+    );
+    expect(position).toHaveBeenCalledTimes(2);
+    expect(timeline.scrollTop).toBe(180);
   });
 
   it("allows returning to latest without a progress update repositioning the link", () => {

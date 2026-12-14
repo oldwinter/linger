@@ -23,7 +23,12 @@ import { LiveCenterPanel } from "./live-center-panel";
 
 function LocationEcho() {
   const location = useLocation();
-  return <div data-testid="current-location">{location.pathname}</div>;
+  return (
+    <div data-testid="current-location">
+      {location.pathname}
+      {location.search}
+    </div>
+  );
 }
 
 describe("LiveCenterPanel", () => {
@@ -767,5 +772,136 @@ describe("LiveCenterPanel", () => {
         screen.getByTestId("live-center-suggestion-sug-colleague"),
       ).queryByRole("button", { name: "Start" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("preserves decision message_id and rewrites thread rooms when jumping from standalone decision detail", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        id: "room-parent",
+        kind: "room",
+        latest_room_seq: 5,
+        name: "Release Ops",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        id: "room-thread-deploy",
+        kind: "thread",
+        latest_room_seq: 3,
+        name: "Deploy thread",
+        parent_room_id: "room-parent",
+        read_through_room_seq: 3,
+        root_message_id: "msg-root-deploy",
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor, created_by: ownerActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              actions: [{ id: "approve", label: "Approve", style: "primary" }],
+              decision_id: "dec-thread-1",
+              decision_owner: ownerActor,
+              kind: "decision_requested",
+              requester: codexActor,
+              status: "pending",
+              summary: "Proceed with staging rollout?",
+              title: "Approve staging rollout",
+            },
+            created_at: "2026-12-12T11:00:00Z",
+            decision_id: "dec-thread-1",
+            message_id: "msg-dec-9",
+            room_id: "room-thread-deploy",
+            room_kind: "thread",
+            room_name: "Deploy thread",
+            snoozed: false,
+          },
+        ],
+        due_tracking_items: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${tenantId}/rooms/room-parent/chat`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <LiveCenterPanel
+                      activeRoomId="room-parent"
+                      currentActorId={ownerActor.id}
+                      failedRoomIds={[]}
+                      mode="sidebar"
+                      rooms={rooms}
+                      runningRoomIds={[]}
+                      tenantId={tenantId}
+                    />
+                    <LocationEcho />
+                  </>
+                }
+                path="*"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const decisionCard = await screen.findByTestId(
+      "live-center-decision-dec-thread-1",
+    );
+    // Open standalone decision detail pane, then jump to room.
+    fireEvent.click(within(decisionCard).getByText("Deploy thread"));
+    const detailPane = await screen.findByTestId("live-center-detail-pane");
+    fireEvent.click(
+      within(detailPane).getByRole("button", { name: /Open Deploy thread/i }),
+    );
+    expect(screen.getByTestId("current-location")).toHaveTextContent(
+      `/t/${tenantId}/rooms/room-parent/chat?thread=msg-root-deploy&message=msg-dec-9`,
+    );
   });
 });

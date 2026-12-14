@@ -550,6 +550,7 @@ export function useRoomChatConversationState({
             currentActorId,
             new Date(),
           ) ?? null),
+    linkedJumpNonce: navigation.linkedJumpNonce,
     linkedMessageId,
     linkedMessageReady:
       linkedInTimeline || linkedMessage.data?.id === linkedMessageId,

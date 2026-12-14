@@ -140,6 +140,7 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   viewAll: "All",
   viewNeedsYou: "Needs you",
   viewLive: "Live",
+  viewMoreItems: "View {count} more",
   viewSchedule: "Schedule",
   searchPlaceholder: "Search agents, #items, runs…",
   searchLabel: "Search Action Center activity",

@@ -23,6 +23,7 @@ export function useRoomPanelSidebar({
   scope,
   searchParams,
   setSearchParams,
+  sourceJumpNonce = null,
 }: {
   profileOpen: boolean;
   layout?: "simple" | "preview" | "expert";
@@ -30,6 +31,7 @@ export function useRoomPanelSidebar({
   scope: PanelTabScope;
   searchParams: URLSearchParams;
   setSearchParams: SetURLSearchParams;
+  sourceJumpNonce?: number | null;
 }) {
   const [expertOpen, setExpertOpen] = useState(false);
   const [temporaryOpen, setTemporaryOpen] = useState(false);
@@ -105,7 +107,7 @@ export function useRoomPanelSidebar({
 
   const threadParam = searchParams.get("thread") || null;
   const threadQueryKey = threadParam
-    ? `${threadParam}\u0000${searchParams.get("message") ?? ""}\u0000${searchParams.get("highlight") ?? ""}`
+    ? `${threadParam}\u0000${searchParams.get("message") ?? ""}\u0000${searchParams.get("highlight") ?? ""}\u0000${sourceJumpNonce ?? ""}`
     : null;
   const lastHandledThreadKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -220,6 +222,7 @@ export function useRequestedRoomTool(
   deepLink: string | null,
   agentId: string | undefined,
   openPanelTabFromRoom: (input: OpenPanelTabInput) => void,
+  sourceJumpNonce: number | null = null,
 ) {
   const mode = useInterfaceMode();
   const requestedTool = mode?.request;
@@ -234,9 +237,13 @@ export function useRequestedRoomTool(
       deepLink === "collaboration"
         ? deepLink
         : null;
+    const linkedToken = linked
+      ? `${linked}\u0000${sourceJumpNonce ?? ""}`
+      : null;
     const requested =
-      requestedTool?.tool ?? (handledLink.current !== linked ? linked : null);
-    handledLink.current = linked;
+      requestedTool?.tool ??
+      (handledLink.current !== linkedToken ? linked : null);
+    handledLink.current = linkedToken;
     if (!requested) return;
     const tool =
       requested === "collaboration" && isDirectRoom && mode?.preview
@@ -260,6 +267,7 @@ export function useRequestedRoomTool(
     openPanelTabFromRoom,
     requestedTool,
     setRequest,
+    sourceJumpNonce,
     agentId,
   ]);
 }

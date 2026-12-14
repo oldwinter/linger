@@ -4856,7 +4856,21 @@ button.question-choice:focus-visible {
   animation: message-row-focus-fade 3s ease-out forwards;
 }
 
+.message-row-focused[data-focus-pulse="odd"]::after {
+  animation-name: message-row-focus-fade-alt;
+}
+
 @keyframes message-row-focus-fade {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes message-row-focus-fade-alt {
   0%,
   50% {
     opacity: 1;

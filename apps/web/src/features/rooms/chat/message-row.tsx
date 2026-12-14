@@ -248,6 +248,8 @@ interface MessageRowProps {
   focused?: boolean;
   /** Keyword the global search matched; shown as selected text while focused. */
   focusHighlight?: string | null;
+  /** Monotonic nonce bumped on repeated explicit source jumps to replay focus highlight. */
+  focusNonce?: number | null;
   workspaceAgentIds: ReadonlySet<string>;
 }
 
@@ -437,6 +439,7 @@ function ConversationMessageRow({
   selectedAsContext = false,
   focused = false,
   focusHighlight,
+  focusNonce,
   workspaceAgentIds,
 }: MessageRowProps) {
   const t = useT();
@@ -866,6 +869,14 @@ function ConversationMessageRow({
       data-group-start={showAuthor}
       data-has-reply={onReply ? "true" : undefined}
       data-focused-message={focused || undefined}
+      data-focus-nonce={focused && focusNonce ? String(focusNonce) : undefined}
+      data-focus-pulse={
+        focused && focusNonce
+          ? focusNonce % 2 === 1
+            ? "odd"
+            : "even"
+          : undefined
+      }
       data-message-author={authorName}
       data-message-id={message.id}
       data-message-kind={message.message_kind}

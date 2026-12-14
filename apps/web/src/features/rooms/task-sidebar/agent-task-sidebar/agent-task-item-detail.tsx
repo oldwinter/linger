@@ -78,7 +78,7 @@ interface AgentTaskItemDetailProps {
   index: number;
   nowMs: number;
   onBack: () => void;
-  onJumpToRoom?: (roomId: string) => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onOpenItem?: (workItemId: string) => void;
   onStep?: (delta: -1 | 1) => void;
   roomId: string;
@@ -494,11 +494,18 @@ export function AgentTaskItemDetail({
               <button
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 onClick={() => {
+                  const jumpMessageId =
+                    jumpRoomId === item.origin_room_id
+                      ? item.origin_message_id
+                      : undefined;
                   if (onJumpToRoom) {
-                    onJumpToRoom(jumpRoomId);
+                    onJumpToRoom(jumpRoomId, jumpMessageId);
                   } else {
+                    const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(jumpRoomId)}/chat`;
                     void navigate(
-                      `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(jumpRoomId)}/chat`,
+                      jumpMessageId
+                        ? `${base}?message=${encodeURIComponent(jumpMessageId)}`
+                        : base,
                     );
                   }
                 }}

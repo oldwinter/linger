@@ -26,6 +26,13 @@ export function resetRoomTimelineReadingPositionsForTest() {
 const INPUT_SETTLE_MS = 1_000;
 
 /**
+ * Brief window after a source-jump scroll during which late layout growth
+ * (images, cards, markdown above the target, or panel width changes under
+ * `overflow-anchor: none`) keeps the target centered unless the user scrolls.
+ */
+const JUMP_SETTLE_MS = 800;
+
+/**
  * Sitting still in an open room this long, with nothing new arriving, lets
  * the lane rest. The next message no longer pulls the view. This is longer
  * than the gap that starts a new conversation, and it is not leaving the room.
@@ -49,6 +56,8 @@ interface RoomTimelineScrollOptions {
   firstMessageId?: string;
   /** A question from yesterday that leads until it is cleared. */
   leadingMessageId?: string | null;
+  /** Monotonic nonce bumped on repeated explicit source jumps to the same URL. */
+  linkedJumpNonce?: number | null;
   linkedMessageId: string | null;
   linkedMessageReady?: boolean;
   messageCount: number;
@@ -62,6 +71,7 @@ interface RoomTimelineScrollOptions {
 export function useRoomTimelineScroll({
   firstMessageId,
   leadingMessageId = null,
+  linkedJumpNonce = null,
   linkedMessageId,
   linkedMessageReady,
   messageCount,
@@ -99,6 +109,13 @@ export function useRoomTimelineScroll({
   // The scroll event of a resize correction arrives a frame late, after the
   // lane may have reflowed again; it must not count as the reader's choice.
   const correctedScrollTopRef = useRef<number | null>(null);
+  // Programmatic anchor jumps also emit an async browser scroll event; mark
+  // their expected scrollTop so they never trip top pagination or clear focus.
+  const programmaticScrollTopRef = useRef<number | null>(null);
+  const pinnedJumpTargetRef = useRef<{
+    element: HTMLElement;
+    untilMs: number;
+  } | null>(null);
   const linkedPositionRef = useRef<{
     key: string;
     positioned: boolean;
@@ -130,6 +147,9 @@ export function useRoomTimelineScroll({
       lastGlideTargetRef.current = null;
       shouldAutoFollowRef.current = true;
       pendingPrependRef.current = null;
+      programmaticScrollTopRef.current = null;
+      pinnedJumpTargetRef.current = null;
+      readingAnchorRef.current = null;
       linkedPositionRef.current = null;
       anchoredRef.current = false;
       const position = scopeKey ? readingPositions.get(scopeKey) : undefined;
@@ -150,14 +170,23 @@ export function useRoomTimelineScroll({
       scopeKey,
       linkedMessageId,
       leadingMessageId,
+      linkedJumpNonce,
     ]);
     if (linkedPositionRef.current?.key !== linkKey) {
       linkedPositionRef.current = { key: linkKey, positioned: false };
     }
 
+    const pendingAnchor = Boolean(
+      anchorId && !linkedPositionRef.current.positioned,
+    );
     const pendingPrepend = pendingPrependRef.current;
-    if (pendingPrepend && pendingPrepend.firstMessageId !== firstMessageId) {
+    if (
+      !pendingAnchor &&
+      pendingPrepend &&
+      pendingPrepend.firstMessageId !== firstMessageId
+    ) {
       glidingRef.current = false;
+      pinnedJumpTargetRef.current = null;
       timeline.scrollTop =
         pendingPrepend.scrollTop +
         (timeline.scrollHeight - pendingPrepend.scrollHeight);
@@ -172,19 +201,29 @@ export function useRoomTimelineScroll({
       );
       return;
     }
-    if (anchorId && !linkedPositionRef.current.positioned) {
+    if (pendingAnchor && anchorId) {
+      const beforeScrollTop = timeline.scrollTop;
       glidingRef.current = false;
+      pendingPrependRef.current = null;
+      readingAnchorRef.current = null;
       const target = timeline.querySelector(
         `[data-message-id="${CSS.escape(anchorId)}"]`,
       );
       if (target instanceof HTMLElement) {
         target.scrollIntoView({ block: "center", inline: "nearest" });
         linkedPositionRef.current.positioned = true;
+        pinnedJumpTargetRef.current = {
+          element: target,
+          untilMs: performance.now() + JUMP_SETTLE_MS,
+        };
       } else {
         timeline.scrollTop = 0;
+        pinnedJumpTargetRef.current = null;
       }
       anchoredRef.current = true;
       lastScrollTopRef.current = timeline.scrollTop;
+      programmaticScrollTopRef.current =
+        timeline.scrollTop !== beforeScrollTop ? timeline.scrollTop : null;
       shouldAutoFollowRef.current = false;
       initialScrollReadyRef.current = true;
       setInitialScrollReady(true);
@@ -196,6 +235,7 @@ export function useRoomTimelineScroll({
     }
     if (!anchorId && anchoredRef.current) {
       anchoredRef.current = false;
+      pinnedJumpTargetRef.current = null;
       shouldAutoFollowRef.current = true;
     }
 
@@ -260,6 +300,7 @@ export function useRoomTimelineScroll({
     firstMessageId,
     hasConversation,
     leadingMessageId,
+    linkedJumpNonce,
     linkedMessageId,
     linkedMessageReady,
     messageCount,
@@ -284,6 +325,10 @@ export function useRoomTimelineScroll({
     let lastInputAt = -Infinity;
     const noteInput = () => {
       lastInputAt = performance.now();
+      pinnedJumpTargetRef.current = null;
+    };
+    const clearJumpPin = () => {
+      pinnedJumpTargetRef.current = null;
     };
     const correct = (scrollTop: number) => {
       const before = timeline.scrollTop;
@@ -301,6 +346,36 @@ export function useRoomTimelineScroll({
       }
       setAwayFromLatest(!isNearTimelineBottom(timeline));
       if (!shouldAutoFollowRef.current) {
+        // Immediately after a source jump, keep the target centered while
+        // late-sizing content (images, cards, or panel width transitions)
+        // settles under overflow-anchor: none, until the user interacts.
+        const pinned = pinnedJumpTargetRef.current;
+        if (pinned) {
+          if (
+            pinned.element.isConnected &&
+            performance.now() < pinned.untilMs
+          ) {
+            const targetRect = pinned.element.getBoundingClientRect();
+            const timelineRect = timeline.getBoundingClientRect();
+            if (timelineRect.height > 0 && targetRect.height > 0) {
+              const desired = Math.max(
+                0,
+                timeline.scrollTop +
+                  targetRect.top -
+                  timelineRect.top -
+                  (timelineRect.height - targetRect.height) / 2,
+              );
+              if (Math.abs(desired - timeline.scrollTop) > 1) {
+                correct(desired);
+              }
+            }
+            setUnreadDividerVisible(
+              unreadDividerIsInView(timeline, unreadDividerRef.current),
+            );
+            return;
+          }
+          pinnedJumpTargetRef.current = null;
+        }
         // A reader above the newest Message keeps the Message they were
         // reading in place while the lane narrows or widens and its text
         // rewraps; the timeline disables browser scroll anchoring.
@@ -364,10 +439,20 @@ export function useRoomTimelineScroll({
     for (const child of timeline.children) observer.observe(child);
     timeline.addEventListener("pointerdown", noteInput, true);
     timeline.addEventListener("keydown", noteInput, true);
+    timeline.addEventListener("wheel", clearJumpPin, {
+      capture: true,
+      passive: true,
+    });
+    timeline.addEventListener("touchstart", clearJumpPin, {
+      capture: true,
+      passive: true,
+    });
     return () => {
       observer.disconnect();
       timeline.removeEventListener("pointerdown", noteInput, true);
       timeline.removeEventListener("keydown", noteInput, true);
+      timeline.removeEventListener("wheel", clearJumpPin, true);
+      timeline.removeEventListener("touchstart", clearJumpPin, true);
     };
   }, [timelineElement]);
 
@@ -414,9 +499,14 @@ export function useRoomTimelineScroll({
   );
 
   const recordTimelineScroll = useCallback(
-    (timeline: HTMLDivElement) => {
+    (timeline: HTMLDivElement): boolean => {
       const corrected = correctedScrollTopRef.current === timeline.scrollTop;
       correctedScrollTopRef.current = null;
+      const programmaticTarget = programmaticScrollTopRef.current;
+      const programmatic =
+        programmaticTarget !== null &&
+        Math.abs(timeline.scrollTop - programmaticTarget) <= 2;
+      programmaticScrollTopRef.current = null;
       const nearBottom = isNearTimelineBottom(timeline);
       const movingUp = timeline.scrollTop < lastScrollTopRef.current;
       lastScrollTopRef.current = timeline.scrollTop;
@@ -428,7 +518,10 @@ export function useRoomTimelineScroll({
         lastGlideTargetRef.current = null;
       }
       setAwayFromLatest(!nearBottom && !glidingRef.current);
-      if (!corrected && !glidingRef.current) {
+      if (!corrected && !programmatic) {
+        pinnedJumpTargetRef.current = null;
+      }
+      if (!corrected && !programmatic && !glidingRef.current) {
         shouldAutoFollowRef.current = nearBottom;
         readingAnchorRef.current = shouldAutoFollowRef.current
           ? null
@@ -448,11 +541,14 @@ export function useRoomTimelineScroll({
           readingPositions.delete(readingPositions.keys().next().value!);
         }
       }
+      return !corrected && !programmatic;
     },
     [firstMessageId, scopeKey],
   );
 
   const pinToLatest = useCallback(() => {
+    pinnedJumpTargetRef.current = null;
+    programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = true;
   }, []);
 
@@ -462,6 +558,8 @@ export function useRoomTimelineScroll({
     if (!divider) return;
     // Going back to the divider is the reader's own move, so Messages that
     // arrive afterwards must not pull the lane to the bottom again.
+    pinnedJumpTargetRef.current = null;
+    programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = false;
     glidingRef.current = false;
     lastGlideTargetRef.current = null;
@@ -475,6 +573,8 @@ export function useRoomTimelineScroll({
     }
     // An instant jump: a smooth scroll's intermediate scroll events would
     // switch following off and aim at a bottom that streaming has moved.
+    pinnedJumpTargetRef.current = null;
+    programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = true;
     glidingRef.current = false;
     lastGlideTargetRef.current = null;
