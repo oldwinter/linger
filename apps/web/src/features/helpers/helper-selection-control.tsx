@@ -1,9 +1,18 @@
 import { NoteEditIcon } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  computeSelectionPopoverPlacement,
+  readMeasuredPopoverSize,
+  sameSelectionPopoverPlacement,
+  SELECTION_POPOVER_BUTTON_CLASS,
+  SELECTION_POPOVER_ICON_CLASS,
+  SELECTION_POPOVER_LAYER_CLASS,
+  SELECTION_POPOVER_SURFACE_CLASS,
+  type SelectionPopoverPlacement,
+} from "@/features/rooms/chat/selection-popover-placement";
 import { readVisibleQuote } from "@/features/rooms/documents/document-voice-selection-control";
 import { useT } from "@/i18n/use-translation";
 
@@ -28,11 +37,6 @@ const EXCLUDED_CONTENT = [
   "[data-message-voice-selection-control]",
   SNIPPET_CONTROL_SELECTOR,
 ].join(",");
-
-interface SnippetPlacement {
-  readonly top: number;
-  readonly left: number;
-}
 
 interface SelectedChatSnippet {
   readonly author: string;
@@ -59,8 +63,11 @@ export function HelperMessageSelectionControl({
 }) {
   const t = useT();
   const [selection, setSelection] = useState<SelectedChatSnippet | null>(null);
-  const [placement, setPlacement] = useState<SnippetPlacement | null>(null);
+  const [placement, setPlacement] = useState<SelectionPopoverPlacement | null>(
+    null,
+  );
   const selectedKey = useRef<string | undefined>(undefined);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!enabled || !root) {
@@ -129,34 +136,63 @@ export function HelperMessageSelectionControl({
     };
   }, [enabled, root]);
 
-  useEffect(() => {
-    if (!selection || !root) {
+  useLayoutEffect(() => {
+    if (!enabled || !selection || !root) {
       setPlacement(null);
       return;
     }
     const view = root.ownerDocument.defaultView;
-    const place = () => setPlacement(placementFor(selection.range, root));
+    const visualViewport = view?.visualViewport;
+    const place = () => {
+      const next = computeSelectionPopoverPlacement({
+        popoverSize: readMeasuredPopoverSize(popoverRef.current),
+        range: selection.range,
+        root,
+      });
+      setPlacement((prev) =>
+        sameSelectionPopoverPlacement(prev, next) ? prev : next,
+      );
+    };
     place();
     root.addEventListener("scroll", place, { passive: true });
     view?.addEventListener("resize", place);
+    visualViewport?.addEventListener("resize", place);
+    visualViewport?.addEventListener("scroll", place);
     return () => {
       root.removeEventListener("scroll", place);
       view?.removeEventListener("resize", place);
+      visualViewport?.removeEventListener("resize", place);
+      visualViewport?.removeEventListener("scroll", place);
     };
-  }, [root, selection]);
+  }, [enabled, root, selection]);
+
+  const hasPlacement = placement !== null;
+  useLayoutEffect(() => {
+    if (!enabled || !selection || !root || !hasPlacement) return;
+    const next = computeSelectionPopoverPlacement({
+      popoverSize: readMeasuredPopoverSize(popoverRef.current),
+      range: selection.range,
+      root,
+    });
+    setPlacement((prev) =>
+      sameSelectionPopoverPlacement(prev, next) ? prev : next,
+    );
+  }, [enabled, hasPlacement, root, selection]);
 
   if (!enabled || !selection || !root || !placement) return null;
 
   return createPortal(
     <div
       aria-label={t(cm.saveSnippetAction)}
-      className="fixed z-50"
+      className={`${SELECTION_POPOVER_LAYER_CLASS} ${SELECTION_POPOVER_SURFACE_CLASS}`}
       data-helper-snippet-selection-control=""
+      data-placement={placement.side}
+      ref={popoverRef}
       role="group"
       style={{ left: placement.left, top: placement.top }}
     >
-      <Button
-        className="shadow-md"
+      <button
+        className={SELECTION_POPOVER_BUTTON_CLASS}
         onClick={() => {
           const quote = selection.quote;
           const author = selection.author;
@@ -172,32 +208,18 @@ export function HelperMessageSelectionControl({
           });
         }}
         onMouseDown={(event) => event.preventDefault()}
-        size="compact"
-        tone="secondary"
         type="button"
       >
-        <Icon icon={NoteEditIcon} size={14} />
+        <Icon
+          className={SELECTION_POPOVER_ICON_CLASS}
+          icon={NoteEditIcon}
+          size={14}
+        />
         {t(m.saveSnippetFloatingButton)}
-      </Button>
+      </button>
     </div>,
     root.ownerDocument.body,
   );
-}
-
-function placementFor(
-  range: Range,
-  root: HTMLElement,
-): SnippetPlacement | null {
-  const rect = range.getBoundingClientRect();
-  const bounds = root.getBoundingClientRect();
-  if (rect.bottom < bounds.top || rect.top > bounds.bottom) return null;
-  const view = root.ownerDocument.defaultView;
-  const width = view?.innerWidth ?? Infinity;
-  const height = view?.innerHeight ?? Infinity;
-  return {
-    left: Math.max(8, Math.min(rect.left, width - 160)),
-    top: Math.min(rect.bottom + 6, height - 42),
-  };
 }
 
 function readMessageQuote(root: HTMLElement, range: Range) {

@@ -112,17 +112,46 @@ describe("Message voice material selection", () => {
     render(<Timeline />);
     const paragraph = screen.getByText(/Ship it on/).closest("p")!;
     select(paragraph, 0, paragraph, paragraph.childNodes.length);
-    // The action floats just below the selected text, outside the layout.
-    expect(
-      screen.getByRole("group", { name: "Selected message voice context" }),
-    ).toHaveStyle({ top: "126px", left: "40px" });
-    fireEvent.click(screen.getByRole("button", { name: actionName }));
+    // The opaque action pill floats above the selected text, outside the layout.
+    const group = screen.getByRole("group", {
+      name: "Selected message voice context",
+    });
+    expect(group.parentElement).toBe(document.body);
+    expect(group).toHaveAttribute("data-placement", "top");
+    expect(group).toHaveStyle({ top: "58px", left: "40px" });
+    expect(group.className).toContain("z-[70]");
+    const button = screen.getByRole("button", { name: actionName });
+    expect(button.parentElement?.className).toContain("bg-popover");
+    expect(button.className).not.toContain("bg-transparent");
+    fireEvent.click(button);
     expect(context.addSelection).toHaveBeenCalledExactlyOnceWith({
       messageId: "message_one",
       title: "AnotherMe",
       quote: "Ship it on @Friday after review",
     });
     expect(screen.queryByRole("button", { name: actionName })).toBeNull();
+  });
+
+  it("flips below the selection when there is not enough room above", () => {
+    defineGlobalProperty(Range.prototype, "getBoundingClientRect", {
+      value: () =>
+        ({
+          top: 20,
+          bottom: 40,
+          left: 40,
+          right: 200,
+          width: 160,
+          height: 20,
+        }) as DOMRect,
+    });
+    render(<Timeline />);
+    const paragraph = screen.getByText(/Ship it on/).closest("p")!;
+    select(paragraph, 0, paragraph, paragraph.childNodes.length);
+    const group = screen.getByRole("group", {
+      name: "Selected message voice context",
+    });
+    expect(group).toHaveAttribute("data-placement", "bottom");
+    expect(group).toHaveStyle({ top: "48px", left: "40px" });
   });
 
   it("waits for the drag to end instead of following every selection change", () => {

@@ -79,6 +79,8 @@ describe("FileVoiceMaterialButton", () => {
     expect(wrapper?.className).toContain("opacity-0");
     expect(wrapper?.className).toContain("group-hover/file:opacity-100");
     expect(wrapper?.className).toContain("focus-within:opacity-100");
+    expect(button.parentElement?.className).toContain("bg-popover");
+    expect(button.className).not.toContain("bg-transparent");
     expect(button.className).not.toContain("absolute");
   });
 
