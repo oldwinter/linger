@@ -1,0 +1,276 @@
+package process
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// EnvManaged marks subprocesses spawned for a LingerX work Operation.
+	EnvManaged = "LINGERX_MANAGED"
+	// EnvDaemonInstance uniquely identifies the local-daemon process instance.
+	EnvDaemonInstance = "LINGERX_DAEMON_INSTANCE"
+	// EnvDaemonPID records the owning local-daemon OS process ID.
+	EnvDaemonPID = "LINGERX_DAEMON_PID"
+	// EnvOperationID identifies the Operation that spawned the process tree.
+	EnvOperationID = "LINGERX_OP_ID"
+	// EnvAgentID identifies the Agent owning the Operation.
+	EnvAgentID = "LINGERX_AGENT_ID"
+	// EnvWorkitemID identifies the Workitem when the Operation runs in a workitem context.
+	EnvWorkitemID = "LINGERX_WORKITEM_ID"
+)
+
+var (
+	daemonInstanceOnce sync.Once
+	daemonInstanceID   string
+)
+
+// CurrentDaemonInstanceID returns a process-stable unique identifier for the
+// running local-daemon instance.
+func CurrentDaemonInstanceID() string {
+	daemonInstanceOnce.Do(func() {
+		var raw [6]byte
+		if _, err := rand.Read(raw[:]); err == nil {
+			daemonInstanceID = fmt.Sprintf("daemon-%d-%s", os.Getpid(), hex.EncodeToString(raw[:]))
+			return
+		}
+		daemonInstanceID = fmt.Sprintf("daemon-%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
+	})
+	return daemonInstanceID
+}
+
+// IsLineageEnvKey reports whether name is one of the per-Operation LingerX
+// lineage tracking environment variables.
+func IsLineageEnvKey(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
+		return true
+	default:
+		return false
+	}
+}
+
+func isWantedLineageEnvKey(name string) bool {
+	return IsLineageEnvKey(name) || strings.EqualFold(strings.TrimSpace(name), "PWD")
+}
+
+// LineageTags holds the lineage metadata injected into Operation child processes.
+type LineageTags struct {
+	DaemonInstance string
+	DaemonPID      int
+	OperationID    string
+	AgentID        string
+	WorkitemID     string
+}
+
+// InjectLineageEnv returns a copy of env annotated with LingerX lineage variables.
+func InjectLineageEnv(env map[string]string, tags LineageTags) map[string]string {
+	out := make(map[string]string, len(env)+6)
+	for k, v := range env {
+		out[k] = v
+	}
+	instance := strings.TrimSpace(tags.DaemonInstance)
+	if instance == "" {
+		instance = CurrentDaemonInstanceID()
+	}
+	daemonPID := tags.DaemonPID
+	if daemonPID <= 0 {
+		daemonPID = os.Getpid()
+	}
+	out[EnvManaged] = "1"
+	out[EnvDaemonInstance] = instance
+	out[EnvDaemonPID] = strconv.Itoa(daemonPID)
+	if opID := strings.TrimSpace(tags.OperationID); opID != "" {
+		out[EnvOperationID] = opID
+	}
+	if agentID := strings.TrimSpace(tags.AgentID); agentID != "" {
+		out[EnvAgentID] = agentID
+	}
+	if workitemID := strings.TrimSpace(tags.WorkitemID); workitemID != "" {
+		out[EnvWorkitemID] = workitemID
+	}
+	return out
+}
+
+// ExtractWorkitemID extracts a workitem_<id> token from candidate paths or
+// execution context keys, returning empty string when none is present.
+func ExtractWorkitemID(candidates ...string) string {
+	for _, raw := range candidates {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		fields := strings.FieldsFunc(raw, func(r rune) bool {
+			return r == '/' || r == '\\' || r == ':' || r == ' ' || r == '\t' || r == '\n'
+		})
+		for _, segment := range fields {
+			if strings.HasPrefix(segment, "workitem_") && len(segment) > len("workitem_") {
+				return segment
+			}
+		}
+	}
+	return ""
+}
+
+// ReapReport summarizes the outcome of a lineage or orphan reaping pass.
+type ReapReport struct {
+	Matched   int
+	Signaled  int
+	Killed    int
+	Skipped   int
+	Remaining int
+}
+
+type lineageProcessInfo struct {
+	PID        int
+	PPID       int
+	PGID       int
+	UID        uint32
+	StartToken string
+	Name       string
+	ExecPath   string
+	Args       []string
+	Env        map[string]string
+	CWD        string
+}
+
+func (p lineageProcessInfo) isManaged() bool {
+	return p.Env != nil && strings.TrimSpace(p.Env[EnvManaged]) == "1"
+}
+
+func (p lineageProcessInfo) envValue(key string) string {
+	if p.Env == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.Env[key])
+}
+
+func (p lineageProcessInfo) isDaemonBinary() bool {
+	if isDaemonExecutableName(p.Name) || isDaemonExecutableName(p.ExecPath) {
+		return true
+	}
+	if len(p.Args) > 0 && isDaemonExecutableName(p.Args[0]) {
+		return true
+	}
+	return false
+}
+
+func isDaemonExecutableName(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	base = strings.TrimSuffix(base, ".exe")
+	return base == "linger-computer-daemon" || strings.HasPrefix(base, "linger-computer-daemon-")
+}
+
+// ReapOperationLineage terminates any surviving same-UID processes tagged with
+// LINGERX_MANAGED=1 and LINGERX_OP_ID=opID (including processes that escaped
+// into a separate PGID or session via setsid/setpgid), plus their descendants.
+func ReapOperationLineage(opID, worktreePath string) ReapReport {
+	opID = strings.TrimSpace(opID)
+	if opID == "" {
+		return ReapReport{}
+	}
+	_ = worktreePath
+	return reapOperationLineagePlatform(opID)
+}
+
+// ReapDaemonLineage terminates any surviving same-UID processes tagged with
+// LINGERX_MANAGED=1 owned by the specified daemon instance and PID.
+func ReapDaemonLineage(daemonInstance string, daemonPID int) ReapReport {
+	daemonInstance = strings.TrimSpace(daemonInstance)
+	if daemonInstance == "" || daemonPID <= 1 {
+		return ReapReport{}
+	}
+	return reapDaemonLineagePlatform(daemonInstance, daemonPID)
+}
+
+// ReapStaleOrphans safely reaps orphaned child trees left behind by previously
+// exited daemon instances while strictly preserving any live daemon instance
+// (including an active old daemon during L1 Keep-Alive Hot Update).
+func ReapStaleOrphans(currentInstance string, currentPID int, taskWorkspacesRoot string) ReapReport {
+	if currentPID <= 0 {
+		currentPID = os.Getpid()
+	}
+	return reapStaleOrphansPlatform(strings.TrimSpace(currentInstance), currentPID, strings.TrimSpace(taskWorkspacesRoot))
+}
+
+func isManagedWorktreePath(candidate, root string) bool {
+	candidate = strings.TrimSpace(candidate)
+	root = strings.TrimSpace(root)
+	if candidate == "" || root == "" {
+		return false
+	}
+	roots := uniqueCleanRoots(root)
+	cleanCandidate := filepath.Clean(candidate)
+	candidates := []string{cleanCandidate}
+	if resolved, err := filepath.EvalSymlinks(cleanCandidate); err == nil && resolved != "" && resolved != cleanCandidate {
+		candidates = append(candidates, filepath.Clean(resolved))
+	}
+	for _, r := range roots {
+		for _, c := range candidates {
+			rel, err := filepath.Rel(r, c)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if hasWorkitemWtSegment(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func uniqueCleanRoots(root string) []string {
+	clean := filepath.Clean(root)
+	out := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		resolvedClean := filepath.Clean(resolved)
+		if resolvedClean != clean {
+			out = append(out, resolvedClean)
+		}
+	}
+	return out
+}
+
+func hasWorkitemWtSegment(relPath string) bool {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.HasPrefix(parts[i], "workitem_") && len(parts[i]) > len("workitem_") && parts[i+1] == "wt" {
+			return true
+		}
+	}
+	return false
+}
+
+func processTargetsManagedWorktree(p lineageProcessInfo, taskWorkspacesRoot string) bool {
+	if taskWorkspacesRoot == "" {
+		return false
+	}
+	if isManagedWorktreePath(p.CWD, taskWorkspacesRoot) {
+		return true
+	}
+	if isManagedWorktreePath(p.envValue("PWD"), taskWorkspacesRoot) {
+		return true
+	}
+	if isManagedWorktreePath(p.ExecPath, taskWorkspacesRoot) {
+		return true
+	}
+	for _, arg := range p.Args {
+		if isManagedWorktreePath(arg, taskWorkspacesRoot) {
+			return true
+		}
+		if _, rhs, ok := strings.Cut(arg, "="); ok && isManagedWorktreePath(rhs, taskWorkspacesRoot) {
+			return true
+		}
+	}
+	return false
+}

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_NATIVE_LOG_MAX_ARCHIVE_TOTAL_BYTES,
   DEFAULT_NATIVE_LOG_MAX_BYTES,
   DEFAULT_NATIVE_LOG_MAX_ROTATIONS,
   openRotatingNativeLog,
@@ -322,5 +323,85 @@ describe("native-log-rotation", () => {
     expect(combined).toContain("[REDACTED]");
     expect(combined).toContain("seq=29");
     expect(combined).not.toContain("pre-existing-giant-");
+  });
+
+  it("trims oversized historical .N.log archives oldest-first to stay within the 250 MiB ceiling", async () => {
+    expect(DEFAULT_NATIVE_LOG_MAX_ARCHIVE_TOTAL_BYTES).toBe(250 * 1024 * 1024);
+
+    const dir = await makeTempDir();
+    const logFile = path.join(dir, "teamhub.log");
+    const paths = rotatedNativeLogPaths(logFile);
+
+    await writeFile(logFile, "active-small\n", { mode: 0o600 });
+    await writeFile(paths.rotated(1), "1".repeat(120), { mode: 0o600 });
+    await writeFile(paths.rotated(2), "2".repeat(120), { mode: 0o600 });
+    await writeFile(paths.rotated(3), "3".repeat(120), { mode: 0o600 });
+    await writeFile(paths.rotated(5), "5".repeat(120), { mode: 0o600 });
+
+    const writer = openRotatingNativeLog({
+      file: logFile,
+      serviceName: "teamhub",
+      isPrivateOwner,
+      maxBytes: 1000,
+      maxRotations: 4,
+      maxArchiveTotalBytes: 250,
+    });
+    writer.close();
+
+    // Oldest archives (.5.log, .3.log) trimmed so total archives = 240 <= 250.
+    expect(existsSync(paths.rotated(5))).toBe(false);
+    expect(existsSync(paths.rotated(3))).toBe(false);
+    expect(existsSync(paths.rotated(2))).toBe(true);
+    expect(existsSync(paths.rotated(1))).toBe(true);
+    expect(await readFile(logFile, "utf8")).toBe("active-small\n");
+  });
+
+  it("trims a single gigantic legacy .1.log rotated on startup when it exceeds maxArchiveTotalBytes", async () => {
+    const dir = await makeTempDir();
+    const logFile = path.join(dir, "node-services.log");
+    const paths = rotatedNativeLogPaths(logFile);
+
+    await writeFile(logFile, "X".repeat(600), { mode: 0o600 });
+
+    const writer = openRotatingNativeLog({
+      file: logFile,
+      serviceName: "node-services",
+      isPrivateOwner,
+      maxBytes: 200,
+      maxRotations: 4,
+      maxArchiveTotalBytes: 300,
+    });
+    writer.append("fresh-line\n");
+    writer.close();
+
+    expect(existsSync(paths.rotated(1))).toBe(false);
+    expect(await readFile(logFile, "utf8")).toBe("fresh-line\n");
+  });
+
+  it("never unlinks symlinks during archive trimming", async () => {
+    if (process.platform === "win32") return;
+    const dir = await makeTempDir();
+    const victim = path.join(dir, "victim.txt");
+    await writeFile(victim, "V".repeat(500), { mode: 0o600 });
+
+    const logFile = path.join(dir, "teamhub.log");
+    const paths = rotatedNativeLogPaths(logFile);
+    await writeFile(logFile, "active\n", { mode: 0o600 });
+    await writeFile(paths.rotated(1), "1".repeat(200), { mode: 0o600 });
+    await symlink(victim, paths.rotated(2));
+
+    const writer = openRotatingNativeLog({
+      file: logFile,
+      serviceName: "teamhub",
+      isPrivateOwner,
+      maxBytes: 1000,
+      maxRotations: 4,
+      maxArchiveTotalBytes: 100,
+    });
+    writer.close();
+
+    // Regular archive .1.log trimmed; symlink .2.log and its target untouched.
+    expect(existsSync(paths.rotated(1))).toBe(false);
+    expect(await readFile(victim, "utf8")).toBe("V".repeat(500));
   });
 });

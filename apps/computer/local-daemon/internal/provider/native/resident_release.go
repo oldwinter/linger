@@ -2,10 +2,20 @@ package native
 
 import (
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
+
+type idleResidentCandidate struct {
+	store         residentStore
+	key           string
+	parkSeq       uint64
+	globalParkSeq uint64
+	prestart      bool
+}
 
 // residentStore is the provider-independent view of one resident table
 // that the cross-provider stop functions use.
@@ -16,6 +26,13 @@ type residentStore interface {
 	// retireHome marks every entry bound to homePath retiring and returns the
 	// count and a wait that confirms their exit.
 	retireHome(reason, homePath string) (int, func() error)
+	// retireIdle marks every currently parked non-retiring entry retiring and
+	// returns the count and a wait that stops them.
+	retireIdle(reason string) (int, func() error)
+	// idleCandidates lists currently parked non-retiring entries for daemon-wide cap checks.
+	idleCandidates() []idleResidentCandidate
+	// evictIdleCandidate retires one parked entry asynchronously if key and parkSeq still match.
+	evictIdleCandidate(key string, parkSeq uint64, reason string) bool
 	// hasResidentForHome reports whether a live or retiring resident is bound
 	// to homePath.
 	hasResidentForHome(homePath string) bool
@@ -119,6 +136,60 @@ func residentStores() []residentStore {
 		}
 	}
 	return out
+}
+
+func isRegisteredResidentStore(target residentStore) bool {
+	for _, store := range residentStores() {
+		if store == target {
+			return true
+		}
+	}
+	return false
+}
+
+// enforceSharedResidentIdleCap trims the oldest idle parked residents across
+// all provider tables whenever total parked residents exceed the shared cap,
+// preferring unadopted prestarts first and sparing the just-parked entry.
+func enforceSharedResidentIdleCap(justParked residentStore, justParkedKey string) {
+	enforceSharedResidentIdleCapAcross(residentStores(), int(sharedResidentIdleCap.Load()), justParked, justParkedKey)
+}
+
+func enforceSharedResidentIdleCapAcross(stores []residentStore, limit int, justParked residentStore, justParkedKey string) {
+	if limit <= 0 || len(stores) == 0 {
+		return
+	}
+	var all []idleResidentCandidate
+	for _, store := range stores {
+		if store == nil {
+			continue
+		}
+		all = append(all, store.idleCandidates()...)
+	}
+	excess := len(all) - limit
+	if excess <= 0 {
+		return
+	}
+	victims := make([]idleResidentCandidate, 0, len(all))
+	for _, c := range all {
+		if c.store == justParked && c.key == justParkedKey {
+			continue
+		}
+		victims = append(victims, c)
+	}
+	sort.Slice(victims, func(i, j int) bool {
+		if victims[i].prestart != victims[j].prestart {
+			return victims[i].prestart
+		}
+		return victims[i].globalParkSeq < victims[j].globalParkSeq
+	})
+	for _, victim := range victims {
+		if excess <= 0 {
+			break
+		}
+		if victim.store.evictIdleCandidate(victim.key, victim.parkSeq, "shared_cap") {
+			excess--
+		}
+	}
 }
 
 // retireScopes marks the matching entries of every provider and returns
@@ -261,6 +332,39 @@ func HasParkedResidentForHome(provider, homePath string) bool {
 		}
 	}
 	return false
+}
+
+// EvictIdleResidents stops all currently parked idle residents across all
+// providers (for example under host memory pressure) without interrupting
+// active turns or advancing global release fences.
+func EvictIdleResidents(reason string) (int, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "idle_evict"
+	}
+	type pending struct {
+		count int
+		wait  func() error
+	}
+	var marked []pending
+	for _, store := range residentStores() {
+		count, wait := store.retireIdle(reason)
+		if count > 0 {
+			marked = append(marked, pending{count: count, wait: wait})
+		}
+	}
+	if len(marked) == 0 {
+		return 0, nil
+	}
+	total := 0
+	var errs []error
+	for _, entry := range marked {
+		total += entry.count
+		if err := entry.wait(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	slog.Info("runner.resident.idle_evicted", "reason", reason, "evicted", total)
+	return total, errors.Join(errs...)
 }
 
 // StopAllParkedResidents stops every parked process of every provider. The

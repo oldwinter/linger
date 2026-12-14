@@ -240,6 +240,38 @@ func run(args []string) (resultErr error) {
 		defer releaseCancel()
 		resultErr = errors.Join(resultErr, instanceLease.Release(releaseCtx))
 	}()
+	defer native.SetFastShutdown(false)
+	daemonInstanceID := localprocess.CurrentDaemonInstanceID()
+	daemonPID := os.Getpid()
+	taskWorkspacesRoot := filepath.Join(computer.StateDirectory, "task-workspaces")
+	if report := localprocess.ReapStaleOrphans(daemonInstanceID, daemonPID, taskWorkspacesRoot); report.Matched > 0 || report.Skipped > 0 {
+		slog.Info("daemon.startup_orphan_reap",
+			"matched", report.Matched,
+			"signaled", report.Signaled,
+			"killed", report.Killed,
+			"skipped", report.Skipped,
+			"remaining", report.Remaining,
+		)
+	}
+	defer func() {
+		native.SetFastShutdown(true)
+		if report := localprocess.ReapDaemonLineage(daemonInstanceID, daemonPID); report.Matched > 0 {
+			slog.Info("daemon.shutdown_lineage_reap",
+				"matched", report.Matched,
+				"signaled", report.Signaled,
+				"killed", report.Killed,
+				"remaining", report.Remaining,
+			)
+		}
+		if report := localprocess.ReapStaleOrphans(daemonInstanceID, daemonPID, taskWorkspacesRoot); report.Matched > 0 {
+			slog.Info("daemon.shutdown_orphan_reap",
+				"matched", report.Matched,
+				"signaled", report.Signaled,
+				"killed", report.Killed,
+				"remaining", report.Remaining,
+			)
+		}
+	}()
 	managedToolsBin, err := prepareManagedToolsEnvironment(context.Background(), environment, executable)
 	if err != nil {
 		return err
@@ -1169,6 +1201,12 @@ func run(args []string) (resultErr error) {
 			RuntimeBusy: func() bool {
 				return localDaemon.ActiveOperationCount() > 0
 			},
+			MemoryPressure: func() string {
+				if localDaemon == nil {
+					return "normal"
+				}
+				return localDaemon.CurrentHostMemoryPressure()
+			},
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
@@ -1382,14 +1420,15 @@ func (c *controlController) StopService(ctx context.Context, name string) (any, 
 
 // shutdownDrainTimeout bounds how long ShutdownWithReason waits for active
 // Operations to stop and have their terminal cancellations acknowledged before
-// closing the Runner Gateway stream, staying below the Desktop's stop grace.
-const shutdownDrainTimeout = 2500 * time.Millisecond
+// closing the Runner Gateway stream, staying below the Desktop's 4s stop grace.
+const shutdownDrainTimeout = 3200 * time.Millisecond
 
 func (c *controlController) Shutdown() {
 	c.ShutdownWithReason("")
 }
 
 func (c *controlController) ShutdownWithReason(reason string) {
+	native.SetFastShutdown(true)
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer drainCancel()
 	c.daemon.DrainAndWait(drainCtx, reason)
@@ -1408,6 +1447,7 @@ func (c *controlController) ShutdownIfIdle() int {
 }
 
 func (c *controlController) InterruptForUpdate(reason string) {
+	native.SetFastShutdown(true)
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer drainCancel()
 	c.daemon.InterruptForUpdate(drainCtx, reason)

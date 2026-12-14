@@ -1,0 +1,375 @@
+import { describe, expect, it } from "vitest";
+import {
+  HOST_SWAP_CRITICAL_BYTES,
+  HOST_SWAP_NORMAL_EXIT_BYTES,
+  HOST_SWAP_WARNING_BYTES,
+  HostAdmissionController,
+} from "../../../src/agent/runner-gateway/host-admission.js";
+import { ModelQueue } from "../../../src/agent/runner-gateway/model-queue.js";
+import { runPriorities } from "../../../src/model-tasks.js";
+
+const GIB = 1024 ** 3;
+const TOTAL_24G = 24 * GIB;
+
+describe("HostAdmissionController", () => {
+  it("imposes zero concurrency cap when host memory is normal", () => {
+    const now = 1_000;
+    const controller = new HostAdmissionController(() => now);
+    controller.observeHeartbeat("comp-1", {
+      pressure: "normal",
+      swapUsedBytes: 1 * GIB,
+      ramTotalBytes: TOTAL_24G,
+      ramAvailableBytes: 10 * GIB,
+    });
+
+    expect(controller.effectiveTier("comp-1")).toBe("normal");
+    // High concurrency (e.g. 12 active + 4 suspended) passes freely under normal memory.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 12, suspended: 4, activeInteractive: 2 },
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  it("escalates immediately and uses hysteresis to prevent oscillation on de-escalation", () => {
+    let now = 1_000;
+    const controller = new HostAdmissionController(() => now);
+
+    // Escalate normal -> warning via swap >= 4 GiB.
+    const t1 = controller.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: HOST_SWAP_WARNING_BYTES,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 8 * GIB,
+      },
+      now,
+    );
+    expect(t1).toEqual({
+      previousTier: "normal",
+      tier: "warning",
+      relaxed: false,
+    });
+
+    // Swap drops to 3.5 GiB (still >= 3 GiB exit hysteresis): stays warning.
+    now += 5_000;
+    const t2 = controller.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: 3.5 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 8 * GIB,
+      },
+      now,
+    );
+    expect(t2.tier).toBe("warning");
+    expect(t2.relaxed).toBe(false);
+
+    // First clean beat (< 3 GiB swap and >= 20% avail): still holds warning for 1 beat.
+    now += 5_000;
+    const t3 = controller.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: HOST_SWAP_NORMAL_EXIT_BYTES - 1,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 6 * GIB, // 25%
+      },
+      now,
+    );
+    expect(t3.tier).toBe("warning");
+    expect(t3.relaxed).toBe(false);
+
+    // Second consecutive clean beat relaxes to normal.
+    now += 5_000;
+    const t4 = controller.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: 2 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 6 * GIB,
+      },
+      now,
+    );
+    expect(t4).toEqual({
+      previousTier: "warning",
+      tier: "normal",
+      relaxed: true,
+    });
+  });
+
+  it("plugs waiting_background suspend hole under warning while guaranteeing interactive chat and approval", () => {
+    const now = 1_000;
+    const controller = new HostAdmissionController(() => now);
+    controller.observeHeartbeat("comp-1", {
+      pressure: "warning",
+      swapUsedBytes: 4.5 * GIB,
+      ramTotalBytes: TOTAL_24G,
+      ramAvailableBytes: 3 * GIB,
+    });
+
+    // Suspended waiting_background task MUST block a new background task from taking its slot.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 0, suspended: 1, activeInteractive: 0 },
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "host_memory_pressure",
+      tier: "warning",
+    });
+
+    // Active + suspended >= 2 also queues new background tasks.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 2, suspended: 0, activeInteractive: 0 },
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "host_memory_pressure",
+      tier: "warning",
+    });
+
+    // Resuming a suspended task is always allowed to prevent deadlock.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: true },
+        { active: 2, suspended: 1, activeInteractive: 0 },
+      ),
+    ).toEqual({ allowed: true });
+
+    // Foreground chat and approval are always allowed under warning.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "chat", priority: runPriorities.chat, isResume: false },
+        { active: 2, suspended: 2, activeInteractive: 0 },
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "approval", priority: 0, isResume: false },
+        { active: 2, suspended: 2, activeInteractive: 1 },
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  it("pauses all new background work under critical while keeping 1 foreground chat lane and unconditional approval", () => {
+    const controller = new HostAdmissionController(() => 1_000);
+    controller.observeHeartbeat("comp-1", {
+      pressure: "critical",
+      swapUsedBytes: HOST_SWAP_CRITICAL_BYTES,
+      ramTotalBytes: TOTAL_24G,
+      ramAvailableBytes: 1.5 * GIB, // 6.25%
+    });
+
+    // Even with zero active tasks, new background task is queued under critical.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 0, suspended: 0, activeInteractive: 0 },
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "host_memory_pressure",
+      tier: "critical",
+    });
+
+    // First foreground chat passes even when multiple background tasks are running.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "chat", priority: runPriorities.chat, isResume: false },
+        { active: 3, suspended: 1, activeInteractive: 0 },
+      ),
+    ).toEqual({ allowed: true });
+
+    // Second concurrent foreground chat queues behind the 1 guaranteed lane under critical.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "chat", priority: runPriorities.chat, isResume: false },
+        { active: 3, suspended: 1, activeInteractive: 1 },
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "host_memory_pressure",
+      tier: "critical",
+    });
+
+    // Approval always passes even when activeInteractive >= 1.
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "approval", priority: 0, isResume: false },
+        { active: 3, suspended: 1, activeInteractive: 1 },
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  it("falls back safely to normal after 60s staleness expiry", () => {
+    let now = 10_000;
+    const controller = new HostAdmissionController(() => now);
+    controller.observeHeartbeat(
+      "comp-1",
+      { pressure: "critical", swapUsedBytes: 9 * GIB },
+      now,
+    );
+    expect(controller.effectiveTier("comp-1", now)).toBe("critical");
+
+    now += 60_001;
+    expect(controller.effectiveTier("comp-1", now)).toBe("normal");
+    expect(
+      controller.canAdmit(
+        "comp-1",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 5, suspended: 2, activeInteractive: 0 },
+        now,
+      ),
+    ).toEqual({ allowed: true });
+  });
+});
+
+describe("ModelQueue with HostAdmissionController", () => {
+  it("blocks suspended slot leakage under warning, allows foreground chat, and wakes queued tasks when pressure relaxes", async () => {
+    let now = 1_000;
+    const admission = new HostAdmissionController(() => now);
+    const queue = new ModelQueue(
+      () => ({ initial: 10, max: 10 }),
+      () => now,
+      undefined,
+      undefined,
+      () => true,
+      () => 0,
+      admission,
+    );
+    const codexEndpoint = {
+      computerId: "comp-1",
+      runtimeType: "codex" as const,
+    };
+    const claudeEndpoint = {
+      computerId: "comp-1",
+      runtimeType: "claude" as const,
+    };
+    const ac = new AbortController();
+
+    // Under normal memory, 4 concurrent tasks admit immediately without cap.
+    const normalLeases = await Promise.all([
+      queue.acquire(
+        codexEndpoint,
+        { priority: runPriorities.task, kind: "task", key: "n1" },
+        ac.signal,
+      ),
+      queue.acquire(
+        codexEndpoint,
+        { priority: runPriorities.task, kind: "task", key: "n2" },
+        ac.signal,
+      ),
+      queue.acquire(
+        claudeEndpoint,
+        { priority: runPriorities.task, kind: "task", key: "n3" },
+        ac.signal,
+      ),
+      queue.acquire(
+        claudeEndpoint,
+        { priority: runPriorities.task, kind: "task", key: "n4" },
+        ac.signal,
+      ),
+    ]);
+    for (const lease of normalLeases) {
+      lease.release({ outcome: "completed" });
+    }
+
+    // Enter warning pressure.
+    admission.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "warning",
+        swapUsedBytes: 5 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 2.5 * GIB,
+      },
+      now,
+    );
+
+    // Acquire 1 background task and suspend it (waiting_background).
+    const task1 = await queue.acquire(
+      codexEndpoint,
+      { priority: runPriorities.task, kind: "task", key: "bg-1" },
+      ac.signal,
+    );
+    task1.suspend();
+
+    // A second background task on another runtime of the SAME computer must queue (suspend hole plugged!).
+    let task2Admitted = false;
+    const task2Promise = queue
+      .acquire(
+        claudeEndpoint,
+        { priority: runPriorities.task, kind: "task", key: "bg-2" },
+        ac.signal,
+      )
+      .then((lease) => {
+        task2Admitted = true;
+        return lease;
+      });
+    await Promise.resolve();
+    expect(task2Admitted).toBe(false);
+
+    // Foreground chat on the same computer passes immediately despite queued background task!
+    const chatLease = await queue.acquire(
+      codexEndpoint,
+      { priority: runPriorities.chat, kind: "chat", key: "chat-1" },
+      ac.signal,
+    );
+    expect(task2Admitted).toBe(false);
+
+    // Suspended task1 can still resume immediately without deadlock.
+    await task1.resume(ac.signal);
+    chatLease.release({ outcome: "completed" });
+    task1.release({ outcome: "completed" });
+
+    // Once pressure relaxes back to normal (2 clean beats), queued task2 wakes immediately via refreshComputer.
+    now += 5_000;
+    const r1 = admission.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: 1 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 8 * GIB,
+      },
+      now,
+    );
+    expect(r1.relaxed).toBe(false);
+
+    now += 5_000;
+    const r2 = admission.observeHeartbeat(
+      "comp-1",
+      {
+        pressure: "normal",
+        swapUsedBytes: 1 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 8 * GIB,
+      },
+      now,
+    );
+    expect(r2.relaxed).toBe(true);
+    queue.refreshComputer("comp-1");
+
+    const task2 = await task2Promise;
+    expect(task2Admitted).toBe(true);
+    task2.release({ outcome: "completed" });
+  });
+});

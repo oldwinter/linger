@@ -48,11 +48,23 @@ type InterruptedTaskWatchdogStore interface {
 // InterruptRecoveryGateRequest carries the structured metadata required to
 // check unified L2 restart-resume policy and shared wake budgets for a Task.
 type InterruptRecoveryGateRequest struct {
+	TaskID         string
 	TenantID       string
 	ComputerID     string
 	AgentActorID   string
 	LastActivityAt time.Time
 	Now            time.Time
+}
+
+// InterruptTaskDispatchRecord identifies one auto-resumed Delegated Task for
+// exact task-scoped concurrency tracking in the unified recovery gate.
+type InterruptTaskDispatchRecord struct {
+	TaskID       string
+	TenantID     string
+	ComputerID   string
+	AgentActorID string
+	IsLocalModel bool
+	DispatchedAt time.Time
 }
 
 // InterruptRecoveryGateDecision reports whether an interrupted Delegated Task
@@ -69,7 +81,7 @@ type InterruptRecoveryGateDecision struct {
 // budget while preserving Task-level max-3 escalation semantics.
 type InterruptRecoveryGate interface {
 	EvaluateTaskCandidate(ctx context.Context, req InterruptRecoveryGateRequest) (InterruptRecoveryGateDecision, error)
-	NoteTaskDispatched(computerID string, isLocalModel bool, now time.Time)
+	NoteTaskDispatched(rec InterruptTaskDispatchRecord)
 }
 
 // InterruptedTaskWatchdogOptions configures stability grace, batch limit,
@@ -278,6 +290,7 @@ func (w *InterruptedTaskWatchdog) sweep(ctx context.Context, computerID, source 
 			lastActivity := candidateLastActivityAt(candidate)
 			var gateErr error
 			gateDecision, gateErr = w.recoveryGate.EvaluateTaskCandidate(ctx, InterruptRecoveryGateRequest{
+				TaskID:         candidate.TaskID,
 				TenantID:       candidate.TenantID,
 				ComputerID:     candidate.ComputerID,
 				AgentActorID:   candidate.AgentActorID,
@@ -340,7 +353,14 @@ func (w *InterruptedTaskWatchdog) sweep(ctx context.Context, computerID, source 
 		case InterruptResumeOutcomeResumed:
 			stats.Resumed++
 			if w.recoveryGate != nil {
-				w.recoveryGate.NoteTaskDispatched(candidate.ComputerID, gateDecision.IsLocalModel, now)
+				w.recoveryGate.NoteTaskDispatched(InterruptTaskDispatchRecord{
+					TaskID:       candidate.TaskID,
+					TenantID:     candidate.TenantID,
+					ComputerID:   candidate.ComputerID,
+					AgentActorID: candidate.AgentActorID,
+					IsLocalModel: gateDecision.IsLocalModel,
+					DispatchedAt: now,
+				})
 			}
 			w.logger.InfoContext(ctx, "task_execution.interrupt_watchdog_resumed",
 				"task_id", candidate.TaskID,

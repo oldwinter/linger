@@ -153,6 +153,7 @@ export class RunnerConnections {
       | "operations"
       | "preparation"
       | "queue"
+      | "hostAdmission"
     >,
   ) {
     this.#startedAtMs = context.now();
@@ -721,6 +722,44 @@ export class RunnerConnections {
       ) {
         connection.draining = envelope.draining;
         this.owners.operations().wakeCapacityWaiters();
+      }
+      if (
+        envelope.host_memory_pressure !== undefined ||
+        envelope.host_swap_used_bytes !== undefined ||
+        envelope.host_ram_total_bytes !== undefined ||
+        envelope.host_ram_available_bytes !== undefined
+      ) {
+        const transition = this.owners.hostAdmission().observeHeartbeat(
+          connection.runnerId,
+          {
+            ...(envelope.host_memory_pressure !== undefined
+              ? { pressure: envelope.host_memory_pressure }
+              : {}),
+            ...(envelope.host_swap_used_bytes !== undefined
+              ? { swapUsedBytes: envelope.host_swap_used_bytes }
+              : {}),
+            ...(envelope.host_ram_total_bytes !== undefined
+              ? { ramTotalBytes: envelope.host_ram_total_bytes }
+              : {}),
+            ...(envelope.host_ram_available_bytes !== undefined
+              ? { ramAvailableBytes: envelope.host_ram_available_bytes }
+              : {}),
+          },
+          this.context.now(),
+        );
+        if (transition.previousTier !== transition.tier) {
+          logAgentEvent("info", "runner.host_memory_pressure.changed", {
+            computer_id: connection.runnerId,
+            previous_tier: transition.previousTier,
+            tier: transition.tier,
+            swap_used_bytes: envelope.host_swap_used_bytes,
+            ram_total_bytes: envelope.host_ram_total_bytes,
+            ram_available_bytes: envelope.host_ram_available_bytes,
+          });
+        }
+        if (transition.relaxed) {
+          this.owners.queue().refreshComputer(connection.runnerId);
+        }
       }
       if (connection.operationReconciled) {
         const now = Date.now();
@@ -1492,6 +1531,7 @@ export class RunnerConnections {
       this.owners
         .queue()
         .rejectWaiters(connection.runnerId, new LocalComputerOfflineError());
+      this.owners.hostAdmission().clearComputer(connection.runnerId);
       void this.context.computerRegistry
         ?.touch(connection.runnerId, {
           status: "offline",

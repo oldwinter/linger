@@ -43,6 +43,11 @@ import {
   type LocalRuntimeModelCatalog,
   type LocalRuntimeType,
 } from "./local-computer-management.js";
+import {
+  isForegroundInteractiveWork,
+  type HostAdmissionGate,
+  type HostLoadSnapshot,
+} from "./host-admission.js";
 
 export interface ModelEndpoint {
   readonly computerId: string;
@@ -348,6 +353,7 @@ interface Waiter {
   readonly resumeLeaseId?: symbol;
   readonly onQueuePosition?: (queueAhead: number) => void;
   lastQueueAhead: number;
+  loggedHostPressure?: boolean;
   readonly admit: (leaseId: symbol) => void;
   readonly reject: (error: unknown) => void;
   readonly onAbort: () => void;
@@ -396,6 +402,8 @@ interface EndpointState {
   suspended: number;
   /** Active units that are not yieldable background calls. */
   activeNonBackground: number;
+  /** Active foreground interactive leases (chat / approval / live voice). */
+  readonly activeInteractiveLeases: Set<symbol>;
   /** Active yieldable background leases carrying a batchKey, with admit time. */
   readonly activeBatchLeases: Map<
     symbol,
@@ -440,6 +448,7 @@ export class ModelQueue {
     private readonly localityForEndpoint: (
       endpoint: ModelEndpoint,
     ) => EndpointLocality | number = () => 0,
+    private readonly hostAdmission?: HostAdmissionGate,
   ) {}
 
   /** A model request on endpoint finished, whoever holds its place. Pass
@@ -679,6 +688,16 @@ export class ModelQueue {
     }
   }
 
+  /** Re-evaluates all endpoints on computerId after host memory pressure relaxes or load drops. */
+  refreshComputer(computerId: string): void {
+    for (const state of [...this.#endpoints.values()]) {
+      if (state.endpoint.computerId !== computerId) continue;
+      if (state.waiting.length > 0) {
+        this.#drain(state);
+      }
+    }
+  }
+
   /** Pure read-only summary of all active/learned lanes, adaptive caps, overload cooldowns, and quiet windows. */
   healthSummary(computerId?: string): ModelQueueHealth {
     return buildModelQueueHealthSummary({
@@ -749,6 +768,7 @@ export class ModelQueue {
         locality: this.#locality(endpoint),
         suspended: 0,
         activeNonBackground: 0,
+        activeInteractiveLeases: new Set(),
         activeBatchLeases: new Map(),
         occupancy: new Occupancy(this.now()),
         waiting: [],
@@ -805,6 +825,7 @@ export class ModelQueue {
       suspended = true;
       state.places.finish(leaseId);
       state.activeBatchLeases.delete(leaseId);
+      state.activeInteractiveLeases.delete(leaseId);
       state.suspended += 1;
       if (nonBackground) state.activeNonBackground -= 1;
       const gate = this.#gates.get(state.key);
@@ -817,6 +838,15 @@ export class ModelQueue {
       this.#releaseProbeWaveLease(state, leaseId);
       state.occupancy.record(this.now(), state.active);
       this.#drain(state);
+      if (
+        this.hostAdmission &&
+        this.hostAdmission.effectiveTier(
+          state.endpoint.computerId,
+          this.now(),
+        ) !== "normal"
+      ) {
+        this.refreshComputer(state.endpoint.computerId);
+      }
     };
     const finish = () => {
       if (finished || !result || borrowers > 0) return;
@@ -831,6 +861,7 @@ export class ModelQueue {
           this.#drainAfterAbort(state),
         );
         state.activeBatchLeases.delete(leaseId);
+        state.activeInteractiveLeases.delete(leaseId);
         if (nonBackground) state.activeNonBackground -= 1;
         this.#releaseHalfOpenLease(state, leaseId, result.outcome);
         this.#releaseBatchCohortLease(state, leaseId, result.outcome);
@@ -846,6 +877,15 @@ export class ModelQueue {
         this.#limits.get(state.key)?.value,
       );
       this.#drain(state);
+      if (
+        this.hostAdmission &&
+        this.hostAdmission.effectiveTier(
+          state.endpoint.computerId,
+          this.now(),
+        ) !== "normal"
+      ) {
+        this.refreshComputer(state.endpoint.computerId);
+      }
     };
     return {
       get suspended() {
@@ -1002,6 +1042,19 @@ export class ModelQueue {
       : this.#locality(endpoint).foregroundHoldMs;
   }
 
+  #hostLoad(computerId: string): HostLoadSnapshot {
+    let active = 0;
+    let suspended = 0;
+    let activeInteractive = 0;
+    for (const state of this.#endpoints.values()) {
+      if (state.endpoint.computerId !== computerId) continue;
+      active += state.active;
+      suspended += state.suspended;
+      activeInteractive += state.activeInteractiveLeases.size;
+    }
+    return { active, suspended, activeInteractive };
+  }
+
   /** All admission paths walk the same sorted queue. A protected place or a
    * soft cap can block one waiter without blocking the waiter behind it. */
   #next(
@@ -1024,6 +1077,35 @@ export class ModelQueue {
       if (isWaiterAborted(waiter)) continue;
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
+      if (this.hostAdmission) {
+        const load = this.#hostLoad(state.endpoint.computerId);
+        const decision = this.hostAdmission.canAdmit(
+          state.endpoint.computerId,
+          {
+            kind: waiter.kind,
+            priority: waiter.priority(),
+            isResume: waiter.resumeLeaseId !== undefined,
+          },
+          load,
+          now,
+        );
+        if (!decision.allowed) {
+          if (!waiter.loggedHostPressure) {
+            waiter.loggedHostPressure = true;
+            logAgentEvent("info", "model_queue.host_memory_pressure_queued", {
+              computer_id: state.endpoint.computerId,
+              runtime_type: state.endpoint.runtimeType,
+              kind: waiter.kind,
+              wait_reason: decision.reason,
+              pressure_tier: decision.tier,
+              host_active: load.active,
+              host_suspended: load.suspended,
+              host_active_interactive: load.activeInteractive,
+            });
+          }
+          continue;
+        }
+      }
       const place = state.places.select(
         waiter,
         Math.max(limit.value, cap),
@@ -1241,6 +1323,14 @@ export class ModelQueue {
     } else if (!isBackgroundModelCall(next.kind)) {
       state.activeNonBackground += 1;
     }
+    if (
+      isForegroundInteractiveWork({
+        kind: next.kind,
+        priority: next.priority(),
+      })
+    ) {
+      state.activeInteractiveLeases.add(leaseId);
+    }
     state.occupancy.record(now, state.active);
     this.#removeWaiter(state, next);
     next.admit(leaseId);
@@ -1248,6 +1338,15 @@ export class ModelQueue {
   }
 
   #prepareProbe(state: EndpointState, limit: AdaptiveLimit, now: number): void {
+    if (
+      this.hostAdmission &&
+      this.hostAdmission.effectiveTier(state.endpoint.computerId, now) !==
+        "normal"
+    ) {
+      if (state.batchCohort) this.#abortBatchCohort(state, limit);
+      if (limit.probing !== undefined) this.#abortProbe(state, limit);
+      return;
+    }
     const eligibleWaiting = state.waiting.filter(
       (waiter) => !isWaiterAborted(waiter),
     );
@@ -1473,6 +1572,12 @@ export class ModelQueue {
     }
     if (state.waiting.some((waiter) => !isWaiterAborted(waiter))) {
       wakeAt = Math.min(wakeAt, limit.nextRecoveryAt());
+      if (this.hostAdmission) {
+        wakeAt = Math.min(
+          wakeAt,
+          this.hostAdmission.stalenessExpiryAt(state.endpoint.computerId, now),
+        );
+      }
     }
     this.#wakeAt(state, wakeAt);
     this.#requestYield(state, limit);

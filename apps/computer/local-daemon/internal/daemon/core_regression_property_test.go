@@ -1169,16 +1169,21 @@ func TestPropertyMemoryLedgerAckRetentionAndSlotClearing_6b73e87b5(t *testing.T)
 					emittedPayloads[ev.Sequence] = payload
 				}
 			case 2:
-				// Attempt out-of-bounds Acknowledge (< lastAcked or > lastEmitted).
-				var badThrough uint64
+				// Late/duplicate Acknowledge (< lastAcked) is an idempotent no-op that
+				// must not regress lastAcked; future Acknowledge (> lastEmitted) must
+				// still return ErrLedgerIdentityConflict.
 				if lastAcked > 0 && rapid.Bool().Draw(rt, "below_acked") {
-					badThrough = rapid.Uint64Range(0, lastAcked-1).Draw(rt, "low_seq")
+					lowThrough := rapid.Uint64Range(0, lastAcked-1).Draw(rt, "low_seq")
+					if err := ledger.Acknowledge(context.Background(), id, lowThrough); err != nil {
+						rt.Fatalf("Acknowledge(%d) with acked=%d emitted=%d err=%v, want nil (idempotent no-op)",
+							lowThrough, lastAcked, lastEmitted, err)
+					}
 				} else {
-					badThrough = lastEmitted + rapid.Uint64Range(1, 50).Draw(rt, "high_delta")
-				}
-				if err := ledger.Acknowledge(context.Background(), id, badThrough); !errors.Is(err, ErrLedgerIdentityConflict) {
-					rt.Fatalf("Acknowledge(%d) with acked=%d emitted=%d err=%v, want ErrLedgerIdentityConflict",
-						badThrough, lastAcked, lastEmitted, err)
+					badThrough := lastEmitted + rapid.Uint64Range(1, 50).Draw(rt, "high_delta")
+					if err := ledger.Acknowledge(context.Background(), id, badThrough); !errors.Is(err, ErrLedgerIdentityConflict) {
+						rt.Fatalf("Acknowledge(%d) with acked=%d emitted=%d err=%v, want ErrLedgerIdentityConflict",
+							badThrough, lastAcked, lastEmitted, err)
+					}
 				}
 			default:
 				// Valid monotonic Acknowledge in [lastAcked, lastEmitted].

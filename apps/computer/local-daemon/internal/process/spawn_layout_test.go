@@ -63,7 +63,6 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"internal/computercli/launcher.go#startDetachedDaemon":        {count: 1, reason: "Command builder passed to startDetached (Setsid / DETACHED_PROCESS + HideWindow)"},
 	"internal/computercli/setup.go#openBrowser":                   {count: 3, reason: "Opens visible user web browser via open / xdg-open / rundll32.exe"},
 	"internal/linger/herdr/client.go#Version":                     {count: 1, reason: "Bounded herdr CLI version probe"},
-	"internal/linger/herdrcore/client.go#startConnectStdio":       {count: 1, reason: "Herdr-Core stdio transport child process (calls hideSubprocessWindow)"},
 	"internal/linger/herdrcore/locate.go#Version":                 {count: 1, reason: "Bounded herdr-core CLI version probe (calls hideSubprocessWindow)"},
 	"internal/linger/herdrcore/locate.go#ProbeStatus":             {count: 1, reason: "Bounded herdr-core status probe (calls hideSubprocessWindow)"},
 	"internal/platform/winupdate/apply_windows.go#launchDetached": {count: 1, reason: "Relaunches visible GUI Linger.exe detached after Windows update"},

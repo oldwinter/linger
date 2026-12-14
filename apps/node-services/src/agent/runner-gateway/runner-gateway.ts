@@ -1,4 +1,5 @@
 import { INTERACTIVE_PRIORITY, type ModelLease } from "../../model-tasks.js";
+import { HostAdmissionController } from "./host-admission.js";
 import type {
   CompanionLocalTtsRequest,
   CompanionLocalTtsResult,
@@ -224,6 +225,7 @@ export class RunnerGateway
   readonly #preparation: RunnerOperationPreparation;
   readonly #compaction: RunnerSessionCompaction;
   readonly #modelInvocation: RunnerModelInvocation;
+  readonly #hostAdmission: HostAdmissionController;
   readonly #queue: ModelQueue;
   readonly #computerTools: RunnerComputerTools;
   readonly #herdrCore: RunnerHerdrCore;
@@ -250,6 +252,7 @@ export class RunnerGateway
       compaction: () => this.#compaction,
       modelInvocation: () => this.#modelInvocation,
       queue: () => this.#queue,
+      hostAdmission: () => this.#hostAdmission,
       computerTools: () => this.#computerTools,
       herdrCore: () => this.#herdrCore,
       localModels: () => this.#localModels,
@@ -271,6 +274,7 @@ export class RunnerGateway
     this.#preparation = new RunnerOperationPreparation(context, owners);
     this.#compaction = new RunnerSessionCompaction(context, owners);
     this.#modelInvocation = new RunnerModelInvocation(context, owners);
+    this.#hostAdmission = new HostAdmissionController(options.now ?? Date.now);
     this.#queue = new ModelQueue(
       (endpoint) => {
         const connection = this.#connections.getConnection(endpoint.computerId);
@@ -316,6 +320,7 @@ export class RunnerGateway
           model,
         );
       },
+      this.#hostAdmission,
     );
     this.#computerTools = new RunnerComputerTools(context, owners);
     this.#herdrCore = new RunnerHerdrCore(context, owners);

@@ -15,7 +15,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // maxResponseBytes accommodates 8 MiB base64-encoded file.read / machine.exec payloads plus JSON envelope overhead.
@@ -153,14 +156,13 @@ func startConnectStdio(ctx context.Context, executable, session string, extraEnv
 		args = append(args, "--session", session)
 	}
 	cmd := exec.Command(executable, args...)
-	hideSubprocessWindow(cmd)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
 	cmd.Stdin = inRead
 	cmd.Stdout = outWrite
 	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		_ = inRead.Close()
 		_ = inWrite.Close()
 		_ = outRead.Close()
@@ -205,15 +207,25 @@ func (s *stdioConn) Close() error {
 
 	errIn := s.inWrite.Close()
 	errOut := s.outRead.Close()
+	defer process.Release(s.cmd)
 	timer := time.NewTimer(200 * time.Millisecond)
 	select {
 	case <-s.waitDone:
 		timer.Stop()
 	case <-timer.C:
-		if s.cmd.Process != nil {
-			_ = s.cmd.Process.Kill()
+		_ = process.Signal(s.cmd, syscall.SIGTERM)
+		termTimer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-s.waitDone:
+			termTimer.Stop()
+		case <-termTimer.C:
+			_ = process.Signal(s.cmd, syscall.SIGKILL)
+			<-s.waitDone
 		}
-		<-s.waitDone
+	}
+	if !process.WaitEmpty(s.cmd, 100*time.Millisecond) {
+		_ = process.Signal(s.cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(s.cmd, 500*time.Millisecond)
 	}
 	if errIn != nil && !errors.Is(errIn, os.ErrClosed) {
 		return errIn

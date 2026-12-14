@@ -59,6 +59,8 @@ type piProcess struct {
 
 	sessionID, sessionDir, contextDir string
 	agentDir                          string
+	lineageOpID                       string
+	workDir                           string
 	compactionSettings                piCompactionSettings
 	modelsDigest                      string
 	providerEndpoints                 map[string]piProviderEndpointMeta
@@ -161,12 +163,14 @@ func piLaunch(profile Profile, cmd *exec.Cmd) (*piProcess, error) {
 	logRuntimeLaunch(profile.Logger, "pi", "rpc", cmd)
 	return &piProcess{
 		cmd: cmd, pid: cmd.Process.Pid, stdin: stdinWrite, stdout: stdoutRead,
-		stderrR:    stderrRead,
-		stderr:     newErrorTail(nil, defaultStderrTail),
-		closed:     make(chan struct{}),
-		stderrDone: make(chan struct{}),
-		exited:     make(chan struct{}),
-		pending:    map[string]chan piReply{},
+		stderrR:     stderrRead,
+		stderr:      newErrorTail(nil, defaultStderrTail),
+		lineageOpID: lineageOpIDFromEnvMap(profile.Env),
+		workDir:     cmd.Dir,
+		closed:      make(chan struct{}),
+		stderrDone:  make(chan struct{}),
+		exited:      make(chan struct{}),
+		pending:     map[string]chan piReply{},
 	}, nil
 }
 
@@ -551,7 +555,11 @@ func (p *piProcess) stop() bool { return p.res.stop(p.stopTree) }
 // only the front closes, because survivors may still write the session.
 func (p *piProcess) stopTree() bool {
 	go func() { _ = p.stdin.Close() }()
-	if !piWaitClosed(p.exited, piExitWait) {
+	exited := false
+	if !isFastShutdown() {
+		exited = piWaitClosed(p.exited, piExitWait)
+	}
+	if !exited {
 		p.terminated.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGTERM)
 		if !piWaitClosed(p.exited, piTermWait) {
@@ -564,6 +572,9 @@ func (p *piProcess) stopTree() bool {
 		_ = process.Signal(p.cmd, syscall.SIGKILL)
 	}
 	confirmed := piTreeGone(p.cmd, piGroupConfirmWait)
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+	}
 	if !piWaitClosed(p.closed, piChildPipeDrain) {
 		go func() { _ = p.stdout.Close() }()
 	}
