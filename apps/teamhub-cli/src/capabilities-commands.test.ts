@@ -387,4 +387,88 @@ describe("offline capabilities search", () => {
       }
     }
   });
+
+  it("discovers Personal Wiki and Memory commands in English and Chinese offline", async () => {
+    // Chinese phrases via Unicode escapes to preserve repository English-only hygiene:
+    // wiki status, refresh wiki, knowledge graph, related pages, wiki annotations,
+    // delete wiki annotation, personal memory list, read memory detail.
+    const zhWikiStatus = "\u7ef4\u57fa\u72b6\u6001";
+    const zhWikiRefresh = "\u5237\u65b0\u7ef4\u57fa";
+    const zhWikiGraph = "\u77e5\u8bc6\u56fe\u8c31";
+    const zhWikiRelated = "\u76f8\u5173\u9875\u9762";
+    const zhAnnoAdd = "\u6dfb\u52a0\u7ef4\u57fa\u6279\u6ce8";
+    const zhAnnoDelete = "\u5220\u9664\u7ef4\u57fa\u6279\u6ce8";
+    const zhMemoryList = "\u4e2a\u4eba\u8bb0\u5fc6\u5217\u8868";
+    const zhMemoryGet = "\u8bfb\u53d6\u8bb0\u5fc6\u8be6\u60c5";
+
+    const expectations: Array<{
+      queries: string[];
+      expectedCommand: string;
+    }> = [
+      {
+        queries: ["wiki status", zhWikiStatus],
+        expectedCommand: "wiki status",
+      },
+      {
+        queries: ["refresh personal wiki", zhWikiRefresh],
+        expectedCommand: "wiki refresh",
+      },
+      {
+        queries: ["wiki preview"],
+        expectedCommand: "wiki preview",
+      },
+      {
+        queries: ["knowledge graph", zhWikiGraph],
+        expectedCommand: "wiki graph",
+      },
+      {
+        queries: ["related wiki pages", zhWikiRelated],
+        expectedCommand: "wiki related",
+      },
+      {
+        queries: ["list wiki annotations"],
+        expectedCommand: "wiki annotations list",
+      },
+      {
+        queries: ["add wiki annotation", zhAnnoAdd],
+        expectedCommand: "wiki annotations add",
+      },
+      {
+        queries: ["update wiki annotation"],
+        expectedCommand: "wiki annotations update",
+      },
+      {
+        queries: ["delete wiki annotation", zhAnnoDelete],
+        expectedCommand: "wiki annotations delete",
+      },
+      {
+        queries: ["list personal memory", zhMemoryList],
+        expectedCommand: "wiki memory list",
+      },
+      {
+        queries: ["read personal memory entry", zhMemoryGet],
+        expectedCommand: "wiki memory get",
+      },
+    ];
+
+    for (const { queries, expectedCommand } of expectations) {
+      for (const query of queries) {
+        const res = await runOffline([
+          "capabilities",
+          "search",
+          query,
+          "--json",
+        ]);
+        expect(res.code, query).toBe(0);
+        expect(res.fetcher).not.toHaveBeenCalled();
+        const payload = JSON.parse(res.stdout) as {
+          matches: Array<{ command: string }>;
+        };
+        expect(
+          payload.matches.some((m) => m.command === expectedCommand),
+          `expected "${expectedCommand}" for query "${query}", got ${JSON.stringify(payload.matches.map((m) => m.command))}`,
+        ).toBe(true);
+      }
+    }
+  });
 });

@@ -16,21 +16,30 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 154 {
-		t.Fatalf("expected 154 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity) in policy table, got %d", len(all))
+	if len(all) != 165 {
+		t.Fatalf("expected 165 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity) in policy table, got %d", len(all))
 	}
-	for _, readAction := range []string{"inbox_needs_you_list", "room_get", "message_pins_list"} {
+	for _, readAction := range []string{
+		"inbox_needs_you_list", "room_get", "message_pins_list",
+		"wiki_status", "wiki_preview", "wiki_graph", "wiki_related",
+		"wiki_annotations_list", "wiki_memory_list", "wiki_memory_get",
+	} {
 		if policy, ok := LookupActionPolicy(readAction); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier A policy for %q: ok=%v policy=%+v", readAction, ok, policy)
 		}
 	}
-	for _, writeAction := range []string{"inbox_needs_you_snooze", "inbox_needs_you_unsnooze", "room_update", "room_archive_update", "message_pin_add", "message_pin_remove"} {
+	for _, writeAction := range []string{
+		"inbox_needs_you_snooze", "inbox_needs_you_unsnooze", "room_update", "room_archive_update", "message_pin_add", "message_pin_remove",
+		"wiki_refresh", "wiki_annotations_add", "wiki_annotations_update",
+	} {
 		if policy, ok := LookupActionPolicy(writeAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
 		}
 	}
-	if policy, ok := LookupActionPolicy("room_delete"); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
-		t.Fatalf("unexpected Tier C policy for room_delete: ok=%v policy=%+v", ok, policy)
+	for _, confirmAction := range []string{"room_delete", "wiki_annotations_delete"} {
+		if policy, ok := LookupActionPolicy(confirmAction); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
+			t.Fatalf("unexpected Tier C policy for %q: ok=%v policy=%+v", confirmAction, ok, policy)
+		}
 	}
 	for _, crewRead := range []string{"get_crew_overview", "dry_run_crew", "resolve_crew_route"} {
 		policy, ok := LookupActionPolicy(crewRead)

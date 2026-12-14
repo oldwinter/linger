@@ -534,6 +534,100 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "message_pin_remove",
     });
 
+    // Personal Wiki & Memory parity (all 11 Wave-2 wiki endpoints mapped).
+    expect(byKey.get("GET /v0/tenants/{tenantId}/personal-wiki")).toMatchObject(
+      {
+        status: "mapped",
+        tier: "A",
+        mapped_cli: ["wiki", "status"],
+        server_action: "wiki_status",
+      },
+    );
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/personal-wiki/refresh"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["wiki", "refresh"],
+      server_action: "wiki_refresh",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/personal-wiki/preview"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "preview"],
+      server_action: "wiki_preview",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/personal-wiki/graph"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "graph"],
+      server_action: "wiki_graph",
+    });
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "related"],
+      server_action: "wiki_related",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/personal-wiki/annotations"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "annotations", "list"],
+      server_action: "wiki_annotations_list",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/personal-wiki/annotations"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["wiki", "annotations", "add"],
+      server_action: "wiki_annotations_add",
+    });
+    expect(
+      byKey.get(
+        "PATCH /v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["wiki", "annotations", "update"],
+      server_action: "wiki_annotations_update",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["wiki", "annotations", "delete"],
+      server_action: "wiki_annotations_delete",
+    });
+    expect(byKey.get("GET /v0/tenants/{tenantId}/memory")).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "memory", "list"],
+      server_action: "wiki_memory_list",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/memory/{entryId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "memory", "get"],
+      server_action: "wiki_memory_get",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

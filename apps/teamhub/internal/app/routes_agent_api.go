@@ -182,6 +182,17 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/messages/pins/list", nil, a.listAgentMessagePins),
 		route(http.MethodPost, "/api/agent/v1/messages/pin", nil, a.pinAgentMessage),
 		route(http.MethodPost, "/api/agent/v1/messages/unpin", nil, a.unpinAgentMessage),
+		route(http.MethodGet, "/api/agent/v1/wiki/status", nil, a.getAgentWikiStatus),
+		route(http.MethodPost, "/api/agent/v1/wiki/refresh", nil, a.refreshAgentWiki),
+		route(http.MethodGet, "/api/agent/v1/wiki/preview", teamhubagentapi.GetAgentWikiPreviewParams{}, a.getAgentWikiPreview),
+		route(http.MethodGet, "/api/agent/v1/wiki/graph", teamhubagentapi.GetAgentWikiGraphParams{}, a.getAgentWikiGraph),
+		route(http.MethodPost, "/api/agent/v1/wiki/related", nil, a.listAgentWikiRelated),
+		route(http.MethodGet, "/api/agent/v1/wiki/annotations", teamhubagentapi.ListAgentWikiAnnotationsParams{}, a.listAgentWikiAnnotations),
+		route(http.MethodPost, "/api/agent/v1/wiki/annotations", nil, a.createAgentWikiAnnotation),
+		route(http.MethodPost, "/api/agent/v1/wiki/annotations/update", nil, a.updateAgentWikiAnnotation),
+		route(http.MethodPost, "/api/agent/v1/wiki/annotations/delete", nil, a.deleteAgentWikiAnnotation),
+		route(http.MethodGet, "/api/agent/v1/wiki/memory", teamhubagentapi.ListAgentWikiMemoryParams{}, a.listAgentWikiMemory),
+		route(http.MethodPost, "/api/agent/v1/wiki/memory/get", nil, a.getAgentWikiMemory),
 	}
 }
 

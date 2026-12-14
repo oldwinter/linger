@@ -613,6 +613,32 @@ export const commandExamples: Record<string, string[]> = {
   message_pins_list: ["--room-id", "room_one"],
   message_pin_add: ["message_one", "--room-id", "room_one"],
   message_pin_remove: ["message_one", "--room-id", "room_one"],
+  wiki_status: [],
+  wiki_refresh: ["--page", "projects/lingerx"],
+  wiki_preview: ["--refresh-id", "wref_example_1"],
+  wiki_graph: [],
+  wiki_related: ["doc_wiki_1", "--limit", "5"],
+  wiki_annotations_list: ["--page", "projects/lingerx"],
+  wiki_annotations_add: [
+    "--page",
+    "projects/lingerx",
+    "--kind",
+    "pinned_fact",
+    "--content",
+    "Always keep CLI parity synchronized.",
+  ],
+  wiki_annotations_update: [
+    "wanno_example_1",
+    "--content",
+    "Updated pinned fact.",
+  ],
+  wiki_annotations_delete: [
+    "wanno_example_1",
+    "--rationale",
+    "Superseded by newer ADR",
+  ],
+  wiki_memory_list: ["--kind", "meeting", "--limit", "10"],
+  wiki_memory_get: ["memory_0123456789abcdef01234567"],
 };
 
 export const fileExamples = [
@@ -1158,6 +1184,169 @@ export async function optionalAgentDomainMockResponse(
       room_id: body.room_id ?? "room_one",
       message_id: body.message_id,
       pinned: endpoint === "/api/agent/v1/messages/pin",
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/status") {
+    return Response.json({
+      id: "wiki_example_1",
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human_1",
+      published_generation: 5,
+      state: "idle",
+      latest_refresh_id: "wref_example_1",
+      current_revision_id: "wrev_example_5",
+      created_at: "2026-12-01T08:00:00Z",
+      updated_at: "2026-12-14T10:00:00Z",
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/refresh") {
+    return Response.json(
+      { outcome: "accepted", refresh_id: "wref_example_2" },
+      { status: 202 },
+    );
+  }
+  if (endpoint === "/api/agent/v1/wiki/preview") {
+    return Response.json({
+      wiki_state: "refreshing",
+      refresh_id: "wref_example_1",
+      preview_revision: 1,
+      pages: [
+        {
+          page_key: "projects/lingerx",
+          markdown: "# LingerX\nPreview content.",
+          bytes: 26,
+        },
+      ],
+      truncated: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/graph") {
+    return Response.json({
+      available: true,
+      content_type: "text/html; charset=utf-8",
+      bytes: 128,
+      sha256: "a".repeat(64),
+      html_included: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/related") {
+    return Response.json({
+      mode: "semantic",
+      source_page_key: "projects/lingerx",
+      items: [
+        {
+          page_key: "adrs/cli-parity",
+          document_id: "doc_wiki_2",
+          collection: "adrs",
+          title: "CLI Parity Architecture",
+          summary: "Thin Agent API facade guidelines.",
+          similarity: 0.92,
+          match_mode: "semantic",
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/annotations") {
+    if (request.method === "GET") {
+      return Response.json({
+        items: [
+          {
+            id: "wanno_example_1",
+            tenant_id: "tenant_one",
+            owner_actor_id: "actor_human_1",
+            page_key: "projects/lingerx",
+            kind: "pinned_fact",
+            target_section: "Architecture",
+            content: "Always keep CLI parity synchronized.",
+            created_by_actor_id: "actor_human_1",
+            created_at: "2026-12-14T09:00:00Z",
+            updated_at: "2026-12-14T09:00:00Z",
+          },
+        ],
+      });
+    }
+    const body = (await request.json()) as {
+      page_key: string;
+      kind: string;
+      target_section?: string;
+      content: string;
+    };
+    return Response.json(
+      {
+        id: "wanno_example_2",
+        tenant_id: "tenant_one",
+        owner_actor_id: "actor_human_1",
+        page_key: body.page_key,
+        kind: body.kind,
+        target_section: body.target_section ?? "",
+        content: body.content,
+        created_by_actor_id: "actor_human_1",
+        created_at: "2026-12-14T10:00:00Z",
+        updated_at: "2026-12-14T10:00:00Z",
+      },
+      { status: 201 },
+    );
+  }
+  if (endpoint === "/api/agent/v1/wiki/annotations/update") {
+    const body = (await request.json()) as {
+      annotation_id: string;
+      kind?: string;
+      target_section?: string;
+      content?: string;
+    };
+    return Response.json({
+      id: body.annotation_id,
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human_1",
+      page_key: "projects/lingerx",
+      kind: body.kind ?? "pinned_fact",
+      target_section: body.target_section ?? "Architecture",
+      content: body.content ?? "Updated pinned fact.",
+      created_by_actor_id: "actor_human_1",
+      created_at: "2026-12-14T09:00:00Z",
+      updated_at: "2026-12-14T10:05:00Z",
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/annotations/delete") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_wanno_del_1",
+      room_id: "room_one",
+      message_id: "msg_wanno_del_1",
+      expires_at: "2026-12-14T10:15:00Z",
+      action_code: "wiki.annotations.delete",
+      action_summary:
+        'Delete pinned_fact annotation wanno_example_1 on Wiki page "projects/lingerx"',
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/memory") {
+    return Response.json({
+      items: [
+        {
+          id: "memory_0123456789abcdef01234567",
+          kind: "meeting",
+          path: "timeline/meetings/2026-12-14-parity.md",
+          title: "CLI Parity Sync",
+          summary: "Aligned on Personal Wiki CLI coverage.",
+          updated_at: "2026-12-14T10:00:00Z",
+          date: "2026-12-14",
+          content: "",
+        },
+      ],
+      next_cursor: "cur_next_1",
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/memory/get") {
+    const body = (await request.json()) as { entry_id: string };
+    return Response.json({
+      id: body.entry_id,
+      kind: "meeting",
+      path: "timeline/meetings/2026-12-14-parity.md",
+      title: "CLI Parity Sync",
+      summary: "Aligned on Personal Wiki CLI coverage.",
+      updated_at: "2026-12-14T10:00:00Z",
+      date: "2026-12-14",
+      content: "# CLI Parity Sync\nShipped Personal Wiki CLI parity.",
     });
   }
   return undefined;

@@ -231,6 +231,8 @@ type App struct {
 	agentInbox                     agentInboxService
 	agentRoomLifecycle             agentRoomLifecycleService
 	agentMessagePins               agentMessagePinsService
+	agentWikiPersonal              agentWikiPersonalService
+	agentWikiMemory                agentWikiMemoryService
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
@@ -653,6 +655,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	application.registerW1ACliActionHandlers()
 	application.registerRoomCliActionHandlers()
+	application.registerWikiPersonalCliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }

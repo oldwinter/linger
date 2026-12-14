@@ -33,6 +33,8 @@ import { agentAvatarCommandDefinitions } from "./agent-avatar-commands.js";
 import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
 import { wikiProposalCommandDefinitions } from "./wiki-proposal-commands.js";
+import { wikiPersonalCommandDefinitions } from "./wiki-personal-commands.js";
+import { wikiAnnotationsCommandDefinitions } from "./wiki-annotations-commands.js";
 import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { privacyCommandDefinitions } from "./privacy-commands.js";
 import { modelsCommandDefinitions } from "./models-commands.js";
@@ -73,6 +75,8 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...agentPackageCommandDefinitions,
   ...wikiSyncCommandDefinitions,
   ...wikiProposalCommandDefinitions,
+  ...wikiPersonalCommandDefinitions,
+  ...wikiAnnotationsCommandDefinitions,
   ...privacyCommandDefinitions,
   ...modelsCommandDefinitions,
   ...systemCommandDefinitions,
