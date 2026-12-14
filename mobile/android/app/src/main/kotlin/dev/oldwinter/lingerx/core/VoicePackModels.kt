@@ -786,10 +786,20 @@ object VoicePackDownloader {
         allowLoopbackHttp: Boolean = false,
         maxBytes: Int = VOICE_PACK_MAX_METADATA_BYTES,
         userAgent: String = "LingerX-Mobile",
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): String {
-        val conn = openValidatedConnection(url, allowLoopbackHttp, userAgent)
+        var conn: HttpURLConnection? = null
         try {
-            val code = conn.responseCode
+            val activeConn = openValidatedConnection(
+                initialUrl = url,
+                allowLoopbackHttp = allowLoopbackHttp,
+                userAgent = userAgent,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+            )
+            conn = activeConn
+            val code = activeConn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_FOUND) {
                 throw VoicePackException(VoicePackErrorCode.NOT_PUBLISHED, "Voice pack is not published for this app version (HTTP 404).")
             }
@@ -797,7 +807,7 @@ object VoicePackDownloader {
                 throw VoicePackException(VoicePackErrorCode.NETWORK, "Voice pack server returned HTTP $code.")
             }
             val out = ByteArrayOutputStream()
-            conn.inputStream.use { input ->
+            activeConn.inputStream.use { input ->
                 val buf = ByteArray(8192)
                 var total = 0
                 while (true) {
@@ -816,7 +826,7 @@ object VoicePackDownloader {
         } catch (err: IOException) {
             throw VoicePackException(VoicePackErrorCode.NETWORK, err.message ?: "Network error while fetching voice pack metadata.", err)
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -834,6 +844,8 @@ object VoicePackDownloader {
         userAgent: String = "LingerX-Mobile",
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): String {
         if (!VoicePackCatalog.isHexSha256(expectedSha256)) {
             throw VoicePackException(VoicePackErrorCode.MANIFEST_INVALID, "Missing valid expected SHA-256.")
@@ -842,16 +854,24 @@ object VoicePackDownloader {
         val partFile = File(destFile.parentFile, "${destFile.name}.part")
         if (partFile.exists()) partFile.delete()
 
-        val conn = openValidatedConnection(url, allowLoopbackHttp, userAgent)
+        var conn: HttpURLConnection? = null
         try {
-            val code = conn.responseCode
+            val activeConn = openValidatedConnection(
+                initialUrl = url,
+                allowLoopbackHttp = allowLoopbackHttp,
+                userAgent = userAgent,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+            )
+            conn = activeConn
+            val code = activeConn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_FOUND) {
                 throw VoicePackException(VoicePackErrorCode.NOT_PUBLISHED, "Voice pack file not found (HTTP 404).")
             }
             if (code !in 200..299) {
                 throw VoicePackException(VoicePackErrorCode.NETWORK, "Voice pack download returned HTTP $code.")
             }
-            val headerLen = conn.contentLengthLong
+            val headerLen = activeConn.contentLengthLong
             val reportedTotal = when {
                 headerLen > 0L -> headerLen
                 expectedSizeBytes > 0L -> expectedSizeBytes
@@ -866,7 +886,7 @@ object VoicePackDownloader {
             var lastReported = 0L
             onProgress(0L, reportedTotal)
 
-            conn.inputStream.use { input ->
+            activeConn.inputStream.use { input ->
                 FileOutputStream(partFile).use { output ->
                     val buf = ByteArray(32 * 1024)
                     while (true) {
@@ -910,7 +930,7 @@ object VoicePackDownloader {
             if (err is VoicePackException || err is InterruptedException) throw err
             throw VoicePackException(VoicePackErrorCode.NETWORK, err.message ?: "Voice pack download failed.", err)
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -926,6 +946,8 @@ object VoicePackDownloader {
         },
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onAttemptEndpoint: (VoicePackEndpoints) -> Unit = {},
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): VoicePackManifestFetchResult {
         if (endpoints.isEmpty()) {
             throw VoicePackException(VoicePackErrorCode.NETWORK, "No voice pack mirror endpoints configured.")
@@ -945,6 +967,8 @@ object VoicePackDownloader {
                     url = endpoint.manifestUrl,
                     allowLoopbackHttp = endpoint.allowLoopbackHttp,
                     userAgent = userAgent,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs,
                 )
                 val parsed = runCatching { parseManifest(manifestRaw) }.getOrElse { err ->
                     throw VoicePackException(
@@ -958,6 +982,8 @@ object VoicePackDownloader {
                         url = endpoint.checksumsUrl,
                         allowLoopbackHttp = endpoint.allowLoopbackHttp,
                         userAgent = userAgent,
+                        connectTimeoutMs = connectTimeoutMs,
+                        readTimeoutMs = readTimeoutMs,
                     )
                 }.getOrNull()
                 val validated = VoicePackCatalog.validateManifest(
@@ -1006,6 +1032,8 @@ object VoicePackDownloader {
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onAttemptSource: (VoicePackApkSource) -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): VoicePackDownloadResult {
         if (sources.isEmpty()) {
             throw VoicePackException(VoicePackErrorCode.NETWORK, "No voice pack download sources configured.")
@@ -1030,6 +1058,8 @@ object VoicePackDownloader {
                     userAgent = userAgent,
                     isCancelled = isCancelled,
                     onProgress = onProgress,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs,
                 )
                 return VoicePackDownloadResult(
                     sha256 = actualHex,
@@ -1066,6 +1096,8 @@ object VoicePackDownloader {
         initialUrl: String,
         allowLoopbackHttp: Boolean,
         userAgent: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): HttpURLConnection {
         var currentUrl = initialUrl
         var hopAllowHttp = allowLoopbackHttp
@@ -1075,25 +1107,46 @@ object VoicePackDownloader {
             if (uri.scheme.equals("https", ignoreCase = true)) {
                 hopAllowHttp = false
             }
-            val conn = (URL(uri.toASCIIString()).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", "*/*")
-            }
-            val status = conn.responseCode
-            if (status in listOf(301, 302, 303, 307, 308)) {
-                val location = conn.getHeaderField("Location")?.trim().orEmpty()
-                conn.disconnect()
-                if (location.isEmpty()) {
-                    throw VoicePackException(VoicePackErrorCode.NETWORK, "Redirect response missing Location header.")
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(uri.toASCIIString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = connectTimeoutMs.coerceAtLeast(1)
+                    readTimeout = readTimeoutMs.coerceAtLeast(1)
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", "*/*")
                 }
-                currentUrl = uri.resolve(location).toASCIIString()
-                continue
+                val status = conn.responseCode
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    conn.disconnect()
+                    conn = null
+                    if (location.isEmpty()) {
+                        throw VoicePackException(VoicePackErrorCode.NETWORK, "Redirect response missing Location header.")
+                    }
+                    currentUrl = try {
+                        uri.resolve(location).toASCIIString()
+                    } catch (err: IllegalArgumentException) {
+                        throw VoicePackException(VoicePackErrorCode.NETWORK, "Invalid redirect Location header.", err)
+                    }
+                    continue
+                }
+                return conn
+            } catch (err: VoicePackException) {
+                conn?.disconnect()
+                throw err
+            } catch (err: IOException) {
+                conn?.disconnect()
+                throw VoicePackException(
+                    VoicePackErrorCode.NETWORK,
+                    err.message ?: "Network error while connecting to voice pack server.",
+                    err,
+                )
+            } catch (err: Throwable) {
+                conn?.disconnect()
+                throw err
             }
-            return conn
         }
         throw VoicePackException(VoicePackErrorCode.NETWORK, "Too many redirects while downloading voice pack.")
     }

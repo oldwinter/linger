@@ -12,10 +12,14 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.file.Files
+import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -209,47 +213,53 @@ class VoicePackManagerTest {
                 } catch (_: Exception) {
                     break
                 }
-                sock.use { s ->
-                    val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                    val reqLine = reader.readLine().orEmpty()
-                    while (true) {
-                        val hdr = reader.readLine()
-                        if (hdr.isNullOrEmpty()) break
+                try {
+                    sock.use { s ->
+                        s.soTimeout = 5_000
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                        val reqLine = reader.readLine().orEmpty()
+                        if (reqLine.isEmpty()) return@use
+                        while (true) {
+                            val hdr = reader.readLine()
+                            if (hdr.isNullOrEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        when (path) {
+                            "/voice-pack.apk" -> {
+                                out.write(
+                                    (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Length: ${payload.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII),
+                                )
+                                out.write(payload)
+                            }
+
+                            "/missing.json" -> {
+                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            }
+
+                            "/bad-redirect" -> {
+                                out.write(
+                                    (
+                                        "HTTP/1.1 302 Found\r\n" +
+                                            "Location: http://evil.example.com/voice-pack.apk\r\n" +
+                                            "Content-Length: 0\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII),
+                                )
+                            }
+
+                            else -> {
+                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            }
+                        }
+                        out.flush()
                     }
-                    val path = reqLine.split(" ").getOrNull(1).orEmpty()
-                    val out = s.getOutputStream()
-                    when (path) {
-                        "/voice-pack.apk" -> {
-                            out.write(
-                                (
-                                    "HTTP/1.1 200 OK\r\n" +
-                                        "Content-Length: ${payload.size}\r\n" +
-                                        "Connection: close\r\n\r\n"
-                                    ).toByteArray(Charsets.US_ASCII),
-                            )
-                            out.write(payload)
-                        }
-
-                        "/missing.json" -> {
-                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                        }
-
-                        "/bad-redirect" -> {
-                            out.write(
-                                (
-                                    "HTTP/1.1 302 Found\r\n" +
-                                        "Location: http://evil.example.com/voice-pack.apk\r\n" +
-                                        "Content-Length: 0\r\n" +
-                                        "Connection: close\r\n\r\n"
-                                    ).toByteArray(Charsets.US_ASCII),
-                            )
-                        }
-
-                        else -> {
-                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                        }
-                    }
-                    out.flush()
+                } catch (_: IOException) {
+                    // Client may disconnect mid-transfer (e.g. cancellation sub-case); keep server thread alive.
                 }
             }
         }
@@ -493,6 +503,47 @@ class VoicePackManagerTest {
         )
     }
 
+    private fun startMockHttpServer(
+        srv: ServerSocket,
+        running: AtomicBoolean,
+        name: String,
+        handler: (String) -> Pair<String, ByteArray>,
+    ): Thread = thread(isDaemon = true, name = name) {
+        while (running.get()) {
+            val sock = try {
+                srv.accept()
+            } catch (_: Exception) {
+                break
+            }
+            try {
+                sock.use { s ->
+                    s.soTimeout = 5_000
+                    val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                    val reqLine = reader.readLine().orEmpty()
+                    if (reqLine.isEmpty()) return@use
+                    while (true) {
+                        val hdr = reader.readLine()
+                        if (hdr.isNullOrEmpty()) break
+                    }
+                    val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                    val (statusLine, body) = handler(path)
+                    val out = s.getOutputStream()
+                    out.write(
+                        (
+                            "HTTP/1.1 $statusLine\r\n" +
+                                "Content-Length: ${body.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            ).toByteArray(Charsets.US_ASCII),
+                    )
+                    if (body.isNotEmpty()) out.write(body)
+                    out.flush()
+                }
+            } catch (_: IOException) {
+                // Ignore per-connection peer reset/broken pipe so mock mirror servers stay alive.
+            }
+        }
+    }
+
     @Test
     fun `multi-mirror failover recovers from failed primary manifest and tampered APK mirror`() {
         val goodPayload = ByteArray(128 * 1024) { idx -> ((idx * 17 + 9) and 0xff).toByte() }
@@ -526,38 +577,7 @@ class VoicePackManagerTest {
             }
         """.trimIndent()
 
-        fun startServer(srv: ServerSocket, handler: (String) -> Pair<String, ByteArray>): Thread =
-            thread(isDaemon = true) {
-                while (running.get()) {
-                    val sock = try {
-                        srv.accept()
-                    } catch (_: Exception) {
-                        break
-                    }
-                    sock.use { s ->
-                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                        val reqLine = reader.readLine().orEmpty()
-                        while (true) {
-                            val hdr = reader.readLine()
-                            if (hdr.isNullOrEmpty()) break
-                        }
-                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
-                        val (statusLine, body) = handler(path)
-                        val out = s.getOutputStream()
-                        out.write(
-                            (
-                                "HTTP/1.1 $statusLine\r\n" +
-                                    "Content-Length: ${body.size}\r\n" +
-                                    "Connection: close\r\n\r\n"
-                                ).toByteArray(Charsets.US_ASCII),
-                        )
-                        if (body.isNotEmpty()) out.write(body)
-                        out.flush()
-                    }
-                }
-            }
-
-        val t1 = startServer(primaryServer) { path ->
+        val t1 = startMockHttpServer(primaryServer, running, "voice-pack-failover-primary") { path ->
             primaryHits.incrementAndGet()
             when (path) {
                 "/voice-pack-manifest-arm64-v8a.json" -> "503 Service Unavailable" to ByteArray(0)
@@ -565,7 +585,7 @@ class VoicePackManagerTest {
                 else -> "404 Not Found" to ByteArray(0)
             }
         }
-        val t2 = startServer(secondaryServer) { path ->
+        val t2 = startMockHttpServer(secondaryServer, running, "voice-pack-failover-secondary") { path ->
             secondaryHits.incrementAndGet()
             when (path) {
                 "/voice-pack-manifest-arm64-v8a.json" -> "200 OK" to manifestJson.toByteArray(Charsets.UTF_8)
@@ -641,6 +661,142 @@ class VoicePackManagerTest {
             runCatching { secondaryServer.close() }
             t1.join(1_000L)
             t2.join(1_000L)
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `header read timeout wraps as NETWORK and triggers manifest and APK mirror failover`() {
+        val goodPayload = ByteArray(64 * 1024) { idx -> ((idx * 13 + 7) and 0xff).toByte() }
+        val expectedSha = VoicePackCatalog.sha256Hex(goodPayload)
+        val apkName = "lingerx-android-voice-pack-arm64-v8a-v0.8.0.apk"
+        val certSha = "d".repeat(64)
+
+        val silentPrimaryServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val secondaryServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val primaryHits = AtomicInteger(0)
+        val secondaryHits = AtomicInteger(0)
+        val silentSockets = Collections.synchronizedList(mutableListOf<Socket>())
+
+        val primaryBase = "http://127.0.0.1:${silentPrimaryServer.localPort}"
+        val secondaryBase = "http://127.0.0.1:${secondaryServer.localPort}"
+        val manifestJson = """
+            {
+              "schema_version": 1,
+              "split_name": "voice_pack",
+              "package_name": "dev.oldwinter.lingerx.mobile",
+              "version_name": "0.8.0",
+              "version_code": 1000800,
+              "abi": "arm64-v8a",
+              "apk_filename": "$apkName",
+              "apk_size_bytes": ${goodPayload.size},
+              "apk_sha256": "$expectedSha",
+              "cert_sha256": "$certSha",
+              "min_page_align_bytes": 16384,
+              "libraries": [],
+              "mirrors": ["$secondaryBase/$apkName"]
+            }
+        """.trimIndent()
+
+        // Primary server accepts TCP connections and intentionally sends no HTTP headers,
+        // forcing SocketTimeoutException inside openValidatedConnection (conn.responseCode).
+        val silentThread = thread(isDaemon = true, name = "voice-pack-timeout-primary") {
+            while (running.get()) {
+                val sock = try {
+                    silentPrimaryServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                primaryHits.incrementAndGet()
+                silentSockets.add(sock)
+            }
+        }
+        val secondaryThread = startMockHttpServer(secondaryServer, running, "voice-pack-timeout-secondary") { path ->
+            secondaryHits.incrementAndGet()
+            when (path) {
+                "/voice-pack-manifest-arm64-v8a.json" -> "200 OK" to manifestJson.toByteArray(Charsets.UTF_8)
+                "/SHA256SUMS.txt" -> "200 OK" to "$expectedSha  $apkName\n".toByteArray(Charsets.UTF_8)
+                "/$apkName" -> "200 OK" to goodPayload
+                else -> "404 Not Found" to ByteArray(0)
+            }
+        }
+
+        val tmpDir = Files.createTempDirectory("voice-pack-timeout-failover-test").toFile()
+        try {
+            // 1. Direct fetchText timeout during response headers wraps into VoicePackException(NETWORK),
+            //    never leaking raw SocketTimeoutException.
+            try {
+                VoicePackDownloader.fetchText(
+                    url = "$primaryBase/voice-pack-manifest-arm64-v8a.json",
+                    allowLoopbackHttp = true,
+                    connectTimeoutMs = 1_000,
+                    readTimeoutMs = 300,
+                )
+                fail("Expected VoicePackException(NETWORK) on primary timeout")
+            } catch (err: VoicePackException) {
+                assertEquals(VoicePackErrorCode.NETWORK, err.code)
+                assertTrue(
+                    "Expected SocketTimeoutException cause, got ${err.cause}",
+                    err.cause is SocketTimeoutException,
+                )
+            }
+
+            // 2. Manifest failover catches wrapped timeout from primary and recovers via secondary mirror.
+            val endpoints = VoicePackCatalog.resolveEndpointCandidates(
+                repo = "oldwinter/linger",
+                versionName = "0.8.0",
+                abi = "arm64-v8a",
+                customBaseUrl = primaryBase,
+                mirrorBaseUrls = listOf(secondaryBase),
+                allowLoopbackHttp = true,
+            )
+            val fetchRes = VoicePackDownloader.fetchManifestWithFailover(
+                endpoints = endpoints,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1_000_800L,
+                expectedAbi = "arm64-v8a",
+                installedCertSha256 = certSha,
+                connectTimeoutMs = 1_000,
+                readTimeoutMs = 400,
+            )
+            assertEquals(secondaryBase, fetchRes.endpoint.baseUrl)
+            assertEquals(2, fetchRes.attemptedHosts.size)
+            assertEquals(expectedSha, fetchRes.manifest.apkSha256)
+
+            // 3. APK download failover catches wrapped timeout from primary, leaves no .part file,
+            //    and completes verified SHA-256 download from secondary mirror.
+            val destFile = File(tmpDir, apkName)
+            val dlSources = listOf(
+                VoicePackApkSource("$primaryBase/$apkName", "127.0.0.1", allowLoopbackHttp = true),
+                VoicePackApkSource("$secondaryBase/$apkName", "127.0.0.1", allowLoopbackHttp = true),
+            )
+            val dlRes = VoicePackDownloader.downloadVerifiedFileWithFailover(
+                sources = dlSources,
+                destFile = destFile,
+                expectedSha256 = expectedSha,
+                expectedSizeBytes = goodPayload.size.toLong(),
+                connectTimeoutMs = 1_000,
+                readTimeoutMs = 400,
+            )
+            assertEquals(expectedSha, dlRes.sha256)
+            assertEquals("$secondaryBase/$apkName", dlRes.url)
+            assertEquals(2, dlRes.attemptedHosts.size)
+            assertTrue(destFile.isFile)
+            assertEquals(goodPayload.size.toLong(), destFile.length())
+            assertFalse(File(tmpDir, "$apkName.part").exists())
+            assertTrue("Primary server should have been hit at least 3 times", primaryHits.get() >= 3)
+            assertTrue("Secondary server should have served manifest + APK", secondaryHits.get() >= 2)
+        } finally {
+            running.set(false)
+            runCatching { silentPrimaryServer.close() }
+            runCatching { secondaryServer.close() }
+            synchronized(silentSockets) {
+                silentSockets.forEach { s -> runCatching { s.close() } }
+                silentSockets.clear()
+            }
+            silentThread.join(1_000L)
+            secondaryThread.join(1_000L)
             tmpDir.deleteRecursively()
         }
     }
