@@ -28,6 +28,7 @@ import { EnterpriseLicenseTab } from "./enterprise-license-tab";
 import { enterpriseMessages as m } from "./enterprise.messages";
 import { EnterprisePolicyTab } from "./enterprise-policy-tab";
 import {
+  canEditEnterpriseOrganization,
   canInstallEnterpriseLicense,
   canMutateEnterpriseConsole,
   canViewEnterpriseConsole,
@@ -171,6 +172,7 @@ export function EnterpriseSettingsPage() {
 
   const isAuditor = isEnterpriseAuditorOnly(status.caller_role);
   const canWrite = canMutateEnterpriseConsole(status);
+  const canWriteOrg = canEditEnterpriseOrganization(status);
   const canInstall = canInstallEnterpriseLicense(status);
   const decision = status.license;
 
@@ -274,7 +276,7 @@ export function EnterpriseSettingsPage() {
       {activeTab === "license" ? (
         <EnterpriseLicenseTab
           canInstallLicense={canInstall}
-          canWriteOrg={canWrite}
+          canWriteOrg={canWriteOrg}
           client={client}
           status={status}
           tenantId={tenantId}

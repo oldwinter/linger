@@ -202,12 +202,15 @@ export function SettingsLayout() {
 
   const mode = useWorkspaceMode();
   const isSimpleMode = Boolean(mode?.simple);
-  const [expertSettingsExpanded, setExpertSettingsExpanded] = useState(false);
   const onNonEssentialSegment =
     sectionSegment !== undefined &&
     !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(sectionSegment);
-  const showCompactSimpleNav =
-    isSimpleMode && !expertSettingsExpanded && !onNonEssentialSegment;
+  const [expertSettingsPreference, setExpertSettingsPreference] = useState<
+    boolean | null
+  >(null);
+  const expertSettingsExpanded =
+    expertSettingsPreference ?? onNonEssentialSegment;
+  const showCompactSimpleNav = isSimpleMode && !expertSettingsExpanded;
 
   const enterpriseStatus = useQuery({
     ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
@@ -220,6 +223,154 @@ export function SettingsLayout() {
     : undefined;
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
+
+  interface SettingsNavItem {
+    readonly count?: number;
+    readonly icon: ReactNode;
+    readonly label: string;
+    readonly statusDot?: "danger" | "warning";
+    readonly to: string;
+  }
+
+  const accountWorkspaceItems: readonly SettingsNavItem[] = [
+    {
+      icon: <Icon icon={UserIcon} size={14} />,
+      label: t(settingsMessages.general),
+      to: "general",
+    },
+    {
+      icon: <Icon icon={Idea01Icon} size={14} />,
+      label: t(settingsMessages.myRules),
+      to: "my-rules",
+    },
+    {
+      icon: <Icon icon={SparklesIcon} size={14} />,
+      label: t(settingsMessages.skills),
+      to: "skills",
+    },
+    {
+      icon: <Icon icon={KeyboardIcon} size={14} />,
+      label: t(settingsMessages.shortcuts),
+      to: "shortcuts",
+    },
+    {
+      icon: <Icon icon={DatabaseSync01Icon} size={14} />,
+      label: t(settingsMessages.dataMigration),
+      to: "data",
+    },
+    {
+      icon: <Icon icon={Clock01Icon} size={14} />,
+      label: t(settingsMessages.recovery),
+      to: "recovery",
+    },
+    {
+      icon: <Icon icon={Layers01Icon} size={14} />,
+      label: t(settingsMessages.modules),
+      to: "modules",
+    },
+    {
+      icon: <Icon icon={CloudIcon} size={14} />,
+      label: t(settingsMessages.companion),
+      to: "companion",
+    },
+  ];
+
+  const devicesItems: readonly SettingsNavItem[] = [
+    {
+      icon: <Icon icon={LaptopIcon} size={14} />,
+      label: t(settingsMessages.computers),
+      to: "computers",
+    },
+    {
+      count: phoneCount,
+      icon: <Icon icon={SmartPhone01Icon} size={14} />,
+      label: t(settingsMessages.phones),
+      to: "phones",
+    },
+    {
+      icon: <Icon icon={BubbleChatIcon} size={14} />,
+      label: t(settingsMessages.channels),
+      to: "channels",
+    },
+    {
+      icon: <Icon icon={Activity01Icon} size={14} />,
+      label: t(settingsMessages.system),
+      to: "system",
+    },
+  ];
+
+  const aiAndVoiceItems: readonly SettingsNavItem[] = [
+    {
+      icon: <Icon icon={AiChipIcon} size={14} />,
+      label: t(settingsMessages.models),
+      statusDot: modelsStatusDot,
+      to: "models",
+    },
+    {
+      icon: <Icon icon={AiBrain01Icon} size={14} />,
+      label: t(settingsMessages.systemModels),
+      to: "system-models",
+    },
+    {
+      icon: <Icon icon={Mic01Icon} size={14} />,
+      label: t(settingsMessages.voice),
+      to: "voice",
+    },
+    {
+      icon: <Icon icon={Shield01Icon} size={14} />,
+      label: t(settingsMessages.privacyRouter),
+      to: "privacy-router",
+    },
+    {
+      icon: <Icon icon={BookOpen01Icon} size={14} />,
+      label: t(settingsMessages.knowledgeVaults),
+      to: "knowledge-vaults",
+    },
+  ];
+
+  const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav
+    ? [
+        {
+          icon: <Icon icon={Building03Icon} size={14} />,
+          label: t(settingsMessages.enterprise),
+          to: "enterprise",
+        },
+      ]
+    : [];
+
+  const footerItems: readonly SettingsNavItem[] = [
+    {
+      icon: <Icon icon={BeakerIcon} size={14} />,
+      label: t(settingsMessages.labs),
+      to: "labs",
+    },
+    {
+      icon: <Icon icon={InformationCircleIcon} size={14} />,
+      label: t(settingsMessages.about),
+      to: "about",
+    },
+  ];
+
+  const filterSimpleDuplicates = (items: readonly SettingsNavItem[]) =>
+    isSimpleMode
+      ? items.filter((item) => !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to))
+      : items;
+
+  const visibleAccountWorkspaceItems = filterSimpleDuplicates(
+    accountWorkspaceItems,
+  );
+  const visibleDevicesItems = filterSimpleDuplicates(devicesItems);
+  const visibleAiAndVoiceItems = filterSimpleDuplicates(aiAndVoiceItems);
+  const visibleFooterItems = filterSimpleDuplicates(footerItems);
+  const activeNonEssentialItem = onNonEssentialSegment
+    ? [
+        ...visibleAccountWorkspaceItems,
+        ...visibleDevicesItems,
+        ...visibleAiAndVoiceItems,
+        ...enterpriseItems,
+        ...visibleFooterItems,
+      ].find((item) => item.to === sectionSegment)
+    : undefined;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -250,126 +401,91 @@ export function SettingsLayout() {
             ref={navRef}
           >
             {showCompactSimpleNav ? (
-              <SimpleSettingsEssentialsNav
-                expanded={false}
-                onToggleExpanded={() => setExpertSettingsExpanded(true)}
-                phoneCount={phoneCount}
-              />
+              <>
+                <SimpleSettingsEssentialsNav
+                  expanded={false}
+                  onToggleExpanded={() => setExpertSettingsPreference(true)}
+                  phoneCount={phoneCount}
+                />
+                {activeNonEssentialItem ? (
+                  <div
+                    className="contents md:flex md:flex-col md:gap-0.5"
+                    data-testid="simple-settings-active-expert-item"
+                  >
+                    <SettingsLink
+                      count={activeNonEssentialItem.count}
+                      icon={activeNonEssentialItem.icon}
+                      label={activeNonEssentialItem.label}
+                      statusDot={activeNonEssentialItem.statusDot}
+                      to={activeNonEssentialItem.to}
+                    />
+                  </div>
+                ) : null}
+              </>
             ) : (
               <>
                 {isSimpleMode ? (
                   <SimpleSettingsEssentialsNav
                     expanded
-                    onToggleExpanded={() => setExpertSettingsExpanded(false)}
+                    onToggleExpanded={() => setExpertSettingsPreference(false)}
                     phoneCount={phoneCount}
                   />
                 ) : null}
-                <div className="contents md:flex md:flex-col md:gap-0.5">
-                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                    {t(settingsMessages.groupAccountWorkspace)}
+                {visibleAccountWorkspaceItems.length > 0 ? (
+                  <div className="contents md:flex md:flex-col md:gap-0.5">
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupAccountWorkspace)}
+                    </div>
+                    {visibleAccountWorkspaceItems.map((item) => (
+                      <SettingsLink
+                        count={item.count}
+                        icon={item.icon}
+                        key={item.to}
+                        label={item.label}
+                        statusDot={item.statusDot}
+                        to={item.to}
+                      />
+                    ))}
                   </div>
-                  <SettingsLink
-                    icon={<Icon icon={UserIcon} size={14} />}
-                    label={t(settingsMessages.general)}
-                    to="general"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Idea01Icon} size={14} />}
-                    label={t(settingsMessages.myRules)}
-                    to="my-rules"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={SparklesIcon} size={14} />}
-                    label={t(settingsMessages.skills)}
-                    to="skills"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={KeyboardIcon} size={14} />}
-                    label={t(settingsMessages.shortcuts)}
-                    to="shortcuts"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={DatabaseSync01Icon} size={14} />}
-                    label={t(settingsMessages.dataMigration)}
-                    to="data"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Clock01Icon} size={14} />}
-                    label={t(settingsMessages.recovery)}
-                    to="recovery"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Layers01Icon} size={14} />}
-                    label={t(settingsMessages.modules)}
-                    to="modules"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={CloudIcon} size={14} />}
-                    label={t(settingsMessages.companion)}
-                    to="companion"
-                  />
-                </div>
+                ) : null}
 
-                <div className="contents md:flex md:flex-col md:gap-0.5">
-                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                    {t(settingsMessages.groupDevices)}
+                {visibleDevicesItems.length > 0 ? (
+                  <div className="contents md:flex md:flex-col md:gap-0.5">
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupDevices)}
+                    </div>
+                    {visibleDevicesItems.map((item) => (
+                      <SettingsLink
+                        count={item.count}
+                        icon={item.icon}
+                        key={item.to}
+                        label={item.label}
+                        statusDot={item.statusDot}
+                        to={item.to}
+                      />
+                    ))}
                   </div>
-                  <SettingsLink
-                    icon={<Icon icon={LaptopIcon} size={14} />}
-                    label={t(settingsMessages.computers)}
-                    to="computers"
-                  />
-                  <SettingsLink
-                    count={phoneCount}
-                    icon={<Icon icon={SmartPhone01Icon} size={14} />}
-                    label={t(settingsMessages.phones)}
-                    to="phones"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={BubbleChatIcon} size={14} />}
-                    label={t(settingsMessages.channels)}
-                    to="channels"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Activity01Icon} size={14} />}
-                    label={t(settingsMessages.system)}
-                    to="system"
-                  />
-                </div>
+                ) : null}
 
-                <div className="contents md:flex md:flex-col md:gap-0.5">
-                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                    {t(settingsMessages.groupAiAndVoice)}
+                {visibleAiAndVoiceItems.length > 0 ? (
+                  <div className="contents md:flex md:flex-col md:gap-0.5">
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupAiAndVoice)}
+                    </div>
+                    {visibleAiAndVoiceItems.map((item) => (
+                      <SettingsLink
+                        count={item.count}
+                        icon={item.icon}
+                        key={item.to}
+                        label={item.label}
+                        statusDot={item.statusDot}
+                        to={item.to}
+                      />
+                    ))}
                   </div>
-                  <SettingsLink
-                    icon={<Icon icon={AiChipIcon} size={14} />}
-                    label={t(settingsMessages.models)}
-                    statusDot={modelsStatusDot}
-                    to="models"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={AiBrain01Icon} size={14} />}
-                    label={t(settingsMessages.systemModels)}
-                    to="system-models"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Mic01Icon} size={14} />}
-                    label={t(settingsMessages.voice)}
-                    to="voice"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={Shield01Icon} size={14} />}
-                    label={t(settingsMessages.privacyRouter)}
-                    to="privacy-router"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={BookOpen01Icon} size={14} />}
-                    label={t(settingsMessages.knowledgeVaults)}
-                    to="knowledge-vaults"
-                  />
-                </div>
+                ) : null}
 
-                {showEnterpriseNav ? (
+                {enterpriseItems.length > 0 ? (
                   <div
                     className="contents md:flex md:flex-col md:gap-0.5"
                     data-settings-enterprise-group="true"
@@ -377,26 +493,33 @@ export function SettingsLayout() {
                     <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
                       {t(settingsMessages.groupEnterprise)}
                     </div>
-                    <SettingsLink
-                      icon={<Icon icon={Building03Icon} size={14} />}
-                      label={t(settingsMessages.enterprise)}
-                      to="enterprise"
-                    />
+                    {enterpriseItems.map((item) => (
+                      <SettingsLink
+                        count={item.count}
+                        icon={item.icon}
+                        key={item.to}
+                        label={item.label}
+                        statusDot={item.statusDot}
+                        to={item.to}
+                      />
+                    ))}
                   </div>
                 ) : null}
 
-                <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
-                  <SettingsLink
-                    icon={<Icon icon={BeakerIcon} size={14} />}
-                    label={t(settingsMessages.labs)}
-                    to="labs"
-                  />
-                  <SettingsLink
-                    icon={<Icon icon={InformationCircleIcon} size={14} />}
-                    label={t(settingsMessages.about)}
-                    to="about"
-                  />
-                </div>
+                {visibleFooterItems.length > 0 ? (
+                  <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
+                    {visibleFooterItems.map((item) => (
+                      <SettingsLink
+                        count={item.count}
+                        icon={item.icon}
+                        key={item.to}
+                        label={item.label}
+                        statusDot={item.statusDot}
+                        to={item.to}
+                      />
+                    ))}
+                  </div>
+                ) : null}
               </>
             )}
           </nav>

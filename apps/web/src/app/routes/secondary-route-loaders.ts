@@ -127,13 +127,25 @@ export async function loadSecondaryRoute(
       };
     case "work-item-pair":
       return {
-        Component: (await import("@/features/work-items/work-item-pair-page"))
-          .WorkItemPairPage,
+        Component: createCoreModuleRouteComponent(
+          "work-dashboard",
+          async () => ({
+            Component: (
+              await import("@/features/work-items/work-item-pair-page")
+            ).WorkItemPairPage,
+          }),
+        ),
       };
     case "work-item-story":
       return {
-        Component: (await import("@/features/work-items/work-item-story-page"))
-          .WorkItemStoryPage,
+        Component: createCoreModuleRouteComponent(
+          "work-dashboard",
+          async () => ({
+            Component: (
+              await import("@/features/work-items/work-item-story-page")
+            ).WorkItemStoryPage,
+          }),
+        ),
       };
     case "jump":
       return {
@@ -141,14 +153,25 @@ export async function loadSecondaryRoute(
       };
     case "who-is-speaking":
       return {
-        Component: (
-          await import("@/features/rooms/voice-control/who-is-speaking-page")
-        ).WhoIsSpeakingPage,
+        Component: createCoreModuleRouteComponent(
+          "voice-transcription",
+          async () => ({
+            Component: (
+              await import("@/features/rooms/voice-control/who-is-speaking-page")
+            ).WhoIsSpeakingPage,
+          }),
+        ),
       };
     case "hearing":
       return {
-        Component: (await import("@/features/rooms/voice-control/hearing-page"))
-          .HearingPage,
+        Component: createCoreModuleRouteComponent(
+          "voice-transcription",
+          async () => ({
+            Component: (
+              await import("@/features/rooms/voice-control/hearing-page")
+            ).HearingPage,
+          }),
+        ),
       };
     case "who-is-awake":
       return {

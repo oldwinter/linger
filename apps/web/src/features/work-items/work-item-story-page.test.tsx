@@ -17,6 +17,7 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
+import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
@@ -703,5 +704,90 @@ describe("WorkItemStoryPage", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("close-guard-banner")).toBeNull(),
     );
+  });
+
+  it("hides TaskTerminalButton when terminal-workspace Core Module is disabled (#1205)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    runtime.seed.workItems = [
+      {
+        assignees: [],
+        created_at: "2026-11-14T01:00:00Z",
+        created_by: human,
+        description: "Terminal toggle check.",
+        explicit_access_grants: [],
+        id: "workitem-terminal-gate",
+        kind: "task",
+        number: 77,
+        priority: "medium",
+        referenced_actors: [],
+        state: "in_progress",
+        tenant_id: "tenant-northstar",
+        title: "Verify terminal module gate",
+        updated_at: "2026-11-14T02:00:00Z",
+        updated_by: human,
+        version: 1,
+        work_room_id: "room-term",
+      },
+    ];
+    runtime.server.on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+
+    const renderWithTerminalModule = (disabled: boolean) => {
+      const router = createMemoryRouter(
+        [
+          {
+            element: <WorkItemStoryPage />,
+            path: "/t/:tenantId/work-items/:workItemId",
+          },
+        ],
+        {
+          initialEntries: [
+            "/t/tenant-northstar/work-items/workitem-terminal-gate",
+          ],
+        },
+      );
+      return render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <CoreModulesProvider
+              accountId="acc_term"
+              initialOverride={{
+                disabledIds: disabled ? ["terminal-workspace"] : [],
+              }}
+            >
+              <RouterProvider router={router} />
+            </CoreModulesProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+    };
+
+    const enabledView = renderWithTerminalModule(false);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Verify terminal module gate",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Open task terminal" }),
+    ).toBeVisible();
+    enabledView.unmount();
+
+    renderWithTerminalModule(true);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Verify terminal module gate",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Open task terminal" }),
+    ).toBeNull();
   });
 });

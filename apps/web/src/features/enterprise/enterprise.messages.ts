@@ -94,6 +94,10 @@ export const enterpriseMessages = defineMessages("enterprise", {
   licenseInstallAction: "Verify & Activate Offline",
   licenseInstallingAction: "Activating…",
   licenseInstalledNotice: "Offline license verified and activated.",
+  licenseOwnerOnlyNotice:
+    "Read-only for your role. Only the workspace Owner can install or renew offline licenses.",
+  orgOwnerOnlyNotice:
+    "Read-only for your role. Only the workspace Owner can edit organization details.",
   orgUpdateAction: "Save Organization",
   orgSavedNotice: "Organization details updated.",
 

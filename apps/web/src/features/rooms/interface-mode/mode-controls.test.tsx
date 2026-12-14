@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { MessageComposer } from "../chat/message-composer";
 import { activeDay, localDay, modeKey, readDiscovery } from "./discovery";
@@ -178,6 +179,31 @@ describe("Conversation workspace", () => {
       screen.getByRole("menuitem", { name: "Create a group chat" }),
     );
     expect(createRoom).toHaveBeenCalledOnce();
+  });
+
+  it("hides Terminals and Automations in Simple Mode ComposerTools and ModeCommands when their Core Modules are disabled (#1205)", () => {
+    render(
+      <CoreModulesProvider
+        accountId={account}
+        initialOverride={{
+          disabledIds: ["terminal-workspace", "routines-proactive"],
+        }}
+      >
+        <Workspace />
+      </CoreModulesProvider>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Terminals" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Automations" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Tasks" })).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add a file or use a tool" }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Terminals" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Tasks" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Attach file" })).toBeVisible();
   });
 
   it("keys RecentChats by stable non-displayed room id across same-name helpers, action label collisions, and reorders", () => {

@@ -14,10 +14,12 @@ import {
   verifyAuditEventChain,
 } from "./enterprise-audit-utils";
 import {
+  canEditEnterpriseOrganization,
   canInstallEnterpriseLicense,
   canMutateEnterpriseConsole,
   canViewEnterpriseConsole,
   extractEffectivePrivacyPolicyLock,
+  isEnterpriseOwner,
   isPrivacyModeAllowedByOrgFloor,
   type EnterpriseAuditEvent,
   type EnterpriseAuditExportReport,
@@ -269,8 +271,31 @@ describe("enterprise-audit-utils", () => {
     };
 
     expect(canViewEnterpriseConsole(baseStatus)).toBe(true);
+    expect(isEnterpriseOwner(baseStatus)).toBe(false);
     expect(canMutateEnterpriseConsole(baseStatus)).toBe(false);
+    expect(canEditEnterpriseOrganization(baseStatus)).toBe(false);
     expect(canInstallEnterpriseLicense(baseStatus)).toBe(false);
+
+    for (const nonOwnerRole of ["admin", "security_admin"] as const) {
+      const nonOwnerAdmin: EnterpriseStatusResponse = {
+        ...baseStatus,
+        caller_role: nonOwnerRole,
+      };
+      expect(isEnterpriseOwner(nonOwnerAdmin)).toBe(false);
+      expect(canViewEnterpriseConsole(nonOwnerAdmin)).toBe(true);
+      expect(canMutateEnterpriseConsole(nonOwnerAdmin)).toBe(true);
+      expect(canEditEnterpriseOrganization(nonOwnerAdmin)).toBe(false);
+      expect(canInstallEnterpriseLicense(nonOwnerAdmin)).toBe(false);
+    }
+
+    const activeOwner: EnterpriseStatusResponse = {
+      ...baseStatus,
+      caller_role: "owner",
+    };
+    expect(isEnterpriseOwner(activeOwner)).toBe(true);
+    expect(canMutateEnterpriseConsole(activeOwner)).toBe(true);
+    expect(canEditEnterpriseOrganization(activeOwner)).toBe(true);
+    expect(canInstallEnterpriseLicense(activeOwner)).toBe(true);
 
     expect(
       canViewEnterpriseConsole({ ...baseStatus, caller_role: "member" }),
@@ -290,6 +315,7 @@ describe("enterprise-audit-utils", () => {
       },
     };
     expect(canMutateEnterpriseConsole(expiredOwner)).toBe(false);
+    expect(canEditEnterpriseOrganization(expiredOwner)).toBe(false);
     expect(canInstallEnterpriseLicense(expiredOwner)).toBe(true);
 
     const policy: EnterpriseSecurityPolicy = {
