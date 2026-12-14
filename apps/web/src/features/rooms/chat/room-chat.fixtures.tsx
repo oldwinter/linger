@@ -43,7 +43,8 @@ import { RoomChat } from "./room-chat";
 import { roomMessageSender } from "./room-message-sender";
 
 export function repliedRunScenario() {
-  const fixture = withoutRealtime(createTestTeamHubRuntime());
+  const testRuntime = createTestTeamHubRuntime();
+  const fixture = withoutRealtime(testRuntime);
   let onCollection: ((runStatuses: TeamHubRunStatus[]) => void) | undefined;
   let current: TeamHubRunStatus = {
     agent: { display_name: "Codex", id: "actor-codex", kind: "agent" },
@@ -79,6 +80,7 @@ export function repliedRunScenario() {
       act(() => onCollection?.([current]));
     },
     runtime,
+    server: testRuntime.server,
   };
 }
 

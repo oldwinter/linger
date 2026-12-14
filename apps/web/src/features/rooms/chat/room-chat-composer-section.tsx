@@ -55,7 +55,6 @@ import {
   type MessageDocumentOption,
   type MessageSkillOption,
 } from "./message-composer-references";
-import { MidFlightSteerBar } from "./mid-flight-steer-bar";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
@@ -891,14 +890,6 @@ export function RoomChatComposerSection({
             preview={pendingHighRiskSend.preview}
           />
         </Suspense>
-      ) : null}
-      {agentWorking && activeSteerableRun ? (
-        <MidFlightSteerBar
-          onSendSteer={sendMessage}
-          roomKind={room.kind}
-          run={activeSteerableRun}
-          tenantId={tenantId}
-        />
       ) : null}
       {mode?.renderCrewProactiveCard?.(
         agentWorking ||
