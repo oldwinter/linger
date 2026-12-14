@@ -536,13 +536,15 @@ export class RunnerConnections {
     };
     this.#connections.set(hello.runner_id, connection);
     if (previous?.connected) {
+      this.owners
+        .queue()
+        .rejectWaiters(previous.runnerId, new LocalComputerOfflineError());
       this.#cleanupConnectionWaiters(previous);
       this.#clearHeartbeat(previous);
       previous.connected = false;
       this.owners
         .lifecycle()
         .rejectAgentRunnerStateWaitersForComputer(previous.runnerId);
-      this.owners.modelInvocation().rejectWaitersForComputer(previous.runnerId);
       previous.peer.close(1012, "Runner connection replaced");
       this.owners.operations().expireInputReceipts(previous.runnerId);
     }
@@ -1475,28 +1477,29 @@ export class RunnerConnections {
   }
 
   disconnect(connection: ConnectedRunner): void {
-    this.#cleanupConnectionWaiters(connection);
     this.#clearHeartbeat(connection);
     connection.connected = false;
     // A replaced connection's waiters and receipts belong only to that
     // connection; the replacement connection owns the Computer's live state.
-    if (this.#connections.get(connection.runnerId) !== connection) {
-      return;
+    if (this.#connections.get(connection.runnerId) === connection) {
+      this.owners.operations().wakeCapacityWaiters();
+      this.owners.operations().expireInputReceipts(connection.runnerId);
+      this.#connections.delete(connection.runnerId);
+      this.#touchOnDisconnect(connection.runnerId, this.context.now());
+      this.owners
+        .lifecycle()
+        .rejectAgentRunnerStateWaitersForComputer(connection.runnerId);
+      this.owners
+        .queue()
+        .rejectWaiters(connection.runnerId, new LocalComputerOfflineError());
+      void this.context.computerRegistry
+        ?.touch(connection.runnerId, {
+          status: "offline",
+          seenAt: new Date().toISOString(),
+        })
+        .catch(() => undefined);
     }
-    this.owners.operations().wakeCapacityWaiters();
-    this.owners.operations().expireInputReceipts(connection.runnerId);
-    this.#connections.delete(connection.runnerId);
-    this.#touchOnDisconnect(connection.runnerId, this.context.now());
-    this.owners
-      .lifecycle()
-      .rejectAgentRunnerStateWaitersForComputer(connection.runnerId);
-    this.owners.modelInvocation().rejectWaitersForComputer(connection.runnerId);
-    void this.context.computerRegistry
-      ?.touch(connection.runnerId, {
-        status: "offline",
-        seenAt: new Date().toISOString(),
-      })
-      .catch(() => undefined);
+    this.#cleanupConnectionWaiters(connection);
   }
 
   armHeartbeat(connection: ConnectedRunner): void {

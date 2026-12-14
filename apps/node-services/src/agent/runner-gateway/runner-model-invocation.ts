@@ -383,20 +383,11 @@ export class RunnerModelInvocation {
       if (
         call.runnerId !== connection.runnerId ||
         call.connectionEpoch !== connection.connectionEpoch
-      )
+      ) {
         continue;
+      }
       this.#finish(invokeId, { error: new LocalComputerOfflineError() });
     }
-  }
-
-  rejectWaitersForComputer(runnerId: string): void {
-    for (const [invokeId, call] of this.#inFlight) {
-      if (call.runnerId !== runnerId) continue;
-      this.#finish(invokeId, { error: new LocalComputerOfflineError() });
-    }
-    this.owners
-      .queue()
-      .rejectWaiters(runnerId, new LocalComputerOfflineError());
   }
 
   #assertAvailable(
