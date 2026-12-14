@@ -999,18 +999,13 @@ func guardEventListenerAgentMutationTx(
 	if authority.IsTaskContext || authority.ExternalNonOwner {
 		return fmt.Errorf("%w: persistent event listeners are forbidden in Task or external non-Owner contexts", ErrForbidden)
 	}
-	if queries != nil && authority.RoomID != "" {
-		_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
-			TenantID:     authority.TenantID,
-			AgentActorID: authority.ActorID,
-			TaskID:       "",
-			RoomID:       authority.RoomID,
-		})
-		if err == nil {
-			return fmt.Errorf("%w: persistent event listeners are forbidden in an external non-Owner context", ErrForbidden)
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+	if authority.RoomID != "" {
+		linked, err := hasActiveNonOwnerExternalLinkTx(ctx, queries, authority.TenantID, authority.ActorID, "", authority.RoomID)
+		if err != nil {
 			return err
+		}
+		if linked {
+			return fmt.Errorf("%w: persistent event listeners are forbidden in an external non-Owner context", ErrForbidden)
 		}
 	}
 	return nil

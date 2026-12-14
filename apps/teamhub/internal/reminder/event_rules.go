@@ -955,9 +955,9 @@ func FormatEventListenerContext(ev EventListenerEvent, rule EventRule, receivedA
 	headerLines := []string{
 		headerTitle,
 		"Source: " + sanitizeOnceWaitHeaderField(ev.Source),
-		"Event: " + sanitizeOnceWaitHeaderField(redactRunTextSecrets(rule.Event, ev.WebhookEndpointID)),
+		"Event: " + sanitizeEventListenerField(rule.Event, ev.WebhookEndpointID),
 	}
-	if scope := sanitizeOnceWaitHeaderField(redactRunTextSecrets(ev.Scope, ev.WebhookEndpointID)); scope != "" {
+	if scope := sanitizeEventListenerField(ev.Scope, ev.WebhookEndpointID); scope != "" {
 		headerLines = append(headerLines, "Scope: "+scope)
 	}
 	if displaySubject != "" {

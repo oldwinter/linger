@@ -671,11 +671,16 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 	model.TriggerPayloadSummary = sanitized.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
+	model.FoldedEventCount = routineRunFoldedEventCountPtr(run)
+	return model
+}
+
+func routineRunFoldedEventCountPtr(run reminder.RoutineRun) *int {
 	if run.FoldedEventCount > 0 || run.TriggerKind == reminder.RunTriggerEventListener {
 		count := run.FoldedEventCount
-		model.FoldedEventCount = &count
+		return &count
 	}
-	return model
+	return nil
 }
 
 func (a *App) writeReminderError(c *gin.Context, action string, err error) bool {

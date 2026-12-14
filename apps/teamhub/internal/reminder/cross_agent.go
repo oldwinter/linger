@@ -59,26 +59,41 @@ func validateCrossAgentWriteContext(auth agentauth.Authorization, targetAgentAct
 	return targetAgentActorID, nil
 }
 
+func hasActiveNonOwnerExternalLinkTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, agentActorID, taskID, roomID string,
+) (bool, error) {
+	if queries == nil || (roomID == "" && taskID == "") {
+		return false, nil
+	}
+	_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     tenantID,
+		AgentActorID: agentActorID,
+		TaskID:       taskID,
+		RoomID:       roomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func rejectCrossAgentExternalNonOwnerInTx(ctx context.Context, queries *store.Queries, auth agentauth.Authorization) error {
 	if auth.ExternalAttribution.ExternalNonOwner {
 		return fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
 	}
-	if auth.RoomID == "" && auth.ParticipantTaskID == "" {
-		return nil
-	}
-	_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
-		TenantID:     auth.TenantID,
-		AgentActorID: auth.AgentActorID,
-		TaskID:       auth.ParticipantTaskID,
-		RoomID:       auth.RoomID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
+	linked, err := hasActiveNonOwnerExternalLinkTx(ctx, queries, auth.TenantID, auth.AgentActorID, auth.ParticipantTaskID, auth.RoomID)
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
+	if linked {
+		return fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
+	}
+	return nil
 }
 
 // resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:

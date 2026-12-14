@@ -158,12 +158,7 @@ func (s *Service) fireOrFoldEventListener(
 		return EventListenerTriggerResult{}, false, err
 	}
 	if status != "active" {
-		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-			ID:             record.ID,
-			LastFireStatus: "skipped_inactive",
-			LastFireAt:     requiredTimestamptz(now),
-			LastFireDetail: "",
-		}); err != nil {
+		if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "skipped_inactive", now, ""); err != nil {
 			return EventListenerTriggerResult{}, false, err
 		}
 		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
@@ -222,15 +217,10 @@ func (s *Service) fireOrFoldEventListener(
 	if delivery.FallbackNote != "" {
 		runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 	}
-	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); err != nil {
-		return EventListenerTriggerResult{}, false, err
+	if finalizeErr := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); finalizeErr != nil {
+		return EventListenerTriggerResult{}, false, finalizeErr
 	}
-	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-		ID:             record.ID,
-		LastFireStatus: "event_triggered",
-		LastFireAt:     requiredTimestamptz(now),
-		LastFireDetail: runSummary,
-	}); err != nil {
+	if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "event_triggered", now, runSummary); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -302,14 +292,12 @@ func (s *Service) tryFoldIntoRunningRunTx(
 			if wakeErr != nil {
 				return EventListenerTriggerResult{}, false, wakeErr
 			}
-			lockedRun, lockErr := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
-				ID: candidate.ID, RoutineID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID,
-			})
-			if errors.Is(lockErr, pgx.ErrNoRows) {
-				return EventListenerTriggerResult{}, false, nil
-			}
+			lockedRun, foundLocked, lockErr := lockRoutineRunRowTx(ctx, queries, record, candidate.ID)
 			if lockErr != nil {
 				return EventListenerTriggerResult{}, false, lockErr
+			}
+			if !foundLocked {
+				return EventListenerTriggerResult{}, false, nil
 			}
 			if lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid {
 				return EventListenerTriggerResult{}, false, nil
@@ -343,17 +331,10 @@ func (s *Service) tryFoldIntoRunningRunTx(
 			if incErr != nil {
 				return EventListenerTriggerResult{}, false, incErr
 			}
-			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-				ID:             record.ID,
-				LastFireStatus: "event_triggered",
-				LastFireAt:     requiredTimestamptz(now),
-				LastFireDetail: fireDetail,
-			}); err != nil {
+			if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "event_triggered", now, fireDetail); err != nil {
 				return EventListenerTriggerResult{}, false, err
 			}
-			seq, err := appendChangedWithName(ctx, queries, Authority{
-				TenantID: record.TenantID, RoomID: record.RoomID, ActorID: record.CreatedByActorID,
-			}, record.ID, "updated", record.Revision, record.Name)
+			seq, err := appendChangedWithName(ctx, queries, authorityForReminderRecord(record), record.ID, "updated", record.Revision, record.Name)
 			if err != nil {
 				return EventListenerTriggerResult{}, false, err
 			}
@@ -371,46 +352,25 @@ func (s *Service) tryFoldIntoRunningRunTx(
 	// Path B: Delivered trigger message (or active RunSessionID). Acquire locks
 	// strictly in CancelRun's canonical order:
 	//   agent_execution_contexts (asc) -> agent_local_runs -> routine_runs.
-	contextKeys, err := queries.ListMetaContextKeysForRoutineCancel(ctx, store.ListMetaContextKeysForRoutineCancelParams{
-		TenantID:     record.TenantID,
-		RunSessionID: candidate.RunSessionID,
-		MessageID:    candidate.MessageID,
-	})
+	_, localRun, hasLocalRun, err := lockMetaContextsAndActiveLocalRunTx(ctx, queries, record.TenantID, candidate.RunSessionID, candidate.MessageID)
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
-	if len(contextKeys) > 0 {
-		if _, err := queries.LockAgentExecutionContextsForUpdate(ctx, contextKeys); err != nil {
+	if hasLocalRun {
+		localRow, foundLocal, err := lockRoutineLocalRunTx(ctx, queries, localRun)
+		if err != nil {
 			return EventListenerTriggerResult{}, false, err
 		}
-	}
-
-	localRun, localErr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
-		TenantID:     record.TenantID,
-		RunSessionID: candidate.RunSessionID,
-		MessageID:    candidate.MessageID,
-	})
-	if localErr != nil && !errors.Is(localErr, pgx.ErrNoRows) {
-		return EventListenerTriggerResult{}, false, localErr
-	}
-	if localErr == nil {
-		lockedLocal, lockLocalErr := queries.LockRoutineLocalRunForUpdate(ctx, store.LockRoutineLocalRunForUpdateParams{
-			RunID:      localRun.RunID,
-			ContextKey: localRun.ContextKey,
-		})
-		if lockLocalErr != nil && !errors.Is(lockLocalErr, pgx.ErrNoRows) {
-			return EventListenerTriggerResult{}, false, lockLocalErr
-		}
-		if lockLocalErr == nil {
-			switch lockedLocal.Status {
+		if foundLocal {
+			switch localRow.Status {
 			case "succeeded", "failed", "canceled":
 				// Underlying Agent run already finished; synchronize terminal
 				// status and start a fresh Run for the new event.
-				errMsg := agentruntimestate.PublicRoutineRunErrorFromTerminal(lockedLocal.Status, lockedLocal.Terminal)
+				errMsg := agentruntimestate.PublicRoutineRunErrorFromTerminal(localRow.Status, localRow.Terminal)
 				_, _ = queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
-					Status:       lockedLocal.Status,
+					Status:       localRow.Status,
 					FinishedAt:   requiredTimestamptz(now),
-					Summary:      "underlying run " + lockedLocal.Status,
+					Summary:      "underlying run " + localRow.Status,
 					ErrorMessage: errMsg,
 					ID:           candidate.ID,
 					RoutineID:    record.ID,
@@ -418,21 +378,19 @@ func (s *Service) tryFoldIntoRunningRunTx(
 				})
 				return EventListenerTriggerResult{}, false, nil
 			default:
-				if lockedLocal.CancellationRequested {
+				if localRow.CancellationRequested {
 					return EventListenerTriggerResult{}, false, nil
 				}
 			}
 		}
 	}
 
-	lockedRun, lockErr := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
-		ID: candidate.ID, RoutineID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID,
-	})
-	if errors.Is(lockErr, pgx.ErrNoRows) {
-		return EventListenerTriggerResult{}, false, nil
-	}
+	lockedRun, foundLocked, lockErr := lockRoutineRunRowTx(ctx, queries, record, candidate.ID)
 	if lockErr != nil {
 		return EventListenerTriggerResult{}, false, lockErr
+	}
+	if !foundLocked {
+		return EventListenerTriggerResult{}, false, nil
 	}
 	if lockedRun.Status != RunStatusRunning || lockedRun.CancellationRequestedAt.Valid {
 		return EventListenerTriggerResult{}, false, nil
@@ -491,17 +449,10 @@ func (s *Service) tryFoldIntoRunningRunTx(
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
-	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-		ID:             record.ID,
-		LastFireStatus: "event_triggered",
-		LastFireAt:     requiredTimestamptz(now),
-		LastFireDetail: fireDetail,
-	}); err != nil {
+	if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "event_triggered", now, fireDetail); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
-	seq, err := appendChangedWithName(ctx, queries, Authority{
-		TenantID: record.TenantID, RoomID: record.RoomID, ActorID: record.CreatedByActorID,
-	}, record.ID, "updated", record.Revision, record.Name)
+	seq, err := appendChangedWithName(ctx, queries, authorityForReminderRecord(record), record.ID, "updated", record.Revision, record.Name)
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
@@ -539,12 +490,7 @@ func recordFoldCapReachedTx(
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
-	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-		ID:             record.ID,
-		LastFireStatus: "skipped_overlap",
-		LastFireAt:     requiredTimestamptz(now),
-		LastFireDetail: detail,
-	}); err != nil {
+	if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "skipped_overlap", now, detail); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
 	return EventListenerTriggerResult{

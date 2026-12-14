@@ -920,10 +920,7 @@ func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
 	model.TriggerPayloadSummary = fields.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
-	if run.FoldedEventCount > 0 || run.TriggerKind == reminder.RunTriggerEventListener {
-		count := run.FoldedEventCount
-		model.FoldedEventCount = &count
-	}
+	model.FoldedEventCount = routineRunFoldedEventCountPtr(run)
 	return model
 }
 

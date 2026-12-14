@@ -643,33 +643,13 @@ func (s *Service) cancelRunPhase1Tx(
 	// order with FOR NO KEY UPDATE (compatible with deferred FK FOR KEY SHARE
 	// checks from concurrent Room message sends) BEFORE locking agent_local_runs
 	// or routine_runs.
-	contextKeys, err := queries.ListMetaContextKeysForRoutineCancel(ctx, store.ListMetaContextKeysForRoutineCancelParams{
-		TenantID:     authority.TenantID,
-		RunSessionID: run.RunSessionID,
-		MessageID:    run.MessageID,
-	})
+	lockedContexts, localRun, hasLocalRun, err := lockMetaContextsAndActiveLocalRunTx(ctx, queries, authority.TenantID, run.RunSessionID, run.MessageID)
 	if err != nil {
 		return cancelRunPhase1Outcome{}, err
 	}
-	var lockedContexts []store.LockAgentExecutionContextsForUpdateRow
-	if len(contextKeys) > 0 {
-		lockedContexts, err = queries.LockAgentExecutionContextsForUpdate(ctx, contextKeys)
-		if err != nil {
-			return cancelRunPhase1Outcome{}, err
-		}
-	}
-
-	localRun, localErr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
-		TenantID:     authority.TenantID,
-		RunSessionID: run.RunSessionID,
-		MessageID:    run.MessageID,
-	})
-	if localErr != nil && !errors.Is(localErr, pgx.ErrNoRows) {
-		return cancelRunPhase1Outcome{}, localErr
-	}
 
 	// 3. No LocalRun materialized yet (e.g. direct message not yet ingested, or bare run).
-	if errors.Is(localErr, pgx.ErrNoRows) {
+	if !hasLocalRun {
 		summary := "canceled by operator"
 		if run.MessageID.Valid && strings.TrimSpace(run.MessageID.String) != "" {
 			if err := withdrawPreLocalRunRoutineMessageTx(ctx, queries, authority.TenantID, run.MessageID.String, lockedContexts); err != nil {
@@ -685,15 +665,12 @@ func (s *Service) cancelRunPhase1Tx(
 	// BEFORE inspecting its status or withdrawing/counting pending inputs so
 	// concurrent room-message coalescing (FOR NO KEY UPDATE SKIP LOCKED) never
 	// attaches new inputs to a queued run mid-cancellation.
-	lockedLocal, lockLocalErr := queries.LockRoutineLocalRunForUpdate(ctx, store.LockRoutineLocalRunForUpdateParams{
-		RunID:      localRun.RunID,
-		ContextKey: localRun.ContextKey,
-	})
-	if errors.Is(lockLocalErr, pgx.ErrNoRows) {
-		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: underlying local run disappeared", ErrConflict)
-	}
+	lockedLocal, hasLockedLocal, lockLocalErr := lockRoutineLocalRunTx(ctx, queries, localRun)
 	if lockLocalErr != nil {
 		return cancelRunPhase1Outcome{}, lockLocalErr
+	}
+	if !hasLockedLocal {
+		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: underlying local run disappeared", ErrConflict)
 	}
 
 	switch lockedLocal.Status {
