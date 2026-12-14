@@ -529,25 +529,29 @@ export function checkApfsSymlinkAndWebhookRedactionBoundary(
   const webhookGo = stripGoSourceComments(
     fs.readFileSync(path.join(repoRoot, webhookRel), "utf8"),
   );
+  const hasWebhookTextRedaction = (fnBody) =>
+    fnBody.includes("webhook.RedactSensitiveToken(") ||
+    fnBody.includes("webhook.RedactAgentText(");
+
   const deliveryFn = readGoFnBlock(webhookGo, "agentWebhookDeliveryModel");
   if (
     !deliveryFn ||
     !deliveryFn.includes("webhook.RedactSensitiveTokenInMap(") ||
-    !deliveryFn.includes("webhook.RedactSensitiveToken(") ||
+    !hasWebhookTextRedaction(deliveryFn) ||
     !deliveryFn.includes("webhook.RedactSubjectKey(")
   ) {
     violations.push(
-      `[apfs-symlink-and-webhook-redaction-boundary] agentWebhookDeliveryModel in ${webhookRel} must redact PayloadSummary, EventType, and SubjectKey via RedactSensitiveToken* and RedactSubjectKey (#1151).`,
+      `[apfs-symlink-and-webhook-redaction-boundary] agentWebhookDeliveryModel in ${webhookRel} must redact PayloadSummary, EventType, and SubjectKey via RedactSensitiveTokenInMap, RedactSubjectKey, and RedactSensitiveToken/RedactAgentText (#1151).`,
     );
   }
   const checkFn = readGoFnBlock(webhookGo, "agentWebhookCheckModel");
   if (
     !checkFn ||
     !checkFn.includes("webhook.RedactSensitiveTokenInMap(") ||
-    !checkFn.includes("webhook.RedactSensitiveToken(")
+    !hasWebhookTextRedaction(checkFn)
   ) {
     violations.push(
-      `[apfs-symlink-and-webhook-redaction-boundary] agentWebhookCheckModel in ${webhookRel} must redact PickedPreview and SubjectKey via RedactSensitiveToken* (#1151).`,
+      `[apfs-symlink-and-webhook-redaction-boundary] agentWebhookCheckModel in ${webhookRel} must redact PickedPreview and SubjectKey via RedactSensitiveTokenInMap and RedactSensitiveToken/RedactAgentText (#1151).`,
     );
   }
 

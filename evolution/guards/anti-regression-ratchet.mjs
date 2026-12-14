@@ -27,6 +27,7 @@ import {
 } from "./v060-hardening-ratchet.mjs";
 import {
   checkChromeExtensionCdpTakeoverBoundary,
+  checkDesktopWorkspacePathAndTunFakeIpBoundary,
   checkPrivacyAirlockStrictJsonBoundary,
   checkReadOnlyGitAndPrecheckConfinement,
   checkVoiceMeetingCoachIsolationBoundary,
@@ -931,6 +932,7 @@ export function runAllAntiRegressionRatchets(
     checkVoiceMeetingCoachIsolationBoundary(repoRoot),
     checkPrivacyAirlockStrictJsonBoundary(repoRoot),
     checkReadOnlyGitAndPrecheckConfinement(repoRoot),
+    checkDesktopWorkspacePathAndTunFakeIpBoundary(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

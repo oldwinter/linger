@@ -4,6 +4,7 @@
 // - Guard 21: Voice Meeting Coach scope owner/session isolation & active LRU protection (#1231)
 // - Guard 22: Privacy Airlock strict JSON differential bypass & header-trust prevention (#1232)
 // - Guard 23: Read-only git subcommand short-flag/abbreviation & precheck confinement (#1233)
+// - Guard 24: Desktop Win32 workspace path hardening & TUN Fake-IP update SSRF scoping (#1253 / #1259)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -746,12 +747,214 @@ export function checkReadOnlyGitAndPrecheckConfinement(
   };
 }
 
+/**
+ * Guard 24 (#1253 / #1259, zero-debt): Locks Desktop TUN Fake-IP (198.18.0.0/15)
+ * exception strictly to trusted HTTPS update hosts with an active local TUN
+ * interface, and preserves Win32 device/extended path & case-folding hardening
+ * across local-models-storage, workspace-grants, and workspace-inspector.
+ */
+export function checkDesktopWorkspacePathAndTunFakeIpBoundary(
+  repoRoot = REPO_ROOT_DEFAULT,
+) {
+  const guardId = "desktop-workspace-path-and-tun-fakeip-boundary";
+  const rels = {
+    updateFetch: "apps/desktop/src/main/update-fetch.ts",
+    modelsStorage: "apps/desktop/src/main/local-models-storage.ts",
+    workspaceGrants: "apps/desktop/src/main/workspace-grants.ts",
+    workspaceInspector:
+      "apps/desktop/src/main/companion/workspace-inspector.ts",
+  };
+  const { missing, loaded } = loadRequiredFiles(repoRoot, guardId, rels);
+  if (missing.length > 0) {
+    return {
+      id: guardId,
+      ok: false,
+      measured: null,
+      violations: missing,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const violations = [];
+
+  const tunAddrFn = readTsMethodBody(
+    loaded.updateFetch,
+    "isTunFakeIpv4Address",
+  );
+  if (
+    !tunAddrFn ||
+    !tunAddrFn.includes("net.isIPv4(") ||
+    !tunAddrFn.includes("first === 198") ||
+    !tunAddrFn.includes("second === 18") ||
+    !tunAddrFn.includes("second === 19")
+  ) {
+    violations.push(
+      `[${guardId}] isTunFakeIpv4Address in ${rels.updateFetch} must restrict Fake-IP matching strictly to IPv4 198.18.0.0/15 (#1253).`,
+    );
+  }
+
+  const tunHostFn = readTsMethodBody(
+    loaded.updateFetch,
+    "isTrustedTunFakeIpUpdateHost",
+  );
+  if (
+    !tunHostFn ||
+    !tunHostFn.includes("net.isIP(") ||
+    !tunHostFn.includes("TRUSTED_TUN_FAKE_IP_UPDATE_HOSTS.has(")
+  ) {
+    violations.push(
+      `[${guardId}] isTrustedTunFakeIpUpdateHost in ${rels.updateFetch} must reject IP literals and allow only TRUSTED_TUN_FAKE_IP_UPDATE_HOSTS (#1253).`,
+    );
+  }
+
+  const tunUrlFn = readTsMethodBody(
+    loaded.updateFetch,
+    "isTrustedTunFakeIpUpdateUrl",
+  );
+  if (
+    !tunUrlFn ||
+    !tunUrlFn.includes('url.protocol !== "https:"') ||
+    !tunUrlFn.includes("url.username") ||
+    !tunUrlFn.includes("url.password") ||
+    !tunUrlFn.includes('"443"')
+  ) {
+    violations.push(
+      `[${guardId}] isTrustedTunFakeIpUpdateUrl in ${rels.updateFetch} must enforce https:, reject embedded credentials, and restrict ports to default/443 (#1253).`,
+    );
+  }
+
+  const tunIfFn = readTsMethodBody(
+    loaded.updateFetch,
+    "hasActiveTunFakeIpInterface",
+  );
+  if (
+    !tunIfFn ||
+    !tunIfFn.includes("isTunFakeIpInterfaceName(") ||
+    !tunIfFn.includes("info.internal") ||
+    !tunIfFn.includes("isTunFakeIpv4Address(info.address)")
+  ) {
+    violations.push(
+      `[${guardId}] hasActiveTunFakeIpInterface in ${rels.updateFetch} must require a non-internal named TUN interface holding a 198.18.0.0/15 IPv4 address (#1253).`,
+    );
+  }
+
+  const safeLookupFn = readTsMethodBody(
+    loaded.updateFetch,
+    "createSafeDirectLookup",
+  );
+  if (
+    !safeLookupFn ||
+    !safeLookupFn.includes("lookupOptions?.allowTrustedTunFakeIp === true") ||
+    !safeLookupFn.includes('lookupOptions.protocol === "https:"') ||
+    !safeLookupFn.includes("isTrustedTunFakeIpUpdateHost(hostname)") ||
+    !safeLookupFn.includes("isTunFakeIpv4Address(entry.address)") ||
+    !safeLookupFn.includes("hasActiveTunFakeIpInterface(")
+  ) {
+    violations.push(
+      `[${guardId}] createSafeDirectLookup in ${rels.updateFetch} must gate TUN Fake-IP allowances behind allowTrustedTunFakeIp, https:, trusted update host, 198.18.0.0/15, and an active local TUN interface (#1253).`,
+    );
+  }
+
+  const caseInsensitiveFn = readTsMethodBody(
+    loaded.modelsStorage,
+    "isCaseInsensitivePlatform",
+  );
+  if (
+    !caseInsensitiveFn ||
+    !caseInsensitiveFn.includes('"win32"') ||
+    !caseInsensitiveFn.includes('"darwin"')
+  ) {
+    violations.push(
+      `[${guardId}] isCaseInsensitivePlatform in ${rels.modelsStorage} must treat both win32 and darwin as case-insensitive (#1259).`,
+    );
+  }
+
+  const deviceNsFn = readTsMethodBody(
+    loaded.modelsStorage,
+    "isWindowsDeviceNamespacePath",
+  );
+  if (
+    !deviceNsFn ||
+    !deviceNsFn.includes("WINDOWS_DEVICE_NAMESPACE_PREFIX") ||
+    !deviceNsFn.includes("WINDOWS_NT_OBJECT_PREFIX") ||
+    !deviceNsFn.includes("WINDOWS_EXTENDED_ANY_PREFIX")
+  ) {
+    violations.push(
+      `[${guardId}] isWindowsDeviceNamespacePath in ${rels.modelsStorage} must reject Win32 device, NT object, and non-standard extended namespace paths (#1259).`,
+    );
+  }
+
+  const absPlatformFn = readTsMethodBody(
+    loaded.modelsStorage,
+    "isAbsolutePlatformPath",
+  );
+  if (
+    !absPlatformFn ||
+    !absPlatformFn.includes("isWindowsDeviceNamespacePath(")
+  ) {
+    violations.push(
+      `[${guardId}] isAbsolutePlatformPath in ${rels.modelsStorage} must reject Win32 device namespace paths (#1259).`,
+    );
+  }
+
+  const disallowedWinFn = readTsMethodBody(
+    loaded.workspaceGrants,
+    "isDisallowedWindowsWorkspaceRoot",
+  );
+  if (
+    !disallowedWinFn ||
+    !disallowedWinFn.includes("isWindowsDeviceNamespacePath(") ||
+    !disallowedWinFn.includes("stripWindowsExtendedPrefix(")
+  ) {
+    violations.push(
+      `[${guardId}] isDisallowedWindowsWorkspaceRoot in ${rels.workspaceGrants} must reject device namespace paths and normalize stripped extended prefixes (#1259).`,
+    );
+  }
+
+  const wsIdFn = readTsMethodBody(
+    loaded.workspaceInspector,
+    "workspaceIdForRealPath",
+  );
+  if (
+    !wsIdFn ||
+    !wsIdFn.includes("normalizeWorkspacePath(") ||
+    !wsIdFn.includes(".toLowerCase()")
+  ) {
+    violations.push(
+      `[${guardId}] workspaceIdForRealPath in ${rels.workspaceInspector} must normalize win32 extended/UNC paths via normalizeWorkspacePath() before case folding (#1259).`,
+    );
+  }
+
+  const autoRootFn = readTsMethodBody(
+    loaded.workspaceInspector,
+    "isDisallowedAutoWorkspaceRoot",
+  );
+  if (
+    !autoRootFn ||
+    !autoRootFn.includes("isDisallowedWindowsWorkspaceRoot(") ||
+    !autoRootFn.includes("isCaseInsensitivePlatform(")
+  ) {
+    violations.push(
+      `[${guardId}] isDisallowedAutoWorkspaceRoot in ${rels.workspaceInspector} must enforce isDisallowedWindowsWorkspaceRoot() and isCaseInsensitivePlatform() folding (#1259).`,
+    );
+  }
+
+  return {
+    id: guardId,
+    ok: violations.length === 0,
+    measured: { checkedFiles: Object.values(rels) },
+    violations,
+    ratchetDownCandidates: [],
+  };
+}
+
 export function runWave2SecurityRatchets(repoRoot = REPO_ROOT_DEFAULT) {
   const checks = [
     checkChromeExtensionCdpTakeoverBoundary(repoRoot),
     checkVoiceMeetingCoachIsolationBoundary(repoRoot),
     checkPrivacyAirlockStrictJsonBoundary(repoRoot),
     checkReadOnlyGitAndPrecheckConfinement(repoRoot),
+    checkDesktopWorkspacePathAndTunFakeIpBoundary(repoRoot),
   ];
   return {
     ok: checks.every((c) => c.ok),
