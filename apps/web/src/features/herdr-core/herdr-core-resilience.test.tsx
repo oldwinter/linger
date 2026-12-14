@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HerdrCoreClient } from "./api";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
+import { TerminalLightView } from "./terminal-light-view";
 import {
   buildHerdrAppAdoption,
   filterTerminals,
@@ -237,5 +238,45 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
     form.dispatchEvent(keyCode229Event);
 
     expect(onLaunch).not.toHaveBeenCalled();
+  });
+
+  it("renders inline error alert with retry when TerminalLightView transcript read fails (#1196)", async () => {
+    let attempts = 0;
+    const readTerminal = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Transcript RPC failed (HTTP 500)");
+      }
+      return {
+        address: "gpu-mini/term-error-3",
+        complete: true,
+        lines: ["recovered output"],
+        text: "recovered output",
+      };
+    });
+    const client = makeClient({ readTerminal });
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TerminalLightView
+          canWrite={false}
+          client={client}
+          onRefreshList={vi.fn()}
+          onToggleWrite={vi.fn()}
+          terminal={makeTerminal()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const errorBanner = await screen.findByTestId("herdr-transcript-error");
+    expect(errorBanner).toHaveAttribute("role", "alert");
+    expect(errorBanner.textContent).toContain(
+      "Transcript RPC failed (HTTP 500)",
+    );
+    expect(screen.queryByText("No terminal output yet.")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("recovered output")).toBeVisible();
+    expect(readTerminal).toHaveBeenCalledTimes(2);
   });
 });

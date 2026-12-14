@@ -11,6 +11,15 @@ export const localVaultsMessages = defineMessages("localVaults", {
   emptyTitle: "No local vaults mounted yet",
   emptyDescription:
     "Point LingerX directly at your Obsidian Vault or Markdown directory. Index files stay strictly in LingerX private cache with zero files written to your vault.",
+  loadFailedTitle: "Could not load local vaults",
+  loadFailedDescription:
+    "The request to read mounted vaults failed. Check your connection and try again.",
+  offlineTitle: "Local Computer is offline",
+  offlineDescription:
+    "Connect or wake your Local Computer to view and search mounted knowledge vaults.",
+  unsupportedTitle: "Local vaults are not supported on this Computer",
+  unsupportedDescription:
+    "Update LingerX on your Local Computer to mount and search Obsidian Vaults or Markdown folders.",
   obsidianBadge: "Obsidian Vault",
   markdownBadge: "Markdown Folder",
   readOnlyBadge: "Read-only",

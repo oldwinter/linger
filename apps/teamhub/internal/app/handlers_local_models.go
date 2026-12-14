@@ -234,7 +234,18 @@ func localModelsView(record agentruntimestate.LocalModelsRecord, viewerID string
 		view.Debug = &debugCopy
 	}
 	if snapshot.Pools != nil {
-		view.Pools = snapshot.Pools
+		pools := make([]httpapi.LocalModelPool, len(snapshot.Pools))
+		for i, pool := range snapshot.Pools {
+			if pool.Holders == nil {
+				pool.Holders = []httpapi.LocalModelPoolHolder{}
+			}
+			if pool.ExternalHolders != nil && *pool.ExternalHolders == nil {
+				empty := []httpapi.LocalModelPoolExternalHolder{}
+				pool.ExternalHolders = &empty
+			}
+			pools[i] = pool
+		}
+		view.Pools = pools
 	}
 	legacyAgentIndex := legacyLocalAgentTargetIndex(snapshot.Models)
 	for index, model := range snapshot.Models {
@@ -290,6 +301,9 @@ func decodePublicLocalModelHost(raw json.RawMessage, viewerIsOwner bool) (*httpa
 	var host httpapi.LocalModelHost
 	if err := json.Unmarshal(raw, &host); err != nil {
 		return nil, err
+	}
+	if host.Gpus == nil {
+		host.Gpus = []httpapi.LocalModelGpu{}
 	}
 	if !viewerIsOwner {
 		host.ModelsDir = nil

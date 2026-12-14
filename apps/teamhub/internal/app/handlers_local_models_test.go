@@ -1167,3 +1167,51 @@ func TestActOnLocalComputerModelUpgradeEngineFlow(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalModelsViewNormalizesNilSlicesToEmptyJSONArrays(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	record := agentruntimestate.LocalModelsRecord{
+		ComputerID:  "comp_1",
+		DisplayName: "Workstation",
+		Status:      "online",
+		LastSeenAt:  &now,
+		Host: json.RawMessage(`{
+			"os_label":"macOS",
+			"arch":"arm64",
+			"ram_total_bytes":25769803776,
+			"disk_free_bytes":107374182400,
+			"engine_label":"oMLX",
+			"gpus":null
+		}`),
+		Snapshot: json.RawMessage(`{
+			"available":true,
+			"observed_at":"2026-12-14T12:00:00Z",
+			"pools":[
+				{"id":"gpu:0","kind":"gpu","gpu_index":0,"total_bytes":100,"used_bytes":40,"holders":null,"external_holders":null}
+			],
+			"models":[]
+		}`),
+	}
+
+	view, err := localModelsView(record, "actor_owner", now)
+	if err != nil {
+		t.Fatalf("localModelsView returned error: %v", err)
+	}
+	if view.Computer.Host == nil || view.Computer.Host.Gpus == nil {
+		t.Fatalf("expected non-nil host.Gpus slice, got %+v", view.Computer.Host)
+	}
+	if len(view.Pools) != 1 || view.Pools[0].Holders == nil {
+		t.Fatalf("expected non-nil pools[0].Holders slice, got %+v", view.Pools)
+	}
+
+	encoded, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("json.Marshal(view): %v", err)
+	}
+	body := string(encoded)
+	for _, forbidden := range []string{`"gpus":null`, `"holders":null`, `"external_holders":null`} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("encoded view still contains %s: %s", forbidden, body)
+		}
+	}
+}

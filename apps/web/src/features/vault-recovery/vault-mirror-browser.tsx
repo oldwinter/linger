@@ -4,6 +4,7 @@ import {
   File01Icon,
   FolderOpenIcon,
   LockIcon,
+  RefreshIcon,
   Search01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
@@ -21,6 +22,7 @@ import type {
   VaultMirrorSettingsPatchRequest,
   VaultMirrorTreeEntry,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -403,6 +405,44 @@ export function VaultMirrorBrowser({
             <div className="space-y-3 p-4">
               <Skeleton className="h-5 w-1/2" />
               <Skeleton className="h-32 w-full" />
+            </div>
+          ) : fileQuery.isError ? (
+            <div className="p-4">
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-xs",
+                  "border-app-danger-border bg-app-status-danger-surface text-app-danger",
+                )}
+                data-testid="vault-mirror-file-error"
+                role="alert"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <Icon
+                    className="mt-0.5 shrink-0"
+                    icon={Alert02Icon}
+                    size={15}
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium">{t(m.mirrorFileLoadFailed)}</p>
+                    {fileQuery.error instanceof Error &&
+                    fileQuery.error.message ? (
+                      <p className="break-words opacity-90">
+                        {fileQuery.error.message}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+                <Button
+                  loading={fileQuery.isFetching}
+                  onClick={() => void fileQuery.refetch()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={RefreshIcon} size={13} />
+                  <span>{t(commonMessages.retry)}</span>
+                </Button>
+              </div>
             </div>
           ) : detail ? (
             <div className="flex min-w-0 flex-col">

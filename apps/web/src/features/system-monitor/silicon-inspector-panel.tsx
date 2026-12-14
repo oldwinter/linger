@@ -391,18 +391,28 @@ function VerboseHardwareDetails({
         ? t(m.coolingFanPct, { pct: Math.round(hardware.thermal.fan_pct) })
         : t(m.coolingPassive);
 
+  const cpuClusters = Array.isArray(hardware.cpu?.clusters)
+    ? hardware.cpu.clusters
+    : [];
+  const cpuLoadAvg = Array.isArray(hardware.cpu?.load_avg)
+    ? hardware.cpu.load_avg
+    : [];
+  const loadedModels = Array.isArray(inference?.loaded_models)
+    ? inference.loaded_models
+    : [];
+
   return (
     <>
-      {hardware.cpu.clusters.length > 0 ? (
+      {cpuClusters.length > 0 ? (
         <div className="rounded-xl border border-border bg-background/60 p-3">
           <div className="mb-2 flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-foreground">
               {t(m.cpuClustersTitle)}
             </span>
-            {hardware.cpu.load_avg && hardware.cpu.load_avg.length === 3 ? (
+            {cpuLoadAvg.length === 3 ? (
               <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                 {t(m.cpuLoadAvg, {
-                  values: hardware.cpu.load_avg
+                  values: cpuLoadAvg
                     .map((value) => value.toFixed(2))
                     .join(" · "),
                 })}
@@ -410,7 +420,7 @@ function VerboseHardwareDetails({
             ) : null}
           </div>
           <div className="space-y-1.5">
-            {hardware.cpu.clusters.map((cluster) => (
+            {cpuClusters.map((cluster) => (
               <div
                 className="grid grid-cols-[1fr_4.5rem_3rem] items-center gap-2 text-[11px] tabular-nums"
                 key={cluster.id}
@@ -506,9 +516,9 @@ function VerboseHardwareDetails({
         <div className="mb-2 text-xs font-medium text-foreground">
           {t(m.loadedModelsTitle)}
         </div>
-        {inference.loaded_models.length > 0 ? (
+        {loadedModels.length > 0 ? (
           <div className="space-y-2.5">
-            {inference.loaded_models.map((model) => (
+            {loadedModels.map((model) => (
               <LoadedModelRuntimeCard
                 key={model.id}
                 language={language}

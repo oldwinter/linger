@@ -1,5 +1,6 @@
 import {
   Add01Icon,
+  Alert02Icon,
   BookOpen01Icon,
   CheckmarkCircle02Icon,
   Delete02Icon,
@@ -15,6 +16,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -91,7 +93,14 @@ export function LocalVaultsPanel({
       }),
   });
 
-  const vaults = vaultsQuery.data?.items ?? [];
+  const vaults = Array.isArray(vaultsQuery.data?.items)
+    ? vaultsQuery.data.items
+    : [];
+  const isVaultsReady =
+    !vaultsQuery.isPending &&
+    !vaultsQuery.isError &&
+    vaultsQuery.data?.online !== false &&
+    vaultsQuery.data?.supported !== false;
 
   const refreshVaults = async () => {
     await queryClient.invalidateQueries({
@@ -212,7 +221,110 @@ export function LocalVaultsPanel({
         </div>
       ) : null}
 
-      {vaults.length === 0 ? (
+      {vaultsQuery.isPending ? (
+        <div
+          aria-busy="true"
+          aria-label={t(commonMessages.loading)}
+          className="space-y-2.5 rounded-xl border border-border bg-card p-4"
+          data-local-vaults-loading="true"
+          role="status"
+        >
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="h-14 w-full" />
+        </div>
+      ) : vaultsQuery.isError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-card px-4 py-4 text-xs text-destructive"
+          data-local-vaults-error="true"
+          role="alert"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={16} />
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-medium">{t(m.loadFailedTitle)}</p>
+              <p className="break-words text-xs text-muted-foreground">
+                {vaultsQuery.error instanceof Error && vaultsQuery.error.message
+                  ? vaultsQuery.error.message
+                  : t(m.loadFailedDescription)}
+              </p>
+            </div>
+          </div>
+          <Button
+            loading={vaultsQuery.isFetching}
+            onClick={() => void vaultsQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            <span>{t(commonMessages.retry)}</span>
+          </Button>
+        </div>
+      ) : vaultsQuery.data?.online === false ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-4 text-xs"
+          data-local-vaults-offline="true"
+          role="status"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon
+              className="mt-0.5 shrink-0 text-muted-foreground"
+              icon={Alert02Icon}
+              size={16}
+            />
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-medium text-foreground">
+                {t(m.offlineTitle)}
+              </p>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t(m.offlineDescription)}
+              </p>
+            </div>
+          </div>
+          <Button
+            loading={vaultsQuery.isFetching}
+            onClick={() => void vaultsQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            <span>{t(commonMessages.retry)}</span>
+          </Button>
+        </div>
+      ) : vaultsQuery.data?.supported === false ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-4 text-xs"
+          data-local-vaults-unsupported="true"
+          role="status"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon
+              className="mt-0.5 shrink-0 text-muted-foreground"
+              icon={Alert02Icon}
+              size={16}
+            />
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-medium text-foreground">
+                {t(m.unsupportedTitle)}
+              </p>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t(m.unsupportedDescription)}
+              </p>
+            </div>
+          </div>
+          <Button
+            loading={vaultsQuery.isFetching}
+            onClick={() => void vaultsQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            <span>{t(commonMessages.retry)}</span>
+          </Button>
+        </div>
+      ) : vaults.length === 0 ? (
         <div
           className="rounded-xl border border-dashed border-border bg-card px-5 py-7 text-center"
           data-local-vaults-empty="true"
@@ -512,7 +624,7 @@ export function LocalVaultsPanel({
         </div>
       )}
 
-      {showSearchBox && vaults.length > 0 ? (
+      {showSearchBox && isVaultsReady && vaults.length > 0 ? (
         <LocalVaultSearchBox
           compact={compact}
           computerId={computerId}
