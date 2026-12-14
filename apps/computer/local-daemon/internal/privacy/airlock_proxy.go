@@ -333,9 +333,9 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		)
 	}
 
-	var doc map[string]any
-	if err := json.Unmarshal(rawBody, &doc); err != nil || doc == nil {
-		// Fail closed on malformed or non-object JSON while Airlock is active.
+	doc, strictMeta, err := decodeStrictJSONObject(rawBody)
+	if err != nil || doc == nil {
+		// Fail closed on malformed, trailing, or non-object JSON while Airlock is active.
 		return reject(
 			http.StatusBadRequest,
 			"PRIVACY_AIRLOCK_INVALID_JSON",
@@ -344,8 +344,11 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		)
 	}
 
-	// Collect all prompt text slots and inspect each one.
+	// Collect all prompt text slots plus shadowed duplicate-key strings and inspect each one.
 	slots := collectPromptSlots(doc, proto)
+	if len(strictMeta.shadowedStrings) > 0 {
+		appendReadOnlyInspectionSlots(strictMeta.shadowedStrings, &slots)
+	}
 	allFindings := make([]Finding, 0)
 	slotFindings := make([][]Finding, len(slots))
 	classifierUsed := false
@@ -390,7 +393,6 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		endpoint:           endpoint,
 		targetHost:         targetHost,
 		domainClass:        domainClass,
-		rewrittenBody:      rawBody,
 		action:             resolved.Action,
 		decision:           decision,
 		resolved:           resolved,
@@ -424,13 +426,15 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			}
 		}
 		out.maskedCount = totalMasked
-		encoded, err := json.Marshal(doc)
+	}
+	if out.action != ActionBlock {
+		// Always re-serialize canonical JSON from the inspected document tree so
+		// uninspected raw bytes (such as shadowed duplicate keys) can never reach upstream.
+		encoded, err := encodeCanonicalJSON(doc)
 		if err != nil {
 			return nil, nil, err
 		}
 		out.rewrittenBody = encoded
-	}
-	if out.action != ActionBlock {
 		out.bytesSent = int64(len(out.rewrittenBody))
 	}
 	return out, nil, nil
@@ -1049,38 +1053,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 		}
 	}
 	addJSONEncodedStringKey := func(m map[string]any, key string) {
-		raw, ok := m[key].(string)
-		if !ok || raw == "" {
-			return
-		}
-		dec := json.NewDecoder(strings.NewReader(raw))
-		dec.UseNumber()
-		var parsed any
-		if err := dec.Decode(&parsed); err != nil {
-			addMapKey(m, key)
-			return
-		}
-		var subSlots []textSlot
-		collectAllStrings(parsed, &subSlots)
-		if len(subSlots) == 0 {
-			addMapKey(m, key)
-			return
-		}
-		for _, sub := range subSlots {
-			s := sub
-			slots = append(slots, textSlot{
-				get: s.get,
-				set: func(v string) {
-					s.set(v)
-					var buf bytes.Buffer
-					enc := json.NewEncoder(&buf)
-					enc.SetEscapeHTML(false)
-					if err := enc.Encode(parsed); err == nil {
-						m[key] = string(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
-					}
-				},
-			})
-		}
+		registerJSONEncodedStringKey(m, key, &slots)
 	}
 
 	var walkContent func(parent map[string]any, key string)
@@ -1096,7 +1069,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 		addMapKey(m, "input_text")
 		addMapKey(m, "output_text")
 		addMapKey(m, "summary_text")
-		addMapKey(m, "partial_json")
+		addJSONEncodedStringKey(m, "partial_json")
 		addMapKey(m, "transcript")
 		addJSONEncodedStringKey(m, "arguments")
 
@@ -1127,19 +1100,23 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			addMapKey(audio, "transcript")
 		}
 		if inputVal, hasInput := m["input"]; hasInput {
-			if inputObj, ok := inputVal.(map[string]any); ok {
-				collectAllStrings(inputObj, &slots)
-			} else {
+			switch inputVal.(type) {
+			case map[string]any:
+				collectPromptAllStrings(inputVal, 0, &slots, nil)
+			case string:
+				addJSONEncodedStringKey(m, "input")
+			default:
 				walkContent(m, "input")
 			}
 		}
 		if metaVal, hasMeta := m["metadata"]; hasMeta {
 			if _, ok := metaVal.(string); ok {
-				addMapKey(m, "metadata")
+				addJSONEncodedStringKey(m, "metadata")
 			} else {
-				collectAllStrings(metaVal, &slots)
+				collectPromptAllStrings(metaVal, 0, &slots, nil)
 			}
 		}
+		collectExtraContentObjectSlots(m, &slots)
 	}
 
 	walkContentSlice = func(items []any) {
@@ -1170,16 +1147,20 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 		}
 	}
 
+	handledTopLevel := map[string]struct{}{
+		"metadata": {},
+	}
 	if metaVal, hasMeta := doc["metadata"]; hasMeta {
 		if _, ok := metaVal.(string); ok {
-			addMapKey(doc, "metadata")
+			addJSONEncodedStringKey(doc, "metadata")
 		} else {
-			collectAllStrings(metaVal, &slots)
+			collectPromptAllStrings(metaVal, 0, &slots, nil)
 		}
 	}
 
 	switch proto {
 	case ProtocolOpenAIChat:
+		handledTopLevel["messages"] = struct{}{}
 		if msgs, ok := doc["messages"].([]any); ok {
 			for _, msgAny := range msgs {
 				if msg, ok := msgAny.(map[string]any); ok {
@@ -1188,9 +1169,13 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			}
 		}
 	case ProtocolOpenAIResponses:
+		handledTopLevel["instructions"] = struct{}{}
+		handledTopLevel["input"] = struct{}{}
 		walkContent(doc, "instructions")
 		walkContent(doc, "input")
 	case ProtocolAnthropicMessages:
+		handledTopLevel["system"] = struct{}{}
+		handledTopLevel["messages"] = struct{}{}
 		walkContent(doc, "system")
 		if msgs, ok := doc["messages"].([]any); ok {
 			for _, msgAny := range msgs {
@@ -1200,6 +1185,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			}
 		}
 	}
+	collectExtraTopLevelSlots(doc, handledTopLevel, &slots)
 	return slots
 }
 
