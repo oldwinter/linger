@@ -109,7 +109,7 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 	if err != nil {
 		return normalizedWatchPRUpsert{}, err
 	}
-	reasoningEffortOverride, err := normalizeReasoningEffortOverride(input.ReasoningEffortOverride)
+	effortOverride, err := normalizeReasoningEffortOverride(input.ReasoningEffortOverride)
 	if err != nil {
 		return normalizedWatchPRUpsert{}, err
 	}
@@ -170,7 +170,7 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 		instruction:             instruction,
 		mentionID:               mention,
 		modelOverride:           modelOverride,
-		reasoningEffortOverride: reasoningEffortOverride,
+		reasoningEffortOverride: effortOverride,
 		workItemID:              workItemPtr,
 		cadence:                 cadence,
 		state:                   state,
@@ -217,7 +217,7 @@ func (s *Service) upsertWatchPRTx(
 	if err := lockMention(ctx, queries, authority.RoomID, normalized.mentionID); err != nil {
 		return Result{}, err
 	}
-	if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, normalized.workItemID); err != nil {
+	if err := validateWorkItemForAuthorityTx(ctx, queries, authority, normalized.workItemID); err != nil {
 		return Result{}, err
 	}
 	next, err := upcomingRun(normalized.cadence, true, s.currentTime())

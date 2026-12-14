@@ -246,3 +246,54 @@ func truncateRunes(value string, maxRunes int) string {
 	}
 	return string([]rune(value)[:maxRunes])
 }
+
+func upsertParamsFromConfig(
+	current store.AgentLookAroundConfig,
+	agentActorID, tenantID string,
+	nextRun, lastRunAt pgtype.Timestamptz,
+	lastStatus, lastError, updatedByActorID string,
+) store.UpsertAgentLookAroundConfigParams {
+	return store.UpsertAgentLookAroundConfigParams{
+		AgentActorID:             agentActorID,
+		TenantID:                 tenantID,
+		Enabled:                  current.Enabled,
+		CadencePreset:            current.CadencePreset,
+		IntervalHours:            current.IntervalHours,
+		WeekdaysOnly:             current.WeekdaysOnly,
+		ActiveHoursStart:         current.ActiveHoursStart,
+		ActiveHoursEnd:           current.ActiveHoursEnd,
+		Timezone:                 current.Timezone,
+		MaxDurationSec:           current.MaxDurationSec,
+		MaxActiveSuggestions:     current.MaxActiveSuggestions,
+		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
+		ConsecutiveFailures:      current.ConsecutiveFailures,
+		AutoDisabledAt:           current.AutoDisabledAt,
+		AutoDisabledReason:       current.AutoDisabledReason,
+		ScopeReposJson:           current.ScopeReposJson,
+		ScopeChannelsJson:        current.ScopeChannelsJson,
+		NextRunAt:                nextRun,
+		LastRunAt:                lastRunAt,
+		LastStatus:               lastStatus,
+		LastError:                lastError,
+		LastFingerprint:          current.LastFingerprint,
+		FocusPrompt:              current.FocusPrompt,
+		UpdatedByActorID:         optionalText(updatedByActorID),
+	}
+}
+
+func resolveFocusPromptPatch(current pgtype.Text, focusPrompt *string, clearFocus *bool) (pgtype.Text, error) {
+	if clearFocus != nil && *clearFocus {
+		return pgtype.Text{}, nil
+	}
+	if focusPrompt == nil {
+		return current, nil
+	}
+	validated, err := ValidateFocusPrompt(*focusPrompt)
+	if err != nil {
+		return pgtype.Text{}, err
+	}
+	if validated == "" {
+		return pgtype.Text{}, nil
+	}
+	return pgtype.Text{String: validated, Valid: true}, nil
+}

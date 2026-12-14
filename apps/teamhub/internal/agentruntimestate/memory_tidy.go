@@ -115,13 +115,14 @@ func (s *Service) ResolveMemoryTidyTarget(
 	if crossAgent && (reg.AgentType != "general" || reg.CreatedByActorID != callerSponsorActorID) {
 		return MemoryTidyTarget{}, ErrMemoryForbidden
 	}
-	if !reg.AgentManagementID.Valid || strings.TrimSpace(reg.AgentManagementID.String) == "" {
+	managementID := strings.TrimSpace(reg.AgentManagementID.String)
+	if !reg.AgentManagementID.Valid || managementID == "" {
 		return MemoryTidyTarget{}, ErrMemoryTidyUnavailable
 	}
 	return MemoryTidyTarget{
 		TenantID:          tenantID,
 		AgentActorID:      reg.ActorID,
-		AgentManagementID: strings.TrimSpace(reg.AgentManagementID.String),
+		AgentManagementID: managementID,
 	}, nil
 }
 

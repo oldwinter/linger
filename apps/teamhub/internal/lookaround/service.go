@@ -460,32 +460,16 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 	if runner != nil {
 		initialStatus = "running"
 	}
-	saved, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
-		AgentActorID:             auth.ActorID,
-		TenantID:                 tenantID,
-		Enabled:                  current.Enabled,
-		CadencePreset:            current.CadencePreset,
-		IntervalHours:            current.IntervalHours,
-		WeekdaysOnly:             current.WeekdaysOnly,
-		ActiveHoursStart:         current.ActiveHoursStart,
-		ActiveHoursEnd:           current.ActiveHoursEnd,
-		Timezone:                 current.Timezone,
-		MaxDurationSec:           current.MaxDurationSec,
-		MaxActiveSuggestions:     current.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
-		ConsecutiveFailures:      current.ConsecutiveFailures,
-		AutoDisabledAt:           current.AutoDisabledAt,
-		AutoDisabledReason:       current.AutoDisabledReason,
-		ScopeReposJson:           current.ScopeReposJson,
-		ScopeChannelsJson:        current.ScopeChannelsJson,
-		NextRunAt:                nextRun,
-		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
-		LastStatus:               initialStatus,
-		LastError:                "",
-		LastFingerprint:          current.LastFingerprint,
-		FocusPrompt:              current.FocusPrompt,
-		UpdatedByActorID:         pgtype.Text{String: auth.CallerActorID, Valid: true},
-	})
+	saved, err := queries.UpsertAgentLookAroundConfig(ctx, upsertParamsFromConfig(
+		current,
+		auth.ActorID,
+		tenantID,
+		nextRun,
+		pgtype.Timestamptz{Time: now, Valid: true},
+		initialStatus,
+		"",
+		auth.CallerActorID,
+	))
 	if err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
@@ -913,32 +897,16 @@ func (s *Service) TriggerRunForAgent(
 	if runner != nil {
 		initialStatus = "running"
 	}
-	saved, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
-		AgentActorID:             agentActorID,
-		TenantID:                 auth.TenantID,
-		Enabled:                  current.Enabled,
-		CadencePreset:            current.CadencePreset,
-		IntervalHours:            current.IntervalHours,
-		WeekdaysOnly:             current.WeekdaysOnly,
-		ActiveHoursStart:         current.ActiveHoursStart,
-		ActiveHoursEnd:           current.ActiveHoursEnd,
-		Timezone:                 current.Timezone,
-		MaxDurationSec:           current.MaxDurationSec,
-		MaxActiveSuggestions:     current.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
-		ConsecutiveFailures:      current.ConsecutiveFailures,
-		AutoDisabledAt:           current.AutoDisabledAt,
-		AutoDisabledReason:       current.AutoDisabledReason,
-		ScopeReposJson:           current.ScopeReposJson,
-		ScopeChannelsJson:        current.ScopeChannelsJson,
-		NextRunAt:                nextRun,
-		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
-		LastStatus:               initialStatus,
-		LastError:                "",
-		LastFingerprint:          current.LastFingerprint,
-		FocusPrompt:              current.FocusPrompt,
-		UpdatedByActorID:         pgtype.Text{String: auth.AgentActorID, Valid: true},
-	})
+	saved, err := queries.UpsertAgentLookAroundConfig(ctx, upsertParamsFromConfig(
+		current,
+		agentActorID,
+		auth.TenantID,
+		nextRun,
+		pgtype.Timestamptz{Time: now, Valid: true},
+		initialStatus,
+		"",
+		auth.AgentActorID,
+	))
 	if err != nil {
 		return api.AgentLookAroundRunResponse{}, err
 	}
@@ -2461,7 +2429,6 @@ func (s *Service) applyConfigUpdateTx(
 	prevChannels := decodeStringSlice(current.ScopeChannelsJson)
 	repos := prevRepos
 	channels := prevChannels
-	focusPrompt := current.FocusPrompt
 
 	if req.CadencePreset != nil {
 		preset := string(*req.CadencePreset)
@@ -2544,18 +2511,9 @@ func (s *Service) applyConfigUpdateTx(
 		}
 		channels = validatedChannels
 	}
-	if req.ClearFocusPrompt != nil && *req.ClearFocusPrompt {
-		focusPrompt = pgtype.Text{}
-	} else if req.FocusPrompt != nil {
-		validatedFocus, focusErr := ValidateFocusPrompt(*req.FocusPrompt)
-		if focusErr != nil {
-			return store.AgentLookAroundConfig{}, focusErr
-		}
-		if validatedFocus == "" {
-			focusPrompt = pgtype.Text{}
-		} else {
-			focusPrompt = pgtype.Text{String: validatedFocus, Valid: true}
-		}
+	focusPrompt, focusErr := resolveFocusPromptPatch(current.FocusPrompt, req.FocusPrompt, req.ClearFocusPrompt)
+	if focusErr != nil {
+		return store.AgentLookAroundConfig{}, focusErr
 	}
 	if !slices.Equal(prevRepos, repos) || !slices.Equal(prevChannels, channels) || focusPrompt != current.FocusPrompt {
 		lastFingerprint = ""

@@ -471,6 +471,16 @@ func loadReminderCreator(ctx context.Context, queries *store.Queries, record sto
 	return queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
 }
 
+func recordManualFireOutcomeTx(ctx context.Context, queries *store.Queries, reminderID string, firedAt time.Time, detail string) error {
+	params := store.RecordRoomReminderFireOutcomeParams{
+		ID:             reminderID,
+		LastFireStatus: "fired",
+		LastFireAt:     requiredTimestamptz(firedAt),
+		LastFireDetail: detail,
+	}
+	return queries.RecordRoomReminderFireOutcome(ctx, params)
+}
+
 type deliveryResult struct {
 	RoomSeq        int64
 	MessageID      string

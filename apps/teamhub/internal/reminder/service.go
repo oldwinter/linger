@@ -733,9 +733,7 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if delivery.FallbackNote != "" {
 		fireDetail = formatFireDetail(fireDetail + "; " + delivery.FallbackNote)
 	}
-	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-		ID: record.ID, LastFireStatus: "fired", LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
-	}); err != nil {
+	if err := recordManualFireOutcomeTx(ctx, queries, record.ID, now, fireDetail); err != nil {
 		return Result{}, err
 	}
 	runStatus := RunStatusRunning
@@ -903,6 +901,18 @@ func authorizeInternalQuotaResetMutation(current store.RoomReminder, callerIsAge
 		return ErrSystemManaged
 	}
 	return nil
+}
+
+func checkMutableRoutineForAuthorityTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	record store.RoomReminder,
+) error {
+	if authority.Archived {
+		return ErrRoomArchived
+	}
+	return guardInternalQuotaResetMutationTx(ctx, queries, authority, record)
 }
 
 // guardInternalQuotaResetMutationTx rejects Agent mutations (update, pause,

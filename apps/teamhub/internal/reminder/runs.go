@@ -14,12 +14,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 )
 
 const (
@@ -39,6 +37,15 @@ type routineRunInsert struct {
 	TriggerPayloadSummary string
 	RunSessionID          string
 	MessageID             string
+}
+
+func validateWorkItemForAuthorityTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	workItemID *string,
+) error {
+	return validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, workItemID)
 }
 
 func validateReminderWorkItemTx(
@@ -172,22 +179,7 @@ func (s *Service) ListRunsForTargetAgent(
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 
-	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
-		if errors.Is(err, agentcredential.ErrInvalid) {
-			return RoutineRunPage{}, ErrNotFound
-		}
-		return RoutineRunPage{}, err
-	}
-	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
-	if err != nil {
-		return RoutineRunPage{}, err
-	}
-	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
-		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
-		return RoutineRunPage{}, ErrNotFound
-	}
+	direct, err := resolveCrossAgentTargetDirectRoomReadTx(ctx, tx, queries, auth, targetAgentActorID)
 	if err != nil {
 		return RoutineRunPage{}, err
 	}
@@ -325,7 +317,7 @@ func (s *Service) CancelRunForTargetAgent(
 	targetAgentActorID, routineID, runID, key string,
 	requestHash []byte,
 ) (CancelRunResult, error) {
-	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
+	resolvedTargetID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
 		return CancelRunResult{}, err
 	}
@@ -334,7 +326,7 @@ func (s *Service) CancelRunForTargetAgent(
 	if routineID == "" || runID == "" {
 		return CancelRunResult{}, ErrInvalid
 	}
-	preCancelOutcome, err := s.preCancelLiveRunForTargetAgent(ctx, auth, targetAgentActorID, routineID, runID)
+	preCancelOutcome, err := s.preCancelLiveRunForTargetAgent(ctx, auth, resolvedTargetID, routineID, runID)
 	if err != nil {
 		return CancelRunResult{}, err
 	}
@@ -346,52 +338,13 @@ func (s *Service) CancelRunForTargetAgent(
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 
-	if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, targetAgentActorID); err != nil {
-		return CancelRunResult{}, err
-	}
-	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
-		if errors.Is(err, agentcredential.ErrInvalid) {
-			return CancelRunResult{}, ErrNotFound
-		}
-		return CancelRunResult{}, err
-	}
-	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
-		return CancelRunResult{}, err
-	}
-
-	replayKey := idempotency.AgentKey(auth.AgentActorID, "cancelRoutineRun:target:"+targetAgentActorID+":"+routineID+":"+runID, key)
-	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
-		return CancelRunResult{}, err
-	}
-	stored, replayed, err := idempotency.Lookup(ctx, tx, replayKey, requestHash)
-	if errors.Is(err, idempotency.ErrConflict) {
-		return CancelRunResult{}, ErrIdempotencyConflict
-	}
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	replayKey := idempotency.AgentKey(auth.AgentActorID, "cancelRoutineRun:target:"+resolvedTargetID+":"+routineID+":"+runID, key)
+	direct, stored, replayed, err := prepareCrossAgentTargetDirectRoomWriteTx(ctx, tx, queries, auth, resolvedTargetID, replayKey, requestHash)
 	if err != nil {
 		return CancelRunResult{}, err
 	}
 	if replayed {
 		return cancelRunReplayOf(stored, tx.Commit(ctx))
-	}
-
-	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
-		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
-		return CancelRunResult{}, ErrNotFound
-	}
-	if err != nil {
-		return CancelRunResult{}, err
-	}
-	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+direct.ID); err != nil {
-		return CancelRunResult{}, err
-	}
-	if _, err := queries.LockActiveRoomForMutation(ctx, direct.ID); err != nil {
-		return CancelRunResult{}, notFound(err)
 	}
 	current, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{
 		ID: routineID, TenantID: auth.TenantID, RoomID: direct.ID,
@@ -469,18 +422,12 @@ func (s *Service) preCancelLiveRunForTargetAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
-	resolved, resolveErr := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
-	if resolveErr != nil {
-		return "", nil
-	}
-	direct, directErr := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
-		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
-	})
-	if directErr != nil || direct.DeletionStartedAt.Valid {
+	directRoomID, ok := resolveCrossAgentTargetDirectRoomIDBestEffort(ctx, queries, auth, targetAgentActorID)
+	if !ok {
 		return "", nil
 	}
 	_ = tx.Rollback(ctx)
-	return s.invokeLiveRunCancelerIfRunning(ctx, store.New(s.pool), canceler, auth.TenantID, direct.ID, routineID, runID)
+	return s.invokeLiveRunCancelerIfRunning(ctx, store.New(s.pool), canceler, auth.TenantID, directRoomID, routineID, runID)
 }
 
 func (s *Service) invokeLiveRunCancelerIfRunning(
@@ -533,10 +480,7 @@ func (s *Service) applyCancelRunTx(
 	runID string,
 	preCancelOutcome string,
 ) (CancelRunResult, bool, error) {
-	if authority.Archived {
-		return CancelRunResult{}, false, ErrRoomArchived
-	}
-	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
+	if err := checkMutableRoutineForAuthorityTx(ctx, queries, authority, current); err != nil {
 		return CancelRunResult{}, false, err
 	}
 	run, err := queries.LockRoutineRunForUpdate(ctx, store.LockRoutineRunForUpdateParams{
