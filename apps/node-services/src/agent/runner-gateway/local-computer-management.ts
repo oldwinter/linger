@@ -602,9 +602,24 @@ export class LocalComputerOfflineError extends LocalComputerPlacementError {
 
 /** A new-runtime admission diagnostic, not proof that an active Turn stopped. */
 export class LocalRuntimeAdmissionUnavailableError extends LocalComputerOfflineError {
-  constructor() {
-    super("Local Computer runtime is unavailable");
+  readonly diagnosticStatus?: string;
+  readonly diagnosticCode?: string;
+
+  constructor(
+    message = "Local Computer runtime is unavailable",
+    details?: {
+      readonly diagnosticStatus?: string;
+      readonly diagnosticCode?: string;
+    },
+  ) {
+    super(message);
     this.name = "LocalRuntimeAdmissionUnavailableError";
+    if (details?.diagnosticStatus) {
+      this.diagnosticStatus = details.diagnosticStatus;
+    }
+    if (details?.diagnosticCode) {
+      this.diagnosticCode = details.diagnosticCode;
+    }
   }
 }
 
@@ -629,11 +644,10 @@ export class LocalComputerModelError extends LocalComputerPlacementError {
   ) {
     super(message);
     this.name = "LocalComputerModelError";
-    const detail = formatRuntimeFailureDetail(message);
     this.failure = {
       code: "model_not_offered",
       runtime_type: runtimeType,
-      ...(detail ? { detail } : {}),
+      detail: "stage=operation_preparation; code=model_not_offered",
     };
   }
 }

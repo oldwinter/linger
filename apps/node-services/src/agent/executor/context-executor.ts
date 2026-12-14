@@ -70,6 +70,7 @@ import {
   type RuntimeExecutionFailure,
   type RuntimeSession,
 } from "./provider.js";
+import { RuntimeRecoveryCoordinator } from "./runtime-recovery-coordinator.js";
 import {
   RunLoop,
   type CompactSessionOptions,
@@ -218,10 +219,42 @@ export class ContextExecutor<TRuntimeSettings> {
   #execution: RunLoop | null = null;
   #activationPromise: Promise<void> | null = null;
   #activationCleanupFailure: ContextRuntimeCleanupError | null = null;
+  #deactivationCleanupFailure: ContextRuntimeCleanupError | null = null;
   #activationAbortController: AbortController | null = null;
   #activationAborted = false;
   #deactivationPromise: Promise<boolean> | null = null;
-  #runtimeRecoveryPromise: Promise<void> | null = null;
+  readonly #runtimeRecovery = new RuntimeRecoveryCoordinator({
+    isActiveTarget: (runtime) =>
+      this.#activatedRuntime === runtime &&
+      !this.#stopped &&
+      this.#desiredRuntimeState === "active",
+    canContinue: () => this.#desiredRuntimeState === "active" && !this.#stopped,
+    isActivationCancelled: (error) => error instanceof ActivationCancelledError,
+    deactivate: async (runtime) => {
+      if (this.#activatedRuntime === runtime) {
+        this.#lastRecoveryExecution = this.#execution;
+        await this.#deactivate({ cancelActive: false, requireIdle: false });
+      }
+    },
+    resolveActivationMode: async () =>
+      (await this.#requireState().getRuntimeSession()) === null
+        ? "start"
+        : "resume",
+    beginActivation: (mode, options) => this.#beginActivation(mode, options),
+    failQueuedRun: async (error) => {
+      const preparationExecution = this.#lastRecoveryExecution;
+      this.#lastRecoveryExecution = null;
+      if (preparationExecution) {
+        await preparationExecution.failNextRunPreparation(
+          error,
+          this.#lifecycleController.signal,
+        );
+      }
+    },
+    log: (level, event, fields) => this.#log(level, event, fields),
+    onActivityChanged: () => this.#notifyActivityChanged(),
+  });
+  #lastRecoveryExecution: RunLoop | null = null;
   #desiredRuntimeState: "active" | "suspended" | "stopped" = "suspended";
   #providerReady = false;
   #activationFinishedAtMs: number | undefined;
@@ -710,6 +743,8 @@ export class ContextExecutor<TRuntimeSettings> {
 
   requestActive(reason: string, persistTarget = true): Promise<void> {
     const requestedAt = performance.now();
+    const observedTerminalFailureSeq =
+      this.#runtimeRecovery.terminalFailureSequence;
     if (
       reason === "trusted_turn" ||
       reason === "start" ||
@@ -731,7 +766,11 @@ export class ContextExecutor<TRuntimeSettings> {
       if (persistTarget) {
         await this.#host.persistTargetResidency(this.ref, "active");
       }
-      if (this.#status === "active" && this.isRuntimeReady()) {
+      if (
+        this.#status === "active" &&
+        this.isRuntimeReady() &&
+        !this.#runtimeRecovery.isBusy()
+      ) {
         this.#automaticActivationFailure = null;
         this.scheduleIdleTimer();
         return;
@@ -758,8 +797,9 @@ export class ContextExecutor<TRuntimeSettings> {
         ),
       });
       try {
-        await this.start({
+        await this.#startRuntime({
           wakeLocalModel: FOREGROUND_WAKE_ACTIVATION_REASONS.has(reason),
+          observedTerminalFailureSeq,
         });
         this.#status = "active";
         this.#idleSuspendFailure = null;
@@ -1297,39 +1337,51 @@ export class ContextExecutor<TRuntimeSettings> {
   // Runtime
 
   /** Activates the Runtime, or resumes its persisted session. */
-  async start(options?: { readonly wakeLocalModel?: boolean }): Promise<void> {
+  start(options?: { readonly wakeLocalModel?: boolean }): Promise<void> {
+    return this.#startRuntime({
+      ...options,
+      observedTerminalFailureSeq: this.#runtimeRecovery.terminalFailureSequence,
+    });
+  }
+
+  #unreleasedRuntimeError(): ContextRuntimeCleanupError | null {
+    return (
+      this.#activationCleanupFailure ??
+      this.#deactivationCleanupFailure ??
+      (this.#activatedRuntime !== null
+        ? new ContextRuntimeCleanupError([
+            new Error("Previous Context Runtime cleanup did not complete"),
+          ])
+        : null)
+    );
+  }
+
+  #startRuntime(options: {
+    readonly wakeLocalModel?: boolean;
+    readonly observedTerminalFailureSeq: number;
+  }): Promise<void> {
     this.#assertNotStopped();
     this.#requireState();
     this.#desiredRuntimeState = "active";
-    for (;;) {
-      if (this.#runtimeRecoveryPromise) {
-        await this.#runtimeRecoveryPromise;
-      }
-      if (this.#providerReady) return;
-      if (this.#deactivationPromise) await this.#deactivationPromise;
-      if (this.#activationPromise) {
-        await this.#activationPromise;
-        if (this.#providerReady) return;
-        continue;
-      }
-      await this.#discardStaleRuntimeSession();
-      if (this.#stopped || this.#activationAborted)
-        throw new ActivationCancelledError();
-      const mode =
-        (await this.#requireState().getRuntimeSession()) === null
-          ? "start"
-          : "resume";
-      if (this.#stopped || this.#activationAborted)
-        throw new ActivationCancelledError();
-      await this.#beginActivation(mode, options);
-      return;
-    }
+    return this.#runtimeRecovery.coordinateStart({
+      observedTerminalFailureSeq: options.observedTerminalFailureSeq,
+      isStopped: () => this.#stopped || this.#activationAborted,
+      createCancelledError: () => new ActivationCancelledError(),
+      hasActivatedRuntime: () => this.#activatedRuntime !== null,
+      isProviderReady: () => this.#providerReady,
+      getDeactivationPromise: () => this.#deactivationPromise,
+      getActivationPromise: () => this.#activationPromise,
+      getUnreleasedRuntimeError: () => this.#unreleasedRuntimeError(),
+      discardStaleRuntimeSession: () => this.#discardStaleRuntimeSession(),
+      beginActivation: (mode) => this.#beginActivation(mode, options),
+    });
   }
 
   async suspend(): Promise<void> {
     this.#assertNotStopped();
     if (!this.#providerReady) {
       this.#desiredRuntimeState = "suspended";
+      this.#runtimeRecovery.clearPending();
       this.#activationAbortController?.abort(
         new Error("Context Runtime suspension requested"),
       );
@@ -1339,6 +1391,7 @@ export class ContextExecutor<TRuntimeSettings> {
       throw runtimeError("busy", "Context Runtime is busy");
     }
     this.#desiredRuntimeState = "suspended";
+    this.#runtimeRecovery.clearPending();
     const suspended = await this.#deactivate({
       cancelActive: false,
       requireIdle: true,
@@ -1376,7 +1429,7 @@ export class ContextExecutor<TRuntimeSettings> {
     return Boolean(
       this.#activationPromise ||
       this.#deactivationPromise ||
-      this.#runtimeRecoveryPromise ||
+      this.#runtimeRecovery.isBusy() ||
       (this.#execution?.activeOperations ?? 0) > 0 ||
       this.#state?.hasPendingWork(),
     );
@@ -1534,6 +1587,7 @@ export class ContextExecutor<TRuntimeSettings> {
     if (this.#stopPromise) return this.#stopPromise;
     this.#stopped = true;
     this.#desiredRuntimeState = "stopped";
+    this.#runtimeRecovery.clearPending();
     this.#activationAborted = true;
     this.#activationAbortController?.abort();
     const gracePeriodMs = options.gracePeriodMs ?? 0;
@@ -1569,7 +1623,8 @@ export class ContextExecutor<TRuntimeSettings> {
             failures.push(error);
         });
       }
-      try {
+      const joinedDeactivation = this.#deactivationPromise !== null;
+      const runDeactivate = async () => {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const deactivated = await this.#deactivate({
             cancelActive: true,
@@ -1577,13 +1632,22 @@ export class ContextExecutor<TRuntimeSettings> {
           });
           if (deactivated || this.#activatedRuntime === null) break;
         }
+      };
+      try {
+        await runDeactivate();
       } catch (error) {
-        failures.push(error);
+        if (joinedDeactivation && this.#activatedRuntime !== null) {
+          await runDeactivate().catch((retryError: unknown) =>
+            failures.push(retryError),
+          );
+        } else {
+          failures.push(error);
+        }
       }
-      if (this.#runtimeRecoveryPromise) {
-        await this.#runtimeRecoveryPromise.catch((error: unknown) =>
-          failures.push(error),
-        );
+      if (this.#runtimeRecovery.isBusy()) {
+        await this.#runtimeRecovery
+          .waitForIdle()
+          .catch((error: unknown) => failures.push(error));
       }
       if (
         this.#activationCleanupFailure &&
@@ -1760,8 +1824,8 @@ export class ContextExecutor<TRuntimeSettings> {
     mode: "start" | "resume",
     options?: { readonly wakeLocalModel?: boolean },
   ): Promise<void> {
-    if (this.#activationCleanupFailure)
-      return Promise.reject(this.#activationCleanupFailure);
+    const unreleased = this.#unreleasedRuntimeError();
+    if (unreleased) return Promise.reject(unreleased);
     if (this.#activationPromise) return this.#activationPromise;
     if (this.#activationAborted || this.#stopped)
       return Promise.reject(new ActivationCancelledError());
@@ -2058,6 +2122,9 @@ export class ContextExecutor<TRuntimeSettings> {
             }
           : {}),
         onRunClaimed: (runId, messages) => {
+          if (this.#providerReady) {
+            this.#runtimeRecovery.resetBudget();
+          }
           for (const message of messages)
             this.#observeInboxInput(message, { kind: "enqueue", runId });
         },
@@ -2263,111 +2330,34 @@ export class ContextExecutor<TRuntimeSettings> {
       runId,
       reason,
     });
-    if (
-      this.#desiredRuntimeState !== "active" ||
-      this.#runtimeRecoveryPromise
-    ) {
+    if (this.#desiredRuntimeState !== "active") {
       return;
     }
-    const recovery = this.#recoverRuntime(runtime)
-      .catch((error: unknown) => {
-        this.#log("error", "runtime.recovery.failed", { error });
-      })
-      .finally(() => {
-        if (this.#runtimeRecoveryPromise === recovery) {
-          this.#runtimeRecoveryPromise = null;
-        }
-        this.#notifyActivityChanged();
-      });
-    this.#runtimeRecoveryPromise = recovery;
+    this.#runtimeRecovery.enqueue({
+      kind: "session_recovery",
+      runtime,
+    });
   }
 
-  // The Agent's effective resources changed before the next Run: drain the
-  // current Runtime and activate it again with the new resources.
+  // The Agent's effective resources or placement changed before the next Run:
+  // drain the current Runtime and activate it again with the current state.
   #replaceChangedRuntime(runtime: ActivatedContextRuntime): void {
     if (this.#activatedRuntime !== runtime || this.#stopped) return;
     this.#providerReady = false;
+    this.#lastRecoveryExecution = this.#execution;
     this.#execution?.requestDrain({ cancelActive: false });
     this.#notifyActivityChanged();
     this.#log("info", "runtime.lifecycle.interrupted", {
       error: new AgentResourceConfigurationChangedError(),
     });
-    if (
-      this.#desiredRuntimeState !== "active" ||
-      this.#runtimeRecoveryPromise
-    ) {
+    if (this.#desiredRuntimeState !== "active") {
       return;
     }
-    const recovery = this.#recoverRuntime(runtime, { wakeLocalModel: true })
-      .catch((error: unknown) => {
-        this.#log("error", "runtime.recovery.failed", { error });
-      })
-      .finally(() => {
-        if (this.#runtimeRecoveryPromise === recovery) {
-          this.#runtimeRecoveryPromise = null;
-        }
-        this.#notifyActivityChanged();
-      });
-    this.#runtimeRecoveryPromise = recovery;
-  }
-
-  async #recoverRuntime(
-    runtime: ActivatedContextRuntime,
-    options?: { readonly wakeLocalModel?: boolean },
-  ): Promise<void> {
-    const startedAt = Date.now();
-    const preparationExecution = this.#execution;
-    let cleanupFailure: unknown;
-    if (this.#activatedRuntime === runtime) {
-      try {
-        await this.#deactivate({ cancelActive: false, requireIdle: false });
-      } catch (error) {
-        cleanupFailure = error;
-      }
-    }
-    if (cleanupFailure) {
-      throw new Error("Runtime recovery cleanup failed", {
-        cause: cleanupFailure,
-      });
-    }
-    if (this.#desiredRuntimeState !== "active" || this.#stopped) return;
-
-    // A Context whose Runtime Session awaits its first Run has nothing to resume.
-    const mode =
-      (await this.#requireState().getRuntimeSession()) === null
-        ? "start"
-        : "resume";
-    const maxAttempts = 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        await this.#beginActivation(mode, options);
-        this.#log("info", "runtime.recovery.completed", {
-          attempt,
-          durationMs: Date.now() - startedAt,
-        });
-        return;
-      } catch (error) {
-        if (
-          this.#desiredRuntimeState !== "active" ||
-          this.#stopped ||
-          error instanceof ActivationCancelledError ||
-          error instanceof ContextRuntimeCleanupError
-        ) {
-          return;
-        }
-        this.#log(
-          attempt < maxAttempts ? "warn" : "error",
-          "runtime.recovery.activation_failed",
-          { attempt, maxAttempts, error },
-        );
-        if (attempt === maxAttempts && preparationExecution) {
-          await preparationExecution.failNextRunPreparation(
-            error,
-            this.#lifecycleController.signal,
-          );
-        }
-      }
-    }
+    this.#runtimeRecovery.enqueue({
+      kind: "replace",
+      runtime,
+      wakeLocalModel: true,
+    });
   }
 
   #deactivate(options: {
@@ -2420,10 +2410,17 @@ export class ContextExecutor<TRuntimeSettings> {
       this.#execution = null;
       this.#activatedRuntime = null;
       this.#idleSince = null;
+      this.#deactivationCleanupFailure = null;
     } catch (error) {
       // A failed cleanup is not proof that the native writer stopped. Retain
       // the handle so another stop cannot falsely report success and permit
       // a replacement Context to start alongside it.
+      if (!this.#providerReady) {
+        this.#deactivationCleanupFailure =
+          error instanceof ContextRuntimeCleanupError
+            ? error
+            : new ContextRuntimeCleanupError([error]);
+      }
       failures.push(error);
     }
     if (failures.length === 1) throw failures[0];

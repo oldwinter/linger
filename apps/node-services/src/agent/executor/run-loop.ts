@@ -17,9 +17,12 @@ import {
   type AutomationResultsToMode,
 } from "./run-loop-automation.js";
 import type { AgentLogger } from "../observability/agent-log.js";
-import { localComputerRunFailure } from "../runner-gateway/local-computer-management.js";
 import {
-  formatRuntimeFailureDetail,
+  classifiedRunFailure,
+  runFailure,
+} from "./run-failure-classification.js";
+import { formatStructuredErrorDetail } from "../runner-gateway/remote-run-failure.js";
+import {
   mergeRunWorktreeSummary,
   type PreviousRuntimeSession,
   type PreStartStatus,
@@ -38,7 +41,6 @@ import {
   ProviderRunYieldedError,
   ProviderRunInterruptedError,
   ProviderRunStartError,
-  StreamingAgentRunLimitError,
   requireRuntimeSessionThreadId,
   runtimeSessionAwaitsFirstRun,
   runtimeSessionStartsFresh,
@@ -271,6 +273,7 @@ interface LocalRunExecution {
   runtimeStatusEvents: Promise<void> | null;
   removeAbortListener: (() => void) | undefined;
   upstreamCanceled: boolean;
+  providerStarted: boolean;
   providerSucceeded: boolean;
   hasYielded: boolean;
   readonly observedMessages: Message[];
@@ -1218,6 +1221,7 @@ export class RunLoop {
         runtimeStatusEvents: null,
         removeAbortListener: undefined,
         upstreamCanceled: false,
+        providerStarted: false,
         providerSucceeded: false,
         hasYielded: false,
         observedMessages: [...messages],
@@ -1315,6 +1319,7 @@ export class RunLoop {
       } catch (error) {
         if (
           execution.hasYielded &&
+          !execution.emptyTurn.attempted &&
           error instanceof ProviderRunStartError &&
           error.effect === "definitely_not_started" &&
           !(error instanceof ProviderRunAdmissionUnavailableError) &&
@@ -1369,6 +1374,7 @@ export class RunLoop {
     );
     const providerStartAt = performance.now();
     const run = await this.#startProviderRun(execution, input);
+    execution.providerStarted = true;
     execution.run = run;
     const providerReadyAt = performance.now();
     this.#logProviderReady(execution, run, providerStartAt, providerReadyAt);
@@ -1610,7 +1616,9 @@ export class RunLoop {
       : selectStopHook(toolFreeContinuation, this.#onRunBeforeStop);
     const admissionWaitStartedAt = Date.now();
     for (;;) {
-      execution.intent.preemption.signal.throwIfAborted();
+      if (!toolFreeContinuation) {
+        execution.intent.preemption.signal.throwIfAborted();
+      }
       const positions = toolFreeContinuation
         ? undefined
         : new QueuePositionUpdates((queueAhead) =>
@@ -1635,7 +1643,9 @@ export class RunLoop {
             ),
             runKind: execution.kind,
             priority: execution.intent.priority,
-            preemptSignal: execution.intent.preemption.signal,
+            ...(toolFreeContinuation
+              ? {}
+              : { preemptSignal: execution.intent.preemption.signal }),
             onPreStartStatus: (event) => {
               positions?.discardIntermediate();
               this.#publishPreStartStatus(execution, event);
@@ -1713,15 +1723,19 @@ export class RunLoop {
         this.#logger.log("warn", "local_run.admission_wait", {
           runId: execution.runId,
         });
-        execution.intent.preemption.signal.throwIfAborted();
+        if (!toolFreeContinuation) {
+          execution.intent.preemption.signal.throwIfAborted();
+        }
         await delay(
           Math.min(RUNTIME_ADMISSION_RETRY_MS, remaining),
           undefined,
           {
-            signal: AbortSignal.any([
-              controller.signal,
-              execution.intent.preemption.signal,
-            ]),
+            signal: toolFreeContinuation
+              ? controller.signal
+              : AbortSignal.any([
+                  controller.signal,
+                  execution.intent.preemption.signal,
+                ]),
           },
         );
       }
@@ -1954,6 +1968,7 @@ export class RunLoop {
       error,
       controller.signal,
       this.#runtimeType,
+      { providerStarted: execution.providerStarted },
     );
     // A durable cancellation cannot confirm native resource cleanup.
     const providerCleanupFailed = error instanceof ProviderRunCleanupError;
@@ -1985,6 +2000,7 @@ export class RunLoop {
       !controller.signal.aborted &&
       !execution.hasYielded &&
       !execution.startedFreshSession &&
+      !execution.emptyTurn.attempted &&
       this.#onSessionRecoveryRequested &&
       (this.#canRecoverSession ? this.#canRecoverSession(runId) : true)
     ) {
@@ -2026,10 +2042,16 @@ export class RunLoop {
       );
       return;
     }
+    // Whole-Run start retry is safe only before the primary provider run ever
+    // started; once segment 1 has launched (including during empty-turn
+    // recovery), requeuing would replay the original request and tool side
+    // effects.
     if (
       error instanceof ProviderRunStartError &&
       !(error instanceof ProviderRunAdmissionUnavailableError) &&
       error.effect === "definitely_not_started" &&
+      !execution.providerStarted &&
+      !execution.emptyTurn.attempted &&
       !execution.hasYielded &&
       attemptCount < MAX_LOCAL_RUN_START_ATTEMPTS &&
       !controller.signal.aborted
@@ -2052,6 +2074,7 @@ export class RunLoop {
     if (
       error instanceof LocalRunPreemptedError &&
       !providerCleanupFailed &&
+      !execution.emptyTurn.attempted &&
       !controller.signal.aborted
     ) {
       await this.#settleRuntimeStatusEvents(execution);
@@ -2878,13 +2901,6 @@ const HOST_RESTART_REASON = "host_restart";
 interface StopTasksErrorCause {
   readonly code?: unknown;
   readonly message?: unknown;
-  readonly retryable?: unknown;
-}
-
-function isRetryableAdmissionNotAdmittedError(cause: unknown): boolean {
-  if (typeof cause !== "object" || cause === null) return false;
-  const { code, retryable } = cause as StopTasksErrorCause;
-  return code === "EXECUTION_NOT_ADMITTED" && retryable === true;
 }
 
 function isDesktopQuitStopTasksError(error: unknown): boolean {
@@ -2964,6 +2980,7 @@ const failedRunTerminal = (
   error: unknown,
   signal: AbortSignal,
   runtimeType: RuntimeExecutionFailure["runtime_type"],
+  options?: { readonly providerStarted?: boolean },
 ) => {
   if (error instanceof ProviderRunCleanupError) {
     return {
@@ -2973,7 +2990,9 @@ const failedRunTerminal = (
         "cleanup_unconfirmed",
         runtimeType,
         error.cause instanceof Error
-          ? formatRuntimeFailureDetail(error.cause.message)
+          ? formatStructuredErrorDetail(error.cause, {
+              stage: "runtime_cleanup",
+            })
           : undefined,
       ),
     } as const;
@@ -3001,74 +3020,13 @@ const failedRunTerminal = (
   }
   return {
     type: "failed",
-    failure: classifiedRunFailure(error, runtimeType),
+    failure: classifiedRunFailure(error, runtimeType, options),
     error:
       error instanceof ProviderRunInterruptedError
         ? "process_interrupted"
         : errorMessage(error),
   } as const;
 };
-
-/**
- * Every failed Run names its cause for the Room. A Runtime failure keeps the
- * code the Computer derived from structured signals; the Agent Service
- * classifies only what it observed itself, by error type.
- */
-const classifiedRunFailure = (
-  error: unknown,
-  runtimeType: RuntimeExecutionFailure["runtime_type"],
-): RuntimeExecutionFailure => {
-  if (error instanceof RuntimeExecutionError) {
-    return error.failure;
-  }
-  const localFailure = localComputerRunFailure(error);
-  if (localFailure) {
-    return localFailure;
-  }
-  if (error instanceof ProviderRunInterruptedError) {
-    return runFailure("interrupted", runtimeType);
-  }
-  if (error instanceof ProviderRunAdmissionUnavailableError) {
-    return runFailure(
-      "computer_unavailable",
-      runtimeType,
-      formatRuntimeFailureDetail(error.message),
-    );
-  }
-  if (
-    error instanceof ProviderRunStartError &&
-    isRetryableAdmissionNotAdmittedError(error.cause)
-  ) {
-    return runFailure(
-      "computer_unavailable",
-      undefined,
-      formatRuntimeFailureDetail(error.message),
-    );
-  }
-  if (error instanceof StreamingAgentRunLimitError) {
-    return runFailure(
-      "response_too_large",
-      runtimeType,
-      formatRuntimeFailureDetail(error.message),
-    );
-  }
-  return runFailure(
-    "unclassified",
-    // A Run that definitely never started did not reach the Runtime, so
-    // naming it would point the user at the wrong component.
-    error instanceof ProviderRunStartError ? undefined : runtimeType,
-  );
-};
-
-const runFailure = (
-  code: RuntimeExecutionFailure["code"],
-  runtimeType: RuntimeExecutionFailure["runtime_type"],
-  detail?: string,
-): RuntimeExecutionFailure => ({
-  code,
-  ...(runtimeType ? { runtime_type: runtimeType } : {}),
-  ...(detail ? { detail } : {}),
-});
 
 const provenanceOf = (
   messages: NonEmptyReadonlyArray<Message>,

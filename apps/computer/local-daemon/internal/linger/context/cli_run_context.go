@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -219,13 +220,13 @@ func PrepareRunCLIWithContext(
 	// Write the isolated Run Token first (mode 0600), then config.json pointing
 	// strictly to the local relative "token" file (never the Daemon's private
 	// bootstrap credential path), then run.json.
-	if err := writeCLIFile(root, cliTokenFile, []byte(issued.AccessToken+"\n")); err != nil {
+	if err := writeCLIFile(ctx, root, cliTokenFile, []byte(issued.AccessToken+"\n")); err != nil {
 		return PreparedRunCLI{}, fmt.Errorf("write TeamHub CLI run token: %w", err)
 	}
-	if err := writeCLIFile(root, cliConfigFile, append(config, '\n')); err != nil {
+	if err := writeCLIFile(ctx, root, cliConfigFile, append(config, '\n')); err != nil {
 		return PreparedRunCLI{}, fmt.Errorf("write TeamHub CLI configuration: %w", err)
 	}
-	if err := writeCLIFile(root, cliRunFile, append(runContent, '\n')); err != nil {
+	if err := writeCLIFile(ctx, root, cliRunFile, append(runContent, '\n')); err != nil {
 		return PreparedRunCLI{}, fmt.Errorf("write TeamHub CLI run context: %w", err)
 	}
 	return PreparedRunCLI{
@@ -253,7 +254,7 @@ func RenewRunCLIToken(ctx context.Context, prepared PreparedRunCLI, exchanger CL
 		return time.Time{}, err
 	}
 	defer root.Close()
-	if err := writeCLIFile(root, cliTokenFile, []byte(issued.AccessToken+"\n")); err != nil {
+	if err := writeCLIFile(ctx, root, cliTokenFile, []byte(issued.AccessToken+"\n")); err != nil {
 		return time.Time{}, err
 	}
 	return issued.ExpiresAt, nil
@@ -318,7 +319,7 @@ func removeCLIRunFiles(root *os.Root) error {
 }
 
 // writeCLIFile atomically publishes an owner-only file under .teamhub/cli.
-func writeCLIFile(root *os.Root, relative string, content []byte) error {
+func writeCLIFile(ctx context.Context, root *os.Root, relative string, content []byte) error {
 	exists, err := cliDirectoryExists(root)
 	if err != nil {
 		return err
@@ -347,10 +348,16 @@ func writeCLIFile(root *os.Root, relative string, content []byte) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = replaceProjectionFile(root, temporary, relative)
+		err = replaceProjectionFile(ctx, root, temporary, relative)
 	}
 	if err != nil {
-		_ = root.Remove(temporary)
+		if cleanupErr := removeTemporaryCLIFile(root, temporary); cleanupErr != nil {
+			slog.Warn("linger.context.cli_temp_cleanup_failed",
+				"target", relative,
+				"error", cleanupErr,
+			)
+			return errors.Join(err, fmt.Errorf("remove temporary TeamHub CLI file: %w", cleanupErr))
+		}
 		return err
 	}
 	return syncDirectory(root, cliDirectory)

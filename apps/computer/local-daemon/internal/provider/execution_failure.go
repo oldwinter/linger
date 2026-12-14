@@ -52,6 +52,40 @@ func ClassifyExecutionFailure(runtimeType, version, status, failureCode string, 
 	return failure
 }
 
+// preAdmissionDetailTokenPattern restricts pre-admission failure detail tokens
+// to safe structured identifiers so arbitrary paths, URLs, or credentials can
+// never enter public Room diagnostics.
+var preAdmissionDetailTokenPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
+
+// NewPreAdmissionExecutionFailure builds a whitelist-only execution_failed
+// record for failures emitted before operation.accepted. Never pass raw
+// err.Error() or free-form text here.
+func NewPreAdmissionExecutionFailure(runtimeType, version, stage, code, reason string) RuntimeExecutionFailure {
+	failure := ClassifyExecutionFailure(runtimeType, version, "failed", "execution_failed", native.RuntimeFailureDiagnostics{})
+	failure.Detail = FormatPreAdmissionFailureDetail(stage, code, reason)
+	return failure
+}
+
+// FormatPreAdmissionFailureDetail formats a safe, whitelist-only structured
+// diagnostic detail (`stage=...; code=...; reason=...`) for pre-admission
+// failures without embedding raw error messages or local filesystem paths.
+func FormatPreAdmissionFailureDetail(stage, code, reason string) string {
+	var parts []string
+	appendToken := func(key, value string) {
+		trimmed := strings.TrimSpace(value)
+		if preAdmissionDetailTokenPattern.MatchString(trimmed) {
+			parts = append(parts, key+"="+trimmed)
+		}
+	}
+	appendToken("stage", stage)
+	appendToken("code", code)
+	appendToken("reason", reason)
+	if len(parts) == 0 {
+		return "stage=operation_admission; code=RUNTIME_EXECUTION_FAILED"
+	}
+	return truncateFailureDetail(strings.Join(parts, "; "), maxFailureDetailRunes)
+}
+
 func diagnosticFailureCode(diagnostics native.RuntimeFailureDiagnostics) string {
 	if code := diagnostics.FailureCode(); code != "" {
 		return code
@@ -60,15 +94,19 @@ func diagnosticFailureCode(diagnostics native.RuntimeFailureDiagnostics) string 
 }
 
 var (
-	unixHomePathPattern    = regexp.MustCompile(`/(?:Users|home)/[^/\s'"<>)}\]]+/`)
-	windowsHomePathPattern = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\\\s'"<>)}\]]+\\`)
+	unixHomePathPattern        = regexp.MustCompile(`/(?:Users|home)/[^/\s'"<>)}\]]+/`)
+	windowsHomePathPattern     = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\\\s'"<>)}\]]+\\`)
+	windowsUNCPathPattern      = regexp.MustCompile(`\\\\[^\\\s'"<>)}\]]+\\[^\s'"<>)}\]]+`)
+	windowsAbsolutePathPattern = regexp.MustCompile(`[A-Za-z]:\\[^\s'"<>)}\]]+`)
+	unixAbsolutePathPattern    = regexp.MustCompile(`(^|[\s('"={\[,;])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*`)
 )
 
 // FormatFailureDetail builds a redacted, single-line diagnostic summary from
 // a Runtime failure error and its structured diagnostics, bounded to the wire
-// limit. Credentials and OS home prefixes are redacted before normalization.
+// limit. Credentials, OS home prefixes, and non-home absolute paths are
+// redacted before normalization.
 func FormatFailureDetail(rawError string, diagnostics native.RuntimeFailureDiagnostics) string {
-	text := normalizeFailureDetailText(redactHomePaths(redact.Text(rawError)))
+	text := normalizeFailureDetailText(redactAbsolutePaths(redact.Text(rawError)))
 	sanitized := diagnostics.Sanitized()
 	var parts []string
 	if sanitized != nil {
@@ -106,11 +144,15 @@ func FormatFailureDetail(rawError string, diagnostics native.RuntimeFailureDiagn
 	return truncateFailureDetail(detail, maxFailureDetailRunes)
 }
 
-func redactHomePaths(raw string) string {
-	return windowsHomePathPattern.ReplaceAllString(
+func redactAbsolutePaths(raw string) string {
+	redacted := windowsHomePathPattern.ReplaceAllString(
 		unixHomePathPattern.ReplaceAllString(raw, "~/"),
 		`~\`,
 	)
+	redacted = windowsUNCPathPattern.ReplaceAllString(redacted, "[redacted-path]")
+	redacted = windowsAbsolutePathPattern.ReplaceAllString(redacted, "[redacted-path]")
+	redacted = unixAbsolutePathPattern.ReplaceAllString(redacted, "${1}[redacted-path]")
+	return redacted
 }
 
 func normalizeFailureDetailText(raw string) string {

@@ -1,6 +1,7 @@
 package lingercontext
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -137,7 +138,7 @@ func ownedProjectionFile(root *os.Root, relative string, ownership projectionOwn
 	return false, nil
 }
 
-func (s *ViewStore) publishProjection(workspace, staged string, previous projectionOwnership, committed, next []Mapping) error {
+func (s *ViewStore) publishProjection(ctx context.Context, workspace, staged string, previous projectionOwnership, committed, next []Mapping) error {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
 		return err
@@ -254,7 +255,7 @@ func (s *ViewStore) publishProjection(workspace, staged string, previous project
 				}
 			}
 			if replace {
-				if err := replaceProjectionFile(root, source, relative); err != nil {
+				if err := replaceProjectionFile(ctx, root, source, relative); err != nil {
 					return err
 				}
 				if s.projectionFault != nil {

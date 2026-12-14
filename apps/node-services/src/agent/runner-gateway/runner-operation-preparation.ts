@@ -12,6 +12,8 @@ import {
   FIRST_STOP_HOOK_COMPUTER_VERSION,
   findRuntimeModel,
   isComputerVersionAtLeast,
+  LocalComputerModelError,
+  LocalRuntimeAdmissionUnavailableError,
   LocalRuntimeAuthenticationRequiredError,
   resolveRuntimeModel,
   runtimeModelCatalogForComputer,
@@ -35,6 +37,24 @@ import {
   type RunnerProviderPrepareOptions,
   type RunnerProviderPrepareTarget,
 } from "./runner-operation.js";
+
+export class RunnerWorkspaceGrantUnavailableError extends RunnerGatewayError {
+  readonly code = "workspace_grant_missing";
+
+  constructor(message = "Runner workspace grant is unavailable") {
+    super(message);
+    this.name = "RunnerWorkspaceGrantUnavailableError";
+  }
+}
+
+export class RunnerWorkspaceGrantReadOnlyError extends RunnerGatewayError {
+  readonly code = "workspace_grant_read_only";
+
+  constructor(message = "Runner workspace grant is read-only") {
+    super(message);
+    this.name = "RunnerWorkspaceGrantReadOnlyError";
+  }
+}
 
 export {
   computeEstimatedContextBreakdown,
@@ -140,10 +160,10 @@ export class RunnerOperationPreparation {
       grant.tenant_id !== target.tenantId ||
       !grantAuthorized
     ) {
-      throw new RunnerGatewayError("Runner workspace grant is unavailable");
+      throw new RunnerWorkspaceGrantUnavailableError();
     }
     if (grant.mode !== "workspace-write") {
-      throw new RunnerGatewayError("Runner workspace grant is read-only");
+      throw new RunnerWorkspaceGrantReadOnlyError();
     }
     // Owner and workspace-grant authorization must precede Runtime diagnostics
     // so authentication_required or transient readiness never masks a revoked grant.
@@ -158,8 +178,9 @@ export class RunnerOperationPreparation {
       selectedModel,
     );
     if (!model) {
-      throw new RunnerGatewayError(
-        `Runner model "${selectedModel}" is unavailable for Runtime "${runtimeType}"`,
+      throw new LocalComputerModelError(
+        runtimeType,
+        `Runner model is unavailable for Runtime "${runtimeType}"`,
       );
     }
     return model;
@@ -180,13 +201,24 @@ export class RunnerOperationPreparation {
       throw new LocalRuntimeAuthenticationRequiredError(runtimeType);
     }
     if (runtimeDiagnostic?.status !== "ready") {
-      throw new RunnerGatewayError(
-        `Runner Runtime "${runtimeType}" is unavailable`,
+      const status = runtimeDiagnostic?.status ?? "missing";
+      const diagnosticCode = runtimeDiagnostic?.error?.code;
+      const reason = diagnosticCode ? `, ${diagnosticCode}` : "";
+      throw new LocalRuntimeAdmissionUnavailableError(
+        `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
+        {
+          diagnosticStatus: status,
+          ...(diagnosticCode ? { diagnosticCode } : {}),
+        },
       );
     }
     if (!connection.hello.runtimes.includes(runtimeType)) {
-      throw new RunnerGatewayError(
-        `Runner does not support Runtime "${runtimeType}"`,
+      throw new LocalRuntimeAdmissionUnavailableError(
+        `Local Computer does not support runtime "${runtimeType}"`,
+        {
+          diagnosticStatus: "unsupported",
+          diagnosticCode: "RUNTIME_UNSUPPORTED",
+        },
       );
     }
     return connection;

@@ -1,7 +1,6 @@
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { displayText } from "@linger/service-kit";
 import {
-  OPERATION_OUTCOME_UNKNOWN,
   RunnerOperationInputError,
   RunnerGatewayError,
   type RunnerCapacityPermit,
@@ -12,6 +11,10 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
+import {
+  localRunFailure,
+  mapRemoteRunStartError,
+} from "./remote-run-failure.js";
 import { toContextRunContext, toRemoteRunResult } from "./remote-run-wire.js";
 import type {
   AgentInput,
@@ -27,13 +30,11 @@ import type {
   RuntimeSession,
 } from "../executor/provider.js";
 import {
-  formatRuntimeFailureDetail,
   RuntimeExecutionError,
   StreamingAgentRun,
   ProviderRunCleanupError,
   ProviderRunYieldedError,
   ProviderRunInterruptedError,
-  ProviderRunStartError,
   runtimeSessionStartsFresh,
   type ProviderCompactOptions,
   type ProviderCompactResult,
@@ -578,29 +579,36 @@ export class RemoteRuntimeProvider implements AgentProvider {
         runStartContext.run_resources.mcp_servers,
         input.text,
       );
-      operation = await this.#start(
-        {
-          kind: "run.start",
-          runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
-          session_options: sessionOptions,
-          session: mutableSession,
-          ...(spec.previousSession
-            ? {
-                previous_session: {
-                  provider_type: spec.previousSession.providerType,
-                  session_id: spec.previousSession.sessionId,
-                },
-              }
-            : {}),
-          input,
-          ...runStartContext,
-          ...(cliRunContext ? { cli_run_context: cliRunContext } : {}),
-        },
-        signal,
-        spec.runContext.executionEpoch,
-        spec,
-        estimatedContextBreakdown,
-      );
+      try {
+        operation = await this.#start(
+          {
+            kind: "run.start",
+            runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
+            session_options: sessionOptions,
+            session: mutableSession,
+            ...(spec.previousSession
+              ? {
+                  previous_session: {
+                    provider_type: spec.previousSession.providerType,
+                    session_id: spec.previousSession.sessionId,
+                  },
+                }
+              : {}),
+            input,
+            ...runStartContext,
+            ...(cliRunContext ? { cli_run_context: cliRunContext } : {}),
+          },
+          signal,
+          spec.runContext.executionEpoch,
+          spec,
+          estimatedContextBreakdown,
+        );
+      } catch (error) {
+        if (signal.aborted || spec.preemptSignal?.aborted) {
+          throw error;
+        }
+        throw mapRemoteRunStartError(error, this.#runtime.type);
+      }
       if (spec.runContext.cancellationRequested) {
         await this.#cancel(operation, "Durable user cancellation");
         throw new ProviderRunInterruptedError(
@@ -619,7 +627,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
         }
         if (first.done || first.value.type !== "run.started") {
           await operation.result;
-          throw new Error("Local Runtime did not start a steerable run");
+          throw new RuntimeExecutionError({
+            code: "protocol_incompatible",
+            runtime_type: this.#runtime.type,
+            detail: "Local Runtime did not start a steerable run",
+          });
         }
         break;
       } catch (error) {
@@ -815,6 +827,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
             }
           : undefined,
       operation,
+      runtimeType: this.#runtime.type,
       iterator,
       turnId: first.value.turn_id,
       ...(first.value.process_reused === undefined
@@ -1181,6 +1194,7 @@ class RemoteAgentRun implements AgentRun {
   readonly processReused?: boolean;
   readonly dispatchedAtUnixMs?: number;
   readonly #operation: RunnerOperation;
+  readonly #runtimeType: RuntimeExecutionFailure["runtime_type"];
   readonly #stream: StreamingAgentRun;
   readonly #streamAbortController: AbortController;
   readonly #session: OpaqueObject;
@@ -1191,6 +1205,7 @@ class RemoteAgentRun implements AgentRun {
 
   constructor(options: {
     operation: RunnerOperation;
+    runtimeType: RuntimeExecutionFailure["runtime_type"];
     onHumanInteraction?: (request: OpaqueObject) => Promise<void>;
     onPermissionReview?: (request: OpaqueObject) => void;
     onStopHook?: (request: OpaqueObject) => void;
@@ -1204,6 +1219,7 @@ class RemoteAgentRun implements AgentRun {
     withContextView?: RemoteContextRunResourceResolver["withContextView"];
   }) {
     this.#operation = options.operation;
+    this.#runtimeType = options.runtimeType;
     if (options.processReused !== undefined)
       this.processReused = options.processReused;
     if (options.dispatchedAtUnixMs !== undefined)
@@ -1310,63 +1326,10 @@ class RemoteAgentRun implements AgentRun {
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
-      throw localRunFailure(error, true);
+      throw localRunFailure(error, true, this.#runtimeType);
     }
   }
 }
-
-const localRunFailure = (
-  error: unknown,
-  executionStarted: boolean,
-  runtimeType?: RuntimeExecutionFailure["runtime_type"],
-): unknown => {
-  if (!(error instanceof RunnerOperationError)) return error;
-  // The Computer refused the start before any native execution: the Agent
-  // cannot run there until its Runner or Runtime is turned back on.
-  if (
-    !executionStarted &&
-    (error.code === "RUNNER_STOPPED" || error.code === "RUNTIME_NOT_ENABLED")
-  ) {
-    const detail = formatRuntimeFailureDetail(error.message);
-    return new RuntimeExecutionError(
-      {
-        code: "computer_unavailable",
-        ...(runtimeType ? { runtime_type: runtimeType } : {}),
-        ...(detail ? { detail } : {}),
-      },
-      { cause: error },
-    );
-  }
-  if (error.code === "RUNTIME_CLEANUP_UNCONFIRMED") {
-    return new ProviderRunCleanupError({ cause: error });
-  }
-  // These fail run.start at admission, before any native execution; a
-  // retryable View fetch failure (a source changed after the snapshot) is
-  // retried by a new attempt that snapshots the View again.
-  if (
-    !executionStarted &&
-    (error.code === "EXECUTION_NOT_ADMITTED" ||
-      error.code === "CONTEXT_VIEW_FAILED") &&
-    error.retryable
-  ) {
-    return new ProviderRunStartError("definitely_not_started", error.message, {
-      cause: error,
-    });
-  }
-  // A restarted Daemon, an update/host restart interruption, and a start the
-  // Computer never confirmed all leave the native outcome unknown: the Run was
-  // interrupted, not refused or moved away.
-  if (
-    error.code === "cancelled" ||
-    error.code === "DAEMON_RESTARTED" ||
-    error.code === "host_restart" ||
-    error.code === "update_install" ||
-    error.code === OPERATION_OUTCOME_UNKNOWN
-  ) {
-    return new ProviderRunInterruptedError(error.message, { cause: error });
-  }
-  return error;
-};
 
 const mapRunEvents = async function* (
   iterator: AsyncIterator<WireRunEvent>,

@@ -125,3 +125,35 @@ func TestFormatFailureDetailRedactsAndBounds(t *testing.T) {
 		t.Fatalf("bounded len=%d val=%q", len([]rune(bounded)), bounded)
 	}
 }
+
+func TestFormatFailureDetailAndPreAdmissionNeverLeakPrivatePaths(t *testing.T) {
+	raw := `read D:\Private\Client\secret.txt and \\fileserver\confidential\a.db and /srv/tenant-secret/token with Bearer sk-secret1234567890abcdefghij`
+	detail := FormatFailureDetail(raw, native.RuntimeFailureDiagnostics{})
+	for _, forbidden := range []string{
+		`D:\Private\Client\secret.txt`,
+		`Private\Client`,
+		`\\fileserver\confidential\a.db`,
+		`fileserver`,
+		`/srv/tenant-secret/token`,
+		`tenant-secret`,
+		`sk-secret1234567890`,
+	} {
+		if strings.Contains(detail, forbidden) {
+			t.Fatalf("FormatFailureDetail leaked %q in %q", forbidden, detail)
+		}
+	}
+
+	preAdmission := NewPreAdmissionExecutionFailure("pi", "0.42.1", "context_view", "CONTEXT_VIEW_FAILED", "context_conflict")
+	if preAdmission.Detail != "stage=context_view; code=CONTEXT_VIEW_FAILED; reason=context_conflict" {
+		t.Fatalf("unexpected pre-admission detail = %q", preAdmission.Detail)
+	}
+	rejected := FormatPreAdmissionFailureDetail(`D:\Private\Client\secret.txt`, `\\fileserver\confidential\a.db`, `/srv/tenant-secret/token`)
+	for _, forbidden := range []string{"Private", "fileserver", "tenant-secret"} {
+		if strings.Contains(rejected, forbidden) {
+			t.Fatalf("FormatPreAdmissionFailureDetail leaked %q in %q", forbidden, rejected)
+		}
+	}
+	if rejected != "stage=operation_admission; code=RUNTIME_EXECUTION_FAILED" {
+		t.Fatalf("unexpected fallback detail = %q", rejected)
+	}
+}

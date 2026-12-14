@@ -1709,7 +1709,7 @@ describe("RemoteCodexProvider", () => {
           effect: "definitely_not_started",
         });
       } else {
-        await expect(started).rejects.toBeInstanceOf(RunnerOperationError);
+        await expect(started).rejects.toBeInstanceOf(RuntimeExecutionError);
       }
     },
   );

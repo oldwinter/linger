@@ -47,6 +47,8 @@ import {
   type InstructionTier,
 } from "../prompt/instruction-tier.js";
 import { isWindowsShellDialect, type ShellDialect } from "../prompt/index.js";
+import { mapProviderStartRunError } from "../runner-gateway/remote-run-failure.js";
+import { safeMcpContextError } from "./run-failure-classification.js";
 import {
   isLocalComputerOfflineError,
   localComputerRunFailure,
@@ -137,6 +139,8 @@ export interface ContextRuntimeBackendActivation {
   ): Promise<InstructionTier | undefined>;
   /** Re-resolves the shell dialect before starting a new Run when host shell capabilities may have changed; returns undefined when the host platform is currently unavailable. */
   resolveShellDialect?(): ShellDialect | undefined;
+  /** Reports whether the placed Agent Runner still matches this activation before claiming the next Run. */
+  isPlacementCurrent?(): boolean;
   setActiveRunContext(context: ToolRunContext | null): void;
   /** Installs the Agent CLI credential and attaches the per-Run CLI context. */
   prepareRunInput?(input: AgentInput, signal: AbortSignal): Promise<AgentInput>;
@@ -947,6 +951,7 @@ function createActivatedContextRuntime<TRuntimeSettings>(
   );
   const checksInstructionTier = backend.resolveInstructionTier !== undefined;
   const checksShellDialect = backend.resolveShellDialect !== undefined;
+  const checksPlacement = backend.isPlacementCurrent !== undefined;
   return Object.freeze({
     ref: request.ref,
     provider,
@@ -954,7 +959,10 @@ function createActivatedContextRuntime<TRuntimeSettings>(
     runtimeSession: scope.runtimeSession,
     sessionSpec: backend.sessionSpec,
     ...(executionResources ? { executionResources } : {}),
-    ...(checksExecutionResources || checksInstructionTier || checksShellDialect
+    ...(checksExecutionResources ||
+    checksInstructionTier ||
+    checksShellDialect ||
+    checksPlacement
       ? {
           async prepareNextRun(
             nextSignal: AbortSignal,
@@ -980,6 +988,9 @@ function createActivatedContextRuntime<TRuntimeSettings>(
               ) {
                 return false;
               }
+            }
+            if (backend.isPlacementCurrent && !backend.isPlacementCurrent()) {
+              return false;
             }
             if (
               !agentResourcesResolver ||
@@ -1520,7 +1531,12 @@ class SynchronizedContextProvider implements AgentProvider {
         { cause: error },
       );
     }
-    const run = await this.#provider.startRun(session, preparedInput, spec);
+    const run = await this.#provider
+      .startRun(session, preparedInput, spec)
+      .catch((error: unknown) => {
+        if (spec.signal?.aborted || this.#healthSignal.aborted) throw error;
+        throw mapProviderStartRunError(error);
+      });
     const runGuard = new InterruptibleRun(run);
     const healthSignal = this.#healthSignal;
     const onHealthFailure = () => run.cancel();
@@ -1674,29 +1690,4 @@ const requirePreviousSession = (session: RuntimeSession): RuntimeSession => {
     throw new TypeError("Context Runtime resume requires a previous Session");
   }
   return session;
-};
-
-const safeMcpContextError = (error: unknown, message: string): unknown =>
-  containsMcpContextCredential(error) ? new Error(message) : error;
-
-const containsMcpContextCredential = (value: unknown): boolean => {
-  const seen = new Set<object>();
-  const visit = (current: unknown): boolean => {
-    if (typeof current === "string") {
-      return /(?:mcp_ctx_|cli_ctx_)[A-Za-z0-9_-]{43}/u.test(current);
-    }
-    if (typeof current !== "object" || current === null || seen.has(current)) {
-      return false;
-    }
-    seen.add(current);
-    if (Array.isArray(current)) return current.some(visit);
-    for (const property of Object.getOwnPropertyNames(current)) {
-      const descriptor = Object.getOwnPropertyDescriptor(current, property);
-      if (descriptor && "value" in descriptor && visit(descriptor.value)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return visit(value);
 };

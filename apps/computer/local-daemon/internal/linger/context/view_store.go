@@ -687,7 +687,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		return ViewRecord{}, pendingCommitErr
 	}
 	publishStartedAt := time.Now()
-	if err := s.publishProjection(workspacePath, stagedPath, ownership, projectionPrevious.View.Mappings, view.Mappings); err != nil {
+	if err := s.publishProjection(ctx, workspacePath, stagedPath, ownership, projectionPrevious.View.Mappings, view.Mappings); err != nil {
 		timing.publish = time.Since(publishStartedAt)
 		return ViewRecord{}, err
 	}

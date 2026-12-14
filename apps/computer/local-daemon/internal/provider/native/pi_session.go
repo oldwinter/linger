@@ -180,7 +180,55 @@ func piSessionHeaderMatches(path, id, resolvedDir string) bool {
 		return false
 	}
 	cwd, err := filepath.EvalSymlinks(header.Cwd)
-	return err == nil && cwd == resolvedDir
+	return err == nil && piSessionCwdMatchesWithStat(runtime.GOOS, cwd, resolvedDir, os.Stat, os.SameFile, false)
+}
+
+func piSessionCwdMatchesForOS(goos, cwd, resolvedDir string) bool {
+	return piSessionCwdMatchesWithStat(goos, cwd, resolvedDir, os.Stat, os.SameFile, true)
+}
+
+// piSessionCwdMatchesWithStat compares two cleaned session working directories.
+// On Windows, a case-only difference (`left != right && strings.EqualFold`) is
+// verified with os.SameFile whenever either path exists on disk so case-sensitive
+// NTFS directories cannot confuse two distinct folders. Only when neither path
+// can be stat'd (such as cross-OS pure-path checks or post-deletion cleanup)
+// does allowUnstatedFallback permit an EqualFold match; live session validation
+// passes allowUnstatedFallback=false to fail closed.
+func piSessionCwdMatchesWithStat(
+	goos, cwd, resolvedDir string,
+	stat func(string) (os.FileInfo, error),
+	sameFile func(os.FileInfo, os.FileInfo) bool,
+	allowUnstatedFallback bool,
+) bool {
+	if cwd == "" || resolvedDir == "" {
+		return false
+	}
+	left := filepath.Clean(cwd)
+	right := filepath.Clean(resolvedDir)
+	if left == right {
+		return true
+	}
+	if goos != "windows" {
+		return false
+	}
+	if !strings.EqualFold(left, right) {
+		return false
+	}
+	if stat == nil {
+		stat = os.Stat
+	}
+	if sameFile == nil {
+		sameFile = os.SameFile
+	}
+	leftInfo, leftErr := stat(left)
+	rightInfo, rightErr := stat(right)
+	if leftErr == nil && rightErr == nil {
+		return sameFile(leftInfo, rightInfo)
+	}
+	if leftErr == nil || rightErr == nil {
+		return false
+	}
+	return allowUnstatedFallback
 }
 
 // piWritePrivate replaces path atomically with an owner-only file.

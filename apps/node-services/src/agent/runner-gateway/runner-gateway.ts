@@ -197,6 +197,10 @@ export {
   RunnerOperationInputError,
   RunnerUpgradeRequiredError,
 } from "./runner-operation.js";
+export {
+  RunnerWorkspaceGrantReadOnlyError,
+  RunnerWorkspaceGrantUnavailableError,
+} from "./runner-operation-preparation.js";
 export type {
   RunnerOperation,
   RunnerOperationDispatcher,
