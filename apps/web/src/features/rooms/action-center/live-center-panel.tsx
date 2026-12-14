@@ -410,6 +410,24 @@ export function LiveCenterPanel({
   );
 
   const filterActive = isLiveCenterFilterActive(filter);
+  const upNextAgentOptions = useMemo(() => {
+    const registrationsById = new Map<string, TeamHubTenantAgent>();
+    for (const registration of agentsQuery.data?.items ?? EMPTY_AGENTS) {
+      if (registration?.actor?.id) {
+        registrationsById.set(registration.actor.id, registration);
+      }
+    }
+    return model.agentOptions.map((option) => {
+      const ownerActorId = registrationsById.get(option.actorId)?.created_by
+        ?.id;
+      return {
+        ...option,
+        canManage: Boolean(
+          currentActorId && ownerActorId && ownerActorId === currentActorId,
+        ),
+      };
+    });
+  }, [agentsQuery.data?.items, currentActorId, model.agentOptions]);
   const selectedAgentOption = filter.agentActorId
     ? model.agentOptions.find((agent) => agent.actorId === filter.agentActorId)
     : undefined;
@@ -1258,7 +1276,7 @@ export function LiveCenterPanel({
 
                 <LiveCenterUpNextSection
                   agentActorId={filter.agentActorId}
-                  agentOptions={model.agentOptions}
+                  agentOptions={upNextAgentOptions}
                   compact
                   onPromoted={handleOpenItem}
                   query={filter.query}
@@ -1377,7 +1395,7 @@ export function LiveCenterPanel({
                 />
                 <LiveCenterUpNextSection
                   agentActorId={filter.agentActorId}
-                  agentOptions={model.agentOptions}
+                  agentOptions={upNextAgentOptions}
                   onPromoted={handleOpenItem}
                   query={filter.query}
                   tenantId={tenantId}

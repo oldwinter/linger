@@ -2440,6 +2440,7 @@ func (s *Service) applyConfigUpdateTx(
 	repos := prevRepos
 	channels := prevChannels
 
+	prevCadencePreset := current.CadencePreset
 	if req.CadencePreset != nil {
 		preset := string(*req.CadencePreset)
 		switch preset {
@@ -2450,8 +2451,12 @@ func (s *Service) applyConfigUpdateTx(
 		case "daily":
 			cadencePreset = preset
 			intervalHours = 24
+			weekdaysOnly = false
 		case "custom_hours":
 			cadencePreset = preset
+			if prevCadencePreset != "custom_hours" {
+				weekdaysOnly = false
+			}
 		default:
 			return store.AgentLookAroundConfig{}, fmt.Errorf("%w: unsupported cadence_preset %q", ErrInvalid, preset)
 		}
@@ -2460,9 +2465,11 @@ func (s *Service) applyConfigUpdateTx(
 		if *req.IntervalHours < 1 || *req.IntervalHours > 168 {
 			return store.AgentLookAroundConfig{}, fmt.Errorf("%w: interval_hours must be between 1 and 168", ErrInvalid)
 		}
-		intervalHours = *req.IntervalHours
+		if cadencePreset == "custom_hours" {
+			intervalHours = *req.IntervalHours
+		}
 	}
-	if req.WeekdaysOnly != nil {
+	if req.WeekdaysOnly != nil && cadencePreset != "weekdays_4h" {
 		weekdaysOnly = *req.WeekdaysOnly
 	}
 	if req.ActiveHoursStart != nil {

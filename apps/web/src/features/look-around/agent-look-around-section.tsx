@@ -46,6 +46,7 @@ type SuggestionStatusFilter =
 interface ConfigDraft {
   cadencePreset: LookAroundCadencePreset;
   intervalHours: string;
+  weekdaysOnly: boolean;
   activeHoursStart: string;
   activeHoursEnd: string;
   timezone: string;
@@ -171,12 +172,19 @@ function parseStrictIntegerInRange(
 }
 
 function draftFromConfig(config: LookAroundConfig): ConfigDraft {
+  const cadencePreset: LookAroundCadencePreset =
+    typeof config.cadence_preset === "string" && config.cadence_preset
+      ? config.cadence_preset
+      : "weekdays_4h";
   return {
-    cadencePreset:
-      typeof config.cadence_preset === "string" && config.cadence_preset
-        ? config.cadence_preset
-        : "weekdays_4h",
+    cadencePreset,
     intervalHours: formatFiniteNumberInput(config.interval_hours),
+    weekdaysOnly:
+      cadencePreset === "weekdays_4h"
+        ? true
+        : typeof config.weekdays_only === "boolean"
+          ? config.weekdays_only
+          : false,
     activeHoursStart: formatFiniteNumberInput(config.active_hours_start),
     activeHoursEnd: formatFiniteNumberInput(config.active_hours_end),
     timezone: typeof config.timezone === "string" ? config.timezone : "UTC",
@@ -245,9 +253,11 @@ function priorityToneClass(priority: LookAroundSuggestionPriority): string {
 export function AgentLookAroundSection({
   tenantId,
   agentId,
+  canEdit = true,
 }: {
   tenantId: string;
   agentId: string;
+  canEdit?: boolean;
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -499,6 +509,7 @@ export function AgentLookAroundSection({
   }, [commitDismiss, pendingDismiss]);
 
   function queueDismiss(item: LookAroundSuggestion) {
+    if (!canEdit) return;
     setActionError(null);
     if (pendingDismiss && pendingDismiss.item.id !== item.id) {
       commitDismiss(pendingDismiss.item.id);
@@ -543,14 +554,12 @@ export function AgentLookAroundSection({
 
   function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft) return;
+    if (!draft || !canEdit) return;
     const nextErrors: ConfigFieldErrors = {};
     const requiresInterval = draft.cadencePreset === "custom_hours";
-    const intervalHours = parseStrictIntegerInRange(
-      draft.intervalHours,
-      1,
-      168,
-    );
+    const intervalHours = requiresInterval
+      ? parseStrictIntegerInRange(draft.intervalHours, 1, 168)
+      : null;
     if (requiresInterval && intervalHours === null) {
       nextErrors.intervalHours = t(m.intervalHoursRangeError);
     }
@@ -599,9 +608,14 @@ export function AgentLookAroundSection({
     }
 
     setFieldErrors({});
+    const weekdaysOnly =
+      draft.cadencePreset === "weekdays_4h" ? true : draft.weekdaysOnly;
     updateConfigMutation.mutate({
       cadence_preset: draft.cadencePreset,
-      ...(intervalHours !== null ? { interval_hours: intervalHours } : {}),
+      ...(requiresInterval && intervalHours !== null
+        ? { interval_hours: intervalHours }
+        : {}),
+      weekdays_only: weekdaysOnly,
       active_hours_start: activeHoursStart,
       active_hours_end: activeHoursEnd,
       timezone: draft.timezone.trim() || "UTC",
@@ -644,6 +658,7 @@ export function AgentLookAroundSection({
         : 3;
 
   let openOrdinal = 0;
+  const formDisabled = !canEdit || updateConfigMutation.isPending;
 
   return (
     <section
@@ -667,11 +682,15 @@ export function AgentLookAroundSection({
         </div>
         <Button
           disabled={
+            !canEdit ||
             triggerRunMutation.isPending ||
             configQuery.isLoading ||
             config?.last_status === "running"
           }
-          onClick={() => triggerRunMutation.mutate()}
+          onClick={() => {
+            if (!canEdit) return;
+            triggerRunMutation.mutate();
+          }}
           size="compact"
           tone="secondary"
           type="button"
@@ -682,6 +701,15 @@ export function AgentLookAroundSection({
           </span>
         </Button>
       </div>
+
+      {!canEdit ? (
+        <p
+          className="rounded-lg border border-border/70 bg-sidebar-muted/60 px-3 py-2 text-xs text-muted-foreground"
+          role="status"
+        >
+          {t(m.ownerOnlyHint)}
+        </p>
+      ) : null}
 
       {configQuery.isLoading ? (
         <p className="px-2 py-3 text-xs text-muted-foreground" role="status">
@@ -738,10 +766,11 @@ export function AgentLookAroundSection({
                 aria-checked={Boolean(config.enabled)}
                 aria-label={t(m.toggleLabel)}
                 className="group relative inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
-                disabled={updateConfigMutation.isPending}
-                onClick={() =>
-                  updateConfigMutation.mutate({ enabled: !config.enabled })
-                }
+                disabled={formDisabled}
+                onClick={() => {
+                  if (!canEdit) return;
+                  updateConfigMutation.mutate({ enabled: !config.enabled });
+                }}
                 role="switch"
                 type="button"
               >
@@ -830,12 +859,15 @@ export function AgentLookAroundSection({
                 <Select
                   aria-label={t(m.cadenceLabel)}
                   className="h-8 text-xs"
+                  disabled={formDisabled}
                   id={`${formId}-preset`}
-                  onValueChange={(value) =>
+                  onValueChange={(value) => {
+                    const nextPreset = value as LookAroundCadencePreset;
                     patchDraft({
-                      cadencePreset: value as LookAroundCadencePreset,
-                    })
-                  }
+                      cadencePreset: nextPreset,
+                      weekdaysOnly: nextPreset === "weekdays_4h",
+                    });
+                  }}
                   value={draft.cadencePreset}
                 >
                   <SelectItem value="weekdays_4h">
@@ -853,7 +885,8 @@ export function AgentLookAroundSection({
                   {t(m.timezoneLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={formDisabled}
                   id={`${formId}-timezone`}
                   onChange={(event) =>
                     patchDraft({ timezone: event.target.value })
@@ -875,11 +908,12 @@ export function AgentLookAroundSection({
                         : undefined
                     }
                     aria-invalid={fieldErrors.intervalHours ? true : undefined}
-                    className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
                       fieldErrors.intervalHours
                         ? "border-app-danger"
                         : "border-border"
                     }`}
+                    disabled={formDisabled}
                     max={168}
                     min={1}
                     onChange={(event) =>
@@ -901,6 +935,22 @@ export function AgentLookAroundSection({
                 </label>
               ) : null}
 
+              {draft.cadencePreset !== "weekdays_4h" ? (
+                <label className="flex min-h-9 cursor-pointer items-center gap-2 text-xs text-foreground has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60 sm:col-span-2 md:min-h-8">
+                  <input
+                    checked={draft.weekdaysOnly}
+                    className="size-4 rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed"
+                    disabled={formDisabled}
+                    id={`${formId}-weekdays-only`}
+                    onChange={(event) =>
+                      patchDraft({ weekdaysOnly: event.target.checked })
+                    }
+                    type="checkbox"
+                  />
+                  <span className="font-medium">{t(m.weekdaysOnlyLabel)}</span>
+                </label>
+              ) : null}
+
               <label className="flex flex-col gap-1 text-xs">
                 <span className="font-medium text-foreground">
                   {t(m.maxDurationLabel)}
@@ -912,11 +962,12 @@ export function AgentLookAroundSection({
                       : undefined
                   }
                   aria-invalid={fieldErrors.maxDurationSec ? true : undefined}
-                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
                     fieldErrors.maxDurationSec
                       ? "border-app-danger"
                       : "border-border"
                   }`}
+                  disabled={formDisabled}
                   max={1800}
                   min={60}
                   onChange={(event) =>
@@ -948,11 +999,12 @@ export function AgentLookAroundSection({
                       : undefined
                   }
                   aria-invalid={fieldErrors.activeHoursStart ? true : undefined}
-                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
                     fieldErrors.activeHoursStart
                       ? "border-app-danger"
                       : "border-border"
                   }`}
+                  disabled={formDisabled}
                   max={23}
                   min={0}
                   onChange={(event) =>
@@ -984,11 +1036,12 @@ export function AgentLookAroundSection({
                       : undefined
                   }
                   aria-invalid={fieldErrors.activeHoursEnd ? true : undefined}
-                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
                     fieldErrors.activeHoursEnd
                       ? "border-app-danger"
                       : "border-border"
                   }`}
+                  disabled={formDisabled}
                   max={24}
                   min={1}
                   onChange={(event) =>
@@ -1016,7 +1069,8 @@ export function AgentLookAroundSection({
                   {t(m.scopeReposLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={formDisabled}
                   onChange={(event) =>
                     patchDraft({ scopeReposText: event.target.value })
                   }
@@ -1030,7 +1084,8 @@ export function AgentLookAroundSection({
                   {t(m.scopeChannelsLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={formDisabled}
                   onChange={(event) =>
                     patchDraft({ scopeChannelsText: event.target.value })
                   }
@@ -1057,7 +1112,7 @@ export function AgentLookAroundSection({
                 ) : null}
               </div>
               <Button
-                disabled={updateConfigMutation.isPending}
+                disabled={formDisabled}
                 size="compact"
                 tone="primary"
                 type="submit"
@@ -1278,7 +1333,8 @@ export function AgentLookAroundSection({
                       ) : null}
                     </div>
 
-                    {item.status === "open" || item.status === "snoozed" ? (
+                    {canEdit &&
+                    (item.status === "open" || item.status === "snoozed") ? (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           disabled={busy}

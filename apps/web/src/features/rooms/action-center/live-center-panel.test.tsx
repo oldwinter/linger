@@ -321,7 +321,7 @@ describe("LiveCenterPanel", () => {
         waiting_work_items: [],
       }))
       .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
-        items: [{ actor: codexActor }],
+        items: [{ actor: codexActor, created_by: ownerActor }],
         page: { has_more: false },
       }))
       .on("GET", "/v0/rooms/{roomId}/routines", () => ({
@@ -581,5 +581,191 @@ describe("LiveCenterPanel", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it("gates Look Around write actions in Up Next to Agents owned by the signed-in user so colleague Agents never trigger 403", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const colleagueActor = {
+      display_name: "Bob",
+      id: "actor-colleague-bob",
+      kind: "human" as const,
+      tenant_id: tenantId,
+    };
+    const ownAgent = {
+      display_name: "My Codex",
+      id: "actor-agent-mine",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const colleagueAgent = {
+      display_name: "Bob Ops Bot",
+      id: "actor-agent-bob",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: ownAgent,
+        id: "room-mine",
+        kind: "direct",
+        latest_room_seq: 1,
+        name: "My Codex",
+        read_through_room_seq: 1,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: colleagueActor,
+        direct_peer: colleagueAgent,
+        id: "room-bob",
+        kind: "direct",
+        latest_room_seq: 1,
+        name: "Bob Ops Bot",
+        read_through_room_seq: 1,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    const runTargets: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          { actor: ownAgent, created_by: ownerActor },
+          { actor: colleagueAgent, created_by: colleagueActor },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        enabled: true,
+        interval_hours: 4,
+        last_status: "idle",
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        ({ params }) => ({
+          items:
+            params.agentId === ownAgent.id
+              ? [
+                  {
+                    created_at: "2026-12-12T10:00:00Z",
+                    id: "sug-mine",
+                    status: "open",
+                    summary: "Owned suggestion",
+                    title: "Owner actionable item",
+                  },
+                ]
+              : [
+                  {
+                    created_at: "2026-12-12T10:05:00Z",
+                    id: "sug-colleague",
+                    status: "open",
+                    summary: "Colleague workspace suggestion",
+                    title: "Colleague read-only item",
+                  },
+                ],
+          page: { has_more: false },
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+        ({ params }) => {
+          runTargets.push(params.agentId!);
+          if (params.agentId === colleagueAgent.id) {
+            return new Response(null, { status: 403 });
+          }
+          return { status: "queued" };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+
+    const ownCard = await screen.findByTestId(
+      "live-center-suggestion-sug-mine",
+    );
+    const colleagueCard = await screen.findByTestId(
+      "live-center-suggestion-sug-colleague",
+    );
+
+    // Own Agent suggestion exposes Start & Dismiss; colleague Agent suggestion is strictly read-only.
+    expect(
+      within(ownCard).getByRole("button", { name: "Start" }),
+    ).toBeVisible();
+    expect(
+      within(ownCard).getByRole("button", { name: /Dismiss/ }),
+    ).toBeVisible();
+    expect(
+      within(colleagueCard).queryByRole("button", { name: "Start" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(colleagueCard).queryByRole("button", { name: /Dismiss/ }),
+    ).not.toBeInTheDocument();
+
+    // Clicking Look now triggers a sweep ONLY for the owned Agent, never the colleague's Agent.
+    fireEvent.click(await screen.findByRole("button", { name: "Look now" }));
+    await waitFor(() => expect(runTargets).toEqual([ownAgent.id]));
+
+    // Filtering specifically to the colleague-owned Agent hides Look now completely.
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    const popover = screen.getByTestId("live-center-filter-popover");
+    fireEvent.click(
+      within(popover).getByRole("button", { name: /Bob Ops Bot/ }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Look now" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(
+        screen.getByTestId("live-center-suggestion-sug-colleague"),
+      ).queryByRole("button", { name: "Start" }),
+    ).not.toBeInTheDocument();
   });
 });

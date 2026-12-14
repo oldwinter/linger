@@ -407,7 +407,11 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-look-around`}
         >
           <Suspense fallback={null}>
-            <AgentLookAroundSection agentId={actor.id} tenantId={tenantId} />
+            <AgentLookAroundSection
+              agentId={actor.id}
+              canEdit={canEditIdentity}
+              tenantId={tenantId}
+            />
           </Suspense>
         </div>
       ) : null}
