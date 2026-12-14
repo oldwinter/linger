@@ -457,9 +457,46 @@ func parseSweepCommand(command string) ([]string, string) {
 	return words, ""
 }
 
+// ReadOnlyGitInvocation holds the parsed global -C directories, subcommand
+// name, and subcommand arguments from a validated read-only git invocation.
+type ReadOnlyGitInvocation struct {
+	GlobalCDirs []string
+	Subcommand  string
+	SubArgs     []string
+}
+
 // ValidateReadOnlyGit checks whether git arguments satisfy the read-only allowlist.
 func ValidateReadOnlyGit(args []string) (bool, string) {
 	return validateReadOnlyGit(args)
+}
+
+// ValidateReadOnlyGitInWorkspace validates git arguments against the read-only
+// allowlist and protected workspace paths, returning the parsed invocation so
+// callers such as precheck share the exact same subcommand and flag logic.
+func ValidateReadOnlyGitInWorkspace(args []string, workspace string) (ReadOnlyGitInvocation, bool, string) {
+	return validateAndParseReadOnlyGitInWorkspace(args, workspace)
+}
+
+// ExtractGitSubcommand skips standard git global flags before the subcommand
+// and returns the subcommand name and its remaining arguments.
+func ExtractGitSubcommand(args []string) (string, []string) {
+	idx := 0
+	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
+		flag := args[idx]
+		if flag == "--" {
+			return "", nil
+		}
+		switch flag {
+		case "-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source":
+			idx += 2
+		default:
+			idx++
+		}
+	}
+	if idx >= len(args) {
+		return "", nil
+	}
+	return args[idx], args[idx+1:]
 }
 
 // ValidateReadOnlyGH checks whether gh arguments satisfy the read-only allowlist.
@@ -480,9 +517,15 @@ func validateReadOnlyGit(args []string) (bool, string) {
 }
 
 func validateReadOnlyGitInWorkspace(args []string, workspace string) (bool, string) {
+	_, ok, reason := validateAndParseReadOnlyGitInWorkspace(args, workspace)
+	return ok, reason
+}
+
+func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (ReadOnlyGitInvocation, bool, string) {
 	if len(args) == 0 {
-		return false, "git requires an allowlisted read-only subcommand"
+		return ReadOnlyGitInvocation{}, false, "git requires an allowlisted read-only subcommand"
 	}
+	var globalCDirs []string
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
 		flag := args[idx]
@@ -491,60 +534,142 @@ func validateReadOnlyGitInWorkspace(args []string, workspace string) (bool, stri
 			idx++
 		case flag == "-C":
 			if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "" || strings.HasPrefix(args[idx+1], "-") {
-				return false, "git -C requires a repository directory path"
+				return ReadOnlyGitInvocation{}, false, "git -C requires a repository directory path"
 			}
 			if isSweepProtectedPath(args[idx+1], workspace) {
-				return false, fmt.Sprintf("git -C protected path %q is forbidden in read_only_sweep mode", args[idx+1])
+				return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git -C protected path %q is forbidden in read_only_sweep mode", args[idx+1])
 			}
+			globalCDirs = append(globalCDirs, args[idx+1])
 			idx += 2
 		default:
-			return false, fmt.Sprintf("git global flag %q is forbidden in read_only_sweep mode", flag)
+			return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git global flag %q is forbidden in read_only_sweep mode", flag)
 		}
 	}
 	if idx >= len(args) {
-		return false, "git requires an allowlisted read-only subcommand"
+		return ReadOnlyGitInvocation{}, false, "git requires an allowlisted read-only subcommand"
 	}
 	subcommand := args[idx]
 	subArgs := args[idx+1:]
+	inv := ReadOnlyGitInvocation{
+		GlobalCDirs: globalCDirs,
+		Subcommand:  subcommand,
+		SubArgs:     subArgs,
+	}
 
 	for _, arg := range subArgs {
-		if reason := checkBannedGitArg(arg); reason != "" {
-			return false, reason
+		if reason := checkBannedGitArgForSubcommand(subcommand, arg); reason != "" {
+			return ReadOnlyGitInvocation{}, false, reason
 		}
 		if reason := checkGitProtectedOperand(arg, workspace); reason != "" {
-			return false, reason
+			return ReadOnlyGitInvocation{}, false, reason
+		}
+		if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq && eqVal != "" {
+			if name == "--relative" || name == "--skip-to" || name == "--rotate-to" || name == "--prefix" || name == "--git-path" {
+				if reason := checkGitProtectedOperand(eqVal, workspace); reason != "" {
+					return ReadOnlyGitInvocation{}, false, reason
+				}
+			}
+		}
+		if (subcommand == "log" || subcommand == "show") && strings.HasPrefix(arg, "-L") && len(arg) > 2 {
+			if reason := checkGitProtectedOperand(arg[2:], workspace); reason != "" {
+				return ReadOnlyGitInvocation{}, false, reason
+			}
 		}
 	}
 
 	switch subcommand {
 	case "status", "log", "show", "rev-parse", "ls-files", "ls-tree", "rev-list", "merge-base", "describe", "shortlog", "blame":
-		return true, ""
+		return inv, true, ""
 	case "diff":
-		for _, arg := range subArgs {
-			if arg == "--no-index" {
-				return false, "git diff --no-index is forbidden in read_only_sweep mode"
-			}
+		if ok, reason := validateReadOnlyGitDiff(subArgs, workspace); !ok {
+			return ReadOnlyGitInvocation{}, false, reason
 		}
-		return true, ""
+		return inv, true, ""
 	case "branch":
-		return validateReadOnlyGitBranch(subArgs)
+		if ok, reason := validateReadOnlyGitBranch(subArgs); !ok {
+			return ReadOnlyGitInvocation{}, false, reason
+		}
+		return inv, true, ""
 	case "tag":
-		return validateReadOnlyGitTag(subArgs)
+		if ok, reason := validateReadOnlyGitTag(subArgs); !ok {
+			return ReadOnlyGitInvocation{}, false, reason
+		}
+		return inv, true, ""
 	case "remote":
-		return validateReadOnlyGitRemote(subArgs)
+		if ok, reason := validateReadOnlyGitRemote(subArgs); !ok {
+			return ReadOnlyGitInvocation{}, false, reason
+		}
+		return inv, true, ""
 	default:
-		return false, fmt.Sprintf("git subcommand %q is not in the read_only_sweep allowlist", subcommand)
+		return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git subcommand %q is not in the read_only_sweep allowlist", subcommand)
+	}
+}
+
+func validateReadOnlyGitDiff(subArgs []string, workspace string) (bool, string) {
+	afterDoubleDash := false
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && arg == "--no-index" {
+			return false, "git diff --no-index is forbidden in read_only_sweep mode"
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
+				if (name == "--relative" || name == "--skip-to" || name == "--rotate-to") && isGitExternalPathOperand(eqVal, workspace) {
+					return false, fmt.Sprintf("git diff external path %q is forbidden in read_only_sweep mode", arg)
+				}
+				continue
+			}
+			if isGitDiffNonPathValueFlag(arg) && i+1 < len(subArgs) {
+				i++
+			}
+			continue
+		}
+		// Reject external path operands that trigger git diff's implicit --no-index
+		// mode to read arbitrary files outside the repository.
+		if isGitExternalPathOperand(arg, workspace) {
+			return false, fmt.Sprintf("git diff external path %q is forbidden in read_only_sweep mode", arg)
+		}
+	}
+	return true, ""
+}
+
+func isGitDiffNonPathValueFlag(flag string) bool {
+	switch flag {
+	case "-S", "-G", "-I", "-U", "-l",
+		"--diff-algorithm", "--diff-filter", "--anchored", "--word-diff-regex",
+		"--ws-error-highlight", "--src-prefix", "--dst-prefix", "--line-prefix",
+		"--inter-hunk-context", "--output-indicator-new", "--output-indicator-old",
+		"--output-indicator-context", "--stat-width", "--stat-name-width",
+		"--stat-graph-width", "--stat-count", "--color-moved-ws", "--find-object",
+		"--max-depth":
+		return true
+	default:
+		return false
 	}
 }
 
 // CheckBannedReadOnlyGitFlag returns a non-empty denial reason if arg matches
 // a file-reading, config-injecting, or otherwise unsafe git flag in read-only
 // contexts (including unambiguous git parse-options prefix abbreviations).
+// Callers that know the git subcommand should use
+// CheckBannedReadOnlyGitSubcommandFlag so subcommand-specific flags are also enforced.
 func CheckBannedReadOnlyGitFlag(arg string) string {
-	return checkBannedGitArg(arg)
+	return checkBannedGitArgForSubcommand("", arg)
 }
 
-func checkBannedGitArg(arg string) string {
+// CheckBannedReadOnlyGitSubcommandFlag returns a non-empty denial reason if arg
+// matches a globally banned or subcommand-specific unsafe git flag (including
+// unambiguous long-option prefix abbreviations and bundled short-option clusters
+// such as git blame/annotate -S, git ls-files -mX, or git diff/log/show -wO).
+func CheckBannedReadOnlyGitSubcommandFlag(subcommand, arg string) string {
+	return checkBannedGitArgForSubcommand(subcommand, arg)
+}
+
+func checkBannedGitArgForSubcommand(subcommand, arg string) string {
 	bannedPrefixes := []string{
 		"--config",
 		"--config-env",
@@ -565,9 +690,16 @@ func checkBannedGitArg(arg string) string {
 		"--exclude-per-directory",
 		"--ignore-revs-file",
 		"--mailmap",
+		"--use-mailmap",
 		"--pathspec-from-file",
 		"--file",
 		"--no-index",
+		"--resolve-git-dir",
+		"--parseopt",
+		"--attr-source",
+		"--paginate",
+		"--open-files-in-pager",
+		"--ext-grep",
 	}
 	for _, prefix := range bannedPrefixes {
 		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
@@ -575,7 +707,8 @@ func checkBannedGitArg(arg string) string {
 		}
 	}
 	// Git parse-options accepts unambiguous long-option prefix abbreviations
-	// (for example --con=<path> for git blame --contents=<path>).
+	// (for example --con=<path> for git blame --contents=<path>, --exclude-f
+	// for git ls-files --exclude-from, or --exclude-p for --exclude-per-directory).
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
 		abbreviatedBanned := []struct {
@@ -584,10 +717,11 @@ func checkBannedGitArg(arg string) string {
 		}{
 			{"--contents", len("--con")},
 			{"--ignore-revs-file", len("--ignore-revs")},
-			{"--pathspec-from-file", len("--pathspec-from")},
-			{"--exclude-from", len("--exclude-fr")},
-			{"--exclude-per-directory", len("--exclude-per")},
+			{"--pathspec-from-file", len("--pathspec-fr")},
+			{"--exclude-from", len("--exclude-f")},
+			{"--exclude-per-directory", len("--exclude-p")},
 			{"--orderfile", len("--orderf")},
+			{"--open-files-in-pager", len("--open-files")},
 		}
 		for _, banned := range abbreviatedBanned {
 			if len(flagName) >= banned.minLen && strings.HasPrefix(banned.full, flagName) {
@@ -604,7 +738,68 @@ func checkBannedGitArg(arg string) string {
 	if arg == "-X" || (strings.HasPrefix(arg, "-X") && !strings.HasPrefix(arg, "--")) {
 		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 	}
+
+	sub := strings.ToLower(strings.TrimSpace(subcommand))
+	switch sub {
+	case "blame", "annotate":
+		// In git blame / git annotate, -S <revs-file> / -S<revs-file> (standalone,
+		// sticky, or bundled after boolean short flags like -nS, -wS, -bnS) reads
+		// arbitrary files from disk as grafts/revs-file and leaks every invalid line
+		// to stderr with exit code 0. Value-taking short options (-L, -C, -M, -G,
+		// -I, -U) consume the remainder of the token as their operand.
+		if hasBundledGitShortFlag(arg, 'S', "LCMGIU") {
+			return fmt.Sprintf("git %s flag %q is forbidden in read_only_sweep mode", sub, arg)
+		}
+	case "ls-files":
+		// In git ls-files, -X <file> / -X<file> (--exclude-from) can be bundled
+		// after any boolean short flag (for example -mX<file>, -iX<file>, -zX<file>).
+		// Only -x <pattern> consumes the remainder of the short-option token.
+		if hasBundledGitShortFlag(arg, 'X', "x") {
+			return fmt.Sprintf("git %s flag %q is forbidden in read_only_sweep mode", sub, arg)
+		}
+	case "diff", "log", "show", "rev-list", "shortlog":
+		// In diff/log/show, -O <orderfile> / -O<orderfile> can be bundled after
+		// boolean diff short flags (for example -wO<file>, -pO<file>, -uO<file>).
+		// Value-taking short options (-S, -G, -I, -L, -U, -B, -C, -M, -l, -n, -X)
+		// consume the remainder of the token as their operand, preserving pickaxe
+		// queries such as git log -S<string> / git diff -S<string>.
+		if hasBundledGitShortFlag(arg, 'O', "SGILUBCMlnX") {
+			return fmt.Sprintf("git %s flag %q is forbidden in read_only_sweep mode", sub, arg)
+		}
+	case "grep":
+		// Defense-in-depth (grep is not allowlisted): block -f <pattern-file>
+		// and -O <pager> in standalone, sticky, and bundled forms.
+		if hasBundledGitShortFlag(arg, 'f', "eABCmO") || hasBundledGitShortFlag(arg, 'O', "eABCmf") {
+			return fmt.Sprintf("git %s flag %q is forbidden in read_only_sweep mode", sub, arg)
+		}
+	case "tag":
+		// Defense-in-depth (validateReadOnlyGitTag also strictly allowlists flags):
+		// block -F <message-file> in standalone, sticky, and bundled forms.
+		if hasBundledGitShortFlag(arg, 'F', "mun") {
+			return fmt.Sprintf("git %s flag %q is forbidden in read_only_sweep mode", sub, arg)
+		}
+	}
 	return ""
+}
+
+// hasBundledGitShortFlag reports whether single-dash option token arg invokes
+// short option target either directly (-X, -Xval) or bundled after boolean
+// short flags (-abX, -abXval). Any short option byte in valueTakingFlags
+// consumes the remainder of the token as its argument, stopping the flag scan.
+func hasBundledGitShortFlag(arg string, target byte, valueTakingFlags string) bool {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		ch := arg[i]
+		if ch == target {
+			return true
+		}
+		if strings.IndexByte(valueTakingFlags, ch) >= 0 {
+			return false
+		}
+	}
+	return false
 }
 
 func checkGitProtectedOperand(arg, workspace string) string {
@@ -614,11 +809,77 @@ func checkGitProtectedOperand(arg, workspace string) string {
 	if isSweepProtectedPath(arg, workspace) {
 		return fmt.Sprintf("git access to protected path %q is forbidden in read_only_sweep mode", arg)
 	}
-	// Guard rev:path object specs (for example HEAD:.env or main:.ssh/id_rsa).
-	if _, pathPart, ok := strings.Cut(arg, ":"); ok && pathPart != "" && isSweepProtectedPath(pathPart, workspace) {
-		return fmt.Sprintf("git access to protected path %q is forbidden in read_only_sweep mode", pathPart)
+	// Guard rev:path, :stage:path, and -L range:path specs (for example
+	// HEAD:.env, :0:.env, :func:.env, or main:.ssh/id_rsa).
+	for rest := arg; ; {
+		_, pathPart, ok := strings.Cut(rest, ":")
+		if !ok || pathPart == "" {
+			break
+		}
+		if isSweepProtectedPath(pathPart, workspace) {
+			return fmt.Sprintf("git access to protected path %q is forbidden in read_only_sweep mode", pathPart)
+		}
+		rest = pathPart
 	}
 	return ""
+}
+
+// LooksLikeExternalGitPath reports whether arg resembles an absolute,
+// home-relative, Windows drive-qualified, or parent-traversing filesystem path
+// while permitting git revision ranges such as A..B or HEAD~1.
+func LooksLikeExternalGitPath(arg string) bool {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return false
+	}
+	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, `\`) || strings.HasPrefix(arg, "~") {
+		return true
+	}
+	if filepath.IsAbs(arg) || isWindowsDrivePath(arg) {
+		return true
+	}
+	if arg == ".." || strings.HasPrefix(arg, "../") || strings.HasPrefix(arg, `..\`) ||
+		strings.Contains(arg, "/../") || strings.Contains(arg, `\..\`) ||
+		strings.HasSuffix(arg, "/..") || strings.HasSuffix(arg, `\..`) {
+		return true
+	}
+	return false
+}
+
+func isWindowsDrivePath(s string) bool {
+	return len(s) >= 2 &&
+		((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
+		s[1] == ':' &&
+		(len(s) == 2 || s[2] == '/' || s[2] == '\\')
+}
+
+func isGitExternalPathOperand(arg, workspace string) bool {
+	if arg == "" {
+		return false
+	}
+	for rest := arg; ; {
+		_, pathPart, ok := strings.Cut(rest, ":")
+		if !ok || pathPart == "" {
+			break
+		}
+		if isSingleExternalGitPath(pathPart, workspace) {
+			return true
+		}
+		rest = pathPart
+	}
+	return isSingleExternalGitPath(arg, workspace)
+}
+
+func isSingleExternalGitPath(candidate, workspace string) bool {
+	if !LooksLikeExternalGitPath(candidate) {
+		return false
+	}
+	if workspace != "" && filepath.IsAbs(workspace) && filepath.IsAbs(candidate) {
+		rel, err := filepath.Rel(filepath.Clean(workspace), filepath.Clean(candidate))
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateReadOnlyGitBranch(args []string) (bool, string) {

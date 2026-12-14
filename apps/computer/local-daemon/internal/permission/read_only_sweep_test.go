@@ -3,6 +3,7 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -86,13 +87,29 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 		{Action: Action{Tool: "grep_search", Input: `{"query":"func main"}`}},
 		{Action: Action{Tool: "Bash", Command: "git status --short"}},
 		{Action: Action{Tool: "Bash", Command: "git -C /tmp/repo log -n 10 --oneline"}},
+		{Action: Action{Tool: "Bash", Command: `git log -S"foo"`}},
+		{Action: Action{Tool: "Bash", Command: "git log -S'foo'"}},
+		{Action: Action{Tool: "Bash", Command: "git log -S foo"}},
+		{Action: Action{Tool: "Bash", Command: "git log -SOrderBy"}},
+		{Action: Action{Tool: "Bash", Command: "git log -L 1,5:README.md"}},
 		{Action: Action{Tool: "Bash", Command: "git --no-pager diff --stat HEAD~1"}},
+		{Action: Action{Tool: "Bash", Command: `git diff -S"foo"`}},
+		{Action: Action{Tool: "Bash", Command: "git diff -S foo"}},
+		{Action: Action{Tool: "Bash", Command: "git diff -SOrderBy"}},
+		{Action: Action{Tool: "Bash", Command: "git blame README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git blame -L 1,5 README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git blame -L:SearchFunc README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git blame -nL:SearchFunc README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git blame -w -n README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git blame -C README.md"}},
+		{Action: Action{Tool: "Bash", Command: "git --no-pager blame -L 1,5 README.md"}},
 		{Action: Action{Tool: "Bash", Command: "git show HEAD:README.md"}},
 		{Action: Action{Tool: "Bash", Command: "git branch --list"}},
 		{Action: Action{Tool: "Bash", Command: "git branch --list 'feat/*'"}},
 		{Action: Action{Tool: "Bash", Command: "git branch --show-current"}},
 		{Action: Action{Tool: "Bash", Command: "git rev-parse --abbrev-ref HEAD"}},
 		{Action: Action{Tool: "Bash", Command: "git ls-files apps/teamhub"}},
+		{Action: Action{Tool: "Bash", Command: "git ls-files -x '*.XML'"}},
 		{Action: Action{Tool: "Bash", Command: "git tag --list 'v*'"}},
 		{Action: Action{Tool: "Bash", Command: "git remote -v"}},
 		{Action: Action{Tool: "Bash", Command: "gh pr list --state open --limit 10"}},
@@ -281,7 +298,45 @@ func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.
 		{"git ls-files --pathspec-from-file", Request{Action: Action{Tool: "Bash", Command: "git ls-files --pathspec-from-file=/etc/passwd"}}},
 		{"git ls-files -X file", Request{Action: Action{Tool: "Bash", Command: "git ls-files -X /etc/passwd"}}},
 		{"git ls-files attached -Xfile", Request{Action: Action{Tool: "Bash", Command: "git ls-files -X.env"}}},
+		{"git ls-files bundled -mX file", Request{Action: Action{Tool: "Bash", Command: "git ls-files -mX/etc/passwd"}}},
+		{"git ls-files bundled -iX .env", Request{Action: Action{Tool: "Bash", Command: "git ls-files -iX.env"}}},
+		{"git ls-files bundled -zX space outside", Request{Action: Action{Tool: "Bash", Command: "git ls-files -zX ../outside_secret.txt"}}},
+		{"git ls-files abbreviated --exclude-f=", Request{Action: Action{Tool: "Bash", Command: "git ls-files --exclude-f=/etc/passwd"}}},
+		{"git ls-files abbreviated --exclude-p=", Request{Action: Action{Tool: "Bash", Command: "git ls-files --exclude-p=.env"}}},
 		{"git ls-files --exclude-per-directory", Request{Action: Action{Tool: "Bash", Command: "git ls-files --exclude-per-directory=.env"}}},
+		// #1149 reopen: git blame/annotate -S (standalone, sticky, bundled, global flags) and file-read hardening.
+		{"git blame -S sticky abs", Request{Action: Action{Tool: "Bash", Command: "git blame -S/tmp/outside_secret.txt README.md"}}},
+		{"git blame -S single-quoted sticky abs", Request{Action: Action{Tool: "Bash", Command: "git blame '-S/tmp/outside_secret.txt' README.md"}}},
+		{"git blame -S space abs", Request{Action: Action{Tool: "Bash", Command: "git blame -S /tmp/outside_secret.txt README.md"}}},
+		{"git blame -S sticky parent traversal", Request{Action: Action{Tool: "Bash", Command: "git blame -S../outside_secret.txt README.md"}}},
+		{"git blame -S space parent traversal", Request{Action: Action{Tool: "Bash", Command: "git blame -S ../outside_secret.txt README.md"}}},
+		{"git blame -S sticky .env", Request{Action: Action{Tool: "Bash", Command: "git blame -S.env README.md"}}},
+		{"git blame -S space .env", Request{Action: Action{Tool: "Bash", Command: "git blame -S .env README.md"}}},
+		{"git blame bundled -nS.env", Request{Action: Action{Tool: "Bash", Command: "git blame -nS.env README.md"}}},
+		{"git blame bundled -nS space outside", Request{Action: Action{Tool: "Bash", Command: "git blame -nS /tmp/outside_secret.txt README.md"}}},
+		{"git blame bundled -wS sticky outside", Request{Action: Action{Tool: "Bash", Command: "git blame -wS/tmp/outside_secret.txt README.md"}}},
+		{"git blame bundled -wS space .env", Request{Action: Action{Tool: "Bash", Command: "git blame -wS .env README.md"}}},
+		{"git blame bundled -bnS parent traversal", Request{Action: Action{Tool: "Bash", Command: "git blame -bnS../outside_secret.txt README.md"}}},
+		{"git blame multi-bundled -bfnptlsewS.env", Request{Action: Action{Tool: "Bash", Command: "git blame -bfnptlsewS.env README.md"}}},
+		{"git --no-pager blame -S.env", Request{Action: Action{Tool: "Bash", Command: "git --no-pager blame -S.env README.md"}}},
+		{"git --literal-pathspecs blame -S outside", Request{Action: Action{Tool: "Bash", Command: "git --literal-pathspecs blame -S/tmp/outside_secret.txt README.md"}}},
+		{"git -C repo blame -S.env", Request{Action: Action{Tool: "Bash", Command: "git -C /tmp/repo blame -S.env README.md"}}},
+		{"git annotate -S.env", Request{Action: Action{Tool: "Bash", Command: "git annotate -S.env README.md"}}},
+		{"git annotate -S space outside", Request{Action: Action{Tool: "Bash", Command: "git annotate -S /etc/hosts README.md"}}},
+		{"git -P annotate -S/etc/hosts", Request{Action: Action{Tool: "Bash", Command: "git -P annotate -S/etc/hosts README.md"}}},
+		{"git diff bundled -wO orderfile", Request{Action: Action{Tool: "Bash", Command: "git diff -wO/etc/passwd"}}},
+		{"git diff bundled -pO space .env", Request{Action: Action{Tool: "Bash", Command: "git diff -pO .env"}}},
+		{"git log bundled -wO orderfile", Request{Action: Action{Tool: "Bash", Command: "git log -1 -p -wO/etc/passwd"}}},
+		{"git show bundled -uO orderfile", Request{Action: Action{Tool: "Bash", Command: "git show -uO.env HEAD"}}},
+		{"git diff implicit no-index dev null outside", Request{Action: Action{Tool: "Bash", Command: "git diff /dev/null /tmp/outside_secret.txt"}}},
+		{"git diff implicit no-index parent traversal", Request{Action: Action{Tool: "Bash", Command: "git diff README.md ../outside_secret.txt"}}},
+		{"git diff implicit no-index after double-dash", Request{Action: Action{Tool: "Bash", Command: "git diff -- README.md ../outside_secret.txt"}}},
+		{"git show staged index :0:.env", Request{Action: Action{Tool: "Bash", Command: "git show :0:.env"}}},
+		{"git show staged index :0:./.env", Request{Action: Action{Tool: "Bash", Command: "git show :0:./.env"}}},
+		{"git log -L sticky .env", Request{Action: Action{Tool: "Bash", Command: "git log -L1,1:.env"}}},
+		{"git log -L func .env", Request{Action: Action{Tool: "Bash", Command: "git log -L :SECRET:.env"}}},
+		{"git log --use-mailmap", Request{Action: Action{Tool: "Bash", Command: "git log --use-mailmap -1"}}},
+		{"git rev-parse --resolve-git-dir", Request{Action: Action{Tool: "Bash", Command: "git rev-parse --resolve-git-dir ../outside_secret.txt"}}},
 		{"gh api ./graphql dot-path", Request{Action: Action{Tool: "Bash", Command: "gh api ./graphql"}}},
 		{"gh api /./graphql dot-path", Request{Action: Action{Tool: "Bash", Command: "gh api /./graphql"}}},
 		{"gh api /repos/../graphql traversal", Request{Action: Action{Tool: "Bash", Command: "gh api /repos/../graphql"}}},
@@ -325,5 +380,123 @@ func TestReadOnlySweepAdapterHelpers(t *testing.T) {
 	rules := CodexReadOnlySweepRules()
 	if strings.Contains(rules, "prefix_rule") {
 		t.Fatalf("CodexReadOnlySweepRules must not allow shell prefixes: %q", rules)
+	}
+}
+
+func TestExtractGitSubcommandAndSubcommandFlagChecks(t *testing.T) {
+	t.Parallel()
+
+	subCases := []struct {
+		args    []string
+		wantSub string
+		wantArg string
+	}{
+		{[]string{"blame", "-S.env", "README.md"}, "blame", "-S.env"},
+		{[]string{"--no-pager", "blame", "-S.env", "README.md"}, "blame", "-S.env"},
+		{[]string{"-P", "annotate", "-S/etc/hosts", "README.md"}, "annotate", "-S/etc/hosts"},
+		{[]string{"-C", "/tmp/repo", "--no-pager", "blame", "-nS.env", "README.md"}, "blame", "-nS.env"},
+		{[]string{"-c", "core.pager=cat", "annotate", "-wS", "/etc/hosts"}, "annotate", "-wS"},
+	}
+	for _, tc := range subCases {
+		gotSub, gotArgs := ExtractGitSubcommand(tc.args)
+		if gotSub != tc.wantSub {
+			t.Fatalf("ExtractGitSubcommand(%v) sub=%q, want %q", tc.args, gotSub, tc.wantSub)
+		}
+		if len(gotArgs) == 0 || gotArgs[0] != tc.wantArg {
+			t.Fatalf("ExtractGitSubcommand(%v) args=%v, want first=%q", tc.args, gotArgs, tc.wantArg)
+		}
+		if reason := CheckBannedReadOnlyGitSubcommandFlag(gotSub, gotArgs[0]); reason == "" {
+			t.Fatalf("CheckBannedReadOnlyGitSubcommandFlag(%q, %q) allowed unexpectedly", gotSub, gotArgs[0])
+		}
+	}
+
+	bannedCases := []struct {
+		sub string
+		arg string
+	}{
+		{"blame", "-S"},
+		{"blame", "-S.env"},
+		{"blame", "-S/tmp/outside"},
+		{"blame", "-S../outside"},
+		{"blame", "-nS"},
+		{"blame", "-nS.env"},
+		{"blame", "-wS/tmp/outside"},
+		{"blame", "-bnS../outside"},
+		{"annotate", "-S"},
+		{"annotate", "-S/etc/hosts"},
+		{"annotate", "-nS.env"},
+		{"ls-files", "-X"},
+		{"ls-files", "-X.env"},
+		{"ls-files", "-mX.env"},
+		{"ls-files", "-iX"},
+		{"ls-files", "--exclude-f=/etc/passwd"},
+		{"ls-files", "--exclude-p=.env"},
+		{"diff", "-wO/etc/passwd"},
+		{"log", "-pO.env"},
+		{"show", "-uO"},
+		{"grep", "-f.env"},
+		{"grep", "-if/etc/passwd"},
+		{"grep", "-Osh"},
+		{"grep", "--open-files=sh"},
+		{"tag", "-F.env"},
+		{"tag", "-aF.env"},
+	}
+	for _, tc := range bannedCases {
+		if reason := CheckBannedReadOnlyGitSubcommandFlag(tc.sub, tc.arg); reason == "" {
+			t.Fatalf("CheckBannedReadOnlyGitSubcommandFlag(%q, %q) = empty, want ban", tc.sub, tc.arg)
+		}
+	}
+
+	allowedCases := []struct {
+		sub string
+		arg string
+	}{
+		{"log", "-S"},
+		{"log", "-Sfoo"},
+		{"log", "-SOrderBy"},
+		{"log", "-GOrder"},
+		{"diff", "-S"},
+		{"diff", "-Sfoo"},
+		{"diff", "-SOrderBy"},
+		{"diff", "-IORDER"},
+		{"blame", "-L"},
+		{"blame", "-L:SearchFunc"},
+		{"blame", "-nL:SearchFunc"},
+		{"blame", "-C"},
+		{"blame", "-M"},
+		{"blame", "-w"},
+		{"blame", "-n"},
+		{"ls-files", "-x*.XML"},
+		{"ls-files", "-zx*.XML"},
+	}
+	for _, tc := range allowedCases {
+		if reason := CheckBannedReadOnlyGitSubcommandFlag(tc.sub, tc.arg); reason != "" {
+			t.Fatalf("CheckBannedReadOnlyGitSubcommandFlag(%q, %q) denied unexpectedly: %s", tc.sub, tc.arg, reason)
+		}
+	}
+}
+
+func TestEvaluateReadOnlySweepBlocksGitBlameShortSWithTempOutsideFile(t *testing.T) {
+	t.Parallel()
+	outer := filepath.ToSlash(t.TempDir())
+	workspace := outer + "/ws"
+	outside := outer + "/outside_secret.txt"
+
+	for _, cmd := range []string{
+		"git blame -S" + outside + " README.md",
+		"git blame '-S" + outside + "' README.md",
+		"git blame -S " + outside + " README.md",
+		"git blame -S../outside_secret.txt README.md",
+		"git blame -S.env README.md",
+		"git blame -nS" + outside + " README.md",
+		"git --no-pager blame -S" + outside + " README.md",
+		"git diff /dev/null " + outside,
+	} {
+		verdict := EvaluateReadOnlySweep(Request{
+			Action: Action{Tool: "Bash", Command: cmd},
+		}, workspace)
+		if verdict.Decision != Deny {
+			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Deny", cmd, verdict)
+		}
 	}
 }

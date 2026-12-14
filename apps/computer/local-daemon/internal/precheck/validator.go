@@ -346,35 +346,73 @@ func validateClause(clause *Clause, resolvedRoot string) error {
 }
 
 func validatePrecheckGit(args []string, resolvedRoot string) error {
-	if ok, reason := permission.ValidateReadOnlyGit(args); !ok {
+	inv, ok, reason := permission.ValidateReadOnlyGitInWorkspace(args, resolvedRoot)
+	if !ok {
 		return errors.New(reason)
 	}
-	// Enforce WorkspaceGrant confinement on -C directories, file-reading flags,
-	// flag-embedded paths, and any pathspec or path-like positional arguments.
+	// Enforce WorkspaceGrant confinement on global -C repository directories.
+	for _, dir := range inv.GlobalCDirs {
+		if _, err := ConfinePath(resolvedRoot, dir); err != nil {
+			return fmt.Errorf("git -C path rejected: %w", err)
+		}
+	}
+
+	// Enforce WorkspaceGrant confinement on subcommand flags, flag-embedded
+	// paths, sticky short-flag paths, -L line-range file specs, and path-like
+	// positional arguments.
 	afterDoubleDash := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+	expectPathNext := false
+	expectLineRangeNext := false
+	isLineLogSubcmd := inv.Subcommand == "log" || inv.Subcommand == "show"
+
+	for _, arg := range inv.SubArgs {
+		if expectPathNext {
+			expectPathNext = false
+			if _, err := ConfinePath(resolvedRoot, arg); err != nil {
+				return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+			}
+			continue
+		}
+		if expectLineRangeNext {
+			expectLineRangeNext = false
+			if err := confineGitLineRangeSpec(arg, resolvedRoot); err != nil {
+				return err
+			}
+			continue
+		}
 		if !afterDoubleDash && arg == "--" {
 			afterDoubleDash = true
 			continue
 		}
-		if !afterDoubleDash && arg == "-C" {
-			if i+1 >= len(args) {
-				return errors.New("git -C requires a directory path")
-			}
-			i++
-			if _, err := ConfinePath(resolvedRoot, args[i]); err != nil {
-				return fmt.Errorf("git -C path rejected: %w", err)
-			}
-			continue
-		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if reason := permission.CheckBannedReadOnlyGitFlag(arg); reason != "" {
+			if reason := permission.CheckBannedReadOnlyGitSubcommandFlag(inv.Subcommand, arg); reason != "" {
 				return errors.New(reason)
 			}
-			if _, eqVal, hasEq := strings.Cut(arg, "="); hasEq && looksLikeExternalPath(eqVal) {
-				if _, err := ConfinePath(resolvedRoot, eqVal); err != nil {
-					return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
+				if (isGitPathValueFlag(name) && eqVal != "") || looksLikeExternalPath(eqVal) {
+					if _, err := ConfinePath(resolvedRoot, eqVal); err != nil {
+						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+					}
+				}
+				continue
+			}
+			if isGitSeparatePathValueFlag(arg) {
+				expectPathNext = true
+				continue
+			}
+			if isLineLogSubcmd && strings.HasPrefix(arg, "-L") {
+				if arg == "-L" {
+					expectLineRangeNext = true
+				} else if err := confineGitLineRangeSpec(arg[2:], resolvedRoot); err != nil {
+					return err
+				}
+				continue
+			}
+			if !strings.HasPrefix(arg, "--") && len(arg) > 2 && !isGitNonPathShortFlag(inv.Subcommand, arg[1]) {
+				if attached := arg[2:]; looksLikeExternalPath(attached) {
+					if _, err := ConfinePath(resolvedRoot, attached); err != nil {
+						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+					}
 				}
 			}
 			continue
@@ -384,34 +422,81 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				return fmt.Errorf("git path argument %q rejected: %w", arg, err)
 			}
 		}
-		if _, pathPart, ok := strings.Cut(arg, ":"); ok && pathPart != "" {
-			if looksLikeExternalPath(pathPart) || permission.IsProtectedWorkspacePath(pathPart) {
-				if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
-					return fmt.Errorf("git object path %q rejected: %w", arg, err)
-				}
+		if err := confineGitColonPaths(arg, resolvedRoot); err != nil {
+			return err
+		}
+	}
+	if expectPathNext || expectLineRangeNext {
+		return errors.New("git flag requires an argument")
+	}
+	return nil
+}
+
+func isGitPathValueFlag(name string) bool {
+	switch name {
+	case "--relative", "--skip-to", "--rotate-to", "--prefix", "--git-path":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitSeparatePathValueFlag(flag string) bool {
+	switch flag {
+	case "--skip-to", "--rotate-to", "--prefix", "--git-path":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitNonPathShortFlag(subcommand string, ch byte) bool {
+	if ch == 'L' {
+		// -L in blame is a line/regex range (may start with /regex/);
+		// -L in log/show is validated by confineGitLineRangeSpec above.
+		return true
+	}
+	switch subcommand {
+	case "log", "diff", "show", "rev-list", "shortlog":
+		// Pickaxe/regex search flags take literal text or regex operands, not file paths.
+		return ch == 'S' || ch == 'G' || ch == 'I'
+	case "ls-files":
+		return ch == 'x'
+	default:
+		return false
+	}
+}
+
+func confineGitLineRangeSpec(spec, resolvedRoot string) error {
+	lastColon := strings.LastIndexByte(spec, ':')
+	if lastColon < 0 || lastColon+1 >= len(spec) {
+		return nil
+	}
+	filePart := spec[lastColon+1:]
+	if _, err := ConfinePath(resolvedRoot, filePart); err != nil {
+		return fmt.Errorf("git -L path %q rejected: %w", spec, err)
+	}
+	return nil
+}
+
+func confineGitColonPaths(arg, resolvedRoot string) error {
+	for rest := arg; ; {
+		_, pathPart, ok := strings.Cut(rest, ":")
+		if !ok || pathPart == "" {
+			break
+		}
+		if looksLikeExternalPath(pathPart) || permission.IsProtectedWorkspacePath(pathPart) {
+			if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
+				return fmt.Errorf("git object path %q rejected: %w", arg, err)
 			}
 		}
+		rest = pathPart
 	}
 	return nil
 }
 
 func looksLikeExternalPath(arg string) bool {
-	if arg == "" || strings.HasPrefix(arg, "-") {
-		return false
-	}
-	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, `\`) || strings.HasPrefix(arg, "~") {
-		return true
-	}
-	if filepath.IsAbs(arg) {
-		return true
-	}
-	// Reject parent traversal in pathspecs while allowing git revision ranges like A..B or HEAD~1.
-	if arg == ".." || strings.HasPrefix(arg, "../") || strings.HasPrefix(arg, `..\`) ||
-		strings.Contains(arg, "/../") || strings.Contains(arg, `\..\`) ||
-		strings.HasSuffix(arg, "/..") || strings.HasSuffix(arg, `\..`) {
-		return true
-	}
-	return false
+	return permission.LooksLikeExternalGitPath(arg)
 }
 
 func validatePrecheckLS(args []string, resolvedRoot string) error {
