@@ -6,6 +6,8 @@
 // - Guard 26: Automation Wave 2 precheck judge-flag defense-in-depth, routine
 //   run payload/secret sanitization, cross-Agent Sponsor isolation, and
 //   memory forget/tidy boundaries (PR #1245)
+// - Guard 27: TeamHub OpenAPI public versioned route prefix parity across
+//   apps/web/static-host.mjs and apps/web/vite.config.ts (#1293)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -18,6 +20,248 @@ import {
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
+const DEFAULT_BASELINE_PATH = path.join(GUARD_DIR, "ratchet-baselines.json");
+
+const NODE_SERVICES_V1_PREFIXES = [
+  "/v1/runner-gateway",
+  "/v1/local-mcp-relay",
+  "/v1/context-content",
+];
+
+function loadGuardBaseline(baseline) {
+  if (baseline && typeof baseline === "object") {
+    return baseline;
+  }
+  return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
+}
+
+function stripJsComments(source) {
+  let out = "";
+  for (let i = 0; i < source.length; ) {
+    const ch = source[i];
+    const next = i + 1 < source.length ? source[i + 1] : "";
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        const cur = source[i];
+        out += cur;
+        if (cur === "\\" && i + 1 < source.length) {
+          i += 1;
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (cur === quote) break;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < source.length) {
+        if (
+          source[i] === "*" &&
+          i + 1 < source.length &&
+          source[i + 1] === "/"
+        ) {
+          out += "  ";
+          i += 2;
+          break;
+        }
+        out += source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function readJsFnBody(strippedJs, fnName) {
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(
+    `(?:^|\\n)\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${escaped}\\s*\\(`,
+    "m",
+  );
+  const match = declRe.exec(strippedJs);
+  if (!match) return null;
+  let idx = match.index + match[0].length - 1;
+  let parenDepth = 0;
+  let braceStart = -1;
+  for (; idx < strippedJs.length; idx += 1) {
+    const ch = strippedJs[idx];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{" && parenDepth === 0) {
+      const prefix = strippedJs.slice(match.index, idx);
+      const angleOpen = (prefix.match(/</g) ?? []).length;
+      const angleClose = (prefix.match(/>/g) ?? []).length;
+      if (angleOpen <= angleClose) {
+        braceStart = idx;
+        break;
+      }
+    }
+  }
+  return readBalancedBraces(strippedJs, braceStart);
+}
+
+function normalizeProxyPrefix(raw) {
+  const trimmed = raw.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function extractTeamHubPublicApiPrefixes(openapiYaml) {
+  const lines = openapiYaml.split(/\r?\n/);
+  let inPaths = false;
+  const prefixes = new Set();
+  for (const line of lines) {
+    if (!inPaths) {
+      if (/^paths\s*:/.test(line)) {
+        inPaths = true;
+      }
+      continue;
+    }
+    if (/^[A-Za-z0-9_-]+\s*:/.test(line)) {
+      break;
+    }
+    const pathMatch = /^\s{2}(\/[^\s:]+)\s*:/.exec(line);
+    if (!pathMatch) continue;
+    const rawPath = pathMatch[1];
+    if (rawPath === "/v0" || rawPath.startsWith("/v0/")) {
+      prefixes.add("/v0");
+      continue;
+    }
+    const apiVersionMatch = /^(\/api\/v\d+)(?:\/|$)/.exec(rawPath);
+    if (apiVersionMatch) {
+      prefixes.add(apiVersionMatch[1]);
+      continue;
+    }
+    const versionedSegMatch =
+      /^(\/v[1-9]\d*\/[A-Za-z0-9][A-Za-z0-9_-]*)(?:\/|$)/.exec(rawPath);
+    if (versionedSegMatch) {
+      prefixes.add(versionedSegMatch[1]);
+    }
+  }
+  return [...prefixes].sort();
+}
+
+function extractStaticHostReservedPrefixes(strippedStaticHost) {
+  const match = /\bconst\s+reservedPathPrefixes\s*=\s*\[([\s\S]*?)\]/.exec(
+    strippedStaticHost,
+  );
+  if (!match) return null;
+  const entries = [];
+  const strRe = /["'](\/[^"']+)["']/g;
+  let m;
+  while ((m = strRe.exec(match[1])) !== null) {
+    entries.push(normalizeProxyPrefix(m[1]));
+  }
+  return entries;
+}
+
+function extractAliasesForExpr(fnBody, exprPattern) {
+  const aliases = new Set();
+  const re = new RegExp(
+    `\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*[^;\\n]*${exprPattern}`,
+    "g",
+  );
+  let m;
+  while ((m = re.exec(fnBody)) !== null) {
+    aliases.add(m[1]);
+  }
+  return aliases;
+}
+
+function parseStaticHostServiceProxyMap(strippedStaticHost) {
+  const fnBody = readJsFnBody(strippedStaticHost, "serviceProxyRoutes");
+  if (!fnBody) return null;
+  const returnIdx = fnBody.indexOf("return");
+  const openBrace = returnIdx >= 0 ? fnBody.indexOf("{", returnIdx) : -1;
+  const objBlock = readBalancedBraces(fnBody, openBrace);
+  if (!objBlock) return null;
+
+  const teamHubAliases = extractAliasesForExpr(
+    fnBody,
+    "\\bTEAMHUB_BASE_URL\\b",
+  );
+  const agentServiceAliases = extractAliasesForExpr(
+    fnBody,
+    "\\bTEAMHUB_NODE_SERVICES_URL\\b",
+  );
+
+  const routes = new Map();
+  const entryRe = /["'](\/[^"']+)["']\s*:\s*([^,\n}]+)/g;
+  let m;
+  while ((m = entryRe.exec(objBlock)) !== null) {
+    const key = normalizeProxyPrefix(m[1]);
+    const rhs = m[2].trim();
+    let targetKind = "other";
+    if (rhs.includes("TEAMHUB_BASE_URL") || teamHubAliases.has(rhs)) {
+      targetKind = "teamhub";
+    } else if (
+      rhs.includes("TEAMHUB_NODE_SERVICES_URL") ||
+      agentServiceAliases.has(rhs)
+    ) {
+      targetKind = "agentService";
+    }
+    routes.set(key, targetKind);
+  }
+  return routes;
+}
+
+function parseViteDevProxyMap(strippedViteConfig) {
+  const fnBody = readJsFnBody(strippedViteConfig, "resolveDevelopmentProxy");
+  if (!fnBody) return null;
+  const returnIdx = fnBody.indexOf("return");
+  const openBrace = returnIdx >= 0 ? fnBody.indexOf("{", returnIdx) : -1;
+  const objBlock = readBalancedBraces(fnBody, openBrace);
+  if (!objBlock) return null;
+
+  const routes = new Map();
+  let i = 1;
+  while (i < objBlock.length - 1) {
+    const keyMatch = /\s*["'](\/[^"']+)["']\s*:\s*\{/y;
+    keyMatch.lastIndex = i;
+    const matched = keyMatch.exec(objBlock);
+    if (!matched) {
+      i += 1;
+      continue;
+    }
+    const key = normalizeProxyPrefix(matched[1]);
+    const entryBraceIdx = keyMatch.lastIndex - 1;
+    const entryBlock = readBalancedBraces(objBlock, entryBraceIdx);
+    if (!entryBlock) break;
+    let targetKind = "other";
+    if (/\btarget\s*:\s*teamHubBaseUrl\b/.test(entryBlock)) {
+      targetKind = "teamhub";
+    } else if (/\btarget\s*:\s*agentServiceUrl\b/.test(entryBlock)) {
+      targetKind = "agentService";
+    }
+    routes.set(key, targetKind);
+    i = entryBraceIdx + entryBlock.length;
+  }
+  return routes;
+}
+
+function isPrefixCoveredByList(prefix, entries) {
+  return entries.some(
+    (entry) => prefix === entry || prefix.startsWith(`${entry}/`),
+  );
+}
 
 function loadRequiredGoFiles(repoRoot, guardId, relMap) {
   const missing = [];
@@ -441,12 +685,160 @@ export function checkAutomationPrecheckAndRunSanitizationBoundary(
   };
 }
 
+/**
+ * Guard 27 (#1293, monotonic subset + zero-debt anti-shadowing): Ensures every
+ * browser-facing versioned TeamHub public API prefix declared in
+ * contracts/openapi/teamhub-public/teamhub-api.openapi.yaml (/v0, /api/v1,
+ * /v1/<segment>) is reserved and forwarded to TeamHub in both
+ * apps/web/static-host.mjs and apps/web/vite.config.ts without shadowing
+ * Node Services /v1/* routes.
+ */
+export function checkWebProxyOpenApiPrefixParity(
+  repoRoot = REPO_ROOT_DEFAULT,
+  baseline = null,
+) {
+  const guardId = "web-proxy-openapi-prefix-parity";
+  const rels = {
+    openapi: "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml",
+    staticHost: "apps/web/static-host.mjs",
+    viteConfig: "apps/web/vite.config.ts",
+  };
+  const missing = [];
+  for (const rel of Object.values(rels)) {
+    if (!fs.existsSync(path.join(repoRoot, rel))) {
+      missing.push(`[${guardId}] Missing required file: ${rel}`);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      id: guardId,
+      ok: false,
+      measured: null,
+      violations: missing,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const openapiRaw = fs.readFileSync(path.join(repoRoot, rels.openapi), "utf8");
+  const staticHost = stripJsComments(
+    fs.readFileSync(path.join(repoRoot, rels.staticHost), "utf8"),
+  );
+  const viteConfig = stripJsComments(
+    fs.readFileSync(path.join(repoRoot, rels.viteConfig), "utf8"),
+  );
+
+  const violations = [];
+  const requiredPrefixes = extractTeamHubPublicApiPrefixes(openapiRaw);
+  if (requiredPrefixes.length === 0) {
+    violations.push(
+      `[${guardId}] Could not discover any versioned API prefixes from ${rels.openapi} (#1293).`,
+    );
+  }
+
+  const reservedPrefixes = extractStaticHostReservedPrefixes(staticHost);
+  if (!reservedPrefixes) {
+    violations.push(
+      `[${guardId}] Could not parse reservedPathPrefixes in ${rels.staticHost} (#1293).`,
+    );
+  }
+  const staticRoutes = parseStaticHostServiceProxyMap(staticHost);
+  if (!staticRoutes) {
+    violations.push(
+      `[${guardId}] Could not parse serviceProxyRoutes() in ${rels.staticHost} (#1293).`,
+    );
+  }
+  const viteRoutes = parseViteDevProxyMap(viteConfig);
+  if (!viteRoutes) {
+    violations.push(
+      `[${guardId}] Could not parse resolveDevelopmentProxy() in ${rels.viteConfig} (#1293).`,
+    );
+  }
+
+  if (staticRoutes && staticRoutes.get("/v1") === "teamhub") {
+    violations.push(
+      `[${guardId}] serviceProxyRoutes() in ${rels.staticHost} must not map bare "/v1" to TeamHub; register explicit /v1/<segment> prefixes so Node Services routes (${NODE_SERVICES_V1_PREFIXES.join(", ")}) are never shadowed (#1293).`,
+    );
+  }
+  if (viteRoutes && viteRoutes.get("/v1") === "teamhub") {
+    violations.push(
+      `[${guardId}] resolveDevelopmentProxy() in ${rels.viteConfig} must not map bare "/v1" to teamHubBaseUrl; register explicit /v1/<segment> prefixes so Node Services routes (${NODE_SERVICES_V1_PREFIXES.join(", ")}) are never shadowed (#1293).`,
+    );
+  }
+  for (const nodePrefix of NODE_SERVICES_V1_PREFIXES) {
+    if (staticRoutes && staticRoutes.get(nodePrefix) !== "agentService") {
+      violations.push(
+        `[${guardId}] serviceProxyRoutes() in ${rels.staticHost} must keep "${nodePrefix}" routed to TEAMHUB_NODE_SERVICES_URL (#1293).`,
+      );
+    }
+    if (viteRoutes && viteRoutes.get(nodePrefix) !== "agentService") {
+      violations.push(
+        `[${guardId}] resolveDevelopmentProxy() in ${rels.viteConfig} must keep "${nodePrefix}" routed to agentServiceUrl (#1293).`,
+      );
+    }
+  }
+
+  const currentGaps = [];
+  for (const prefix of requiredPrefixes) {
+    if (reservedPrefixes && !isPrefixCoveredByList(prefix, reservedPrefixes)) {
+      currentGaps.push(`static-host-reserved:${prefix}`);
+    }
+    if (staticRoutes && staticRoutes.get(prefix) !== "teamhub") {
+      currentGaps.push(`static-host-proxy:${prefix}`);
+    }
+    if (viteRoutes && viteRoutes.get(prefix) !== "teamhub") {
+      currentGaps.push(`vite-proxy:${prefix}`);
+    }
+  }
+  currentGaps.sort();
+
+  const effectiveBaseline = loadGuardBaseline(baseline);
+  const allowedLegacyGaps = new Set(
+    effectiveBaseline.web_proxy_openapi_prefix_legacy_gaps ?? [],
+  );
+  const currentGapSet = new Set(currentGaps);
+
+  for (const gap of currentGaps) {
+    if (!allowedLegacyGaps.has(gap)) {
+      const [surface, prefix] = gap.split(":");
+      violations.push(
+        `[${guardId}] TeamHub OpenAPI prefix "${prefix}" from ${rels.openapi} is missing from ${surface} (prevent silent SPA index.html fallback, #1293).`,
+      );
+    }
+  }
+
+  const ratchetDownCandidates = [];
+  for (const legacyGap of [...allowedLegacyGaps].sort()) {
+    if (!currentGapSet.has(legacyGap)) {
+      ratchetDownCandidates.push({
+        guard: guardId,
+        target: "web_proxy_openapi_prefix_legacy_gaps",
+        gap: legacyGap,
+        reason: `Legacy web proxy gap "${legacyGap}" is now covered; tighten ratchet-baselines.json (#1293).`,
+      });
+    }
+  }
+
+  return {
+    id: guardId,
+    ok: violations.length === 0,
+    measured: {
+      checkedFiles: Object.values(rels),
+      requiredPrefixes,
+      missingGaps: currentGaps,
+    },
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
 export function runWave2AutomationPrivacyRatchets(
   repoRoot = REPO_ROOT_DEFAULT,
+  baseline = null,
 ) {
   const checks = [
     checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
     checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot),
+    checkWebProxyOpenApiPrefixParity(repoRoot, baseline),
   ];
   return {
     ok: checks.every((c) => c.ok),

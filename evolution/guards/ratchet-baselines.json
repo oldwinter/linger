@@ -46,7 +46,7 @@
     "apps/computer/local-daemon/internal/process/managed_service_unix.go": 1,
     "apps/computer/local-daemon/internal/telemetry/host_darwin.go": 1
   },
-  "daemon_spawn_allowlist_max_entries": 62,
+  "daemon_spawn_allowlist_max_entries": 61,
   "runtime_status_event_db_check_legacy_gaps": {
     "agent_runtime_status_events_metadata_check": [],
     "agent_runtime_status_events_type_check": []
@@ -79,5 +79,13 @@
     "web-installer:teredo",
     "web-installer:zone_id"
   ],
-  "readonly_git_diff_non_value_flag_legacy_sites": ["-U"]
+  "readonly_git_diff_non_value_flag_legacy_sites": ["-U"],
+  "web_proxy_openapi_prefix_legacy_gaps": [
+    "static-host-proxy:/v1/rooms",
+    "static-host-proxy:/v1/tenants",
+    "static-host-reserved:/v1/rooms",
+    "static-host-reserved:/v1/tenants",
+    "vite-proxy:/v1/rooms",
+    "vite-proxy:/v1/tenants"
+  ]
 }

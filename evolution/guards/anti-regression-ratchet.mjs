@@ -28,6 +28,7 @@ import {
 import {
   checkAutomationPrecheckAndRunSanitizationBoundary,
   checkPrivacyAirlockOrgRegexSyncAndTelemetry,
+  checkWebProxyOpenApiPrefixParity,
 } from "./wave2-automation-privacy-ratchet.mjs";
 import {
   checkChromeExtensionCdpTakeoverBoundary,
@@ -939,6 +940,7 @@ export function runAllAntiRegressionRatchets(
     checkDesktopWorkspacePathAndTunFakeIpBoundary(repoRoot),
     checkPrivacyAirlockOrgRegexSyncAndTelemetry(repoRoot),
     checkAutomationPrecheckAndRunSanitizationBoundary(repoRoot),
+    checkWebProxyOpenApiPrefixParity(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
