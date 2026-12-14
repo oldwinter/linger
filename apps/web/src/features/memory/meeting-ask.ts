@@ -25,8 +25,11 @@ export function meetingAskPrompt(label: string, followUps: string[]): string {
  * Decisions and action items the Session page already parsed, in page order.
  * Empty sections stay out so the draft does not ask about "None observed."
  */
-export function followUpsFromMeeting(content: string): string[] {
-  const markdown = content.replace(/^#[ \t]+[^\n]*\n?/mu, "");
+export function followUpsFromMeeting(
+  content: string | null | undefined,
+): string[] {
+  const safeContent = typeof content === "string" ? content : "";
+  const markdown = safeContent.replace(/^#[ \t]+[^\n]*\n?/mu, "");
   return parseMeetingSummary(markdown).flatMap((block) =>
     block.kind === "outcomes"
       ? block.outcomes

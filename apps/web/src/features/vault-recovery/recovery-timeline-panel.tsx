@@ -44,6 +44,7 @@ export interface RecoveryTimelinePanelProps {
   readonly onTogglePin: (snapshot: RecoverySnapshotSummary) => Promise<void>;
   readonly onDeleteSnapshot: (snapshotId: string) => Promise<void>;
   readonly onRestoreSnapshot: (snapshotId: string) => Promise<void>;
+  readonly pinPending?: boolean;
   readonly restorePending: boolean;
   readonly deletePending: boolean;
 }
@@ -67,7 +68,7 @@ const TRIGGER_OPTIONS: readonly RecoverySnapshotTrigger[] = [
 ];
 
 function triggerLabel(
-  trigger: RecoverySnapshotTrigger,
+  trigger: string | null | undefined,
   t: ReturnType<typeof useT>,
 ): string {
   switch (trigger) {
@@ -101,6 +102,10 @@ function triggerLabel(
       return t(m.triggerPreRollback);
     case "nightly_dreaming":
       return t(m.triggerNightlyDreaming);
+    default: {
+      const raw = typeof trigger === "string" ? trigger.trim() : "";
+      return raw ? raw.replaceAll("_", " ") : "—";
+    }
   }
 }
 
@@ -136,7 +141,11 @@ function snapshotDisplayTitle(
 ): string {
   const customNote = snap.note?.trim();
   if (customNote) return customNote;
-  if (snap.trigger === "pre_rollback" && snap.restored_from_snapshot_id) {
+  if (
+    snap.trigger === "pre_rollback" &&
+    typeof snap.restored_from_snapshot_id === "string" &&
+    snap.restored_from_snapshot_id.length > 0
+  ) {
     return t(m.snapshotAutoTitlePreRollback, {
       id: snap.restored_from_snapshot_id.slice(0, 14),
     });
@@ -199,6 +208,7 @@ export function RecoveryTimelinePanel({
   onSelectSnapshot,
   onTogglePin,
   onTriggerFilterChange,
+  pinPending = false,
   restorePending,
   selectedSnapshotId,
   snapshots,
@@ -209,12 +219,18 @@ export function RecoveryTimelinePanel({
   const [restoreConfirmId, setRestoreConfirmId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
-  const effectiveId =
-    selectedSnapshotId && snapshots.some((s) => s.id === selectedSnapshotId)
-      ? selectedSnapshotId
-      : snapshots[0]?.id;
+  const safeSnapshots = Array.isArray(snapshots)
+    ? snapshots.filter((s): s is RecoverySnapshotSummary =>
+        Boolean(s && typeof s.id === "string"),
+      )
+    : [];
 
-  const selectedSnapshot = snapshots.find((s) => s.id === effectiveId);
+  const effectiveId =
+    selectedSnapshotId && safeSnapshots.some((s) => s.id === selectedSnapshotId)
+      ? selectedSnapshotId
+      : safeSnapshots[0]?.id;
+
+  const selectedSnapshot = safeSnapshots.find((s) => s.id === effectiveId);
   const diffQuery = useRecoverySnapshotDiff(client, tenantId, effectiveId);
   const diffFiles = Array.isArray(diffQuery.data?.files)
     ? diffQuery.data.files
@@ -257,13 +273,13 @@ export function RecoveryTimelinePanel({
                   <Skeleton className="h-14 w-full" />
                   <Skeleton className="h-14 w-full" />
                 </div>
-              ) : snapshots.length === 0 ? (
+              ) : safeSnapshots.length === 0 ? (
                 <p className="px-3 py-8 text-center text-xs text-app-muted">
                   {t(m.timelineEmpty)}
                 </p>
               ) : (
                 <div className="space-y-1">
-                  {snapshots.map((snap) => {
+                  {safeSnapshots.map((snap) => {
                     const selected = snap.id === effectiveId;
                     return (
                       <button
@@ -358,19 +374,22 @@ export function RecoveryTimelinePanel({
                     {t(m.snapshotAssetsCount, {
                       count: selectedSnapshot.asset_count,
                     })}
-                    {isExpert
+                    {isExpert &&
+                    typeof selectedSnapshot.composite_sha256 === "string" &&
+                    selectedSnapshot.composite_sha256.length > 0
                       ? ` · ${selectedSnapshot.composite_sha256.slice(0, 12)}`
                       : ""}
                   </p>
                 </div>
 
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                   <Button
                     aria-label={
                       selectedSnapshot.pinned
                         ? t(m.snapshotUnpinAction)
                         : t(m.snapshotPinAction)
                     }
+                    loading={pinPending}
                     onClick={() => void onTogglePin(selectedSnapshot)}
                     size="compact"
                     tone="secondary"
@@ -510,7 +529,7 @@ export function RecoveryTimelinePanel({
           <SnapshotSummaryCard
             isExpert={isExpert}
             locale={language}
-            snapshot={snapshots.find((s) => s.id === restoreConfirmId)}
+            snapshot={safeSnapshots.find((s) => s.id === restoreConfirmId)}
             t={t}
           />
         </ModalDialog>
@@ -546,7 +565,7 @@ export function RecoveryTimelinePanel({
           <SnapshotSummaryCard
             isExpert={isExpert}
             locale={language}
-            snapshot={snapshots.find((s) => s.id === deleteConfirmId)}
+            snapshot={safeSnapshots.find((s) => s.id === deleteConfirmId)}
             t={t}
           />
         </ModalDialog>

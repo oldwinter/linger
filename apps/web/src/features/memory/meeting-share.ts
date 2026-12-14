@@ -21,9 +21,12 @@ export function meetingShare({
   url: string;
 }): MeetingShare {
   // The reader drops the summary's own title and shows the meeting's instead.
-  const summary = entry.content.replace(/^#[ \t]+[^\n]*\n?/mu, "").trim();
+  const content = typeof entry.content === "string" ? entry.content : "";
+  const summaryFallback =
+    typeof entry.summary === "string" ? entry.summary.trim() : "";
+  const summary = content.replace(/^#[ \t]+[^\n]*\n?/mu, "").trim();
   return {
-    text: [`# ${meetingTitle(entry)}`, summary || entry.summary.trim(), url]
+    text: [`# ${meetingTitle(entry)}`, summary || summaryFallback, url]
       .filter(Boolean)
       .join("\n\n"),
     version: sanitized(`${entry.id}:${entry.updated_at}`),

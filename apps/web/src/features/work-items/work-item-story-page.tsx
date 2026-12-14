@@ -1,6 +1,6 @@
 import { TaskTerminalButton } from "../herdr-core/task-terminal-button";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -67,6 +67,7 @@ export function WorkItemStoryPage() {
     workItemId: string;
   } | null>(null);
   const [transitionError, setTransitionError] = useState<string | null>(null);
+  const transitionPendingRef = useRef(false);
   const itemQuery = useQuery(
     tenantWorkItemTargetQueryOptions(client, tenantId, workItemId),
   );
@@ -83,14 +84,17 @@ export function WorkItemStoryPage() {
     queryKey: ["teamhub", tenantId, "work-items", workItemId, "timeline"],
   });
   const item = itemQuery.data;
-  const openedDuring = item
-    ? workOpenedDuringMeeting(
-        meetings.data ?? [],
-        new Date(item.created_at),
-        tenantId,
-      )
-    : undefined;
-  const openedDay = item ? dayKey(new Date(item.created_at)) : undefined;
+  const openedAt =
+    item && typeof item.created_at === "string" && item.created_at.trim()
+      ? new Date(item.created_at)
+      : undefined;
+  const validOpenedAt =
+    openedAt && Number.isFinite(openedAt.getTime()) ? openedAt : undefined;
+  const openedDuring =
+    item && validOpenedAt
+      ? workOpenedDuringMeeting(meetings.data ?? [], validOpenedAt, tenantId)
+      : undefined;
+  const openedDay = validOpenedAt ? dayKey(validOpenedAt) : undefined;
   const noteQuery = useQuery({
     enabled: Boolean(openedDay),
     queryFn: () => loadNoteFromThatDay(client, tenantId, openedDay ?? ""),
@@ -147,7 +151,8 @@ export function WorkItemStoryPage() {
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
     forceOpts?: { force: true; forceReason: string },
   ) {
-    if (!item) return;
+    if (!item || transitionPendingRef.current) return;
+    transitionPendingRef.current = true;
     setTransitionError(null);
     if (!forceOpts) setCloseGuardBlock(null);
     try {
@@ -170,6 +175,8 @@ export function WorkItemStoryPage() {
       }
       setCloseGuardBlock(null);
       setTransitionError(updateFailureMessage(cause, t));
+    } finally {
+      transitionPendingRef.current = false;
     }
   }
 

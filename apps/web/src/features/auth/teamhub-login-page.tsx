@@ -57,6 +57,7 @@ export function TeamHubLoginPage({
   const t = useT();
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [startingSsoSlug, setStartingSsoSlug] = useState<string | null>(null);
+  const startingSsoRef = useRef(false);
   const ssoProvidersQuery = useQuery({
     ...publicEnterpriseSSOProvidersQueryOptions(client),
     enabled: workspaceState === "remote",
@@ -67,15 +68,24 @@ export function TeamHubLoginPage({
   const ssoProviders: readonly PublicEnterpriseSSOProvider[] = Array.isArray(
     rawSsoProviders,
   )
-    ? rawSsoProviders
+    ? rawSsoProviders.filter(
+        (provider): provider is PublicEnterpriseSSOProvider =>
+          Boolean(
+            provider &&
+            typeof provider === "object" &&
+            typeof provider.slug === "string" &&
+            provider.slug.trim().length > 0,
+          ),
+      )
     : [];
   const hasSsoProviders = ssoProviders.length > 0;
   const ssoOnlyEnforced =
     hasSsoProviders &&
-    ssoProviders.some((provider) => Boolean(provider.enforce_sso_only));
+    ssoProviders.some((provider) => Boolean(provider?.enforce_sso_only));
 
   async function handleStartSso(provider: PublicEnterpriseSSOProvider) {
-    if (startingSsoSlug) return;
+    if (startingSsoRef.current) return;
+    startingSsoRef.current = true;
     setSsoError(null);
     clearExpiredNotice();
     setStartingSsoSlug(provider.slug);
@@ -94,6 +104,7 @@ export function TeamHubLoginPage({
     } catch {
       setSsoError(t(m.ssoStartFailed));
     } finally {
+      startingSsoRef.current = false;
       setStartingSsoSlug(null);
     }
   }
@@ -147,7 +158,7 @@ export function TeamHubLoginPage({
               disabled={
                 authentication.state.isSubmitting || startingSsoSlug !== null
               }
-              key={provider.id}
+              key={provider.id || provider.slug}
               loading={startingSsoSlug === provider.slug}
               onClick={() => void handleStartSso(provider)}
               size="large"
@@ -158,7 +169,9 @@ export function TeamHubLoginPage({
                 <Icon icon={Key01Icon} size={16} />
               )}
               <span>
-                {t(m.ssoSignInWith, { provider: provider.display_name })}
+                {t(m.ssoSignInWith, {
+                  provider: provider.display_name || provider.slug,
+                })}
               </span>
             </Button>
           ))}

@@ -1,12 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubTenantUsageSummary } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { DailyTokenBarChart } from "./daily-token-bar-chart";
 import { UsageTelemetryView } from "./usage-telemetry-view";
 
 function makeSummary(
@@ -114,6 +117,9 @@ function makeSummary(
 }
 
 describe("UsageTelemetryView", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
   it("renders KPI ribbon, daily stacked SVG chart, run health failures, expanded cost split, and toggles 7d/30d/90d", async () => {
     const requestedRanges: string[] = [];
     const runtime = createTestTeamHubRuntime();
@@ -208,5 +214,99 @@ describe("UsageTelemetryView", () => {
     );
     expect(xTicks.length).toBeGreaterThanOrEqual(5);
     expect(xTicks.length).toBeLessThanOrEqual(10);
+  });
+
+  it("survives Go null slices across daily, by_failure_code, by_agent, and by_model (#1326)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+      makeSummary({
+        daily: null as unknown as TeamHubTenantUsageSummary["daily"],
+        by_failure_code:
+          null as unknown as TeamHubTenantUsageSummary["by_failure_code"],
+        by_agent: null as unknown as TeamHubTenantUsageSummary["by_agent"],
+        by_model: null as unknown as TeamHubTenantUsageSummary["by_model"],
+        recent_runs:
+          null as unknown as TeamHubTenantUsageSummary["recent_runs"],
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("usage-kpi-ribbon")).toBeVisible();
+    expect(screen.getByTestId("daily-token-chart")).toHaveAttribute(
+      "data-bucket-count",
+      "0",
+    );
+    expect(screen.getByTestId("usage-run-health")).toHaveTextContent(
+      "Zero failed runs in this window.",
+    );
+    expect(screen.getByTestId("usage-by-agent-table")).toHaveTextContent(
+      "No recorded token usage yet.",
+    );
+    expect(screen.getByTestId("usage-by-model-table")).toHaveTextContent(
+      "No recorded token usage yet.",
+    );
+
+    // Direct DailyTokenBarChart call with null buckets also renders safely.
+    const { container } = render(
+      <DailyTokenBarChart
+        buckets={null as unknown as TeamHubTenantUsageSummary["daily"]}
+      />,
+    );
+    expect(
+      container.querySelector('[data-testid="daily-token-chart"]'),
+    ).toHaveAttribute("data-bucket-count", "0");
+  });
+
+  it("localizes known failure codes in zh-CN instead of showing raw English identifiers (#1326)", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+      makeSummary({
+        by_failure_code: [
+          { code: "rate_limit_exceeded", count: 2 },
+          { code: "context_window_overflow", count: 1 },
+          { code: "custom_future_code", count: 1 },
+        ],
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const badges = await screen.findAllByTestId("usage-failure-code-badge");
+    expect(badges).toHaveLength(3);
+    expect(badges[0]).toHaveTextContent(
+      zhCN.usageTelemetry.failureCodeRateLimitExceeded,
+    );
+    expect(badges[0]).not.toHaveTextContent("rate limit exceeded");
+    expect(badges[1]).toHaveTextContent(
+      zhCN.usageTelemetry.failureCodeContextWindowOverflow,
+    );
+    expect(badges[1]).not.toHaveTextContent("context window overflow");
+    expect(badges[2]).toHaveTextContent("custom future code");
   });
 });

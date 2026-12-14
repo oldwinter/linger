@@ -10,8 +10,11 @@ export function keepMeetingPath(tenantId: string, meetingId: string) {
 
 /** The summary words that become the page. A heading-only meeting has none. */
 export function keepMeetingWords(entry: TeamHubMemoryEntry) {
-  const summary = entry.content.replace(/^#[ \t]+[^\n]*\n?/mu, "").trim();
-  return summary || entry.summary.trim();
+  const content = typeof entry.content === "string" ? entry.content : "";
+  const summaryFallback =
+    typeof entry.summary === "string" ? entry.summary : "";
+  const summary = content.replace(/^#[ \t]+[^\n]*\n?/mu, "").trim();
+  return summary || summaryFallback.trim();
 }
 
 export function keepMeetingFileName(title: string) {

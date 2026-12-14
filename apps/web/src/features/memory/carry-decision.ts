@@ -12,8 +12,11 @@ export function carryDecisionPath(tenantId: string, entryId: string) {
 }
 
 /** Decisions the summary already labeled, in document order. */
-export function meetingDecisions(content: string): MeetingDecision[] {
-  const markdown = content.replace(/^#[ \t]+[^\n]*\n?/mu, "");
+export function meetingDecisions(
+  content: string | null | undefined,
+): MeetingDecision[] {
+  const safeContent = typeof content === "string" ? content : "";
+  const markdown = safeContent.replace(/^#[ \t]+[^\n]*\n?/mu, "");
   const decisions: MeetingDecision[] = [];
   for (const block of parseMeetingSummary(markdown)) {
     if (block.kind !== "outcomes") continue;

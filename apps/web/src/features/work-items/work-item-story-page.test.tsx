@@ -790,4 +790,90 @@ describe("WorkItemStoryPage", () => {
       screen.queryByRole("button", { name: "Open task terminal" }),
     ).toBeNull();
   });
+
+  it("blocks duplicate transition POSTs on rapid double-click and survives malformed created_at (#1332)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const item: TeamHubWorkItem = {
+      assignees: [],
+      created_at: "not-a-valid-date",
+      created_by: human,
+      description: "Double-click lock check.",
+      explicit_access_grants: [],
+      id: "workitem-dblclick-lock",
+      kind: "issue",
+      number: 88,
+      priority: "high",
+      referenced_actors: [],
+      state: "in_progress",
+      tenant_id: "tenant-northstar",
+      title: "Guard rapid story transitions",
+      updated_at: "2026-11-14T02:00:00Z",
+      updated_by: human,
+      version: 3,
+    };
+    runtime.seed.workItems = [item];
+    let releaseTransition!: (value: TeamHubWorkItem) => void;
+    const transitionSpy = vi.fn(
+      () =>
+        new Promise<TeamHubWorkItem>((resolve) => {
+          releaseTransition = resolve;
+        }),
+    );
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/work-items/{workItemId}/transitions", transitionSpy);
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <WorkItemStoryPage />,
+          path: "/t/:tenantId/work-items/:workItemId",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/work-items/workitem-dblclick-lock",
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Guard rapid story transitions",
+      }),
+    ).toBeVisible();
+    const resolveButton = screen.getByRole("button", { name: "Resolve" });
+    fireEvent.click(resolveButton);
+    fireEvent.click(resolveButton);
+
+    await waitFor(() => expect(transitionSpy).toHaveBeenCalledTimes(1));
+
+    const resolvedItem: TeamHubWorkItem = {
+      ...item,
+      resolution: "completed",
+      state: "resolved",
+      version: 4,
+    };
+    runtime.seed.workItems = [resolvedItem];
+    releaseTransition(resolvedItem);
+
+    expect(await screen.findByRole("button", { name: "Reopen" })).toBeVisible();
+    expect(transitionSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

@@ -179,7 +179,11 @@ export function roomContextTelemetryQueryOptions(
         }),
       );
       const expectedRoomId = sideChatId ?? roomId;
-      return requireScope(list.room_id === expectedRoomId, list);
+      const items = Array.isArray(list?.items) ? list.items : [];
+      return requireScope(
+        list.room_id === expectedRoomId,
+        items === list.items ? list : { ...list, items },
+      );
     },
     staleTime: 15_000,
     retry: false,
@@ -262,9 +266,10 @@ export function tenantActorsQueryOptions(
             params: { path: { tenantId }, query: page },
           }),
         );
+        const items = Array.isArray(actors?.items) ? actors.items : [];
         return requireScope(
-          actors.items.every((actor) => actor.tenant_id === tenantId),
-          actors,
+          items.every((actor) => actor?.tenant_id === tenantId),
+          items === actors.items ? actors : { ...actors, items },
         );
       }),
     queryKey: tenantActorsQueryKey(tenantId),
@@ -289,7 +294,8 @@ export function tenantAgentAvailabilityQueryOptions(
     // Heartbeats are persisted observations. Poll only when Local Computers
     // are present so a lost lifecycle event cannot leave a stale Online label.
     refetchInterval: (query) =>
-      query.state.data?.items.some((item) => item.local_runtime_status)
+      Array.isArray(query.state.data?.items) &&
+      query.state.data.items.some((item) => item?.local_runtime_status)
         ? 5_000
         : false,
     staleTime: 2_000,
@@ -509,9 +515,10 @@ function requireRunStatusListScope(
   roomId: string,
 ) {
   void tenantId;
+  const items = Array.isArray(list?.items) ? list.items : [];
   return requireScope(
-    list.items.every((runStatus) => runStatus.room_id === roomId),
-    list,
+    items.every((runStatus) => runStatus?.room_id === roomId),
+    items === list.items ? list : { ...list, items },
   );
 }
 
@@ -520,11 +527,12 @@ function requireQueuedMessageListScope(
   tenantId: string,
   roomId: string,
 ) {
+  const items = Array.isArray(list?.items) ? list.items : [];
   return requireScope(
-    list.items.every(
-      (item) => item.room_id === roomId && item.author.tenant_id === tenantId,
+    items.every(
+      (item) => item?.room_id === roomId && item.author?.tenant_id === tenantId,
     ),
-    list,
+    items === list.items ? list : { ...list, items },
   );
 }
 
@@ -533,14 +541,15 @@ function requireMessagePinListScope(
   tenantId: string,
   roomId: string,
 ) {
+  const items = Array.isArray(list?.items) ? list.items : [];
   return requireScope(
-    list.items.every(
+    items.every(
       (pin) =>
-        pin.message.room_id === roomId &&
+        pin?.message?.room_id === roomId &&
         pin.message.tenant_id === tenantId &&
-        pin.message.author.tenant_id === tenantId,
+        pin.message.author?.tenant_id === tenantId,
     ),
-    list,
+    items === list.items ? list : { ...list, items },
   );
 }
 
@@ -565,17 +574,18 @@ function requireDocumentPageScope(
   tenantId: string,
   roomId: string,
 ) {
+  const items = Array.isArray(page?.items) ? page.items : [];
   return requireScope(
-    page.items.every(
+    items.every(
       (document) =>
-        document.tenant_id === tenantId &&
+        document?.tenant_id === tenantId &&
         Array.isArray(document.from) &&
         document.from.some(
           (source) =>
-            source.binding_kind === "room" && source.context_id === roomId,
+            source?.binding_kind === "room" && source.context_id === roomId,
         ),
     ),
-    page,
+    items === page.items ? page : { ...page, items },
   );
 }
 

@@ -439,6 +439,117 @@ describe("UnifiedDocumentTimelineDialog", () => {
       screen.queryByRole("button", { name: "Restore checkpoint" }),
     ).toBeNull();
   });
+
+  it("handles null contributors and blocks duplicate restore POSTs on rapid double-click (#1331)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const state = await materializeRoomDocument({
+      materializationId: "history-null-contributors",
+      schemaVersion: 1,
+      sourceBytes: new TextEncoder().encode("# PRD\n\nNull contributors safe."),
+      sourceKind: "markdown",
+    });
+    const actor = {
+      display_name: "Jenny Bin",
+      id: "actor-jenny",
+      kind: "human" as const,
+      tenant_id: "tenant-northstar",
+    };
+    const latestEntry = {
+      contributors: null,
+      created_at: "2026-08-27T12:01:00.000Z",
+      created_by: actor,
+      document_id: "document-null-contributors",
+      id: "history-latest",
+      persisted_seq: 2,
+      revision_id: "revision-latest",
+      trigger: "manual" as const,
+    } as unknown as TeamHubDocumentHistoryEntry;
+    const olderEntry = {
+      contributors: null,
+      created_at: "2026-08-27T12:00:00.000Z",
+      created_by: null,
+      document_id: "document-null-contributors",
+      id: "history-older",
+      persisted_seq: 1,
+      revision_id: "revision-older",
+      trigger: "manual" as const,
+    } as unknown as TeamHubDocumentHistoryEntry;
+
+    runtime.server.on("GET", "/v0/documents/{documentId}/history", () => ({
+      items: [latestEntry, olderEntry],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/document-history/{historyEntryId}/content",
+      ({ params }) =>
+        historyContent(
+          params.historyEntryId === latestEntry.id ? latestEntry : olderEntry,
+          state.stateBytes,
+          state.bytesSha256,
+        ),
+    );
+    const restoreGate = deferred<{
+      history_entry: TeamHubDocumentHistoryEntry;
+      status: "restored";
+    }>();
+    const restoreSpy = vi.fn(() => restoreGate.promise);
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/history/{historyEntryId}/restore",
+      restoreSpy,
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <UnifiedDocumentTimelineDialog
+          client={runtime.client}
+          documentId={latestEntry.document_id}
+          onClose={() => undefined}
+          tenantId="tenant-northstar"
+        />
+      </QueryClientProvider>,
+    );
+
+    const list = screen.getByRole("complementary");
+    const checkpoints = await within(list).findAllByRole("button");
+    expect(checkpoints).toHaveLength(2);
+    fireEvent.click(checkpoints[1]!);
+
+    const preview = screen.getByRole("region", { name: "History preview" });
+    expect(
+      await within(preview).findByText("Null contributors safe."),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(preview).getByRole("button", { name: "Restore checkpoint" }),
+    );
+    const confirmDialog = screen.getByRole("dialog", {
+      name: translate(documentPageMessages.restoreCheckpointConfirm),
+    });
+    const confirmRestoreButton = within(confirmDialog).getByRole("button", {
+      name: "Restore",
+    });
+    fireEvent.click(confirmRestoreButton);
+    fireEvent.click(confirmRestoreButton);
+
+    await waitFor(() => expect(restoreSpy).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      restoreGate.resolve({
+        history_entry: olderEntry,
+        status: "restored",
+      });
+      await restoreGate.promise;
+    });
+
+    expect(await within(preview).findByText("Restored.")).toBeVisible();
+    expect(restoreSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 function historyContent(

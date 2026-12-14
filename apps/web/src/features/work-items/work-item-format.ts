@@ -6,10 +6,13 @@ export function capitalize(value: string) {
 
 /** Date-only label for Work Item cards and metadata, formatted in the viewer's local timezone. */
 export function formatWorkItemDate(
-  value: string,
+  value: string | null | undefined,
   locale?: string,
   timeZone?: string,
 ) {
+  if (typeof value !== "string" || !value.trim()) return "—";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "—";
   return dateTimeFormat(
     {
       day: "numeric",
@@ -18,11 +21,17 @@ export function formatWorkItemDate(
       year: "numeric",
     },
     locale,
-  ).format(new Date(value));
+  ).format(date);
 }
 
 /** Comment timestamp formatted in the viewer's local timezone. */
-export function formatWorkItemCommentTime(value: string, locale: string) {
+export function formatWorkItemCommentTime(
+  value: string | null | undefined,
+  locale: string,
+) {
+  if (typeof value !== "string" || !value.trim()) return "—";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "—";
   return dateTimeFormat(
     {
       day: "numeric",
@@ -31,5 +40,5 @@ export function formatWorkItemCommentTime(value: string, locale: string) {
       month: "short",
     },
     locale,
-  ).format(new Date(value));
+  ).format(date);
 }

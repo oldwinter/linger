@@ -20,11 +20,15 @@ import type {
 
 import {
   clearTeamHubQueries,
+  roomContextTelemetryQueryOptions,
   roomDocumentsQueryOptions,
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
   roomMessagesQueryKey,
+  roomPinsQueryOptions,
   roomQueryOptions,
+  roomQueuedMessagesQueryOptions,
+  roomRunStatusesQueryOptions,
   tenantActorsQueryOptions,
   tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
@@ -483,6 +487,83 @@ describe("Room query scope", () => {
         pageParams,
       ),
     ).toThrow(/more Room history/);
+  });
+
+  it("normalizes Go null items slices across all room-queries scope validators (#1329, #1330)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/actors", () => ({
+        items: null,
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({
+        items: null,
+      }))
+      .on("GET", "/v0/rooms/{roomId}/pins", () => ({
+        items: null,
+      }))
+      .on("GET", "/v0/rooms/{roomId}/documents", () => ({
+        items: null,
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+        room_id: "room-all",
+        items: null,
+      }));
+    const nullRunStatusesClient = {
+      listRoomRunStatuses: vi.fn(
+        async () => ({ items: null }) as unknown as { items: [] },
+      ),
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const [actors, runStatuses, queued, pins, docs, telemetry] =
+      await Promise.all([
+        queryClient.fetchQuery(
+          tenantActorsQueryOptions(runtime.client, "tenant-northstar"),
+        ),
+        queryClient.fetchQuery(
+          roomRunStatusesQueryOptions(
+            nullRunStatusesClient,
+            "tenant-northstar",
+            "room-all",
+          ),
+        ),
+        queryClient.fetchQuery(
+          roomQueuedMessagesQueryOptions(
+            runtime.client,
+            "tenant-northstar",
+            "room-all",
+          ),
+        ),
+        queryClient.fetchQuery(
+          roomPinsQueryOptions(runtime.client, "tenant-northstar", "room-all"),
+        ),
+        queryClient.fetchQuery(
+          roomDocumentsQueryOptions(
+            runtime.client,
+            "tenant-northstar",
+            "room-all",
+          ),
+        ),
+        queryClient.fetchQuery(
+          roomContextTelemetryQueryOptions(
+            runtime.client,
+            "tenant-northstar",
+            "room-all",
+          ),
+        ),
+      ]);
+
+    expect(actors.items).toEqual([]);
+    expect(runStatuses.items).toEqual([]);
+    expect(queued.items).toEqual([]);
+    expect(pins.items).toEqual([]);
+    expect(docs.items).toEqual([]);
+    expect(telemetry.items).toEqual([]);
   });
 });
 

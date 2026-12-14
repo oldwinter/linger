@@ -126,14 +126,18 @@ export function AgentRuntimeContextCard({
 
   const roomTelemetry = useMemo(
     () =>
-      roomTelemetryQuery.data?.items.find(
-        (item) => item.agent_actor_id === actorId,
-      ),
+      Array.isArray(roomTelemetryQuery.data?.items)
+        ? roomTelemetryQuery.data.items.find(
+            (item) => item?.agent_actor_id === actorId,
+          )
+        : undefined,
     [actorId, roomTelemetryQuery.data?.items],
   );
 
   const recentRuns = useMemo(() => {
-    const runs = usageSummaryQuery.data?.recent_runs ?? [];
+    const runs = Array.isArray(usageSummaryQuery.data?.recent_runs)
+      ? usageSummaryQuery.data.recent_runs
+      : [];
     // Backend returns newest first; render chronologically left → right.
     return [...runs].slice(0, 10).reverse();
   }, [usageSummaryQuery.data?.recent_runs]);
@@ -142,11 +146,19 @@ export function AgentRuntimeContextCard({
 
   const skillCount = useMemo(() => {
     const ids = new Set<string>();
-    for (const item of registration?.skill_bindings ?? []) {
-      ids.add(item.skill_id);
+    const registrationBindings = Array.isArray(registration?.skill_bindings)
+      ? registration.skill_bindings
+      : [];
+    for (const item of registrationBindings) {
+      if (item?.skill_id) ids.add(item.skill_id);
     }
-    for (const item of skillBindingsQuery.data?.items ?? []) {
-      if (item.enabled !== false) ids.add(item.skill.skill_id);
+    const fetchedBindings = Array.isArray(skillBindingsQuery.data?.items)
+      ? skillBindingsQuery.data.items
+      : [];
+    for (const item of fetchedBindings) {
+      if (item && item.enabled !== false && item.skill?.skill_id) {
+        ids.add(item.skill.skill_id);
+      }
     }
     return ids.size;
   }, [registration?.skill_bindings, skillBindingsQuery.data?.items]);
@@ -154,17 +166,24 @@ export function AgentRuntimeContextCard({
   const mcpServerCount = useMemo(() => {
     const data = mcpServersQuery.data;
     if (!data) return 0;
-    const own = (data.servers ?? []).filter((server) => server.enabled).length;
+    const own = (Array.isArray(data.servers) ? data.servers : []).filter(
+      (server) => server?.enabled,
+    ).length;
     const inherited = data.inherit_shared_mcps
-      ? (data.shared_servers ?? []).filter((server) => server.enabled).length
+      ? (Array.isArray(data.shared_servers) ? data.shared_servers : []).filter(
+          (server) => server?.enabled,
+        ).length
       : 0;
     return own + inherited;
   }, [mcpServersQuery.data]);
 
   const connectedAppCount = useMemo(
     () =>
-      establishedExternalConnections(connectionsQuery.data?.connections ?? [])
-        .length,
+      establishedExternalConnections(
+        Array.isArray(connectionsQuery.data?.connections)
+          ? connectionsQuery.data.connections
+          : [],
+      ).length,
     [connectionsQuery.data?.connections],
   );
 

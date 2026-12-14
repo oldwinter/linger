@@ -274,7 +274,17 @@ export function publicEnterpriseSSOProvidersQueryOptions(
         );
         return {
           enterprise_mode: Boolean(data?.enterprise_mode),
-          providers: Array.isArray(data?.providers) ? data.providers : [],
+          providers: Array.isArray(data?.providers)
+            ? data.providers.filter(
+                (provider): provider is PublicEnterpriseSSOProvider =>
+                  Boolean(
+                    provider &&
+                    typeof provider === "object" &&
+                    typeof provider.slug === "string" &&
+                    provider.slug.trim().length > 0,
+                  ),
+              )
+            : [],
         };
       } catch (error) {
         if (isEnterpriseUnavailableError(error)) {

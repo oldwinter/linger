@@ -5,9 +5,12 @@ import { parseMeetingSummary } from "./meeting-overview";
  * The summary wrote outcomes and none of them is a decision. A summary that
  * does not use that section is left as it is.
  */
-export function meetingEndedWithoutDecision(content: string): boolean {
-  if (meetingDecisions(content).length > 0) return false;
-  const markdown = content.replace(/^#[ \t]+[^\n]*\n?/mu, "");
+export function meetingEndedWithoutDecision(
+  content: string | null | undefined,
+): boolean {
+  const safeContent = typeof content === "string" ? content : "";
+  if (meetingDecisions(safeContent).length > 0) return false;
+  const markdown = safeContent.replace(/^#[ \t]+[^\n]*\n?/mu, "");
   return parseMeetingSummary(markdown).some(
     (block) => block.kind === "outcomes",
   );
@@ -17,7 +20,7 @@ export function meetingEndedWithoutDecision(content: string): boolean {
 export function meetingReadingTab(
   file: string | null,
   summaryReady: boolean,
-  content: string,
+  content: string | null | undefined,
 ): "summary" | "transcript" {
   if (file === "summary" || file === "transcript") return file;
   if (summaryReady && !meetingEndedWithoutDecision(content)) return "summary";
@@ -28,7 +31,7 @@ export function meetingReadingTab(
 export function meetingOpensOnLastWords(
   file: string | null,
   summaryReady: boolean,
-  content: string,
+  content: string | null | undefined,
 ): boolean {
   return (
     file !== "summary" &&
