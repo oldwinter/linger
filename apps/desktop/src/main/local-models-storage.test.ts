@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LocalModelsStorage,
   isAbsolutePlatformPath,
+  isCaseInsensitivePlatform,
   isPathWithinRoot,
+  isWindowsDeviceNamespacePath,
   normalizePlatformPath,
   stripWindowsExtendedPrefix,
   type LocalModelsStorageFs,
@@ -30,16 +32,70 @@ afterEach(async () => {
 });
 
 describe("path helpers", () => {
-  it("strips Windows extended-length prefixes including UNC", () => {
+  it("strips Windows extended-length prefixes including UNC and forward-slash variants while leaving device namespaces untouched", () => {
     expect(stripWindowsExtendedPrefix("\\\\?\\C:\\Users\\Alice\\models")).toBe(
       "C:\\Users\\Alice\\models",
+    );
+    expect(stripWindowsExtendedPrefix("//?/C:/Users/Alice/models")).toBe(
+      "C:/Users/Alice/models",
     );
     expect(
       stripWindowsExtendedPrefix("\\\\?\\UNC\\fileserver\\share\\models"),
     ).toBe("\\\\fileserver\\share\\models");
+    expect(stripWindowsExtendedPrefix("//?/UNC/fileserver/share/models")).toBe(
+      "\\\\fileserver/share/models",
+    );
     expect(stripWindowsExtendedPrefix("D:\\program\\Linger\\models")).toBe(
       "D:\\program\\Linger\\models",
     );
+    // Win32 device namespace prefixes are never stripped into normal paths.
+    expect(stripWindowsExtendedPrefix("\\\\.\\C:\\Windows")).toBe(
+      "\\\\.\\C:\\Windows",
+    );
+    expect(
+      stripWindowsExtendedPrefix(
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows",
+      ),
+    ).toBe("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows");
+  });
+
+  it("detects Win32 device and NT object namespace paths and rejects them in isAbsolutePlatformPath", () => {
+    for (const devicePath of [
+      "\\\\.\\C:\\Windows",
+      "\\\\.\\C:\\Users\\alice\\.ssh",
+      "\\\\.\\C:\\Users\\alice\\AppData\\Roaming\\LingerX",
+      "//./C:/Windows",
+      "\\\\.\\PhysicalDrive0",
+      "\\\\.\\pipe\\docker_engine",
+      "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows",
+      "//?/GLOBALROOT/Device/HarddiskVolume1/Windows",
+      "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Windows",
+      "\\\\?\\C:",
+      "\\\\?\\UNC\\.\\C:\\Windows",
+      "\\\\?\\UNC\\?\\C:\\Windows",
+      "\\??\\C:\\Windows",
+    ]) {
+      expect(isWindowsDeviceNamespacePath(devicePath), devicePath).toBe(true);
+      expect(isAbsolutePlatformPath(devicePath, "win32"), devicePath).toBe(
+        false,
+      );
+    }
+
+    for (const validWinPath of [
+      "\\\\?\\C:\\Users\\Alice\\models",
+      "//?/C:/Users/Alice/models",
+      "\\\\?\\UNC\\fileserver\\share\\models",
+      "//?/UNC/fileserver/share/models",
+      "\\\\fileserver\\share\\models",
+      "D:\\program\\Linger\\runtime\\models",
+    ]) {
+      expect(isWindowsDeviceNamespacePath(validWinPath), validWinPath).toBe(
+        false,
+      );
+      expect(isAbsolutePlatformPath(validWinPath, "win32"), validWinPath).toBe(
+        true,
+      );
+    }
   });
 
   it("validates absolute paths per platform", () => {
@@ -56,6 +112,35 @@ describe("path helpers", () => {
     expect(isAbsolutePlatformPath("\\drive-relative\\path", "win32")).toBe(
       false,
     );
+  });
+
+  it("folds case on darwin and win32 while preserving case sensitivity on linux", () => {
+    expect(isCaseInsensitivePlatform("win32")).toBe(true);
+    expect(isCaseInsensitivePlatform("darwin")).toBe(true);
+    expect(isCaseInsensitivePlatform("linux")).toBe(false);
+
+    expect(isPathWithinRoot("/System", "/system/library", "darwin")).toBe(true);
+    expect(
+      isPathWithinRoot(
+        "/Users/alice/.ssh",
+        "/Users/alice/.SSH/id_rsa",
+        "darwin",
+      ),
+    ).toBe(true);
+    expect(
+      isPathWithinRoot("/Users/alice/.ssh", "/Users/alice/.SSH-docs", "darwin"),
+    ).toBe(false);
+    expect(
+      isPathWithinRoot("/home/alice/.ssh", "/home/alice/.SSH", "linux"),
+    ).toBe(false);
+    // Win32 device namespace targets are never considered within a root.
+    expect(
+      isPathWithinRoot(
+        "C:\\Users\\Alice\\models",
+        "\\\\.\\C:\\Users\\Alice\\models\\qwen.gguf",
+        "win32",
+      ),
+    ).toBe(false);
   });
 
   it("enforces strict root containment across Windows and POSIX", () => {

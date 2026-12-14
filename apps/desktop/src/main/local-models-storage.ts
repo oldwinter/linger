@@ -5,7 +5,14 @@ import type { LocalModelsStorageActionResult } from "../shared/api.js";
 
 const MAX_PATH_LENGTH = 4096;
 const WINDOWS_DRIVE_ABSOLUTE = /^[A-Za-z]:[\\/]/;
-const WINDOWS_UNC_ABSOLUTE = /^\\\\[^\\/]+[\\/][^\\/]+/;
+const WINDOWS_UNC_ABSOLUTE =
+  /^\\\\(?!\.{1,2}(?:[\\/]|$))(?!\?(?:[\\/]|$))[^\\/]+[\\/][^\\/]+/;
+const WINDOWS_DEVICE_NAMESPACE_PREFIX = /^[\\/]{2}\.(?:[\\/]|$)/;
+const WINDOWS_NT_OBJECT_PREFIX = /^\\\?\?[\\/]/;
+const WINDOWS_EXTENDED_ANY_PREFIX = /^[\\/]{2}\?(?:[\\/]|$)/;
+const WINDOWS_EXTENDED_DRIVE_PREFIX = /^[\\/]{2}\?[\\/](?=[A-Za-z]:[\\/])/;
+const WINDOWS_EXTENDED_UNC_PREFIX =
+  /^[\\/]{2}\?[\\/]unc[\\/](?!\.{1,2}(?:[\\/]|$))(?!\?(?:[\\/]|$))[^\\/]+[\\/][^\\/]+/i;
 
 export interface LocalModelsStorageFs {
   realpath(filePath: string): Promise<string>;
@@ -30,14 +37,47 @@ export interface LocalModelsStorageOptions {
 }
 
 /**
- * Strips Windows extended-length prefixes (`\\?\` and `\\?\UNC\`) that
- * `realpath` can return, because Explorer APIs reject extended prefixes.
+ * Reports whether `platform` uses case-insensitive filesystem semantics by
+ * default (Windows NTFS and macOS APFS).
+ */
+export function isCaseInsensitivePlatform(platform: NodeJS.Platform): boolean {
+  return platform === "win32" || platform === "darwin";
+}
+
+/**
+ * Reports whether `rawPath` targets a Win32 device or NT object namespace
+ * (`\\.\...`, `//./...`, `\??\...`, or non-standard `\\?\...` targets such as
+ * `\\?\GLOBALROOT\...`, `\\?\Volume{...}`, or raw volume `\\?\C:`). Standard
+ * extended drive (`\\?\C:\...`) and extended UNC (`\\?\UNC\server\share...`)
+ * filesystem paths return false.
+ */
+export function isWindowsDeviceNamespacePath(rawPath: string): boolean {
+  if (
+    WINDOWS_DEVICE_NAMESPACE_PREFIX.test(rawPath) ||
+    WINDOWS_NT_OBJECT_PREFIX.test(rawPath)
+  ) {
+    return true;
+  }
+  if (WINDOWS_EXTENDED_ANY_PREFIX.test(rawPath)) {
+    return (
+      !WINDOWS_EXTENDED_DRIVE_PREFIX.test(rawPath) &&
+      !WINDOWS_EXTENDED_UNC_PREFIX.test(rawPath)
+    );
+  }
+  return false;
+}
+
+/**
+ * Strips valid Windows extended-length filesystem prefixes (`\\?\<drive>:\`,
+ * `\\?\UNC\server\share`, and slash variants) that `realpath` can return,
+ * because Explorer APIs reject extended prefixes. Win32 device namespace paths
+ * are left untouched so callers reject them explicitly.
  */
 export function stripWindowsExtendedPrefix(rawPath: string): string {
-  if (/^\\\\\?\\unc\\/i.test(rawPath)) {
+  if (WINDOWS_EXTENDED_UNC_PREFIX.test(rawPath)) {
     return `\\\\${rawPath.slice(8)}`;
   }
-  if (rawPath.startsWith("\\\\?\\")) {
+  if (WINDOWS_EXTENDED_DRIVE_PREFIX.test(rawPath)) {
     return rawPath.slice(4);
   }
   return rawPath;
@@ -75,6 +115,9 @@ export function isAbsolutePlatformPath(
     return false;
   }
   if (platform === "win32") {
+    if (isWindowsDeviceNamespacePath(candidate)) {
+      return false;
+    }
     const stripped = stripWindowsExtendedPrefix(candidate);
     return (
       WINDOWS_DRIVE_ABSOLUTE.test(stripped) ||
@@ -87,24 +130,31 @@ export function isAbsolutePlatformPath(
 /**
  * The path of canonical `targetReal` relative to canonical `rootReal` ("" for
  * the root itself), or undefined when it lies outside. Blocks `..` traversal,
- * prefix-sibling escapes (`models-evil`), and Windows cross-drive escapes
- * while treating Windows drive letters and names case-insensitively.
+ * prefix-sibling escapes (`models-evil`), Win32 device namespace paths, and
+ * Windows cross-drive escapes while folding case on Windows and macOS APFS.
  */
 function relativeToRoot(
   rootReal: string,
   targetReal: string,
   platform: NodeJS.Platform,
 ): string | undefined {
+  if (
+    platform === "win32" &&
+    (isWindowsDeviceNamespacePath(rootReal) ||
+      isWindowsDeviceNamespacePath(targetReal))
+  ) {
+    return undefined;
+  }
   const normalizedRoot = normalizePlatformPath(rootReal, platform);
   const normalizedTarget = normalizePlatformPath(targetReal, platform);
   const platformPath = platform === "win32" ? path.win32 : path.posix;
-  const rel =
-    platform === "win32"
-      ? path.win32.relative(
-          normalizedRoot.toLowerCase(),
-          normalizedTarget.toLowerCase(),
-        )
-      : path.posix.relative(normalizedRoot, normalizedTarget);
+  const compareRoot = isCaseInsensitivePlatform(platform)
+    ? normalizedRoot.toLowerCase()
+    : normalizedRoot;
+  const compareTarget = isCaseInsensitivePlatform(platform)
+    ? normalizedTarget.toLowerCase()
+    : normalizedTarget;
+  const rel = platformPath.relative(compareRoot, compareTarget);
   const outside =
     rel === ".." ||
     rel.startsWith(`..${platformPath.sep}`) ||

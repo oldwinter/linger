@@ -6,8 +6,11 @@ import path from "node:path";
 import type { WorkspaceGrant } from "./config.js";
 import {
   isAbsolutePlatformPath,
+  isCaseInsensitivePlatform,
   isPathWithinRoot,
+  isWindowsDeviceNamespacePath,
   normalizePlatformPath,
+  stripWindowsExtendedPrefix,
 } from "./local-models-storage.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars } from "./navigation.js";
@@ -34,7 +37,7 @@ const POSIX_BLOCKED_SYSTEM_ROOTS = [
   "/private/var/root",
 ] as const;
 
-const HOME_SENSITIVE_SUBPATHS = [
+export const HOME_SENSITIVE_SUBPATHS = [
   ".ssh",
   ".aws",
   ".gnupg",
@@ -45,6 +48,7 @@ const HOME_SENSITIVE_SUBPATHS = [
   ".config/gh",
   ".linger",
   ".lingerx",
+  ".orca",
   ".simplexai",
   "Library/Keychains",
   "Library/Application Support/Linger",
@@ -52,12 +56,16 @@ const HOME_SENSITIVE_SUBPATHS = [
   "Library/Application Support/SimplexAI",
   ".config/Linger",
   ".config/LingerX",
+  ".config/SimplexAI",
   ".local/share/Linger",
   ".local/share/LingerX",
+  ".local/share/SimplexAI",
   "AppData/Roaming/Linger",
   "AppData/Roaming/LingerX",
+  "AppData/Roaming/SimplexAI",
   "AppData/Local/Linger",
   "AppData/Local/LingerX",
+  "AppData/Local/SimplexAI",
 ] as const;
 
 const HOME_EXACT_PROTECTED_CONTAINERS = [
@@ -78,12 +86,42 @@ export function normalizeWorkspacePath(
 ): string {
   const normalized = normalizePlatformPath(rawPath, platform);
   if (platform === "win32") {
-    const parsedRoot = path.win32.parse(normalized).root;
-    if (normalized === parsedRoot) return normalized;
+    if (normalized === "\\" || /^[A-Za-z]:\\$/.test(normalized)) {
+      return normalized;
+    }
     return normalized.replace(/\\+$/, "");
   }
   if (normalized === "/") return "/";
   return normalized.replace(/\/+$/, "");
+}
+
+/**
+ * Reports whether `candidate` names a disallowed Windows root (Win32 device
+ * namespace, drive root, `C:\Users`, OS/system directories, or bare UNC share
+ * root) after stripping valid `\\?\` / `\\?\UNC\` extended prefixes and
+ * normalizing separators and `..` segments. Safe to call on any host platform.
+ */
+export function isDisallowedWindowsWorkspaceRoot(candidate: string): boolean {
+  if (isWindowsDeviceNamespacePath(candidate)) return true;
+  const stripped = stripWindowsExtendedPrefix(candidate);
+  if (/^[A-Za-z]:(?:[\\/]|$)/u.test(stripped)) {
+    const winPosix = path.win32
+      .normalize(stripped)
+      .replace(/\\/gu, "/")
+      .replace(/\/+$/u, "")
+      .toLowerCase();
+    return (
+      /^[a-z]:$/u.test(winPosix) ||
+      /^[a-z]:\/users$/u.test(winPosix) ||
+      /^[a-z]:\/(windows|program files|program files \(x86\)|programdata|system volume information)(\/|$)/u.test(
+        winPosix,
+      )
+    );
+  }
+  if (/^\\\\[^\\/]+[\\/][^\\/]+/u.test(stripped)) {
+    return isFilesystemRoot(path.win32.normalize(stripped), "win32");
+  }
+  return false;
 }
 
 function isFilesystemRoot(
@@ -134,7 +172,7 @@ function sameWorkspaceGrantPath(
 ): boolean {
   const normalizedLeft = normalizeWorkspacePath(left, platform);
   const normalizedRight = normalizeWorkspacePath(right, platform);
-  return platform === "win32"
+  return isCaseInsensitivePlatform(platform)
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight;
 }
@@ -161,9 +199,16 @@ export function validateWorkspaceGrantPath(
     typeof resolvedPath !== "string" ||
     resolvedPath.length === 0 ||
     resolvedPath.length > MAX_WORKSPACE_PATH_LENGTH ||
-    hasControlChars(resolvedPath) ||
-    !isAbsolutePlatformPath(resolvedPath, platform)
+    hasControlChars(resolvedPath)
   ) {
+    throw new Error("Workspace path is invalid");
+  }
+  if (platform === "win32" && isWindowsDeviceNamespacePath(resolvedPath)) {
+    throw new Error(
+      "Refusing to grant Windows device namespace path as a workspace",
+    );
+  }
+  if (!isAbsolutePlatformPath(resolvedPath, platform)) {
     throw new Error("Workspace path is invalid");
   }
 
@@ -369,9 +414,19 @@ export class WorkspaceGrantsModule implements Module {
       typeof directory !== "string" ||
       directory.length === 0 ||
       directory.length > MAX_WORKSPACE_PATH_LENGTH ||
-      hasControlChars(directory) ||
-      !isAbsolutePlatformPath(directory, process.platform)
+      hasControlChars(directory)
     ) {
+      throw new Error("Workspace path is invalid");
+    }
+    if (
+      process.platform === "win32" &&
+      isWindowsDeviceNamespacePath(directory)
+    ) {
+      throw new Error(
+        "Refusing to grant Windows device namespace path as a workspace",
+      );
+    }
+    if (!isAbsolutePlatformPath(directory, process.platform)) {
       throw new Error("Workspace path is invalid");
     }
     const rawHomeDir = this.#options.homeDir ?? os.homedir();

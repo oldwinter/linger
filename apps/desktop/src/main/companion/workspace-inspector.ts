@@ -8,7 +8,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
-import { isPathWithinRoot } from "../local-models-storage.js";
+import {
+  isCaseInsensitivePlatform,
+  isPathWithinRoot,
+} from "../local-models-storage.js";
+import {
+  isDisallowedWindowsWorkspaceRoot,
+  normalizeWorkspacePath,
+} from "../workspace-grants.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -223,7 +230,10 @@ export function workspaceIdForRealPath(
   realPath: string,
   platform = process.platform,
 ): string {
-  const key = platform === "win32" ? realPath.toLowerCase() : realPath;
+  const key =
+    platform === "win32"
+      ? normalizeWorkspacePath(realPath, "win32").toLowerCase()
+      : realPath;
   return `ws_${createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16)}`;
 }
 
@@ -780,37 +790,35 @@ export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
   const trimmed = dirReal.trim();
   if (!trimmed) return true;
 
-  // Handle explicit Windows drive paths consistently across platforms.
-  if (/^[A-Za-z]:[\\/]/u.test(trimmed) || /^[A-Za-z]:$/u.test(trimmed)) {
-    const winPosix = trimmed
-      .replace(/\\/gu, "/")
-      .replace(/\/+$/u, "")
-      .toLowerCase();
-    if (/^[a-z]:$/u.test(winPosix)) return true;
-    if (/^[a-z]:\/users$/u.test(winPosix)) return true;
-    if (
-      /^[a-z]:\/(windows|program files|program files \(x86\)|programdata)(\/|$)/u.test(
-        winPosix,
-      )
-    ) {
-      return true;
-    }
-    if (hasSensitiveDirectorySegment(winPosix)) return true;
-  }
+  // Reject Win32 device namespace paths (`\\.\`, `//./`, `\??\`, non-standard
+  // `\\?\` targets) and disallowed Windows drive/UNC roots across platforms.
+  if (isDisallowedWindowsWorkspaceRoot(trimmed)) return true;
 
   // Reject sensitive credential directories and .git on both the requested path
   // (e.g. ~/.config/gh symlinked to a dotfiles checkout) and its resolved realpath.
   if (hasSensitiveDirectorySegment(trimmed)) return true;
 
-  const normalized = tryRealpath(trimmed);
+  const normalized = normalizeWorkspacePath(
+    tryRealpath(trimmed),
+    process.platform,
+  );
+  if (isDisallowedWindowsWorkspaceRoot(normalized)) return true;
   const parsedRoot = path.parse(normalized).root;
   if (normalized === parsedRoot) return true;
 
-  const homeReal = tryRealpath(os.homedir());
-  if (normalized === homeReal) return true;
+  const fold = (value: string) =>
+    isCaseInsensitivePlatform(process.platform) ? value.toLowerCase() : value;
+  const homeReal = normalizeWorkspacePath(
+    tryRealpath(os.homedir()),
+    process.platform,
+  );
+  if (fold(normalized) === fold(homeReal)) return true;
 
-  const tmpReal = tryRealpath(os.tmpdir());
-  if (normalized === tmpReal) return true;
+  const tmpReal = normalizeWorkspacePath(
+    tryRealpath(os.tmpdir()),
+    process.platform,
+  );
+  if (fold(normalized) === fold(tmpReal)) return true;
 
   if (hasSensitiveDirectorySegment(normalized)) return true;
 
@@ -870,15 +878,6 @@ export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
     if (!isStrictTempChild) {
       return true;
     }
-  }
-
-  if (
-    /^[a-z]:\/users$/u.test(posixLower) ||
-    /^[a-z]:\/(windows|program files|program files \(x86\)|programdata)(\/|$)/u.test(
-      posixLower,
-    )
-  ) {
-    return true;
   }
 
   return false;
