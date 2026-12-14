@@ -36,7 +36,7 @@ function withMockTree(entries, run) {
 describe("evolution/guards live v0.6.0 hardening & casefold ratchets", () => {
   const baseline = loadRatchetBaseline();
 
-  test("Go case-folded byte-offset slice safety passes within frozen legacy sites (#1124 / #929 / #1172)", () => {
+  test("Go case-folded byte-offset slice safety passes within frozen legacy sites (#1124 / #929 / #1172 / #1185)", () => {
     const res = checkGoCasefoldByteSliceSafety(REPO_DIR, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.ok(
@@ -144,6 +144,121 @@ describe("evolution/guards v0.6.0 synthetic regression proofs", () => {
       assert.equal(
         frozen.ratchetDownCandidates[0].file,
         "apps/demo/already_fixed.go",
+      );
+    });
+  });
+
+  test("catches bidirectional Go ToLower/ToUpper byte-offset slicing (orig->lower & lower->orig) without false positives (#1185)", () => {
+    const tree = {
+      "apps/demo/orig_to_lower_watermark_bad.go": [
+        "package demo",
+        "func closeOpenHTMLContexts(fragment string) string {",
+        "  lower := strings.ToLower(fragment)",
+        "  n := len(fragment)",
+        "  i := strings.IndexByte(fragment, '<')",
+        "  if i < 0 || i >= n { return fragment }",
+        "  return lower[i:n]",
+        "}",
+      ].join("\n"),
+      "apps/demo/orig_before_lower_bad.go": [
+        "package demo",
+        "func extractAfterColon(raw string) string {",
+        "  idx := strings.IndexByte(raw, ':')",
+        '  if idx < 0 { return "" }',
+        "  folded := strings.ToLower(raw)",
+        "  return folded[idx+1:]",
+        "}",
+      ].join("\n"),
+      "apps/demo/inline_orig_to_lower_bad.go": [
+        "package demo",
+        "func sliceInlineFolded(raw string) string {",
+        '  idx := strings.Index(raw, ":")',
+        '  if idx < 0 { return "" }',
+        "  return strings.ToLower(raw)[idx:]",
+        "}",
+      ].join("\n"),
+      "apps/demo/dual_slice_symmetric_bad.go": [
+        "package demo",
+        "func scanFoldedSliceOrig(raw string) string {",
+        "  folded := strings.ToUpper(raw)",
+        "  for i := 0; i < len(folded); i++ {",
+        "    if folded[i] == ':' {",
+        "      return raw[i:]",
+        "    }",
+        "  }",
+        "  return raw",
+        "}",
+      ].join("\n"),
+      "apps/demo/range_orig_slice_lower_bad.go": [
+        "package demo",
+        "func rangeOrigSliceLower(raw string) string {",
+        "  folded := strings.ToLower(raw)",
+        "  for i := range raw {",
+        "    if i > 0 { return folded[i:] }",
+        "  }",
+        "  return folded",
+        "}",
+      ].join("\n"),
+      "apps/demo/range_lower_slice_orig_bad.go": [
+        "package demo",
+        "func rangeLowerSliceOrig(raw string) string {",
+        "  folded := strings.ToLower(raw)",
+        "  for i := range folded {",
+        "    if i > 0 { return raw[i:] }",
+        "  }",
+        "  return raw",
+        "}",
+      ].join("\n"),
+      "apps/demo/safe_bidirectional.go": [
+        "package demo",
+        "func okEmptyCheckThenLowerSelf(raw string) string {",
+        "  if len(raw) == 0 || 0 == len(raw) {",
+        '    return ""',
+        "  }",
+        "  low := strings.ToLower(raw)",
+        '  pos := strings.Index(low, ":")',
+        "  if pos < 0 { return low }",
+        "  return low[:pos]",
+        "}",
+        "func okLowerOnlyLoop(body string) bool {",
+        "  lower := strings.ToLower(body)",
+        "  for i := 0; i < len(lower); i++ {",
+        "    if lower[i] == '@' {",
+        "      return true",
+        "    }",
+        "  }",
+        "  return false",
+        "}",
+        "func okASCIIFoldOrig(fragment string) string {",
+        "  i := strings.IndexByte(fragment, '<')",
+        "  if i < 0 { return fragment }",
+        "  return fragment[i:]",
+        "}",
+      ].join("\n"),
+    };
+
+    withMockTree(tree, (root) => {
+      const zeroBaseline = { go_casefold_slice_legacy_sites: {} };
+      const res = checkGoCasefoldByteSliceSafety(root, zeroBaseline);
+      assert.equal(res.ok, false);
+      assert.equal(res.violations.length, 6, res.violations.join("\n"));
+      for (const badFile of [
+        "orig_to_lower_watermark_bad.go",
+        "orig_before_lower_bad.go",
+        "inline_orig_to_lower_bad.go",
+        "dual_slice_symmetric_bad.go",
+        "range_orig_slice_lower_bad.go",
+        "range_lower_slice_orig_bad.go",
+      ]) {
+        assert.ok(
+          res.violations.some((v) => v.includes(badFile)),
+          `expected Guard 13 to flag ${badFile}, got: ${res.violations.join("\n")}`,
+        );
+      }
+      assert.equal(
+        res.violations.some((v) => v.includes("safe_bidirectional.go")),
+        false,
+        `unexpected false positive on safe_bidirectional.go: ${res.violations.join("\n")}`,
       );
     });
   });

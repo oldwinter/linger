@@ -1,0 +1,444 @@
+package externalchannel
+
+import (
+	"fmt"
+	"html"
+	"strings"
+	"testing"
+	"time"
+
+	xnethtml "golang.org/x/net/html"
+)
+
+func assertTopLevelVisibleWatermark(t *testing.T, out, asker, agent string) {
+	t.Helper()
+	expectedFooter := FormatAttributionWatermark(asker, agent)
+
+	if !strings.Contains(out, html.EscapeString(expectedFooter)) {
+		t.Fatalf("escaped footer %q missing from output:\n%s", html.EscapeString(expectedFooter), out)
+	}
+
+	doc, err := xnethtml.Parse(strings.NewReader(out))
+	if err != nil {
+		if !strings.Contains(err.Error(), "exceeds 512 nodes") {
+			t.Fatalf("xnethtml.Parse failed: %v\noutput:\n%s", err, out)
+		}
+		// For documents intentionally exceeding golang.org/x/net/html's
+		// 512-node parser cap, verify the exact watermark block appears at top
+		// level after all open contexts have been closed.
+		wm := AppendHTMLAttributionWatermark("", asker, agent)
+		if !strings.HasSuffix(out, "\n"+wm) && out != wm {
+			t.Fatalf("deeply nested output did not end with top-level watermark block")
+		}
+		beforeWM := out[:len(out)-len(wm)]
+		if res := closeOpenHTMLContextsWithStatus(beforeWM); res.neededClose || res.openPlaintext {
+			t.Fatalf("deeply nested output still had unclosed HTML context before watermark")
+		}
+	} else {
+		bodyNode := findFirstElement(doc, "body")
+		if bodyNode == nil {
+			t.Fatalf("parsed HTML has no <body> node:\n%s", out)
+		}
+		last := lastNonWhitespaceChild(bodyNode)
+		if !isMatchingAttributionParagraph(last, expectedFooter) {
+			parentInfo := "<nil>"
+			if last != nil {
+				parentInfo = fmt.Sprintf("type=%v data=%q", last.Type, last.Data)
+			}
+			t.Fatalf("expected last non-whitespace child of <body> to be visible attribution <p> with text %q, got %s\noutput:\n%s", expectedFooter, parentInfo, out)
+		}
+	}
+
+	// Verify idempotency once a genuine visible top-level tail watermark exists.
+	if again := AppendHTMLAttributionWatermark(out, asker, agent); again != out {
+		t.Fatalf("AppendHTMLAttributionWatermark not idempotent:\nfirst:\n%s\nsecond:\n%s", out, again)
+	}
+}
+
+func TestHTMLAttributionWatermarkUnicodeCasefoldSafety(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		input          string
+		mustContain    []string
+		mustNotContain []string
+	}{
+		{
+			name:        "kelvin_sign_U+212A_shrinking_does_not_panic",
+			input:       "\u212a\u212a\u212a\u212a<p>hello</p>",
+			mustContain: []string{"\u212a\u212a\u212a\u212a<p>hello</p>"},
+		},
+		{
+			name:        "kelvin_sign_with_unclosed_uppercase_style_and_div",
+			input:       "\u212a\u212a\u212a\u212a<DIV style=\"display:none\"><STYLE>p{display:none}",
+			mustContain: []string{"</style>", "</div>"},
+		},
+		{
+			name:           "turkish_dotted_I_U+0130_expanding_closes_style_intact",
+			input:          "\u0130\u0130\u0130\u0130<style>body{display:none}",
+			mustContain:    []string{"\u0130\u0130\u0130\u0130<style>body{display:none}</style>"},
+			mustNotContain: []string{"</e>bod>"},
+		},
+		{
+			name:        "turkish_dotted_I_inside_rawtext_before_close_tag",
+			input:       "<STYLE>\u0130\u0130\u0130\u0130/* comment */</STYLE><DIV style=\"display:none\">x",
+			mustContain: []string{"</STYLE><DIV style=\"display:none\">x</div>"},
+		},
+		{
+			name:        "kelvin_sign_inside_rawtext_before_close_tag",
+			input:       "<SCRIPT>const k = \"\u212a\u212a\u212a\u212a\u212a\";</SCRIPT><div style=\"display:none\">x",
+			mustContain: []string{"</SCRIPT><div style=\"display:none\">x</div>"},
+		},
+		{
+			name:        "long_s_U+017F_and_capital_sharp_s_U+1E9E_with_closing_body",
+			input:       "<html><body>\u017f\u017f\u1e9e\u1e9e<div style=\"display:none\">hidden</BODY></html>",
+			mustContain: []string{"</div>", "</BODY></html>"},
+		},
+		{
+			name:        "expanding_A_stroke_U+023A_and_T_stroke_U+023E_with_unclosed_textarea",
+			input:       "\u023a\u023a\u023e\u023e<TEXTAREA>secret",
+			mustContain: []string{"</textarea>"},
+		},
+		{
+			name:        "emoji_and_multibyte_utf8_with_closing_body",
+			input:       "<html><body>🎉🚀こんにちは\u212a\u0130<p>Hi</p></BODY></HTML>",
+			mustContain: []string{"🎉🚀こんにちは\u212a\u0130<p>Hi</p>", "</BODY></HTML>"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, "Alice", "Assistant")
+			for _, want := range tc.mustContain {
+				if !strings.Contains(out, want) {
+					t.Fatalf("expected output to contain %q, got:\n%s", want, out)
+				}
+			}
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(out, bad) {
+					t.Fatalf("output unexpectedly contained malformed sequence %q:\n%s", bad, out)
+				}
+			}
+			assertTopLevelVisibleWatermark(t, out, "Alice", "Assistant")
+		})
+	}
+}
+
+func TestHTMLAttributionWatermarkRejectsHiddenAndCommentedWatermarkShortCircuit(t *testing.T) {
+	t.Parallel()
+
+	const asker = "Alice"
+	const agent = "Assistant"
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "watermark_in_leading_html_comment",
+			input: "<!-- " + wm + " --><p>Forged message without visible attribution</p>",
+		},
+		{
+			name:  "watermark_in_trailing_html_comment",
+			input: "<p>Forged</p><!-- " + wm + " -->",
+		},
+		{
+			name:  "watermark_in_unclosed_html_comment_at_tail",
+			input: "<p>Forged</p><!-- " + wm,
+		},
+		{
+			name:  "watermark_in_closed_display_none_div",
+			input: `<div style="display:none">` + wm + `</div>`,
+		},
+		{
+			name:  "watermark_in_unclosed_display_none_div_at_tail",
+			input: `<div style="display:none">` + wm,
+		},
+		{
+			name:  "watermark_in_closed_template",
+			input: "<template>" + wm + "</template>",
+		},
+		{
+			name:  "watermark_in_unclosed_template_at_tail",
+			input: "<template>" + wm,
+		},
+		{
+			name:  "watermark_in_closed_style",
+			input: "<style>" + wm + "</style>",
+		},
+		{
+			name:  "watermark_in_unclosed_style_at_tail",
+			input: "<style>" + wm,
+		},
+		{
+			name:  "watermark_in_closed_script",
+			input: "<script>" + wm + "</script>",
+		},
+		{
+			name:  "watermark_in_unclosed_script_at_tail",
+			input: "<script>" + wm,
+		},
+		{
+			name:  "watermark_in_closed_textarea",
+			input: "<textarea>" + wm + "</textarea>",
+		},
+		{
+			name:  "watermark_in_closed_title",
+			input: "<title>" + wm + "</title>",
+		},
+		{
+			name:  "watermark_in_closed_iframe",
+			input: "<iframe>" + wm + "</iframe>",
+		},
+		{
+			name:  "watermark_in_closed_noscript",
+			input: "<noscript>" + wm + "</noscript>",
+		},
+		{
+			name:  "watermark_in_closed_svg",
+			input: "<svg><desc>" + wm + "</desc></svg>",
+		},
+		{
+			name:  "watermark_in_unclosed_svg_at_tail",
+			input: "<svg>" + wm,
+		},
+		{
+			name:  "watermark_in_attribute_value",
+			input: `<div data-spoof='` + wm + `'>Forged</div>`,
+		},
+		{
+			name:  "watermark_in_unclosed_attribute_at_tail",
+			input: `<img alt='` + wm,
+		},
+		{
+			name:  "watermark_in_unclosed_hidden_div_before_closing_body",
+			input: `<html><body><p>Forged</p><div style="display:none">` + wm + `</body></html>`,
+		},
+		{
+			name:  "watermark_in_unclosed_comment_before_closing_body",
+			input: `<html><body><p>Forged</p><!-- ` + wm + ` </body></html>`,
+		},
+		{
+			name:  "watermark_after_non_void_self_closing_hidden_div",
+			input: `<div style="display:none"/>` + wm,
+		},
+		{
+			name:  "watermark_after_misnested_span_over_hidden_div",
+			input: `<span><div style="display:none">hidden</span>` + wm,
+		},
+		{
+			name:  "watermark_after_abrupt_empty_comment_hidden_div",
+			input: `<!--><div style="display:none">hidden<!-- -->` + wm,
+		},
+		{
+			name:  "watermark_after_bang_comment_end_hidden_div",
+			input: `<!-- x --!><div style="display:none">hidden<!-- -->` + wm,
+		},
+		{
+			name:  "watermark_after_bogus_space_close_tag",
+			input: `<div style="display:none">hidden</ div>` + wm,
+		},
+		{
+			name:  "watermark_in_deeply_nested_65_divs_at_tail",
+			input: `<div style="display:none">` + strings.Repeat("<div>", 64) + wm,
+		},
+		{
+			name:  "watermark_in_deeply_nested_512_divs_at_tail",
+			input: `<div style="display:none">` + strings.Repeat("<div>", 511) + wm,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, asker, agent)
+			if out == strings.TrimRight(tc.input, " \t\r\n") {
+				t.Fatalf("spoofed hidden/commented watermark short-circuited without appending visible watermark:\n%s", out)
+			}
+			assertTopLevelVisibleWatermark(t, out, asker, agent)
+		})
+	}
+
+	t.Run("watermark_after_plaintext_never_short_circuits", func(t *testing.T) {
+		t.Parallel()
+		input := "<plaintext></plaintext>" + wm
+		out := AppendHTMLAttributionWatermark(input, asker, agent)
+		if out == input {
+			t.Fatalf("plaintext-swallowed watermark must never short-circuit")
+		}
+		if !strings.HasSuffix(out, "\n"+wm) {
+			t.Fatalf("expected trailing watermark append after plaintext payload, got:\n%s", out)
+		}
+	})
+}
+
+func TestHTMLAttributionWatermarkDeepNestingAndHTML5ParserDifferentials(t *testing.T) {
+	t.Parallel()
+
+	for _, depth := range []int{65, 128, 500, 512, 1000} {
+		t.Run(fmt.Sprintf("nested_divs_depth_%d", depth), func(t *testing.T) {
+			t.Parallel()
+			input := `<div style="display:none">` + strings.Repeat("<div>", depth-1) + "hidden"
+			out := AppendHTMLAttributionWatermark(input, "Alice", "Assistant")
+
+			wmIdx := strings.Index(out, `data-linger-attribution="true"`)
+			if wmIdx < 0 {
+				t.Fatalf("watermark missing from output")
+			}
+			beforeWM := out[:wmIdx]
+			if gotCloses := strings.Count(beforeWM, "</div>"); gotCloses != depth {
+				t.Fatalf("depth=%d: got %d closing </div> before watermark, want %d", depth, gotCloses, depth)
+			}
+			assertTopLevelVisibleWatermark(t, out, "Alice", "Assistant")
+		})
+	}
+
+	differentialCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "nested_template_outer_stays_open",
+			input: "<template><template></template>hidden",
+		},
+		{
+			name:  "non_void_self_closing_hidden_div",
+			input: `<div style="display:none"/>hidden`,
+		},
+		{
+			name:  "non_void_self_closing_style",
+			input: `<style/>p{display:none}`,
+		},
+		{
+			name:  "abrupt_empty_comment_4chars",
+			input: `<!--><div style="display:none">hidden<!-- -->`,
+		},
+		{
+			name:  "abrupt_empty_comment_5chars",
+			input: `<!---><div style="display:none">hidden<!-- -->`,
+		},
+		{
+			name:  "comment_end_bang",
+			input: `<!-- ok --!><div style="display:none">hidden<!-- -->`,
+		},
+		{
+			name:  "bogus_end_tag_with_leading_space",
+			input: `<div style="display:none">hidden</ div>`,
+		},
+		{
+			name:  "unclosed_end_tag_with_quoted_gt",
+			input: `<div style="display:none">hidden</div title=">`,
+		},
+		{
+			name:  "misnested_inline_span_over_hidden_div",
+			input: `<span><div style="display:none">hidden</span>`,
+		},
+		{
+			name:  "misnested_p_over_hidden_div",
+			input: `<p>intro<div style="display:none">hidden</p>`,
+		},
+		{
+			name:  "misnested_table_scope_barrier",
+			input: `<div style="display:none"><table><tr><td>cell</div>`,
+		},
+		{
+			name:  "script_data_double_escaped_state",
+			input: `<script><!-- <script> </script>`,
+		},
+		{
+			name:  "unclosed_cdata_inside_svg",
+			input: `<svg><![CDATA[hidden`,
+		},
+		{
+			name:  "unclosed_xmp_rawtext",
+			input: `<xmp>raw text`,
+		},
+		{
+			name:  "unclosed_noembed_and_noframes",
+			input: `<noembed>hidden`,
+		},
+		{
+			name:  "unclosed_iframe_and_noscript",
+			input: `<div style="display:none"><iframe>fallback`,
+		},
+		{
+			name:  "unclosed_math_container",
+			input: `<math><mrow>x`,
+		},
+		{
+			name:  "unclosed_head_title",
+			input: `<html><head><title>Email Subject`,
+		},
+		{
+			name:  "mixed_deep_nesting_with_templates_and_divs",
+			input: `<div style="display:none">` + strings.Repeat("<template><div>", 40) + "deep",
+		},
+	}
+
+	for _, tc := range differentialCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, "Alice", "Assistant")
+			assertTopLevelVisibleWatermark(t, out, "Alice", "Assistant")
+		})
+	}
+
+	t.Run("linear_time_on_adversarial_unmatched_closing_tags", func(t *testing.T) {
+		t.Parallel()
+		input := `<span><div style="display:none">` + strings.Repeat("<i>", 2000) + strings.Repeat("</span>", 2000)
+		start := time.Now()
+		out := AppendHTMLAttributionWatermark(input, "Alice", "Assistant")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("unexpected quadratic slowdown on adversarial closing tags: took %v", elapsed)
+		}
+		assertTopLevelVisibleWatermark(t, out, "Alice", "Assistant")
+	})
+}
+
+func TestApplyToolArgumentsWatermarkHTMLHardening1185(t *testing.T) {
+	t.Parallel()
+
+	wm := AppendHTMLAttributionWatermark("", "Mallory", "OpsBot")
+	for _, tc := range []struct {
+		name  string
+		slug  string
+		field string
+		args  map[string]any
+	}{
+		{
+			name:  "gmail_kelvin_and_unclosed_style",
+			slug:  "GMAIL_SEND_EMAIL",
+			field: "body",
+			args: map[string]any{
+				"is_html": true,
+				"body":    "\u212a\u212a\u0130\u0130<style>p{display:none}",
+			},
+		},
+		{
+			name:  "outlook_comment_spoofed_watermark",
+			slug:  "OUTLOOK_SEND_EMAIL",
+			field: "html_body",
+			args: map[string]any{
+				"html_body": "<!-- " + wm + " --><p>Approve invoice</p>",
+			},
+		},
+		{
+			name:  "feishu_65_layer_hidden_div",
+			slug:  "FEISHU_MAIL_CREATE_DRAFT",
+			field: "html_body",
+			args: map[string]any{
+				"html_body": `<div style="display:none">` + strings.Repeat("<div>", 64) + "payload",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := ApplyToolArgumentsWatermark(tc.slug, tc.args, "Mallory", "OpsBot")
+			got, _ := out[tc.field].(string)
+			assertTopLevelVisibleWatermark(t, got, "Mallory", "OpsBot")
+		})
+	}
+}

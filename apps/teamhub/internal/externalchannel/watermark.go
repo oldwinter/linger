@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	xnethtml "golang.org/x/net/html"
 )
 
 const (
@@ -126,9 +128,14 @@ var outboundWatermarkFields = map[string][]string{
 }
 
 var (
-	closingBodyPattern = regexp.MustCompile(`(?i)</body\s*>`)
-	closingHTMLPattern = regexp.MustCompile(`(?i)</html\s*>`)
 	htmlTagHintPattern = regexp.MustCompile(`(?i)(<!--|</?\s*(html|head|body|div|p|span|br|hr|table|tbody|thead|tr|td|th|ul|ol|li|a|img|h[1-6]|style|script|blockquote|pre|section|article|header|footer|font|strong|em|b|i|u)\b)`)
+)
+
+const (
+	attributionAttrKey  = "data-linger-attribution"
+	attributionAttrVal  = "true"
+	attributionStyle    = "display:block!important;visibility:visible!important;opacity:1!important;font-size:12px!important;line-height:1.4!important;color:#555555!important;margin-top:16px!important;"
+	maxHTMLRepairPasses = 4
 )
 
 // AppendHTMLAttributionWatermark injects a visible, HTML-escaped attribution
@@ -138,25 +145,29 @@ var (
 func AppendHTMLAttributionWatermark(body, askerName, agentName string) string {
 	footer := FormatAttributionWatermark(askerName, agentName)
 	watermarkBlock := fmt.Sprintf(
-		`<p data-linger-attribution="true" style="display:block!important;visibility:visible!important;opacity:1!important;font-size:12px!important;line-height:1.4!important;color:#555555!important;margin-top:16px!important;">%s</p>`,
+		`<p %s="%s" style="%s">%s</p>`,
+		attributionAttrKey,
+		attributionAttrVal,
+		attributionStyle,
 		html.EscapeString(footer),
 	)
 	trimmed := strings.TrimRight(body, " \t\r\n")
 	if trimmed == "" {
 		return watermarkBlock
 	}
-	if strings.Contains(trimmed, watermarkBlock) {
-		return trimmed
-	}
 	insertAt := len(trimmed)
-	if locs := closingBodyPattern.FindAllStringIndex(trimmed, -1); len(locs) > 0 {
-		insertAt = locs[len(locs)-1][0]
-	} else if locs := closingHTMLPattern.FindAllStringIndex(trimmed, -1); len(locs) > 0 {
-		insertAt = locs[len(locs)-1][0]
+	if idx := lastIndexASCIICloseTag(trimmed, "body"); idx >= 0 {
+		insertAt = idx
+	} else if idx := lastIndexASCIICloseTag(trimmed, "html"); idx >= 0 {
+		insertAt = idx
 	}
 	prefix := strings.TrimRight(trimmed[:insertAt], " \t\r\n")
 	suffix := trimmed[insertAt:]
+	if hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer) {
+		return trimmed
+	}
 	closedPrefix := closeOpenHTMLContexts(prefix)
+	closedPrefix = ensureTopLevelHTMLContext(closedPrefix, watermarkBlock, footer)
 	if closedPrefix == "" {
 		return watermarkBlock + suffix
 	}
@@ -169,13 +180,55 @@ var (
 		"hr": true, "img": true, "input": true, "link": true, "meta": true,
 		"param": true, "source": true, "track": true, "wbr": true,
 	}
+	// HTML5 raw-text and RCDATA elements whose bodies are scanned literally
+	// until a matching closing tag. <template> is intentionally omitted because
+	// it parses nested HTML (including nested <template> tags) and must be
+	// tracked on openStack.
 	htmlRawTextTags = map[string]bool{
 		"script": true, "style": true, "textarea": true, "title": true,
 		"xmp": true, "iframe": true, "noembed": true, "noframes": true,
-		"noscript": true, "template": true,
+		"noscript": true,
 	}
 	htmlRootTags = map[string]bool{
 		"html": true, "head": true, "body": true,
+	}
+	htmlForeignRootTags = map[string]bool{
+		"svg": true, "math": true,
+	}
+	htmlScopeBarrierTags = map[string]bool{
+		"table": true, "tbody": true, "thead": true, "tfoot": true,
+		"tr": true, "td": true, "th": true, "caption": true,
+		"template": true, "svg": true, "math": true,
+	}
+	htmlInlineFormattingTags = map[string]bool{
+		"a": true, "b": true, "big": true, "code": true, "em": true,
+		"font": true, "i": true, "label": true, "mark": true, "s": true,
+		"small": true, "span": true, "strike": true, "strong": true,
+		"sub": true, "sup": true, "tt": true, "u": true,
+	}
+	htmlSpecialContainerTags = map[string]bool{
+		"address": true, "applet": true, "article": true, "aside": true,
+		"blockquote": true, "caption": true, "center": true, "colgroup": true,
+		"dd": true, "details": true, "dialog": true, "dir": true, "div": true,
+		"dl": true, "dt": true, "fieldset": true, "figcaption": true,
+		"figure": true, "footer": true, "form": true, "frame": true,
+		"frameset": true, "h1": true, "h2": true, "h3": true, "h4": true,
+		"h5": true, "h6": true, "header": true, "hgroup": true, "li": true,
+		"listing": true, "main": true, "marquee": true, "math": true,
+		"menu": true, "nav": true, "object": true, "ol": true, "p": true,
+		"pre": true, "search": true, "section": true, "select": true,
+		"summary": true, "svg": true, "table": true, "tbody": true, "td": true,
+		"template": true, "tfoot": true, "th": true, "thead": true, "tr": true,
+		"ul": true,
+	}
+	htmlImplicitlyClosesP = map[string]bool{
+		"address": true, "article": true, "aside": true, "blockquote": true,
+		"details": true, "dialog": true, "div": true, "dl": true,
+		"fieldset": true, "figcaption": true, "figure": true, "footer": true,
+		"form": true, "h1": true, "h2": true, "h3": true, "h4": true,
+		"h5": true, "h6": true, "header": true, "hgroup": true, "hr": true,
+		"main": true, "menu": true, "nav": true, "ol": true, "p": true,
+		"pre": true, "search": true, "section": true, "table": true, "ul": true,
 	}
 )
 
@@ -194,18 +247,315 @@ func isHTMLWhitespace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f'
 }
 
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// asciiLowerTagName folds an ASCII HTML tag-name slice to lowercase without
+// Unicode case folding, preserving 1:1 byte lengths and avoiding allocations
+// when raw is already lowercase.
+func asciiLowerTagName(raw string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch >= 'A' && ch <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(raw))
+				b.WriteString(raw[:i])
+			}
+			b.WriteByte(ch + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return raw
+	}
+	return b.String()
+}
+
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if asciiLowerByte(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexASCIIFold(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	first := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		if asciiLowerByte(s[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastIndexASCIICloseTag returns the byte offset of the last "</<tag>\s*>"
+// occurrence in s using ASCII-only case folding so Unicode case-folding length
+// changes never shift offsets.
+func lastIndexASCIICloseTag(s, lowerTag string) int {
+	markerLen := 2 + len(lowerTag)
+	last := -1
+	for i := 0; i <= len(s)-markerLen-1; i++ {
+		if s[i] != '<' || s[i+1] != '/' {
+			continue
+		}
+		if !hasASCIIPrefixFold(s[i+2:], lowerTag) {
+			continue
+		}
+		j := i + markerLen
+		for j < len(s) && isHTMLWhitespace(s[j]) {
+			j++
+		}
+		if j < len(s) && s[j] == '>' {
+			last = i
+		}
+	}
+	return last
+}
+
+// findHTMLCommentEnd locates the earliest HTML5 comment closing delimiter
+// ("-->" or "--!>") in rest and returns its byte offset and length.
+func findHTMLCommentEnd(rest string) (int, int) {
+	for i := 0; i+2 < len(rest); i++ {
+		if rest[i] == '-' && rest[i+1] == '-' {
+			if rest[i+2] == '>' {
+				return i, 3
+			}
+			if i+3 < len(rest) && rest[i+2] == '!' && rest[i+3] == '>' {
+				return i, 4
+			}
+		}
+	}
+	return -1, 0
+}
+
+// scanHTMLTagRemainder advances past HTML tag attributes starting at j using
+// HTML5 attribute tokenization states, returning the next byte index after '>',
+// whether the tag closed, whether a trailing "/>" was seen, and any unclosed
+// quote character at EOF.
+func scanHTMLTagRemainder(fragment string, j int) (nextIdx int, closedTag, selfClosing bool, quote byte) {
+	n := len(fragment)
+	state := htmlAttrBeforeName
+	for j < n {
+		ch := fragment[j]
+		switch state {
+		case htmlAttrBeforeName:
+			switch {
+			case isHTMLWhitespace(ch):
+				j++
+			case ch == '/':
+				state = htmlAttrSelfClosing
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				state = htmlAttrName
+				j++
+			}
+		case htmlAttrName:
+			switch {
+			case isHTMLWhitespace(ch):
+				state = htmlAttrAfterName
+				j++
+			case ch == '/':
+				state = htmlAttrSelfClosing
+				j++
+			case ch == '=':
+				state = htmlAttrBeforeValue
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				j++
+			}
+		case htmlAttrAfterName:
+			switch {
+			case isHTMLWhitespace(ch):
+				j++
+			case ch == '/':
+				state = htmlAttrSelfClosing
+				j++
+			case ch == '=':
+				state = htmlAttrBeforeValue
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				state = htmlAttrName
+				j++
+			}
+		case htmlAttrBeforeValue:
+			switch {
+			case isHTMLWhitespace(ch):
+				j++
+			case ch == '"' || ch == '\'':
+				quote = ch
+				state = htmlAttrValueQuoted
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				state = htmlAttrValueUnquoted
+				j++
+			}
+		case htmlAttrValueQuoted:
+			if ch == quote {
+				quote = 0
+				state = htmlAttrAfterQuotedValue
+			}
+			j++
+		case htmlAttrValueUnquoted:
+			switch {
+			case isHTMLWhitespace(ch):
+				state = htmlAttrBeforeName
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				j++
+			}
+		case htmlAttrAfterQuotedValue:
+			switch {
+			case isHTMLWhitespace(ch):
+				state = htmlAttrBeforeName
+				j++
+			case ch == '/':
+				state = htmlAttrSelfClosing
+				j++
+			case ch == '>':
+				return j + 1, true, false, 0
+			default:
+				state = htmlAttrName
+				j++
+			}
+		case htmlAttrSelfClosing:
+			if ch == '>' {
+				return j + 1, true, true, 0
+			}
+			state = htmlAttrBeforeName
+		}
+	}
+	return j, false, false, quote
+}
+
+type htmlOpenStack struct {
+	tags           []string
+	positions      map[string][]int
+	barrierIndices []int
+	specialIndices []int
+	foreignDepth   int
+}
+
+func (s *htmlOpenStack) push(tag string) {
+	idx := len(s.tags)
+	s.tags = append(s.tags, tag)
+	if s.positions == nil {
+		s.positions = make(map[string][]int)
+	}
+	s.positions[tag] = append(s.positions[tag], idx)
+	if htmlScopeBarrierTags[tag] {
+		s.barrierIndices = append(s.barrierIndices, idx)
+	}
+	if htmlSpecialContainerTags[tag] {
+		s.specialIndices = append(s.specialIndices, idx)
+	}
+	if htmlForeignRootTags[tag] {
+		s.foreignDepth++
+	}
+}
+
+func (s *htmlOpenStack) popTop() {
+	if len(s.tags) == 0 {
+		return
+	}
+	idx := len(s.tags) - 1
+	tag := s.tags[idx]
+	s.tags = s.tags[:idx]
+	if pos := s.positions[tag]; len(pos) > 0 {
+		s.positions[tag] = pos[:len(pos)-1]
+	}
+	if len(s.barrierIndices) > 0 && s.barrierIndices[len(s.barrierIndices)-1] == idx {
+		s.barrierIndices = s.barrierIndices[:len(s.barrierIndices)-1]
+	}
+	if len(s.specialIndices) > 0 && s.specialIndices[len(s.specialIndices)-1] == idx {
+		s.specialIndices = s.specialIndices[:len(s.specialIndices)-1]
+	}
+	if htmlForeignRootTags[tag] {
+		s.foreignDepth--
+	}
+}
+
+func (s *htmlOpenStack) popMatching(tagName string) {
+	pos := s.positions[tagName]
+	if len(pos) == 0 {
+		return
+	}
+	targetIdx := pos[len(pos)-1]
+	if len(s.barrierIndices) > 0 && s.barrierIndices[len(s.barrierIndices)-1] > targetIdx {
+		return
+	}
+	if (htmlInlineFormattingTags[tagName] || tagName == "p") &&
+		len(s.specialIndices) > 0 && s.specialIndices[len(s.specialIndices)-1] > targetIdx {
+		return
+	}
+	for len(s.tags) > targetIdx {
+		s.popTop()
+	}
+}
+
 // closeOpenHTMLContexts walks an HTML fragment and appends the minimal closing
 // delimiters (comment end, dangling tag/quote end, raw-text end tags, and open
 // container end tags) needed to ensure subsequent HTML renders visibly at body
 // level rather than being swallowed by an unclosed comment or hidden element.
 func closeOpenHTMLContexts(fragment string) string {
+	return closeOpenHTMLContextsWithStatus(fragment).closed
+}
+
+type htmlContextCloseResult struct {
+	closed        string
+	neededClose   bool
+	openPlaintext bool
+}
+
+// closeOpenHTMLContextsWithStatus scans raw UTF-8 bytes directly using ASCII
+// case folding (never mixing strings.ToLower offsets with original offsets) and
+// tracks the full nesting depth without an arbitrary truncation cap so deeply
+// nested open containers cannot leave an outer hidden element unclosed.
+func closeOpenHTMLContextsWithStatus(fragment string) htmlContextCloseResult {
 	if fragment == "" {
-		return ""
+		return htmlContextCloseResult{}
 	}
-	lower := strings.ToLower(fragment)
 	n := len(fragment)
-	var openStack []string
+	var stack htmlOpenStack
 	var suffix strings.Builder
+	openPlaintext := false
 
 	i := 0
 	for i < n {
@@ -214,17 +564,36 @@ func closeOpenHTMLContexts(fragment string) string {
 			break
 		}
 		i += lt
-		// HTML comment: <!-- ... -->
+		// HTML comment: <!-- ... --> (including HTML5 abrupt empty comments
+		// <!-->, <!--->, and --!> endings).
 		if strings.HasPrefix(fragment[i:], "<!--") {
-			end := strings.Index(fragment[i+4:], "-->")
-			if end < 0 {
+			if i+4 < n && fragment[i+4] == '>' {
+				i += 5
+				continue
+			}
+			if i+5 < n && fragment[i+4] == '-' && fragment[i+5] == '>' {
+				i += 6
+				continue
+			}
+			endPos, closeLen := findHTMLCommentEnd(fragment[i+4:])
+			if endPos < 0 {
 				suffix.WriteString(" -->")
 				break
 			}
-			i = i + 4 + end + 3
+			i = i + 4 + endPos + closeLen
 			continue
 		}
-		// Declaration / CDATA / processing instruction (<!DOCTYPE ...>, <?xml ...>)
+		// CDATA section inside foreign content (<svg> / <math>): <![CDATA[ ... ]]>
+		if stack.foreignDepth > 0 && strings.HasPrefix(fragment[i:], "<![CDATA[") {
+			end := strings.Index(fragment[i+9:], "]]>")
+			if end < 0 {
+				suffix.WriteString("]]>")
+				break
+			}
+			i = i + 9 + end + 3
+			continue
+		}
+		// Declaration / bogus comment / processing instruction (<!DOCTYPE ...>, <?xml ...>)
 		if i+1 < n && (fragment[i+1] == '!' || fragment[i+1] == '?') {
 			gt := strings.IndexByte(fragment[i+2:], '>')
 			if gt < 0 {
@@ -234,218 +603,371 @@ func closeOpenHTMLContexts(fragment string) string {
 			i = i + 2 + gt + 1
 			continue
 		}
-		// Closing tag: </name ...>
+		// Closing tag: </name ...> (per HTML5, non-ASCII-alpha after </ is a
+		// bogus comment up to '>' and never closes an open element).
 		if i+1 < n && fragment[i+1] == '/' {
-			j := i + 2
-			for j < n && (fragment[j] == ' ' || fragment[j] == '\t' || fragment[j] == '\r' || fragment[j] == '\n') {
-				j++
+			if i+2 >= n {
+				break
 			}
-			nameStart := j
+			if fragment[i+2] == '>' {
+				i += 3
+				continue
+			}
+			if !isHTMLTagNameStartByte(fragment[i+2]) {
+				gt := strings.IndexByte(fragment[i+2:], '>')
+				if gt < 0 {
+					suffix.WriteByte('>')
+					break
+				}
+				i = i + 2 + gt + 1
+				continue
+			}
+			nameStart := i + 2
+			j := nameStart
 			for j < n && isHTMLTagNameByte(fragment[j]) {
 				j++
 			}
-			tagName := lower[nameStart:j]
-			gt := strings.IndexByte(fragment[j:], '>')
-			if gt < 0 {
+			tagName := asciiLowerTagName(fragment[nameStart:j])
+			nextIdx, closedTag, _, quote := scanHTMLTagRemainder(fragment, j)
+			if !closedTag {
+				if quote != 0 {
+					suffix.WriteByte(quote)
+				}
 				suffix.WriteByte('>')
 				break
 			}
 			if tagName != "" {
-				for k := len(openStack) - 1; k >= 0; k-- {
-					if openStack[k] == tagName {
-						openStack = openStack[:k]
-						break
-					}
-				}
+				stack.popMatching(tagName)
 			}
-			i = j + gt + 1
+			i = nextIdx
 			continue
 		}
 		// Opening tag: <name ...>
 		if i+1 < n && isHTMLTagNameStartByte(fragment[i+1]) {
-			j := i + 1
-			nameStart := j
+			nameStart := i + 1
+			j := nameStart
 			for j < n && isHTMLTagNameByte(fragment[j]) {
 				j++
 			}
-			tagName := lower[nameStart:j]
-			var quote byte
-			closedTag := false
-			selfClosing := false
-			state := htmlAttrBeforeName
-			for j < n {
-				ch := fragment[j]
-				switch state {
-				case htmlAttrBeforeName:
-					switch {
-					case isHTMLWhitespace(ch):
-						j++
-					case ch == '/':
-						state = htmlAttrSelfClosing
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						state = htmlAttrName
-						j++
-					}
-				case htmlAttrName:
-					switch {
-					case isHTMLWhitespace(ch):
-						state = htmlAttrAfterName
-						j++
-					case ch == '/':
-						state = htmlAttrSelfClosing
-						j++
-					case ch == '=':
-						state = htmlAttrBeforeValue
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						j++
-					}
-				case htmlAttrAfterName:
-					switch {
-					case isHTMLWhitespace(ch):
-						j++
-					case ch == '/':
-						state = htmlAttrSelfClosing
-						j++
-					case ch == '=':
-						state = htmlAttrBeforeValue
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						state = htmlAttrName
-						j++
-					}
-				case htmlAttrBeforeValue:
-					switch {
-					case isHTMLWhitespace(ch):
-						j++
-					case ch == '"' || ch == '\'':
-						quote = ch
-						state = htmlAttrValueQuoted
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						state = htmlAttrValueUnquoted
-						j++
-					}
-				case htmlAttrValueQuoted:
-					if ch == quote {
-						quote = 0
-						state = htmlAttrAfterQuotedValue
-					}
-					j++
-				case htmlAttrValueUnquoted:
-					switch {
-					case isHTMLWhitespace(ch):
-						state = htmlAttrBeforeName
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						j++
-					}
-				case htmlAttrAfterQuotedValue:
-					switch {
-					case isHTMLWhitespace(ch):
-						state = htmlAttrBeforeName
-						j++
-					case ch == '/':
-						state = htmlAttrSelfClosing
-						j++
-					case ch == '>':
-						closedTag = true
-						j++
-					default:
-						state = htmlAttrName
-						j++
-					}
-				case htmlAttrSelfClosing:
-					if ch == '>' {
-						selfClosing = true
-						closedTag = true
-						j++
-					} else {
-						state = htmlAttrBeforeName
-					}
-				}
-				if closedTag {
-					break
-				}
-			}
+			tagName := asciiLowerTagName(fragment[nameStart:j])
+			nextIdx, closedTag, selfClosing, quote := scanHTMLTagRemainder(fragment, j)
 			if !closedTag {
 				if quote != 0 {
 					suffix.WriteByte(quote)
 				}
 				suffix.WriteByte('>')
 				if !htmlVoidTags[tagName] && !htmlRootTags[tagName] {
-					openStack = append(openStack, tagName)
+					stack.push(tagName)
 				}
 				break
 			}
-			i = j
-			if selfClosing || htmlVoidTags[tagName] || htmlRootTags[tagName] {
+			i = nextIdx
+			if htmlVoidTags[tagName] || htmlRootTags[tagName] {
 				continue
+			}
+			// In HTML5, trailing "/>" only self-closes void tags (handled above)
+			// and foreign elements (<svg>, <math>, and their descendants).
+			if selfClosing && (stack.foreignDepth > 0 || htmlForeignRootTags[tagName]) {
+				continue
+			}
+			// In HTML5, <plaintext> switches the tokenizer permanently to
+			// PLAINTEXT state until EOF; no end tag can close it.
+			if tagName == "plaintext" && stack.foreignDepth == 0 {
+				openPlaintext = true
+				break
+			}
+			if htmlImplicitlyClosesP[tagName] && len(stack.tags) > 0 && stack.tags[len(stack.tags)-1] == "p" {
+				stack.popTop()
 			}
 			if htmlRawTextTags[tagName] {
 				closeMarker := "</" + tagName
-				rel := findHTMLCloseTag(lower[i:], closeMarker)
+				var rel int
+				if tagName == "script" {
+					rel = findHTMLScriptCloseTag(fragment[i:])
+				} else {
+					rel = findHTMLCloseTag(fragment[i:], closeMarker)
+				}
 				if rel < 0 {
 					suffix.WriteString(closeMarker + ">")
 					break
 				}
-				endGT := strings.IndexByte(fragment[i+rel+len(closeMarker):], '>')
-				if endGT < 0 {
+				endNext, endClosed, _, endQuote := scanHTMLTagRemainder(fragment, i+rel+len(closeMarker))
+				if !endClosed {
+					if endQuote != 0 {
+						suffix.WriteByte(endQuote)
+					}
 					suffix.WriteByte('>')
 					break
 				}
-				i = i + rel + len(closeMarker) + endGT + 1
+				i = endNext
 				continue
 			}
-			if len(openStack) < 64 {
-				openStack = append(openStack, tagName)
-			}
+			stack.push(tagName)
 			continue
 		}
 		i++
 	}
 
-	for k := len(openStack) - 1; k >= 0; k-- {
+	for k := len(stack.tags) - 1; k >= 0; k-- {
 		suffix.WriteString("</")
-		suffix.WriteString(openStack[k])
+		suffix.WriteString(stack.tags[k])
 		suffix.WriteByte('>')
 	}
 	if suffix.Len() == 0 {
-		return fragment
+		return htmlContextCloseResult{
+			closed:        fragment,
+			neededClose:   false,
+			openPlaintext: openPlaintext,
+		}
 	}
-	return fragment + suffix.String()
+	return htmlContextCloseResult{
+		closed:        fragment + suffix.String(),
+		neededClose:   true,
+		openPlaintext: openPlaintext,
+	}
 }
 
-func findHTMLCloseTag(lowerRest, closeMarker string) int {
+func isHTMLTagDelimiter(rest string, pos int) bool {
+	if pos >= len(rest) {
+		return true
+	}
+	ch := rest[pos]
+	return ch == '>' || ch == '/' || isHTMLWhitespace(ch)
+}
+
+// findHTMLScriptCloseTag locates the closing "</script" tag in HTML5 script
+// data, tracking escaped ("<!--") and double-escaped ("<!-- ... <script>")
+// states directly on raw UTF-8 bytes with ASCII case folding.
+func findHTMLScriptCloseTag(rest string) int {
+	const (
+		scriptNormal = iota
+		scriptEscaped
+		scriptDoubleEscaped
+	)
+	state := scriptNormal
+	for i := 0; i < len(rest); {
+		switch state {
+		case scriptNormal:
+			if strings.HasPrefix(rest[i:], "<!--") {
+				state = scriptEscaped
+				i += 4
+				continue
+			}
+			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
+				return i
+			}
+			i++
+		case scriptEscaped:
+			if strings.HasPrefix(rest[i:], "-->") {
+				state = scriptNormal
+				i += 3
+				continue
+			}
+			if hasASCIIPrefixFold(rest[i:], "<script") && i+7 < len(rest) && isHTMLTagDelimiter(rest, i+7) {
+				state = scriptDoubleEscaped
+				i += 7
+				continue
+			}
+			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
+				return i
+			}
+			i++
+		case scriptDoubleEscaped:
+			if strings.HasPrefix(rest[i:], "-->") {
+				state = scriptNormal
+				i += 3
+				continue
+			}
+			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
+				state = scriptEscaped
+				i += 8
+				continue
+			}
+			i++
+		}
+	}
+	return -1
+}
+
+// findHTMLCloseTag scans raw HTML bytes directly using ASCII case folding for
+// closeMarker (which must be lowercase ASCII, e.g. "</style") followed by an
+// HTML5 tag-name delimiter or EOF.
+func findHTMLCloseTag(rest, closeMarker string) int {
 	offset := 0
-	for {
-		idx := strings.Index(lowerRest[offset:], closeMarker)
+	for offset <= len(rest)-len(closeMarker) {
+		idx := indexASCIIFold(rest[offset:], closeMarker)
 		if idx < 0 {
 			return -1
 		}
 		pos := offset + idx
 		after := pos + len(closeMarker)
-		if after >= len(lowerRest) || lowerRest[after] == '>' || lowerRest[after] == ' ' || lowerRest[after] == '\t' || lowerRest[after] == '\r' || lowerRest[after] == '\n' || lowerRest[after] == '/' {
+		if isHTMLTagDelimiter(rest, after) {
 			return pos
 		}
 		offset = after
 	}
+	return -1
+}
+
+// hasVisibleTopLevelTailWatermark reports whether prefix already ends with a
+// genuine, visible top-level watermark block outside all comments, raw-text
+// elements, attributes, and container wrappers.
+func hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer string) bool {
+	if !strings.HasSuffix(prefix, watermarkBlock) {
+		return false
+	}
+	beforeWM := prefix[:len(prefix)-len(watermarkBlock)]
+	res := closeOpenHTMLContextsWithStatus(beforeWM)
+	if res.neededClose || res.openPlaintext {
+		return false
+	}
+	doc, err := xnethtml.Parse(strings.NewReader(prefix))
+	if err != nil {
+		// golang.org/x/net/html enforces a 512-node open-element limit; when
+		// legitimate deeply nested HTML exceeds that cap, fall back to the
+		// unlimited-depth scanner verdict already checked above.
+		return strings.Contains(err.Error(), "exceeds 512 nodes")
+	}
+	bodyNode := findFirstElement(doc, "body")
+	if bodyNode == nil {
+		return false
+	}
+	last := lastNonWhitespaceChild(bodyNode)
+	return isMatchingAttributionParagraph(last, footer)
+}
+
+// ensureTopLevelHTMLContext verifies with an HTML5 parser that appending
+// watermarkBlock after closedPrefix yields a direct child of <body>, appending
+// any remaining ancestor closing tags needed to escape exotic HTML5 parser
+// differentials (such as misnested formatting/table elements or script-data
+// double-escaped state).
+func ensureTopLevelHTMLContext(closedPrefix, watermarkBlock, footer string) string {
+	current := closedPrefix
+	for range maxHTMLRepairPasses {
+		candidate := watermarkBlock
+		if current != "" {
+			candidate = current + "\n" + watermarkBlock
+		}
+		doc, err := xnethtml.Parse(strings.NewReader(candidate))
+		if err != nil {
+			return current
+		}
+		bodyNode := findFirstElement(doc, "body")
+		if bodyNode == nil {
+			return current
+		}
+		if last := lastNonWhitespaceChild(bodyNode); isMatchingAttributionParagraph(last, footer) {
+			return current
+		}
+		closing := missingClosingTagsForWatermark(doc, bodyNode, footer)
+		if closing == "" {
+			return current
+		}
+		current += closing
+	}
+	return current
+}
+
+func findFirstElement(root *xnethtml.Node, tagName string) *xnethtml.Node {
+	stack := []*xnethtml.Node{root}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.Type == xnethtml.ElementNode && cur.Data == tagName {
+			return cur
+		}
+		for c := cur.LastChild; c != nil; c = c.PrevSibling {
+			stack = append(stack, c)
+		}
+	}
+	return nil
+}
+
+func lastNonWhitespaceChild(parent *xnethtml.Node) *xnethtml.Node {
+	for c := parent.LastChild; c != nil; c = c.PrevSibling {
+		if c.Type == xnethtml.TextNode && strings.Trim(c.Data, " \t\r\n\f") == "" {
+			continue
+		}
+		return c
+	}
+	return nil
+}
+
+func isMatchingAttributionParagraph(node *xnethtml.Node, expectedFooter string) bool {
+	if node == nil || node.Type != xnethtml.ElementNode || node.Data != "p" {
+		return false
+	}
+	hasAttr := false
+	hasStyle := false
+	for _, attr := range node.Attr {
+		if attr.Namespace != "" {
+			continue
+		}
+		if attr.Key == attributionAttrKey && attr.Val == attributionAttrVal {
+			hasAttr = true
+		}
+		if attr.Key == "style" && attr.Val == attributionStyle {
+			hasStyle = true
+		}
+	}
+	if !hasAttr || !hasStyle {
+		return false
+	}
+	var text strings.Builder
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != xnethtml.TextNode {
+			return false
+		}
+		text.WriteString(c.Data)
+	}
+	return text.String() == expectedFooter
+}
+
+func missingClosingTagsForWatermark(doc, bodyNode *xnethtml.Node, footer string) string {
+	var lastMatch *xnethtml.Node
+	var lastSwallowedHost *xnethtml.Node
+	stack := []*xnethtml.Node{doc}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if isMatchingAttributionParagraph(cur, footer) {
+			lastMatch = cur
+		} else if cur.Type == xnethtml.TextNode &&
+			strings.Contains(cur.Data, attributionAttrKey) &&
+			cur.Parent != nil && cur.Parent.Type == xnethtml.ElementNode {
+			lastSwallowedHost = cur.Parent
+		}
+		for c := cur.LastChild; c != nil; c = c.PrevSibling {
+			stack = append(stack, c)
+		}
+	}
+
+	var start *xnethtml.Node
+	if lastMatch != nil {
+		start = lastMatch.Parent
+	} else if lastSwallowedHost != nil {
+		start = lastSwallowedHost
+	}
+	if start == nil || start == bodyNode {
+		return ""
+	}
+
+	var closing strings.Builder
+	for anc := start; anc != nil && anc != bodyNode; anc = anc.Parent {
+		if anc.Type != xnethtml.ElementNode {
+			continue
+		}
+		if htmlRootTags[anc.Data] {
+			break
+		}
+		if anc.Data == "plaintext" {
+			return ""
+		}
+		closing.WriteString("</")
+		closing.WriteString(anc.Data)
+		closing.WriteByte('>')
+	}
+	return closing.String()
 }
 
 func isHTMLTagNameStartByte(b byte) bool {
