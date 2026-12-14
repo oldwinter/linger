@@ -151,6 +151,7 @@ func invokeAntigravityModel(
 	if rejected, ok := validateAntigravityInvokeModel(requestedModel, installed); !ok {
 		return rejected
 	}
+	offeredModels := antigravityRuntimeModelIDs(installed.Models)
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
 	instructions, schema := antigravityStructuredRequest(request)
@@ -165,6 +166,7 @@ func invokeAntigravityModel(
 			Instructions:   instructions,
 			Input:          request.Input,
 			Model:          requestedModel,
+			OfferedModels:  offeredModels,
 			Effort:         effort,
 			OutputSchema:   schema,
 			MaxOutputChars: request.MaxOutputChars,
@@ -223,6 +225,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	if rejected, ok := validateAntigravityInvokeModel(requestedModel, installed); !ok {
 		return rejected, true
 	}
+	offeredModels := antigravityRuntimeModelIDs(installed.Models)
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
 	instructions, schema := antigravityStructuredRequest(request)
@@ -232,6 +235,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		Executable:      installed.ExecutablePath,
 		Version:         installed.Version,
 		Model:           requestedModel,
+		OfferedModels:   offeredModels,
 		Environment:     environment,
 		Dir:             work,
 		Root:            sessions.Root,
@@ -339,6 +343,15 @@ func classifyAntigravityModelInvokeFailure(err error, answer native.Outcome) Mod
 				detail = native.FormatAntigravityModelNotOffered("", nil)
 			}
 			return ModelInvokeResult{Outcome: ModelInvokeRuntimeIncompatible, Reason: truncateRunes(redact.Text(detail), 300)}
+		case "model_service_error":
+			detail := strings.TrimSpace(answer.PublicDetail)
+			if detail == "" {
+				detail = strings.TrimSpace(answer.Error)
+			}
+			if detail == "" || strings.Contains(detail, "ACP error") || strings.Contains(detail, "-32602") {
+				detail = native.FormatAntigravityModelSelectionUnavailable("")
+			}
+			return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: truncateRunes(redact.Text(detail), 300)}
 		case "protocol_incompatible":
 			reason := truncateRunes(redact.Text(strings.TrimSpace(answer.Error)), 300)
 			if reason == "" {

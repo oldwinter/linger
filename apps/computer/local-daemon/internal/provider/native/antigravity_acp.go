@@ -466,6 +466,13 @@ func acpPublicErrorMessage(fallback string, err error) string {
 	return fallback
 }
 
+// acpIsInvalidParams reports whether err is a JSON-RPC invalid-params (-32602)
+// error from the ACP server.
+func acpIsInvalidParams(err error) bool {
+	var rpc *acpError
+	return errors.As(err, &rpc) && rpc.Code == acpInvalidParams
+}
+
 // acpOptionFailureDiagnostics classifies a failed session/set_config_option
 // RPC. Real auth and structured upstream API errors take precedence over
 // invalid-params (-32602), which Antigravity uses for unknown models or
@@ -474,11 +481,31 @@ func acpOptionFailureDiagnostics(err error) (string, RuntimeFailureDiagnostics) 
 	if code, diag := acpErrorFailure(err); code != "" {
 		return code, diag
 	}
-	var rpc *acpError
-	if errors.As(err, &rpc) && rpc.Code == acpInvalidParams {
+	if acpIsInvalidParams(err) {
 		return "model_not_offered", RuntimeFailureDiagnostics{}
 	}
 	return "", RuntimeFailureDiagnostics{}
+}
+
+// acpModelOptionFailure classifies a failed session/set_config_option("model")
+// RPC using the live session's advertised model lists. Real auth and
+// structured upstream API errors take precedence. Invalid-params (-32602) maps
+// to model_not_offered with modelRejected=true only when the live session
+// enumerated a non-empty model catalog that excludes requested; when the live
+// catalog is empty (for example after a cold-start loadCodeAssist EOF) or
+// already lists requested, -32602 is classified as a transient
+// model_service_error without rejecting the model.
+func acpModelOptionFailure(err error, requested string, offered, pairs []string) (code string, modelRejected bool, diag RuntimeFailureDiagnostics) {
+	if code, diag = acpErrorFailure(err); code != "" {
+		return code, false, diag
+	}
+	if acpIsInvalidParams(err) {
+		if len(offered) > 0 && !antigravitySessionOffersModel(offered, pairs, requested) {
+			return "model_not_offered", true, RuntimeFailureDiagnostics{}
+		}
+		return "model_service_error", false, RuntimeFailureDiagnostics{}
+	}
+	return "", false, RuntimeFailureDiagnostics{}
 }
 
 const (
@@ -517,10 +544,32 @@ func FormatAntigravityModelNotOffered(requested string, offered []string) string
 	if cleanRequested != "" {
 		prefix = fmt.Sprintf("Antigravity model %q is not available for this account.", cleanRequested)
 	}
-	if list := formatAntigravityOfferedList(offered); list != "" {
+	if list := formatAntigravityOfferedListExcluding(offered, requested); list != "" {
 		return prefix + " Available models: " + list + " (or use Antigravity default)."
 	}
 	return prefix + " Choose an available model in Agent settings or use Antigravity default."
+}
+
+// FormatAntigravityModelCatalogUnavailable builds a user-facing detail when
+// Antigravity could not load a live model catalog before applying a requested
+// model (for example after a transient upstream EOF).
+func FormatAntigravityModelCatalogUnavailable(requested string) string {
+	cleanRequested := sanitizeAntigravityOptionLabel(requested)
+	if cleanRequested != "" {
+		return fmt.Sprintf("Antigravity could not load its available models to select %q. Try again shortly.", cleanRequested)
+	}
+	return "Antigravity could not load its available models. Try again shortly."
+}
+
+// FormatAntigravityModelSelectionUnavailable builds a user-facing detail when
+// Antigravity advertised a model in its catalog yet temporarily failed to
+// select it in the active session.
+func FormatAntigravityModelSelectionUnavailable(requested string) string {
+	cleanRequested := sanitizeAntigravityOptionLabel(requested)
+	if cleanRequested != "" {
+		return fmt.Sprintf("Antigravity temporarily could not select model %q for this session. Try again shortly.", cleanRequested)
+	}
+	return "Antigravity temporarily could not select the requested model for this session. Try again shortly."
 }
 
 func formatAntigravityThinkingLevelNotOffered(requested string, offered []string) string {
@@ -529,10 +578,18 @@ func formatAntigravityThinkingLevelNotOffered(requested string, offered []string
 	if cleanRequested != "" {
 		prefix = fmt.Sprintf("Antigravity thinking level %q is not available for this model.", cleanRequested)
 	}
-	if list := formatAntigravityOfferedList(offered); list != "" {
+	if list := formatAntigravityOfferedListExcluding(offered, requested); list != "" {
 		return prefix + " Available levels: " + list + "."
 	}
 	return prefix + " Choose a supported reasoning effort in Agent settings."
+}
+
+func formatAntigravityThinkingLevelSelectionUnavailable(requested string) string {
+	cleanRequested := sanitizeAntigravityOptionLabel(requested)
+	if cleanRequested != "" {
+		return fmt.Sprintf("Antigravity temporarily could not select thinking level %q for this session. Try again shortly.", cleanRequested)
+	}
+	return "Antigravity temporarily could not select the requested thinking level for this session. Try again shortly."
 }
 
 func sanitizeAntigravityOptionLabel(value string) string {
@@ -557,6 +614,21 @@ func sanitizeAntigravityOptionLabel(value string) string {
 		return string(runes[:77]) + "..."
 	}
 	return cleaned
+}
+
+func formatAntigravityOfferedListExcluding(items []string, exclude string) string {
+	trimmedExclude := strings.TrimSpace(exclude)
+	if trimmedExclude == "" {
+		return formatAntigravityOfferedList(items)
+	}
+	filtered := make([]string, 0, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item) == trimmedExclude {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return formatAntigravityOfferedList(filtered)
 }
 
 func formatAntigravityOfferedList(items []string) string {

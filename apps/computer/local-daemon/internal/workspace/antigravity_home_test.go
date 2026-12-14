@@ -153,6 +153,88 @@ func TestAntigravityRuntimeHomeSeedsAndPreservesRefreshedToken(t *testing.T) {
 	}
 }
 
+func TestAntigravityRuntimeHomePreservesResidentAcrossSameAccountOAuthRefresh(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sourceTokenPath := filepath.Join(sourceDir, antigravityOAuthTokenFile)
+	aliceV1 := `{"access_token":"tok-1","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T11:00:00Z"}`
+	if err := os.WriteFile(sourceTokenPath, []byte(aliceV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": userHome}
+	identity := antigravityTestIdentity()
+
+	retires := 0
+	retire := func(string) error {
+		retires++
+		return nil
+	}
+
+	home, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destTokenPath := filepath.Join(AntigravityAppDataDir(home.Path), antigravityOAuthTokenFile)
+	if retires != 1 {
+		t.Fatalf("initial prepare retires = %d, want 1", retires)
+	}
+	// Simulate agy refreshing its own isolated token in-home.
+	inHomeRefreshed := `{"access_token":"in-home-tok","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T11:30:00Z"}`
+	if err := os.WriteFile(destTokenPath, []byte(inHomeRefreshed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host refreshes access_token/expiry for the same account & refresh_token:
+	// must NOT retire the resident or clobber the in-home refreshed token.
+	aliceV2 := `{"access_token":"host-tok-2","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T12:00:00Z"}`
+	if err := os.WriteFile(sourceTokenPath, []byte(aliceV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 0 {
+		t.Fatalf("same-account host OAuth refresh retired %d times, want 0", retires)
+	}
+	gotToken, err := os.ReadFile(destTokenPath)
+	if err != nil || string(gotToken) != inHomeRefreshed {
+		t.Fatalf("in-home token = %q err=%v, want preserved %q", gotToken, err, inHomeRefreshed)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Account switch (different email/refresh_token) MUST retire once and re-seed.
+	bob := `{"access_token":"tok-bob","refresh_token":"ref-bob","id_token_email":"bob@example.com","expiry":"2026-12-14T12:30:00Z"}`
+	if err := os.WriteFile(sourceTokenPath, []byte(bob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 1 {
+		t.Fatalf("account switch retired %d times, want 1", retires)
+	}
+	gotToken, err = os.ReadFile(destTokenPath)
+	if err != nil || string(gotToken) != bob {
+		t.Fatalf("switched token = %q err=%v, want %q", gotToken, err, bob)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()

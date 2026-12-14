@@ -208,6 +208,20 @@ func TestClassifyQuotaLimitFormatsAndFallback(t *testing.T) {
 			diagnostics: native.RuntimeFailureDiagnostics{StatusCode: intPtr(503)},
 			wantMatch:   false,
 		},
+		{
+			name:        "zero false positive on antigravity transient empty catalog error",
+			runtime:     "antigravity",
+			rawMessage:  native.FormatAntigravityModelCatalogUnavailable("gemini-4-neon"),
+			diagnostics: native.RuntimeFailureDiagnostics{Code: "model_service_error"},
+			wantMatch:   false,
+		},
+		{
+			name:        "zero false positive on antigravity transient model selection error",
+			runtime:     "antigravity",
+			rawMessage:  native.FormatAntigravityModelSelectionUnavailable("gemini-4-neon"),
+			diagnostics: native.RuntimeFailureDiagnostics{Code: "model_service_error"},
+			wantMatch:   false,
+		},
 	}
 
 	for _, tc := range tests {

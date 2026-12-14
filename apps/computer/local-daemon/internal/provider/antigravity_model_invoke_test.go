@@ -667,6 +667,11 @@ func TestClassifyAntigravityModelInvokeFailure(t *testing.T) {
 			answer: native.Outcome{Status: "failed", FailureCode: "model_not_offered", Error: "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon", ExitConfirmed: true},
 			want:   ModelInvokeRuntimeIncompatible,
 		},
+		{
+			name:   "model_service_error maps to transient runtime unavailable without raw -32602",
+			answer: native.Outcome{Status: "failed", FailureCode: "model_service_error", Error: "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon", ExitConfirmed: true},
+			want:   ModelInvokeRuntimeUnavailable,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -674,8 +679,9 @@ func TestClassifyAntigravityModelInvokeFailure(t *testing.T) {
 			if got.Outcome != tc.want {
 				t.Fatalf("got %+v, want %q", got, tc.want)
 			}
-			if tc.answer.FailureCode == "model_not_offered" && (strings.Contains(got.Reason, "ACP error") || strings.Contains(got.Reason, "-32602")) {
-				t.Fatalf("model_not_offered leaked raw ACP error: %q", got.Reason)
+			if (tc.answer.FailureCode == "model_not_offered" || tc.answer.FailureCode == "model_service_error") &&
+				(strings.Contains(got.Reason, "ACP error") || strings.Contains(got.Reason, "-32602")) {
+				t.Fatalf("%s leaked raw ACP error: %q", tc.answer.FailureCode, got.Reason)
 			}
 		})
 	}

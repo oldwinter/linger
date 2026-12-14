@@ -970,6 +970,111 @@ func TestAntigravityResidentReleaseAndCredentialInvalidation(t *testing.T) {
 		}
 	})
 
+	t.Run("same_account_oauth_refresh_reuses_while_switch_logout_and_exec_recycle", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "turn", map[string]string{
+			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+		})
+		appData := filepath.Join(h.home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(appData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tokenFile := filepath.Join(appData, "antigravity-oauth-token")
+		writeToken := func(payload string) {
+			t.Helper()
+			if err := os.WriteFile(tokenFile, []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeToken(`{"access_token":"tok-1","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T11:00:00Z"}`)
+
+		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out1 := drainAgy(t, r1)
+		if out1.Status != statusCompleted {
+			t.Fatalf("turn1=%+v", out1)
+		}
+
+		// 1. Same-account routine OAuth access_token/expiry refresh must REUSE the warm resident.
+		writeToken(`{"access_token":"tok-2-refreshed","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T12:00:00Z"}`)
+		cRefresh := &ReadinessCounters{}
+		r2, err := h.runtime().Start(t.Context(), "t2", RunSpec{Dir: h.dir, ResumeID: out1.SessionID, Readiness: cRefresh})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out2 := drainAgy(t, r2)
+		if out2.Status != statusCompleted {
+			t.Fatalf("turn2=%+v", out2)
+		}
+		if cRefresh.spawns != 0 || len(cRefresh.recycles) != 0 {
+			t.Fatalf("routine OAuth refresh unexpectedly recycled resident: counters=%+v", cRefresh)
+		}
+		if pids := h.pids(); len(pids) != 1 {
+			t.Fatalf("routine OAuth refresh changed PIDs: %v", pids)
+		}
+
+		// 2. Switching to a different account MUST recycle with mismatch=auth.
+		writeToken(`{"access_token":"tok-bob","refresh_token":"ref-bob","id_token_email":"bob@example.com","expiry":"2026-12-14T12:00:00Z"}`)
+		cSwitch := &ReadinessCounters{}
+		r3, err := h.runtime().Start(t.Context(), "t3", RunSpec{Dir: h.dir, ResumeID: out1.SessionID, Readiness: cSwitch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainAgy(t, r3)
+		if cSwitch.spawns != 1 || cSwitch.recycles["incompatible:auth"] != 1 {
+			t.Fatalf("account switch counters=%+v, want spawn=1 incompatible:auth=1", cSwitch)
+		}
+
+		// 3. Logging out (deleting token file) MUST recycle with mismatch=auth.
+		if err := os.Remove(tokenFile); err != nil {
+			t.Fatal(err)
+		}
+		cLogout := &ReadinessCounters{}
+		r4, err := h.runtime().Start(t.Context(), "t4", RunSpec{Dir: h.dir, ResumeID: out1.SessionID, Readiness: cLogout})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainAgy(t, r4)
+		if cLogout.spawns != 1 || cLogout.recycles["incompatible:auth"] != 1 {
+			t.Fatalf("logout counters=%+v, want spawn=1 incompatible:auth=1", cLogout)
+		}
+
+		// 4. Logging back in (absent -> present) MUST recycle with mismatch=auth.
+		writeToken(`{"access_token":"tok-alice-relogin","refresh_token":"ref-alice-2","id_token_email":"alice@example.com","expiry":"2026-12-14T13:00:00Z"}`)
+		cLogin := &ReadinessCounters{}
+		r5, err := h.runtime().Start(t.Context(), "t5", RunSpec{Dir: h.dir, ResumeID: out1.SessionID, Readiness: cLogin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainAgy(t, r5)
+		if cLogin.spawns != 1 || cLogin.recycles["incompatible:auth"] != 1 {
+			t.Fatalf("login counters=%+v, want spawn=1 incompatible:auth=1", cLogin)
+		}
+
+		// 5. Changing executable path (e.g., agy-locked vs default agy) MUST recycle with mismatch=exec_path.
+		altProgram := filepath.Join(t.TempDir(), "agy-alt"+filepath.Ext(h.profile.Program))
+		if linkErr := os.Link(h.profile.Program, altProgram); linkErr != nil {
+			data, readErr := os.ReadFile(h.profile.Program)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if writeErr := os.WriteFile(altProgram, data, 0o700); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+		}
+		h.profile.Program = altProgram
+		cExec := &ReadinessCounters{}
+		r6, err := h.runtime().Start(t.Context(), "t6", RunSpec{Dir: h.dir, ResumeID: out1.SessionID, Readiness: cExec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainAgy(t, r6)
+		if cExec.spawns != 1 || cExec.recycles["incompatible:exec_path"] != 1 {
+			t.Fatalf("executable path change counters=%+v, want spawn=1 incompatible:exec_path=1", cExec)
+		}
+	})
+
 	t.Run("credentials_stop_and_in_flight_fence", func(t *testing.T) {
 		parked := newAgyResidentHarness(t, "turn", nil)
 		rParked, err := parked.runtime().Start(t.Context(), "park me", RunSpec{Dir: parked.dir})

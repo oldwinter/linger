@@ -89,6 +89,32 @@ func ReadAntigravityLocalPublicIdentity(environment map[string]string) (Antigrav
 	return ParseAntigravityPublicIdentity(data)
 }
 
+// antigravityTokenSessionDigest returns a one-way SHA-256 digest identifying
+// both the account (AccountKeyHash) and OAuth grant (refresh_token) of a local
+// Antigravity JSON token payload when it carries a refresh_token that lets
+// `agy` refresh its own access_token inside an isolated Runtime home. It stays
+// constant across routine access_token/expiry/id_token rotations for the same
+// login while changing on account switches, refresh_token rotations (re-login),
+// or credential clearing. Raw tokens are never returned or retained.
+func antigravityTokenSessionDigest(raw []byte) (string, bool) {
+	identity, ok := ParseAntigravityPublicIdentity(raw)
+	if !ok || identity.AccountKeyHash == "" {
+		return "", false
+	}
+	var root map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &root); err != nil || root == nil {
+		return "", false
+	}
+	tokenObj := unwrapAntigravityTokenObject(root)
+	refreshToken := firstJSONString(tokenObj, "refresh_token", "refreshToken")
+	if refreshToken == "" {
+		return "", false
+	}
+	sum := sha256.New()
+	_, _ = fmt.Fprintf(sum, "account\x00%s\x00refresh\x00%s", identity.AccountKeyHash, refreshToken)
+	return hex.EncodeToString(sum.Sum(nil)), true
+}
+
 func unwrapAntigravityTokenObject(root map[string]any) map[string]any {
 	if hasAnyAntigravityTokenField(root) {
 		return root

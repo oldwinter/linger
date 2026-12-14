@@ -218,16 +218,33 @@ func TestAntigravityCredentialRevisionTracksMacOSKeychainAndFileFallback(t *test
 		t.Fatalf("expected non-empty revision/fingerprint: rev=%q auth=%q", rev1, auth1)
 	}
 
-	// External macOS Keychain switch updates mdat with no file changes on disk.
+	// Routine macOS Keychain access-token refresh updates mdat with no file
+	// changes on disk: AntigravityCredentialRevision MUST track mdat for CAS
+	// conflict detection, while AntigravityAuthFingerprint stays stable so warm
+	// resident `agy` processes are not recycled unnecessarily.
 	currentMeta.ModifiedAt = "20261208193000Z"
 	rev2 := AntigravityCredentialRevision(env)
 	auth2 := AntigravityAuthFingerprint(env)
 	if rev2 == rev1 {
 		t.Fatal("AntigravityCredentialRevision did not change on macOS Keychain mdat update")
 	}
-	if auth2 == auth1 {
-		t.Fatal("AntigravityAuthFingerprint did not change on macOS Keychain mdat update")
+	if auth2 != auth1 {
+		t.Fatal("AntigravityAuthFingerprint unexpectedly changed on routine macOS Keychain mdat update")
 	}
+
+	// Real macOS Keychain logout/re-login (cdat change) MUST change both
+	// AntigravityCredentialRevision and AntigravityAuthFingerprint.
+	currentMeta.CreatedAt = "20261208193100Z"
+	revAfterCdat := AntigravityCredentialRevision(env)
+	authAfterCdat := AntigravityAuthFingerprint(env)
+	if revAfterCdat == rev2 {
+		t.Fatal("AntigravityCredentialRevision did not change on macOS Keychain cdat update")
+	}
+	if authAfterCdat == auth2 {
+		t.Fatal("AntigravityAuthFingerprint did not change on macOS Keychain cdat update")
+	}
+	rev2 = revAfterCdat
+	auth2 = authAfterCdat
 
 	// Updating settings.json changes AntigravityAuthFingerprint (to recycle
 	// parked residents) without changing AntigravityCredentialRevision (so UI
@@ -607,5 +624,116 @@ func TestAntigravityAccountIdentityFingerprintIgnoresRoutineTokenRefresh(t *test
 	}
 	if idForcedBob := AntigravityAccountIdentityFingerprint(forcedEnv); idForcedBob == idForced1 {
 		t.Fatal("forced file-store identity did not change when switching to a different account")
+	}
+}
+
+func TestAntigravityAuthFingerprintStabilizesRoutineRefreshAndRecyclesOnIdentityOrLogoutChanges(t *testing.T) {
+	userHome := t.TempDir()
+	env := map[string]string{
+		"HOME":                             userHome,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(sourceDir, antigravityOAuthTokenFile)
+	settingsPath := filepath.Join(sourceDir, antigravitySettingsFile)
+
+	// Logged out (absent token file).
+	fpAbsent := AntigravityAuthFingerprint(env)
+
+	// Logged in as alice with refresh_token.
+	aliceV1 := []byte(`{"access_token":"tok-1","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T11:00:00Z"}`)
+	if err := os.WriteFile(tokenPath, aliceV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAlice1 := AntigravityAuthFingerprint(env)
+	if fpAlice1 == fpAbsent {
+		t.Fatal("login transition (absent -> present) did not change AntigravityAuthFingerprint")
+	}
+
+	// Routine OAuth access_token/expiry refresh for the same login keeps fingerprint identical.
+	aliceV2 := []byte(`{"access_token":"tok-2-refreshed","refresh_token":"ref-alice","id_token_email":"alice@example.com","expiry":"2026-12-14T12:00:00Z"}`)
+	if err := os.WriteFile(tokenPath, aliceV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fpAlice2 := AntigravityAuthFingerprint(env); fpAlice2 != fpAlice1 {
+		t.Fatalf("routine OAuth token refresh changed AntigravityAuthFingerprint: %q -> %q", fpAlice1, fpAlice2)
+	}
+
+	// Re-login to the same email with a rotated refresh_token MUST change fingerprint.
+	aliceRelogin := []byte(`{"access_token":"tok-3","refresh_token":"ref-alice-new","id_token_email":"alice@example.com","expiry":"2026-12-14T13:00:00Z"}`)
+	if err := os.WriteFile(tokenPath, aliceRelogin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAliceRelogin := AntigravityAuthFingerprint(env)
+	if fpAliceRelogin == fpAlice1 {
+		t.Fatal("refresh_token rotation (re-login) did not change AntigravityAuthFingerprint")
+	}
+
+	// Account switch to bob MUST change fingerprint.
+	bob := []byte(`{"access_token":"tok-bob","refresh_token":"ref-bob","id_token_email":"bob@example.com","expiry":"2026-12-14T13:00:00Z"}`)
+	if err := os.WriteFile(tokenPath, bob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpBob := AntigravityAuthFingerprint(env)
+	if fpBob == fpAliceRelogin || fpBob == fpAlice1 {
+		t.Fatal("account switch did not change AntigravityAuthFingerprint")
+	}
+
+	// Clearing token file to empty JSON (logout) MUST change fingerprint.
+	if err := os.WriteFile(tokenPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpCleared := AntigravityAuthFingerprint(env)
+	if fpCleared == fpBob || fpCleared == fpAbsent {
+		t.Fatal("cleared JSON token did not produce distinct AntigravityAuthFingerprint")
+	}
+
+	// Deleting token file (logout) MUST return to absent fingerprint.
+	if err := os.Remove(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if fpDeleted := AntigravityAuthFingerprint(env); fpDeleted != fpAbsent {
+		t.Fatalf("deleted token fingerprint = %q, want absent %q", fpDeleted, fpAbsent)
+	}
+
+	// Access-token-only file (without refresh_token) stays fail-closed on token updates.
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"only-1","id_token_email":"alice@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAccessOnly1 := AntigravityAuthFingerprint(env)
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"only-2","id_token_email":"alice@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fpAccessOnly2 := AntigravityAuthFingerprint(env); fpAccessOnly2 == fpAccessOnly1 {
+		t.Fatal("access-token-only update without refresh_token did not change AntigravityAuthFingerprint")
+	}
+
+	// Non-allowlisted settings keys do not churn fingerprint; allowlisted keys do.
+	if err := os.WriteFile(settingsPath, []byte(`{"theme":"dark","unknownKey":"v1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpSettings1 := AntigravityAuthFingerprint(env)
+	if err := os.WriteFile(settingsPath, []byte(`{"theme":"dark","unknownKey":"v2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fpSettingsSame := AntigravityAuthFingerprint(env); fpSettingsSame != fpSettings1 {
+		t.Fatal("stripped non-allowlisted settings key unexpectedly changed AntigravityAuthFingerprint")
+	}
+	if err := os.WriteFile(settingsPath, []byte(`{"theme":"light","unknownKey":"v2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fpSettingsChanged := AntigravityAuthFingerprint(env); fpSettingsChanged == fpSettings1 {
+		t.Fatal("allowlisted settings change did not change AntigravityAuthFingerprint")
+	}
+
+	// Distinct isolated ANTIGRAVITY_HOME dirs produce distinct fingerprints even when empty.
+	isoA := filepath.Join(t.TempDir(), "iso-a")
+	isoB := filepath.Join(t.TempDir(), "iso-b")
+	if AntigravityAuthFingerprint(map[string]string{"HOME": userHome, "ANTIGRAVITY_HOME": isoA}) ==
+		AntigravityAuthFingerprint(map[string]string{"HOME": userHome, "ANTIGRAVITY_HOME": isoB}) {
+		t.Fatal("distinct empty ANTIGRAVITY_HOME directories produced identical AntigravityAuthFingerprint")
 	}
 }

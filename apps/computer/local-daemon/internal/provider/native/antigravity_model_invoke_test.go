@@ -305,6 +305,29 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		}
 	})
 
+	t.Run("catalog_offered_model_transient_unknown_does_not_reject", func(t *testing.T) {
+		userHome := seedFakeAntigravityHome(t, t.TempDir())
+		outcome, _, err := InvokeAntigravityModel(
+			t.Context(),
+			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}},
+			AntigravityModelInvokeOptions{
+				WorkDir:       t.TempDir(),
+				ScratchDir:    t.TempDir(),
+				Model:         "unknown-model",
+				OfferedModels: []string{"unknown-model", "gemini-pro"},
+				Input:         "hi",
+				Effort:        "low",
+			},
+		)
+		if err != nil || outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" || outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("transient catalog mismatch outcome=%+v err=%v", outcome, err)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32602") ||
+			strings.Contains(outcome.PublicDetail, "not available for this account") {
+			t.Fatalf("unexpected PublicDetail=%q", outcome.PublicDetail)
+		}
+	})
+
 	t.Run("syntax_invalid_model_rejected_without_spawn", func(t *testing.T) {
 		userHome := seedFakeAntigravityHome(t, t.TempDir())
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
