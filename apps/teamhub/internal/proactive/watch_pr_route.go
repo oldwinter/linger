@@ -367,15 +367,24 @@ func BuildOnceWaitEvents(owner Owner, event Event) []reminder.OnceWaitEvent {
 			WebhookEndpointID: event.WebhookEndpointID,
 		})
 	}
-	if event.GitHub.WorkflowRunID > 0 {
-		if runKey, err := NormalizeGitHubWorkflowRunKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.WorkflowRunID); err == nil {
-			addExtra(runKey.NormalizedKey, "workflow_finished")
-		}
+	if runKey, ok := githubWorkflowRunKey(event.GitHub); ok {
+		addExtra(runKey.NormalizedKey, "workflow_finished")
 	}
 	if repoKey, err := NormalizeGitHubRepoKey(event.GitHub.Owner, event.GitHub.Repo); err == nil {
 		addExtra(repoKey.NormalizedKey, event.Kind)
 	}
 	return out
+}
+
+func githubWorkflowRunKey(ref *GitHubRef) (SubscriptionKey, bool) {
+	if ref == nil || ref.WorkflowRunID <= 0 {
+		return SubscriptionKey{}, false
+	}
+	runKey, err := NormalizeGitHubWorkflowRunKey(ref.Owner, ref.Repo, ref.WorkflowRunID)
+	if err != nil {
+		return SubscriptionKey{}, false
+	}
+	return runKey, true
 }
 
 func (s *Service) routeOnceWaitEvent(ctx context.Context, owner Owner, event Event) (reminder.OnceWaitDispatchResult, error) {

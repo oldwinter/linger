@@ -555,16 +555,18 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		}
 
 		// Path B: Delivered trigger message (or active RunSessionID).
-		localRun, localErr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
-			TenantID:     record.TenantID,
-			RunSessionID: candidate.RunSessionID,
-			MessageID:    candidate.MessageID,
-			RoutineRunID: pgtype.Text{String: candidate.ID, Valid: true},
-		})
-		if localErr != nil && !errors.Is(localErr, pgx.ErrNoRows) {
+		localRun, hasLocalRun, localErr := getRoutineRunActiveLocalRunTx(
+			ctx,
+			queries,
+			record.TenantID,
+			pgtype.Text{String: candidate.ID, Valid: true},
+			candidate.RunSessionID,
+			candidate.MessageID,
+		)
+		if localErr != nil {
 			return EventListenerTriggerResult{}, false, localErr
 		}
-		if localErr == nil {
+		if hasLocalRun {
 			localRow, foundLocal, err := lockRoutineLocalRunTx(ctx, queries, localRun)
 			if err != nil {
 				return EventListenerTriggerResult{}, false, err
@@ -791,12 +793,7 @@ func deliverFoldedEventFollowUpTx(
 	if err != nil {
 		return "", err
 	}
-	if err := queries.InsertRoutineRunMessage(ctx, store.InsertRoutineRunMessageParams{
-		RoutineRunID: routineRunID,
-		TenantID:     record.TenantID,
-		MessageID:    created.Message.ID,
-		FoldKey:      optionalNonEmptyText(foldKey),
-	}); err != nil {
+	if err := recordRoutineRunMessageTx(ctx, queries, routineRunID, record.TenantID, created.Message.ID, optionalNonEmptyText(foldKey)); err != nil {
 		return "", err
 	}
 	return created.Message.ID, nil

@@ -97,7 +97,7 @@ func DeleteTemplateRoutinesTx(ctx context.Context, queries *store.Queries, key s
 	for _, row := range locked {
 		routineIDs = append(routineIDs, row.ID)
 	}
-	if err := cancelUndeliveredWakesForRoutinesTx(ctx, queries, routineIDs); err != nil {
+	if err := cancelRoutineWakesTx(ctx, queries, routineIDs); err != nil {
 		return err
 	}
 	deleted, err := queries.DeleteTemplateRoomReminders(ctx, key)
@@ -180,7 +180,7 @@ func deleteInvalidListenersTx(ctx context.Context, queries *store.Queries) error
 	if err != nil || len(invalid) == 0 {
 		return err
 	}
-	if err := cancelUndeliveredWakesForRoutinesTx(ctx, queries, invalid); err != nil {
+	if err := cancelRoutineWakesTx(ctx, queries, invalid); err != nil {
 		return err
 	}
 	deleted, err := queries.DeleteRoomRemindersByID(ctx, invalid)

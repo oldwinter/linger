@@ -32,19 +32,46 @@ func lockMetaContextsAndActiveLocalRunTx(
 			return nil, store.GetRoutineRunActiveLocalRunRow{}, false, err
 		}
 	}
-	localRun, localErr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
+	localRun, found, localErr := getRoutineRunActiveLocalRunTx(ctx, queries, tenantID, routineRunID, runSessionID, messageID)
+	if localErr != nil {
+		return nil, store.GetRoutineRunActiveLocalRunRow{}, false, localErr
+	}
+	return lockedContexts, localRun, found, nil
+}
+
+func getRoutineRunActiveLocalRunTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	routineRunID, runSessionID, messageID pgtype.Text,
+) (store.GetRoutineRunActiveLocalRunRow, bool, error) {
+	localRun, err := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
 		TenantID:     tenantID,
 		RunSessionID: runSessionID,
 		MessageID:    messageID,
 		RoutineRunID: routineRunID,
 	})
-	if errors.Is(localErr, pgx.ErrNoRows) {
-		return lockedContexts, store.GetRoutineRunActiveLocalRunRow{}, false, nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.GetRoutineRunActiveLocalRunRow{}, false, nil
 	}
-	if localErr != nil {
-		return nil, store.GetRoutineRunActiveLocalRunRow{}, false, localErr
+	if err != nil {
+		return store.GetRoutineRunActiveLocalRunRow{}, false, err
 	}
-	return lockedContexts, localRun, true, nil
+	return localRun, true, nil
+}
+
+func recordRoutineRunMessageTx(
+	ctx context.Context,
+	queries *store.Queries,
+	routineRunID, tenantID, messageID string,
+	foldKey pgtype.Text,
+) error {
+	return queries.InsertRoutineRunMessage(ctx, store.InsertRoutineRunMessageParams{
+		RoutineRunID: routineRunID,
+		TenantID:     tenantID,
+		MessageID:    messageID,
+		FoldKey:      foldKey,
+	})
 }
 
 func lockRoutineLocalRunTx(

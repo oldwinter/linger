@@ -69,13 +69,11 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 				out.Scope = strings.ToLower(strings.TrimSpace(repoPart))
 			}
 		}
-		if event.GitHub != nil && event.GitHub.WorkflowRunID > 0 {
-			if runKey, err := NormalizeGitHubWorkflowRunKey(event.GitHub.Owner, event.GitHub.Repo, event.GitHub.WorkflowRunID); err == nil {
-				if out.Subject == "" || !strings.Contains(out.Subject, "#") {
-					out.Subject = runKey.NormalizedKey
-				} else if !strings.EqualFold(out.Subject, runKey.NormalizedKey) && !slices.Contains(out.AltSubjects, runKey.NormalizedKey) {
-					out.AltSubjects = append(out.AltSubjects, runKey.NormalizedKey)
-				}
+		if runKey, ok := githubWorkflowRunKey(event.GitHub); ok {
+			if out.Subject == "" || !strings.Contains(out.Subject, "#") {
+				out.Subject = runKey.NormalizedKey
+			} else if !strings.EqualFold(out.Subject, runKey.NormalizedKey) && !slices.Contains(out.AltSubjects, runKey.NormalizedKey) {
+				out.AltSubjects = append(out.AltSubjects, runKey.NormalizedKey)
 			}
 		}
 	case "linear":

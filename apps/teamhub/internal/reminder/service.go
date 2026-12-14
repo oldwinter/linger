@@ -909,7 +909,7 @@ func DeleteTrackingItemRoutinesTx(ctx context.Context, tx pgx.Tx, tenantID strin
 	for _, row := range locked {
 		routineIDs = append(routineIDs, row.ID)
 	}
-	if err := cancelUndeliveredWakesForRoutinesTx(ctx, queries, routineIDs); err != nil {
+	if err := cancelRoutineWakesTx(ctx, queries, routineIDs); err != nil {
 		return err
 	}
 	deleted, err := queries.DeleteTrackingItemRoomReminders(ctx, store.DeleteTrackingItemRoomRemindersParams{
@@ -921,7 +921,7 @@ func DeleteTrackingItemRoutinesTx(ctx context.Context, tx pgx.Tx, tenantID strin
 	return recordDeletedTx(ctx, queries, deleted)
 }
 
-func cancelUndeliveredWakesForRoutinesTx(ctx context.Context, queries *store.Queries, routineIDs []string) error {
+func cancelRoutineWakesTx(ctx context.Context, queries *store.Queries, routineIDs []string) error {
 	if len(routineIDs) == 0 {
 		return nil
 	}

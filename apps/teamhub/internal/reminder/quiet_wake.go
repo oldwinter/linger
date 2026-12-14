@@ -435,12 +435,7 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 				return runErr
 			}
 		}
-		if err := queries.InsertRoutineRunMessage(ctx, store.InsertRoutineRunMessageParams{
-			RoutineRunID: wake.RoutineRunID.String,
-			TenantID:     wake.TenantID,
-			MessageID:    created.Message.ID,
-			FoldKey:      foldKey,
-		}); err != nil {
+		if err := recordRoutineRunMessageTx(ctx, queries, wake.RoutineRunID.String, wake.TenantID, created.Message.ID, foldKey); err != nil {
 			return err
 		}
 	}

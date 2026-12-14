@@ -629,13 +629,8 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 	if err != nil {
 		return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 	}
-	if strings.TrimSpace(routineRunID) != "" {
-		if err := queries.InsertRoutineRunMessage(ctx, store.InsertRoutineRunMessageParams{
-			RoutineRunID: strings.TrimSpace(routineRunID),
-			TenantID:     record.TenantID,
-			MessageID:    created.Message.ID,
-			FoldKey:      optionalNonEmptyText(auth.FoldKey),
-		}); err != nil {
+	if runID := strings.TrimSpace(routineRunID); runID != "" {
+		if err := recordRoutineRunMessageTx(ctx, queries, runID, record.TenantID, created.Message.ID, optionalNonEmptyText(auth.FoldKey)); err != nil {
 			return deliveryResult{MentionDropped: dropped, FallbackNote: fallbackNote}, err
 		}
 	}
