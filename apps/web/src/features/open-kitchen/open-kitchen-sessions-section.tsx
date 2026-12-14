@@ -331,6 +331,7 @@ export function OpenKitchenSessionsSection({
                   </div>
                 </div>
                 <Button
+                  data-voice-risk="never"
                   disabled={busy || clearingAll}
                   onClick={() => void handleSignOut(site.domain)}
                   size="compact"

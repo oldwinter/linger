@@ -10,9 +10,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -248,22 +245,6 @@ func bringOpenKitchenTargetToFront(ctx context.Context, browserEndpoint, profile
 	_, err = openKitchenCDPCall(ctx, target.WebSocketDebuggerURL, "Page.bringToFront", nil)
 	focusOpenKitchenBrowserWindow(ctx, profileDir)
 	return err
-}
-
-func readProfileLockPID(profileDir string) int {
-	target, err := os.Readlink(filepath.Join(profileDir, "SingletonLock"))
-	if err != nil {
-		return 0
-	}
-	dash := strings.LastIndex(target, "-")
-	if dash < 0 || dash+1 >= len(target) {
-		return 0
-	}
-	pid, err := strconv.Atoi(target[dash+1:])
-	if err != nil || pid <= 1 {
-		return 0
-	}
-	return pid
 }
 
 func validateTakeoverInput(input OpenKitchenTakeoverInput) error {

@@ -441,6 +441,7 @@ export function OpenKitchenExpandedModal({
               value={typeDraft}
             />
             <Button
+              data-voice-risk="never"
               disabled={sendingInput || !typeDraft}
               size="compact"
               tone="primary"
@@ -497,6 +498,7 @@ export function OpenKitchenExpandedModal({
               </Button>
             ) : null}
             <Button
+              data-voice-close=""
               onClick={() => setShowLogins((open) => !open)}
               size="compact"
               tone="ghost"
