@@ -14,6 +14,7 @@ import (
 // requires the human user to take over in the isolated browser.
 type OpenKitchenBlockerKind string
 
+// Open Kitchen human-takeover blocker kinds.
 const (
 	OpenKitchenBlockerLoginForm  OpenKitchenBlockerKind = "login_form"
 	OpenKitchenBlockerQRCode     OpenKitchenBlockerKind = "qr_code"

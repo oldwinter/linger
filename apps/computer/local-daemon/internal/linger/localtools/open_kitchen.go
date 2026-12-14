@@ -18,6 +18,7 @@ import (
 // OpenKitchenState represents the lifecycle state of a live browser session.
 type OpenKitchenState string
 
+// Open Kitchen session lifecycle states.
 const (
 	OpenKitchenStateIdle           OpenKitchenState = "idle"
 	OpenKitchenStateBrowsing       OpenKitchenState = "browsing"
