@@ -3328,6 +3328,177 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/studio/snapshot": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Live Studio snapshot for the Sponsor's active Tenant (redacted by default). */
+    get: operations["getAgentStudioSnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/studio/timelapse": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Live Studio timelapse summary and event log for the Sponsor's active Tenant (redacted by default). */
+    get: operations["getAgentStudioTimelapse"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/alchemy/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Sponsor's Life Alchemy overview (tickets, slow flashback, undercurrent), redacted by default. */
+    get: operations["getAgentAlchemyStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/alchemy/tickets/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate or refresh one monthly Life Ticket stub for the Sponsor. */
+    post: operations["generateAgentAlchemyTicket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/alchemy/tickets/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update the flipped reflection note or stamp emblem on one Life Ticket stub. */
+    post: operations["updateAgentAlchemyTicket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/alchemy/flashback/act": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a slow flashback skip or save_note action for the Sponsor. */
+    post: operations["actAgentAlchemyFlashback"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/alchemy/undercurrents/act": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply a try, dismiss, mute, or unmute action to a Life Alchemy undercurrent experiment. */
+    post: operations["actAgentAlchemyUndercurrent"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/widgets": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List the Sponsor's pinned live cards and capacity counts. */
+    get: operations["listAgentPinnedWidgets"];
+    put?: never;
+    /** Request creating a pinned live card behind ScanContent secret checks and a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["createAgentPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/widgets/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request updating a pinned live card behind ScanContent secret checks and a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["updateAgentPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/widgets/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request deleting a pinned live card behind a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["deleteAgentPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -8502,6 +8673,313 @@ export interface components {
     };
     AgentWikiMemoryGetRequest: {
       entry_id: string;
+    };
+    /** @enum {string} */
+    AgentStudioLighting: "day" | "night_quota_wait";
+    /** @enum {string} */
+    AgentStudioAgentState:
+      | "idle"
+      | "working"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "waiting_quota"
+      | "done";
+    AgentStudioAgentEntry: {
+      actor_id: string;
+      display_name: string;
+      avatar_key: string;
+      role?: string;
+      state: components["schemas"]["AgentStudioAgentState"];
+      activity_label?: string;
+      room_id?: string;
+      work_item_id?: string;
+      decision_id?: string;
+      error_streak: number;
+      compacting: boolean;
+      quota_reset_at?: components["schemas"]["Timestamp"];
+      context_occupancy_pct?: number;
+      /** Format: int64 */
+      context_window?: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    AgentStudioHandoffEdgeKind: "protocol" | "recent_handoff";
+    AgentStudioHandoffEdge: {
+      from_actor_id: string;
+      to_actor_id: string;
+      room_id: string;
+      label?: string;
+      kind: components["schemas"]["AgentStudioHandoffEdgeKind"];
+      occurred_at?: components["schemas"]["Timestamp"];
+    };
+    AgentStudioSnapshotResponse: {
+      generated_at: components["schemas"]["Timestamp"];
+      studio_lighting: components["schemas"]["AgentStudioLighting"];
+      redacted: boolean;
+      quota_reset_at?: components["schemas"]["Timestamp"];
+      agents: components["schemas"]["AgentStudioAgentEntry"][];
+      handoff_edges: components["schemas"]["AgentStudioHandoffEdge"][];
+    };
+    AgentStudioTimelapseSummary: {
+      active_duration_sec: number;
+      completed_work_items: number;
+      merged_prs: number;
+      look_around_sweeps: number;
+      quota_waits: number;
+      local_savings_usd?: number;
+      /** Format: int64 */
+      tokens_processed?: number;
+    };
+    /** @enum {string} */
+    AgentStudioTimelapseEventKind:
+      | "working"
+      | "handoff"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "compacting"
+      | "waiting_quota"
+      | "done";
+    AgentStudioTimelapseEvent: {
+      id: string;
+      occurred_at: components["schemas"]["Timestamp"];
+      actor_id: string;
+      display_name: string;
+      avatar_key: string;
+      event_kind: components["schemas"]["AgentStudioTimelapseEventKind"];
+      label: string;
+      redacted_label: string;
+      target_actor_id?: string;
+    };
+    AgentStudioTimelapseResponse: {
+      window_start: components["schemas"]["Timestamp"];
+      window_end: components["schemas"]["Timestamp"];
+      redacted: boolean;
+      summary: components["schemas"]["AgentStudioTimelapseSummary"];
+      events: components["schemas"]["AgentStudioTimelapseEvent"][];
+    };
+    /** @enum {string} */
+    AgentAlchemyStampKind:
+      | "paper"
+      | "compass"
+      | "lantern"
+      | "sprout"
+      | "archive"
+      | "spark";
+    AgentAlchemyTicketStats: {
+      active_days: number;
+      daily_reports: number;
+      weekly_reports: number;
+      pocket_notes: number;
+      meetings: number;
+      tasks_resolved: number;
+      tracking_done: number;
+    };
+    /** @enum {string} */
+    AgentAlchemySourceKind:
+      | "daily_report"
+      | "weekly_report"
+      | "pocket_note"
+      | "meeting"
+      | "work_item"
+      | "tracking_item";
+    AgentAlchemyHighlight: {
+      id: string;
+      text: string;
+      source_kind: components["schemas"]["AgentAlchemySourceKind"];
+      source_date: string;
+      source_ref?: string;
+    };
+    AgentAlchemySourceRef: {
+      source_kind: components["schemas"]["AgentAlchemySourceKind"];
+      source_date: string;
+      source_ref: string;
+    };
+    AgentAlchemyTicket: {
+      id: string;
+      tenant_id: string;
+      owner_actor_id: string;
+      month_key: string;
+      serial_no: string;
+      title: string;
+      redacted_title: string;
+      subtitle: string;
+      stamp_kind: components["schemas"]["AgentAlchemyStampKind"];
+      stats_json: components["schemas"]["AgentAlchemyTicketStats"];
+      highlights: components["schemas"]["AgentAlchemyHighlight"][];
+      source_refs: components["schemas"]["AgentAlchemySourceRef"][];
+      redaction_count: number;
+      flipped_note: string;
+      is_sample: boolean;
+      redacted: boolean;
+      generated_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    AgentAlchemyFlashbackDistanceKind:
+      | "one_year"
+      | "six_months"
+      | "three_months"
+      | "one_month"
+      | "two_weeks"
+      | "earlier";
+    AgentAlchemySlowFlashback: {
+      source_ref: string;
+      source_kind: components["schemas"]["AgentAlchemySourceKind"];
+      source_date: string;
+      distance_kind: components["schemas"]["AgentAlchemyFlashbackDistanceKind"];
+      days_ago: number;
+      title?: string;
+      excerpt: string;
+      redacted: boolean;
+      redaction_count: number;
+    };
+    /** @enum {string} */
+    AgentAlchemyUndercurrentStatus:
+      | "collecting"
+      | "surfaced"
+      | "trying"
+      | "dismissed"
+      | "muted";
+    AgentAlchemyUndercurrentSignal: {
+      metric: string;
+      required_days: number;
+      evidence_days: number;
+      ratio?: number;
+      peak_label?: string;
+    };
+    AgentAlchemyUndercurrentExperiment: {
+      id: string;
+      pattern_key: string;
+      title: string;
+      hypothesis: string;
+      evidence_summary: string;
+      evidence_days: number;
+      required_days: number;
+      status: components["schemas"]["AgentAlchemyUndercurrentStatus"];
+      signal: components["schemas"]["AgentAlchemyUndercurrentSignal"];
+      started_at?: components["schemas"]["Timestamp"];
+      ends_at?: components["schemas"]["Timestamp"];
+      feedback_note: string;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentAlchemyUndercurrentSummary: {
+      status: components["schemas"]["AgentAlchemyUndercurrentStatus"];
+      evidence_days: number;
+      required_days: number;
+      muted_experiment_id?: string;
+      experiment?: components["schemas"]["AgentAlchemyUndercurrentExperiment"];
+    };
+    AgentAlchemyOverviewResponse: {
+      reference_day: string;
+      redacted: boolean;
+      sample_preview: boolean;
+      max_tickets: number;
+      tickets: components["schemas"]["AgentAlchemyTicket"][];
+      slow_flashback?: components["schemas"]["AgentAlchemySlowFlashback"];
+      undercurrent: components["schemas"]["AgentAlchemyUndercurrentSummary"];
+    };
+    AgentAlchemyGenerateTicketRequest: {
+      month_key?: string;
+      redact?: boolean;
+      operation_id?: string;
+    };
+    AgentAlchemyUpdateTicketRequest: {
+      ticket_id: string;
+      flipped_note?: string;
+      stamp_kind?: components["schemas"]["AgentAlchemyStampKind"];
+      redact?: boolean;
+      operation_id?: string;
+    };
+    /** @enum {string} */
+    AgentAlchemyFlashbackActionKind: "skip" | "save_note";
+    AgentAlchemyFlashbackActionRequest: {
+      source_ref: string;
+      action: components["schemas"]["AgentAlchemyFlashbackActionKind"];
+      flashback_date?: string;
+      note_excerpt?: string;
+      operation_id?: string;
+    };
+    AgentAlchemyFlashbackActionResponse: {
+      source_ref: string;
+      action: components["schemas"]["AgentAlchemyFlashbackActionKind"];
+      flashback_date: string;
+      saved_to_pocket: boolean;
+    };
+    /** @enum {string} */
+    AgentAlchemyUndercurrentActionKind: "try" | "dismiss" | "mute" | "unmute";
+    AgentAlchemyUndercurrentActionRequest: {
+      experiment_id: string;
+      action: components["schemas"]["AgentAlchemyUndercurrentActionKind"];
+      feedback_note?: string;
+      operation_id?: string;
+    };
+    AgentWidgetBriefingConfig: {
+      days: number;
+      seconds: number;
+      room_ids: string[];
+    };
+    /** @enum {string} */
+    AgentWidgetMetricTone: "neutral" | "positive" | "warning" | "danger";
+    AgentWidgetSummaryMetric: {
+      label: string;
+      value: string;
+      tone?: components["schemas"]["AgentWidgetMetricTone"];
+    };
+    AgentWidgetSummary: {
+      briefing?: components["schemas"]["AgentWidgetBriefingConfig"];
+      headline?: string;
+      metrics?: components["schemas"]["AgentWidgetSummaryMetric"][];
+      updated_label?: string;
+    };
+    /** @enum {string} */
+    AgentWidgetSizePreset: "compact" | "medium" | "wide";
+    AgentPinnedWidget: {
+      id: string;
+      tenant_id: string;
+      owner_actor_id: string;
+      source_room_id: string;
+      source_message_id: string;
+      title: string;
+      html_bytes: number;
+      html_fragment?: string;
+      summary_json: components["schemas"]["AgentWidgetSummary"];
+      size_preset: components["schemas"]["AgentWidgetSizePreset"];
+      desktop_pinned: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentWidgetListResponse: {
+      items: components["schemas"]["AgentPinnedWidget"][];
+      max_widgets: number;
+      max_desktop_pinned: number;
+      desktop_pinned_count: number;
+    };
+    AgentWidgetCreateRequest: {
+      source_room_id: string;
+      source_message_id: string;
+      title: string;
+      html_fragment: string;
+      summary_json?: components["schemas"]["AgentWidgetSummary"];
+      size_preset?: components["schemas"]["AgentWidgetSizePreset"];
+      desktop_pinned?: boolean;
+      rationale?: string;
+      operation_id?: string;
+    };
+    AgentWidgetUpdateRequest: {
+      widget_id: string;
+      title?: string;
+      size_preset?: components["schemas"]["AgentWidgetSizePreset"];
+      desktop_pinned?: boolean;
+      summary_json?: components["schemas"]["AgentWidgetSummary"];
+      rationale?: string;
+      operation_id?: string;
+    };
+    AgentWidgetDeleteRequest: {
+      widget_id: string;
+      rationale?: string;
+      operation_id?: string;
     };
   };
   responses: {
@@ -14738,6 +15216,335 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentStudioSnapshot: {
+    parameters: {
+      query?: {
+        redact?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live Studio snapshot projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentStudioSnapshotResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentStudioTimelapse: {
+    parameters: {
+      query?: {
+        from?: string;
+        to?: string;
+        redact?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live Studio timelapse summary and events. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentStudioTimelapseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentAlchemyStatus: {
+    parameters: {
+      query?: {
+        redact?: boolean;
+        months?: number;
+        day?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted Life Alchemy overview projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentAlchemyOverviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  generateAgentAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentAlchemyGenerateTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated or refreshed monthly Life Ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentAlchemyTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentAlchemyUpdateTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated monthly Life Ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentAlchemyTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  actAgentAlchemyFlashback: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentAlchemyFlashbackActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Recorded slow flashback action receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentAlchemyFlashbackActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  actAgentAlchemyUndercurrent: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentAlchemyUndercurrentActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated undercurrent experiment state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentAlchemyUndercurrentExperiment"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentPinnedWidgets: {
+    parameters: {
+      query?: {
+        include_html?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Pinned live cards and capacity limits. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWidgetListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentPinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWidgetCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentPinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWidgetUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentPinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWidgetDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

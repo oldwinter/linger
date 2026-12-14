@@ -471,4 +471,51 @@ describe("offline capabilities search", () => {
       }
     }
   });
+
+  it("discovers Live Studio, Life Alchemy, and Pinned Widgets commands in English and Chinese offline", async () => {
+    // Chinese phrases via Unicode escapes to preserve repository English-only hygiene.
+    const zhStudioSnapshot = "\u5de5\u4f5c\u5ba4\u5feb\u7167";
+    const zhStudioTimelapse = "\u5de5\u4f5c\u5ba4\u5ef6\u65f6";
+    const zhAlchemyStatus = "\u751f\u6d3b\u70bc\u91d1\u72b6\u6001";
+    const zhTicketGenerate = "\u751f\u6210\u6708\u5ea6\u7968\u6839";
+    const zhTicketUpdate = "\u4fee\u6539\u7968\u6839\u5907\u6ce8";
+    const zhFlashbackAct = "\u6162\u56de\u653e\u64cd\u4f5c";
+    const zhUndercurrentAct = "\u6697\u6d41\u5b9e\u9a8c\u64cd\u4f5c";
+    const zhWidgetsList = "\u7f6e\u9876\u5c0f\u7ec4\u4ef6\u5217\u8868";
+    const zhWidgetsCreate = "\u521b\u5efa\u7f6e\u9876\u5c0f\u7ec4\u4ef6";
+    const zhWidgetsUpdate = "\u4fee\u6539\u7f6e\u9876\u5c0f\u7ec4\u4ef6";
+    const zhWidgetsDelete = "\u5220\u9664\u7f6e\u9876\u5c0f\u7ec4\u4ef6";
+
+    const cases: ReadonlyArray<readonly [string[], string]> = [
+      [["live studio snapshot", zhStudioSnapshot], "studio snapshot"],
+      [["studio timelapse", zhStudioTimelapse], "studio timelapse"],
+      [["life alchemy overview", zhAlchemyStatus], "alchemy status"],
+      [["generate life ticket", zhTicketGenerate], "alchemy tickets generate"],
+      [["update life ticket", zhTicketUpdate], "alchemy tickets update"],
+      [["skip slow flashback", zhFlashbackAct], "alchemy flashback act"],
+      [
+        ["try undercurrent experiment", zhUndercurrentAct],
+        "alchemy undercurrents act",
+      ],
+      [["list pinned widgets", zhWidgetsList], "widgets list"],
+      [["create pinned widget", zhWidgetsCreate], "widgets create"],
+      [["update pinned widget", zhWidgetsUpdate], "widgets update"],
+      [["delete pinned widget", zhWidgetsDelete], "widgets delete"],
+    ];
+
+    for (const [queries, target] of cases) {
+      for (const q of queries) {
+        const out = await runOffline(["capabilities", "search", q, "--json"]);
+        expect(out.code, q).toBe(0);
+        expect(out.fetcher).not.toHaveBeenCalled();
+        const body = JSON.parse(out.stdout) as {
+          matches: Array<{ command: string }>;
+        };
+        expect(
+          body.matches.some((entry) => entry.command === target),
+          `missing "${target}" for "${q}"`,
+        ).toBe(true);
+      }
+    }
+  });
 });

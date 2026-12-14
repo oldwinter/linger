@@ -249,6 +249,25 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 	}, nil
 }
 
+// Get returns one pinned live card owned by ownerActorID in tenantID.
+func (s *Service) Get(ctx context.Context, tenantID, ownerActorID, widgetID string) (Widget, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(widgetID) == "" {
+		return Widget{}, fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
+	}
+	row, err := s.queries.GetPinnedWidgetByIDForOwner(ctx, store.GetPinnedWidgetByIDForOwnerParams{
+		ID:           strings.TrimSpace(widgetID),
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Widget{}, ErrNotFound
+	}
+	if err != nil {
+		return Widget{}, err
+	}
+	return widgetFromRow(row), nil
+}
+
 // Create validates and persists a new pinned live card inside a serialized
 // owner transaction so concurrent requests cannot bypass capacity caps.
 func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, input CreateInput) (Widget, error) {

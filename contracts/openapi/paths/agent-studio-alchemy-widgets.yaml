@@ -1,0 +1,403 @@
+studioSnapshot:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentStudioSnapshot
+    summary: Read the Live Studio snapshot for the Sponsor's active Tenant (redacted by default).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: redact
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Live Studio snapshot projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentStudioSnapshotResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+studioTimelapse:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentStudioTimelapse
+    summary: Read the Live Studio timelapse summary and event log for the Sponsor's active Tenant (redacted by default).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: from
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: redact
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Live Studio timelapse summary and events.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentStudioTimelapseResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+alchemyStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentAlchemyStatus
+    summary: Read the Sponsor's Life Alchemy overview (tickets, slow flashback, undercurrent), redacted by default.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: redact
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: months
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 24
+      - name: day
+        in: query
+        required: false
+        schema:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    responses:
+      "200":
+        description: Redacted Life Alchemy overview projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyOverviewResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+alchemyTicketsGenerate:
+  post:
+    tags: [Agent Business API]
+    operationId: generateAgentAlchemyTicket
+    summary: Generate or refresh one monthly Life Ticket stub for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyGenerateTicketRequest"
+    responses:
+      "200":
+        description: Generated or refreshed monthly Life Ticket stub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyTicket"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+alchemyTicketsUpdate:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentAlchemyTicket
+    summary: Update the flipped reflection note or stamp emblem on one Life Ticket stub.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyUpdateTicketRequest"
+    responses:
+      "200":
+        description: Updated monthly Life Ticket stub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyTicket"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+alchemyFlashbackAct:
+  post:
+    tags: [Agent Business API]
+    operationId: actAgentAlchemyFlashback
+    summary: Record a slow flashback skip or save_note action for the Sponsor.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyFlashbackActionRequest"
+    responses:
+      "200":
+        description: Recorded slow flashback action receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyFlashbackActionResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+alchemyUndercurrentsAct:
+  post:
+    tags: [Agent Business API]
+    operationId: actAgentAlchemyUndercurrent
+    summary: Apply a try, dismiss, mute, or unmute action to a Life Alchemy undercurrent experiment.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyUndercurrentActionRequest"
+    responses:
+      "200":
+        description: Updated undercurrent experiment state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentAlchemyUndercurrentExperiment"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+widgets:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentPinnedWidgets
+    summary: List the Sponsor's pinned live cards and capacity counts.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: include_html
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Pinned live cards and capacity limits.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentPinnedWidget
+    summary: Request creating a pinned live card behind ScanContent secret checks and a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetCreateRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+widgetsUpdate:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentPinnedWidget
+    summary: Request updating a pinned live card behind ScanContent secret checks and a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetUpdateRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "422":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/UnprocessableEntity"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+widgetsDelete:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentPinnedWidget
+    summary: Request deleting a pinned live card behind a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetDeleteRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

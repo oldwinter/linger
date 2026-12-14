@@ -53,6 +53,165 @@ func (e AgentAgentChangeResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentAlchemyFlashbackActionKind.
+const (
+	AgentAlchemyFlashbackActionKindSaveNote AgentAlchemyFlashbackActionKind = "save_note"
+	AgentAlchemyFlashbackActionKindSkip     AgentAlchemyFlashbackActionKind = "skip"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemyFlashbackActionKind enum.
+func (e AgentAlchemyFlashbackActionKind) Valid() bool {
+	switch e {
+	case AgentAlchemyFlashbackActionKindSaveNote:
+		return true
+	case AgentAlchemyFlashbackActionKindSkip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAlchemyFlashbackDistanceKind.
+const (
+	AgentAlchemyFlashbackDistanceEarlier     AgentAlchemyFlashbackDistanceKind = "earlier"
+	AgentAlchemyFlashbackDistanceOneMonth    AgentAlchemyFlashbackDistanceKind = "one_month"
+	AgentAlchemyFlashbackDistanceOneYear     AgentAlchemyFlashbackDistanceKind = "one_year"
+	AgentAlchemyFlashbackDistanceSixMonths   AgentAlchemyFlashbackDistanceKind = "six_months"
+	AgentAlchemyFlashbackDistanceThreeMonths AgentAlchemyFlashbackDistanceKind = "three_months"
+	AgentAlchemyFlashbackDistanceTwoWeeks    AgentAlchemyFlashbackDistanceKind = "two_weeks"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemyFlashbackDistanceKind enum.
+func (e AgentAlchemyFlashbackDistanceKind) Valid() bool {
+	switch e {
+	case AgentAlchemyFlashbackDistanceEarlier:
+		return true
+	case AgentAlchemyFlashbackDistanceOneMonth:
+		return true
+	case AgentAlchemyFlashbackDistanceOneYear:
+		return true
+	case AgentAlchemyFlashbackDistanceSixMonths:
+		return true
+	case AgentAlchemyFlashbackDistanceThreeMonths:
+		return true
+	case AgentAlchemyFlashbackDistanceTwoWeeks:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAlchemySourceKind.
+const (
+	AgentAlchemySourceKindDailyReport  AgentAlchemySourceKind = "daily_report"
+	AgentAlchemySourceKindMeeting      AgentAlchemySourceKind = "meeting"
+	AgentAlchemySourceKindPocketNote   AgentAlchemySourceKind = "pocket_note"
+	AgentAlchemySourceKindTrackingItem AgentAlchemySourceKind = "tracking_item"
+	AgentAlchemySourceKindWeeklyReport AgentAlchemySourceKind = "weekly_report"
+	AgentAlchemySourceKindWorkItem     AgentAlchemySourceKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemySourceKind enum.
+func (e AgentAlchemySourceKind) Valid() bool {
+	switch e {
+	case AgentAlchemySourceKindDailyReport:
+		return true
+	case AgentAlchemySourceKindMeeting:
+		return true
+	case AgentAlchemySourceKindPocketNote:
+		return true
+	case AgentAlchemySourceKindTrackingItem:
+		return true
+	case AgentAlchemySourceKindWeeklyReport:
+		return true
+	case AgentAlchemySourceKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAlchemyStampKind.
+const (
+	AgentAlchemyStampKindArchive AgentAlchemyStampKind = "archive"
+	AgentAlchemyStampKindCompass AgentAlchemyStampKind = "compass"
+	AgentAlchemyStampKindLantern AgentAlchemyStampKind = "lantern"
+	AgentAlchemyStampKindPaper   AgentAlchemyStampKind = "paper"
+	AgentAlchemyStampKindSpark   AgentAlchemyStampKind = "spark"
+	AgentAlchemyStampKindSprout  AgentAlchemyStampKind = "sprout"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemyStampKind enum.
+func (e AgentAlchemyStampKind) Valid() bool {
+	switch e {
+	case AgentAlchemyStampKindArchive:
+		return true
+	case AgentAlchemyStampKindCompass:
+		return true
+	case AgentAlchemyStampKindLantern:
+		return true
+	case AgentAlchemyStampKindPaper:
+		return true
+	case AgentAlchemyStampKindSpark:
+		return true
+	case AgentAlchemyStampKindSprout:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAlchemyUndercurrentActionKind.
+const (
+	AgentAlchemyUndercurrentActionKindDismiss AgentAlchemyUndercurrentActionKind = "dismiss"
+	AgentAlchemyUndercurrentActionKindMute    AgentAlchemyUndercurrentActionKind = "mute"
+	AgentAlchemyUndercurrentActionKindTry     AgentAlchemyUndercurrentActionKind = "try"
+	AgentAlchemyUndercurrentActionKindUnmute  AgentAlchemyUndercurrentActionKind = "unmute"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemyUndercurrentActionKind enum.
+func (e AgentAlchemyUndercurrentActionKind) Valid() bool {
+	switch e {
+	case AgentAlchemyUndercurrentActionKindDismiss:
+		return true
+	case AgentAlchemyUndercurrentActionKindMute:
+		return true
+	case AgentAlchemyUndercurrentActionKindTry:
+		return true
+	case AgentAlchemyUndercurrentActionKindUnmute:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAlchemyUndercurrentStatus.
+const (
+	AgentAlchemyUndercurrentStatusCollecting AgentAlchemyUndercurrentStatus = "collecting"
+	AgentAlchemyUndercurrentStatusDismissed  AgentAlchemyUndercurrentStatus = "dismissed"
+	AgentAlchemyUndercurrentStatusMuted      AgentAlchemyUndercurrentStatus = "muted"
+	AgentAlchemyUndercurrentStatusSurfaced   AgentAlchemyUndercurrentStatus = "surfaced"
+	AgentAlchemyUndercurrentStatusTrying     AgentAlchemyUndercurrentStatus = "trying"
+)
+
+// Valid indicates whether the value is a known member of the AgentAlchemyUndercurrentStatus enum.
+func (e AgentAlchemyUndercurrentStatus) Valid() bool {
+	switch e {
+	case AgentAlchemyUndercurrentStatusCollecting:
+		return true
+	case AgentAlchemyUndercurrentStatusDismissed:
+		return true
+	case AgentAlchemyUndercurrentStatusMuted:
+		return true
+	case AgentAlchemyUndercurrentStatusSurfaced:
+		return true
+	case AgentAlchemyUndercurrentStatusTrying:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentApiErrorCode.
 const (
 	AgentApiErrorCodeAgentConfigurationUpdating AgentApiErrorCode = "agent_configuration_updating"
@@ -1985,6 +2144,111 @@ func (e AgentSidebarSortMode) Valid() bool {
 	}
 }
 
+// Defines values for AgentStudioAgentState.
+const (
+	AgentStudioAgentStateDone         AgentStudioAgentState = "done"
+	AgentStudioAgentStateError        AgentStudioAgentState = "error"
+	AgentStudioAgentStateIdle         AgentStudioAgentState = "idle"
+	AgentStudioAgentStateLookAround   AgentStudioAgentState = "look_around"
+	AgentStudioAgentStateNeedsYou     AgentStudioAgentState = "needs_you"
+	AgentStudioAgentStateWaitingQuota AgentStudioAgentState = "waiting_quota"
+	AgentStudioAgentStateWorking      AgentStudioAgentState = "working"
+)
+
+// Valid indicates whether the value is a known member of the AgentStudioAgentState enum.
+func (e AgentStudioAgentState) Valid() bool {
+	switch e {
+	case AgentStudioAgentStateDone:
+		return true
+	case AgentStudioAgentStateError:
+		return true
+	case AgentStudioAgentStateIdle:
+		return true
+	case AgentStudioAgentStateLookAround:
+		return true
+	case AgentStudioAgentStateNeedsYou:
+		return true
+	case AgentStudioAgentStateWaitingQuota:
+		return true
+	case AgentStudioAgentStateWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentStudioHandoffEdgeKind.
+const (
+	AgentStudioHandoffEdgeKindProtocol      AgentStudioHandoffEdgeKind = "protocol"
+	AgentStudioHandoffEdgeKindRecentHandoff AgentStudioHandoffEdgeKind = "recent_handoff"
+)
+
+// Valid indicates whether the value is a known member of the AgentStudioHandoffEdgeKind enum.
+func (e AgentStudioHandoffEdgeKind) Valid() bool {
+	switch e {
+	case AgentStudioHandoffEdgeKindProtocol:
+		return true
+	case AgentStudioHandoffEdgeKindRecentHandoff:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentStudioLighting.
+const (
+	AgentStudioLightingDay            AgentStudioLighting = "day"
+	AgentStudioLightingNightQuotaWait AgentStudioLighting = "night_quota_wait"
+)
+
+// Valid indicates whether the value is a known member of the AgentStudioLighting enum.
+func (e AgentStudioLighting) Valid() bool {
+	switch e {
+	case AgentStudioLightingDay:
+		return true
+	case AgentStudioLightingNightQuotaWait:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentStudioTimelapseEventKind.
+const (
+	AgentStudioTimelapseEventKindCompacting   AgentStudioTimelapseEventKind = "compacting"
+	AgentStudioTimelapseEventKindDone         AgentStudioTimelapseEventKind = "done"
+	AgentStudioTimelapseEventKindError        AgentStudioTimelapseEventKind = "error"
+	AgentStudioTimelapseEventKindHandoff      AgentStudioTimelapseEventKind = "handoff"
+	AgentStudioTimelapseEventKindLookAround   AgentStudioTimelapseEventKind = "look_around"
+	AgentStudioTimelapseEventKindNeedsYou     AgentStudioTimelapseEventKind = "needs_you"
+	AgentStudioTimelapseEventKindWaitingQuota AgentStudioTimelapseEventKind = "waiting_quota"
+	AgentStudioTimelapseEventKindWorking      AgentStudioTimelapseEventKind = "working"
+)
+
+// Valid indicates whether the value is a known member of the AgentStudioTimelapseEventKind enum.
+func (e AgentStudioTimelapseEventKind) Valid() bool {
+	switch e {
+	case AgentStudioTimelapseEventKindCompacting:
+		return true
+	case AgentStudioTimelapseEventKindDone:
+		return true
+	case AgentStudioTimelapseEventKindError:
+		return true
+	case AgentStudioTimelapseEventKindHandoff:
+		return true
+	case AgentStudioTimelapseEventKindLookAround:
+		return true
+	case AgentStudioTimelapseEventKindNeedsYou:
+		return true
+	case AgentStudioTimelapseEventKindWaitingQuota:
+		return true
+	case AgentStudioTimelapseEventKindWorking:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentSystemStatusResponseBottleneck.
 const (
 	AgentSystemBottleneckHealthy             AgentSystemStatusResponseBottleneck = "healthy"
@@ -2225,6 +2489,51 @@ func (e AgentWebhookCheckResponseMode) Valid() bool {
 	case Deliveries:
 		return true
 	case Sample:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWidgetMetricTone.
+const (
+	AgentWidgetMetricToneDanger   AgentWidgetMetricTone = "danger"
+	AgentWidgetMetricToneNeutral  AgentWidgetMetricTone = "neutral"
+	AgentWidgetMetricTonePositive AgentWidgetMetricTone = "positive"
+	AgentWidgetMetricToneWarning  AgentWidgetMetricTone = "warning"
+)
+
+// Valid indicates whether the value is a known member of the AgentWidgetMetricTone enum.
+func (e AgentWidgetMetricTone) Valid() bool {
+	switch e {
+	case AgentWidgetMetricToneDanger:
+		return true
+	case AgentWidgetMetricToneNeutral:
+		return true
+	case AgentWidgetMetricTonePositive:
+		return true
+	case AgentWidgetMetricToneWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWidgetSizePreset.
+const (
+	AgentWidgetSizePresetCompact AgentWidgetSizePreset = "compact"
+	AgentWidgetSizePresetMedium  AgentWidgetSizePreset = "medium"
+	AgentWidgetSizePresetWide    AgentWidgetSizePreset = "wide"
+)
+
+// Valid indicates whether the value is a known member of the AgentWidgetSizePreset enum.
+func (e AgentWidgetSizePreset) Valid() bool {
+	switch e {
+	case AgentWidgetSizePresetCompact:
+		return true
+	case AgentWidgetSizePresetMedium:
+		return true
+	case AgentWidgetSizePresetWide:
 		return true
 	default:
 		return false
@@ -4941,6 +5250,182 @@ type AgentAgentProfile struct {
 	Prompt      string  `json:"prompt"`
 }
 
+// AgentAlchemyFlashbackActionKind defines model for AgentAlchemyFlashbackActionKind.
+type AgentAlchemyFlashbackActionKind string
+
+// AgentAlchemyFlashbackActionRequest defines model for AgentAlchemyFlashbackActionRequest.
+type AgentAlchemyFlashbackActionRequest struct {
+	Action        AgentAlchemyFlashbackActionKind `json:"action"`
+	FlashbackDate *string                         `json:"flashback_date,omitempty"`
+	NoteExcerpt   *string                         `json:"note_excerpt,omitempty"`
+	OperationId   *string                         `json:"operation_id,omitempty"`
+	SourceRef     string                          `json:"source_ref"`
+}
+
+// AgentAlchemyFlashbackActionResponse defines model for AgentAlchemyFlashbackActionResponse.
+type AgentAlchemyFlashbackActionResponse struct {
+	Action        AgentAlchemyFlashbackActionKind `json:"action"`
+	FlashbackDate string                          `json:"flashback_date"`
+	SavedToPocket bool                            `json:"saved_to_pocket"`
+	SourceRef     string                          `json:"source_ref"`
+}
+
+// AgentAlchemyFlashbackDistanceKind defines model for AgentAlchemyFlashbackDistanceKind.
+type AgentAlchemyFlashbackDistanceKind string
+
+// AgentAlchemyGenerateTicketRequest defines model for AgentAlchemyGenerateTicketRequest.
+type AgentAlchemyGenerateTicketRequest struct {
+	MonthKey    *string `json:"month_key,omitempty"`
+	OperationId *string `json:"operation_id,omitempty"`
+	Redact      *bool   `json:"redact,omitempty"`
+}
+
+// AgentAlchemyHighlight defines model for AgentAlchemyHighlight.
+type AgentAlchemyHighlight struct {
+	Id         string                 `json:"id"`
+	SourceDate string                 `json:"source_date"`
+	SourceKind AgentAlchemySourceKind `json:"source_kind"`
+	SourceRef  *string                `json:"source_ref,omitempty"`
+	Text       string                 `json:"text"`
+}
+
+// AgentAlchemyOverviewResponse defines model for AgentAlchemyOverviewResponse.
+type AgentAlchemyOverviewResponse struct {
+	MaxTickets    int                             `json:"max_tickets"`
+	Redacted      bool                            `json:"redacted"`
+	ReferenceDay  string                          `json:"reference_day"`
+	SamplePreview bool                            `json:"sample_preview"`
+	SlowFlashback *AgentAlchemySlowFlashback      `json:"slow_flashback,omitempty"`
+	Tickets       []AgentAlchemyTicket            `json:"tickets"`
+	Undercurrent  AgentAlchemyUndercurrentSummary `json:"undercurrent"`
+}
+
+// AgentAlchemySlowFlashback defines model for AgentAlchemySlowFlashback.
+type AgentAlchemySlowFlashback struct {
+	DaysAgo        int                               `json:"days_ago"`
+	DistanceKind   AgentAlchemyFlashbackDistanceKind `json:"distance_kind"`
+	Excerpt        string                            `json:"excerpt"`
+	Redacted       bool                              `json:"redacted"`
+	RedactionCount int                               `json:"redaction_count"`
+	SourceDate     string                            `json:"source_date"`
+	SourceKind     AgentAlchemySourceKind            `json:"source_kind"`
+	SourceRef      string                            `json:"source_ref"`
+	Title          *string                           `json:"title,omitempty"`
+}
+
+// AgentAlchemySourceKind defines model for AgentAlchemySourceKind.
+type AgentAlchemySourceKind string
+
+// AgentAlchemySourceRef defines model for AgentAlchemySourceRef.
+type AgentAlchemySourceRef struct {
+	SourceDate string                 `json:"source_date"`
+	SourceKind AgentAlchemySourceKind `json:"source_kind"`
+	SourceRef  string                 `json:"source_ref"`
+}
+
+// AgentAlchemyStampKind defines model for AgentAlchemyStampKind.
+type AgentAlchemyStampKind string
+
+// AgentAlchemyTicket defines model for AgentAlchemyTicket.
+type AgentAlchemyTicket struct {
+	FlippedNote string `json:"flipped_note"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt    Timestamp               `json:"generated_at"`
+	Highlights     []AgentAlchemyHighlight `json:"highlights"`
+	Id             string                  `json:"id"`
+	IsSample       bool                    `json:"is_sample"`
+	MonthKey       string                  `json:"month_key"`
+	OwnerActorId   string                  `json:"owner_actor_id"`
+	Redacted       bool                    `json:"redacted"`
+	RedactedTitle  string                  `json:"redacted_title"`
+	RedactionCount int                     `json:"redaction_count"`
+	SerialNo       string                  `json:"serial_no"`
+	SourceRefs     []AgentAlchemySourceRef `json:"source_refs"`
+	StampKind      AgentAlchemyStampKind   `json:"stamp_kind"`
+	StatsJson      AgentAlchemyTicketStats `json:"stats_json"`
+	Subtitle       string                  `json:"subtitle"`
+	TenantId       string                  `json:"tenant_id"`
+	Title          string                  `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentAlchemyTicketStats defines model for AgentAlchemyTicketStats.
+type AgentAlchemyTicketStats struct {
+	ActiveDays    int `json:"active_days"`
+	DailyReports  int `json:"daily_reports"`
+	Meetings      int `json:"meetings"`
+	PocketNotes   int `json:"pocket_notes"`
+	TasksResolved int `json:"tasks_resolved"`
+	TrackingDone  int `json:"tracking_done"`
+	WeeklyReports int `json:"weekly_reports"`
+}
+
+// AgentAlchemyUndercurrentActionKind defines model for AgentAlchemyUndercurrentActionKind.
+type AgentAlchemyUndercurrentActionKind string
+
+// AgentAlchemyUndercurrentActionRequest defines model for AgentAlchemyUndercurrentActionRequest.
+type AgentAlchemyUndercurrentActionRequest struct {
+	Action       AgentAlchemyUndercurrentActionKind `json:"action"`
+	ExperimentId string                             `json:"experiment_id"`
+	FeedbackNote *string                            `json:"feedback_note,omitempty"`
+	OperationId  *string                            `json:"operation_id,omitempty"`
+}
+
+// AgentAlchemyUndercurrentExperiment defines model for AgentAlchemyUndercurrentExperiment.
+type AgentAlchemyUndercurrentExperiment struct {
+	// EndsAt UTC timestamp in RFC 3339 format with an explicit offset.
+	EndsAt          *Timestamp                     `json:"ends_at,omitempty"`
+	EvidenceDays    int                            `json:"evidence_days"`
+	EvidenceSummary string                         `json:"evidence_summary"`
+	FeedbackNote    string                         `json:"feedback_note"`
+	Hypothesis      string                         `json:"hypothesis"`
+	Id              string                         `json:"id"`
+	PatternKey      string                         `json:"pattern_key"`
+	RequiredDays    int                            `json:"required_days"`
+	Signal          AgentAlchemyUndercurrentSignal `json:"signal"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt *Timestamp                     `json:"started_at,omitempty"`
+	Status    AgentAlchemyUndercurrentStatus `json:"status"`
+	Title     string                         `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentAlchemyUndercurrentSignal defines model for AgentAlchemyUndercurrentSignal.
+type AgentAlchemyUndercurrentSignal struct {
+	EvidenceDays int      `json:"evidence_days"`
+	Metric       string   `json:"metric"`
+	PeakLabel    *string  `json:"peak_label,omitempty"`
+	Ratio        *float32 `json:"ratio,omitempty"`
+	RequiredDays int      `json:"required_days"`
+}
+
+// AgentAlchemyUndercurrentStatus defines model for AgentAlchemyUndercurrentStatus.
+type AgentAlchemyUndercurrentStatus string
+
+// AgentAlchemyUndercurrentSummary defines model for AgentAlchemyUndercurrentSummary.
+type AgentAlchemyUndercurrentSummary struct {
+	EvidenceDays      int                                 `json:"evidence_days"`
+	Experiment        *AgentAlchemyUndercurrentExperiment `json:"experiment,omitempty"`
+	MutedExperimentId *string                             `json:"muted_experiment_id,omitempty"`
+	RequiredDays      int                                 `json:"required_days"`
+	Status            AgentAlchemyUndercurrentStatus      `json:"status"`
+}
+
+// AgentAlchemyUpdateTicketRequest defines model for AgentAlchemyUpdateTicketRequest.
+type AgentAlchemyUpdateTicketRequest struct {
+	FlippedNote *string                `json:"flipped_note,omitempty"`
+	OperationId *string                `json:"operation_id,omitempty"`
+	Redact      *bool                  `json:"redact,omitempty"`
+	StampKind   *AgentAlchemyStampKind `json:"stamp_kind,omitempty"`
+	TicketId    string                 `json:"ticket_id"`
+}
+
 // AgentApiError Safe error detail returned by the TeamHub Agent API.
 type AgentApiError struct {
 	// Code Stable machine-readable failure classification.
@@ -7338,6 +7823,26 @@ type AgentPersonalWikiStatus struct {
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
 }
 
+// AgentPinnedWidget defines model for AgentPinnedWidget.
+type AgentPinnedWidget struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt       Timestamp             `json:"created_at"`
+	DesktopPinned   bool                  `json:"desktop_pinned"`
+	HtmlBytes       int                   `json:"html_bytes"`
+	HtmlFragment    *string               `json:"html_fragment,omitempty"`
+	Id              string                `json:"id"`
+	OwnerActorId    string                `json:"owner_actor_id"`
+	SizePreset      AgentWidgetSizePreset `json:"size_preset"`
+	SourceMessageId string                `json:"source_message_id"`
+	SourceRoomId    string                `json:"source_room_id"`
+	SummaryJson     AgentWidgetSummary    `json:"summary_json"`
+	TenantId        string                `json:"tenant_id"`
+	Title           string                `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
 // AgentPostRoomJuryVerdictRequest defines model for AgentPostRoomJuryVerdictRequest.
 type AgentPostRoomJuryVerdictRequest struct {
 	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
@@ -8292,6 +8797,106 @@ type AgentStopWatchPrRoutineResponse struct {
 	Stopped   bool `json:"stopped"`
 }
 
+// AgentStudioAgentEntry defines model for AgentStudioAgentEntry.
+type AgentStudioAgentEntry struct {
+	ActivityLabel       *string  `json:"activity_label,omitempty"`
+	ActorId             string   `json:"actor_id"`
+	AvatarKey           string   `json:"avatar_key"`
+	Compacting          bool     `json:"compacting"`
+	ContextOccupancyPct *float32 `json:"context_occupancy_pct,omitempty"`
+	ContextWindow       *int64   `json:"context_window,omitempty"`
+	DecisionId          *string  `json:"decision_id,omitempty"`
+	DisplayName         string   `json:"display_name"`
+	ErrorStreak         int      `json:"error_streak"`
+
+	// QuotaResetAt UTC timestamp in RFC 3339 format with an explicit offset.
+	QuotaResetAt *Timestamp            `json:"quota_reset_at,omitempty"`
+	Role         *string               `json:"role,omitempty"`
+	RoomId       *string               `json:"room_id,omitempty"`
+	State        AgentStudioAgentState `json:"state"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt  *Timestamp `json:"updated_at,omitempty"`
+	WorkItemId *string    `json:"work_item_id,omitempty"`
+}
+
+// AgentStudioAgentState defines model for AgentStudioAgentState.
+type AgentStudioAgentState string
+
+// AgentStudioHandoffEdge defines model for AgentStudioHandoffEdge.
+type AgentStudioHandoffEdge struct {
+	FromActorId string                     `json:"from_actor_id"`
+	Kind        AgentStudioHandoffEdgeKind `json:"kind"`
+	Label       *string                    `json:"label,omitempty"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt *Timestamp `json:"occurred_at,omitempty"`
+	RoomId     string     `json:"room_id"`
+	ToActorId  string     `json:"to_actor_id"`
+}
+
+// AgentStudioHandoffEdgeKind defines model for AgentStudioHandoffEdgeKind.
+type AgentStudioHandoffEdgeKind string
+
+// AgentStudioLighting defines model for AgentStudioLighting.
+type AgentStudioLighting string
+
+// AgentStudioSnapshotResponse defines model for AgentStudioSnapshotResponse.
+type AgentStudioSnapshotResponse struct {
+	Agents []AgentStudioAgentEntry `json:"agents"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt  Timestamp                `json:"generated_at"`
+	HandoffEdges []AgentStudioHandoffEdge `json:"handoff_edges"`
+
+	// QuotaResetAt UTC timestamp in RFC 3339 format with an explicit offset.
+	QuotaResetAt   *Timestamp          `json:"quota_reset_at,omitempty"`
+	Redacted       bool                `json:"redacted"`
+	StudioLighting AgentStudioLighting `json:"studio_lighting"`
+}
+
+// AgentStudioTimelapseEvent defines model for AgentStudioTimelapseEvent.
+type AgentStudioTimelapseEvent struct {
+	ActorId     string                        `json:"actor_id"`
+	AvatarKey   string                        `json:"avatar_key"`
+	DisplayName string                        `json:"display_name"`
+	EventKind   AgentStudioTimelapseEventKind `json:"event_kind"`
+	Id          string                        `json:"id"`
+	Label       string                        `json:"label"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt    Timestamp `json:"occurred_at"`
+	RedactedLabel string    `json:"redacted_label"`
+	TargetActorId *string   `json:"target_actor_id,omitempty"`
+}
+
+// AgentStudioTimelapseEventKind defines model for AgentStudioTimelapseEventKind.
+type AgentStudioTimelapseEventKind string
+
+// AgentStudioTimelapseResponse defines model for AgentStudioTimelapseResponse.
+type AgentStudioTimelapseResponse struct {
+	Events   []AgentStudioTimelapseEvent `json:"events"`
+	Redacted bool                        `json:"redacted"`
+	Summary  AgentStudioTimelapseSummary `json:"summary"`
+
+	// WindowEnd UTC timestamp in RFC 3339 format with an explicit offset.
+	WindowEnd Timestamp `json:"window_end"`
+
+	// WindowStart UTC timestamp in RFC 3339 format with an explicit offset.
+	WindowStart Timestamp `json:"window_start"`
+}
+
+// AgentStudioTimelapseSummary defines model for AgentStudioTimelapseSummary.
+type AgentStudioTimelapseSummary struct {
+	ActiveDurationSec  int      `json:"active_duration_sec"`
+	CompletedWorkItems int      `json:"completed_work_items"`
+	LocalSavingsUsd    *float32 `json:"local_savings_usd,omitempty"`
+	LookAroundSweeps   int      `json:"look_around_sweeps"`
+	MergedPrs          int      `json:"merged_prs"`
+	QuotaWaits         int      `json:"quota_waits"`
+	TokensProcessed    *int64   `json:"tokens_processed,omitempty"`
+}
+
 // AgentSystemStatusResponse Single-shot 10-field hardware and inference snapshot (<250 tokens).
 type AgentSystemStatusResponse struct {
 	ActiveModelsCount int                                     `json:"active_models_count"`
@@ -8783,6 +9388,73 @@ type AgentWebhookUpdateRequest struct {
 
 	// WebhookId Stable inbound webhook endpoint identifier.
 	WebhookId WebhookId `json:"webhook_id"`
+}
+
+// AgentWidgetBriefingConfig defines model for AgentWidgetBriefingConfig.
+type AgentWidgetBriefingConfig struct {
+	Days    int      `json:"days"`
+	RoomIds []string `json:"room_ids"`
+	Seconds int      `json:"seconds"`
+}
+
+// AgentWidgetCreateRequest defines model for AgentWidgetCreateRequest.
+type AgentWidgetCreateRequest struct {
+	DesktopPinned   *bool                  `json:"desktop_pinned,omitempty"`
+	HtmlFragment    string                 `json:"html_fragment"`
+	OperationId     *string                `json:"operation_id,omitempty"`
+	Rationale       *string                `json:"rationale,omitempty"`
+	SizePreset      *AgentWidgetSizePreset `json:"size_preset,omitempty"`
+	SourceMessageId string                 `json:"source_message_id"`
+	SourceRoomId    string                 `json:"source_room_id"`
+	SummaryJson     *AgentWidgetSummary    `json:"summary_json,omitempty"`
+	Title           string                 `json:"title"`
+}
+
+// AgentWidgetDeleteRequest defines model for AgentWidgetDeleteRequest.
+type AgentWidgetDeleteRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Rationale   *string `json:"rationale,omitempty"`
+	WidgetId    string  `json:"widget_id"`
+}
+
+// AgentWidgetListResponse defines model for AgentWidgetListResponse.
+type AgentWidgetListResponse struct {
+	DesktopPinnedCount int                 `json:"desktop_pinned_count"`
+	Items              []AgentPinnedWidget `json:"items"`
+	MaxDesktopPinned   int                 `json:"max_desktop_pinned"`
+	MaxWidgets         int                 `json:"max_widgets"`
+}
+
+// AgentWidgetMetricTone defines model for AgentWidgetMetricTone.
+type AgentWidgetMetricTone string
+
+// AgentWidgetSizePreset defines model for AgentWidgetSizePreset.
+type AgentWidgetSizePreset string
+
+// AgentWidgetSummary defines model for AgentWidgetSummary.
+type AgentWidgetSummary struct {
+	Briefing     *AgentWidgetBriefingConfig  `json:"briefing,omitempty"`
+	Headline     *string                     `json:"headline,omitempty"`
+	Metrics      *[]AgentWidgetSummaryMetric `json:"metrics,omitempty"`
+	UpdatedLabel *string                     `json:"updated_label,omitempty"`
+}
+
+// AgentWidgetSummaryMetric defines model for AgentWidgetSummaryMetric.
+type AgentWidgetSummaryMetric struct {
+	Label string                 `json:"label"`
+	Tone  *AgentWidgetMetricTone `json:"tone,omitempty"`
+	Value string                 `json:"value"`
+}
+
+// AgentWidgetUpdateRequest defines model for AgentWidgetUpdateRequest.
+type AgentWidgetUpdateRequest struct {
+	DesktopPinned *bool                  `json:"desktop_pinned,omitempty"`
+	OperationId   *string                `json:"operation_id,omitempty"`
+	Rationale     *string                `json:"rationale,omitempty"`
+	SizePreset    *AgentWidgetSizePreset `json:"size_preset,omitempty"`
+	SummaryJson   *AgentWidgetSummary    `json:"summary_json,omitempty"`
+	Title         *string                `json:"title,omitempty"`
+	WidgetId      string                 `json:"widget_id"`
 }
 
 // AgentWikiAnnotation defines model for AgentWikiAnnotation.
@@ -11279,6 +11951,13 @@ type ImportAgentCliPackage422JSONResponseBody struct {
 	union json.RawMessage
 }
 
+// GetAgentAlchemyStatusParams defines parameters for GetAgentAlchemyStatus.
+type GetAgentAlchemyStatusParams struct {
+	Redact *bool   `form:"redact,omitempty" json:"redact,omitempty"`
+	Months *int    `form:"months,omitempty" json:"months,omitempty"`
+	Day    *string `form:"day,omitempty" json:"day,omitempty"`
+}
+
 // ResolveConnectorAccountJSONBody defines parameters for ResolveConnectorAccount.
 type ResolveConnectorAccountJSONBody struct {
 	Account *string `json:"account,omitempty"`
@@ -11466,6 +12145,23 @@ type GetAgentMagpieStatusParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
+// GetAgentStudioSnapshotParams defines parameters for GetAgentStudioSnapshot.
+type GetAgentStudioSnapshotParams struct {
+	Redact *bool `form:"redact,omitempty" json:"redact,omitempty"`
+}
+
+// GetAgentStudioTimelapseParams defines parameters for GetAgentStudioTimelapse.
+type GetAgentStudioTimelapseParams struct {
+	From   *time.Time `form:"from,omitempty" json:"from,omitempty"`
+	To     *time.Time `form:"to,omitempty" json:"to,omitempty"`
+	Redact *bool      `form:"redact,omitempty" json:"redact,omitempty"`
+}
+
+// ListAgentPinnedWidgetsParams defines parameters for ListAgentPinnedWidgets.
+type ListAgentPinnedWidgetsParams struct {
+	IncludeHtml *bool `form:"include_html,omitempty" json:"include_html,omitempty"`
+}
+
 // ListAgentWikiAnnotationsParams defines parameters for ListAgentWikiAnnotations.
 type ListAgentWikiAnnotationsParams struct {
 	PageKey *string `form:"page_key,omitempty" json:"page_key,omitempty"`
@@ -11520,6 +12216,18 @@ type ListAgentTemplatesJSONRequestBody = AgentTemplateListRequest
 
 // UpdateAgentJSONRequestBody defines body for UpdateAgent for application/json ContentType.
 type UpdateAgentJSONRequestBody = AgentUpdateAgentRequest
+
+// ActAgentAlchemyFlashbackJSONRequestBody defines body for ActAgentAlchemyFlashback for application/json ContentType.
+type ActAgentAlchemyFlashbackJSONRequestBody = AgentAlchemyFlashbackActionRequest
+
+// GenerateAgentAlchemyTicketJSONRequestBody defines body for GenerateAgentAlchemyTicket for application/json ContentType.
+type GenerateAgentAlchemyTicketJSONRequestBody = AgentAlchemyGenerateTicketRequest
+
+// UpdateAgentAlchemyTicketJSONRequestBody defines body for UpdateAgentAlchemyTicket for application/json ContentType.
+type UpdateAgentAlchemyTicketJSONRequestBody = AgentAlchemyUpdateTicketRequest
+
+// ActAgentAlchemyUndercurrentJSONRequestBody defines body for ActAgentAlchemyUndercurrent for application/json ContentType.
+type ActAgentAlchemyUndercurrentJSONRequestBody = AgentAlchemyUndercurrentActionRequest
 
 // ResolveConnectorAccountJSONRequestBody defines body for ResolveConnectorAccount for application/json ContentType.
 type ResolveConnectorAccountJSONRequestBody ResolveConnectorAccountJSONBody
@@ -11913,6 +12621,15 @@ type RotateAgentWebhookSecretJSONRequestBody = AgentWebhookIdRequest
 
 // UpdateAgentWebhookJSONRequestBody defines body for UpdateAgentWebhook for application/json ContentType.
 type UpdateAgentWebhookJSONRequestBody = AgentWebhookUpdateRequest
+
+// CreateAgentPinnedWidgetJSONRequestBody defines body for CreateAgentPinnedWidget for application/json ContentType.
+type CreateAgentPinnedWidgetJSONRequestBody = AgentWidgetCreateRequest
+
+// DeleteAgentPinnedWidgetJSONRequestBody defines body for DeleteAgentPinnedWidget for application/json ContentType.
+type DeleteAgentPinnedWidgetJSONRequestBody = AgentWidgetDeleteRequest
+
+// UpdateAgentPinnedWidgetJSONRequestBody defines body for UpdateAgentPinnedWidget for application/json ContentType.
+type UpdateAgentPinnedWidgetJSONRequestBody = AgentWidgetUpdateRequest
 
 // CreateAgentWikiAnnotationJSONRequestBody defines body for CreateAgentWikiAnnotation for application/json ContentType.
 type CreateAgentWikiAnnotationJSONRequestBody = AgentWikiAnnotationCreateRequest

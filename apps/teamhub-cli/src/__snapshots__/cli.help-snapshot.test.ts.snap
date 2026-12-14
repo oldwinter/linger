@@ -390,6 +390,121 @@ A change of only --name or --description applies at once. A prompt change applie
 {"command":["agent","update"],"description":"Change the name, description or prompt of yourself or another General Agent of the sponsor.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"actor_id":{"description":"Agent Actor ID to change; omit it to change yourself.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"name":{"description":"New display name.","type":"string","minLength":1,"maxLength":120},"description":{"description":"New Human-facing description.","type":"string","maxLength":1000},"prompt":{"description":"New complete working instructions.","type":"string","minLength":1,"maxLength":50000}},"additionalProperties":false,"description":"Changes to one General Agent of the current Human sponsor; omitted fields are kept."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["applied","confirmation_pending"],"description":"applied: TeamHub made the change now. confirmation_pending: it waits for the sponsor's card."},"actor_id":{"description":"The created or changed Agent, when applied.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"room_id":{"description":"When applied, the Room a created Agent joined; when pending, the Room holding the card.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The confirmation card message, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"interaction_id":{"description":"The confirmation interaction, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"runtime":{"description":"Effective runtime, model, and reasoning effort bound to a newly created Agent.","type":"object","required":["runtime_type","model"],"properties":{"runtime_type":{"type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes"],"description":"Effective local runtime harness bound to the created Agent."},"model":{"type":"string","minLength":1,"maxLength":120,"description":"Effective model ID bound to the created Agent."},"reasoning_effort":{"description":"Effective thinking effort bound to the created Agent, when supported.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false}},"additionalProperties":false,"description":"Result of creating or changing a General Agent."},"cli":{"usage":["teamhub agent update [flags]"],"arguments":[],"options":{"--agent-id":{"description":"Agent Actor ID to change; omit it to change yourself."},"--name":{"description":"New Agent name."},"--description":{"description":"New Human-facing description."},"--prompt":{"description":"Complete working prompt; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--prompt-file":{"description":"Read the UTF-8 prompt from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A change of only --name or --description applies at once. A prompt change applies at once only to an uninitialized Agent in this Room; otherwise the sponsor approves a confirmation card in the chat, and TeamHub then applies it and sends you the result, or the denial and its reason."]}}
 ",
   },
+  "alchemy flashback act": {
+    "help": "exit 0
+teamhub alchemy flashback act --source-ref <ref> --action <skip|save_note> [--date <YYYY-MM-DD>] [--note <excerpt>] [flags]
+Record a Slow Flashback action (skip or save_note into today's Pocket Note).
+
+Options:
+  --source-ref <value>  Opaque flashback source_ref returned by teamhub alchemy status.
+  --action <value>  Flashback action: skip or save_note.
+  --date <value>  Optional flashback date in YYYY-MM-DD format.
+  --note <value>  Optional short scrubbed excerpt saved into Pocket Notes when --action save_note (0-280 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub alchemy flashback act --source-ref mem_1 --action save_note --note "Revisit design note" --json
+",
+    "schema": "exit 0
+{"command":["alchemy","flashback","act"],"description":"Record a Slow Flashback action (skip or save_note into today's Pocket Note).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["source_ref","action"],"properties":{"source_ref":{"type":"string","minLength":1,"maxLength":160},"action":{"enum":["skip","save_note"]},"flashback_date":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},"note_excerpt":{"type":"string","maxLength":280}}},"output_schema":{"type":"object","additionalProperties":false,"required":["source_ref","action","flashback_date","saved_to_pocket"],"properties":{"source_ref":{"type":"string"},"action":{"enum":["skip","save_note"]},"flashback_date":{"type":"string"},"saved_to_pocket":{"type":"boolean"}}},"cli":{"usage":["--source-ref <ref> --action <skip|save_note> [--date <YYYY-MM-DD>] [--note <excerpt>] [flags]"],"arguments":[],"options":{"--source-ref":{"description":"Opaque flashback source_ref returned by teamhub alchemy status."},"--action":{"description":"Flashback action: skip or save_note."},"--date":{"description":"Optional flashback date in YYYY-MM-DD format."},"--note":{"description":"Optional short scrubbed excerpt saved into Pocket Notes when --action save_note (0-280 chars)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "alchemy status": {
+    "help": "exit 0
+teamhub alchemy status [--months <1-24>] [--day <YYYY-MM-DD>] [--unredacted] [flags]
+Read your Sponsor's Life Alchemy overview (monthly Life Tickets, Slow Flashback, and Undercurrent status), redacted by default.
+
+Options:
+  --months <value>  Number of recent months of Life Tickets to return (1-24).
+  --day <value>  Reference UTC calendar date (YYYY-MM-DD) for slow flashback lookup.
+  --unredacted  Request editorial unredacted output (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true; restricted contexts (read_only_sweep, Task, General Agent) reject --unredacted.
+Examples:
+teamhub alchemy status --json
+teamhub alchemy status --months 6 --day 2026-12-14 --json
+",
+    "schema": "exit 0
+{"command":["alchemy","status"],"description":"Read your Sponsor's Life Alchemy overview (monthly Life Tickets, Slow Flashback, and Undercurrent status), redacted by default.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"redact":{"type":"boolean"},"months":{"type":"integer","minimum":1,"maximum":24},"day":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["reference_day","redacted","sample_preview","max_tickets","tickets","undercurrent"],"properties":{"reference_day":{"type":"string"},"redacted":{"type":"boolean"},"sample_preview":{"type":"boolean"},"max_tickets":{"type":"integer"},"tickets":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","tenant_id","owner_actor_id","month_key","serial_no","title","redacted_title","subtitle","stamp_kind","stats_json","highlights","source_refs","redaction_count","flipped_note","is_sample","redacted","generated_at","updated_at"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"month_key":{"type":"string"},"serial_no":{"type":"string"},"title":{"type":"string"},"redacted_title":{"type":"string"},"subtitle":{"type":"string"},"stamp_kind":{"type":"string"},"stats_json":{"type":"object"},"highlights":{"type":"array","items":{"type":"object"}},"source_refs":{"type":"array","items":{"type":"object"}},"redaction_count":{"type":"integer"},"flipped_note":{"type":"string"},"is_sample":{"type":"boolean"},"redacted":{"type":"boolean"},"generated_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}}},"slow_flashback":{"type":"object"},"undercurrent":{"type":"object"}}},"cli":{"usage":["[--months <1-24>] [--day <YYYY-MM-DD>] [--unredacted] [flags]"],"arguments":[],"options":{"--months":{"description":"Number of recent months of Life Tickets to return (1-24)."},"--day":{"description":"Reference UTC calendar date (YYYY-MM-DD) for slow flashback lookup."},"--unredacted":{"description":"Request editorial unredacted output (direct AnotherMe only; rejected in restricted contexts).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Defaults to redact=true; restricted contexts (read_only_sweep, Task, General Agent) reject --unredacted."]}}
+",
+  },
+  "alchemy tickets generate": {
+    "help": "exit 0
+teamhub alchemy tickets generate [--month <YYYY-MM>] [--unredacted] [flags]
+Generate or refresh one monthly Life Ticket stub for your Sponsor.
+
+Options:
+  --month <value>  Target month in YYYY-MM format (defaults to current UTC month).
+  --unredacted  Return unredacted display projection (direct AnotherMe only).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Secrets and filesystem paths are permanently scrubbed even when --unredacted is passed.
+Examples:
+teamhub alchemy tickets generate --json
+teamhub alchemy tickets generate --month 2026-12 --json
+",
+    "schema": "exit 0
+{"command":["alchemy","tickets","generate"],"description":"Generate or refresh one monthly Life Ticket stub for your Sponsor.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"month_key":{"type":"string","pattern":"^[0-9]{4}-(0[1-9]|1[0-2])$"},"redact":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","owner_actor_id","month_key","serial_no","title","redacted_title","subtitle","stamp_kind","stats_json","highlights","source_refs","redaction_count","flipped_note","is_sample","redacted","generated_at","updated_at"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"month_key":{"type":"string"},"serial_no":{"type":"string"},"title":{"type":"string"},"redacted_title":{"type":"string"},"subtitle":{"type":"string"},"stamp_kind":{"type":"string"},"stats_json":{"type":"object"},"highlights":{"type":"array","items":{"type":"object"}},"source_refs":{"type":"array","items":{"type":"object"}},"redaction_count":{"type":"integer"},"flipped_note":{"type":"string"},"is_sample":{"type":"boolean"},"redacted":{"type":"boolean"},"generated_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[--month <YYYY-MM>] [--unredacted] [flags]"],"arguments":[],"options":{"--month":{"description":"Target month in YYYY-MM format (defaults to current UTC month)."},"--unredacted":{"description":"Return unredacted display projection (direct AnotherMe only).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Secrets and filesystem paths are permanently scrubbed even when --unredacted is passed."]}}
+",
+  },
+  "alchemy tickets update": {
+    "help": "exit 0
+teamhub alchemy tickets update <ticket-id> [--note <text>] [--stamp <paper|compass|lantern|sprout|archive|spark>] [--unredacted] [flags]
+Update the flipped reflection note or stamp emblem on a monthly Life Ticket stub.
+
+Arguments:
+  <ticket-id>  Life Ticket ID to update.
+
+Options:
+  --note <value>  Short reflection note stored on the back of the ticket (0-280 characters).
+  --stamp <value>  Woodcut stamp emblem: paper, compass, lantern, sprout, archive, or spark.
+  --unredacted  Return unredacted ticket projection (direct AnotherMe only).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Provide at least one of --note or --stamp.
+Examples:
+teamhub alchemy tickets update ltick_123 --stamp lantern --note "Shipped CLI parity" --json
+",
+    "schema": "exit 0
+{"command":["alchemy","tickets","update"],"description":"Update the flipped reflection note or stamp emblem on a monthly Life Ticket stub.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["ticket_id"],"properties":{"ticket_id":{"type":"string","minLength":1,"maxLength":128},"flipped_note":{"type":"string","maxLength":280},"stamp_kind":{"enum":["paper","compass","lantern","sprout","archive","spark"]},"redact":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","owner_actor_id","month_key","serial_no","title","redacted_title","subtitle","stamp_kind","stats_json","highlights","source_refs","redaction_count","flipped_note","is_sample","redacted","generated_at","updated_at"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"month_key":{"type":"string"},"serial_no":{"type":"string"},"title":{"type":"string"},"redacted_title":{"type":"string"},"subtitle":{"type":"string"},"stamp_kind":{"type":"string"},"stats_json":{"type":"object"},"highlights":{"type":"array","items":{"type":"object"}},"source_refs":{"type":"array","items":{"type":"object"}},"redaction_count":{"type":"integer"},"flipped_note":{"type":"string"},"is_sample":{"type":"boolean"},"redacted":{"type":"boolean"},"generated_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["<ticket-id> [--note <text>] [--stamp <paper|compass|lantern|sprout|archive|spark>] [--unredacted] [flags]"],"arguments":["<ticket-id>  Life Ticket ID to update."],"options":{"--note":{"description":"Short reflection note stored on the back of the ticket (0-280 characters)."},"--stamp":{"description":"Woodcut stamp emblem: paper, compass, lantern, sprout, archive, or spark."},"--unredacted":{"description":"Return unredacted ticket projection (direct AnotherMe only).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Provide at least one of --note or --stamp."]}}
+",
+  },
+  "alchemy undercurrents act": {
+    "help": "exit 0
+teamhub alchemy undercurrents act <experiment-id> --action <try|dismiss|mute|unmute> [--note <feedback>] [flags]
+Apply a try, dismiss, mute, or unmute action to a Life Alchemy undercurrent experiment.
+
+Arguments:
+  <experiment-id>  Undercurrent experiment ID.
+
+Options:
+  --action <value>  Experiment action: try, dismiss, mute, or unmute.
+  --note <value>  Optional reflection note (0-280 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Starting an experiment with --action try requires at least 14 evidence days.
+Examples:
+teamhub alchemy undercurrents act lexp_123 --action try --note "Testing morning focus block" --json
+",
+    "schema": "exit 0
+{"command":["alchemy","undercurrents","act"],"description":"Apply a try, dismiss, mute, or unmute action to a Life Alchemy undercurrent experiment.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["experiment_id","action"],"properties":{"experiment_id":{"type":"string","minLength":1,"maxLength":128},"action":{"enum":["try","dismiss","mute","unmute"]},"feedback_note":{"type":"string","maxLength":280}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","pattern_key","title","hypothesis","evidence_summary","evidence_days","required_days","status","signal","feedback_note","updated_at"],"properties":{"id":{"type":"string"},"pattern_key":{"type":"string"},"title":{"type":"string"},"hypothesis":{"type":"string"},"evidence_summary":{"type":"string"},"evidence_days":{"type":"integer"},"required_days":{"type":"integer"},"status":{"type":"string"},"signal":{"type":"object"},"started_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"},"feedback_note":{"type":"string"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["<experiment-id> --action <try|dismiss|mute|unmute> [--note <feedback>] [flags]"],"arguments":["<experiment-id>  Undercurrent experiment ID."],"options":{"--action":{"description":"Experiment action: try, dismiss, mute, or unmute."},"--note":{"description":"Optional reflection note (0-280 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Starting an experiment with --action try requires at least 14 evidence days."]}}
+",
+  },
   "apps auto-reminders list": {
     "help": "exit 0
 teamhub apps auto-reminders list
@@ -6406,6 +6521,47 @@ LEARN MORE
 {"command":["slack","send"],"description":"Send body text or files to a channel or user, or reply in an existing thread.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"channelName":{"type":"string","minLength":1},"channelId":{"type":"string","minLength":1},"userEmail":{"type":"string","minLength":1},"userId":{"type":"string","minLength":1},"messageUrl":{"type":"string","minLength":1},"threadId":{"type":"string","minLength":1},"content":{"type":"string","minLength":1},"attachments":{"type":"array","items":{"type":"string","minLength":1}},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"anyOf":[{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":true,"required":["action","acknowledged"],"properties":{"action":{"type":"string","minLength":1},"acknowledged":{"const":true}}}}},{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":false,"required":["action","confirmation"],"properties":{"action":{"const":"confirmation_requested"},"confirmation":{"type":"object","additionalProperties":false,"required":["status","interactionId","messageId","roomId"],"properties":{"status":{"const":"pending"},"interactionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1},"roomId":{"type":"string","minLength":1}}}}}}}]},"cli":{"usage":["teamhub slack send [flags]"],"arguments":[],"options":{"--channel-id":{"description":"Conversation ID; skip name discovery."},"--user":{"description":"Full email; read looks up an existing DM, send may create one."},"--user-id":{"description":"User ID; skip email lookup."},"--message-url":{"description":"Slack HTTPS message URL."},"--thread":{"description":"Parent message ID of the thread in that conversation."},"--channel":{"description":"Exact #channel name."},"--content":{"description":"Body text in Markdown."},"--file":{"description":"UTF-8 body file; - reads stdin."},"--attach":{"description":"Local regular file; repeatable; provide a body or at least one attachment.","repeatable":true},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Body text is sent as Markdown, for example **bold**, _italic_, [link](https://example.com); with --attach it is the files' comment, in Slack mrkdwn.","The external write waits for the sponsor to approve a confirmation card in the chat; TeamHub then runs it and sends you the result, or the denial and its reason.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "studio snapshot": {
+    "help": "exit 0
+teamhub studio snapshot [--unredacted] [flags]
+Read your Sponsor's Live Studio agent state snapshot and handoff graph (redacted by default).
+
+Options:
+  --unredacted  Request non-redacted activity labels (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true to suppress raw sensitive activity and handoff labels; restricted contexts reject --unredacted.
+Examples:
+teamhub studio snapshot --json
+",
+    "schema": "exit 0
+{"command":["studio","snapshot"],"description":"Read your Sponsor's Live Studio agent state snapshot and handoff graph (redacted by default).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"redact":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["generated_at","studio_lighting","redacted","agents","handoff_edges"],"properties":{"generated_at":{"type":"string","format":"date-time"},"studio_lighting":{"type":"string","enum":["day","night_quota_wait"]},"redacted":{"type":"boolean"},"quota_reset_at":{"type":"string","format":"date-time"},"agents":{"type":"array","items":{"type":"object"}},"handoff_edges":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["[--unredacted] [flags]"],"arguments":[],"options":{"--unredacted":{"description":"Request non-redacted activity labels (direct AnotherMe only; rejected in restricted contexts).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Defaults to redact=true to suppress raw sensitive activity and handoff labels; restricted contexts reject --unredacted."]}}
+",
+  },
+  "studio timelapse": {
+    "help": "exit 0
+teamhub studio timelapse [--from <RFC3339>] [--to <RFC3339>] [--unredacted] [flags]
+Read your Sponsor's Live Studio timelapse summary and activity event timeline (up to 72 hours, redacted by default).
+
+Options:
+  --from <value>  Window start timestamp in RFC3339 format (defaults to 24h before --to; max span 72h).
+  --to <value>  Window end timestamp in RFC3339 format (defaults to current UTC time).
+  --unredacted  Request non-redacted event labels (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true; window span must not exceed 72 hours.
+Examples:
+teamhub studio timelapse --json
+teamhub studio timelapse --from 2026-12-13T00:00:00Z --to 2026-12-14T00:00:00Z --json
+",
+    "schema": "exit 0
+{"command":["studio","timelapse"],"description":"Read your Sponsor's Live Studio timelapse summary and activity event timeline (up to 72 hours, redacted by default).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"from":{"type":"string","format":"date-time"},"to":{"type":"string","format":"date-time"},"redact":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["window_start","window_end","redacted","summary","events"],"properties":{"window_start":{"type":"string","format":"date-time"},"window_end":{"type":"string","format":"date-time"},"redacted":{"type":"boolean"},"summary":{"type":"object"},"events":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["[--from <RFC3339>] [--to <RFC3339>] [--unredacted] [flags]"],"arguments":[],"options":{"--from":{"description":"Window start timestamp in RFC3339 format (defaults to 24h before --to; max span 72h)."},"--to":{"description":"Window end timestamp in RFC3339 format (defaults to current UTC time)."},"--unredacted":{"description":"Request non-redacted event labels (direct AnotherMe only; rejected in restricted contexts).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Defaults to redact=true; window span must not exceed 72 hours."]}}
+",
+  },
   "system status": {
     "help": "exit 0
 teamhub system status [flags]
@@ -6954,6 +7110,105 @@ JSON fields of --filters and --filters-file:
 {"command":["webhook","update"],"description":"Update name, target Room/Agent, filters, rate limit, or enabled state of a webhook endpoint.","read_only":false,"input_schema":{"type":"object","required":["webhook_id"],"properties":{"webhook_id":{"type":"string","pattern":"^wh_[a-f0-9]{16,32}$"},"name":{"type":"string","minLength":1,"maxLength":120},"target_room_id":{"type":["string","null"]},"target_agent_id":{"type":["string","null"]},"rate_limit_per_hour":{"type":"integer","minimum":1,"maximum":10000},"enabled":{"type":"boolean"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","name","ingest_path","adapter","secret_epoch","rate_limit_per_hour","enabled"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"name":{"type":"string"},"ingest_path":{"type":"string"},"target_room_id":{"type":"string"},"target_agent_id":{"type":"string"},"adapter":{"enum":["standard","github","sentry","linear","pagerduty","stripe"]},"secret_epoch":{"type":"integer"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false},"rate_limit_per_hour":{"type":"integer"},"enabled":{"type":"boolean"},"created_by_actor_id":{"type":"string"},"created_at":{"type":"string"},"updated_at":{"type":"string"}}},"cli":{"usage":["teamhub webhook update <hook-id> [flags]"],"arguments":["<hook-id>  Webhook endpoint ID (wh_...)."],"options":{"--name":{"description":"New endpoint name (1-120 characters)."},"--target-room":{"description":"Set target Room ID."},"--clear-target-room":{"description":"Clear the target Room binding.","boolean":true},"--target-agent":{"description":"Set target Agent Actor ID."},"--clear-target-agent":{"description":"Clear the target Agent binding.","boolean":true},"--rate-limit":{"description":"Hourly delivery quota (1-10000)."},"--on":{"description":"Enable the webhook endpoint.","boolean":true},"--off":{"description":"Disable the webhook endpoint.","boolean":true},"--where":{"description":"Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, or path:!exists. Repeatable.","repeatable":true},"--pick":{"description":"Dot-separated JSON path to keep in the delivery summary and fenced payload. Repeatable.","repeatable":true},"--subject-from":{"description":"Dot-separated JSON path used to derive a stable folding subject key."},"--filters":{"description":"Declarative filter JSON object ({where, pick, subject_from})."},"--filters-file":{"description":"Read filter JSON from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "widgets create": {
+    "help": "exit 0
+teamhub widgets create --room-id <room-id> --message-id <message-id> --title <title> (--html <fragment> | --html-file <path>) [--size <compact|medium|wide>] [--desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
+Request creating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --room-id <value>  Source Room ID containing the live card message.
+  --message-id <value>  Source Message ID anchoring the live card.
+  --title <value>  Pinned widget display title (1-120 characters).
+  --html <value>  Sandboxed HTML/SVG fragment (1-24576 UTF-8 bytes; secret-scanned server-side).
+  --html-file <value>  Read the HTML/SVG fragment from a UTF-8 file or - for stdin.
+  --size <value>  Floating card size preset: compact, medium, or wide.
+  --desktop-pinned  Also request pinning the card as a floating Desktop window.
+  --summary-json <value>  Optional structured secret-free JSON summary object (headline, metrics, updated_label, briefing).
+  --rationale <value>  Optional reason shown on the Sponsor widget creation confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Runs server-side ScanContent secret checks on title, html_fragment, and summary_json before posting a Sponsor confirmation card (exits with code 6).
+Examples:
+teamhub widgets create --room-id room_1 --message-id msg_1 --title "Sprint Status" --html "<section>Green</section>" --size medium --json
+",
+    "schema": "exit 0
+{"command":["widgets","create"],"description":"Request creating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["source_room_id","source_message_id","title","html_fragment"],"properties":{"source_room_id":{"type":"string","minLength":1,"maxLength":128},"source_message_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":120},"html_fragment":{"type":"string","minLength":1,"maxLength":24576},"summary_json":{"type":"object"},"size_preset":{"enum":["compact","medium","wide"]},"desktop_pinned":{"type":"boolean"},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--room-id <room-id> --message-id <message-id> --title <title> (--html <fragment> | --html-file <path>) [--size <compact|medium|wide>] [--desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]"],"arguments":[],"options":{"--room-id":{"description":"Source Room ID containing the live card message."},"--message-id":{"description":"Source Message ID anchoring the live card."},"--title":{"description":"Pinned widget display title (1-120 characters)."},"--html":{"description":"Sandboxed HTML/SVG fragment (1-24576 UTF-8 bytes; secret-scanned server-side)."},"--html-file":{"description":"Read the HTML/SVG fragment from a UTF-8 file or - for stdin."},"--size":{"description":"Floating card size preset: compact, medium, or wide."},"--desktop-pinned":{"description":"Also request pinning the card as a floating Desktop window.","boolean":true},"--summary-json":{"description":"Optional structured secret-free JSON summary object (headline, metrics, updated_label, briefing)."},"--rationale":{"description":"Optional reason shown on the Sponsor widget creation confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Runs server-side ScanContent secret checks on title, html_fragment, and summary_json before posting a Sponsor confirmation card (exits with code 6)."]}}
+",
+  },
+  "widgets delete": {
+    "help": "exit 0
+teamhub widgets delete <widget-id> [--rationale <reason>] [flags]
+Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <widget-id>  Explicit pinned widget ID to delete.
+
+Options:
+  --rationale <value>  Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).
+Examples:
+teamhub widgets delete pwid_123 --rationale "Sprint finished" --json
+",
+    "schema": "exit 0
+{"command":["widgets","delete"],"description":"Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["widget_id"],"properties":{"widget_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<widget-id> [--rationale <reason>] [flags]"],"arguments":["<widget-id>  Explicit pinned widget ID to delete."],"options":{"--rationale":{"description":"Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6)."]}}
+",
+  },
+  "widgets list": {
+    "help": "exit 0
+teamhub widgets list [--include-html] [flags]
+List your Sponsor's pinned live cards and Desktop floating pin capacity counts.
+
+Options:
+  --include-html  Include each widget's raw html_fragment payload (omitted by default for compact context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to metadata + summary_json + html_bytes without raw HTML.
+Examples:
+teamhub widgets list --json
+teamhub widgets list --include-html --json
+",
+    "schema": "exit 0
+{"command":["widgets","list"],"description":"List your Sponsor's pinned live cards and Desktop floating pin capacity counts.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"include_html":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","max_widgets","max_desktop_pinned","desktop_pinned_count"],"properties":{"items":{"type":"array","items":{"type":"object"}},"max_widgets":{"type":"integer"},"max_desktop_pinned":{"type":"integer"},"desktop_pinned_count":{"type":"integer"}}},"cli":{"usage":["[--include-html] [flags]"],"arguments":[],"options":{"--include-html":{"description":"Include each widget's raw html_fragment payload (omitted by default for compact context).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Defaults to metadata + summary_json + html_bytes without raw HTML."]}}
+",
+  },
+  "widgets update": {
+    "help": "exit 0
+teamhub widgets update <widget-id> [--title <title>] [--size <compact|medium|wide>] [--desktop-pinned | --no-desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
+Request updating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <widget-id>  Pinned widget ID to update.
+
+Options:
+  --title <value>  Updated widget title (1-120 characters).
+  --size <value>  Updated size preset: compact, medium, or wide.
+  --desktop-pinned  Pin this card as a floating Desktop window.
+  --no-desktop-pinned  Unpin this card from the floating Desktop overlay.
+  --summary-json <value>  Updated structured secret-free JSON summary object.
+  --rationale <value>  Optional reason shown on the Sponsor widget update confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor confirmation with TOCTOU state verification (exits with code 6).
+Examples:
+teamhub widgets update pwid_123 --size wide --desktop-pinned --rationale "Monitor release metrics" --json
+",
+    "schema": "exit 0
+{"command":["widgets","update"],"description":"Request updating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["widget_id"],"properties":{"widget_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":120},"size_preset":{"enum":["compact","medium","wide"]},"desktop_pinned":{"type":"boolean"},"summary_json":{"type":"object"},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<widget-id> [--title <title>] [--size <compact|medium|wide>] [--desktop-pinned | --no-desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]"],"arguments":["<widget-id>  Pinned widget ID to update."],"options":{"--title":{"description":"Updated widget title (1-120 characters)."},"--size":{"description":"Updated size preset: compact, medium, or wide."},"--desktop-pinned":{"description":"Pin this card as a floating Desktop window.","boolean":true},"--no-desktop-pinned":{"description":"Unpin this card from the floating Desktop overlay.","boolean":true},"--summary-json":{"description":"Updated structured secret-free JSON summary object."},"--rationale":{"description":"Optional reason shown on the Sponsor widget update confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor confirmation with TOCTOU state verification (exits with code 6)."]}}
+",
+  },
   "wiki annotations add": {
     "help": "exit 0
 teamhub wiki annotations add --page <page-key> --kind <pinned_fact|correction|archive_exclude> (--content <text> | --content-file <path>) [--section <heading>] [flags]
@@ -7409,6 +7664,7 @@ Usage: teamhub <command> [flags]
 Commands:
   account-profile
   agent
+  alchemy
   apps
   automation
   browser
@@ -7442,12 +7698,14 @@ Commands:
   routine
   sidebar
   slack
+  studio
   system
   task
   tracking-items
   video-gen
   web
   webhook
+  widgets
   wiki
   work-item
   help
@@ -7735,6 +7993,92 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+",
+  "alchemy": "exit 0
+teamhub alchemy status [--months <1-24>] [--day <YYYY-MM-DD>] [--unredacted] [flags]
+Read your Sponsor's Life Alchemy overview (monthly Life Tickets, Slow Flashback, and Undercurrent status), redacted by default.
+
+Options:
+  --months <value>  Number of recent months of Life Tickets to return (1-24).
+  --day <value>  Reference UTC calendar date (YYYY-MM-DD) for slow flashback lookup.
+  --unredacted  Request editorial unredacted output (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true; restricted contexts (read_only_sweep, Task, General Agent) reject --unredacted.
+Examples:
+teamhub alchemy status --json
+teamhub alchemy status --months 6 --day 2026-12-14 --json
+
+teamhub alchemy tickets generate [--month <YYYY-MM>] [--unredacted] [flags]
+Generate or refresh one monthly Life Ticket stub for your Sponsor.
+
+Options:
+  --month <value>  Target month in YYYY-MM format (defaults to current UTC month).
+  --unredacted  Return unredacted display projection (direct AnotherMe only).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Secrets and filesystem paths are permanently scrubbed even when --unredacted is passed.
+Examples:
+teamhub alchemy tickets generate --json
+teamhub alchemy tickets generate --month 2026-12 --json
+
+teamhub alchemy tickets update <ticket-id> [--note <text>] [--stamp <paper|compass|lantern|sprout|archive|spark>] [--unredacted] [flags]
+Update the flipped reflection note or stamp emblem on a monthly Life Ticket stub.
+
+Arguments:
+  <ticket-id>  Life Ticket ID to update.
+
+Options:
+  --note <value>  Short reflection note stored on the back of the ticket (0-280 characters).
+  --stamp <value>  Woodcut stamp emblem: paper, compass, lantern, sprout, archive, or spark.
+  --unredacted  Return unredacted ticket projection (direct AnotherMe only).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Provide at least one of --note or --stamp.
+Examples:
+teamhub alchemy tickets update ltick_123 --stamp lantern --note "Shipped CLI parity" --json
+
+teamhub alchemy flashback act --source-ref <ref> --action <skip|save_note> [--date <YYYY-MM-DD>] [--note <excerpt>] [flags]
+Record a Slow Flashback action (skip or save_note into today's Pocket Note).
+
+Options:
+  --source-ref <value>  Opaque flashback source_ref returned by teamhub alchemy status.
+  --action <value>  Flashback action: skip or save_note.
+  --date <value>  Optional flashback date in YYYY-MM-DD format.
+  --note <value>  Optional short scrubbed excerpt saved into Pocket Notes when --action save_note (0-280 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub alchemy flashback act --source-ref mem_1 --action save_note --note "Revisit design note" --json
+
+teamhub alchemy undercurrents act <experiment-id> --action <try|dismiss|mute|unmute> [--note <feedback>] [flags]
+Apply a try, dismiss, mute, or unmute action to a Life Alchemy undercurrent experiment.
+
+Arguments:
+  <experiment-id>  Undercurrent experiment ID.
+
+Options:
+  --action <value>  Experiment action: try, dismiss, mute, or unmute.
+  --note <value>  Optional reflection note (0-280 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Starting an experiment with --action try requires at least 14 evidence days.
+Examples:
+teamhub alchemy undercurrents act lexp_123 --action try --note "Testing morning focus block" --json
 ",
   "apps": "exit 0
 teamhub apps list [flags]
@@ -10370,6 +10714,36 @@ INHERITED FLAGS
 EXAMPLES
   teamhub slack channels --help
 ",
+  "studio": "exit 0
+teamhub studio snapshot [--unredacted] [flags]
+Read your Sponsor's Live Studio agent state snapshot and handoff graph (redacted by default).
+
+Options:
+  --unredacted  Request non-redacted activity labels (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true to suppress raw sensitive activity and handoff labels; restricted contexts reject --unredacted.
+Examples:
+teamhub studio snapshot --json
+
+teamhub studio timelapse [--from <RFC3339>] [--to <RFC3339>] [--unredacted] [flags]
+Read your Sponsor's Live Studio timelapse summary and activity event timeline (up to 72 hours, redacted by default).
+
+Options:
+  --from <value>  Window start timestamp in RFC3339 format (defaults to 24h before --to; max span 72h).
+  --to <value>  Window end timestamp in RFC3339 format (defaults to current UTC time).
+  --unredacted  Request non-redacted event labels (direct AnotherMe only; rejected in restricted contexts).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to redact=true; window span must not exceed 72 hours.
+Examples:
+teamhub studio timelapse --json
+teamhub studio timelapse --from 2026-12-13T00:00:00Z --to 2026-12-14T00:00:00Z --json
+",
   "system": "exit 0
 teamhub system status [flags]
 Read a single-shot 10-field hardware and local inference telemetry snapshot.
@@ -10588,6 +10962,82 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub webhook create --help
+",
+  "widgets": "exit 0
+teamhub widgets list [--include-html] [flags]
+List your Sponsor's pinned live cards and Desktop floating pin capacity counts.
+
+Options:
+  --include-html  Include each widget's raw html_fragment payload (omitted by default for compact context).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Defaults to metadata + summary_json + html_bytes without raw HTML.
+Examples:
+teamhub widgets list --json
+teamhub widgets list --include-html --json
+
+teamhub widgets create --room-id <room-id> --message-id <message-id> --title <title> (--html <fragment> | --html-file <path>) [--size <compact|medium|wide>] [--desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
+Request creating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --room-id <value>  Source Room ID containing the live card message.
+  --message-id <value>  Source Message ID anchoring the live card.
+  --title <value>  Pinned widget display title (1-120 characters).
+  --html <value>  Sandboxed HTML/SVG fragment (1-24576 UTF-8 bytes; secret-scanned server-side).
+  --html-file <value>  Read the HTML/SVG fragment from a UTF-8 file or - for stdin.
+  --size <value>  Floating card size preset: compact, medium, or wide.
+  --desktop-pinned  Also request pinning the card as a floating Desktop window.
+  --summary-json <value>  Optional structured secret-free JSON summary object (headline, metrics, updated_label, briefing).
+  --rationale <value>  Optional reason shown on the Sponsor widget creation confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Runs server-side ScanContent secret checks on title, html_fragment, and summary_json before posting a Sponsor confirmation card (exits with code 6).
+Examples:
+teamhub widgets create --room-id room_1 --message-id msg_1 --title "Sprint Status" --html "<section>Green</section>" --size medium --json
+
+teamhub widgets update <widget-id> [--title <title>] [--size <compact|medium|wide>] [--desktop-pinned | --no-desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
+Request updating a pinned live card behind secret scanning and a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <widget-id>  Pinned widget ID to update.
+
+Options:
+  --title <value>  Updated widget title (1-120 characters).
+  --size <value>  Updated size preset: compact, medium, or wide.
+  --desktop-pinned  Pin this card as a floating Desktop window.
+  --no-desktop-pinned  Unpin this card from the floating Desktop overlay.
+  --summary-json <value>  Updated structured secret-free JSON summary object.
+  --rationale <value>  Optional reason shown on the Sponsor widget update confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor confirmation with TOCTOU state verification (exits with code 6).
+Examples:
+teamhub widgets update pwid_123 --size wide --desktop-pinned --rationale "Monitor release metrics" --json
+
+teamhub widgets delete <widget-id> [--rationale <reason>] [flags]
+Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <widget-id>  Explicit pinned widget ID to delete.
+
+Options:
+  --rationale <value>  Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).
+Examples:
+teamhub widgets delete pwid_123 --rationale "Sprint finished" --json
 ",
   "wiki": "exit 0
 teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]
