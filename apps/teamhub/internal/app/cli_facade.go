@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -213,6 +215,67 @@ func (a *App) lookupLocalComputer(ctx context.Context, computerID string) (agent
 		return agentruntimestate.LocalComputer{}, errors.New("agent runtime state service is unavailable")
 	}
 	return a.agentRuntimeState.GetLocalComputer(ctx, computerID)
+}
+
+// authorizeUserArtifactOwnerAction authorizes an Agent CLI action scoped to a
+// bound Human's personal artifacts (Personal Wiki, Personal Memory, Life
+// Alchemy, Live Studio, Pinned Widgets, Needs You inbox). It strictly requires
+// a bound UserArtifactOwnerActorID and UserArtifactOwnerAccountID and fails
+// closed on unbound General Agents or cross-Human Sponsor/owner conflicts.
+func (a *App) authorizeUserArtifactOwnerAction(
+	c *gin.Context,
+	action, domainLabel string,
+) (agentauth.Authorization, string, string, bool) {
+	auth, ok := a.authorizeCliFacadeAction(c, action)
+	if !ok {
+		return agentauth.Authorization{}, "", "", false
+	}
+	if auth.Principal == nil || strings.TrimSpace(auth.TenantID) == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+		return agentauth.Authorization{}, "", "", false
+	}
+	ownerActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	sponsorActorID := strings.TrimSpace(auth.SponsorActorID)
+	ownerAccountID := strings.TrimSpace(auth.UserArtifactOwnerAccountID)
+	if ownerActorID == "" || (sponsorActorID != "" && ownerActorID != sponsorActorID) || ownerAccountID == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+		return agentauth.Authorization{}, "", "", false
+	}
+	return auth, ownerActorID, ownerAccountID, true
+}
+
+var agentSensitiveSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?-----end [a-z0-9 -]*private key(?: block)?-----`),
+	regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`),
+	regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`),
+	regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`),
+	regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`),
+	regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`),
+	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`),
+	regexp.MustCompile(`(?i)\bakia[a-z0-9_-]{8,}`),
+	regexp.MustCompile(`\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`),
+	regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`),
+	regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`),
+	regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`),
+	regexp.MustCompile(`\bth_(?:agent|run)_[A-Za-z0-9._-]{16,}\b`),
+}
+
+// SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, local host
+// filesystem paths, and embedded credentials/secrets from Agent-visible text.
+func SanitizeAgentSensitiveText(value string) string {
+	if value == "" {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(value, "")
+	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	cleaned = StripHostPaths(cleaned)
+	for _, pat := range agentSensitiveSecretPatterns {
+		cleaned = pat.ReplaceAllString(cleaned, webhook.RedactedPreviewValue)
+	}
+	if webhook.RedactAgentText(cleaned) == webhook.RedactedPreviewValue {
+		return webhook.RedactedPreviewValue
+	}
+	return cleaned
 }
 
 // SanitizeAgentRationale strips ASCII/C1 control characters and Unicode bidi

@@ -127,6 +127,43 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: true,
 		GeneralAgentAllowed:     true,
 	},
+	"list_agent_files": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"download_agent_file": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"download_agent_document_asset": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"replace_agent_document_body": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
+	"upload_agent_document_asset": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 
 	// Delegated Tasks and specialist dispatch (pre-Wave-0 legacy).
 	"create_task": {
@@ -690,26 +727,29 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    true,
 		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
+		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
 	"add_tracking_item": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
+		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
 	},
 	"update_tracking_item": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
+		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
 	},
 	"complete_tracking_item": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
+		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
 	},
 	"wiki_sync_export": {
 		Tier:                    ActionTierLegacy,
@@ -1131,13 +1171,13 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:    true,
 	},
 
-	// Needs You inbox CLI parity (Wave 2).
+	// Needs You inbox CLI parity (Wave 2, AnotherMe-only).
 	"inbox_needs_you_list": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 	"inbox_needs_you_snooze": {
 		Tier:                    ActionTierB,
@@ -1234,16 +1274,16 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"wiki_preview": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 	"wiki_graph": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 	"wiki_related": {
 		Tier:                    ActionTierA,
@@ -1255,9 +1295,9 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"wiki_annotations_list": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 	"wiki_annotations_add": {
 		Tier:                    ActionTierB,
@@ -1287,16 +1327,16 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"wiki_memory_list": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 	"wiki_memory_get": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 	},
 
 	// Live Studio CLI parity (Wave 1B/2).

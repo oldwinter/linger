@@ -92,11 +92,12 @@ func TestAgentAPITargetDefersBodyReadUntilAfterAuthAndAllowsLargePackageImport(t
 	validToken := "th_agent_" + strings.Repeat("a", 43)
 	validAuth := agentauth.Authorization{
 		Principal: &agentcredential.Principal{
-			TenantID:       "tenant_1",
-			AgentID:        "agent_anotherme_1",
-			AgentActorID:   "actor_anotherme_1",
-			AgentType:      "anotherme",
-			SponsorActorID: "actor_sponsor_1",
+			TenantID:                 "tenant_1",
+			AgentID:                  "agent_anotherme_1",
+			AgentActorID:             "actor_anotherme_1",
+			AgentType:                "anotherme",
+			UserArtifactOwnerActorID: "actor_sponsor_1",
+			SponsorActorID:           "actor_sponsor_1",
 		},
 		RoomID: "room_1",
 	}

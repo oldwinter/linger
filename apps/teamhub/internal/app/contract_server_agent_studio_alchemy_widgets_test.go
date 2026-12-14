@@ -27,16 +27,22 @@ var studioAlchemyWidgetsReadOnlyAllowlistRoutes = []string{
 }
 
 type fakeAgentStudioService struct {
-	snap       httpapi.LiveStudioSnapshotResponse
-	timelapse  httpapi.LiveStudioTimelapseResponse
-	lastRedact bool
+	snap             httpapi.LiveStudioSnapshotResponse
+	timelapse        httpapi.LiveStudioTimelapseResponse
+	lastRedact       bool
+	lastAccountID    string
+	lastOwnerActorID string
 }
 
-func (f *fakeAgentStudioService) Snapshot(_ context.Context, _, _, _ string) (httpapi.LiveStudioSnapshotResponse, error) {
+func (f *fakeAgentStudioService) Snapshot(_ context.Context, accountID, _, actorID string) (httpapi.LiveStudioSnapshotResponse, error) {
+	f.lastAccountID = accountID
+	f.lastOwnerActorID = actorID
 	return f.snap, nil
 }
 
-func (f *fakeAgentStudioService) Timelapse(_ context.Context, _, _, _ string, _, _ time.Time, redact bool) (httpapi.LiveStudioTimelapseResponse, error) {
+func (f *fakeAgentStudioService) Timelapse(_ context.Context, accountID, _, actorID string, _, _ time.Time, redact bool) (httpapi.LiveStudioTimelapseResponse, error) {
+	f.lastAccountID = accountID
+	f.lastOwnerActorID = actorID
 	f.lastRedact = redact
 	out := f.timelapse
 	out.Redacted = redact
@@ -44,18 +50,20 @@ func (f *fakeAgentStudioService) Timelapse(_ context.Context, _, _, _ string, _,
 }
 
 type fakeAgentLifeAlchemyService struct {
-	overview      lifealchemy.OverviewResult
-	ticket        lifealchemy.Ticket
-	experiment    lifealchemy.UndercurrentExperiment
-	err           error
-	lastRedact    bool
-	generateCalls int
-	updateCalls   int
-	flashCalls    int
-	underCalls    int
+	overview         lifealchemy.OverviewResult
+	ticket           lifealchemy.Ticket
+	experiment       lifealchemy.UndercurrentExperiment
+	err              error
+	lastRedact       bool
+	lastOwnerActorID string
+	generateCalls    int
+	updateCalls      int
+	flashCalls       int
+	underCalls       int
 }
 
-func (f *fakeAgentLifeAlchemyService) GetOverview(_ context.Context, _, _ string, input lifealchemy.OverviewInput) (lifealchemy.OverviewResult, error) {
+func (f *fakeAgentLifeAlchemyService) GetOverview(_ context.Context, _, ownerActorID string, input lifealchemy.OverviewInput) (lifealchemy.OverviewResult, error) {
+	f.lastOwnerActorID = ownerActorID
 	f.lastRedact = input.Redact
 	if f.err != nil {
 		return lifealchemy.OverviewResult{}, f.err
@@ -65,7 +73,8 @@ func (f *fakeAgentLifeAlchemyService) GetOverview(_ context.Context, _, _ string
 	return out, nil
 }
 
-func (f *fakeAgentLifeAlchemyService) GenerateTicket(_ context.Context, _, _ string, input lifealchemy.GenerateTicketInput) (lifealchemy.Ticket, error) {
+func (f *fakeAgentLifeAlchemyService) GenerateTicket(_ context.Context, _, ownerActorID string, input lifealchemy.GenerateTicketInput) (lifealchemy.Ticket, error) {
+	f.lastOwnerActorID = ownerActorID
 	f.generateCalls++
 	if f.err != nil {
 		return lifealchemy.Ticket{}, f.err
@@ -123,13 +132,15 @@ func (f *fakeAgentLifeAlchemyService) ApplyUndercurrentAction(_ context.Context,
 }
 
 type fakeAgentPinnedWidgetsService struct {
-	widgets     map[string]pinnedwidget.Widget
-	createCalls int
-	updateCalls int
-	deleteCalls int
+	widgets          map[string]pinnedwidget.Widget
+	lastOwnerActorID string
+	createCalls      int
+	updateCalls      int
+	deleteCalls      int
 }
 
-func (f *fakeAgentPinnedWidgetsService) List(_ context.Context, tenantID, _ string) (pinnedwidget.ListResult, error) {
+func (f *fakeAgentPinnedWidgetsService) List(_ context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error) {
+	f.lastOwnerActorID = ownerActorID
 	items := make([]pinnedwidget.Widget, 0, len(f.widgets))
 	desktop := 0
 	for _, w := range f.widgets {
@@ -684,5 +695,81 @@ func TestAgentStudioAlchemyWidgetsSecurityPolicyMatrix(t *testing.T) {
 				t.Errorf("%s unexpectedly mutated state or opened confirmation cards", tc.name)
 			}
 		})
+	}
+}
+
+func TestAgentStudioAlchemyWidgetsUserArtifactOwnerIsolation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+
+	makeDeps := func() (*fakeAgentStudioService, *fakeAgentLifeAlchemyService, *fakeAgentPinnedWidgetsService) {
+		studioSvc := &fakeAgentStudioService{
+			snap:      httpapi.LiveStudioSnapshotResponse{GeneratedAt: now, StudioLighting: httpapi.StudioLightingDay},
+			timelapse: httpapi.LiveStudioTimelapseResponse{WindowStart: now.Add(-time.Hour), WindowEnd: now},
+		}
+		alchemySvc := &fakeAgentLifeAlchemyService{
+			overview: lifealchemy.OverviewResult{ReferenceDay: "2026-12-14", MaxTickets: 24, Undercurrent: lifealchemy.UndercurrentSummary{Status: "collecting", RequiredDays: 14}},
+			ticket:   lifealchemy.Ticket{ID: "ltick_bob", TenantID: "tenant_1", OwnerActorID: "actor_bob", MonthKey: "2026-12", GeneratedAt: now, UpdatedAt: now},
+		}
+		widgetsSvc := &fakeAgentPinnedWidgetsService{
+			widgets: map[string]pinnedwidget.Widget{
+				"pwid_1": {ID: "pwid_1", TenantID: "tenant_1", OwnerActorID: "actor_bob", Title: "Card", HTMLFragment: "<div/>", SizePreset: "compact", CreatedAt: now, UpdatedAt: now},
+			},
+		}
+		return studioSvc, alchemySvc, widgetsSvc
+	}
+
+	// Unbound General Agent and cross-human mismatch must both fail closed with 403 (#1274).
+	unboundGen := newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false)
+	unboundGen.UserArtifactOwnerActorID = ""
+	unboundGen.UserArtifactOwnerAccountID = ""
+
+	crossHuman := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	crossHuman.UserArtifactOwnerActorID = "actor_bob"
+	crossHuman.UserArtifactOwnerAccountID = "account_bob"
+	crossHuman.SponsorActorID = "actor_admin"
+	crossHuman.SponsorAccountID = "account_admin"
+
+	for name, badAuth := range map[string]agentauth.Authorization{
+		"unbound_general":      unboundGen,
+		"cross_human_mismatch": crossHuman,
+	} {
+		studioSvc, alchemySvc, widgetsSvc := makeDeps()
+		app, _ := newStudioAlchemyWidgetsTestApp(badAuth, studioSvc, alchemySvc, widgetsSvc)
+		for endpoint, code := range map[string]int{
+			"studio_snapshot":  invokeAgentGET(app.getAgentStudioSnapshot, "/api/agent/v1/studio/snapshot").Code,
+			"studio_timelapse": invokeAgentGET(app.getAgentStudioTimelapse, "/api/agent/v1/studio/timelapse").Code,
+			"alchemy_status":   invokeAgentGET(app.getAgentAlchemyStatus, "/api/agent/v1/alchemy/status").Code,
+			"alchemy_generate": invokeAgentJSON(app.generateAgentAlchemyTicket, http.MethodPost, "/api/agent/v1/alchemy/tickets/generate", map[string]any{}).Code,
+			"widgets_list":     invokeAgentGET(app.listAgentPinnedWidgets, "/api/agent/v1/widgets").Code,
+			"widgets_create":   invokeAgentJSON(app.createAgentPinnedWidget, http.MethodPost, "/api/agent/v1/widgets", map[string]any{"source_room_id": "r1", "source_message_id": "m1", "title": "T", "html_fragment": "<div/>"}).Code,
+		} {
+			if code != http.StatusForbidden {
+				t.Errorf("%s %s: status=%d want 403", name, endpoint, code)
+			}
+		}
+		if studioSvc.lastOwnerActorID != "" || alchemySvc.lastOwnerActorID != "" || widgetsSvc.lastOwnerActorID != "" {
+			t.Errorf("%s leaked call to underlying service: studio=%q alchemy=%q widgets=%q", name, studioSvc.lastOwnerActorID, alchemySvc.lastOwnerActorID, widgetsSvc.lastOwnerActorID)
+		}
+	}
+
+	// Bound Bob AnotherMe strictly routes every call to Bob's owner actor & account (#1274).
+	bobAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	bobAuth.UserArtifactOwnerActorID = "actor_bob"
+	bobAuth.UserArtifactOwnerAccountID = "account_bob"
+	bobAuth.SponsorActorID = "actor_bob"
+	bobAuth.SponsorAccountID = "account_bob"
+	studioSvc, alchemySvc, widgetsSvc := makeDeps()
+	bobApp, _ := newStudioAlchemyWidgetsTestApp(bobAuth, studioSvc, alchemySvc, widgetsSvc)
+
+	if rec := invokeAgentGET(bobApp.getAgentStudioSnapshot, "/api/agent/v1/studio/snapshot"); rec.Code != http.StatusOK || studioSvc.lastAccountID != "account_bob" || studioSvc.lastOwnerActorID != "actor_bob" {
+		t.Fatalf("bob studio snapshot: status=%d acct=%q actor=%q", rec.Code, studioSvc.lastAccountID, studioSvc.lastOwnerActorID)
+	}
+	if rec := invokeAgentGET(bobApp.getAgentAlchemyStatus, "/api/agent/v1/alchemy/status"); rec.Code != http.StatusOK || alchemySvc.lastOwnerActorID != "actor_bob" {
+		t.Fatalf("bob alchemy status: status=%d actor=%q", rec.Code, alchemySvc.lastOwnerActorID)
+	}
+	if rec := invokeAgentGET(bobApp.listAgentPinnedWidgets, "/api/agent/v1/widgets"); rec.Code != http.StatusOK || widgetsSvc.lastOwnerActorID != "actor_bob" {
+		t.Fatalf("bob widgets list: status=%d actor=%q", rec.Code, widgetsSvc.lastOwnerActorID)
 	}
 }

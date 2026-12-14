@@ -161,20 +161,13 @@ describe("evolution/guards live Mobile deep-link parity & TeamHub auth/RBAC ratc
     assert.deepEqual(res.measured.observedGaps, ["android:approvals"]);
   });
 
-  test("Guard 32: teamhub-cross-human-auth-and-enterprise-rbac passes within frozen #1316/#1317/#1320 baseline", () => {
+  test("Guard 32: teamhub-cross-human-auth-and-enterprise-rbac passes within frozen #1320 baseline (#1316/#1317 retired)", () => {
     const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(
       REPO_ROOT,
       LIVE_BASELINE,
     );
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.deepEqual(res.measured.observedGaps, [
-      "action-policy:add_tracking_item",
-      "action-policy:complete_tracking_item",
-      "action-policy:list_tracking_items",
-      "action-policy:update_tracking_item",
-      "agent-files:external-non-owner-guard",
-      "agentcredential:anotherme-sponsor-run-token",
-      "agentcredential:anotherme-sponsor-tx",
       "enterprise-rbac:external-apps-provider-key",
       "enterprise-rbac:voice-provider-keys",
       "enterprise-rbac:web-search-global-write",

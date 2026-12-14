@@ -125,6 +125,9 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 	}
 
 	if !policyStage1SensitiveWrite(ctx, action, policy) {
+		if !matchedActiveTarget && !policy.ExternalNonOwnerAllowed && auth.Target.Kind != "" {
+			return applyActiveRestrictedRunForTarget(ctx, tx, auth)
+		}
 		return nil
 	}
 

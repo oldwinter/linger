@@ -24,6 +24,16 @@ type resolvedSponsorSpecialist struct {
 	targetActor store.Actor
 }
 
+func effectiveCrossAgentSponsorActorID(auth agentauth.Authorization) string {
+	if auth.Principal == nil {
+		return ""
+	}
+	if auth.AgentType == "anotherme" {
+		return strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	}
+	return strings.TrimSpace(auth.SponsorActorID)
+}
+
 func validateCrossAgentContext(auth agentauth.Authorization, targetAgentActorID string) (string, error) {
 	if auth.Principal == nil || auth.Target.Kind != "room" || auth.RoomID == "" || auth.ParticipantTaskID != "" {
 		return "", fmt.Errorf("%w: cross-Agent Routine operation requires a Room Context", ErrForbidden)
@@ -31,6 +41,9 @@ func validateCrossAgentContext(auth agentauth.Authorization, targetAgentActorID 
 	targetAgentActorID = strings.TrimSpace(targetAgentActorID)
 	if targetAgentActorID == "" {
 		return "", ErrInvalid
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return "", fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
 	}
 	return targetAgentActorID, nil
 }
@@ -48,7 +61,7 @@ func validateCrossAgentWriteContext(auth agentauth.Authorization, targetAgentAct
 
 func rejectCrossAgentExternalNonOwnerInTx(ctx context.Context, queries *store.Queries, auth agentauth.Authorization) error {
 	if auth.ExternalAttribution.ExternalNonOwner {
-		return fmt.Errorf("%w: cross-Agent Routine writes are forbidden in an external non-Owner context", ErrForbidden)
+		return fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
 	}
 	if auth.RoomID == "" && auth.ParticipantTaskID == "" {
 		return nil
@@ -65,7 +78,7 @@ func rejectCrossAgentExternalNonOwnerInTx(ctx context.Context, queries *store.Qu
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: cross-Agent Routine writes are forbidden in an external non-Owner context", ErrForbidden)
+	return fmt.Errorf("%w: cross-Agent Routine operations are forbidden in an external non-Owner context", ErrForbidden)
 }
 
 // resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:
@@ -88,11 +101,12 @@ func resolveSponsorSpecialistInTx(
 	if currentCaller.TenantID != auth.TenantID || currentCaller.ActorID != auth.AgentActorID {
 		return resolvedSponsorSpecialist{}, ErrNotFound
 	}
-	if auth.SponsorActorID == "" {
+	sponsorActorID := effectiveCrossAgentSponsorActorID(auth)
+	if sponsorActorID == "" {
 		return resolvedSponsorSpecialist{}, fmt.Errorf("%w: calling Agent has no active Sponsor", ErrForbidden)
 	}
 	sponsorMember, err := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
-		RoomID: auth.RoomID, TenantID: auth.TenantID, ActorID: auth.SponsorActorID,
+		RoomID: auth.RoomID, TenantID: auth.TenantID, ActorID: sponsorActorID,
 	})
 	if err != nil {
 		return resolvedSponsorSpecialist{}, err
@@ -100,7 +114,7 @@ func resolveSponsorSpecialistInTx(
 	if !sponsorMember {
 		return resolvedSponsorSpecialist{}, fmt.Errorf("%w: your Sponsor must be an active member of this Room to manage a Routine for another Agent", ErrForbidden)
 	}
-	sponsor, err := queries.GetActor(ctx, store.GetActorParams{ID: auth.SponsorActorID, TenantID: auth.TenantID})
+	sponsor, err := queries.GetActor(ctx, store.GetActorParams{ID: sponsorActorID, TenantID: auth.TenantID})
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (sponsor.Kind != "human" || !sponsor.AccountID.Valid)) {
 		return resolvedSponsorSpecialist{}, ErrForbidden
 	}
@@ -116,7 +130,7 @@ func resolveSponsorSpecialistInTx(
 	if err != nil {
 		return resolvedSponsorSpecialist{}, err
 	}
-	if reg.Status != "active" || reg.AgentType != "general" || reg.CreatedByActorID != auth.SponsorActorID {
+	if reg.Status != "active" || reg.AgentType != "general" || reg.CreatedByActorID != sponsorActorID {
 		return resolvedSponsorSpecialist{}, fmt.Errorf("%w: target Agent must be an active General Agent owned by your Sponsor", ErrForbidden)
 	}
 	targetActor, err := queries.GetActor(ctx, store.GetActorParams{ID: targetAgentActorID, TenantID: auth.TenantID})
@@ -143,6 +157,9 @@ func resolveCrossAgentTargetDirectRoomReadTx(
 		if errors.Is(err, agentcredential.ErrInvalid) {
 			return store.Room{}, ErrNotFound
 		}
+		return store.Room{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return store.Room{}, err
 	}
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
@@ -421,6 +438,9 @@ func (s *Service) ListForTargetAgent(
 		}
 		return Page{}, err
 	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return Page{}, err
+	}
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
 	if err != nil {
 		return Page{}, err
@@ -464,6 +484,9 @@ func (s *Service) GetForTargetAgent(
 		if errors.Is(err, agentcredential.ErrInvalid) {
 			return Reminder{}, ErrNotFound
 		}
+		return Reminder{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return Reminder{}, err
 	}
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)

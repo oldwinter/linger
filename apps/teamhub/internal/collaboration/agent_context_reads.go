@@ -99,3 +99,30 @@ func (s *Service) CurrentDirectRoom(ctx context.Context, tenantID, humanActorID,
 		TenantID: tenantID, HumanActorID: humanActorID, AgentActorID: agentActorID,
 	})
 }
+
+// IsAgentActiveRoomMember reports whether agentActorID is an active member of
+// roomID (or an active member of the parent Room for a Thread room) in tenantID.
+func (s *Service) IsAgentActiveRoomMember(ctx context.Context, tenantID, agentActorID, roomID string) (bool, error) {
+	if s == nil || s.queries == nil {
+		return false, nil
+	}
+	member, err := s.queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+		RoomID: roomID, TenantID: tenantID, ActorID: agentActorID,
+	})
+	if err != nil {
+		return false, err
+	}
+	if member {
+		return true, nil
+	}
+	_, err = s.queries.GetAgentContextReadRoom(ctx, store.GetAgentContextReadRoomParams{
+		TenantID: tenantID, ActorID: agentActorID, InboxID: "thread:" + roomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}

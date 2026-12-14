@@ -639,9 +639,11 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 	}
 
 	var p Principal
+	var representedHumanActorID, createdByActorID string
 	var regRevision int64
 	err = tx.QueryRow(ctx, `SELECT reg.tenant_id, reg.actor_id, reg.agent_management_id, reg.agent_type,
- COALESCE(reg.user_artifact_owner_actor_id, ''), reg.created_by_actor_id, reg.assignment_revision
+ COALESCE(reg.user_artifact_owner_actor_id, ''), COALESCE(reg.represented_human_actor_id, ''),
+ reg.created_by_actor_id, reg.assignment_revision
  FROM agent_run_tokens rt
  JOIN agent_registrations reg
    ON reg.actor_id = rt.agent_actor_id
@@ -661,7 +663,7 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 		claims.RunID, claims.AssignmentRevision, now,
 	).Scan(
 		&p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType,
-		&p.UserArtifactOwnerActorID, &p.SponsorActorID, &regRevision,
+		&p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &regRevision,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
@@ -669,6 +671,7 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 	if err != nil {
 		return Principal{}, err
 	}
+	bindPrincipalSponsorActorID(&p, representedHumanActorID, createdByActorID)
 	if regRevision != claims.AssignmentRevision {
 		return Principal{}, ErrInvalid
 	}

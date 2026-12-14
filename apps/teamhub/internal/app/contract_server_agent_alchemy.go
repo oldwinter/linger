@@ -38,7 +38,7 @@ func (a *App) requireLifeAlchemyService(c *gin.Context) (agentLifeAlchemyService
 }
 
 func (a *App) getAgentAlchemyStatus(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "alchemy_status", "Life Alchemy")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "alchemy_status", "Life Alchemy")
 	if !ok {
 		return
 	}
@@ -69,7 +69,7 @@ func (a *App) getAgentAlchemyStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := svc.GetOverview(c.Request.Context(), auth.TenantID, auth.SponsorActorID, lifealchemy.OverviewInput{
+	result, err := svc.GetOverview(c.Request.Context(), auth.TenantID, ownerActorID, lifealchemy.OverviewInput{
 		Redact: redact,
 		Months: months,
 		Day:    day,
@@ -82,7 +82,7 @@ func (a *App) getAgentAlchemyStatus(c *gin.Context) {
 }
 
 func (a *App) generateAgentAlchemyTicket(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "alchemy_tickets_generate", "Life Alchemy ticket generate")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "alchemy_tickets_generate", "Life Alchemy ticket generate")
 	if !ok {
 		return
 	}
@@ -103,7 +103,7 @@ func (a *App) generateAgentAlchemyTicket(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ticket, err := svc.GenerateTicket(c.Request.Context(), auth.TenantID, auth.SponsorActorID, lifealchemy.GenerateTicketInput{
+	ticket, err := svc.GenerateTicket(c.Request.Context(), auth.TenantID, ownerActorID, lifealchemy.GenerateTicketInput{
 		MonthKey: monthKey,
 		Redact:   redact,
 	})
@@ -115,7 +115,7 @@ func (a *App) generateAgentAlchemyTicket(c *gin.Context) {
 }
 
 func (a *App) updateAgentAlchemyTicket(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "alchemy_tickets_update", "Life Alchemy ticket update")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "alchemy_tickets_update", "Life Alchemy ticket update")
 	if !ok {
 		return
 	}
@@ -145,7 +145,7 @@ func (a *App) updateAgentAlchemyTicket(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ticket, err := svc.UpdateTicket(c.Request.Context(), auth.TenantID, auth.SponsorActorID, ticketID, lifealchemy.UpdateTicketInput{
+	ticket, err := svc.UpdateTicket(c.Request.Context(), auth.TenantID, ownerActorID, ticketID, lifealchemy.UpdateTicketInput{
 		FlippedNote: req.FlippedNote,
 		StampKind:   stampKind,
 		Redact:      redact,
@@ -158,7 +158,7 @@ func (a *App) updateAgentAlchemyTicket(c *gin.Context) {
 }
 
 func (a *App) actAgentAlchemyFlashback(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "alchemy_flashback_act", "Life Alchemy flashback action")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "alchemy_flashback_act", "Life Alchemy flashback action")
 	if !ok {
 		return
 	}
@@ -185,7 +185,7 @@ func (a *App) actAgentAlchemyFlashback(c *gin.Context) {
 	if !ok {
 		return
 	}
-	res, err := svc.RecordFlashbackAction(c.Request.Context(), auth.TenantID, auth.SponsorActorID, lifealchemy.FlashbackActionInput{
+	res, err := svc.RecordFlashbackAction(c.Request.Context(), auth.TenantID, ownerActorID, lifealchemy.FlashbackActionInput{
 		SourceRef:     sourceRef,
 		Action:        string(req.Action),
 		FlashbackDate: fbDate,
@@ -204,7 +204,7 @@ func (a *App) actAgentAlchemyFlashback(c *gin.Context) {
 }
 
 func (a *App) actAgentAlchemyUndercurrent(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "alchemy_undercurrents_act", "Life Alchemy undercurrent action")
+	auth, ownerActorID, _, ok := a.authorizeUserArtifactOwnerAction(c, "alchemy_undercurrents_act", "Life Alchemy undercurrent action")
 	if !ok {
 		return
 	}
@@ -230,7 +230,7 @@ func (a *App) actAgentAlchemyUndercurrent(c *gin.Context) {
 	if !ok {
 		return
 	}
-	exp, err := svc.ApplyUndercurrentAction(c.Request.Context(), auth.TenantID, auth.SponsorActorID, expID, lifealchemy.UndercurrentActionInput{
+	exp, err := svc.ApplyUndercurrentAction(c.Request.Context(), auth.TenantID, ownerActorID, expID, lifealchemy.UndercurrentActionInput{
 		Action:       string(req.Action),
 		FeedbackNote: req.FeedbackNote,
 	})

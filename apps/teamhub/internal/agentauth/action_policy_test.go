@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 179 {
-		t.Fatalf("expected 179 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy) in policy table, got %d", len(all))
+	if len(all) != 184 {
+		t.Fatalf("expected 184 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy + 5 agent CLI file/asset actions) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("list_routine_runs"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected list_routine_runs policy: ok=%v policy=%+v", ok, policy)
@@ -28,13 +28,38 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		}
 	}
 	for _, readAction := range []string{
-		"inbox_needs_you_list", "room_get", "message_pins_list",
-		"wiki_status", "wiki_preview", "wiki_graph", "wiki_related",
-		"wiki_annotations_list", "wiki_memory_list", "wiki_memory_get",
+		"room_get", "message_pins_list",
+		"wiki_status", "wiki_related",
 		"studio_snapshot", "studio_timelapse", "alchemy_status", "widgets_list",
 	} {
 		if policy, ok := LookupActionPolicy(readAction); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier A policy for %q: ok=%v policy=%+v", readAction, ok, policy)
+		}
+	}
+	for _, anotherMeOnlyRead := range []string{
+		"inbox_needs_you_list",
+		"wiki_preview", "wiki_graph", "wiki_annotations_list", "wiki_memory_list", "wiki_memory_get",
+	} {
+		if policy, ok := LookupActionPolicy(anotherMeOnlyRead); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
+			t.Fatalf("unexpected AnotherMe-only Tier A policy for %q: ok=%v policy=%+v", anotherMeOnlyRead, ok, policy)
+		}
+	}
+	for _, fileRead := range []string{"list_agent_files", "download_agent_file", "download_agent_document_asset"} {
+		if policy, ok := LookupActionPolicy(fileRead); !ok || policy.Tier != ActionTierLegacy || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected file read policy for %q: ok=%v policy=%+v", fileRead, ok, policy)
+		}
+	}
+	for _, fileWrite := range []string{"replace_agent_document_body", "upload_agent_document_asset"} {
+		if policy, ok := LookupActionPolicy(fileWrite); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected file write policy for %q: ok=%v policy=%+v", fileWrite, ok, policy)
+		}
+	}
+	if policy, ok := LookupActionPolicy("list_tracking_items"); !ok || policy.ExternalNonOwnerAllowed {
+		t.Fatalf("list_tracking_items must forbid ExternalNonOwner: ok=%v policy=%+v", ok, policy)
+	}
+	for _, trackWrite := range []string{"add_tracking_item", "update_tracking_item", "complete_tracking_item"} {
+		if policy, ok := LookupActionPolicy(trackWrite); !ok || policy.ExternalNonOwnerAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("%s must forbid ExternalNonOwner and enforce Stage1SensitiveWrite: ok=%v policy=%+v", trackWrite, ok, policy)
 		}
 	}
 	for _, writeAction := range []string{
@@ -778,5 +803,149 @@ func TestImportAgentPackageRequiresAnotherMeAuthority(t *testing.T) {
 	}
 	if err := enforceActionPolicy(ctx, anotherMeExternal, "import_agent_package", policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
 		t.Fatalf("External non-Owner err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+}
+
+func TestPersonalArtifactOwnerIsolationAndExternalNonOwnerGates(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// All 11 PR #1229 Wiki/Memory actions must be classified as knowledgeAction (#1274).
+	pr1229WikiActions := []string{
+		"wiki_status", "wiki_refresh", "wiki_preview", "wiki_graph", "wiki_related",
+		"wiki_annotations_list", "wiki_annotations_add", "wiki_annotations_update", "wiki_annotations_delete",
+		"wiki_memory_list", "wiki_memory_get",
+	}
+	for _, action := range pr1229WikiActions {
+		if !knowledgeAction(action) {
+			t.Errorf("%q must be classified as knowledgeAction", action)
+		}
+		if !userArtifactOwnerAction(action) {
+			t.Errorf("%q must be classified as userArtifactOwnerAction", action)
+		}
+	}
+
+	// Unbound General Agent (UserArtifactOwnerActorID == "") must be rejected across
+	// every personal artifact action (#1274).
+	unboundGeneral := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_gen_unbound",
+			AgentType:      "general",
+			SponsorActorID: "actor_admin",
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	// Cross-human conflict (SponsorActorID != UserArtifactOwnerActorID) must fail closed (#1274).
+	crossHumanConflict := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:                 "tenant_1",
+			AgentActorID:             "actor_bob_anotherme",
+			AgentType:                "anotherme",
+			UserArtifactOwnerActorID: "actor_bob",
+			SponsorActorID:           "actor_admin",
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	// Legitimately bound General Agent and AnotherMe must succeed on their allowed actions.
+	boundGeneral := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:                 "tenant_1",
+			AgentActorID:             "actor_gen_bound",
+			AgentType:                "general",
+			UserArtifactOwnerActorID: "actor_alice",
+			SponsorActorID:           "actor_alice",
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	boundAnotherMe := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:                 "tenant_1",
+			AgentActorID:             "actor_bob_anotherme",
+			AgentType:                "anotherme",
+			UserArtifactOwnerActorID: "actor_bob",
+			SponsorActorID:           "actor_bob",
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+
+	personalActions := []string{
+		"wiki_status", "wiki_refresh", "wiki_preview", "wiki_graph", "wiki_related",
+		"wiki_annotations_list", "wiki_annotations_add", "wiki_annotations_update", "wiki_annotations_delete",
+		"wiki_memory_list", "wiki_memory_get",
+		"alchemy_status", "alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
+		"studio_snapshot", "studio_timelapse",
+		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
+		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
+	}
+	for _, action := range personalActions {
+		policy, ok := LookupActionPolicy(action)
+		if !ok {
+			t.Fatalf("missing policy for %q", action)
+		}
+		if businessCapabilityForPolicy(unboundGeneral, action, policy) {
+			t.Errorf("unbound general agent must fail businessCapabilityForPolicy(%q)", action)
+		}
+		if businessCapabilityForPolicy(crossHumanConflict, action, policy) {
+			t.Errorf("cross-human owner mismatch must fail businessCapabilityForPolicy(%q)", action)
+		}
+		if !businessCapabilityForPolicy(boundAnotherMe, action, policy) {
+			t.Errorf("bound anotherme must pass businessCapabilityForPolicy(%q)", action)
+		}
+	}
+	for _, boundGeneralRead := range []string{"wiki_status", "wiki_related", "alchemy_status", "studio_snapshot", "studio_timelapse", "widgets_list"} {
+		policy, _ := LookupActionPolicy(boundGeneralRead)
+		if !businessCapabilityForPolicy(boundGeneral, boundGeneralRead, policy) {
+			t.Errorf("bound general agent should pass businessCapabilityForPolicy(%q)", boundGeneralRead)
+		}
+	}
+
+	// ExternalNonOwner must be blocked on all 5 Agent CLI file/asset actions and
+	// all 4 tracking-items actions (#1317).
+	tainted := boundAnotherMe
+	tainted.ExternalAttribution = ExternalAttribution{ExternalNonOwner: true, AskerDisplayName: "External Guest"}
+	for _, action := range []string{
+		"list_agent_files", "download_agent_file", "download_agent_document_asset",
+		"replace_agent_document_body", "upload_agent_document_asset",
+		"list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item",
+	} {
+		policy, ok := LookupActionPolicy(action)
+		if !ok {
+			t.Fatalf("missing policy for %q", action)
+		}
+		if err := enforceActionPolicy(ctx, tainted, action, policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+			t.Errorf("%s in ExternalNonOwner context: err=%v, want ErrExternalNonOwnerForbidden", action, err)
+		}
+		if err := enforceActionPolicy(ctx, boundAnotherMe, action, policy); err != nil {
+			t.Errorf("%s in clean AnotherMe context: unexpected err=%v", action, err)
+		}
+		if !businessCapabilityForPolicy(boundAnotherMe, action, policy) {
+			t.Errorf("%s in clean AnotherMe context: businessCapabilityForPolicy=false", action)
+		}
+	}
+
+	// Read-only sweep must allow file reads and block file writes (#1317).
+	sweep := boundAnotherMe
+	sweep.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+	for _, readAct := range []string{"list_agent_files", "download_agent_file", "download_agent_document_asset"} {
+		policy, _ := LookupActionPolicy(readAct)
+		if err := enforceActionPolicy(ctx, sweep, readAct, policy); err != nil {
+			t.Errorf("%s in read_only_sweep: unexpected err=%v", readAct, err)
+		}
+	}
+	for _, writeAct := range []string{"replace_agent_document_body", "upload_agent_document_asset"} {
+		policy, _ := LookupActionPolicy(writeAct)
+		if err := enforceActionPolicy(ctx, sweep, writeAct, policy); !errors.Is(err, ErrReadOnlySweepForbidden) {
+			t.Errorf("%s in read_only_sweep: err=%v, want ErrReadOnlySweepForbidden", writeAct, err)
+		}
 	}
 }

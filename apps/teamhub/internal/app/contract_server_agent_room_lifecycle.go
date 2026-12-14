@@ -22,8 +22,13 @@ import (
 
 const cliActionCodeRoomDelete = "room.delete"
 
-type agentRoomLifecycleService interface {
+type agentRoomReadAuthorizer interface {
 	GetRoom(ctx context.Context, accountID, roomID string) (httpapi.Room, error)
+	IsAgentActiveRoomMember(ctx context.Context, tenantID, agentActorID, roomID string) (bool, error)
+}
+
+type agentRoomLifecycleService interface {
+	agentRoomReadAuthorizer
 	UpdateRoom(ctx context.Context, accountID, roomID string, request httpapi.RoomUpdateRequest) (httpapi.Room, error)
 	SetRoomArchive(ctx context.Context, accountID, roomID string, archived bool) (httpapi.Room, error)
 	PreflightDeleteRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
@@ -94,6 +99,33 @@ func verifyAgentRoomInTenant(
 	return room, nil
 }
 
+func verifyAgentRoomReadAccess(
+	ctx context.Context,
+	svc agentRoomReadAuthorizer,
+	auth agentauth.Authorization,
+	roomID string,
+) (httpapi.Room, error) {
+	if auth.Principal == nil {
+		return httpapi.Room{}, pgx.ErrNoRows
+	}
+	if auth.AgentType != "anotherme" || auth.ParticipantTaskID != "" {
+		if auth.ParticipantTaskID != "" {
+			ctxRoomID := strings.TrimSpace(auth.RoomID)
+			if ctxRoomID == "" || roomID != ctxRoomID {
+				return httpapi.Room{}, pgx.ErrNoRows
+			}
+		}
+		isMember, err := svc.IsAgentActiveRoomMember(ctx, auth.TenantID, auth.AgentActorID, roomID)
+		if err != nil {
+			return httpapi.Room{}, err
+		}
+		if !isMember {
+			return httpapi.Room{}, pgx.ErrNoRows
+		}
+	}
+	return verifyAgentRoomInTenant(ctx, svc, auth.SponsorAccountID, auth.TenantID, roomID)
+}
+
 func (a *App) getAgentRoom(c *gin.Context) {
 	auth, ok := a.authorizeSponsorScopedAction(c, "room_get", "Room read")
 	if !ok {
@@ -112,7 +144,7 @@ func (a *App) getAgentRoom(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Room service is unavailable")
 		return
 	}
-	room, err := verifyAgentRoomInTenant(c.Request.Context(), svc, auth.SponsorAccountID, auth.TenantID, roomID)
+	room, err := verifyAgentRoomReadAccess(c.Request.Context(), svc, auth, roomID)
 	if a.writeAgentRoomLifecycleError(c, "get agent room", err) {
 		return
 	}

@@ -42,9 +42,17 @@ func TestCrossAgentRoutineWritesBlockedInExternalNonOwnerContext(t *testing.T) {
 		t.Fatalf("validateCrossAgentWriteContext(clean) = (%q, %v), want (actor_specialist, nil)", got, err)
 	}
 
-	// Read-only cross-Agent listing still validates Room Context independently.
-	if got, err := validateCrossAgentContext(taintedRoomAuth, "actor_specialist"); err != nil || got != "actor_specialist" {
-		t.Fatalf("validateCrossAgentContext(tainted read) = (%q, %v)", got, err)
+	// Cross-Agent reads must also fail closed in external non-Owner contexts (#1296).
+	if got, err := validateCrossAgentContext(taintedRoomAuth, "actor_specialist"); !errors.Is(err, ErrForbidden) || got != "" {
+		t.Fatalf("validateCrossAgentContext(tainted read) = (%q, %v), want (\"\", ErrForbidden)", got, err)
+	}
+
+	svc := &Service{}
+	if _, err := svc.ListForTargetAgent(t.Context(), taintedRoomAuth, "actor_specialist", "", 10); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ListForTargetAgent(tainted) = %v, want ErrForbidden", err)
+	}
+	if _, err := svc.GetForTargetAgent(t.Context(), taintedRoomAuth, "actor_specialist", "rem_1"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("GetForTargetAgent(tainted) = %v, want ErrForbidden", err)
 	}
 }
 
@@ -218,5 +226,154 @@ func TestResolveSponsorSpecialistAuthorizationMatrix(t *testing.T) {
 				t.Fatalf("%s: err=%v want ErrForbidden", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestResolveSponsorSpecialistAnotherMeUsesUserArtifactOwnerNotCreator(t *testing.T) {
+	t.Parallel()
+
+	makeQueries := func(targetSponsor string, sponsorInRoom map[string]bool) *store.Queries {
+		return store.New(stubCrossAgentDB{
+			queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
+				switch {
+				case strings.Contains(sql, "ResolveReminderAgentRoomAuthority"):
+					return stubCrossAgentRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*string)) = "tenant_acme"
+						*(dest[1].(*string)) = "actor_bob_anotherme"
+						*(dest[2].(*string)) = "member"
+						*(dest[3].(*bool)) = false
+						return nil
+					}}
+				case strings.Contains(sql, "IsActiveRoomMember"):
+					actorID, _ := args[2].(string)
+					return stubCrossAgentRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*bool)) = sponsorInRoom[actorID]
+						return nil
+					}}
+				case strings.Contains(sql, "GetAgentRegistrationByActor"):
+					return stubCrossAgentRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*string)) = "actor_target"
+						*(dest[1].(*string)) = "tenant_acme"
+						*(dest[3].(*string)) = "active"
+						*(dest[13].(*string)) = targetSponsor
+						*(dest[15].(*string)) = "general"
+						return nil
+					}}
+				case strings.Contains(sql, "GetActor"):
+					actorID, _ := args[0].(string)
+					return stubCrossAgentRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*string)) = actorID
+						*(dest[1].(*string)) = "tenant_acme"
+						if actorID == "actor_bob" || actorID == "actor_admin" {
+							*(dest[2].(*string)) = "human"
+							*(dest[3].(*string)) = actorID
+							*(dest[4].(*pgtype.Text)) = pgtype.Text{String: "acct_" + actorID, Valid: true}
+						} else {
+							*(dest[2].(*string)) = "agent"
+							*(dest[3].(*string)) = "Specialist"
+						}
+						return nil
+					}}
+				default:
+					return stubCrossAgentRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+				}
+			},
+		})
+	}
+
+	// Simulate an admin-provisioned AnotherMe for Bob even if a caller constructed
+	// SponsorActorID=actor_admin: effectiveCrossAgentSponsorActorID MUST strictly
+	// use UserArtifactOwnerActorID (actor_bob), never actor_admin (#1297).
+	bobAnotherMe := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:                 "tenant_acme",
+			AgentActorID:             "actor_bob_anotherme",
+			AgentID:                  "agent_bob_anotherme",
+			AgentType:                "anotherme",
+			UserArtifactOwnerActorID: "actor_bob",
+			SponsorActorID:           "actor_admin",
+		},
+		Target: agentauth.Target{Kind: "room", ID: "room_shared"},
+		RoomID: "room_shared",
+	}
+
+	// Must REJECT Admin's private specialist even when both Admin and Bob are in room_shared.
+	bothInRoom := map[string]bool{"actor_admin": true, "actor_bob": true}
+	if _, err := resolveSponsorSpecialistInTx(t.Context(), makeQueries("actor_admin", bothInRoom), bobAnotherMe, "actor_target"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("admin-provisioned AnotherMe accessing Admin specialist: err=%v want ErrForbidden", err)
+	}
+
+	// Must ALLOW Bob's own specialist when Bob is in room_shared.
+	resolved, err := resolveSponsorSpecialistInTx(t.Context(), makeQueries("actor_bob", bothInRoom), bobAnotherMe, "actor_target")
+	if err != nil {
+		t.Fatalf("admin-provisioned AnotherMe accessing Bob's own specialist failed: %v", err)
+	}
+	if resolved.sponsor.ID != "actor_bob" {
+		t.Fatalf("resolved sponsor = %q, want actor_bob", resolved.sponsor.ID)
+	}
+
+	// Must REJECT if UserArtifactOwnerActorID is empty (never fall back to SponsorActorID).
+	noOwnerAnotherMe := bobAnotherMe
+	noOwnerAnotherMe.Principal = &agentcredential.Principal{
+		TenantID:       "tenant_acme",
+		AgentActorID:   "actor_bob_anotherme",
+		AgentID:        "agent_bob_anotherme",
+		AgentType:      "anotherme",
+		SponsorActorID: "actor_admin",
+	}
+	if _, err := resolveSponsorSpecialistInTx(t.Context(), makeQueries("actor_admin", bothInRoom), noOwnerAnotherMe, "actor_target"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("anotherme without UserArtifactOwnerActorID: err=%v want ErrForbidden", err)
+	}
+}
+
+type stubCrossAgentTx struct {
+	pgx.Tx
+	queryRowFn func(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s stubCrossAgentTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.queryRowFn(ctx, sql, args...)
+}
+
+func TestCrossAgentReadRejectsActiveNonOwnerExternalLinkInTx(t *testing.T) {
+	t.Parallel()
+
+	tx := stubCrossAgentTx{
+		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+			if strings.Contains(sql, "FROM agent_access_credentials") {
+				return stubCrossAgentRow{scanFn: func(dest ...any) error {
+					*(dest[0].(*bool)) = true
+					return nil
+				}}
+			}
+			return stubCrossAgentRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+		},
+	}
+	queries := store.New(stubCrossAgentDB{
+		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+			if strings.Contains(sql, "FindActiveNonOwnerExternalLinkForContext") {
+				return stubCrossAgentRow{scanFn: func(dest ...any) error {
+					*(dest[0].(*string)) = "ext_link_1"
+					*(dest[1].(*string)) = "slack"
+					*(dest[2].(*string)) = "External Guest"
+					return nil
+				}}
+			}
+			return stubCrossAgentRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+		},
+	})
+	cleanAuth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_acme",
+			AgentActorID:   "actor_caller",
+			AgentID:        "agent_caller",
+			AgentType:      "general",
+			SponsorActorID: "actor_owner",
+		},
+		Target: agentauth.Target{Kind: "room", ID: "room_ext"},
+		RoomID: "room_ext",
+	}
+	if _, err := resolveCrossAgentTargetDirectRoomReadTx(t.Context(), tx, queries, cleanAuth, "actor_target"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("resolveCrossAgentTargetDirectRoomReadTx with active external link: err=%v want ErrForbidden", err)
 	}
 }

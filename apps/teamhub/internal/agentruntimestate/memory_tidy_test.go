@@ -5,9 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestMemoryTidyCoordinatorCooldownAndConcurrency(t *testing.T) {
@@ -113,5 +118,187 @@ func TestHTTPMemoryTidyTrigger(t *testing.T) {
 	}
 	if res.Status != MemoryTidyStatusAlreadyRunning {
 		t.Fatalf("status = %q, want already_running", res.Status)
+	}
+}
+
+type stubMemoryTidyDB struct {
+	queryRowFn func(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s stubMemoryTidyDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (s stubMemoryTidyDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, nil
+}
+
+func (s stubMemoryTidyDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.queryRowFn(ctx, sql, args...)
+}
+
+type stubMemoryTidyRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r stubMemoryTidyRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
+}
+
+func TestResolveMemoryTidyTargetIsolationMatrix(t *testing.T) {
+	t.Parallel()
+
+	makeService := func(
+		members map[string]bool,
+		externalLinkActive bool,
+		targetStatus, targetType, targetSponsor string,
+	) *Service {
+		return &Service{
+			memoryTidyDB: stubMemoryTidyDB{
+				queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
+					switch {
+					case strings.Contains(sql, "IsActiveRoomMember"):
+						actorID, _ := args[2].(string)
+						return stubMemoryTidyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*bool)) = members[actorID]
+							return nil
+						}}
+					case strings.Contains(sql, "FindActiveNonOwnerExternalLinkForContext"):
+						if !externalLinkActive {
+							return stubMemoryTidyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+						}
+						return stubMemoryTidyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*string)) = "ext_link_1"
+							*(dest[1].(*string)) = "slack"
+							*(dest[2].(*string)) = "External Guest"
+							return nil
+						}}
+					case strings.Contains(sql, "GetAgentRegistrationByActor"):
+						actorID, _ := args[0].(string)
+						return stubMemoryTidyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*string)) = actorID
+							*(dest[1].(*string)) = "tenant_1"
+							*(dest[2].(*pgtype.Text)) = pgtype.Text{String: "mgmt_" + actorID, Valid: true}
+							*(dest[3].(*string)) = targetStatus
+							*(dest[13].(*string)) = targetSponsor
+							*(dest[15].(*string)) = targetType
+							return nil
+						}}
+					default:
+						return stubMemoryTidyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					}
+				},
+			},
+		}
+	}
+
+	// Self-tidy always succeeds for active caller without requiring Sponsor Room membership.
+	selfSvc := makeService(map[string]bool{}, false, "active", "general", "actor_alice")
+	selfTarget, err := selfSvc.ResolveMemoryTidyTarget(t.Context(), "tenant_1", "actor_caller", "actor_alice", "", "")
+	if err != nil || selfTarget.AgentActorID != "actor_caller" || selfTarget.AgentManagementID != "mgmt_actor_caller" {
+		t.Fatalf("self tidy = (%+v, %v), want active self target", selfTarget, err)
+	}
+
+	// Legitimate cross-Agent tidy (both caller and Sponsor are active Room members, clean Room,
+	// target is an active general specialist owned by Sponsor).
+	okSvc := makeService(map[string]bool{"actor_caller": true, "actor_alice": true}, false, "active", "general", "actor_alice")
+	okTarget, err := okSvc.ResolveMemoryTidyTarget(t.Context(), "tenant_1", "actor_caller", "actor_alice", "room_shared", "actor_spec")
+	if err != nil || okTarget.AgentActorID != "actor_spec" {
+		t.Fatalf("authorized cross-agent tidy = (%+v, %v), want actor_spec", okTarget, err)
+	}
+
+	// Unauthorized cross-Agent cases must all fail closed with ErrMemoryForbidden (#1297).
+	forbiddenCases := []struct {
+		name         string
+		sponsor      string
+		roomID       string
+		members      map[string]bool
+		externalLink bool
+		targetStatus string
+		targetType   string
+		targetOwner  string
+	}{
+		{
+			name:         "missing room context",
+			sponsor:      "actor_alice",
+			roomID:       "",
+			members:      map[string]bool{"actor_caller": true, "actor_alice": true},
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "missing sponsor actor",
+			sponsor:      "",
+			roomID:       "room_1",
+			members:      map[string]bool{"actor_caller": true, "actor_alice": true},
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "caller not in room",
+			sponsor:      "actor_alice",
+			roomID:       "room_1",
+			members:      map[string]bool{"actor_alice": true},
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "sponsor not in room (PoC 2E/2F)",
+			sponsor:      "actor_alice",
+			roomID:       "room_no_sponsor",
+			members:      map[string]bool{"actor_caller": true},
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "active external non-owner link in room",
+			sponsor:      "actor_alice",
+			roomID:       "room_ext",
+			members:      map[string]bool{"actor_caller": true, "actor_alice": true},
+			externalLink: true,
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "cross-human target owned by admin",
+			sponsor:      "actor_bob",
+			roomID:       "room_shared",
+			members:      map[string]bool{"actor_caller": true, "actor_bob": true, "actor_admin": true},
+			targetStatus: "active",
+			targetType:   "general",
+			targetOwner:  "actor_admin",
+		},
+		{
+			name:         "target is anotherme",
+			sponsor:      "actor_alice",
+			roomID:       "room_shared",
+			members:      map[string]bool{"actor_caller": true, "actor_alice": true},
+			targetStatus: "active",
+			targetType:   "anotherme",
+			targetOwner:  "actor_alice",
+		},
+		{
+			name:         "target is inactive",
+			sponsor:      "actor_alice",
+			roomID:       "room_shared",
+			members:      map[string]bool{"actor_caller": true, "actor_alice": true},
+			targetStatus: "archived",
+			targetType:   "general",
+			targetOwner:  "actor_alice",
+		},
+	}
+	for _, tc := range forbiddenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := makeService(tc.members, tc.externalLink, tc.targetStatus, tc.targetType, tc.targetOwner)
+			if _, err := svc.ResolveMemoryTidyTarget(t.Context(), "tenant_1", "actor_caller", tc.sponsor, tc.roomID, "actor_spec"); !errors.Is(err, ErrMemoryForbidden) {
+				t.Fatalf("%s: err=%v want ErrMemoryForbidden", tc.name, err)
+			}
+		})
 	}
 }

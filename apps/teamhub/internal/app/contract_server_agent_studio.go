@@ -30,17 +30,15 @@ func (a *App) studioService() agentStudioService {
 }
 
 // resolveAgentRedactFlag enforces redact=true by default and forbids redact=false
-// in restricted contexts (read_only_sweep, alter_ego Task, or General Agent).
+// in restricted contexts (read_only_sweep, external non-Owner, alter_ego Task,
+// or General Agent).
 func (a *App) resolveAgentRedactFlag(
 	c *gin.Context,
 	auth agentauth.Authorization,
 	requested *bool,
 ) (bool, bool) {
-	redact := true
-	if requested != nil {
-		redact = *requested
-	}
-	if !redact && (auth.IsReadOnlySweep() || auth.ParticipantTaskID != "" || auth.AgentType != "anotherme") {
+	redact, err := ResolveEffectiveRedact(auth, requested)
+	if err != nil {
 		a.writeAgentAPIError(
 			c,
 			http.StatusForbidden,
@@ -64,17 +62,24 @@ func parseOptionalQueryBool(c *gin.Context, name string) (*bool, bool) {
 	return &parsed, true
 }
 
-func (a *App) getAgentStudioSnapshot(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "studio_snapshot", "Live Studio")
-	if !ok {
-		return
-	}
+func (a *App) parseAndResolveAgentRedactQuery(
+	c *gin.Context,
+	auth agentauth.Authorization,
+) (bool, bool) {
 	reqRedact, validBool := parseOptionalQueryBool(c, "redact")
 	if !validBool {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "redact query flag must be true or false")
+		return false, false
+	}
+	return a.resolveAgentRedactFlag(c, auth, reqRedact)
+}
+
+func (a *App) getAgentStudioSnapshot(c *gin.Context) {
+	auth, ownerActorID, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "studio_snapshot", "Live Studio")
+	if !ok {
 		return
 	}
-	redact, allowed := a.resolveAgentRedactFlag(c, auth, reqRedact)
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
 	if !allowed {
 		return
 	}
@@ -83,7 +88,7 @@ func (a *App) getAgentStudioSnapshot(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Live Studio service is unavailable")
 		return
 	}
-	snap, err := svc.Snapshot(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, auth.SponsorActorID)
+	snap, err := svc.Snapshot(c.Request.Context(), ownerAccountID, auth.TenantID, ownerActorID)
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Error("load agent Live Studio snapshot", "request_id", c.GetString("request_id"), "error", err)
@@ -96,16 +101,11 @@ func (a *App) getAgentStudioSnapshot(c *gin.Context) {
 }
 
 func (a *App) getAgentStudioTimelapse(c *gin.Context) {
-	auth, ok := a.authorizeSponsorScopedAction(c, "studio_timelapse", "Live Studio timelapse")
+	auth, ownerActorID, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "studio_timelapse", "Live Studio timelapse")
 	if !ok {
 		return
 	}
-	reqRedact, validBool := parseOptionalQueryBool(c, "redact")
-	if !validBool {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "redact query flag must be true or false")
-		return
-	}
-	redact, allowed := a.resolveAgentRedactFlag(c, auth, reqRedact)
+	redact, allowed := a.parseAndResolveAgentRedactQuery(c, auth)
 	if !allowed {
 		return
 	}
@@ -140,7 +140,7 @@ func (a *App) getAgentStudioTimelapse(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Live Studio service is unavailable")
 		return
 	}
-	tl, err := svc.Timelapse(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, auth.SponsorActorID, windowStart, windowEnd, redact)
+	tl, err := svc.Timelapse(c.Request.Context(), ownerAccountID, auth.TenantID, ownerActorID, windowStart, windowEnd, redact)
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Error("load agent Live Studio timelapse", "request_id", c.GetString("request_id"), "error", err)

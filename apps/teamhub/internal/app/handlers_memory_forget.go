@@ -48,9 +48,6 @@ func (a *App) forgetAgentMemory(c *gin.Context) {
 	}
 	ownerActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
 	if ownerActorID == "" {
-		ownerActorID = strings.TrimSpace(auth.SponsorActorID)
-	}
-	if ownerActorID == "" {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Memory forget requires an owner-bound Another Me context")
 		return
 	}
@@ -98,6 +95,10 @@ func (a *App) tidyAgentMemory(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Memory tidy is forbidden in an external non-Owner context")
+		return
+	}
 	var request api.AgentTidyMemoryRequest
 	if !a.decodeAgentFacadeJSON(c, &request, true) {
 		return
@@ -106,11 +107,21 @@ func (a *App) tidyAgentMemory(c *gin.Context) {
 	if request.TargetAgentId != nil {
 		targetAgentID = strings.TrimSpace(*request.TargetAgentId)
 	}
+	sponsorActorID := strings.TrimSpace(auth.SponsorActorID)
+	if auth.AgentType == "anotherme" {
+		sponsorActorID = strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	}
+	crossAgent := targetAgentID != "" && targetAgentID != auth.AgentActorID
+	if crossAgent && (auth.Target.Kind != "room" || strings.TrimSpace(auth.RoomID) == "" || auth.ParticipantTaskID != "" || sponsorActorID == "") {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Cross-Agent memory tidy requires a Room Context with your active Sponsor present")
+		return
+	}
 	target, err := a.agentRuntimeState.ResolveMemoryTidyTarget(
 		c.Request.Context(),
 		auth.TenantID,
 		auth.AgentActorID,
-		auth.SponsorActorID,
+		sponsorActorID,
+		auth.RoomID,
 		targetAgentID,
 	)
 	switch {

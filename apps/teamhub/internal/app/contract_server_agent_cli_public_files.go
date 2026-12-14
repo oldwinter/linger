@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -31,9 +32,46 @@ func (a *App) authenticatePublicAgentFile(c *gin.Context) (agentcredential.Princ
 	return p, true
 }
 
+func (a *App) authorizeAgentAction(c *gin.Context, action string) (agentcredential.Principal, bool) {
+	token, ok := strictAgentBearer(c)
+	if !ok {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is required")
+		return agentcredential.Principal{}, false
+	}
+	if a.agentAuth == nil {
+		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
+		return agentcredential.Principal{}, false
+	}
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
+	switch {
+	case err == nil && auth.Principal != nil:
+		p := *auth.Principal
+		c.Request = c.Request.WithContext(agentcredential.WithPrincipal(c.Request.Context(), p))
+		return p, true
+	case errors.Is(err, agentauth.ErrCredentialInvalid):
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is invalid")
+		return agentcredential.Principal{}, false
+	case errors.Is(err, agentauth.ErrInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent command target is invalid")
+		return agentcredential.Principal{}, false
+	case errors.Is(err, agentauth.ErrReadOnlySweepForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document writes are forbidden under read_only_sweep policy")
+		return agentcredential.Principal{}, false
+	case errors.Is(err, agentauth.ErrExternalNonOwnerForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "File operation is forbidden in an external non-Owner context")
+		return agentcredential.Principal{}, false
+	case errors.Is(err, agentauth.ErrForbidden), err == nil:
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Agent file operation is forbidden")
+		return agentcredential.Principal{}, false
+	default:
+		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
+		return agentcredential.Principal{}, false
+	}
+}
+
 func (a *App) publicListAgentCLIFiles(c *gin.Context) {
 	params := contractParams[teamhubagentapi.PublicListAgentCLIFilesParams](c)
-	p, ok := a.authenticatePublicAgentFile(c)
+	p, ok := a.authorizeAgentAction(c, "list_agent_files")
 	if !ok {
 		return
 	}
@@ -70,7 +108,7 @@ func (a *App) publicListAgentCLIFiles(c *gin.Context) {
 func (a *App) publicDownloadAgentCLIFile(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicDownloadAgentCLIFileParams](c)
-	p, ok := a.authenticatePublicAgentFile(c)
+	p, ok := a.authorizeAgentAction(c, "download_agent_file")
 	if !ok {
 		return
 	}
@@ -106,7 +144,7 @@ func (a *App) publicDownloadAgentCLIFile(c *gin.Context) {
 func (a *App) publicReplaceAgentCLIDocumentBody(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicReplaceAgentCLIDocumentBodyParams](c)
-	p, ok := a.authenticatePublicAgentFile(c)
+	p, ok := a.authorizeAgentAction(c, "replace_agent_document_body")
 	if !ok {
 		return
 	}
