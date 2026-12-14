@@ -117,7 +117,7 @@ function parseGoOutputFlagCommands(goSource) {
 function evaluateGoIpv6PrefixCoverage(goStripped, allowNetaddrDelegation) {
   if (
     allowNetaddrDelegation &&
-    /\bnetaddr\.(?:IsPublicIP|IsDisallowedMetadataOrSpecial|IsRestricted)\s*\(/.test(
+    /\b(?:netaddr\.(?:IsPublicIP|IsDisallowedMetadataOrSpecial|IsRestricted)|(?:netguard|ng)\.(?:IsPublicIP|IsDisallowedIP))\s*\(/.test(
       goStripped,
     )
   ) {
@@ -126,19 +126,54 @@ function evaluateGoIpv6PrefixCoverage(goStripped, allowNetaddrDelegation) {
   const missing = [];
   if (!goStripped.includes('"64:ff9b::/96"')) missing.push("nat64_well_known");
   if (!goStripped.includes('"64:ff9b:1::/48"')) missing.push("nat64_local_use");
+  if (!goStripped.includes('"2001::/32"')) missing.push("teredo");
   if (!goStripped.includes('"2002::/16"')) missing.push("6to4");
   if (!goStripped.includes('"fec0::/10"')) missing.push("site_local");
+  if (!/\.Zone\(\)\s*!=\s*""/.test(goStripped)) missing.push("zone_id");
   return missing;
 }
 
-function evaluateByteIpv6Coverage(src, lang) {
+function evaluateByteIpv6Coverage(rawSrc, lang) {
+  // Strip // and /* */ comments before inspecting hex literals so commented-out
+  // constants can never satisfy the parity check (#1187).
+  const src = stripGoSourceComments(rawSrc);
   const missing = [];
+  if (lang === "ts-groups") {
+    const hasNat64Base =
+      /g0\s*===\s*0x0064\s*&&\s*g1\s*===\s*0xff9b/.test(src) &&
+      /g2\s*===\s*0\s*&&\s*g3\s*===\s*0\s*&&\s*g4\s*===\s*0\s*&&\s*g5\s*===\s*0/.test(
+        src,
+      );
+    const hasNat64Local =
+      /g0\s*===\s*0x0064\s*&&\s*g1\s*===\s*0xff9b[\s\S]{0,160}g2\s*===\s*0x0001/.test(
+        src,
+      );
+    const hasTeredo = /g0\s*===\s*0x2001\s*&&\s*g1\s*===\s*0x0000/.test(src);
+    const has6to4 = /g0\s*===\s*0x2002/.test(src);
+    const hasSiteLocal = /\(g0\s*&\s*0xffc0\)\s*===\s*0xfec0/.test(src);
+
+    if (!hasNat64Base) missing.push("nat64_well_known");
+    if (!hasNat64Local) missing.push("nat64_local_use");
+    if (!hasTeredo) missing.push("teredo");
+    if (!has6to4) missing.push("6to4");
+    if (!hasSiteLocal) missing.push("site_local");
+    return missing;
+  }
+
   const hasNat64Base =
     /0x00[\s\S]{0,60}0x64[\s\S]{0,60}0xff[\s\S]{0,60}0x9b/.test(src);
   const hasNat64Local =
     /0x00[\s\S]{0,60}0x64[\s\S]{0,60}0xff[\s\S]{0,60}0x9b[\s\S]{0,80}0x00[\s\S]{0,60}0x01/.test(
       src,
     );
+  const hasTeredo =
+    lang === "kt"
+      ? /b\[0\]\s*==\s*0x20[\s\S]{0,30}b\[1\]\s*==\s*0x01[\s\S]{0,30}b\[2\]\s*==\s*0x00[\s\S]{0,30}b\[3\]\s*==\s*0x00/.test(
+          src,
+        )
+      : /bytes\[0\]\s*===\s*0x20[\s\S]{0,30}bytes\[1\]\s*===\s*0x01[\s\S]{0,30}bytes\[2\]\s*===\s*0x00[\s\S]{0,30}bytes\[3\]\s*===\s*0x00/.test(
+          src,
+        );
   const has6to4 =
     lang === "kt"
       ? /b\[0\]\s*==\s*0x20\s*&&\s*b\[1\]\s*==\s*0x02/.test(src)
@@ -150,16 +185,31 @@ function evaluateByteIpv6Coverage(src, lang) {
 
   if (!hasNat64Base) missing.push("nat64_well_known");
   if (!hasNat64Local) missing.push("nat64_local_use");
+  if (!hasTeredo) missing.push("teredo");
   if (!has6to4) missing.push("6to4");
   if (!hasSiteLocal) missing.push("site_local");
   return missing;
 }
 
+function extractScopedGoSlice(goStripped, scope) {
+  if (!scope) return goStripped;
+  const parts = [];
+  for (const fnName of scope.functions ?? []) {
+    const body = readGoFnBlock(goStripped, fnName);
+    if (body) parts.push(body);
+  }
+  for (const varName of scope.vars ?? []) {
+    const block = extractLiteralObjectBlock(goStripped, varName);
+    if (block) parts.push(block);
+  }
+  return parts.length > 0 ? parts.join("\n") : goStripped;
+}
+
 /**
- * Guard 17 (#1153 / #1126 / #1179, monotonic subset): Ensures outbound SSRF
- * validators across Go, TypeScript, and Kotlin stay aligned on reserved IPv6
- * tunneling/NAT64/site-local prefixes (64:ff9b::/96, 64:ff9b:1::/48, 2002::/16,
- * fec0::/10).
+ * Guard 17 (#1153 / #1126 / #1179 / #1187, monotonic subset): Ensures all 12
+ * outbound SSRF validators across Go, TypeScript, and Kotlin stay aligned on
+ * reserved IPv6 tunneling/NAT64/site-local prefixes (64:ff9b::/96,
+ * 64:ff9b:1::/48, 2001::/32, 2002::/16, fec0::/10) and IPv6 zone-ID rejection.
  */
 export function checkCrossPlatformIpv6SsrfParity(
   repoRoot = REPO_FALLBACK,
@@ -171,6 +221,11 @@ export function checkCrossPlatformIpv6SsrfParity(
       rel: "packages/secguard-go/netaddr/netaddr.go",
       kind: "go",
       allowDelegation: false,
+    },
+    {
+      name: "service-kit-ts",
+      rel: "packages/service-kit/src/netaddr.ts",
+      kind: "ts-groups",
     },
     {
       name: "desktop-updater",
@@ -189,10 +244,50 @@ export function checkCrossPlatformIpv6SsrfParity(
       kind: "kt",
     },
     {
+      name: "teamhub-urlpreview",
+      rel: "apps/teamhub/internal/urlpreview/probe.go",
+      kind: "go",
+      allowDelegation: true,
+    },
+    {
+      name: "daemon-mcpproxy",
+      rel: "apps/computer/local-daemon/internal/linger/mcpproxy/ssrf.go",
+      kind: "go",
+      allowDelegation: true,
+    },
+    {
+      name: "daemon-worldradio",
+      rel: "apps/computer/local-daemon/internal/worldradio/ssrf.go",
+      kind: "go",
+      allowDelegation: true,
+    },
+    {
       name: "web-installer",
       rel: "apps/web-installer/internal/manifest/manifest.go",
       kind: "go",
       allowDelegation: true,
+    },
+    {
+      name: "teamhub-sso",
+      rel: "apps/teamhub/internal/enterprise/sso/ssrf.go",
+      kind: "go",
+      allowDelegation: true,
+    },
+    {
+      name: "teamhub-inferencepool",
+      rel: "apps/teamhub/internal/enterprise/inferencepool/ssrf.go",
+      kind: "go",
+      allowDelegation: true,
+    },
+    {
+      name: "teamhub-byok",
+      rel: "apps/teamhub/internal/app/contract_server_agent_models.go",
+      kind: "go",
+      allowDelegation: true,
+      goScope: {
+        vars: ["byokBlockedPrefixes"],
+        functions: ["validateByokProbeBaseURL", "isPublicRoutableByokAddr"],
+      },
     },
   ];
 
@@ -212,8 +307,12 @@ export function checkCrossPlatformIpv6SsrfParity(
     const raw = fs.readFileSync(abs, "utf8");
     let missing;
     if (target.kind === "go") {
-      missing = evaluateGoIpv6PrefixCoverage(
+      const goStripped = extractScopedGoSlice(
         stripGoSourceComments(raw),
+        target.goScope,
+      );
+      missing = evaluateGoIpv6PrefixCoverage(
+        goStripped,
         target.allowDelegation,
       );
     } else {
@@ -225,7 +324,7 @@ export function checkCrossPlatformIpv6SsrfParity(
       discoveredGaps.push(token);
       if (!legacyAllowed.has(token)) {
         violations.push(
-          `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) is missing IPv6 SSRF guard for "${gap}" (#1153 / #1126 / #1179).`,
+          `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) is missing IPv6 SSRF guard for "${gap}" (#1153 / #1126 / #1179 / #1187).`,
         );
       }
     }
