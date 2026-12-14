@@ -25,6 +25,12 @@ import {
   checkGoCasefoldByteSliceSafety,
   checkWorldRadioCspAirgapBoundary,
 } from "./v060-hardening-ratchet.mjs";
+import {
+  checkChromeExtensionCdpTakeoverBoundary,
+  checkPrivacyAirlockStrictJsonBoundary,
+  checkReadOnlyGitAndPrecheckConfinement,
+  checkVoiceMeetingCoachIsolationBoundary,
+} from "./wave2-security-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -921,6 +927,10 @@ export function runAllAntiRegressionRatchets(
     checkCrossPlatformIpv6SsrfParity(repoRoot, baseline),
     checkPermissionOutputGuardParity(repoRoot),
     checkApfsSymlinkAndWebhookRedactionBoundary(repoRoot),
+    checkChromeExtensionCdpTakeoverBoundary(repoRoot),
+    checkVoiceMeetingCoachIsolationBoundary(repoRoot),
+    checkPrivacyAirlockStrictJsonBoundary(repoRoot),
+    checkReadOnlyGitAndPrecheckConfinement(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
