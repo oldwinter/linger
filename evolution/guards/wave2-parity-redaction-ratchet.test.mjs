@@ -386,6 +386,55 @@ func redactRunTextSecrets(raw string) string { return runSecretPEMPattern.Replac
     );
   });
 
+  test("Guard 29 compiles Go RE2 (?P<name>...) PEM regexes and fails closed on uncompilable patterns (#1363)", () => {
+    // PoC 1: Go RE2 named capture group (?P<hdr>...) without EOF branch must compile and catch truncated PEM leak.
+    withTempRepo(
+      makeAutomationRedactionFixtures({
+        "apps/teamhub/internal/reminder/runs_sanitize.go": `package reminder
+import "regexp"
+var runSecretPEMPattern = regexp.MustCompile(\`(?is)(?P<hdr>-----begin [a-z0-9 -]*private key(?: block)?-----)[\\s\\S]*?-----end [a-z0-9 -]*private key(?: block)?-----\`)
+func truncateRunText(raw string, limit int) string { return raw }
+func redactRunTextSecrets(raw string) string { return runSecretPEMPattern.ReplaceAllString(raw, "[REDACTED]") }
+`,
+      }),
+      (dir) => {
+        const res = checkAutomationRunSecretRedactionCompleteness(dir, {
+          automation_run_redaction_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.equal(res.measured.pemCoverage.uncompilablePatternCount, 0);
+        assert.equal(res.measured.pemCoverage.coversFull, true);
+        assert.equal(res.measured.pemCoverage.coversTruncated, false);
+        assert.deepEqual(res.measured.observedGaps, ["pem-truncated-body"]);
+      },
+    );
+
+    // PoC 2: Uncompilable Go RE2 pattern (e.g. (?U) or POSIX class) must fail closed, never pass via substring hints.
+    withTempRepo(
+      makeAutomationRedactionFixtures({
+        "apps/teamhub/internal/reminder/runs_sanitize.go": `package reminder
+import "regexp"
+var runSecretPEMPattern = regexp.MustCompile(\`(?isU)-----begin [[:alpha:]]+ private key-----[\\s\\S]*?-----end private key-----\`)
+func truncateRunText(raw string, limit int) string { return raw }
+func redactRunTextSecrets(raw string) string { return runSecretPEMPattern.ReplaceAllString(raw, "[REDACTED]") }
+`,
+      }),
+      (dir) => {
+        const res = checkAutomationRunSecretRedactionCompleteness(dir, {
+          automation_run_redaction_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.equal(res.measured.pemCoverage.uncompilablePatternCount, 1);
+        assert.equal(res.measured.pemCoverage.coversFull, false);
+        assert.equal(res.measured.pemCoverage.coversTruncated, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "pem-multiline-body",
+          "pem-truncated-body",
+        ]);
+      },
+    );
+  });
+
   test("Guard 30 catches missing anti-PID-reuse / L1 daemon preservation and ratchets down #1302 fixes", () => {
     withTempRepo(
       makeLineageFixtures({

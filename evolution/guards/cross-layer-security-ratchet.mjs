@@ -205,11 +205,102 @@ function extractScopedGoSlice(goStripped, scope) {
   return parts.length > 0 ? parts.join("\n") : goStripped;
 }
 
+function stripZoneIfBlocks(goBody) {
+  let out = goBody;
+  const zoneIfRe =
+    /\bif\s+[^{]*strings\.Contains\s*\([^,]+,\s*"%"\s*\)[^{]*\{/g;
+  const spans = [];
+  let m;
+  while ((m = zoneIfRe.exec(goBody)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let quote = null;
+    for (let i = openIdx; i < goBody.length; i += 1) {
+      const ch = goBody[i];
+      if (quote) {
+        if (quote !== "`" && ch === "\\") {
+          i += 1;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          spans.push([m.index, i + 1]);
+          break;
+        }
+      }
+    }
+  }
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const [start, end] = spans[i];
+    out = `${out.slice(0, start)}\n${out.slice(end)}`;
+  }
+  return out;
+}
+
+const DOT_STRIP_EXPR_RE =
+  /(?:\bstrings\.Trim(?:Right|Suffix)\s*\([^,\n]+,\s*"\."\s*\)|\bnetaddr\.NormalizeHost\s*\()/;
+
+function evaluateGoTrailingDotIpProtection(fileStripped, fnName) {
+  const fnBody = readGoFnBlock(fileStripped, fnName);
+  if (!fnBody) return false;
+  if (/\bnetaddr\.Validate(?:Public)?HostSyntax\s*\(/.test(fnBody)) {
+    return true;
+  }
+
+  const scanBody = stripZoneIfBlocks(fnBody);
+  const dotStrippedVars = new Set();
+  const assignRe = /\b([A-Za-z_]\w*)\s*:?=\s*([^\n]+)/g;
+  let am;
+  while ((am = assignRe.exec(scanBody)) !== null) {
+    const [, varName, rhs] = am;
+    if (DOT_STRIP_EXPR_RE.test(rhs)) {
+      dotStrippedVars.add(varName);
+      continue;
+    }
+    const helperMatch = /\b([A-Za-z_]\w*)\s*\(/.exec(rhs);
+    if (helperMatch) {
+      const helperBody = readGoFnBlock(fileStripped, helperMatch[1]);
+      if (helperBody && DOT_STRIP_EXPR_RE.test(helperBody)) {
+        dotStrippedVars.add(varName);
+      }
+    }
+  }
+
+  const parseRe =
+    /\b(?:netip\.ParseAddr|net\.ParseIP)\s*\(\s*([^)\n]+(?:\([^)\n]*\))?)\s*\)/g;
+  let pm;
+  while ((pm = parseRe.exec(scanBody)) !== null) {
+    const arg = pm[1].trim();
+    if (dotStrippedVars.has(arg) || DOT_STRIP_EXPR_RE.test(arg)) {
+      return true;
+    }
+    const inlineHelper = /^([A-Za-z_]\w*)\s*\(/.exec(arg);
+    if (inlineHelper) {
+      const helperBody = readGoFnBlock(fileStripped, inlineHelper[1]);
+      if (helperBody && DOT_STRIP_EXPR_RE.test(helperBody)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Guard 17 (#1153 / #1126 / #1179 / #1187, monotonic subset): Ensures all 12
- * outbound SSRF validators across Go, TypeScript, and Kotlin stay aligned on
- * reserved IPv6 tunneling/NAT64/site-local prefixes (64:ff9b::/96,
- * 64:ff9b:1::/48, 2001::/32, 2002::/16, fec0::/10) and IPv6 zone-ID rejection.
+ * Guard 17 (#1153 / #1126 / #1179 / #1187 / #1362, monotonic subset): Ensures
+ * all 12 outbound SSRF validators across Go, TypeScript, and Kotlin stay
+ * aligned on reserved IPv6 tunneling/NAT64/site-local prefixes (64:ff9b::/96,
+ * 64:ff9b:1::/48, 2001::/32, 2002::/16, fec0::/10) and IPv6 zone-ID rejection,
+ * and ensures all 9 Go URL/host SSRF validators strip trailing DNS dots before
+ * IP literal parsing (blocking http://169.254.169.254.:80 bypasses, #1362).
  */
 export function checkCrossPlatformIpv6SsrfParity(
   repoRoot = REPO_FALLBACK,
@@ -221,6 +312,7 @@ export function checkCrossPlatformIpv6SsrfParity(
       rel: "packages/secguard-go/netaddr/netaddr.go",
       kind: "go",
       allowDelegation: false,
+      trailingDotUrlFn: "ValidateHostSyntax",
     },
     {
       name: "service-kit-ts",
@@ -237,6 +329,7 @@ export function checkCrossPlatformIpv6SsrfParity(
       rel: "mobile/internal/config/world_radio_url_guard.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "validateWorldRadioPublicHost",
     },
     {
       name: "android-kt",
@@ -248,42 +341,49 @@ export function checkCrossPlatformIpv6SsrfParity(
       rel: "apps/teamhub/internal/urlpreview/probe.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "checkHostSyntaxWithPolicy",
     },
     {
       name: "daemon-mcpproxy",
       rel: "apps/computer/local-daemon/internal/linger/mcpproxy/ssrf.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "ValidateExternalMCPURL",
     },
     {
       name: "daemon-worldradio",
       rel: "apps/computer/local-daemon/internal/worldradio/ssrf.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "validatePublicHost",
     },
     {
       name: "web-installer",
       rel: "apps/web-installer/internal/manifest/manifest.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "IsRestrictedNetworkHost",
     },
     {
       name: "teamhub-sso",
       rel: "apps/teamhub/internal/enterprise/sso/ssrf.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "ValidateEndpointURL",
     },
     {
       name: "teamhub-inferencepool",
       rel: "apps/teamhub/internal/enterprise/inferencepool/ssrf.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "ValidateNodeURL",
     },
     {
       name: "teamhub-byok",
       rel: "apps/teamhub/internal/app/contract_server_agent_models.go",
       kind: "go",
       allowDelegation: true,
+      trailingDotUrlFn: "validateByokProbeBaseURL",
       goScope: {
         vars: ["byokBlockedPrefixes"],
         functions: ["validateByokProbeBaseURL", "isPublicRoutableByokAddr"],
@@ -292,7 +392,11 @@ export function checkCrossPlatformIpv6SsrfParity(
   ];
 
   const legacyAllowed = new Set(baseline?.ipv6_ssrf_parity_legacy_gaps ?? []);
+  const trailingDotLegacyAllowed = new Set(
+    baseline?.ssrf_trailing_dot_ip_legacy_gaps ?? [],
+  );
   const discoveredGaps = [];
+  const discoveredTrailingDotGaps = [];
   const violations = [];
   const perTarget = {};
 
@@ -306,19 +410,36 @@ export function checkCrossPlatformIpv6SsrfParity(
     }
     const raw = fs.readFileSync(abs, "utf8");
     let missing;
+    let trailingDotOk = null;
     if (target.kind === "go") {
-      const goStripped = extractScopedGoSlice(
-        stripGoSourceComments(raw),
-        target.goScope,
-      );
+      const fullGoStripped = stripGoSourceComments(raw);
+      const goStripped = extractScopedGoSlice(fullGoStripped, target.goScope);
       missing = evaluateGoIpv6PrefixCoverage(
         goStripped,
         target.allowDelegation,
       );
+      if (target.trailingDotUrlFn) {
+        trailingDotOk = evaluateGoTrailingDotIpProtection(
+          fullGoStripped,
+          target.trailingDotUrlFn,
+        );
+        if (!trailingDotOk) {
+          const tdToken = `${target.name}:trailing_dot_ip`;
+          discoveredTrailingDotGaps.push(tdToken);
+          if (!trailingDotLegacyAllowed.has(tdToken)) {
+            violations.push(
+              `[cross-platform-ipv6-ssrf-parity] ${target.rel} (${target.name}) ${target.trailingDotUrlFn}() must strip trailing DNS dots before IP literal parsing to block trailing-dot SSRF bypasses such as http://169.254.169.254.:80 (#1362).`,
+            );
+          }
+        }
+      }
     } else {
       missing = evaluateByteIpv6Coverage(raw, target.kind);
     }
-    perTarget[target.name] = { file: target.rel, missing };
+    perTarget[target.name] =
+      trailingDotOk === null
+        ? { file: target.rel, missing }
+        : { file: target.rel, missing, trailingDotOk };
     for (const gap of missing) {
       const token = `${target.name}:${gap}`;
       discoveredGaps.push(token);
@@ -334,17 +455,27 @@ export function checkCrossPlatformIpv6SsrfParity(
   const retired = [...legacyAllowed]
     .filter((token) => !discoveredSet.has(token))
     .sort();
-  const ratchetDownCandidates =
-    retired.length > 0
-      ? [
-          {
-            guard: "cross-platform-ipv6-ssrf-parity",
-            file: "evolution/guards/ratchet-baselines.json",
-            baseline: [...legacyAllowed].sort(),
-            actual: discoveredGaps.sort(),
-          },
-        ]
-      : [];
+  const ratchetDownCandidates = [];
+  if (retired.length > 0) {
+    ratchetDownCandidates.push({
+      guard: "cross-platform-ipv6-ssrf-parity",
+      file: "evolution/guards/ratchet-baselines.json",
+      baseline: [...legacyAllowed].sort(),
+      actual: discoveredGaps.sort(),
+    });
+  }
+  const trailingDotSet = new Set(discoveredTrailingDotGaps);
+  for (const legacyToken of [...trailingDotLegacyAllowed].sort()) {
+    if (!trailingDotSet.has(legacyToken)) {
+      ratchetDownCandidates.push({
+        guard: "cross-platform-ipv6-ssrf-parity",
+        file: "ssrf_trailing_dot_ip_legacy_gaps",
+        baseline: legacyToken,
+        actual: "fixed",
+        reason: `Trailing-dot IP SSRF gap "${legacyToken}" is now fixed; tighten ssrf_trailing_dot_ip_legacy_gaps in ratchet-baselines.json (#1362).`,
+      });
+    }
+  }
 
   return {
     id: "cross-platform-ipv6-ssrf-parity",
@@ -353,6 +484,7 @@ export function checkCrossPlatformIpv6SsrfParity(
       validatorsChecked: targets.length,
       perTarget,
       gaps: discoveredGaps.sort(),
+      trailingDotGaps: discoveredTrailingDotGaps.sort(),
     },
     violations,
     ratchetDownCandidates,

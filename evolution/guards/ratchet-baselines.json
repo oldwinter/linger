@@ -57,6 +57,10 @@
   "slim_pack_wiring_legacy_gaps": [],
   "go_casefold_slice_legacy_sites": {},
   "ipv6_ssrf_parity_legacy_gaps": [],
+  "ssrf_trailing_dot_ip_legacy_gaps": [
+    "teamhub-inferencepool:trailing_dot_ip",
+    "teamhub-sso:trailing_dot_ip"
+  ],
   "readonly_git_diff_non_value_flag_legacy_sites": [],
   "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [],
