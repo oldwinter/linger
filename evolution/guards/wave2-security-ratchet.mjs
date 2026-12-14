@@ -17,6 +17,35 @@ import {
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
+const DEFAULT_BASELINE_PATH = path.join(GUARD_DIR, "ratchet-baselines.json");
+
+const FORBIDDEN_GIT_DIFF_NON_VALUE_FLAGS = new Set([
+  "-U",
+  "--unified",
+  "-M",
+  "--find-renames",
+  "-C",
+  "--find-copies",
+  "-B",
+  "--break-rewrites",
+  "--stat",
+  "--shortstat",
+  "--numstat",
+  "--dirstat",
+  "--color",
+  "--word-diff",
+  "--color-moved",
+  "--submodule",
+  "--ignore-submodules",
+  "--no-index",
+]);
+
+function loadGuardBaseline(baseline) {
+  if (baseline && typeof baseline === "object") {
+    return baseline;
+  }
+  return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
+}
 
 function stripJsComments(source) {
   let out = "";
@@ -583,12 +612,16 @@ export function checkPrivacyAirlockStrictJsonBoundary(
 }
 
 /**
- * Guard 23 (#1233, zero-debt): Locks read-only git subcommand bundled
- * short-flag / parse-options abbreviation blocking (git blame/annotate -S,
- * ls-files -X, diff/log/show -O) and precheck WorkspaceGrant confinement.
+ * Guard 23 (#1233 / #1273, zero-debt + monotonic non-value flag ratchet): Locks
+ * read-only git subcommand bundled short-flag / parse-options abbreviation
+ * blocking (git blame/annotate -S, ls-files -X, diff/log/show -O), prevents
+ * attached-only/boolean git diff flags from skipping next-token workspace path
+ * checks in isGitDiffNonPathValueFlag, and locks precheck WorkspaceGrant
+ * confinement.
  */
 export function checkReadOnlyGitAndPrecheckConfinement(
   repoRoot = REPO_ROOT_DEFAULT,
+  baseline = null,
 ) {
   const guardId = "readonly-git-flag-and-precheck-confinement";
   const rels = {
@@ -738,12 +771,59 @@ export function checkReadOnlyGitAndPrecheckConfinement(
     }
   }
 
+  const effectiveBaseline = loadGuardBaseline(baseline);
+  const allowedLegacyDiffFlags = new Set(
+    effectiveBaseline.readonly_git_diff_non_value_flag_legacy_sites ?? [],
+  );
+  const diffValueFlagFn = readGoFnBlock(
+    loaded.sweep,
+    "isGitDiffNonPathValueFlag",
+  );
+  const presentForbiddenDiffFlags = [];
+  if (diffValueFlagFn) {
+    const quotedRe = /"([^"\n]+)"/g;
+    const seen = new Set();
+    let match;
+    while ((match = quotedRe.exec(diffValueFlagFn)) !== null) {
+      const flag = match[1];
+      if (FORBIDDEN_GIT_DIFF_NON_VALUE_FLAGS.has(flag) && !seen.has(flag)) {
+        seen.add(flag);
+        presentForbiddenDiffFlags.push(flag);
+      }
+    }
+    presentForbiddenDiffFlags.sort();
+  }
+
+  for (const flag of presentForbiddenDiffFlags) {
+    if (!allowedLegacyDiffFlags.has(flag)) {
+      violations.push(
+        `[${guardId}] isGitDiffNonPathValueFlag in ${rels.sweep} lists attached-only/boolean git diff flag "${flag}", causing validateReadOnlyGitDiff to skip workspace path checks on the next argument (implicit --no-index host file read, #1273).`,
+      );
+    }
+  }
+
+  const ratchetDownCandidates = [];
+  const presentSet = new Set(presentForbiddenDiffFlags);
+  for (const legacyFlag of [...allowedLegacyDiffFlags].sort()) {
+    if (!presentSet.has(legacyFlag)) {
+      ratchetDownCandidates.push({
+        guard: guardId,
+        target: "readonly_git_diff_non_value_flag_legacy_sites",
+        flag: legacyFlag,
+        reason: `Legacy forbidden git diff flag "${legacyFlag}" was removed from isGitDiffNonPathValueFlag; tighten ratchet-baselines.json (#1273).`,
+      });
+    }
+  }
+
   return {
     id: guardId,
     ok: violations.length === 0,
-    measured: { checkedFiles: Object.values(rels) },
+    measured: {
+      checkedFiles: Object.values(rels),
+      gitDiffNonValueFlagsPresent: presentForbiddenDiffFlags,
+    },
     violations,
-    ratchetDownCandidates: [],
+    ratchetDownCandidates,
   };
 }
 

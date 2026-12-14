@@ -78,5 +78,6 @@
     "web-installer:site_local",
     "web-installer:teredo",
     "web-installer:zone_id"
-  ]
+  ],
+  "readonly_git_diff_non_value_flag_legacy_sites": ["-U"]
 }
