@@ -68,21 +68,21 @@ type AssetKind string
 
 // Supported AssetKind values for mirrored and snapshotted files.
 const (
-	AssetKindReadme      AssetKind = "readme"
-	AssetKindManifest    AssetKind = "manifest"
+	AssetKindReadme       AssetKind = "readme"
+	AssetKindManifest     AssetKind = "manifest"
 	AssetKindUserProfile  AssetKind = "user_profile"
 	AssetKindStyleProfile AssetKind = "style_profile"
 	AssetKindRules        AssetKind = "rules"
-	AssetKindAgentSoul   AssetKind = "agent_soul"
-	AssetKindAgentMemory AssetKind = "agent_memory"
-	AssetKindSummary     AssetKind = "agent_summary"
-	AssetKindJournal     AssetKind = "agent_journal"
-	AssetKindSession     AssetKind = "agent_session"
-	AssetKindRoutines    AssetKind = "agent_routines"
-	AssetKindLookAround  AssetKind = "agent_look_around"
-	AssetKindMCPs        AssetKind = "agent_mcps"
-	AssetKindConnectors  AssetKind = "agent_connectors"
-	AssetKindSkillFile   AssetKind = "agent_skill_file"
+	AssetKindAgentSoul    AssetKind = "agent_soul"
+	AssetKindAgentMemory  AssetKind = "agent_memory"
+	AssetKindSummary      AssetKind = "agent_summary"
+	AssetKindJournal      AssetKind = "agent_journal"
+	AssetKindSession      AssetKind = "agent_session"
+	AssetKindRoutines     AssetKind = "agent_routines"
+	AssetKindLookAround   AssetKind = "agent_look_around"
+	AssetKindMCPs         AssetKind = "agent_mcps"
+	AssetKindConnectors   AssetKind = "agent_connectors"
+	AssetKindSkillFile    AssetKind = "agent_skill_file"
 )
 
 // FileSyncStatus describes the relationship between authority, manifest baseline, and disk.

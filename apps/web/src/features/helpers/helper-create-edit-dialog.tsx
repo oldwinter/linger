@@ -1199,6 +1199,7 @@ export function HelperCreateEditDialog({
                         <button
                           aria-label={t(m.neverRemoveAction, { rule })}
                           className="shrink-0 rounded-full p-0.5 text-app-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          data-voice-risk="never"
                           onClick={() => toggleNeverRule(rule)}
                           type="button"
                         >

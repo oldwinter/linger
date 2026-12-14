@@ -417,6 +417,7 @@ export function CorrectionRuleCard({
               <button
                 aria-expanded={showEvidence}
                 className="inline-flex items-center gap-1 text-2xs text-app-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-close={showEvidence ? "" : undefined}
                 onClick={() => setShowEvidence((prev) => !prev)}
                 type="button"
               >

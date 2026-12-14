@@ -262,7 +262,12 @@ export function StyleProfileStudioDialog({
             {t(m.viewInMirrorLink)}
           </Link>
           <div className="flex items-center gap-2">
-            <Button onClick={onClose} tone="ghost" type="button">
+            <Button
+              data-voice-close
+              onClick={onClose}
+              tone="ghost"
+              type="button"
+            >
               {t(commonMessages.close)}
             </Button>
             <Button

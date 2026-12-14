@@ -52,19 +52,19 @@ type AgentMirrorInput struct {
 
 // AgentSoulFrontmatter is the YAML header of agents/<dir>/SOUL.md.
 type AgentSoulFrontmatter struct {
-	ActorID               string `yaml:"actor_id"`
-	Name                  string `yaml:"name"`
-	Description           string `yaml:"description"`
-	AgentType             string `yaml:"agent_type"`
-	Status                string `yaml:"status"`
+	ActorID               string   `yaml:"actor_id"`
+	Name                  string   `yaml:"name"`
+	Description           string   `yaml:"description"`
+	AgentType             string   `yaml:"agent_type"`
+	Status                string   `yaml:"status"`
 	HelperPurpose         string   `yaml:"helper_purpose,omitempty"`
 	HelperRule            string   `yaml:"helper_rule"`
 	NeverRules            []string `yaml:"never_rules,omitempty"`
 	AvatarKey             string   `yaml:"avatar_key,omitempty"`
-	ConfigurationRevision int64  `yaml:"configuration_revision"`
-	Editable              bool   `yaml:"editable"`
-	ReadOnlyReason        string `yaml:"readonly_reason,omitempty"`
-	UpdatedAt             string `yaml:"updated_at,omitempty"`
+	ConfigurationRevision int64    `yaml:"configuration_revision"`
+	Editable              bool     `yaml:"editable"`
+	ReadOnlyReason        string   `yaml:"readonly_reason,omitempty"`
+	UpdatedAt             string   `yaml:"updated_at,omitempty"`
 }
 
 // ParsedAgentSoul holds editable fields parsed from an externally edited SOUL.md.
