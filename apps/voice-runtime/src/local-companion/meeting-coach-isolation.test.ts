@@ -391,12 +391,12 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
     ).toBe(200);
 
     // Verify strict state isolation across account:alice, account:bob, and default.
-    const aliceState = (await (
-      await fetch(
-        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice&ownerAccountId=account_alice`,
-        { headers: { authorization: `Bearer ${authToken}` } },
-      )
-    ).json()) as {
+    const aliceStateRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice&ownerAccountId=account_alice&sessionId=sess_alice_1`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(aliceStateRes.status).toBe(200);
+    const aliceState = (await aliceStateRes.json()) as {
       quietMode: boolean;
       cards: Array<{ speaker: string }>;
       pinnedCardIds: string[];
@@ -406,12 +406,12 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
     expect(aliceState.cards.length).toBeGreaterThanOrEqual(1);
     expect(aliceState.cards.every((c) => c.speaker === "Alice")).toBe(true);
 
-    const bobState = (await (
-      await fetch(
-        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:bob&ownerAccountId=account_bob`,
-        { headers: { authorization: `Bearer ${authToken}` } },
-      )
-    ).json()) as {
+    const bobStateRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:bob&ownerAccountId=account_bob&sessionId=sess_bob_1`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(bobStateRes.status).toBe(200);
+    const bobState = (await bobStateRes.json()) as {
       quietMode: boolean;
       cards: Array<{ speaker: string }>;
       pinnedCardIds: string[];
@@ -430,15 +430,37 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
     expect(defaultState.cards).toHaveLength(0);
     expect(defaultState.windowChunkCount).toBe(0);
 
-    // Reading Alice's scope with a mismatched sessionId returns empty state (zero leakage).
-    const wrongSessionRead = (await (
-      await fetch(
-        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice&sessionId=sess_other`,
+    // Reading Alice's non-default scope without ownerAccountId is rejected with 403.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice&sessionId=sess_other`,
+          { headers: { authorization: `Bearer ${authToken}` } },
+        )
+      ).status,
+    ).toBe(403);
+
+    // Reading Alice's scope with matching owner but missing or mismatched sessionId returns empty state (zero leakage).
+    for (const query of [
+      "scopeKey=account:alice&ownerAccountId=account_alice",
+      "scopeKey=account:alice&ownerAccountId=account_alice&sessionId=sess_other",
+    ]) {
+      const hiddenReadRes = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?${query}`,
         { headers: { authorization: `Bearer ${authToken}` } },
-      )
-    ).json()) as { cards: unknown[]; windowChunkCount: number };
-    expect(wrongSessionRead.cards).toHaveLength(0);
-    expect(wrongSessionRead.windowChunkCount).toBe(0);
+      );
+      expect(hiddenReadRes.status).toBe(200);
+      const hiddenRead = (await hiddenReadRes.json()) as {
+        quietMode: boolean;
+        cards: unknown[];
+        pinnedCardIds: unknown[];
+        windowChunkCount: number;
+      };
+      expect(hiddenRead.quietMode).toBe(false);
+      expect(hiddenRead.cards).toHaveLength(0);
+      expect(hiddenRead.pinnedCardIds).toHaveLength(0);
+      expect(hiddenRead.windowChunkCount).toBe(0);
+    }
 
     // Mismatched sessionId or missing sessionId on non-default active scope is rejected with 409.
     expect(
@@ -514,12 +536,14 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
       ).status,
     ).toBe(200);
 
-    const aliceStillIntact = (await (
-      await fetch(
-        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice`,
-        { headers: { authorization: `Bearer ${authToken}` } },
-      )
-    ).json()) as { cards: unknown[] };
+    const aliceStillIntactRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:alice&ownerAccountId=account_alice&sessionId=sess_alice_1`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(aliceStillIntactRes.status).toBe(200);
+    const aliceStillIntact = (await aliceStillIntactRes.json()) as {
+      cards: unknown[];
+    };
     expect(aliceStillIntact.cards.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -717,11 +741,66 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
     }
     expect(service.meetingCoaches.getScopeCount()).toBe(3);
 
-    // Touch scope-1 so scope-2 becomes the LRU candidate, then add scope-4.
-    await fetch(
-      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=scope-1`,
-      { headers: { authorization: `Bearer ${authToken}` } },
+    // Active non-default scopes are protected: when all maxScopes are active,
+    // allocating scope-4 fails closed with 429 without evicting any active scope.
+    const activeOverflowRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/chunks`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          scopeKey: "scope-4",
+          sessionId: "sess_scope-4",
+          speaker: "scope-4",
+          text: "Budget for scope-4 is $400k.",
+          timestampMs: 2_000,
+        }),
+      },
     );
+    expect(activeOverflowRes.status).toBe(429);
+    const activeOverflowBody = (await activeOverflowRes.json()) as {
+      error: { code: string };
+    };
+    expect(activeOverflowBody.error.code).toBe("resource_exhausted");
+    expect(service.meetingCoaches.getScopeCount()).toBe(3);
+    expect(service.meetingCoaches.getEngineForScope("scope-1")).toBeDefined();
+    expect(service.meetingCoaches.getEngineForScope("scope-2")).toBeDefined();
+    expect(service.meetingCoaches.getEngineForScope("scope-3")).toBeDefined();
+    expect(service.meetingCoaches.getEngineForScope("scope-4")).toBeUndefined();
+
+    // Release active sessions so scopes become idle, touch scope-1 so idle scope-2
+    // is the LRU candidate, then verify idle LRU eviction allows allocating scope-4.
+    for (const [scope, sid] of [
+      ["scope-1", "s1"],
+      ["scope-2", "sess_scope-2"],
+      ["scope-3", "sess_scope-3"],
+    ] as const) {
+      expect(
+        (
+          await fetch(
+            `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                scopeKey: scope,
+                sessionId: sid,
+                releaseSession: true,
+              }),
+            },
+          )
+        ).status,
+      ).toBe(200);
+    }
+
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=scope-1`,
+          { headers: { authorization: `Bearer ${authToken}` } },
+        )
+      ).status,
+    ).toBe(200);
     expect(
       (
         await fetch(
@@ -797,5 +876,510 @@ describe("Meeting Coach multi-user and session isolation (INC261210-H08)", () =>
         )
       ).status,
     ).toBe(400);
+  });
+
+  it("blocks #1181 non-default scope read/mode/pin bypasses and setQuietMode LRU eviction hijack while keeping default UI compatible", async () => {
+    const storageDir = await makeTempDir();
+    const authToken = "coach-1181-regression-secret";
+    const maxScopes = 3;
+    const service = new VoiceCompanionService({
+      storageDir,
+      asrEndpointUrl: "http://127.0.0.1:8765/asr",
+      authToken,
+      maxMeetingCoachScopes: maxScopes,
+      logger: silentLogger,
+    });
+    const handle = await startCompanionHttpServer(service);
+    activeServers.push(handle);
+
+    const headers = {
+      authorization: `Bearer ${authToken}`,
+      "content-type": "application/json",
+    };
+
+    // Baseline: Alice claims a bound non-default scope and ingests confidential content.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              scopeKey: "account:acct_alice",
+              ownerAccountId: "acct_alice",
+              sessionId: "sess_alice_1",
+              claimSession: true,
+            }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+
+    const aliceChunkRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/chunks`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          scopeKey: "account:acct_alice",
+          ownerAccountId: "acct_alice",
+          sessionId: "sess_alice_1",
+          speaker: "Alice",
+          text: "Our ARR hit $2.4M and we will deliver SOC 2 report by Friday.",
+          timestampMs: 5_000,
+        }),
+      },
+    );
+    expect(aliceChunkRes.status).toBe(200);
+    const aliceChunkJson = (await aliceChunkRes.json()) as {
+      emittedCards: Array<{ id: string }>;
+    };
+    expect(aliceChunkJson.emittedCards.length).toBeGreaterThanOrEqual(1);
+    const aliceCardId = aliceChunkJson.emittedCards[0]!.id;
+
+    const baselineRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:acct_alice&ownerAccountId=acct_alice&sessionId=sess_alice_1`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(baselineRes.status).toBe(200);
+    const baseline = (await baselineRes.json()) as {
+      quietMode: boolean;
+      cards: Array<{ id: string }>;
+      pinnedCardIds: string[];
+      windowChunkCount: number;
+    };
+    expect(baseline.windowChunkCount).toBe(1);
+    expect(baseline.cards.length).toBeGreaterThanOrEqual(1);
+    expect(baseline.quietMode).toBe(false);
+    expect(baseline.pinnedCardIds).toHaveLength(0);
+
+    // Control: sessionless/ownerless reset on non-default scope is rejected with 403.
+    const controlResetRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ scopeKey: "account:acct_alice" }),
+      },
+    );
+    expect(controlResetRes.status).toBe(403);
+
+    // PROBE 1: GET /state without ownerAccountId or with wrong owner returns 403;
+    // with matching owner but missing/mismatched sessionId leaks zero chunks/cards.
+    for (const forbiddenQuery of [
+      "scopeKey=account:acct_alice",
+      "scopeKey=account:acct_alice&sessionId=sess_alice_1",
+      "scopeKey=account:acct_alice&ownerAccountId=acct_mallory&sessionId=sess_alice_1",
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?${forbiddenQuery}`,
+        { headers: { authorization: `Bearer ${authToken}` } },
+      );
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as {
+        error: { code: string };
+        cards?: unknown[];
+      };
+      expect(body.error.code).toBe("forbidden");
+      expect(body.cards).toBeUndefined();
+    }
+
+    for (const noSessionOrWrongSessionQuery of [
+      "scopeKey=account:acct_alice&ownerAccountId=acct_alice",
+      "scopeKey=account:acct_alice&ownerAccountId=acct_alice&sessionId=sess_stale",
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?${noSessionOrWrongSessionQuery}`,
+        { headers: { authorization: `Bearer ${authToken}` } },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        quietMode: boolean;
+        cards: unknown[];
+        pinnedCardIds: unknown[];
+        windowChunkCount: number;
+      };
+      expect(body.windowChunkCount).toBe(0);
+      expect(body.cards).toHaveLength(0);
+      expect(body.pinnedCardIds).toHaveLength(0);
+      expect(body.quietMode).toBe(false);
+    }
+
+    // PROBE 2: POST /mode without owner or with wrong owner returns 403;
+    // with matching owner but missing/mismatched sessionId returns 409; Alice's quietMode stays false.
+    for (const forbiddenBody of [
+      { scopeKey: "account:acct_alice", quietMode: true },
+      {
+        scopeKey: "account:acct_alice",
+        sessionId: "sess_alice_1",
+        quietMode: true,
+      },
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_mallory",
+        sessionId: "sess_alice_1",
+        quietMode: true,
+      },
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(forbiddenBody),
+        },
+      );
+      expect(res.status).toBe(403);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("forbidden");
+    }
+
+    for (const conflictBody of [
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_alice",
+        quietMode: true,
+      },
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_alice",
+        sessionId: "sess_wrong",
+        quietMode: true,
+      },
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(conflictBody),
+        },
+      );
+      expect(res.status).toBe(409);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("conflict");
+    }
+
+    // PROBE 3: POST /cards/:id/pin without owner or wrong owner returns 403;
+    // with matching owner but missing/mismatched sessionId returns 409; Alice's pin stays false.
+    for (const forbiddenBody of [
+      { scopeKey: "account:acct_alice", pinned: true },
+      {
+        scopeKey: "account:acct_alice",
+        sessionId: "sess_alice_1",
+        pinned: true,
+      },
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_mallory",
+        sessionId: "sess_alice_1",
+        pinned: true,
+      },
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/cards/${aliceCardId}/pin`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(forbiddenBody),
+        },
+      );
+      expect(res.status).toBe(403);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("forbidden");
+    }
+
+    for (const conflictBody of [
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_alice",
+        pinned: true,
+      },
+      {
+        scopeKey: "account:acct_alice",
+        ownerAccountId: "acct_alice",
+        sessionId: "sess_wrong",
+        pinned: true,
+      },
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/cards/${aliceCardId}/pin`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(conflictBody),
+        },
+      );
+      expect(res.status).toBe(409);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("conflict");
+    }
+
+    // PROBE 4A: Ownerless POST /mode floods on unknown non-default scopes are rejected with 403
+    // and never allocate or evict any partition.
+    for (let i = 0; i < maxScopes * 2; i += 1) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            scopeKey: `dummy-no-owner-${i}`,
+            quietMode: true,
+          }),
+        },
+      );
+      expect(res.status).toBe(403);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("forbidden");
+    }
+    expect(service.meetingCoaches.getScopeCount()).toBe(1);
+
+    // PROBE 4B: Forged-owner POST /mode floods only allocate/evict idle dummy scopes
+    // and NEVER evict Alice's active bound partition.
+    for (let i = 0; i < maxScopes * 2; i += 1) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            scopeKey: `dummy-mallory-${i}`,
+            ownerAccountId: "acct_mallory",
+            sessionId: `forged_sess_${i}`,
+            quietMode: true,
+          }),
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(service.meetingCoaches.getScopeCount()).toBeLessThanOrEqual(
+        maxScopes,
+      );
+    }
+    expect(
+      service.meetingCoaches.getEngineForScope("account:acct_alice"),
+    ).toBeDefined();
+
+    // PROBE 4C: Even filling all remaining slots with active sessions cannot evict Alice;
+    // any further allocation fails closed with 429 resource_exhausted.
+    for (const [scopeKey, sessionId] of [
+      ["account:mallory-1", "sess_mallory_1"],
+      ["account:mallory-2", "sess_mallory_2"],
+    ] as const) {
+      expect(
+        (
+          await fetch(
+            `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                scopeKey,
+                ownerAccountId: "acct_mallory",
+                sessionId,
+                claimSession: true,
+              }),
+            },
+          )
+        ).status,
+      ).toBe(200);
+    }
+    expect(service.meetingCoaches.getScopeCount()).toBe(maxScopes);
+
+    for (const overflowReq of [
+      {
+        path: "/meeting-coach/mode",
+        body: {
+          scopeKey: "account:mallory-overflow-mode",
+          ownerAccountId: "acct_mallory",
+          quietMode: true,
+        },
+      },
+      {
+        path: "/meeting-coach/reset",
+        body: {
+          scopeKey: "account:mallory-overflow-claim",
+          ownerAccountId: "acct_mallory",
+          sessionId: "sess_mallory_3",
+          claimSession: true,
+        },
+      },
+    ]) {
+      const res = await fetch(
+        `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}${overflowReq.path}`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(overflowReq.body),
+        },
+      );
+      expect(res.status).toBe(429);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("resource_exhausted");
+    }
+
+    // Alice's active partition, chunks, cards, quietMode, and pin state remain completely intact.
+    const aliceAfterAttackRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state?scopeKey=account:acct_alice&ownerAccountId=acct_alice&sessionId=sess_alice_1`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(aliceAfterAttackRes.status).toBe(200);
+    const aliceAfterAttack = (await aliceAfterAttackRes.json()) as {
+      quietMode: boolean;
+      cards: Array<{ id: string }>;
+      pinnedCardIds: string[];
+      windowChunkCount: number;
+    };
+    expect(aliceAfterAttack.windowChunkCount).toBe(1);
+    expect(aliceAfterAttack.cards.length).toBe(baseline.cards.length);
+    expect(aliceAfterAttack.quietMode).toBe(false);
+    expect(aliceAfterAttack.pinnedCardIds).toHaveLength(0);
+
+    // Mallory still cannot hijack Alice's scope with claimSession.
+    const malloryHijackRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          scopeKey: "account:acct_alice",
+          ownerAccountId: "acct_mallory",
+          sessionId: "sess_mallory_hijack",
+          claimSession: true,
+        }),
+      },
+    );
+    expect(malloryHijackRes.status).toBe(403);
+
+    // Host single-user default scope remains 100% backward compatible even while
+    // bound to an owner/session and while non-default capacity is completely full.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              scopeKey: "default",
+              ownerAccountId: "acct_host",
+              sessionId: "sess_host_1",
+              claimSession: true,
+            }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+
+    const hostChunkRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/chunks`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          scopeKey: "default",
+          ownerAccountId: "acct_host",
+          sessionId: "sess_host_1",
+          speaker: "Host",
+          text: "Host NRR is 120% with $500k pipeline.",
+          timestampMs: 7_000,
+        }),
+      },
+    );
+    expect(hostChunkRes.status).toBe(200);
+    const hostCardId = (
+      (await hostChunkRes.json()) as { emittedCards: Array<{ id: string }> }
+    ).emittedCards[0]!.id;
+
+    // Default Web UI calls omit scopeKey, ownerAccountId, and sessionId.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ quietMode: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/cards/${hostCardId}/pin`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ pinned: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    const hostStateRes = await fetch(
+      `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/state`,
+      { headers: { authorization: `Bearer ${authToken}` } },
+    );
+    expect(hostStateRes.status).toBe(200);
+    const hostState = (await hostStateRes.json()) as {
+      quietMode: boolean;
+      pinnedCardIds: string[];
+      windowChunkCount: number;
+    };
+    expect(hostState.quietMode).toBe(true);
+    expect(hostState.pinnedCardIds).toContain(hostCardId);
+    expect(hostState.windowChunkCount).toBe(1);
+
+    // Explicit wrong owner/session on default scope is still rejected.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              ownerAccountId: "acct_mallory",
+              quietMode: false,
+            }),
+          },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/cards/${hostCardId}/pin`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              sessionId: "sess_host_stale",
+              pinned: false,
+            }),
+          },
+        )
+      ).status,
+    ).toBe(409);
+
+    // Empty-body manual reset on default scope still succeeds.
+    expect(
+      (
+        await fetch(
+          `${handle.baseUrl}${VOICE_COMPANION_BASE_PATH}/meeting-coach/reset`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${authToken}` },
+          },
+        )
+      ).status,
+    ).toBe(200);
   });
 });

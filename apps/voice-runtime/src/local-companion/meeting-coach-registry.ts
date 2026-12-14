@@ -179,7 +179,7 @@ export class MeetingCoachRegistry {
     const resolved =
       validateMeetingCoachIdentifier(scopeKey, "scopeKey") ??
       DEFAULT_MEETING_COACH_SCOPE_KEY;
-    return this.#getExisting(resolved)?.engine;
+    return this.#peekExisting(resolved)?.engine;
   }
 
   getState(
@@ -190,6 +190,7 @@ export class MeetingCoachRegistry {
     const scopeKey =
       validateMeetingCoachIdentifier(context.scopeKey, "scopeKey") ??
       DEFAULT_MEETING_COACH_SCOPE_KEY;
+    const isNonDefaultScope = scopeKey !== DEFAULT_MEETING_COACH_SCOPE_KEY;
     const ownerAccountId = validateMeetingCoachIdentifier(
       context.ownerAccountId,
       "ownerAccountId",
@@ -198,14 +199,20 @@ export class MeetingCoachRegistry {
       context.sessionId,
       "sessionId",
     );
-    const partition = this.#getExisting(scopeKey);
+    const partition = this.#peekExisting(scopeKey);
     if (!partition) {
       return this.#emptySnapshot();
     }
-    this.#assertOwner(partition, ownerAccountId, false);
-    if (sessionId !== undefined && partition.activeSessionId !== sessionId) {
+    this.#assertOwner(partition, ownerAccountId, isNonDefaultScope);
+    if (
+      (sessionId !== undefined && partition.activeSessionId !== sessionId) ||
+      (isNonDefaultScope &&
+        partition.activeSessionId !== null &&
+        sessionId !== partition.activeSessionId)
+    ) {
       return this.#emptySnapshot();
     }
+    this.#touchScope(partition);
     const snapshot = partition.engine.getState();
     if (context.category) {
       return {
@@ -231,23 +238,41 @@ export class MeetingCoachRegistry {
       context.sessionId,
       "sessionId",
     );
-    const partition = this.#getOrCreate(scopeKey);
-    this.#assertOwner(partition, ownerAccountId, true);
-    if (partition.activeSessionId !== null) {
-      if (sessionId === undefined || sessionId !== partition.activeSessionId) {
-        throw new VoiceCompanionError({
-          code: "conflict",
-          message:
-            "Meeting coach sessionId does not match the active session for this scope.",
-        });
+    const existing = this.#peekExisting(scopeKey);
+    if (existing) {
+      this.#assertOwner(existing, ownerAccountId, true);
+      if (existing.activeSessionId !== null) {
+        if (sessionId === undefined || sessionId !== existing.activeSessionId) {
+          throw new VoiceCompanionError({
+            code: "conflict",
+            message:
+              "Meeting coach sessionId does not match the active session for this scope.",
+          });
+        }
+      } else if (sessionId !== undefined) {
+        existing.activeSessionId = sessionId;
       }
-    } else if (sessionId !== undefined) {
-      partition.activeSessionId = sessionId;
+      if (existing.ownerAccountId === null && ownerAccountId !== undefined) {
+        existing.ownerAccountId = ownerAccountId;
+      }
+      this.#touchScope(existing);
+      return existing.engine.ingestChunk(chunk);
     }
-    if (partition.ownerAccountId === null && ownerAccountId !== undefined) {
-      partition.ownerAccountId = ownerAccountId;
+
+    const created = this.#createPartition(
+      scopeKey,
+      ownerAccountId ?? null,
+      sessionId ?? null,
+    );
+    try {
+      return await created.engine.ingestChunk(chunk);
+    } catch (error) {
+      if (this.#scopedPartitions.get(scopeKey) === created) {
+        created.engine.dispose();
+        this.#scopedPartitions.delete(scopeKey);
+      }
+      throw error;
     }
-    return partition.engine.ingestChunk(chunk);
   }
 
   setQuietMode(
@@ -257,6 +282,7 @@ export class MeetingCoachRegistry {
     const scopeKey =
       validateMeetingCoachIdentifier(context.scopeKey, "scopeKey") ??
       DEFAULT_MEETING_COACH_SCOPE_KEY;
+    const isNonDefaultScope = scopeKey !== DEFAULT_MEETING_COACH_SCOPE_KEY;
     const ownerAccountId = validateMeetingCoachIdentifier(
       context.ownerAccountId,
       "ownerAccountId",
@@ -265,11 +291,26 @@ export class MeetingCoachRegistry {
       context.sessionId,
       "sessionId",
     );
-    const partition = this.#getOrCreate(scopeKey);
-    this.#assertOwner(partition, ownerAccountId, false);
-    this.#assertSessionMatchIfPresent(partition, sessionId);
-    if (partition.ownerAccountId === null && ownerAccountId !== undefined) {
-      partition.ownerAccountId = ownerAccountId;
+    let partition = this.#peekExisting(scopeKey);
+    if (!partition) {
+      if (isNonDefaultScope && ownerAccountId === undefined) {
+        throw new VoiceCompanionError({
+          code: "forbidden",
+          message: "Meeting coach scope requires matching ownerAccountId.",
+        });
+      }
+      partition = this.#createPartition(scopeKey, ownerAccountId ?? null, null);
+    } else {
+      this.#assertOwner(partition, ownerAccountId, isNonDefaultScope);
+      if (isNonDefaultScope) {
+        this.#assertActiveSessionMatch(partition, sessionId);
+      } else {
+        this.#assertSessionMatchIfPresent(partition, sessionId);
+      }
+      if (partition.ownerAccountId === null && ownerAccountId !== undefined) {
+        partition.ownerAccountId = ownerAccountId;
+      }
+      this.#touchScope(partition);
     }
     return partition.engine.setQuietMode(quietMode);
   }
@@ -282,6 +323,7 @@ export class MeetingCoachRegistry {
     const scopeKey =
       validateMeetingCoachIdentifier(context.scopeKey, "scopeKey") ??
       DEFAULT_MEETING_COACH_SCOPE_KEY;
+    const isNonDefaultScope = scopeKey !== DEFAULT_MEETING_COACH_SCOPE_KEY;
     const ownerAccountId = validateMeetingCoachIdentifier(
       context.ownerAccountId,
       "ownerAccountId",
@@ -290,7 +332,7 @@ export class MeetingCoachRegistry {
       context.sessionId,
       "sessionId",
     );
-    const partition = this.#getExisting(scopeKey);
+    const partition = this.#peekExisting(scopeKey);
     if (!partition) {
       throw new VoiceCompanionError({
         code: "not_found",
@@ -298,8 +340,13 @@ export class MeetingCoachRegistry {
         details: { card_id: cardId },
       });
     }
-    this.#assertOwner(partition, ownerAccountId, false);
-    this.#assertSessionMatchIfPresent(partition, sessionId);
+    this.#assertOwner(partition, ownerAccountId, isNonDefaultScope);
+    if (isNonDefaultScope) {
+      this.#assertActiveSessionMatch(partition, sessionId);
+    } else {
+      this.#assertSessionMatchIfPresent(partition, sessionId);
+    }
+    this.#touchScope(partition);
     return partition.engine.setCardPinned(cardId, pinned);
   }
 
@@ -333,7 +380,7 @@ export class MeetingCoachRegistry {
     }
 
     if (releaseSession) {
-      const partition = this.#getExisting(scopeKey);
+      const partition = this.#peekExisting(scopeKey);
       if (!partition) {
         throw new VoiceCompanionError({
           code: "conflict",
@@ -351,59 +398,80 @@ export class MeetingCoachRegistry {
       }
       partition.engine.reset();
       partition.activeSessionId = null;
+      this.#touchScope(partition);
       return partition.engine.getState();
     }
 
     if (claimSession) {
-      const partition = this.#getOrCreate(scopeKey);
-      this.#assertOwner(partition, ownerAccountId, true);
-      const sameVerifiedOwner =
-        partition.ownerAccountId !== null &&
-        ownerAccountId === partition.ownerAccountId;
-      if (
-        partition.activeSessionId !== null &&
-        partition.activeSessionId !== sessionId &&
-        !sameVerifiedOwner
-      ) {
-        throw new VoiceCompanionError({
-          code: "conflict",
-          message:
-            "Meeting coach scope is currently owned by another active session.",
-        });
+      const existing = this.#peekExisting(scopeKey);
+      if (existing) {
+        this.#assertOwner(existing, ownerAccountId, true);
+        const sameVerifiedOwner =
+          existing.ownerAccountId !== null &&
+          ownerAccountId === existing.ownerAccountId;
+        if (
+          existing.activeSessionId !== null &&
+          existing.activeSessionId !== sessionId &&
+          !sameVerifiedOwner
+        ) {
+          throw new VoiceCompanionError({
+            code: "conflict",
+            message:
+              "Meeting coach scope is currently owned by another active session.",
+          });
+        }
+        if (existing.ownerAccountId === null && ownerAccountId !== undefined) {
+          existing.ownerAccountId = ownerAccountId;
+        }
+        existing.activeSessionId = sessionId!;
+        existing.engine.reset();
+        this.#touchScope(existing);
+        return existing.engine.getState();
       }
-      if (partition.ownerAccountId === null && ownerAccountId !== undefined) {
-        partition.ownerAccountId = ownerAccountId;
-      }
-      partition.activeSessionId = sessionId!;
-      partition.engine.reset();
-      return partition.engine.getState();
+      const created = this.#createPartition(
+        scopeKey,
+        ownerAccountId ?? null,
+        sessionId!,
+      );
+      created.engine.reset();
+      return created.engine.getState();
     }
 
     if (sessionId !== undefined) {
-      const partition = this.#getOrCreate(scopeKey);
-      this.#assertOwner(partition, ownerAccountId, true);
-      if (
-        partition.activeSessionId !== null &&
-        partition.activeSessionId !== sessionId
-      ) {
-        throw new VoiceCompanionError({
-          code: "conflict",
-          message:
-            "Meeting coach sessionId does not match the active session for this scope.",
-        });
+      const existing = this.#peekExisting(scopeKey);
+      if (existing) {
+        this.#assertOwner(existing, ownerAccountId, true);
+        if (
+          existing.activeSessionId !== null &&
+          existing.activeSessionId !== sessionId
+        ) {
+          throw new VoiceCompanionError({
+            code: "conflict",
+            message:
+              "Meeting coach sessionId does not match the active session for this scope.",
+          });
+        }
+        if (existing.ownerAccountId === null && ownerAccountId !== undefined) {
+          existing.ownerAccountId = ownerAccountId;
+        }
+        if (existing.activeSessionId === null) {
+          existing.activeSessionId = sessionId;
+        }
+        existing.engine.reset();
+        this.#touchScope(existing);
+        return existing.engine.getState();
       }
-      if (partition.ownerAccountId === null && ownerAccountId !== undefined) {
-        partition.ownerAccountId = ownerAccountId;
-      }
-      if (partition.activeSessionId === null) {
-        partition.activeSessionId = sessionId;
-      }
-      partition.engine.reset();
-      return partition.engine.getState();
+      const created = this.#createPartition(
+        scopeKey,
+        ownerAccountId ?? null,
+        sessionId,
+      );
+      created.engine.reset();
+      return created.engine.getState();
     }
 
     // Sessionless manual reset (e.g. authenticated host Web UI button).
-    const partition = this.#getExisting(scopeKey);
+    const partition = this.#peekExisting(scopeKey);
     if (!partition) {
       return this.#emptySnapshot();
     }
@@ -417,6 +485,7 @@ export class MeetingCoachRegistry {
       });
     }
     partition.engine.reset();
+    this.#touchScope(partition);
     return partition.engine.getState();
   }
 
@@ -438,35 +507,57 @@ export class MeetingCoachRegistry {
     };
   }
 
-  #getExisting(scopeKey: string): MeetingCoachPartition | undefined {
+  #peekExisting(scopeKey: string): MeetingCoachPartition | undefined {
     if (scopeKey === DEFAULT_MEETING_COACH_SCOPE_KEY) {
       return this.#defaultPartition;
     }
-    const existing = this.#scopedPartitions.get(scopeKey);
-    if (existing) {
-      this.#scopedPartitions.delete(scopeKey);
-      this.#scopedPartitions.set(scopeKey, existing);
-    }
-    return existing;
+    return this.#scopedPartitions.get(scopeKey);
   }
 
-  #getOrCreate(scopeKey: string): MeetingCoachPartition {
-    const existing = this.#getExisting(scopeKey);
-    if (existing) return existing;
-
-    while (this.#scopedPartitions.size >= this.#maxScopes) {
-      const oldestKey = this.#scopedPartitions.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = this.#scopedPartitions.get(oldestKey);
-      oldest?.engine.dispose();
-      this.#scopedPartitions.delete(oldestKey);
+  #touchScope(partition: MeetingCoachPartition): void {
+    if (partition.scopeKey === DEFAULT_MEETING_COACH_SCOPE_KEY) {
+      return;
     }
+    if (this.#scopedPartitions.get(partition.scopeKey) === partition) {
+      this.#scopedPartitions.delete(partition.scopeKey);
+      this.#scopedPartitions.set(partition.scopeKey, partition);
+    }
+  }
 
+  #evictIdleScopeIfAtCapacity(): void {
+    while (this.#scopedPartitions.size >= this.#maxScopes) {
+      let evictKey: string | undefined;
+      for (const [candidateKey, candidate] of this.#scopedPartitions) {
+        if (candidate.activeSessionId === null) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        throw new VoiceCompanionError({
+          code: "resource_exhausted",
+          message:
+            "Meeting coach active scope capacity reached; release an active session before allocating a new scope.",
+          details: { max_scopes: this.#maxScopes },
+        });
+      }
+      const evicted = this.#scopedPartitions.get(evictKey);
+      evicted?.engine.dispose();
+      this.#scopedPartitions.delete(evictKey);
+    }
+  }
+
+  #createPartition(
+    scopeKey: string,
+    initialOwnerAccountId: string | null,
+    initialSessionId: string | null,
+  ): MeetingCoachPartition {
+    this.#evictIdleScopeIfAtCapacity();
     const created: MeetingCoachPartition = {
       scopeKey,
       engine: this.#createEngine(scopeKey),
-      ownerAccountId: null,
-      activeSessionId: null,
+      ownerAccountId: initialOwnerAccountId,
+      activeSessionId: initialSessionId,
     };
     this.#scopedPartitions.set(scopeKey, created);
     return created;
@@ -491,6 +582,27 @@ export class MeetingCoachRegistry {
       throw new VoiceCompanionError({
         code: "forbidden",
         message: "Meeting coach scope requires matching ownerAccountId.",
+      });
+    }
+  }
+
+  #assertActiveSessionMatch(
+    partition: MeetingCoachPartition,
+    sessionId: string | undefined,
+  ): void {
+    if (partition.activeSessionId === null) return;
+    if (sessionId === undefined) {
+      throw new VoiceCompanionError({
+        code: "conflict",
+        message:
+          "Meeting coach scope requires matching sessionId while a session is active.",
+      });
+    }
+    if (partition.activeSessionId !== sessionId) {
+      throw new VoiceCompanionError({
+        code: "conflict",
+        message:
+          "Meeting coach sessionId does not match the active session for this scope.",
       });
     }
   }
