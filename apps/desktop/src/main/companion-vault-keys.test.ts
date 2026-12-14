@@ -14,6 +14,7 @@ import {
   COMPANION_VAULT_KEY_FILENAME,
   CompanionVaultKeyStore,
   createConfigAirGapAdapter,
+  createElectronCompanionVaultKeyStore,
   type SafeStorageBackend,
 } from "./companion-vault-keys.js";
 import { ConfigStore, isValidCompanionEndpointUrl } from "./config.js";
@@ -478,6 +479,316 @@ describe("CompanionVaultKeyStore", () => {
       expect(await fs.readFile(realTarget, "utf8")).toBe("untouched");
     }
   });
+
+  it("never calls safeStorage.isEncryptionAvailable on darwin during passive getStatus or hasCachedVaultKey checks (#1393)", async () => {
+    const root = await makeTempDir();
+    const storageDir = path.join(root, "companion-vault");
+    const downloadsDir = path.join(root, "downloads");
+
+    const createSpiedSafeStorage = () => {
+      const inner = createMockAesSafeStorage({ backend: "keychain" });
+      return {
+        isEncryptionAvailable: vi.fn(() => inner.isEncryptionAvailable()),
+        encryptString: vi.fn((text: string) => inner.encryptString(text)),
+        decryptString: vi.fn((buf: Buffer) => inner.decryptString(buf)),
+        getSelectedStorageBackend: vi.fn(() => "keychain"),
+      };
+    };
+
+    // Case 1: Empty disk (no companion-vault.key or companion-entitlement.jwt).
+    const emptySafeStorage = createSpiedSafeStorage();
+    const emptyStore = new CompanionVaultKeyStore({
+      storageDir,
+      downloadsDir,
+      safeStorage: emptySafeStorage,
+      platform: "darwin",
+    });
+
+    expect(await emptyStore.hasCachedVaultKey()).toBe(false);
+    expect(emptyStore.isEncryptionAvailable()).toBe(true);
+    expect(await emptyStore.getStatus()).toEqual({
+      encryptionAvailable: true,
+      hasCachedVaultKey: false,
+      hasCachedEntitlement: false,
+    });
+    expect(emptySafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+    expect(emptySafeStorage.getSelectedStorageBackend).not.toHaveBeenCalled();
+    expect(emptySafeStorage.encryptString).not.toHaveBeenCalled();
+    expect(emptySafeStorage.decryptString).not.toHaveBeenCalled();
+
+    // Seed valid envelope files on disk using a separate store instance.
+    const writer = new CompanionVaultKeyStore({
+      storageDir,
+      downloadsDir,
+      safeStorage: createMockAesSafeStorage(),
+      platform: "darwin",
+      now: () => new Date("2026-12-15T06:00:00.000Z"),
+    });
+    const stored = await writer.storeVaultKey({
+      vaultMasterKey: new Uint8Array(randomBytes(32)),
+      vaultId: "vault_darwin_cached",
+      offlineEntitlement: "eyJhbGciOiJFZERTQSJ9.eyJ0aWVyIjoicHJvIn0.sig",
+    });
+    expect(stored.ok).toBe(true);
+
+    // Case 2: Existing envelope files on disk must still be checked purely via filesystem.
+    const cachedSafeStorage = createSpiedSafeStorage();
+    const cachedStore = new CompanionVaultKeyStore({
+      storageDir,
+      downloadsDir,
+      safeStorage: cachedSafeStorage,
+      platform: "darwin",
+    });
+
+    expect(await cachedStore.hasCachedVaultKey()).toBe(true);
+    expect(cachedStore.isEncryptionAvailable()).toBe(true);
+    expect(await cachedStore.getStatus()).toEqual({
+      encryptionAvailable: true,
+      hasCachedVaultKey: true,
+      hasCachedEntitlement: true,
+      vaultId: "vault_darwin_cached",
+      updatedAt: "2026-12-15T06:00:00.000Z",
+    });
+    expect(cachedSafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+    expect(cachedSafeStorage.getSelectedStorageBackend).not.toHaveBeenCalled();
+    expect(cachedSafeStorage.encryptString).not.toHaveBeenCalled();
+    expect(cachedSafeStorage.decryptString).not.toHaveBeenCalled();
+
+    // Case 3: createElectronCompanionVaultKeyStore avoids probing safeStorage on darwin
+    // when present, and reports unavailable when safeStorage is absent.
+    const electronSafeStorage = createSpiedSafeStorage();
+    const electronStore = createElectronCompanionVaultKeyStore({
+      getApp: () => ({
+        getPath: (name) => (name === "userData" ? root : downloadsDir),
+      }),
+      getSafeStorage: () => electronSafeStorage,
+      getWindow: () => undefined,
+      platform: "darwin",
+    });
+    expect(await electronStore.hasCachedVaultKey()).toBe(true);
+    expect(await electronStore.getStatus()).toMatchObject({
+      encryptionAvailable: true,
+      hasCachedVaultKey: true,
+      vaultId: "vault_darwin_cached",
+    });
+    expect(electronSafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+
+    const missingSafeStorageStore = createElectronCompanionVaultKeyStore({
+      getApp: () => ({
+        getPath: (name) => (name === "userData" ? root : downloadsDir),
+      }),
+      getSafeStorage: () => undefined,
+      getWindow: () => undefined,
+      platform: "darwin",
+    });
+    expect(await missingSafeStorageStore.hasCachedVaultKey()).toBe(false);
+    expect(await missingSafeStorageStore.getStatus()).toMatchObject({
+      encryptionAvailable: false,
+      hasCachedVaultKey: false,
+      hasCachedEntitlement: false,
+    });
+  });
+
+  it("probes safeStorage on demand for explicit storeVaultKey and loadVaultKey on darwin and maps keychain denials cleanly", async () => {
+    const root = await makeTempDir();
+    const storageDir = path.join(root, "companion-vault");
+    const inner = createMockAesSafeStorage();
+    let keychainAvailable = true;
+    let throwOnAvailability = false;
+    let throwOnEncrypt = false;
+    let throwOnDecrypt = false;
+
+    const safeStorage = {
+      isEncryptionAvailable: vi.fn(() => {
+        if (throwOnAvailability) throw new Error("Keychain check denied");
+        return keychainAvailable;
+      }),
+      encryptString: vi.fn((plain: string) => {
+        if (throwOnEncrypt) throw new Error("Keychain authorization denied");
+        return inner.encryptString(plain);
+      }),
+      decryptString: vi.fn((encrypted: Buffer) => {
+        if (throwOnDecrypt) throw new Error("Keychain decryption denied");
+        return inner.decryptString(encrypted);
+      }),
+    };
+
+    const store = new CompanionVaultKeyStore({
+      storageDir,
+      downloadsDir: root,
+      safeStorage,
+      platform: "darwin",
+      now: () => new Date("2026-12-15T06:10:00.000Z"),
+    });
+
+    // Passive check before any explicit call never touches Keychain.
+    expect(await store.getStatus()).toMatchObject({
+      encryptionAvailable: true,
+      hasCachedVaultKey: false,
+    });
+    expect(safeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+
+    // Keychain unavailable / user denied during availability check -> SAFE_STORAGE_UNAVAILABLE.
+    keychainAvailable = false;
+    const vmk = randomBytes(32);
+    expect(
+      await store.storeVaultKey({
+        vaultMasterKey: new Uint8Array(vmk),
+        vaultId: "vault_darwin_1",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "SAFE_STORAGE_UNAVAILABLE",
+      encryptionAvailable: false,
+    });
+    expect(safeStorage.isEncryptionAvailable).toHaveBeenCalledTimes(1);
+    await expect(fs.access(store.vaultKeyPath)).rejects.toThrow();
+
+    // Subsequent passive getStatus reports degraded state without re-probing Keychain.
+    expect(await store.getStatus()).toMatchObject({
+      encryptionAvailable: false,
+      hasCachedVaultKey: false,
+    });
+    expect(safeStorage.isEncryptionAvailable).toHaveBeenCalledTimes(1);
+
+    // Throwing availability check -> SAFE_STORAGE_UNAVAILABLE (no uncaught throw).
+    throwOnAvailability = true;
+    expect(await store.loadVaultKey()).toMatchObject({
+      ok: false,
+      code: "SAFE_STORAGE_UNAVAILABLE",
+      encryptionAvailable: false,
+    });
+    expect(safeStorage.isEncryptionAvailable).toHaveBeenCalledTimes(2);
+    throwOnAvailability = false;
+
+    // Throwing encryptString (e.g. user denies Keychain prompt) -> SAFE_STORAGE_UNAVAILABLE, no disk write.
+    keychainAvailable = true;
+    throwOnEncrypt = true;
+    expect(
+      await store.storeVaultKey({
+        vaultMasterKey: new Uint8Array(vmk),
+        vaultId: "vault_darwin_1",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "SAFE_STORAGE_UNAVAILABLE",
+      encryptionAvailable: false,
+    });
+    await expect(fs.access(store.vaultKeyPath)).rejects.toThrow();
+    throwOnEncrypt = false;
+
+    // Successful explicit store + load recovers status cleanly.
+    expect(
+      await store.storeVaultKey({
+        vaultMasterKey: new Uint8Array(vmk),
+        vaultId: "vault_darwin_1",
+      }),
+    ).toMatchObject({
+      ok: true,
+      encryptionAvailable: true,
+      vaultId: "vault_darwin_1",
+    });
+    const probeCountAfterStore =
+      safeStorage.isEncryptionAvailable.mock.calls.length;
+    expect(await store.getStatus()).toMatchObject({
+      encryptionAvailable: true,
+      hasCachedVaultKey: true,
+      vaultId: "vault_darwin_1",
+    });
+    expect(safeStorage.isEncryptionAvailable).toHaveBeenCalledTimes(
+      probeCountAfterStore,
+    );
+
+    const loaded = await store.loadVaultKey();
+    expect(loaded.ok).toBe(true);
+    if (loaded.ok) {
+      expect(Buffer.from(loaded.vaultMasterKey).equals(vmk)).toBe(true);
+    }
+
+    // Throwing decryptString -> DECRYPT_FAILED without uncaught exception.
+    throwOnDecrypt = true;
+    expect(await store.loadVaultKey()).toMatchObject({
+      ok: false,
+      code: "DECRYPT_FAILED",
+      encryptionAvailable: true,
+    });
+  });
+
+  it("preserves Linux basic_text and non-darwin unavailable degradation while avoiding safeStorage probes when no key file exists", async () => {
+    for (const platform of ["linux", "win32"] as const) {
+      const root = await makeTempDir();
+      const storageDir = path.join(root, "companion-vault");
+      const inner = createMockAesSafeStorage({ available: false });
+      const unavailableSafeStorage = {
+        isEncryptionAvailable: vi.fn(() => inner.isEncryptionAvailable()),
+        encryptString: vi.fn((text: string) => inner.encryptString(text)),
+        decryptString: vi.fn((buf: Buffer) => inner.decryptString(buf)),
+      };
+      const store = new CompanionVaultKeyStore({
+        storageDir,
+        downloadsDir: root,
+        safeStorage: unavailableSafeStorage,
+        platform,
+      });
+
+      // Missing vault key file returns false immediately without probing safeStorage.
+      expect(await store.hasCachedVaultKey()).toBe(false);
+      expect(
+        unavailableSafeStorage.isEncryptionAvailable,
+      ).not.toHaveBeenCalled();
+
+      // Passive getStatus on non-darwin still probes availability immediately.
+      const status = await store.getStatus();
+      expect(status).toMatchObject({
+        encryptionAvailable: false,
+        hasCachedVaultKey: false,
+        hasCachedEntitlement: false,
+      });
+      expect(status.degradedReason).toBeTruthy();
+      expect(
+        unavailableSafeStorage.isEncryptionAvailable,
+      ).toHaveBeenCalledTimes(1);
+    }
+
+    // Linux basic_text fallback degrades both getStatus() and hasCachedVaultKey()
+    // even when a vault key envelope already exists on disk.
+    const linuxRoot = await makeTempDir();
+    const linuxStorageDir = path.join(linuxRoot, "companion-vault");
+    const linuxWriter = new CompanionVaultKeyStore({
+      storageDir: linuxStorageDir,
+      downloadsDir: linuxRoot,
+      safeStorage: createMockAesSafeStorage({ backend: "gnome_libsecret" }),
+      platform: "linux",
+    });
+    expect(
+      (
+        await linuxWriter.storeVaultKey({
+          vaultMasterKey: new Uint8Array(randomBytes(32)),
+          vaultId: "vault_linux_1",
+        })
+      ).ok,
+    ).toBe(true);
+
+    const basicTextStorage = createMockAesSafeStorage({
+      available: true,
+      backend: "basic_text",
+    });
+    const degradedLinuxStore = new CompanionVaultKeyStore({
+      storageDir: linuxStorageDir,
+      downloadsDir: linuxRoot,
+      safeStorage: basicTextStorage,
+      platform: "linux",
+    });
+
+    expect(await degradedLinuxStore.hasCachedVaultKey()).toBe(false);
+    const degradedStatus = await degradedLinuxStore.getStatus();
+    expect(degradedStatus).toMatchObject({
+      encryptionAvailable: false,
+      hasCachedVaultKey: false,
+      hasCachedEntitlement: false,
+    });
+    expect(degradedStatus.degradedReason).toContain("basic_text");
+  });
 });
 
 describe("Companion diagnostics guard, config, and network activity", () => {
@@ -863,6 +1174,152 @@ describe("DesktopIpcModule companion IPC handlers", () => {
       );
       expect(cleared).toMatchObject({ ok: true, clearedVaultKey: true });
       expect(await invoke<boolean>(IPC.companionHasCachedVaultKey)).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("does not invoke safeStorage.isEncryptionAvailable on darwin when handling companion.get-settings or companion.has-cached-vault-key", async () => {
+    const root = await makeTempDir();
+    const SERVER = "http://localhost:3000";
+    const config = new ConfigStore(path.join(root, "config.json"), {
+      serverUrl: SERVER,
+    });
+    const storageDir = path.join(root, "companion-vault");
+    const downloadsDir = path.join(root, "downloads");
+    const inner = createMockAesSafeStorage({ backend: "keychain" });
+    const spiedSafeStorage = {
+      isEncryptionAvailable: vi.fn(() => inner.isEncryptionAvailable()),
+      encryptString: vi.fn((text: string) => inner.encryptString(text)),
+      decryptString: vi.fn((buf: Buffer) => inner.decryptString(buf)),
+      getSelectedStorageBackend: vi.fn(() => "keychain"),
+    };
+
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir,
+      downloadsDir,
+      safeStorage: spiedSafeStorage,
+      platform: "darwin",
+      now: () => new Date("2026-12-15T06:20:00.000Z"),
+    });
+
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus: new EventBus(),
+      },
+    );
+
+    await host.start();
+    try {
+      const invoke = async <T>(
+        channel: string,
+        ...args: unknown[]
+      ): Promise<T> =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+
+      // Empty state: opening Settings > Companion calls getSettings and must not probe Keychain.
+      expect(await invoke<boolean>(IPC.companionHasCachedVaultKey)).toBe(false);
+      expect(
+        await invoke<{
+          encryptionAvailable: boolean;
+          hasCachedVaultKey: boolean;
+          hasCachedEntitlement: boolean;
+        }>(IPC.companionGetSettings),
+      ).toMatchObject({
+        encryptionAvailable: true,
+        hasCachedVaultKey: false,
+        hasCachedEntitlement: false,
+      });
+      expect(spiedSafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+      expect(spiedSafeStorage.getSelectedStorageBackend).not.toHaveBeenCalled();
+
+      // Seed an encrypted envelope on disk out-of-band, then verify passive IPC reads still avoid Keychain.
+      const seeder = new CompanionVaultKeyStore({
+        storageDir,
+        downloadsDir,
+        safeStorage: createMockAesSafeStorage(),
+        platform: "darwin",
+        now: () => new Date("2026-12-15T06:20:00.000Z"),
+      });
+      expect(
+        (
+          await seeder.storeVaultKey({
+            vaultMasterKey: new Uint8Array(randomBytes(32)),
+            vaultId: "vault_ipc_darwin",
+          })
+        ).ok,
+      ).toBe(true);
+
+      expect(await invoke<boolean>(IPC.companionHasCachedVaultKey)).toBe(true);
+      expect(
+        await invoke<{
+          encryptionAvailable: boolean;
+          hasCachedVaultKey: boolean;
+          vaultId?: string;
+        }>(IPC.companionGetSettings),
+      ).toMatchObject({
+        encryptionAvailable: true,
+        hasCachedVaultKey: true,
+        vaultId: "vault_ipc_darwin",
+      });
+      expect(spiedSafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
+      expect(spiedSafeStorage.getSelectedStorageBackend).not.toHaveBeenCalled();
     } finally {
       await host.stop("quit");
     }
