@@ -20,7 +20,10 @@ import { allowLoopbackUpdateFeed, type DesktopConfig } from "./config.js";
 import type { Logger } from "./log.js";
 import { createProxiedFetch } from "./system-proxy.js";
 import { trayMessages as m } from "./tray.messages.js";
-import { createUpdateTransportFetch } from "./update-fetch.js";
+import {
+  createUpdateTransportFetch,
+  type NetworkInterfacesProvider,
+} from "./update-fetch.js";
 
 export interface ElectronAirgapFetchHost {
   readonly netFetch: Net["fetch"];
@@ -29,6 +32,7 @@ export interface ElectronAirgapFetchHost {
     options: { cache: boolean },
   ) => Session;
   readonly resolveProxy: (url: string) => Promise<string>;
+  readonly networkInterfaces?: NetworkInterfacesProvider;
 }
 
 /**
@@ -110,6 +114,9 @@ export function createAirgapGuardedFetches(
       loginShellEnv: loginShell,
       resolveProxy: (url) => host.resolveProxy(url),
       allowLocal: () => allowLoopbackUpdateFeed(process.env),
+      ...(host.networkInterfaces
+        ? { networkInterfaces: host.networkInterfaces }
+        : {}),
     }),
     "update",
     "metadata",

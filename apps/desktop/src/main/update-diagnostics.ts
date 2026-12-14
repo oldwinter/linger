@@ -7,6 +7,7 @@ export type UpdateCheckErrorCategory =
   | "http_4xx"
   | "http_5xx"
   | "redirect_blocked"
+  | "restricted_ip"
   | "tls"
   | "network"
   | "manifest"
@@ -125,9 +126,20 @@ function classifyHttpStatus(status: number): UpdateCheckErrorCategory {
   return "unknown";
 }
 
-function isRedirectError(message: string): boolean {
+function isRedirectError(codes: readonly string[], message: string): boolean {
+  if (codes.some((code) => code === "ERR_UPDATE_REDIRECT_BLOCKED")) {
+    return true;
+  }
   return /redirect(?:ed|ion)?|opaqueredirect|ERR_UNSAFE_REDIRECT|ERR_TOO_MANY_REDIRECTS/i.test(
     message,
+  );
+}
+
+function isRestrictedIpError(codes: readonly string[]): boolean {
+  return codes.some(
+    (code) =>
+      code === "ERR_UPDATE_RESTRICTED_IP" ||
+      code === "ERR_UPDATE_RESTRICTED_HOST",
   );
 }
 
@@ -234,8 +246,10 @@ export function classifyUpdateCheckError(
     errorCategory = classifyHttpStatus(httpStatus);
   } else {
     const codes = errorCodesOf(error);
-    if (isRedirectError(message)) {
+    if (isRedirectError(codes, message)) {
       errorCategory = "redirect_blocked";
+    } else if (isRestrictedIpError(codes)) {
+      errorCategory = "restricted_ip";
     } else if (error instanceof ManifestError) {
       errorCategory = "manifest";
     } else if (isTimeoutError(codes, message)) {

@@ -2,12 +2,14 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import dns from "node:dns";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
+import type os from "node:os";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,9 +20,17 @@ import {
   resetDesktopAirgapBlockedCount,
   setDesktopAirgapEnabledFlag,
 } from "./airgap-guard.js";
+import { BundleStoreModule } from "./bundle-store.js";
+import { BundleUpdaterModule } from "./bundle-updater.js";
+import { ChangelogClient } from "./changelog.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
 import { desktopActivity, observeDesktop } from "./network-activity.js";
-import { createUpdateTransportFetch, updateFetch } from "./update-fetch.js";
+import {
+  createUpdateTransportFetch,
+  isRestrictedResolvedIp,
+  updateFetch,
+  type NetworkInterfacesProvider,
+} from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
   isAllowedUpdateFeedUrl,
@@ -779,5 +789,531 @@ describe("DesktopIpcModule updateSetPreferences SSRF and remote-Spoke guards (H0
       serverMode: "remote",
     });
     await f.host.stop("quit");
+  });
+});
+
+describe("TUN Fake-IP end-to-end update pipeline (Updater, BundleUpdater, Changelog) (#1247)", () => {
+  const mkIf = (
+    address: string,
+    family: "IPv4" | "IPv6" = "IPv4",
+    internal = false,
+  ): os.NetworkInterfaceInfo =>
+    ({
+      address,
+      netmask: family === "IPv4" ? "255.255.255.252" : "ffff:ffff::",
+      family,
+      mac: "00:00:00:00:00:00",
+      internal,
+      cidr: `${address}/${family === "IPv4" ? 30 : 64}`,
+      ...(family === "IPv6" ? { scopeid: 0 } : {}),
+    }) as os.NetworkInterfaceInfo;
+
+  const activeTunInterfaces: NetworkInterfacesProvider = () => ({
+    lo0: [mkIf("127.0.0.1", "IPv4", true)],
+    en0: [mkIf("192.168.1.50", "IPv4", false)],
+    utun5: [mkIf("198.18.0.1", "IPv4", false)],
+  });
+  const noTunInterfaces: NetworkInterfacesProvider = () => ({
+    lo0: [mkIf("127.0.0.1", "IPv4", true)],
+    en0: [mkIf("192.168.1.50", "IPv4", false)],
+  });
+
+  function installFakeIpHttpsHarness(
+    routes: ReadonlyMap<
+      string,
+      {
+        readonly status: number;
+        readonly headers?: Record<string, string>;
+        readonly body?: Buffer | string;
+      }
+    >,
+  ) {
+    const dnsSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      host: string,
+      _opts: unknown,
+      cb: unknown,
+    ) => {
+      const callback = (typeof _opts === "function" ? _opts : cb) as (
+        err: NodeJS.ErrnoException | null,
+        res: dns.LookupAddress[],
+      ) => void;
+      const addr =
+        host === "objects.githubusercontent.com"
+          ? "198.18.0.30"
+          : host === "release-assets.githubusercontent.com"
+            ? "198.18.0.29"
+            : "198.18.0.28";
+      queueMicrotask(() => callback(null, [{ address: addr, family: 4 }]));
+    }) as never);
+
+    const httpsSpy = vi.spyOn(https, "get").mockImplementation(((
+      url: URL,
+      opts: https.RequestOptions,
+      cb: (res: http.IncomingMessage) => void,
+    ) => {
+      const req = Object.assign(new EventEmitter(), {
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+      });
+      const lookup = opts.lookup;
+      if (!lookup) {
+        queueMicrotask(() =>
+          req.emit("error", new Error("expected safe direct lookup")),
+        );
+        return req;
+      }
+      lookup(url.hostname, { all: true }, (err, result) => {
+        if (err) {
+          req.emit("error", err);
+          return;
+        }
+        expect(opts.rejectUnauthorized).toBe(true);
+        expect(opts.servername).toBe(url.hostname);
+        const first = Array.isArray(result) ? result[0]?.address : result;
+        const hit = routes.get(url.toString());
+        if (!hit) {
+          const notFound = Object.assign(new EventEmitter(), {
+            statusCode: 404,
+            statusMessage: "Not Found",
+            headers: {},
+            socket: { remoteAddress: first },
+            destroy: vi.fn(),
+          }) as unknown as http.IncomingMessage;
+          cb(notFound);
+          return;
+        }
+        const bodyBuf =
+          hit.body === undefined
+            ? undefined
+            : Buffer.isBuffer(hit.body)
+              ? hit.body
+              : Buffer.from(hit.body, "utf8");
+        const res = bodyBuf
+          ? (Object.assign(Readable.from([bodyBuf]), {
+              statusCode: hit.status,
+              statusMessage: hit.status === 200 ? "OK" : "Found",
+              headers: hit.headers ?? {},
+              socket: { remoteAddress: first },
+            }) as unknown as http.IncomingMessage)
+          : (Object.assign(new EventEmitter(), {
+              statusCode: hit.status,
+              statusMessage: hit.status === 200 ? "OK" : "Found",
+              headers: hit.headers ?? {},
+              socket: { remoteAddress: first },
+              destroy: vi.fn(),
+            }) as unknown as http.IncomingMessage);
+        cb(res);
+      });
+      return req;
+    }) as never);
+
+    return () => {
+      httpsSpy.mockRestore();
+      dnsSpy.mockRestore();
+    };
+  }
+
+  it("allows UpdaterModule, BundleUpdaterModule, and ChangelogClient over GitHub Releases TUN Fake-IP when utun5 is active, and fails closed without TUN", async () => {
+    // Generic policy invariants remain strictly closed for 198.18.0.0/15 literals.
+    expect(isRestrictedNetworkHost("198.18.0.28")).toBe(true);
+    expect(isRestrictedResolvedIp("198.18.0.28")).toBe(true);
+    expect(
+      isAllowedUpdateFeedUrl(new URL("https://198.18.0.28/releases")),
+    ).toBe(false);
+
+    const payload = Buffer.from("signed-installer-payload");
+    const { manifestBytes, signature, publicPem } = signedManifestPair(
+      "0.18.0",
+      "LingerX-0.18.0-linux-x64.tar.gz",
+      payload,
+    );
+
+    // Signed V3 app-manifest for BundleUpdaterModule (already at current version so no tarball download is needed).
+    const { privateKey: v3Priv, publicKey: v3Pub } =
+      generateKeyPairSync("ed25519");
+    const dummySha = "a".repeat(64);
+    const v3ManifestBytes = Buffer.from(
+      JSON.stringify({
+        schema: 3,
+        channel: "canary",
+        releaseId: "app-v0.16.7",
+        appVersion: "0.16.7",
+        publishedAt: "2026-12-14T00:00:00Z",
+        rollout: { percent: 100 },
+        compat: {
+          minShellVersion: "0.16.0",
+          minNativeDepsHash: "sha256:0123456789abcdef",
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 1,
+          rollbackSafe: true,
+        },
+        bundles: {
+          web: {
+            arch: "noarch",
+            originAppVersion: "0.16.7",
+            inputHash: dummySha,
+            artifact: {
+              artifactId: "web-0.16.7",
+              format: "tar.zst",
+              url: "bundles/web/web-0.16.7.tar.zst",
+              sha256: dummySha,
+              size: 100,
+            },
+          },
+          backend: {
+            arch: "per-target",
+            originAppVersion: "0.16.7",
+            inputHash: dummySha,
+            targets: {
+              "darwin-arm64": {
+                artifactId: "backend-0.16.7",
+                format: "tar.zst",
+                url: "bundles/backend/backend-0.16.7.tar.zst",
+                sha256: dummySha,
+                size: 100,
+              },
+            },
+          },
+          "node-native-deps": {
+            arch: "per-target",
+            originAppVersion: "0.16.7",
+            inputHash: dummySha,
+            targets: {
+              "darwin-arm64": {
+                artifactId: "node-deps-0.16.7",
+                format: "tar.zst",
+                url: "bundles/node-deps/node-deps-0.16.7.tar.zst",
+                sha256: dummySha,
+                size: 100,
+              },
+            },
+          },
+        },
+      }),
+    );
+    const v3Sig = sign(null, v3ManifestBytes, v3Priv).toString("base64");
+    const v3PubPem = v3Pub.export({ type: "spki", format: "pem" }).toString();
+
+    const changelogPayload = JSON.stringify({
+      schema: 1,
+      generatedAt: "2026-12-14T08:00:00Z",
+      releases: [
+        {
+          version: "0.18.0",
+          publishedAt: "2026-12-14",
+          zh: { headline: "Update check", highlights: [], fixes: ["TUN fix"] },
+          en: { headline: "Update check", highlights: [], fixes: ["TUN fix"] },
+        },
+      ],
+    });
+
+    const routes = new Map<
+      string,
+      {
+        readonly status: number;
+        readonly headers?: Record<string, string>;
+        readonly body?: Buffer | string;
+      }
+    >([
+      [
+        "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+        {
+          status: 302,
+          headers: {
+            location:
+              "https://release-assets.githubusercontent.com/v0.18.0/manifest.json",
+          },
+        },
+      ],
+      [
+        "https://release-assets.githubusercontent.com/v0.18.0/manifest.json",
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: manifestBytes,
+        },
+      ],
+      [
+        "https://github.com/oldwinter/linger/releases/latest/download/manifest.json.sig",
+        {
+          status: 302,
+          headers: {
+            location:
+              "https://objects.githubusercontent.com/v0.18.0/manifest.json.sig",
+          },
+        },
+      ],
+      [
+        "https://objects.githubusercontent.com/v0.18.0/manifest.json.sig",
+        {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+          body: signature,
+        },
+      ],
+      [
+        "https://github.com/oldwinter/linger/releases/download/channel-canary/app-manifest.json",
+        {
+          status: 302,
+          headers: {
+            location:
+              "https://release-assets.githubusercontent.com/channel-canary/app-manifest.json",
+          },
+        },
+      ],
+      [
+        "https://release-assets.githubusercontent.com/channel-canary/app-manifest.json",
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: v3ManifestBytes,
+        },
+      ],
+      [
+        "https://github.com/oldwinter/linger/releases/download/channel-canary/app-manifest.json.sig",
+        {
+          status: 302,
+          headers: {
+            location:
+              "https://objects.githubusercontent.com/channel-canary/app-manifest.json.sig",
+          },
+        },
+      ],
+      [
+        "https://objects.githubusercontent.com/channel-canary/app-manifest.json.sig",
+        {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+          body: v3Sig,
+        },
+      ],
+      [
+        "https://github.com/oldwinter/linger/releases/download/channel-canary/changelog.json",
+        {
+          status: 302,
+          headers: {
+            location:
+              "https://release-assets.githubusercontent.com/channel-canary/changelog.json",
+          },
+        },
+      ],
+      [
+        "https://release-assets.githubusercontent.com/channel-canary/changelog.json",
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: changelogPayload,
+        },
+      ],
+    ]);
+
+    const restoreHarness = installFakeIpHttpsHarness(routes);
+    try {
+      const makeTransport = (networkInterfaces: NetworkInterfacesProvider) =>
+        createAirgapGuardedFetches(Promise.resolve(undefined), noopLog, {
+          netFetch: vi.fn() as never,
+          fromPartition: vi.fn() as never,
+          resolveProxy: async () => "DIRECT",
+          networkInterfaces,
+        });
+
+      // 1. With active utun5 (198.18.0.1), all three pipelines succeed cleanly.
+      const tunFetches = makeTransport(activeTunInterfaces);
+      const rootOk = await makeTempDir("linger-1247-ok-");
+      const configOk = new ConfigStore(path.join(rootOk, "config.json"), {
+        updateChannel: "canary",
+      });
+
+      const updaterOk = new UpdaterModule({
+        version: "0.16.7",
+        platform: "linux",
+        arch: "x64",
+        install: { kind: "download" },
+        downloadDirectory: path.join(rootOk, "updates"),
+        logDirectory: path.join(rootOk, "logs"),
+        publicKey: publicPem,
+        fetch: observeDesktop(tunFetches.updateFetch),
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+      });
+      const updaterHostOk = makeUpdaterHost(updaterOk, configOk);
+      await updaterHostOk.start();
+      await updaterOk.check();
+      expect(updaterOk.state()).toEqual({
+        kind: "available",
+        version: "0.18.0",
+        url: "https://github.com/oldwinter/linger/releases/tag/v0.18.0",
+      });
+      await updaterHostOk.stop("quit");
+
+      const bundleStoreOk = new BundleStoreModule({
+        home: path.join(rootOk, "home"),
+        seedDirectory: path.join(rootOk, "seed"),
+        target: "darwin-arm64",
+      });
+      const bundleUpdaterOk = new BundleUpdaterModule({
+        shellVersion: "0.16.7",
+        target: "darwin-arm64",
+        enabled: true,
+        publicKey: v3PubPem,
+        fetch: observeDesktop(tunFetches.bundleUpdateFetch),
+      });
+      const bundleHostOk = new ModuleHost(
+        [stubModule("Config"), bundleStoreOk, bundleUpdaterOk],
+        { config: configOk, log: noopLog, bus: new EventBus() },
+      );
+      await bundleHostOk.start();
+      await bundleStoreOk.writeReleaseDescriptor({
+        schema: 1,
+        appVersion: "0.16.7",
+        channel: "canary",
+        installedAt: "2026-12-14T00:00:00Z",
+        source: "shell-seed",
+        compat: {
+          minShellVersion: "0.16.0",
+          minNativeDepsHash: "sha256:0123456789abcdef",
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 1,
+          rollbackSafe: true,
+        },
+        infra: {
+          node: "infra/node/current",
+          postgres: "infra/postgres/current",
+          voiceTools: "infra/voice-tools/current",
+          nodeDeps: "infra/node-deps/nd-0123456789abcdef",
+        },
+        modules: {
+          web: {
+            artifactId: "web-0.16.7",
+            originAppVersion: "0.16.7",
+            sha256: dummySha,
+            path: "store/web/web-0.16.7",
+            source: "shell",
+          },
+          backend: {
+            artifactId: "backend-0.16.7",
+            originAppVersion: "0.16.7",
+            sha256: dummySha,
+            path: "store/backend/backend-0.16.7",
+            source: "shell",
+          },
+        },
+      });
+      await mkdir(path.join(rootOk, "home", "state"), { recursive: true });
+      await writeFile(
+        path.join(rootOk, "home", "state", "current.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion: "0.16.7",
+          releaseFile: "releases/0.16.7/release.json",
+          updatedAt: "2026-12-14T00:00:00Z",
+        }),
+      );
+      await bundleUpdaterOk.check();
+      expect(bundleUpdaterOk.lastCheckSucceeded()).toBe(true);
+      expect(bundleUpdaterOk.state()).toEqual({ kind: "idle" });
+      await bundleHostOk.stop("quit");
+
+      const changelogOk = new ChangelogClient({
+        cacheFile: path.join(rootOk, "changelog-cache.json"),
+        fetch: observeDesktop(tunFetches.bundleUpdateFetch, "update"),
+        log: noopLog,
+      });
+      const feed = await changelogOk.getChangelog({
+        feedUrl: DEFAULT_FEED_URL,
+        channel: "canary",
+      });
+      expect(feed?.releases[0]?.version).toBe("0.18.0");
+
+      // 2. Without a 198.18.0.0/15 TUN interface, all three fail closed with restricted_ip diagnostics.
+      const noTunFetches = makeTransport(noTunInterfaces);
+      const rootFail = await makeTempDir("linger-1247-fail-");
+      const configFail = new ConfigStore(path.join(rootFail, "config.json"), {
+        updateChannel: "canary",
+      });
+
+      const updaterFail = new UpdaterModule({
+        version: "0.16.7",
+        platform: "linux",
+        arch: "x64",
+        install: { kind: "download" },
+        downloadDirectory: path.join(rootFail, "updates"),
+        logDirectory: path.join(rootFail, "logs"),
+        publicKey: publicPem,
+        fetch: observeDesktop(noTunFetches.updateFetch),
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+      });
+      const updaterHostFail = makeUpdaterHost(updaterFail, configFail);
+      await updaterHostFail.start();
+      await updaterFail.check();
+      expect(updaterFail.state()).toMatchObject({
+        kind: "failed",
+        error: expect.stringContaining(
+          "Refusing direct update connection to restricted IP address",
+        ),
+      });
+      expect(updaterFail.diagnostics().lastErrorCategory).toBe("restricted_ip");
+      await updaterHostFail.stop("quit");
+
+      const bundleStoreFail = new BundleStoreModule({
+        home: path.join(rootFail, "home"),
+        seedDirectory: path.join(rootFail, "seed"),
+        target: "darwin-arm64",
+      });
+      const bundleUpdaterFail = new BundleUpdaterModule({
+        shellVersion: "0.16.7",
+        target: "darwin-arm64",
+        enabled: true,
+        publicKey: v3PubPem,
+        fetch: observeDesktop(noTunFetches.bundleUpdateFetch),
+      });
+      const bundleHostFail = new ModuleHost(
+        [stubModule("Config"), bundleStoreFail, bundleUpdaterFail],
+        { config: configFail, log: noopLog, bus: new EventBus() },
+      );
+      await bundleHostFail.start();
+      await bundleUpdaterFail.check();
+      expect(bundleUpdaterFail.lastCheckSucceeded()).toBe(false);
+      expect(bundleUpdaterFail.diagnostics().lastErrorCategory).toBe(
+        "restricted_ip",
+      );
+      await bundleHostFail.stop("quit");
+
+      const changelogLogs: Array<{ event: string; error?: string }> = [];
+      const changelogFail = new ChangelogClient({
+        cacheFile: path.join(rootFail, "changelog-cache.json"),
+        fetch: observeDesktop(noTunFetches.bundleUpdateFetch, "update"),
+        log: {
+          info: (event, fields) =>
+            changelogLogs.push({
+              event,
+              error:
+                typeof fields?.error === "string" ? fields.error : undefined,
+            }),
+          warn: () => {},
+          error: () => {},
+        },
+      });
+      expect(
+        await changelogFail.getChangelog({
+          feedUrl: DEFAULT_FEED_URL,
+          channel: "canary",
+        }),
+      ).toBeNull();
+      expect(
+        changelogLogs.some(
+          (entry) =>
+            entry.event === "changelog.fetch_failed" &&
+            entry.error?.includes(
+              "Refusing direct update connection to restricted IP address",
+            ),
+        ),
+      ).toBe(true);
+    } finally {
+      restoreHarness();
+    }
   });
 });

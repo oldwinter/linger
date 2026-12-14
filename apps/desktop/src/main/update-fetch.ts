@@ -2,6 +2,7 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import { Readable } from "node:stream";
 import tls from "node:tls";
 
@@ -35,6 +36,42 @@ const FORWARDED_HEADERS = [
 ] as const;
 const ALLOWED_REQUEST_HEADERS = new Set(["range", "if-range"]);
 
+export type NetworkInterfacesProvider = () => NodeJS.Dict<
+  os.NetworkInterfaceInfo[]
+>;
+
+/**
+ * Trusted official HTTPS release and download redirect hosts that may dial a
+ * local transparent TUN Fake-IP (`198.18.0.0/15`) when an active non-internal
+ * TUN interface holding `198.18.0.0/15` is present on this machine.
+ * Never includes custom/user-controlled feeds or IP literals.
+ */
+export const TRUSTED_TUN_FAKE_IP_UPDATE_HOSTS: ReadonlySet<string> = new Set([
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
+  "raw.githubusercontent.com",
+  "releases.heylinger.com",
+]);
+
+const TUN_FAKE_IP_INTERFACE_RE =
+  /(?:^|[\s._-])(?:u?tun\d*|tap\d*|wintun|tunnel|meta|mihomo|clash|flclash|surge|sing-?box|hiddify|karing|nekoray|nekobox|shadowrocket|v2rayn?|xray)(?:$|[\s._-])/i;
+
+export interface SafeDirectLookupOptions {
+  /**
+   * Permits DNS-resolved RFC 2544 TUN Fake-IP IPv4 addresses (`198.18.0.0/15`)
+   * only when `protocol === "https:"`, the looked-up hostname is a non-IP
+   * domain in `TRUSTED_TUN_FAKE_IP_UPDATE_HOSTS`, and an active non-internal
+   * local TUN interface holds an IPv4 address in `198.18.0.0/15`.
+   */
+  readonly allowTrustedTunFakeIp?: boolean;
+  readonly protocol?: string;
+  readonly networkInterfaces?: NetworkInterfacesProvider;
+}
+
 export interface UpdateFetchResponseInfo {
   readonly url: string;
   readonly finalUrl: string;
@@ -51,6 +88,7 @@ export interface UpdateFetchOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
   readonly allowLocal?: boolean;
+  readonly networkInterfaces?: NetworkInterfacesProvider;
 }
 
 type ProxyRoute =
@@ -111,6 +149,67 @@ function sanitizeRequestHeaders(
   return headers;
 }
 
+function createCodedError(
+  message: string,
+  code: string,
+): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
+export function isTunFakeIpv4Address(address: string): boolean {
+  const trimmed = address.trim();
+  if (!net.isIPv4(trimmed)) return false;
+  const parts = trimmed.split(".");
+  if (parts.length !== 4) return false;
+  const first = Number(parts[0]);
+  const second = Number(parts[1]);
+  return first === 198 && (second === 18 || second === 19);
+}
+
+export function isTunFakeIpInterfaceName(name: string): boolean {
+  return TUN_FAKE_IP_INTERFACE_RE.test(name.trim());
+}
+
+export function hasActiveTunFakeIpInterface(
+  getNetworkInterfaces: NetworkInterfacesProvider = os.networkInterfaces,
+): boolean {
+  let interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  try {
+    interfaces = getNetworkInterfaces();
+  } catch {
+    return false;
+  }
+  for (const [ifName, entries] of Object.entries(interfaces)) {
+    if (!entries || !isTunFakeIpInterfaceName(ifName)) continue;
+    for (const info of entries) {
+      if (info.internal) continue;
+      const family = info.family as string | number;
+      if (family !== "IPv4" && family !== 4) continue;
+      if (isTunFakeIpv4Address(info.address)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isTrustedTunFakeIpUpdateHost(hostname: string): boolean {
+  const trimmed = hostname.trim().toLowerCase();
+  if (!trimmed || trimmed.startsWith("[") || net.isIP(trimmed) !== 0) {
+    return false;
+  }
+  return TRUSTED_TUN_FAKE_IP_UPDATE_HOSTS.has(trimmed);
+}
+
+export function isTrustedTunFakeIpUpdateUrl(url: URL): boolean {
+  if (url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  if (url.port !== "" && url.port !== "443") return false;
+  return isTrustedTunFakeIpUpdateHost(url.hostname);
+}
+
 function assertAllowedUpdateUrl(
   url: URL,
   requireHttps: boolean,
@@ -132,10 +231,11 @@ function assertAllowedUpdateUrl(
       (net.isIP(stripIpv6Brackets(url.hostname)) !== 0 &&
         isRestrictedResolvedIp(url.hostname)))
   ) {
-    throw new Error(
+    throw createCodedError(
       isRedirect
         ? "Refusing update redirect to restricted host"
         : "Refusing update request to restricted host",
+      isRedirect ? "ERR_UPDATE_REDIRECT_BLOCKED" : "ERR_UPDATE_RESTRICTED_HOST",
     );
   }
 }
@@ -209,9 +309,14 @@ function httpsProxyTlsOptions(
  * Builds a Node `net.LookupFunction` that resolves all addresses for a
  * direct-connection hostname and rejects the connection if any resolved
  * address targets a loopback, private, link-local, or CGNAT network.
+ * When `lookupOptions.allowTrustedTunFakeIp` is true for an `https:` trusted
+ * release hostname and an active non-internal local TUN interface holds a
+ * `198.18.0.0/15` address, plain IPv4 Fake-IP resolutions (`198.18.0.0/15`)
+ * are permitted while all other restricted ranges remain strictly blocked.
  */
 export function createSafeDirectLookup(
   resolveDns?: typeof dns.lookup,
+  lookupOptions?: SafeDirectLookupOptions,
 ): net.LookupFunction {
   return (hostname, options, callback) => {
     const normalizedOptions =
@@ -249,11 +354,25 @@ export function createSafeDirectLookup(
         );
         return;
       }
+      const eligibleForTunFakeIp =
+        lookupOptions?.allowTrustedTunFakeIp === true &&
+        lookupOptions.protocol === "https:" &&
+        isTrustedTunFakeIpUpdateHost(hostname);
+      let activeTunFakeIp: boolean | undefined;
       for (const entry of list) {
         if (isRestrictedResolvedIp(entry.address)) {
+          if (eligibleForTunFakeIp && isTunFakeIpv4Address(entry.address)) {
+            activeTunFakeIp ??= hasActiveTunFakeIpInterface(
+              lookupOptions?.networkInterfaces,
+            );
+            if (activeTunFakeIp) {
+              continue;
+            }
+          }
           callback(
-            new Error(
+            createCodedError(
               "Refusing direct update connection to restricted IP address",
+              "ERR_UPDATE_RESTRICTED_IP",
             ),
             "",
             0,
@@ -857,6 +976,7 @@ async function getOverRoute(
   headers: Readonly<Record<string, string>>,
   idleTimeoutMs: number,
   allowLocalUpdateUrl: boolean,
+  networkInterfaces?: NetworkInterfacesProvider,
   signal?: AbortSignal,
 ): Promise<http.IncomingMessage> {
   if (route.kind === "direct") {
@@ -869,9 +989,25 @@ async function getOverRoute(
     if (!client) {
       throw new Error(`Unsupported protocol ${url.protocol}`);
     }
-    const requestOptions: http.RequestOptions = {
+    const servername =
+      url.protocol === "https:" ? tlsServername(url.hostname) : undefined;
+    const requestOptions: https.RequestOptions = {
       headers,
-      ...(allowLocalUpdateUrl ? {} : { lookup: createSafeDirectLookup() }),
+      ...(url.protocol === "https:"
+        ? {
+            rejectUnauthorized: true,
+            ...(servername !== undefined ? { servername } : {}),
+          }
+        : {}),
+      ...(allowLocalUpdateUrl
+        ? {}
+        : {
+            lookup: createSafeDirectLookup(undefined, {
+              allowTrustedTunFakeIp: isTrustedTunFakeIpUpdateUrl(url),
+              protocol: url.protocol,
+              ...(networkInterfaces ? { networkInterfaces } : {}),
+            }),
+          }),
     };
     return requestViaClient(
       (onResponse) => client.get(url, requestOptions, onResponse),
@@ -961,6 +1097,7 @@ async function getWithProxyFallback(
         headers,
         idleTimeoutMs,
         allowLocalUpdateUrl,
+        options.networkInterfaces,
         signal,
       );
       if (route.kind === "direct" && incoming.socket?.remoteAddress)
@@ -1079,6 +1216,7 @@ export interface UpdateTransportFetchOptions {
   readonly idleTimeoutMs?: number;
   readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
   readonly allowLocal?: boolean | (() => boolean);
+  readonly networkInterfaces?: NetworkInterfacesProvider;
 }
 
 function headerRecordFromInit(
@@ -1171,6 +1309,9 @@ export function createUpdateTransportFetch(
         : {}),
       ...(options.resolveProxy ? { resolveProxy: options.resolveProxy } : {}),
       ...(options.onResponse ? { onResponse: options.onResponse } : {}),
+      ...(options.networkInterfaces
+        ? { networkInterfaces: options.networkInterfaces }
+        : {}),
       allowLocal,
       env,
     });
