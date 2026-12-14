@@ -11,6 +11,7 @@ import {
   CyberDebateOrchestrator,
 } from "./cyber-debate.js";
 import {
+  LoopbackServedModelResolver,
   normalizeOmlxWireModelId,
   sameLoopbackOrigin,
 } from "./omlx-runtime.js";
@@ -347,5 +348,105 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
         maxTokens: 64,
       }),
     ).rejects.toThrow(/HTTP 401/);
+  });
+
+  it('treats "local-default" and case variants as sentinels that probe /v1/models and resolve to the loaded local chat model (#1198)', async () => {
+    const expectedKey = "omlx-sentinel-key-1198";
+    let activeModels = ["bge-m3-embeddings", "mlx-community/Qwen3-8B-4bit"];
+    const mock = await startAuthOmlxMock({
+      expectedKey,
+      servedModels: () => activeModels,
+    });
+
+    // Direct resolver check without descriptorChatModel: must probe /v1/models and skip embedding model.
+    const resolver = new LoopbackServedModelResolver();
+    const endpointUrl = new URL(`${mock.baseUrl}/v1/chat/completions`);
+    const resolvedLower = await resolver.resolveModelId({
+      requestedModelId: "local-default",
+      endpointUrl,
+      apiKey: expectedKey,
+      fetchImpl: fetch,
+      cacheStoreHeader: "x-omlx-cache-store",
+    });
+    expect(resolvedLower).toBe("mlx-community/Qwen3-8B-4bit");
+    expect(mock.modelsRequests).toHaveLength(1);
+
+    // Case variant "Local-Default" and PI-prefixed "omlx-local/local-default" also resolve as sentinels.
+    const resolvedMixed = await resolver.resolveModelId({
+      requestedModelId: "Local-Default",
+      endpointUrl,
+      apiKey: expectedKey,
+      fetchImpl: fetch,
+      cacheStoreHeader: "x-omlx-cache-store",
+    });
+    expect(resolvedMixed).toBe("mlx-community/Qwen3-8B-4bit");
+
+    const resolvedPrefixed = await resolver.resolveModelId({
+      requestedModelId: "omlx-local/Local-Default::lora-v1",
+      endpointUrl,
+      apiKey: expectedKey,
+      fetchImpl: fetch,
+      cacheStoreHeader: "x-omlx-cache-store",
+    });
+    expect(resolvedPrefixed).toBe("mlx-community/Qwen3-8B-4bit::lora-v1");
+
+    // End-to-end loopback caller without descriptor chat_model resolves "local-default" via /v1/models instead of 404.
+    const caller = createLoopbackLlmCaller({
+      baseUrl: mock.baseUrl,
+      apiKey: expectedKey,
+      timeoutMs: 5_000,
+    });
+    const lowerRes = await caller({
+      modelId: "local-default",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "hi" },
+      ],
+      maxTokens: 64,
+    });
+    expect(lowerRes.content).toBe("Answered by mlx-community/Qwen3-8B-4bit");
+
+    const mixedRes = await caller({
+      modelId: "Local-Default",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "hi again" },
+      ],
+      maxTokens: 64,
+    });
+    expect(mixedRes.content).toBe("Answered by mlx-community/Qwen3-8B-4bit");
+    expect(mock.chatRequests.map((r) => r.model)).toEqual([
+      "mlx-community/Qwen3-8B-4bit",
+      "mlx-community/Qwen3-8B-4bit",
+    ]);
+
+    // When a descriptor specifies a stale chat_model, "local-default" self-heals on 404 via /v1/models probe.
+    const dir = makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    writeFileSync(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        base_url: mock.baseUrl,
+        api_key: expectedKey,
+        chat_model: "mlx-community/Stale-Model-4bit",
+      }),
+      { mode: 0o600 },
+    );
+    activeModels = ["mlx-community/Gemma-3-12B-4bit"];
+    const healingCaller = createLoopbackLlmCaller({
+      baseUrl: mock.baseUrl,
+      descriptorFile: descriptorPath,
+      timeoutMs: 5_000,
+    });
+    const healed = await healingCaller({
+      modelId: "local-default",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "heal" },
+      ],
+      maxTokens: 64,
+    });
+    expect(healed.content).toBe("Answered by mlx-community/Gemma-3-12B-4bit");
   });
 });
