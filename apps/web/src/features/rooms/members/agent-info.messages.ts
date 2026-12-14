@@ -43,6 +43,8 @@ export const agentInfoMessages = defineMessages("agentInfo", {
     "Reviews code changes read-only for correctness, security, and maintainability, reporting concrete findings by severity.",
   viewSystemInstructions: "View system instructions",
   hideSystemInstructions: "Hide system instructions",
+  neverRedlinesHeading: "Never boundaries",
+  permanentRulesHeading: "Saved permanent rules",
 
   // Where the Agent runs.
   runtimeConfiguration: "Runtime configuration",

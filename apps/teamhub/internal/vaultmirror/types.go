@@ -15,10 +15,13 @@ const (
 	// SnapshotSchemaVersion identifies the local-recovery snapshot JSON layout.
 	SnapshotSchemaVersion = 1
 
-	ManifestFilename = "manifest.json"
-	ReadmeFilename   = "README.md"
-	ConfigFilename   = "config.json"
-	IndexFilename    = "index.jsonl"
+	ManifestFilename          = "manifest.json"
+	ReadmeFilename            = "README.md"
+	ConfigFilename            = "config.json"
+	IndexFilename             = "index.jsonl"
+	StyleProfileRelativePath  = "profile/style-profile.md"
+	StyleProfileStoreFilename = "style-profile.md"
+	MaxStyleProfileBytes      = 16000
 
 	DefaultDebounce      = 1500 * time.Millisecond
 	DefaultMaxWait       = 5000 * time.Millisecond
@@ -67,8 +70,9 @@ type AssetKind string
 const (
 	AssetKindReadme      AssetKind = "readme"
 	AssetKindManifest    AssetKind = "manifest"
-	AssetKindUserProfile AssetKind = "user_profile"
-	AssetKindRules       AssetKind = "rules"
+	AssetKindUserProfile  AssetKind = "user_profile"
+	AssetKindStyleProfile AssetKind = "style_profile"
+	AssetKindRules        AssetKind = "rules"
 	AssetKindAgentSoul   AssetKind = "agent_soul"
 	AssetKindAgentMemory AssetKind = "agent_memory"
 	AssetKindSummary     AssetKind = "agent_summary"
@@ -104,6 +108,7 @@ const (
 	TriggerPreSoulEdit     SnapshotTrigger = "pre_soul_edit"
 	TriggerPreMemoryEdit   SnapshotTrigger = "pre_memory_edit"
 	TriggerPreProfileEdit  SnapshotTrigger = "pre_profile_edit"
+	TriggerPreStyleEdit    SnapshotTrigger = "pre_style_edit"
 	TriggerPreRulesEdit    SnapshotTrigger = "pre_rules_edit"
 	TriggerPreRoutinesEdit SnapshotTrigger = "pre_routines_edit"
 	TriggerPreMCPEdit      SnapshotTrigger = "pre_mcp_edit"
@@ -422,4 +427,12 @@ type RestoreResult struct {
 	SkippedItems           []RestoreSkippedItem `json:"skipped_items"`
 	MirrorSyncedAt         time.Time            `json:"mirror_synced_at"`
 	Status                 MirrorStatus         `json:"status"`
+}
+
+// StyleProfileRecord describes the owner's local editable personal writing style profile.
+type StyleProfileRecord struct {
+	Exists     bool       `json:"exists"`
+	Markdown   string     `json:"markdown"`
+	MirrorPath string     `json:"mirror_path"`
+	UpdatedAt  *time.Time `json:"updated_at,omitempty"`
 }

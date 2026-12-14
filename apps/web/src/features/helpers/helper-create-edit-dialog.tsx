@@ -1,7 +1,12 @@
 import {
+  Add01Icon,
   AlertCircleIcon,
   ArrowRight01Icon,
+  Cancel01Icon,
+  Mic01Icon,
+  Shield01Icon,
   SparklesIcon,
+  StopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -19,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { showToast } from "@/components/ui/toast-store";
+import { useAirgap } from "@/features/airgap/airgap-context";
 import {
   LocalComputerPlacementSection,
   useLocalComputerPlacement,
@@ -36,6 +42,15 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  dedupeRuleLines,
+  extractNeverRedlinesFromInstructions,
+  MAX_NEVER_REDLINE_LENGTH,
+  MAX_NEVER_REDLINES,
+  NEVER_REDLINE_PRESET_IDS,
+  parseDictatedHelperBrief,
+  type NeverRedlinePresetId,
+} from "./helper-brief";
 import {
   buildHelperDirectory,
   commitReuseExperienceHandoff,
@@ -62,6 +77,45 @@ import {
 import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
 import { helperUiMsg as sm } from "./ui.messages";
+
+const NEVER_PRESET_MESSAGES: Record<
+  NeverRedlinePresetId,
+  (typeof m)[keyof typeof m]
+> = {
+  no_external_send: m.neverPresetNoExternalSend,
+  no_fabricate_data: m.neverPresetNoFabricateData,
+  no_delete_original: m.neverPresetNoDeleteOriginal,
+  no_leak_private: m.neverPresetNoLeakPrivate,
+};
+
+interface BrowserSpeechRecognitionEvent {
+  readonly results: ArrayLike<{
+    readonly isFinal: boolean;
+    readonly 0: { readonly transcript: string };
+  }>;
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+function getSpeechRecognitionConstructor():
+  | (new () => BrowserSpeechRecognition)
+  | null {
+  if (typeof window === "undefined") return null;
+  const host = window as unknown as {
+    SpeechRecognition?: new () => BrowserSpeechRecognition;
+    webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+  };
+  return host.SpeechRecognition ?? host.webkitSpeechRecognition ?? null;
+}
 
 const PURPOSE_DIALOG_COPY = {
   goal: {
@@ -121,15 +175,34 @@ export function HelperCreateEditDialog({
   readonly tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const airgap = useAirgap();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const t = useT();
   const formId = useId();
   const intentInputRef = useRef<HTMLTextAreaElement>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
 
   const isEdit = mode === "edit" && Boolean(editTarget);
   const isReuse = mode === "reuse" && Boolean(reuseSource);
   const needsPlacement = !isEdit;
+  const speechSupported = useMemo(
+    () => getSpeechRecognitionConstructor() !== null,
+    [],
+  );
+  const [dictating, setDictating] = useState(false);
+
+  const presetNeverTexts = useMemo(
+    () =>
+      NEVER_REDLINE_PRESET_IDS.map((id) => ({
+        id,
+        text: t(
+          NEVER_PRESET_MESSAGES[id] as typeof m.neverPresetNoExternalSend,
+        ),
+      })),
+    [t],
+  );
+  const defaultSafetyRedline = presetNeverTexts[0]?.text ?? "";
 
   const [intent, setIntent] = useState(() =>
     isEdit ? (editTarget?.description ?? "") : "",
@@ -144,6 +217,15 @@ export function HelperCreateEditDialog({
     isEdit ? (editTarget?.name ?? "") : "",
   );
   const [nameManuallyEdited, setNameManuallyEdited] = useState<boolean>(isEdit);
+  const [expectationManuallyEdited, setExpectationManuallyEdited] =
+    useState<boolean>(isEdit);
+  const [neverRules, setNeverRules] = useState<readonly string[]>(() => {
+    if (isEdit) {
+      return extractNeverRedlinesFromInstructions(editTarget?.instructions);
+    }
+    return defaultSafetyRedline ? [defaultSafetyRedline] : [];
+  });
+  const [customNeverDraft, setCustomNeverDraft] = useState("");
   const [expectationsByPurpose, setExpectationsByPurpose] = useState<
     Record<HelperPurpose, string>
   >(() => ({
@@ -247,6 +329,13 @@ export function HelperCreateEditDialog({
     }
   }, [isEdit]);
 
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      recognitionRef.current = null;
+    };
+  }, []);
+
   const shouldFetchDirectory =
     mode === "create" &&
     existingHelpers.length === 0 &&
@@ -346,6 +435,7 @@ export function HelperCreateEditDialog({
           expectation: currentExpectation.trim(),
           expectedConfigurationRevision: editTarget.configurationRevision,
           name: name.trim(),
+          neverRules,
           pauseEnabledRoutines: cadenceChangedWithRoutines
             ? resolvedEnabledRoutines
             : undefined,
@@ -394,6 +484,7 @@ export function HelperCreateEditDialog({
         description: intent.trim(),
         expectation: currentExpectation.trim(),
         name: name.trim(),
+        neverRules,
         placement: placementInput,
         purpose,
         tenantId,
@@ -414,13 +505,93 @@ export function HelperCreateEditDialog({
     setIntent(nextValue);
     if (mode === "create") {
       const rec = recommendHelperPurpose(nextValue);
+      const parsed = parseDictatedHelperBrief(nextValue);
+      const nextPurpose = manualPurpose ? purpose : rec.purpose;
       if (!manualPurpose) {
         setPurpose(rec.purpose);
       }
       if (!nameManuallyEdited) {
-        setName(rec.suggestedName);
+        setName(parsed.name || rec.suggestedName);
+      }
+      if (!expectationManuallyEdited && parsed.deliverable) {
+        setExpectationsByPurpose((current) => ({
+          ...current,
+          [nextPurpose]: parsed.deliverable ?? current[nextPurpose],
+        }));
+      }
+      if (parsed.neverRules.length > 0) {
+        setNeverRules((current) =>
+          dedupeRuleLines(
+            [...current, ...parsed.neverRules],
+            MAX_NEVER_REDLINES,
+          ),
+        );
       }
     }
+  }
+
+  function toggleNeverRule(ruleText: string) {
+    const clean = ruleText.trim();
+    if (!clean) return;
+    setNeverRules((current) => {
+      const exists = current.some(
+        (item) => item.toLowerCase() === clean.toLowerCase(),
+      );
+      if (exists) {
+        return current.filter(
+          (item) => item.toLowerCase() !== clean.toLowerCase(),
+        );
+      }
+      return dedupeRuleLines([...current, clean], MAX_NEVER_REDLINES);
+    });
+  }
+
+  function addCustomNeverRule() {
+    const clean = customNeverDraft.trim();
+    if (!clean) return;
+    setNeverRules((current) =>
+      dedupeRuleLines([...current, clean], MAX_NEVER_REDLINES),
+    );
+    setCustomNeverDraft("");
+  }
+
+  function toggleVoiceDictation() {
+    if (dictating) {
+      recognitionRef.current?.stop();
+      recognitionRef.current = null;
+      setDictating(false);
+      return;
+    }
+    if (airgap.enabled) return;
+    const SpeechCtor = getSpeechRecognitionConstructor();
+    if (!SpeechCtor) return;
+    const recognition = new SpeechCtor();
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.lang =
+      typeof document !== "undefined" && document.documentElement.lang
+        ? document.documentElement.lang
+        : "zh-CN";
+    recognition.onresult = (event) => {
+      let transcript = "";
+      for (let i = 0; i < event.results.length; i += 1) {
+        transcript += event.results[i]?.[0]?.transcript ?? "";
+      }
+      if (transcript.trim()) {
+        handleIntentChange(transcript.trim());
+      }
+    };
+    recognition.onerror = () => {
+      setDictating(false);
+      recognitionRef.current = null;
+    };
+    recognition.onend = () => {
+      setDictating(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = recognition;
+    setDictating(true);
+    recognition.start();
   }
 
   function handleUseExistingHelper(
@@ -471,9 +642,14 @@ export function HelperCreateEditDialog({
     mutation.mutate();
   }
 
+  const requiresNeverRedline = mode === "create";
+  const hasRequiredNeverRedline =
+    !requiresNeverRedline || neverRules.length > 0;
+
   const canSubmit =
     name.trim().length > 0 &&
     intent.trim().length > 0 &&
+    hasRequiredNeverRedline &&
     placementState.placementReady &&
     !(isEdit && editTarget?.isWorking) &&
     (!isReuse || confirmedReuseExperiences.length > 0);
@@ -735,20 +911,55 @@ export function HelperCreateEditDialog({
           </section>
         ) : null}
 
-        <label className="block space-y-1.5">
-          <span className="block text-xs font-medium text-app-ink">
-            {t(m.intentLabel)}
-          </span>
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              className="block text-xs font-medium text-app-ink"
+              htmlFor={`${formId}-intent`}
+            >
+              {t(m.intentLabel)}
+            </label>
+            {mode === "create" ? (
+              <button
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                  dictating
+                    ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text) border-(--app-status-danger-border)"
+                    : "border-border bg-card text-app-muted hover:border-border-hover hover:text-foreground",
+                )}
+                data-testid="helper-voice-dictate-button"
+                disabled={airgap.enabled || !speechSupported}
+                onClick={toggleVoiceDictation}
+                title={
+                  airgap.enabled
+                    ? t(m.dictateAirgapHint)
+                    : !speechSupported
+                      ? t(m.dictateUnsupportedHint)
+                      : undefined
+                }
+                type="button"
+              >
+                <Icon icon={dictating ? StopIcon : Mic01Icon} size={12} />
+                <span>{t(dictating ? m.dictateStop : m.dictateButton)}</span>
+              </button>
+            ) : null}
+          </div>
           <textarea
             className={HELPER_TEXTAREA_CLASS}
+            id={`${formId}-intent`}
             maxLength={240}
             onChange={(event) => handleIntentChange(event.target.value)}
-            placeholder={t(m.intentPlaceholder)}
+            placeholder={
+              dictating ? t(m.dictateListening) : t(m.intentPlaceholder)
+            }
             ref={intentInputRef}
             rows={2}
             value={intent}
           />
-        </label>
+          {mode === "create" && airgap.enabled ? (
+            <p className="text-2xs text-app-muted">{t(m.dictateAirgapHint)}</p>
+          ) : null}
+        </div>
 
         <section className="space-y-2" aria-label={t(m.howToHelpHeading)}>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -822,12 +1033,13 @@ export function HelperCreateEditDialog({
             data-helper-followup-purpose={purpose}
             id={`${formId}-follow-up`}
             maxLength={140}
-            onChange={(event) =>
+            onChange={(event) => {
+              setExpectationManuallyEdited(true);
               setExpectationsByPurpose((current) => ({
                 ...current,
                 [purpose]: event.target.value,
-              }))
-            }
+              }));
+            }}
             placeholder={t(purposeMeta.followUpPlaceholder)}
             type="text"
             value={currentExpectation}
@@ -850,6 +1062,196 @@ export function HelperCreateEditDialog({
             value={name}
           />
         </label>
+
+        {!isReuse ? (
+          <section
+            aria-label={t(m.fourLinePreviewTitle)}
+            className="space-y-3 rounded-xl border border-border bg-muted/30 p-3.5"
+            data-testid="helper-four-line-preview"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Icon
+                  className="shrink-0 text-app-muted"
+                  icon={Shield01Icon}
+                  size={14}
+                />
+                <span className="text-xs font-medium text-app-ink">
+                  {t(m.fourLinePreviewTitle)}
+                </span>
+              </div>
+              <span className="text-2xs text-app-muted">
+                {t(m.fourLinePreviewHint)}
+              </span>
+            </div>
+
+            <dl className="grid grid-cols-1 gap-1.5 rounded-lg border border-border/70 bg-card px-3 py-2.5 text-xs">
+              <div className="flex items-baseline gap-2">
+                <dt className="w-24 shrink-0 text-2xs font-medium text-app-muted">
+                  {t(m.fourLineNameLabel)}
+                </dt>
+                <dd className="min-w-0 flex-1 truncate font-medium text-foreground">
+                  {name.trim() || (
+                    <span className="font-normal text-app-muted">
+                      {t(m.fourLineNameEmpty)}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <dt className="w-24 shrink-0 text-2xs font-medium text-app-muted">
+                  {t(m.fourLineJobLabel)}
+                </dt>
+                <dd className="min-w-0 flex-1 break-words text-app-body">
+                  {(mode === "create"
+                    ? parseDictatedHelperBrief(intent).job
+                    : intent.trim()) || (
+                    <span className="text-app-muted">
+                      {t(m.fourLineJobEmpty)}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <dt className="w-24 shrink-0 text-2xs font-medium text-app-muted">
+                  {t(m.fourLineScopeLabel)}
+                </dt>
+                <dd className="min-w-0 flex-1 break-words text-app-body">
+                  {currentExpectation.trim() || (
+                    <span className="text-app-muted">
+                      {t(m.fourLineScopeEmpty)}
+                    </span>
+                  )}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-app-ink">
+                  {t(m.fourLineNeverLabel)}
+                </span>
+                {requiresNeverRedline ? (
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-app-muted">
+                    {t(m.fourLineNeverRequiredBadge)}
+                  </span>
+                ) : null}
+              </div>
+
+              <div
+                className="flex flex-wrap gap-1.5"
+                data-testid="helper-never-presets"
+              >
+                {presetNeverTexts.map((preset) => {
+                  const active = neverRules.some(
+                    (item) => item.toLowerCase() === preset.text.toLowerCase(),
+                  );
+                  return (
+                    <button
+                      aria-pressed={active}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        active
+                          ? "border-foreground/30 bg-accent text-foreground"
+                          : "border-border bg-card text-app-muted hover:border-border-hover hover:text-foreground",
+                      )}
+                      data-never-preset={preset.id}
+                      key={preset.id}
+                      onClick={() => toggleNeverRule(preset.text)}
+                      type="button"
+                    >
+                      {active ? (
+                        <Icon icon={Tick02Icon} size={11} />
+                      ) : (
+                        <Icon icon={Add01Icon} size={11} />
+                      )}
+                      <span>{preset.text}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {neverRules.some(
+                (rule) =>
+                  !presetNeverTexts.some(
+                    (preset) =>
+                      preset.text.toLowerCase() === rule.toLowerCase(),
+                  ),
+              ) ? (
+                <div
+                  className="flex flex-wrap gap-1.5"
+                  data-testid="helper-never-custom-list"
+                >
+                  {neverRules
+                    .filter(
+                      (rule) =>
+                        !presetNeverTexts.some(
+                          (preset) =>
+                            preset.text.toLowerCase() === rule.toLowerCase(),
+                        ),
+                    )
+                    .map((rule) => (
+                      <span
+                        className="inline-flex max-w-full items-center gap-1 rounded-full border border-foreground/25 bg-card px-2.5 py-1 text-2xs font-medium text-foreground"
+                        key={rule}
+                      >
+                        <span className="truncate">{rule}</span>
+                        <button
+                          aria-label={t(m.neverRemoveAction, { rule })}
+                          className="shrink-0 rounded-full p-0.5 text-app-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={() => toggleNeverRule(rule)}
+                          type="button"
+                        >
+                          <Icon icon={Cancel01Icon} size={10} />
+                        </button>
+                      </span>
+                    ))}
+                </div>
+              ) : null}
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  aria-label={t(m.fourLineNeverLabel)}
+                  className={HELPER_INPUT_CLASS}
+                  data-testid="helper-never-custom-input"
+                  maxLength={MAX_NEVER_REDLINE_LENGTH}
+                  onChange={(event) => setCustomNeverDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addCustomNeverRule();
+                    }
+                  }}
+                  placeholder={t(m.neverCustomPlaceholder)}
+                  type="text"
+                  value={customNeverDraft}
+                />
+                <Button
+                  disabled={
+                    !customNeverDraft.trim() ||
+                    neverRules.length >= MAX_NEVER_REDLINES
+                  }
+                  onClick={addCustomNeverRule}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.neverAddAction)}
+                </Button>
+              </div>
+
+              {!hasRequiredNeverRedline ? (
+                <p
+                  className="text-2xs font-medium text-(--app-status-warning-text)"
+                  data-testid="helper-never-required-warning"
+                  role="status"
+                >
+                  {t(m.fourLineNeverRequiredHint)}
+                </p>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
 
         {similarHelpers.length > 0 ? (
           <div

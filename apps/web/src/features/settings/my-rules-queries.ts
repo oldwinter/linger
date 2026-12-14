@@ -43,6 +43,25 @@ export function myRulesQueryOptions(client: TeamHubClient, tenantId: string) {
   });
 }
 
+/** Creates one active Human-authored permanent rule and returns the updated rule book. */
+export async function createMyPermanentRule(
+  client: TeamHubClient,
+  tenantId: string,
+  input: { readonly text: string; readonly note?: string },
+): Promise<TeamHubProactiveRuleBook> {
+  return normalizeRuleBook(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/me/proactive-rules", {
+        body: {
+          text: input.text,
+          ...(input.note ? { note: input.note } : {}),
+        },
+        params: { path: { tenantId } },
+      }),
+    ),
+  );
+}
+
 /** One rule command; each answers with the whole rule book after it. */
 export type MyRulesCommand =
   | { kind: "pin"; ruleId: string; pinned: boolean }

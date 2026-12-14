@@ -73,6 +73,10 @@ import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 const MeetingRoutine = lazy(async () => ({
   default: (await import("../interface-mode/meeting-routine")).MeetingRoutine,
 }));
+const CorrectionRuleCard = lazy(async () => ({
+  default: (await import("@/features/memory-governance/correction-rule-card"))
+    .CorrectionRuleCard,
+}));
 const ModelSetup = lazy(async () => ({
   default: (await import("../interface-mode/model-setup")).ModelSetup,
 }));
@@ -946,6 +950,27 @@ export function RoomChatComposerSection({
             </>
           );
         })()}
+      {directAgentPeer && orderedMessages.length >= 2 && (
+        <div hidden={agentWorking}>
+          <Suspense fallback={null}>
+            <CorrectionRuleCard
+              currentActorId={currentActorId}
+              directAgent={directAgentRegistration}
+              hidden={
+                agentWorking ||
+                Boolean(
+                  pendingHighRiskSend ||
+                  airlockOverview?.pending_decisions.length ||
+                  delivery.outboxError,
+                )
+              }
+              messages={orderedMessages}
+              roomId={roomId}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        </div>
+      )}
       {directAgentPeer && hasSent && (
         <div hidden={agentWorking}>
           <Suspense fallback={null}>

@@ -54,6 +54,7 @@ const TRIGGER_OPTIONS: readonly RecoverySnapshotTrigger[] = [
   "pre_soul_edit",
   "pre_memory_edit",
   "pre_profile_edit",
+  "pre_style_edit",
   "pre_rules_edit",
   "pre_routines_edit",
   "pre_mcp_edit",
@@ -80,6 +81,8 @@ function triggerLabel(
       return t(m.triggerPreMemoryEdit);
     case "pre_profile_edit":
       return t(m.triggerPreProfileEdit);
+    case "pre_style_edit":
+      return t(m.triggerPreStyleEdit);
     case "pre_rules_edit":
       return t(m.triggerPreRulesEdit);
     case "pre_routines_edit":

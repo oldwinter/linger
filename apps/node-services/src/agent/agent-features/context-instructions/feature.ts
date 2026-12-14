@@ -53,6 +53,9 @@ export const createContextInstructionsFeature = (): FeatureDeclaration =>
             ...(view.identity.helperRule !== undefined
               ? { helperRule: view.identity.helperRule }
               : {}),
+            ...(view.agent.instructions !== undefined
+              ? { agentInstructions: view.agent.instructions }
+              : {}),
             ...(view.identity.knowledgeSources !== undefined
               ? { knowledgeSources: view.identity.knowledgeSources }
               : {}),

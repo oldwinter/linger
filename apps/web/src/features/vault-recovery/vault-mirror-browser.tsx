@@ -82,6 +82,7 @@ function statusPillProps(
 
 const SIMPLE_CORE_KINDS = new Set([
   "user_profile",
+  "style_profile",
   "rules",
   "agent_soul",
   "agent_memory",
@@ -125,6 +126,8 @@ function rowDisplayLabel(
   switch (entry.asset_kind) {
     case "user_profile":
       return t(m.simpleLabelProfile);
+    case "style_profile":
+      return t(m.simpleLabelStyleProfile);
     case "rules":
       return t(m.simpleLabelRules);
     case "agent_soul":
@@ -226,6 +229,7 @@ export function VaultMirrorBrowser({
       visibleEntries.filter(
         (e) =>
           e.asset_kind === "user_profile" ||
+          e.asset_kind === "style_profile" ||
           e.asset_kind === "rules" ||
           e.asset_kind === "readme",
       ),
@@ -244,6 +248,7 @@ export function VaultMirrorBrowser({
     for (const entry of visibleEntries) {
       if (
         entry.asset_kind === "user_profile" ||
+        entry.asset_kind === "style_profile" ||
         entry.asset_kind === "rules" ||
         entry.asset_kind === "readme"
       ) {

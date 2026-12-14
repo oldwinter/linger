@@ -95,6 +95,22 @@ func (s *stubVaultMirrorService) RestoreSnapshot(_ context.Context, _, _, _ stri
 	return s.restoreRes, s.restoreErr
 }
 
+func (s *stubVaultMirrorService) GetStyleProfile(_ context.Context, _, _ string) (vaultmirror.StyleProfileRecord, error) {
+	return vaultmirror.StyleProfileRecord{
+		Exists:     true,
+		Markdown:   "# Personal Writing Style Profile\n\n## Opening Habits\n- Lead directly with the ask.\n",
+		MirrorPath: vaultmirror.StyleProfileRelativePath,
+	}, nil
+}
+
+func (s *stubVaultMirrorService) PutStyleProfile(_ context.Context, _, _, markdown string) (vaultmirror.StyleProfileRecord, error) {
+	return vaultmirror.StyleProfileRecord{
+		Exists:     strings.TrimSpace(markdown) != "",
+		Markdown:   strings.TrimSpace(markdown),
+		MirrorPath: vaultmirror.StyleProfileRelativePath,
+	}, nil
+}
+
 func (s *stubVaultMirrorService) CapturePreMutationSnapshot(_ context.Context, _, _ string, _ vaultmirror.SnapshotTrigger, _, _ string) {
 }
 
@@ -256,5 +272,31 @@ func TestRecoveryHandlers_CreateRestoreAndDelete(t *testing.T) {
 	c.Writer.WriteHeaderNow()
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 for delete, got %d", rec.Code)
+	}
+}
+
+func TestPersonalStyleProfileHandlers_GetAndPut(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubVaultMirrorService{}
+	application := &App{vaultMirror: stub}
+
+	c, rec := newVaultMirrorTestContext(http.MethodGet, "/v0/tenants/ten_demo/style-profile", "", "ten_demo")
+	application.getPersonalStyleProfile(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for getPersonalStyleProfile, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var got vaultmirror.StyleProfileRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal style profile: %v", err)
+	}
+	if !got.Exists || got.MirrorPath != vaultmirror.StyleProfileRelativePath {
+		t.Fatalf("unexpected style profile response: %+v", got)
+	}
+
+	c, rec = newVaultMirrorTestContext(http.MethodPut, "/v0/tenants/ten_demo/style-profile", `{"markdown":"# Personal Writing Style Profile\n- Keep sentences crisp."}`, "ten_demo")
+	application.putPersonalStyleProfile(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for putPersonalStyleProfile, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }

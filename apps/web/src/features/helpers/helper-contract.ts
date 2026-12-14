@@ -41,6 +41,11 @@ import {
 import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
 
 import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
+import {
+  appendPermanentRuleToInstructions,
+  extractPermanentRulesFromInstructions,
+  mergeNeverRedlinesIntoInstructions,
+} from "./helper-brief";
 export {
   buildHelperDirectory,
   fromWireHelperPurpose,
@@ -171,6 +176,7 @@ export interface CreateHelperInput {
   readonly purpose: HelperPurpose;
   readonly expectation: string;
   readonly placement: HelperPlacementInput;
+  readonly neverRules?: readonly string[];
   readonly confirmedExperiences?: readonly string[];
   readonly templateId?: string;
   readonly avatarKey?: string;
@@ -190,6 +196,7 @@ export interface UpdateHelperInput {
   readonly purpose?: HelperPurpose;
   readonly expectation: string;
   readonly existingInstructions: string;
+  readonly neverRules?: readonly string[];
   readonly pauseRoutinesOnPurposeChange?: boolean;
   readonly pauseEnabledRoutines?: readonly TeamHubRoutine[];
 }
@@ -231,11 +238,15 @@ export function composeHelperInstructions({
   confirmedExperiences,
   description,
   expectation,
+  neverRules,
+  permanentRules,
   purpose,
 }: {
   readonly confirmedExperiences?: readonly string[];
   readonly description: string;
   readonly expectation: string;
+  readonly neverRules?: readonly string[];
+  readonly permanentRules?: readonly string[];
   readonly purpose: HelperPurpose;
 }): string {
   const lines: string[] = [];
@@ -269,7 +280,16 @@ export function composeHelperInstructions({
       if (clean) lines.push(`- ${clean}`);
     }
   }
-  return lines.join("\n");
+  let result = lines.join("\n");
+  if (neverRules && neverRules.length > 0) {
+    result = mergeNeverRedlinesIntoInstructions(result, neverRules);
+  }
+  if (permanentRules && permanentRules.length > 0) {
+    for (const rule of permanentRules) {
+      result = appendPermanentRuleToInstructions(result, rule);
+    }
+  }
+  return result;
 }
 
 export async function invalidateHelperQueries(
@@ -327,6 +347,7 @@ export async function createHelperWithPlacement(
     confirmedExperiences: input.confirmedExperiences,
     description: input.description,
     expectation: input.expectation,
+    neverRules: input.neverRules,
     purpose: input.purpose,
   });
 
@@ -394,13 +415,23 @@ export async function updateHelperProfile(
   queryClient: QueryClient,
   input: UpdateHelperInput,
 ): Promise<void> {
+  const preservedPermanentRules = extractPermanentRulesFromInstructions(
+    input.existingInstructions,
+  );
   const nextInstructions = input.purpose
     ? composeHelperInstructions({
         description: input.description,
         expectation: input.expectation,
+        neverRules: input.neverRules,
+        permanentRules: preservedPermanentRules,
         purpose: input.purpose,
       })
-    : input.existingInstructions;
+    : input.neverRules !== undefined
+      ? mergeNeverRedlinesIntoInstructions(
+          input.existingInstructions,
+          input.neverRules,
+        )
+      : input.existingInstructions;
 
   await teamHubData(
     client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {

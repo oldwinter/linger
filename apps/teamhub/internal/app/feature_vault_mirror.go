@@ -30,6 +30,8 @@ type vaultMirrorService interface {
 	DeleteSnapshot(ctx context.Context, accountID, tenantID, snapshotID string) error
 	DiffSnapshot(ctx context.Context, accountID, tenantID, snapshotID, compareTo, pathFilter string) (vaultmirror.SnapshotDiffResult, error)
 	RestoreSnapshot(ctx context.Context, accountID, tenantID, snapshotID string, paths []string, agentActorID string) (vaultmirror.RestoreResult, error)
+	GetStyleProfile(ctx context.Context, accountID, tenantID string) (vaultmirror.StyleProfileRecord, error)
+	PutStyleProfile(ctx context.Context, accountID, tenantID, markdown string) (vaultmirror.StyleProfileRecord, error)
 	CapturePreMutationSnapshot(ctx context.Context, accountID, tenantID string, trigger vaultmirror.SnapshotTrigger, targetAgentActorID, note string)
 	CapturePreMutationSnapshotByRoutineID(ctx context.Context, accountID, routineID string, trigger vaultmirror.SnapshotTrigger, note string)
 	CapturePreMutationForAgentManagementID(ctx context.Context, agentManagementID string, trigger vaultmirror.SnapshotTrigger, note string)
@@ -489,6 +491,45 @@ func (a *App) restoreRecoverySnapshot(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, res)
+}
+
+func (a *App) getPersonalStyleProfile(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	if a.vaultMirror == nil {
+		a.writeError(c, http.StatusServiceUnavailable, "VAULT_MIRROR_UNAVAILABLE", "Local Vault Mirror is unavailable")
+		return
+	}
+	record, err := a.vaultMirror.GetStyleProfile(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID)
+	if a.writeVaultMirrorError(c, "read personal style profile", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, record)
+}
+
+func (a *App) putPersonalStyleProfile(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	if a.vaultMirror == nil {
+		a.writeError(c, http.StatusServiceUnavailable, "VAULT_MIRROR_UNAVAILABLE", "Local Vault Mirror is unavailable")
+		return
+	}
+	var req httpapi.PersonalStyleProfilePutRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "style-profile.md update request is invalid")
+		return
+	}
+	record, err := a.vaultMirror.PutStyleProfile(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID, req.Markdown)
+	if a.writeVaultMirrorError(c, "update personal style profile", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, record)
 }
 
 func (a *App) writeVaultMirrorError(c *gin.Context, operation string, err error) bool {

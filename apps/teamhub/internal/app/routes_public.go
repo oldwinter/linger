@@ -345,6 +345,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/pocket-notes/:noteDate", nil, session, a.deletePocketNote),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/pocket-notes/today", httpapi.PutTodayPocketNoteParams{}, session, a.putTodayPocketNote),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/proactive-rules", nil, session, a.listProactiveRules),
+		route(http.MethodPost, "/v0/tenants/:tenantId/me/proactive-rules", nil, session, a.createProactiveRule),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.editProactiveRule),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.deleteProactiveRule),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId/pin", nil, session, a.updateProactiveRulePin),
@@ -557,6 +558,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId", nil, session, a.deleteRecoverySnapshot),
 		route(http.MethodGet, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId/diff", httpapi.DiffRecoverySnapshotParams{}, session, a.diffRecoverySnapshot),
 		route(http.MethodPost, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId/restore", nil, session, a.restoreRecoverySnapshot),
+		route(http.MethodGet, "/v0/tenants/:tenantId/style-profile", nil, session, a.getPersonalStyleProfile),
+		route(http.MethodPut, "/v0/tenants/:tenantId/style-profile", nil, session, a.putPersonalStyleProfile),
 		// LingerX Companion: E2EE sync, Cloud Time Machine, Relay, Public Garden, and offline entitlements.
 		route(http.MethodGet, "/v0/tenants/:tenantId/companion/status", nil, session, a.getCompanionStatus),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/companion/config", nil, session, a.updateCompanionConfig),

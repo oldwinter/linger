@@ -6305,7 +6305,8 @@ export interface paths {
      */
     get: operations["listProactiveRules"];
     put?: never;
-    post?: never;
+    /** Save one active permanent rule confirmed by the Human, capturing a local recovery snapshot and syncing profile/RULES.md. */
+    post: operations["createProactiveRule"];
     delete?: never;
     options?: never;
     head?: never;
@@ -9031,6 +9032,26 @@ export interface paths {
     put?: never;
     /** Perform a reversible one-click rollback to a snapshot after automatically creating a mandatory pre_rollback safety snapshot. */
     post: operations["restoreRecoverySnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/style-profile": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated Human's local editable writing style profile (style-profile.md). */
+    get: operations["getPersonalStyleProfile"];
+    /** Save or update the Human's local writing style profile, capture a pre_style_edit Time Machine snapshot, and mirror to profile/style-profile.md. */
+    put: operations["putPersonalStyleProfile"];
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -20005,6 +20026,10 @@ export interface components {
       /** @description The latest Work Items Another Me created under the Human's mandates, newest first. */
       mandates: components["schemas"]["ProactiveRuleMandate"][];
     };
+    ProactiveRuleCreateRequest: {
+      text: string;
+      note?: string;
+    };
     ProactiveRuleEditRequest: {
       text: string;
       herdr_core?: components["schemas"]["HerdrCoreRuleCondition"];
@@ -23169,6 +23194,7 @@ export interface components {
       | "readme"
       | "manifest"
       | "user_profile"
+      | "style_profile"
       | "rules"
       | "agent_soul"
       | "agent_memory"
@@ -23269,6 +23295,7 @@ export interface components {
       | "pre_soul_edit"
       | "pre_memory_edit"
       | "pre_profile_edit"
+      | "pre_style_edit"
       | "pre_rules_edit"
       | "pre_routines_edit"
       | "pre_mcp_edit"
@@ -23370,6 +23397,15 @@ export interface components {
       skipped_items: components["schemas"]["RecoveryRestoreSkippedItem"][];
       mirror_synced_at: components["schemas"]["Timestamp"];
       status: components["schemas"]["VaultMirrorStatus"];
+    };
+    PersonalStyleProfile: {
+      exists: boolean;
+      markdown: string;
+      mirror_path: string;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalStyleProfilePutRequest: {
+      markdown: string;
     };
     /**
      * @description Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
@@ -35570,6 +35606,36 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  createProactiveRule: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProactiveRuleCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description The Human's rules after adding the permanent rule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProactiveRuleBook"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
   deleteProactiveRule: {
     parameters: {
       query?: never;
@@ -40565,6 +40631,68 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  getPersonalStyleProfile: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current personal writing style profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalStyleProfile"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putPersonalStyleProfile: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalStyleProfilePutRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated personal writing style profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalStyleProfile"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Blocked because potential credentials or redaction placeholders were detected in style-profile.md. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   getCompanionStatus: {

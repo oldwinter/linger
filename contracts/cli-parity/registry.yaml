@@ -2911,6 +2911,13 @@ operations:
     status: exempt
     exemption_reason: human_auth_or_credentials
     notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/proactive-rules
+    operation_id: createProactiveRule
+    domain: proactive
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-confirmed permanent rule creation from repeated conversation corrections; Agents cannot self-authorize rules.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}
     operation_id: deleteProactiveRule
@@ -4344,6 +4351,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human sponsor Local Vault Mirror status overview in Web and Desktop settings.
+  - method: GET
+    path: /v0/tenants/{tenantId}/style-profile
+    operation_id: getPersonalStyleProfile
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor local writing style profile (style-profile.md) studio view; mounted explicitly per helper via knowledge sources.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/style-profile
+    operation_id: putPersonalStyleProfile
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor local writing style profile (style-profile.md) save and Vault Mirror sync with Time Machine backup.
   - method: PATCH
     path: /v0/tenants/{tenantId}/vault-mirror/settings
     operation_id: updateVaultMirrorSettings

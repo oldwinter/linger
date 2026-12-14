@@ -364,6 +364,7 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 		soul      *ParsedAgentSoul
 		memory    *ParsedAgentMemory
 		profileMD string
+		styleMD   string
 		rules     []proactive.Rule
 	}
 
@@ -422,6 +423,12 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 				return ApplyResult{}, parseErr
 			}
 			pe.profileMD = md
+		case AssetKindStyleProfile:
+			md, parseErr := ParseStyleProfile(rawText)
+			if parseErr != nil {
+				return ApplyResult{}, parseErr
+			}
+			pe.styleMD = md
 		case AssetKindRules:
 			rules, parseErr := ParseRulesMarkdown(rawText, ws.Rules)
 			if parseErr != nil {
@@ -539,6 +546,10 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 				return ApplyResult{}, ErrNotFound
 			}
 			if err := s.backend.UpdateUserProfile(ctx, owner, ws.ProfileRevisionID, pe.profileMD); err != nil {
+				return ApplyResult{}, err
+			}
+		case AssetKindStyleProfile:
+			if err := s.saveStyleProfileLocked(owner, pe.styleMD); err != nil {
 				return ApplyResult{}, err
 			}
 		case AssetKindRules:
@@ -1060,6 +1071,22 @@ func (s *Service) renderWorkspace(ws WorkspaceSnapshotData) (map[string]Rendered
 			BaseRevision: ws.ProfileRevisionID,
 			Content:      []byte(profileDoc),
 			UpdatedAt:    ws.ProfileUpdatedAt,
+		})
+	}
+
+	// profile/style-profile.md (owner-local writing style profile, zero SQL migrations)
+	if styleBody, styleUpdated, hasStyle := s.loadStyleProfileLocked(ws.Owner); hasStyle {
+		styleDoc, err := RenderStyleProfile(ws.Owner.OwnerActorID, styleBody, styleUpdated)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		addFile(RenderedFile{
+			RelativePath: StyleProfileRelativePath,
+			AssetKind:    AssetKindStyleProfile,
+			Editable:     true,
+			BaseRevision: styleUpdated.UTC().Format(time.RFC3339Nano),
+			Content:      []byte(styleDoc),
+			UpdatedAt:    styleUpdated,
 		})
 	}
 

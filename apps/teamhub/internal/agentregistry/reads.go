@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
@@ -126,7 +127,11 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 				item.ProvenanceLabel = &label
 			}
 			if source.SourceKind == string(httpapi.HelperKnowledgeSourceKindNote) && source.Content != "" {
-				excerpt := truncateKnowledgeExcerpt(source.Content, 800)
+				maxRunes := 800
+				if strings.EqualFold(strings.TrimSpace(source.ProvenanceLabel), "style-profile.md") {
+					maxRunes = 3600
+				}
+				excerpt := truncateKnowledgeExcerpt(source.Content, maxRunes)
 				item.Excerpt = &excerpt
 			}
 			projected = append(projected, item)
