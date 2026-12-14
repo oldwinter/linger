@@ -18,6 +18,8 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { WebhookFormDialog } from "./webhook-form-dialog";
+import { webhooksQueryKey } from "./webhook-queries";
 import { WebhooksManagementSection } from "./webhooks-management-section";
 
 type WebhookEndpoint = components["schemas"]["WebhookEndpoint"];
@@ -79,26 +81,29 @@ function renderWebhooks(
     },
   });
   const tenantId = runtime.seed.tenant.id;
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={[`/t/${tenantId}/apps?tab=webhooks`]}>
-          <Routes>
-            <Route
-              element={
-                <WebhooksManagementSection
-                  enabledOnly={props.enabledOnly}
-                  searchQuery={props.searchQuery}
-                  tenantId={tenantId}
-                />
-              }
-              path="/t/:tenantId/apps"
-            />
-          </Routes>
-        </MemoryRouter>
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
-  );
+  return {
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/apps?tab=webhooks`]}>
+            <Routes>
+              <Route
+                element={
+                  <WebhooksManagementSection
+                    enabledOnly={props.enabledOnly}
+                    searchQuery={props.searchQuery}
+                    tenantId={tenantId}
+                  />
+                }
+                path="/t/:tenantId/apps"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    ),
+    queryClient,
+  };
 }
 
 let hasSavedClipboardDescriptor = false;
@@ -682,5 +687,387 @@ describe("WebhooksManagementSection", () => {
     expect(within(firstCard).getByRole("status")).toHaveTextContent(
       "Copied URL for GitHub Releases",
     );
+  });
+
+  it("reveals the one-time secret, closes the modal, and updates cache when creating a webhook on Go items: null", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const created = makeEndpoint({
+      id: "wh_null_cache_created",
+      ingest_path: "/hooks/v1/wh_null_cache_created",
+      name: "First tenant hook",
+      tenant_id: tenantId,
+    });
+
+    // Go nil slices serialize as `{ "items": null }`.
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: null,
+    }));
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/webhooks", () =>
+      Response.json(
+        {
+          endpoint: created,
+          secret: "whsec_one_time_secret_after_null_items",
+        },
+        { status: 201 },
+      ),
+    );
+
+    const { queryClient } = renderWebhooks(runtime);
+
+    expect(await screen.findByText("No inbound webhooks yet")).toBeVisible();
+    expect(queryClient.getQueryData(webhooksQueryKey(tenantId))).toEqual({
+      items: null,
+    });
+
+    fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Create inbound webhook",
+    });
+    fireEvent.change(within(dialog).getByLabelText("Endpoint name"), {
+      target: { value: "First tenant hook" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Create webhook" }),
+    );
+
+    const banner = await screen.findByTestId("webhook-secret-reveal-banner");
+    expect(
+      within(banner).getByTestId("webhook-revealed-secret-value"),
+    ).toHaveTextContent("whsec_one_time_secret_after_null_items");
+    expect(
+      screen.queryByRole("dialog", { name: "Create inbound webhook" }),
+    ).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      await screen.findByTestId(`webhook-card-${created.id}`),
+    ).toBeVisible();
+    expect(queryClient.getQueryData(webhooksQueryKey(tenantId))).toEqual({
+      items: [created],
+    });
+  });
+
+  it("does not throw when deleting a webhook while cached list has Go items: null", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const endpoint = makeEndpoint({
+      id: "wh_delete_null_cache",
+      name: "Transient Hook",
+      tenant_id: tenantId,
+    });
+    const deleteCalls = vi.fn();
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      () => {
+        deleteCalls();
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    const { queryClient } = renderWebhooks(runtime);
+    expect(await screen.findByText("Transient Hook")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId(`webhook-delete-${endpoint.id}`));
+    const deleteDialog = await screen.findByRole("dialog", {
+      name: "Delete webhook?",
+    });
+
+    // Simulate cache holding `{ items: null }` right before DELETE succeeds.
+    act(() => {
+      queryClient.setQueryData(webhooksQueryKey(tenantId), { items: null });
+    });
+
+    fireEvent.click(
+      within(deleteDialog).getByRole("button", { name: "Delete webhook" }),
+    );
+
+    await waitFor(() => expect(deleteCalls).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Delete webhook?" }),
+      ).toBeNull(),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Webhook deleted.")).toBeVisible();
+    expect(queryClient.getQueryData(webhooksQueryKey(tenantId))).toEqual({
+      items: [],
+    });
+  });
+
+  it("blocks duplicate rapid double-clicks on create, rotate-secret, and delete and prevents cancel while pending", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let endpoint = makeEndpoint({
+      id: "wh_lock_test",
+      name: "Lock Test Hook",
+      tenant_id: tenantId,
+    });
+
+    const createCalls = vi.fn();
+    const rotateCalls = vi.fn();
+    const deleteCalls = vi.fn();
+
+    let resolveCreate!: (value: Response) => void;
+    let resolveRotate!: (value: unknown) => void;
+    let resolveDelete!: (value: Response) => void;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/webhooks", () => {
+      createCalls();
+      return new Promise<Response>((resolve) => {
+        resolveCreate = resolve;
+      });
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
+      () => {
+        rotateCalls();
+        return new Promise((resolve) => {
+          resolveRotate = resolve;
+        });
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      () => {
+        deleteCalls();
+        return new Promise<Response>((resolve) => {
+          resolveDelete = resolve;
+        });
+      },
+    );
+
+    renderWebhooks(runtime);
+    expect(await screen.findByText("Lock Test Hook")).toBeVisible();
+
+    // 1. Rapid double-click on Create submit fires strictly 1 POST and blocks close while pending.
+    fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+    const createDialog = await screen.findByRole("dialog", {
+      name: "Create inbound webhook",
+    });
+    fireEvent.change(within(createDialog).getByLabelText("Endpoint name"), {
+      target: { value: "Double Click Hook" },
+    });
+    const createSubmitBtn = within(createDialog).getByRole("button", {
+      name: "Create webhook",
+    });
+    const createCloseBtn = within(createDialog).getByRole("button", {
+      name: "Close",
+    });
+    const createCancelBtn = within(createDialog).getByRole("button", {
+      name: "Cancel",
+    });
+
+    act(() => {
+      createSubmitBtn.click();
+      createSubmitBtn.click();
+      createCancelBtn.click();
+      createCloseBtn.click();
+    });
+
+    await waitFor(() => expect(createCalls).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByRole("dialog", { name: "Create inbound webhook" }),
+    ).toBeInTheDocument();
+
+    // Dismiss attempts while React pending state is active also stay blocked.
+    fireEvent.click(createCloseBtn);
+    fireEvent(createDialog, new Event("cancel", { cancelable: true }));
+    expect(
+      screen.getByRole("dialog", { name: "Create inbound webhook" }),
+    ).toBeInTheDocument();
+
+    const createdEndpoint = makeEndpoint({
+      id: "wh_created_once",
+      ingest_path: "/hooks/v1/wh_created_once",
+      name: "Double Click Hook",
+      tenant_id: tenantId,
+    });
+    await act(async () => {
+      resolveCreate(
+        Response.json(
+          {
+            endpoint: createdEndpoint,
+            secret: "whsec_created_once_secret",
+          },
+          { status: 201 },
+        ),
+      );
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Create inbound webhook" }),
+      ).toBeNull(),
+    );
+    expect(createCalls).toHaveBeenCalledTimes(1);
+
+    // 2. Rapid double-click on Rotate Secret ConfirmDialog fires strictly 1 POST and blocks onCancel while pending.
+    fireEvent.click(screen.getByTestId(`webhook-rotate-${endpoint.id}`));
+    const rotateDialog = await screen.findByRole("dialog", {
+      name: "Rotate signing secret?",
+    });
+    const rotateConfirmBtn = within(rotateDialog).getByRole("button", {
+      name: "Rotate secret",
+    });
+    const rotateCancelBtn = within(rotateDialog).getByRole("button", {
+      name: "Cancel",
+    });
+    const rotateCloseBtn = within(rotateDialog).getByRole("button", {
+      name: "Close",
+    });
+
+    act(() => {
+      rotateConfirmBtn.click();
+      rotateConfirmBtn.click();
+      rotateCancelBtn.click();
+      rotateCloseBtn.click();
+    });
+
+    await waitFor(() => expect(rotateCalls).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByRole("dialog", { name: "Rotate signing secret?" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(rotateCloseBtn);
+    fireEvent(rotateDialog, new Event("cancel", { cancelable: true }));
+    expect(
+      screen.getByRole("dialog", { name: "Rotate signing secret?" }),
+    ).toBeInTheDocument();
+
+    endpoint = { ...endpoint, secret_epoch: endpoint.secret_epoch + 1 };
+    await act(async () => {
+      resolveRotate({
+        endpoint,
+        secret: "whsec_rotated_once_secret",
+      });
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Rotate signing secret?" }),
+      ).toBeNull(),
+    );
+    expect(rotateCalls).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByTestId("webhook-revealed-secret-value"),
+    ).toHaveTextContent("whsec_rotated_once_secret");
+
+    // 3. Rapid double-click on Delete ConfirmDialog fires strictly 1 DELETE and blocks onCancel while pending.
+    fireEvent.click(screen.getByTestId(`webhook-delete-${endpoint.id}`));
+    const deleteDialog = await screen.findByRole("dialog", {
+      name: "Delete webhook?",
+    });
+    const deleteConfirmBtn = within(deleteDialog).getByRole("button", {
+      name: "Delete webhook",
+    });
+    const deleteCancelBtn = within(deleteDialog).getByRole("button", {
+      name: "Cancel",
+    });
+    const deleteCloseBtn = within(deleteDialog).getByRole("button", {
+      name: "Close",
+    });
+
+    act(() => {
+      deleteConfirmBtn.click();
+      deleteConfirmBtn.click();
+      deleteCancelBtn.click();
+      deleteCloseBtn.click();
+    });
+
+    await waitFor(() => expect(deleteCalls).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByRole("dialog", { name: "Delete webhook?" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(deleteCloseBtn);
+    fireEvent(deleteDialog, new Event("cancel", { cancelable: true }));
+    expect(
+      screen.getByRole("dialog", { name: "Delete webhook?" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveDelete(new Response(null, { status: 204 }));
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Delete webhook?" }),
+      ).toBeNull(),
+    );
+    expect(deleteCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the synchronous submit lock in WebhookFormDialog after an in-flight submit settles", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    let resolveFirstSubmit!: () => void;
+    const onCreate = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFirstSubmit = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <WebhookFormDialog
+          agents={[]}
+          api={runtime.client.api}
+          onClose={onClose}
+          onCreate={onCreate}
+          pending={false}
+          rooms={[]}
+          tenantId={runtime.seed.tenant.id}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog", {
+      name: "Create inbound webhook",
+    });
+    fireEvent.change(within(dialog).getByLabelText("Endpoint name"), {
+      target: { value: "Direct Dialog Lock" },
+    });
+    const submitBtn = within(dialog).getByRole("button", {
+      name: "Create webhook",
+    });
+    const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
+
+    // Even with pending=false, synchronous ref lock blocks duplicate submit and cancel.
+    act(() => {
+      submitBtn.click();
+      submitBtn.click();
+      cancelBtn.click();
+    });
+
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveFirstSubmit();
+    });
+
+    // Lock is released in finally so a subsequent submit and cancel work again.
+    fireEvent.click(submitBtn);
+    expect(onCreate).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveFirstSubmit();
+    });
+
+    fireEvent.click(cancelBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

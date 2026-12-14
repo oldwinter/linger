@@ -54,8 +54,11 @@ interface WebhookFormDialogProps {
   readonly pending?: boolean;
   readonly error?: string | null;
   readonly onClose: () => void;
-  readonly onCreate?: (body: WebhookCreateRequest) => void;
-  readonly onUpdate?: (hookId: string, body: WebhookUpdateRequest) => void;
+  readonly onCreate?: (body: WebhookCreateRequest) => Promise<unknown> | void;
+  readonly onUpdate?: (
+    hookId: string,
+    body: WebhookUpdateRequest,
+  ) => Promise<unknown> | void;
 }
 
 export function WebhookFormDialog({
@@ -75,6 +78,7 @@ export function WebhookFormDialog({
   const nextRuleCounter = useRef(
     Array.isArray(editing?.filters?.where) ? editing.filters.where.length : 0,
   );
+  const submittingRef = useRef(false);
 
   const nameId = useId();
   const adapterId = useId();
@@ -135,7 +139,7 @@ export function WebhookFormDialog({
   const selectableAgents = useMemo<readonly WebhookAgentOption[]>(() => {
     if (!targetRoomId) return agents;
     const members = roomMembersQuery.data?.items;
-    if (!members) return agents;
+    if (!Array.isArray(members)) return agents;
     const roomAgents = members
       .filter((member) => member.actor.kind === "agent")
       .map((member) => ({
@@ -187,9 +191,22 @@ export function WebhookFormDialog({
     }
   }
 
+  async function submitWithLock(
+    submitAction: () => Promise<unknown> | void,
+  ): Promise<void> {
+    submittingRef.current = true;
+    try {
+      await submitAction();
+    } catch {
+      // Mutation error state is surfaced by the parent dialog error prop.
+    } finally {
+      submittingRef.current = false;
+    }
+  }
+
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending) return;
+    if (pending || submittingRef.current) return;
 
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -281,7 +298,7 @@ export function WebhookFormDialog({
         target_agent_id: targetAgentId ? targetAgentId : null,
         target_room_id: targetRoomId ? targetRoomId : null,
       };
-      onUpdate(editing.id, updateBody);
+      void submitWithLock(() => onUpdate(editing.id, updateBody));
     } else if (onCreate) {
       const createBody: WebhookCreateRequest = {
         adapter,
@@ -292,7 +309,7 @@ export function WebhookFormDialog({
         ...(targetRoomId ? { target_room_id: targetRoomId } : {}),
         ...(targetAgentId ? { target_agent_id: targetAgentId } : {}),
       };
-      onCreate(createBody);
+      void submitWithLock(() => onCreate(createBody));
     }
   }
 
@@ -309,7 +326,7 @@ export function WebhookFormDialog({
           <Button
             disabled={pending}
             onClick={() => {
-              if (!pending) onClose();
+              if (!pending && !submittingRef.current) onClose();
             }}
             size="compact"
             tone="secondary"
@@ -335,7 +352,7 @@ export function WebhookFormDialog({
         </>
       }
       onClose={() => {
-        if (!pending) onClose();
+        if (!pending && !submittingRef.current) onClose();
       }}
       size="lg"
       title={isEditing ? t(m.editDialogTitle) : t(m.createDialogTitle)}
