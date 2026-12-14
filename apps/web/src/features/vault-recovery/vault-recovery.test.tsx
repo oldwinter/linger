@@ -557,4 +557,200 @@ describe("VaultRecoveryPage", () => {
     await screen.findByText("1 file differs from current state");
     expect(client.diffSnapshot).toHaveBeenCalledTimes(2);
   });
+
+  it("handles Go null items/composite_sha256/written_files, unknown triggers, and wraps header actions without shrink-0 (#1327)", async () => {
+    const client = makeFakeClient();
+    client.listSnapshots = vi.fn(
+      async () =>
+        ({
+          items: null,
+          has_more: false,
+          total_count: 0,
+          total_bytes: 0,
+        }) as unknown as RecoverySnapshotListResponse,
+    );
+    client.syncNow = vi.fn(
+      async () =>
+        ({
+          status: makeStatus(),
+          written_files: null,
+          unchanged_files: 2,
+          removed_files: null,
+          preserved_external_edits: null,
+          redactions: null,
+        }) as unknown as Awaited<ReturnType<VaultMirrorClient["syncNow"]>>,
+    );
+
+    const view = renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    await screen.findByText(/No snapshots yet/i);
+    const headerActions = screen.getByTestId("vault-recovery-header-actions");
+    expect(headerActions).not.toHaveClass("shrink-0");
+    expect(headerActions).toHaveClass("flex-wrap", "min-w-0", "max-w-full");
+
+    // Sync Now survives written_files: null without throwing raw JS errors.
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    await screen.findByText("Mirror synced: 0 updated, 2 unchanged.");
+
+    view.unmount();
+
+    // Expert mode survives composite_sha256: null and unknown forward trigger enum.
+    const expertClient = makeFakeClient();
+    expertClient.listSnapshots = vi.fn(
+      async () =>
+        ({
+          items: [
+            null,
+            {
+              id: "snap_unknown_trigger",
+              created_at: "2026-12-13T09:30:00Z",
+              trigger: "pre_automation_edit",
+              scope: "workspace",
+              note: "",
+              pinned: false,
+              composite_sha256: null,
+              asset_count: 1,
+              total_bytes: 512,
+              assets_summary: [],
+              redaction_count: 0,
+            },
+          ],
+          has_more: false,
+          total_count: 1,
+          total_bytes: 512,
+        }) as unknown as RecoverySnapshotListResponse,
+    );
+    expertClient.restoreSnapshot = vi.fn(
+      async () =>
+        ({
+          safety_snapshot_id: "snap_safety_1",
+          restored_from_snapshot_id: "snap_unknown_trigger",
+          applied_paths: null,
+          skipped_items: null,
+          mirror_synced_at: "2026-12-13T10:05:00Z",
+          status: makeStatus(),
+        }) as unknown as RecoverySnapshotRestoreResponse,
+    );
+
+    renderPage({
+      client: expertClient,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    const triggerLabels = await screen.findAllByText("pre automation edit");
+    expect(triggerLabels.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("blocks duplicate Sync, Backup, Pin, Delete, and Restore mutations on rapid double-clicks (#1327)", async () => {
+    const client = makeFakeClient();
+    let releaseSync!: () => void;
+    let releaseCreate!: () => void;
+    let releasePin!: () => void;
+    let releaseDelete!: () => void;
+    let releaseRestore!: () => void;
+
+    const baseSync = client.syncNow;
+    client.syncNow = vi.fn(
+      async (tenantId) =>
+        new Promise((resolve) => {
+          releaseSync = () => void baseSync(tenantId).then(resolve);
+        }),
+    );
+    const baseCreate = client.createSnapshot;
+    client.createSnapshot = vi.fn(
+      async (tenantId, req) =>
+        new Promise((resolve) => {
+          releaseCreate = () => void baseCreate(tenantId, req).then(resolve);
+        }),
+    );
+    const baseUpdate = client.updateSnapshot;
+    client.updateSnapshot = vi.fn(
+      async (tenantId, snapId, patch) =>
+        new Promise((resolve) => {
+          releasePin = () =>
+            void baseUpdate(tenantId, snapId, patch).then(resolve);
+        }),
+    );
+    const baseDelete = client.deleteSnapshot;
+    client.deleteSnapshot = vi.fn(
+      async (tenantId, snapId) =>
+        new Promise<void>((resolve) => {
+          releaseDelete = () => void baseDelete(tenantId, snapId).then(resolve);
+        }),
+    );
+    const baseRestore = client.restoreSnapshot;
+    client.restoreSnapshot = vi.fn(
+      async (tenantId, snapId, req) =>
+        new Promise((resolve) => {
+          releaseRestore = () =>
+            void baseRestore(tenantId, snapId, req).then(resolve);
+        }),
+    );
+
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    await screen.findAllByText("Before editing Release Writer");
+
+    // 1. Sync Now double-click
+    const syncBtn = screen.getByRole("button", { name: "Sync Now" });
+    fireEvent.click(syncBtn);
+    fireEvent.click(syncBtn);
+    await waitFor(() => expect(client.syncNow).toHaveBeenCalledTimes(1));
+    releaseSync();
+    await screen.findByText(/Mirror synced:/);
+
+    // 2. Save Backup Now double-submit
+    fireEvent.click(screen.getByRole("button", { name: "Save Backup Now" }));
+    const createForm = document.getElementById(
+      "vault-recovery-create-backup-form",
+    )!;
+    fireEvent.submit(createForm);
+    fireEvent.submit(createForm);
+    await waitFor(() => expect(client.createSnapshot).toHaveBeenCalledTimes(1));
+    releaseCreate();
+    await screen.findByText("Manual backup saved.");
+
+    // 3. Pin double-click
+    const pinBtn = screen.getByRole("button", { name: "Pin snapshot" });
+    fireEvent.click(pinBtn);
+    fireEvent.click(pinBtn);
+    await waitFor(() => expect(client.updateSnapshot).toHaveBeenCalledTimes(1));
+    releasePin();
+
+    // 4. Restore double-click (via dialog confirm)
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore This Snapshot" }),
+    );
+    const restoreConfirm = await screen.findByRole("button", {
+      name: "Restore Now",
+    });
+    fireEvent.click(restoreConfirm);
+    fireEvent.click(restoreConfirm);
+    await waitFor(() =>
+      expect(client.restoreSnapshot).toHaveBeenCalledTimes(1),
+    );
+    releaseRestore();
+    await screen.findByRole("button", { name: "Undo This Rollback" });
+
+    // 5. Delete double-click (via dialog confirm)
+    fireEvent.click(screen.getByRole("button", { name: "Delete snapshot" }));
+    const deleteConfirm = await screen.findByRole("button", {
+      name: "Delete Snapshot",
+    });
+    fireEvent.click(deleteConfirm);
+    fireEvent.click(deleteConfirm);
+    await waitFor(() => expect(client.deleteSnapshot).toHaveBeenCalledTimes(1));
+    releaseDelete();
+    await screen.findByText("Snapshot deleted.");
+  });
 });

@@ -76,22 +76,30 @@ export function DailyTokenBarChart({
     [t],
   );
 
+  const safeBuckets = useMemo(
+    () =>
+      Array.isArray(buckets)
+        ? buckets.filter((b): b is TeamHubTenantUsageDailyBucket => Boolean(b))
+        : [],
+    [buckets],
+  );
+
   const totals = useMemo(
     () =>
-      buckets.map(
+      safeBuckets.map(
         (b) =>
           b.local_tokens +
           b.cloud_cached_tokens +
           b.cloud_uncached_tokens +
           b.output_tokens,
       ),
-    [buckets],
+    [safeBuckets],
   );
   const rawMax = totals.reduce((acc, v) => Math.max(acc, v), 0);
   const ceiling = niceAxisCeiling(rawMax);
   const yTicks = [0, 0.5, 1];
 
-  const count = Math.max(1, buckets.length);
+  const count = Math.max(1, safeBuckets.length);
   const slotWidth = INNER_WIDTH / count;
   const isDense = count > 35;
   const barWidth = isDense
@@ -101,14 +109,14 @@ export function DailyTokenBarChart({
   const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : count <= 35 ? 5 : 14;
   const minEndGap = Math.max(2, Math.ceil(labelStep * 0.6));
   const hoveredBucket =
-    activeIndex !== null && activeIndex >= 0 && activeIndex < buckets.length
-      ? buckets[activeIndex]
+    activeIndex !== null && activeIndex >= 0 && activeIndex < safeBuckets.length
+      ? safeBuckets[activeIndex]
       : null;
 
   return (
     <div
       className={cn("w-full", className)}
-      data-bucket-count={buckets.length}
+      data-bucket-count={safeBuckets.length}
       data-testid="daily-token-chart"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -209,7 +217,7 @@ export function DailyTokenBarChart({
           ) : null}
 
           {/* Stacked day columns */}
-          {buckets.map((bucket, index) => {
+          {safeBuckets.map((bucket, index) => {
             const centerX = PAD_LEFT + index * slotWidth + slotWidth / 2;
             const barX = centerX - barWidth / 2;
             const segments = [
@@ -236,7 +244,7 @@ export function DailyTokenBarChart({
             ].filter((seg) => seg.value > 0);
 
             let cursorY = PAD_TOP + INNER_HEIGHT;
-            const lastIndex = buckets.length - 1;
+            const lastIndex = safeBuckets.length - 1;
             const showDateLabel =
               index === 0 ||
               index === lastIndex ||

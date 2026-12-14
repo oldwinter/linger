@@ -233,11 +233,12 @@ export function MeetingReader({
         if (!controller.signal.aborted) setPaceBusy(false);
       });
   }
-  const tab = meetingReadingTab(file, meeting.summary_ready, entry.content);
+  const entryContent = typeof entry.content === "string" ? entry.content : "";
+  const tab = meetingReadingTab(file, meeting.summary_ready, entryContent);
   const opensOnLastWords = meetingOpensOnLastWords(
     file,
     meeting.summary_ready,
-    entry.content,
+    entryContent,
   );
   const articleRef = useRef<HTMLElement>(null);
   const heldTranscript = useRef(false);
@@ -443,8 +444,8 @@ export function MeetingReader({
   }
   // The Session page's H1 is a generated recording ID, not a reader title.
   const summaryMarkdown = useMemo(
-    () => entry.content.replace(/^#[ \t]+[^\n]*\n?/mu, ""),
-    [entry.content],
+    () => entryContent.replace(/^#[ \t]+[^\n]*\n?/mu, ""),
+    [entryContent],
   );
   const summaryCopyState =
     summaryCopy?.entryId === entry.id ? summaryCopy.state : undefined;
@@ -579,7 +580,7 @@ export function MeetingReader({
             label: t(m.downloadSummary),
             onSelect: () => {
               const content = formatDownloadableMeetingSummary({
-                rawContent: entry.content,
+                rawContent: entryContent,
                 summaryMarkdown,
                 title: heading,
                 whenLabel,
@@ -712,7 +713,7 @@ export function MeetingReader({
               tone="secondary"
               onClick={() => {
                 const content = formatDownloadableMeetingSummary({
-                  rawContent: entry.content,
+                  rawContent: entryContent,
                   summaryMarkdown,
                   title: heading,
                   whenLabel,

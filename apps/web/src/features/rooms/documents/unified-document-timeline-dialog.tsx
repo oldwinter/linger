@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { ReadOnlyBlockNoteDocumentLoader } from "@/components/read-only-blocknote-document-loader";
 import { Button } from "@/components/ui/button";
@@ -51,6 +51,7 @@ export function UnifiedDocumentTimelineDialog({
   const [restoreFeedback, setRestoreFeedback] = useState<string | null>(null);
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
   const [highlightChanges, setHighlightChanges] = useState(true);
+  const restorePendingRef = useRef(false);
   const historyQueryKey = [
     "teamhub",
     "document",
@@ -67,7 +68,9 @@ export function UnifiedDocumentTimelineDialog({
     queryKey: historyQueryKey,
   });
   const historyItems = Array.isArray(history.data?.items)
-    ? history.data.items
+    ? history.data.items.filter((entry): entry is TeamHubDocumentHistoryEntry =>
+        Boolean(entry && typeof entry.id === "string"),
+      )
     : [];
   const selectedHistory =
     historyItems.find((entry) => entry.id === selectedHistoryId) ??
@@ -99,18 +102,19 @@ export function UnifiedDocumentTimelineDialog({
     selectedHistoryContent.data,
   ]);
   const restore = useMutation({
-    mutationFn: () => {
-      if (!selectedHistory) throw new Error("No checkpoint is selected.");
-      return teamHubData(
+    mutationFn: (historyEntryId: string) =>
+      teamHubData(
         client.api.POST(
           "/v0/documents/{documentId}/history/{historyEntryId}/restore",
           {
             params: {
-              path: { documentId, historyEntryId: selectedHistory.id },
+              path: { documentId, historyEntryId },
             },
           },
         ),
-      );
+      ),
+    onSettled: () => {
+      restorePendingRef.current = false;
     },
     onSuccess: async (result) => {
       setConfirmRestoreOpen(false);
@@ -129,6 +133,12 @@ export function UnifiedDocumentTimelineDialog({
       }
     },
   });
+
+  function handleConfirmRestore() {
+    if (!selectedHistory || restorePendingRef.current) return;
+    restorePendingRef.current = true;
+    restore.mutate(selectedHistory.id);
+  }
   const isLatestCheckpoint = selectedHistoryIndex === 0;
   return (
     <ModalDialog
@@ -213,7 +223,7 @@ export function UnifiedDocumentTimelineDialog({
               </Button>
               <Button
                 loading={restore.isPending}
-                onClick={() => restore.mutate()}
+                onClick={handleConfirmRestore}
                 tone="primary"
               >
                 {t(m.restoreAction)}
@@ -432,9 +442,21 @@ function HistoryDiff({
 }
 
 function historyActors(entry: TeamHubDocumentHistoryEntry, t: Translate) {
+  const contributors = Array.isArray(entry.contributors)
+    ? entry.contributors.filter((actor): actor is NonNullable<typeof actor> =>
+        Boolean(actor && typeof actor.display_name === "string"),
+      )
+    : [];
   const actors =
-    entry.contributors.length > 0 ? entry.contributors : [entry.created_by];
-  return actors.map((actor) => actor.display_name).join(t(m.listSeparator));
+    contributors.length > 0
+      ? contributors
+      : entry.created_by
+        ? [entry.created_by]
+        : [];
+  return actors
+    .map((actor) => actor.display_name)
+    .filter(Boolean)
+    .join(t(m.listSeparator));
 }
 
 function TimelineList({
@@ -487,12 +509,14 @@ function TimelineList({
             onClick={() => onSelect?.(item.id)}
             type="button"
           >
-            <ActorAvatar
-              actorId={item.created_by.id}
-              kind={item.created_by.kind}
-              name={item.created_by.display_name}
-              size="xs"
-            />
+            {item.created_by ? (
+              <ActorAvatar
+                actorId={item.created_by.id}
+                kind={item.created_by.kind}
+                name={item.created_by.display_name}
+                size="xs"
+              />
+            ) : null}
             <span className="min-w-0">
               <strong className="block truncate text-sm font-medium text-app-ink">
                 {formatDateTime(
@@ -501,9 +525,11 @@ function TimelineList({
                   formatLocale(language),
                 )}
               </strong>
-              <span className="mt-0.5 block text-xs text-app-muted">
-                {item.created_by.display_name}
-              </span>
+              {item.created_by?.display_name ? (
+                <span className="mt-0.5 block text-xs text-app-muted">
+                  {item.created_by.display_name}
+                </span>
+              ) : null}
             </span>
           </button>
         </li>

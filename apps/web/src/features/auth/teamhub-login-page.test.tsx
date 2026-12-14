@@ -957,6 +957,85 @@ describe("TeamHubLoginPage enterprise SSO hardening (#1097)", () => {
       screen.getByLabelText("Password", { selector: "input" }),
     ).toBeVisible();
   });
+
+  it("filters null entries in SSO providers and synchronously locks rapid double-clicks on SSO start (#1304)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let releaseStart!: (value: unknown) => void;
+    const startSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseStart = resolve;
+        }),
+    );
+    runtime.server
+      .on("GET", "/v0/enterprise/sso/providers", () => ({
+        enterprise_mode: true,
+        providers: [
+          null,
+          {
+            id: "sso-okta-corp",
+            slug: "okta-corp",
+            display_name: "Okta Corp",
+            protocol: "oidc",
+            enforce_sso_only: false,
+          },
+        ],
+      }))
+      .on("POST", "/v0/enterprise/sso/{providerSlug}/start", startSpy);
+
+    const assignMock = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, assign: assignMock },
+    });
+
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/login"]}>
+              <TeamHubLoginPage />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const ssoButton = await screen.findByRole("button", {
+        name: "Sign in with Okta Corp",
+      });
+      expect(screen.getByLabelText("Email")).toBeVisible();
+
+      fireEvent.click(ssoButton);
+      fireEvent.click(ssoButton);
+
+      await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
+
+      await act(async () => {
+        releaseStart({
+          authorization_url: "https://okta.corp/oauth2/authorize?state=ok",
+          state: "ok",
+          expires_at: "2026-12-31T00:00:00Z",
+        });
+      });
+
+      await waitFor(() =>
+        expect(assignMock).toHaveBeenCalledWith(
+          "https://okta.corp/oauth2/authorize?state=ok",
+        ),
+      );
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });
 
 /**

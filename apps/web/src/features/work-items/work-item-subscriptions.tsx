@@ -1,6 +1,6 @@
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -53,6 +53,7 @@ export function WorkItemSubscriptionsSection({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [dropError, setDropError] = useState<string | null>(null);
+  const droppingIdsRef = useRef<Set<string>>(new Set());
   const queryKey = workItemSubscriptionsQueryKey(tenantId, workItemId);
 
   const subscriptionsQuery = useQuery({
@@ -83,6 +84,9 @@ export function WorkItemSubscriptionsSection({
     onMutate: () => {
       setDropError(null);
     },
+    onSettled: (_data, _error, subscriptionId) => {
+      droppingIdsRef.current.delete(subscriptionId);
+    },
     onSuccess: (updated) => {
       queryClient.setQueryData<{ items: TeamHubTaskSubscription[] }>(
         queryKey,
@@ -93,13 +97,19 @@ export function WorkItemSubscriptionsSection({
             : [];
           return {
             items: currentItems.map((entry) =>
-              entry.id === updated.id ? updated : entry,
+              entry?.id === updated.id ? updated : entry,
             ),
           };
         },
       );
     },
   });
+
+  function handleDrop(subscriptionId: string) {
+    if (droppingIdsRef.current.has(subscriptionId)) return;
+    droppingIdsRef.current.add(subscriptionId);
+    dropMutation.mutate(subscriptionId);
+  }
 
   if (kind !== "task") return null;
 
@@ -114,7 +124,10 @@ export function WorkItemSubscriptionsSection({
   }
 
   const items = Array.isArray(subscriptionsQuery.data?.items)
-    ? subscriptionsQuery.data.items
+    ? subscriptionsQuery.data.items.filter(
+        (sub): sub is TeamHubTaskSubscription =>
+          Boolean(sub && typeof sub.id === "string"),
+      )
     : [];
   if (items.length === 0) return null;
 
@@ -173,7 +186,7 @@ export function WorkItemSubscriptionsSection({
                 <Button
                   aria-label={`${t(vm.unsubscribe)} ${sub.display_label || sub.normalized_source_key}`}
                   disabled={dropping}
-                  onClick={() => dropMutation.mutate(sub.id)}
+                  onClick={() => handleDrop(sub.id)}
                   size="compact"
                   tone="ghost"
                 >

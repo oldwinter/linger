@@ -113,4 +113,60 @@ describe("WorkItemSubscriptionsSection", () => {
       screen.queryByRole("button", { name: "Unsubscribe conn_1:thread_1" }),
     ).toBeNull();
   });
+
+  it("blocks duplicate drop POSTs when Unsubscribe is rapidly double-clicked (#1332)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const sub = makeSubscription();
+    let releaseDrop!: (value: TeamHubTaskSubscription) => void;
+    const dropSpy = vi.fn(
+      () =>
+        new Promise<TeamHubTaskSubscription>((resolve) => {
+          releaseDrop = resolve;
+        }),
+    );
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}/subscriptions", () => ({
+        items: [sub],
+      }))
+      .on(
+        "POST",
+        "/v0/work-items/{workItemId}/subscriptions/{subscriptionId}/drop",
+        dropSpy,
+      );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WorkItemSubscriptionsSection
+            kind="task"
+            tenantId="tenant-acme"
+            workItemId="work-item-task-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const button = await screen.findByRole("button", {
+      name: "Unsubscribe conn_1:thread_1",
+    });
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    await waitFor(() => expect(dropSpy).toHaveBeenCalledTimes(1));
+
+    releaseDrop({
+      ...sub,
+      dropped_at: "2026-11-27T09:00:00Z",
+      dropped_by_actor_id: "actor-alice",
+      dropped_by_kind: "owner",
+      status: "dropped",
+    });
+
+    expect(await screen.findByText("Unsubscribed by you")).toBeTruthy();
+    expect(dropSpy).toHaveBeenCalledTimes(1);
+  });
 });

@@ -59,7 +59,10 @@ export interface MeetingDownloadLabels {
   metaSeparator: string;
 }
 
-export function parseMeetingSummary(markdown: string): MeetingSummaryBlock[] {
+export function parseMeetingSummary(
+  markdown: string | null | undefined,
+): MeetingSummaryBlock[] {
+  if (typeof markdown !== "string") return [];
   const parsed = sections(markdown);
   const meetingNotesSection = parsed.find(
     (section) => section.title === SESSION_SECTIONS.meetingNotes,
@@ -130,17 +133,21 @@ export function parseMeetingSummary(markdown: string): MeetingSummaryBlock[] {
  * index sections); legacy pages export their raw stored Markdown unchanged.
  */
 export function formatDownloadableMeetingSummary(options: {
-  rawContent: string;
-  summaryMarkdown: string;
+  rawContent: string | null | undefined;
+  summaryMarkdown: string | null | undefined;
   title: string;
   whenLabel?: string;
   labels: MeetingDownloadLabels;
 }): string {
-  const parsed = sections(options.summaryMarkdown);
+  const rawContent =
+    typeof options.rawContent === "string" ? options.rawContent : "";
+  const summaryMarkdown =
+    typeof options.summaryMarkdown === "string" ? options.summaryMarkdown : "";
+  const parsed = sections(summaryMarkdown);
   const meetingNotesSection = parsed.find(
     (section) => section.title === SESSION_SECTIONS.meetingNotes,
   );
-  if (!meetingNotesSection) return options.rawContent;
+  if (!meetingNotesSection) return rawContent;
   const blocks = parseV4MeetingNotes(parsed, meetingNotesSection);
   const parts: string[] = [];
   const heading = options.title.trim();

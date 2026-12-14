@@ -385,4 +385,66 @@ describe("AgentRuntimeContextCard & RoomInfoPanel multi-agent context summary", 
       "Qwen3-32B",
     );
   });
+
+  it("renders cleanly when /context-telemetry and sibling slices return Go null arrays (#1330)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+        room_id: "room-direct-codex",
+        items: null,
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+        tenant_id: "tenant-1",
+        range: "30d",
+        generated_at: "2026-12-12T10:00:00Z",
+        kpi: {
+          total_tokens: 0,
+          local_tokens: 0,
+          cloud_tokens: 0,
+          cache_read_tokens: 0,
+          cache_hit_pct: 0,
+          compaction_count: 0,
+          total_runs: 0,
+          succeeded_runs: 0,
+          failed_runs: 0,
+          canceled_runs: 0,
+          estimated_cloud_cost_usd: 0,
+          local_savings_usd: 0,
+        },
+        daily: null,
+        by_agent: null,
+        by_model: null,
+        by_failure_code: null,
+        recent_runs: null,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+        () => ({ items: null }),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers", () => ({
+        inherit_shared_mcps: true,
+        servers: null,
+        shared_servers: null,
+      }))
+      .on("GET", "/v0/external-connections", () => ({ connections: null }));
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <AgentRuntimeContextCard
+          actorId="actor-codex"
+          client={runtime.client}
+          roomId="room-direct-codex"
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByTestId("agent-runtime-context-card");
+    expect(card).toBeVisible();
+    const caps = screen.getByTestId("agent-mounted-capabilities");
+    expect(caps).toHaveTextContent("Skills (0)");
+    expect(caps).toHaveTextContent("MCP Servers (0)");
+    expect(caps).toHaveTextContent("Connected Apps (0)");
+  });
 });

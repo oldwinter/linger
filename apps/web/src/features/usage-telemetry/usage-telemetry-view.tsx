@@ -22,6 +22,8 @@ import type {
   TeamHubTenantUsageSummary,
   TeamHubTenantUsageSummaryRange,
 } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { DailyTokenBarChart } from "./daily-token-bar-chart";
@@ -38,8 +40,44 @@ function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
-function formatFailureCodeLabel(code: string): string {
-  return code.replaceAll("_", " ");
+const FAILURE_CODE_MESSAGES: Record<string, Message<string>> = {
+  airgap_cloud_model_blocked: m.failureCodeAirgapCloudModelBlocked,
+  authentication_required: m.failureCodeAuthenticationRequired,
+  byok_authentication_failed: m.failureCodeByokAuthenticationFailed,
+  cleanup_unconfirmed: m.failureCodeCleanupUnconfirmed,
+  computer_unavailable: m.failureCodeComputerUnavailable,
+  context_too_long: m.failureCodeContextTooLong,
+  context_window_overflow: m.failureCodeContextWindowOverflow,
+  execution_failed: m.failureCodeExecutionFailed,
+  execution_outcome_unknown: m.failureCodeExecutionOutcomeUnknown,
+  interrupted: m.failureCodeInterrupted,
+  local_model_unavailable: m.failureCodeLocalModelUnavailable,
+  model_gateway_unavailable: m.failureCodeModelGatewayUnavailable,
+  model_not_offered: m.failureCodeModelNotOffered,
+  model_service_error: m.failureCodeModelServiceError,
+  model_unavailable: m.failureCodeModelUnavailable,
+  network_error: m.failureCodeNetworkError,
+  protocol_incompatible: m.failureCodeProtocolIncompatible,
+  provider_error: m.failureCodeProviderError,
+  rate_limit_exceeded: m.failureCodeRateLimitExceeded,
+  rate_limited: m.failureCodeRateLimited,
+  reply_not_sent: m.failureCodeReplyNotSent,
+  reply_undelivered: m.failureCodeReplyUndelivered,
+  response_too_large: m.failureCodeResponseTooLarge,
+  session_not_found: m.failureCodeSessionNotFound,
+  timeout: m.failureCodeTimeout,
+  unclassified: m.failureCodeUnclassified,
+  unknown_error: m.failureCodeUnknownError,
+};
+
+function formatFailureCodeLabel(code: string, t: Translate): string {
+  const raw = typeof code === "string" ? code.trim() : "";
+  if (!raw) return t(m.failureCodeUnknownError);
+  const normalized = raw.toLowerCase();
+  if (Object.hasOwn(FAILURE_CODE_MESSAGES, normalized)) {
+    return t(FAILURE_CODE_MESSAGES[normalized]!);
+  }
+  return raw.replaceAll("_", " ");
 }
 
 /**
@@ -128,6 +166,26 @@ function UsageTelemetryContent({
 }) {
   const t = useT();
   const { kpi } = summary;
+  const daily = Array.isArray(summary.daily)
+    ? summary.daily.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item),
+      )
+    : [];
+  const byFailureCode = Array.isArray(summary.by_failure_code)
+    ? summary.by_failure_code.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item && typeof item.code === "string"),
+      )
+    : [];
+  const byAgent = Array.isArray(summary.by_agent)
+    ? summary.by_agent.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item),
+      )
+    : [];
+  const byModel = Array.isArray(summary.by_model)
+    ? summary.by_model.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item),
+      )
+    : [];
   const terminalRuns = kpi.succeeded_runs + kpi.failed_runs + kpi.canceled_runs;
   const successRatePct =
     terminalRuns > 0
@@ -222,7 +280,7 @@ function UsageTelemetryContent({
                 {t(m.dailyChartSubtitle)}
               </p>
             </div>
-            <DailyTokenBarChart buckets={summary.daily} />
+            <DailyTokenBarChart buckets={daily} />
           </section>
 
           {/* Run Health & Failure Rate Strip */}
@@ -244,15 +302,15 @@ function UsageTelemetryContent({
               segments={healthSegments}
               showLegend
             />
-            {summary.by_failure_code.length > 0 ? (
+            {byFailureCode.length > 0 ? (
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                {summary.by_failure_code.map((item) => (
+                {byFailureCode.map((item) => (
                   <span
                     className="town-badge town-badge-danger tabular-nums"
                     data-testid="usage-failure-code-badge"
                     key={item.code}
                   >
-                    <span>{formatFailureCodeLabel(item.code)}</span>
+                    <span>{formatFailureCodeLabel(item.code, t)}</span>
                     <span className="font-mono text-[10.5px]">
                       {item.count}
                     </span>
@@ -269,18 +327,18 @@ function UsageTelemetryContent({
           {/* Per-Agent & Per-Model Breakdown Tables */}
           <div className="grid grid-cols-1 gap-4 2xl:grid-cols-2">
             <AgentBreakdownCard
-              agents={summary.by_agent}
+              agents={byAgent}
               maxTokens={Math.max(
                 1,
-                ...summary.by_agent.map((item) => item.total_tokens),
+                ...byAgent.map((item) => item.total_tokens),
               )}
             />
             <ModelBreakdownCard
               maxTokens={Math.max(
                 1,
-                ...summary.by_model.map((item) => item.total_tokens),
+                ...byModel.map((item) => item.total_tokens),
               )}
-              models={summary.by_model}
+              models={byModel}
               pricingCatalogVersion={summary.pricing_catalog_version}
             />
           </div>

@@ -11,7 +11,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useContext, useMemo, useState } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import {
@@ -121,6 +121,12 @@ export function VaultRecoveryPage({
   const [backupNote, setBackupNote] = useState("");
   const [downloadingZip, setDownloadingZip] = useState(false);
 
+  const syncPendingRef = useRef(false);
+  const createSnapshotPendingRef = useRef(false);
+  const pinningSnapshotIdsRef = useRef<Set<string>>(new Set());
+  const deletePendingRef = useRef(false);
+  const restorePendingRef = useRef(false);
+
   const treeQuery = useVaultMirrorTree(client, tenantId, agentFilter);
   const snapshotsQuery = useRecoverySnapshots(client, tenantId, {
     agentId: agentFilter,
@@ -146,9 +152,25 @@ export function VaultRecoveryPage({
   const restoreMutation = useRestoreRecoverySnapshotMutation(client, tenantId);
 
   const status = treeQuery.data?.status;
-  const entries = treeQuery.data?.entries ?? [];
+  const entries = useMemo(
+    () =>
+      Array.isArray(treeQuery.data?.entries)
+        ? treeQuery.data.entries.filter(
+            (entry): entry is NonNullable<typeof entry> =>
+              Boolean(entry && typeof entry.relative_path === "string"),
+          )
+        : [],
+    [treeQuery.data?.entries],
+  );
   const snapshots = useMemo(
-    () => snapshotsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    () =>
+      (snapshotsQuery.data?.pages ?? []).flatMap((page) =>
+        Array.isArray(page?.items)
+          ? page.items.filter((snap): snap is RecoverySnapshotSummary =>
+              Boolean(snap && typeof snap.id === "string"),
+            )
+          : [],
+      ),
     [snapshotsQuery.data],
   );
 
@@ -178,18 +200,27 @@ export function VaultRecoveryPage({
   }
 
   async function handleSyncNow() {
+    if (syncPendingRef.current) return;
+    syncPendingRef.current = true;
     setErrorText(null);
     setNotice(null);
     try {
       const res = await syncMutation.mutateAsync();
+      const writtenCount = Array.isArray(res?.written_files)
+        ? res.written_files.length
+        : 0;
+      const unchangedCount =
+        typeof res?.unchanged_files === "number" ? res.unchanged_files : 0;
       setNotice(
         t(m.syncSuccess, {
-          unchanged: res.unchanged_files,
-          written: res.written_files.length,
+          unchanged: unchangedCount,
+          written: writtenCount,
         }),
       );
     } catch (error) {
       setErrorText(errorMessage(error));
+    } finally {
+      syncPendingRef.current = false;
     }
   }
 
@@ -268,7 +299,11 @@ export function VaultRecoveryPage({
         paths: [relativePath],
       });
       if (outcome.kind === "secret_blocked") {
-        setBlockedSecrets(outcome.response.blocked_secrets);
+        setBlockedSecrets(
+          Array.isArray(outcome.response?.blocked_secrets)
+            ? outcome.response.blocked_secrets
+            : [],
+        );
         return;
       }
       if (outcome.kind === "conflict") {
@@ -306,6 +341,8 @@ export function VaultRecoveryPage({
 
   async function handleCreateManualSnapshot(event: React.FormEvent) {
     event.preventDefault();
+    if (createSnapshotPendingRef.current) return;
+    createSnapshotPendingRef.current = true;
     setErrorText(null);
     setNotice(null);
     try {
@@ -316,13 +353,17 @@ export function VaultRecoveryPage({
       setCreateDialogOpen(false);
       setBackupNote("");
       setNotice(t(m.snapshotCreated));
-      setTab("snapshots", created.summary.id);
+      setTab("snapshots", created?.summary?.id);
     } catch (error) {
       setErrorText(errorMessage(error));
+    } finally {
+      createSnapshotPendingRef.current = false;
     }
   }
 
   async function handleTogglePin(snapshot: RecoverySnapshotSummary) {
+    if (pinningSnapshotIdsRef.current.has(snapshot.id)) return;
+    pinningSnapshotIdsRef.current.add(snapshot.id);
     setErrorText(null);
     try {
       await updateSnapshotMutation.mutateAsync({
@@ -331,10 +372,14 @@ export function VaultRecoveryPage({
       });
     } catch (error) {
       setErrorText(errorMessage(error));
+    } finally {
+      pinningSnapshotIdsRef.current.delete(snapshot.id);
     }
   }
 
   async function handleDeleteSnapshot(snapshotId: string) {
+    if (deletePendingRef.current) return;
+    deletePendingRef.current = true;
     setErrorText(null);
     setNotice(null);
     try {
@@ -342,10 +387,14 @@ export function VaultRecoveryPage({
       setNotice(t(m.snapshotDeleted));
     } catch (error) {
       setErrorText(errorMessage(error));
+    } finally {
+      deletePendingRef.current = false;
     }
   }
 
   async function handleRestoreSnapshot(snapshotId: string, isUndo = false) {
+    if (restorePendingRef.current) return;
+    restorePendingRef.current = true;
     setErrorText(null);
     setNotice(null);
     try {
@@ -357,13 +406,16 @@ export function VaultRecoveryPage({
         setUndoRollbackSafetyId(null);
         setNotice(t(m.undoRollbackSuccess));
       } else {
-        setUndoRollbackSafetyId(res.safety_snapshot_id);
-        setNotice(
-          t(m.snapshotRestoreSuccess, { count: res.applied_paths.length }),
-        );
+        setUndoRollbackSafetyId(res?.safety_snapshot_id ?? null);
+        const appliedCount = Array.isArray(res?.applied_paths)
+          ? res.applied_paths.length
+          : 0;
+        setNotice(t(m.snapshotRestoreSuccess, { count: appliedCount }));
       }
     } catch (error) {
       setErrorText(errorMessage(error));
+    } finally {
+      restorePendingRef.current = false;
     }
   }
 
@@ -398,7 +450,10 @@ export function VaultRecoveryPage({
             <p className="text-xs text-app-muted">{t(m.pageSubtitle)}</p>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div
+            className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
+            data-testid="vault-recovery-header-actions"
+          >
             {canOpenDesktopFolder ? (
               <>
                 <Button
@@ -645,6 +700,7 @@ export function VaultRecoveryPage({
           onSelectSnapshot={(id) => setTab("snapshots", id)}
           onTogglePin={handleTogglePin}
           onTriggerFilterChange={setTriggerFilter}
+          pinPending={updateSnapshotMutation.isPending}
           restorePending={restoreMutation.isPending}
           selectedSnapshotId={selectedSnapshotParam}
           snapshots={snapshots}

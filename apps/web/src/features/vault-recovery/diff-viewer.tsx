@@ -29,8 +29,11 @@ export function DiffViewer({
   truncated = false,
 }: DiffViewerProps) {
   const t = useT();
+  const safeHunks = Array.isArray(hunks)
+    ? hunks.filter((hunk): hunk is VaultMirrorDiffHunk => Boolean(hunk))
+    : [];
 
-  if (hunks.length === 0) {
+  if (safeHunks.length === 0) {
     return (
       <div className="rounded-lg border border-app-border bg-app-surface-soft px-3.5 py-3 text-xs text-app-muted">
         {t(m.diffNoChanges)}
@@ -68,7 +71,7 @@ export function DiffViewer({
       <div className="max-h-[360px] overflow-auto font-mono text-xs leading-5">
         <table className="w-full border-collapse">
           <tbody>
-            {hunks.map((hunk, hunkIdx) => (
+            {safeHunks.map((hunk, hunkIdx) => (
               <DiffHunkRows
                 hunk={hunk}
                 key={`${hunk.old_start}-${hunk.new_start}-${hunkIdx}`}
@@ -82,6 +85,7 @@ export function DiffViewer({
 }
 
 function DiffHunkRows({ hunk }: { readonly hunk: VaultMirrorDiffHunk }) {
+  const lines = Array.isArray(hunk.lines) ? hunk.lines : [];
   return (
     <>
       <tr className="border-y border-app-border/70 bg-app-surface-soft text-[11px] text-app-muted">
@@ -92,7 +96,7 @@ function DiffHunkRows({ hunk }: { readonly hunk: VaultMirrorDiffHunk }) {
           {hunk.new_count} @@
         </td>
       </tr>
-      {hunk.lines.map((line, idx) => {
+      {lines.map((line, idx) => {
         const isAdded = line.kind === "added";
         const isRemoved = line.kind === "removed";
         const prefix = isAdded ? "+" : isRemoved ? "-" : " ";
