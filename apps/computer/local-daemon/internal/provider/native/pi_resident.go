@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // piResidents keys each Pi process by its session directory: parked, or
@@ -119,14 +121,17 @@ func piShapeFor(program string, args []string, profile Profile, spec RunSpec, ef
 	}, nil
 }
 
-// piShapeEnv drops the temp variables: reused turns inherit the spawning
-// turn's temp directory, so they never decide reuse.
+// piShapeEnv drops transient per-Operation variables (temp dirs and lineage
+// tags): reused turns inherit the spawning turn's environment.
 func piShapeEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
 		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+			continue
+		}
+		if process.IsLineageEnvKey(name) {
 			continue
 		}
 		out = append(out, entry)

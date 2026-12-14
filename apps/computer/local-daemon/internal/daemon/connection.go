@@ -494,7 +494,11 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		}
 	case protocol.CommandOperationAck:
 		if err := d.ledger.Acknowledge(ctx, operationIdentity(command), command.ThroughSequence); err != nil {
-			return err
+			slog.Warn("runner.operation.ack_ignored",
+				"operation_id", command.OperationID,
+				"through_sequence", command.ThroughSequence,
+				"error", err,
+			)
 		}
 	default:
 		slog.Warn("runner.gateway.unknown_command")
@@ -567,6 +571,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.sessionCompactUsage.Store(slices.Contains(command.ServiceFeatures, serviceFeatureSessionCompactUsage))
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
+	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -1153,19 +1158,41 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 // Agent Service decodes the optional draining boolean on runner.heartbeat.
 const serviceFeatureRunnerDraining = "runner_draining"
 
+// serviceFeatureHostMemoryPressure in runner.welcome's service_features says
+// the Agent Service accepts optional host memory pressure fields on runner.heartbeat.
+const serviceFeatureHostMemoryPressure = "host_memory_pressure"
+
 func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, intervalMs int64) {
 	if intervalMs < 1000 {
 		return
 	}
 	send := func(now time.Time) {
 		type heartbeatPayload struct {
-			ActiveOperationIDs []string `json:"active_operation_ids"`
-			Draining           *bool    `json:"draining,omitempty"`
+			ActiveOperationIDs    []string `json:"active_operation_ids"`
+			Draining              *bool    `json:"draining,omitempty"`
+			HostMemoryPressure    string   `json:"host_memory_pressure,omitempty"`
+			HostSwapUsedBytes     *uint64  `json:"host_swap_used_bytes,omitempty"`
+			HostRAMTotalBytes     *uint64  `json:"host_ram_total_bytes,omitempty"`
+			HostRAMAvailableBytes *uint64  `json:"host_ram_available_bytes,omitempty"`
 		}
 		payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
 		if d.runnerDraining.Load() {
 			draining := d.IsDraining()
 			payload.Draining = &draining
+		}
+		pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+		d.lastHostMemoryPressure.Store(effectivePressure)
+		if effectivePressure != "normal" && d.idleEvictInFlight.CompareAndSwap(false, true) {
+			go func() {
+				defer d.idleEvictInFlight.Store(false)
+				_, _ = native.EvictIdleResidents("host_memory_pressure")
+			}()
+		}
+		if d.hostMemoryPressureFeature.Load() {
+			payload.HostMemoryPressure = pressure
+			payload.HostSwapUsedBytes = swapUsed
+			payload.HostRAMTotalBytes = ramTotal
+			payload.HostRAMAvailableBytes = ramAvail
 		}
 		_ = stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,

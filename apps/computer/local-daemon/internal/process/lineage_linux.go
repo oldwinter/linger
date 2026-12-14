@@ -1,0 +1,135 @@
+//go:build linux
+
+package process
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	ownUID := uint32(os.Getuid())
+	out := make([]lineageProcessInfo, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		procDir := filepath.Join("/proc", entry.Name())
+		fi, err := os.Stat(procDir)
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != ownUID {
+			continue
+		}
+		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+		if err != nil {
+			continue
+		}
+		name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
+		if !ok || state == "Z" || state == "X" {
+			continue
+		}
+		info := lineageProcessInfo{
+			PID:        pid,
+			PPID:       ppid,
+			PGID:       pgid,
+			UID:        st.Uid,
+			StartToken: startToken,
+			Name:       name,
+		}
+		if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+			info.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+		}
+		if cwd, err := os.Readlink(filepath.Join(procDir, "cwd")); err == nil {
+			info.CWD = cwd
+		}
+		if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
+			info.Args = parseNulSeparated(cmdline)
+		}
+		if envBytes, err := os.ReadFile(filepath.Join(procDir, "environ")); err == nil && len(envBytes) > 0 {
+			info.Env = parseLinuxEnviron(envBytes)
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// parseLinuxProcStat extracts comm, state, ppid, pgid, and starttime from /proc/<pid>/stat.
+func parseLinuxProcStat(raw string) (name, state string, ppid, pgid int, startToken string, ok bool) {
+	openIdx := strings.IndexByte(raw, '(')
+	closeIdx := strings.LastIndexByte(raw, ')')
+	if openIdx < 0 || closeIdx <= openIdx || closeIdx+2 >= len(raw) {
+		return "", "", 0, 0, "", false
+	}
+	name = raw[openIdx+1 : closeIdx]
+	fields := strings.Fields(raw[closeIdx+2:])
+	// fields[0]=state (field 3), [1]=ppid (field 4), [2]=pgrp (field 5), ..., [19]=starttime (field 22).
+	if len(fields) < 20 {
+		return "", "", 0, 0, "", false
+	}
+	ppidVal, err1 := strconv.Atoi(fields[1])
+	pgidVal, err2 := strconv.Atoi(fields[2])
+	if err1 != nil || err2 != nil || fields[19] == "" {
+		return "", "", 0, 0, "", false
+	}
+	return name, fields[0], ppidVal, pgidVal, fields[19], true
+}
+
+func parseNulSeparated(raw []byte) []string {
+	parts := bytes.Split(raw, []byte{0})
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		out = append(out, string(part))
+	}
+	return out
+}
+
+func parseLinuxEnviron(raw []byte) map[string]string {
+	var env map[string]string
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		k, v, ok := strings.Cut(string(entry), "=")
+		if !ok || !isWantedLineageEnvKey(k) {
+			continue
+		}
+		if env == nil {
+			env = make(map[string]string, 6)
+		}
+		env[strings.ToUpper(k)] = v
+	}
+	return env
+}
+
+func verifyProcessIdentity(pid int, expectedStartToken string) bool {
+	if pid <= 1 || expectedStartToken == "" {
+		return false
+	}
+	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "Z" || state == "X" {
+		return false
+	}
+	return startToken == expectedStartToken
+}

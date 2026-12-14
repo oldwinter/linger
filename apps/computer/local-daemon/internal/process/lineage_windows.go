@@ -1,0 +1,19 @@
+//go:build windows
+
+package process
+
+// Windows child containment relies on kernel Job Objects with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (see job_windows.go). Cross-PGID POSIX
+// lineage reaping is a safe no-op on Windows.
+
+func reapOperationLineagePlatform(string) ReapReport {
+	return ReapReport{}
+}
+
+func reapDaemonLineagePlatform(string, int) ReapReport {
+	return ReapReport{}
+}
+
+func reapStaleOrphansPlatform(string, int, string) ReapReport {
+	return ReapReport{}
+}

@@ -101,7 +101,8 @@ export type ServiceFeature =
   | "look_around_probe"
   | "agent_task_worktree"
   | "model_invoke_failure_code"
-  | "local_health_tuning";
+  | "local_health_tuning"
+  | "host_memory_pressure";
 export type JsonValue =
   | null
   | boolean
@@ -2613,6 +2614,22 @@ export interface RunnerHeartbeat {
    * Whether the Computer is temporarily holding new Run and model_invoke admissions (for example during an update drain fence). Sent only when runner.welcome service_features names runner_draining.
    */
   draining?: boolean;
+  /**
+   * Host kernel or OS memory pressure level sampled with zero forks on the Computer. Sent only when runner.welcome service_features names host_memory_pressure.
+   */
+  host_memory_pressure?: "normal" | "warning" | "critical";
+  /**
+   * Host swap or pagefile usage in bytes at heartbeat time. Sent only when runner.welcome service_features names host_memory_pressure.
+   */
+  host_swap_used_bytes?: number;
+  /**
+   * Total physical host RAM in bytes. Sent only when runner.welcome service_features names host_memory_pressure.
+   */
+  host_ram_total_bytes?: number;
+  /**
+   * Available or reclaimable host RAM in bytes at heartbeat time. Sent only when runner.welcome service_features names host_memory_pressure.
+   */
+  host_ram_available_bytes?: number;
 }
 export interface RunnerRuntimeDiagnostics {
   type: "runner.runtime_diagnostics";

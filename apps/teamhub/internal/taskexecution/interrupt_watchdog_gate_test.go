@@ -35,7 +35,7 @@ type stubRecoveryGate struct {
 	decision   InterruptRecoveryGateDecision
 	err        error
 	requests   []InterruptRecoveryGateRequest
-	dispatched int
+	dispatched []InterruptTaskDispatchRecord
 }
 
 func (g *stubRecoveryGate) EvaluateTaskCandidate(_ context.Context, req InterruptRecoveryGateRequest) (InterruptRecoveryGateDecision, error) {
@@ -43,8 +43,8 @@ func (g *stubRecoveryGate) EvaluateTaskCandidate(_ context.Context, req Interrup
 	return g.decision, g.err
 }
 
-func (g *stubRecoveryGate) NoteTaskDispatched(_ string, _ bool, _ time.Time) {
-	g.dispatched++
+func (g *stubRecoveryGate) NoteTaskDispatched(rec InterruptTaskDispatchRecord) {
+	g.dispatched = append(g.dispatched, rec)
 }
 
 func TestInterruptedTaskWatchdogRespectsUnifiedRecoveryGate(t *testing.T) {
@@ -134,8 +134,8 @@ func TestInterruptedTaskWatchdogRespectsUnifiedRecoveryGate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Sweep: %v", err)
 		}
-		if stats.Resumed != 1 || gate.dispatched != 1 {
-			t.Fatalf("stats=%+v dispatched=%d, want Resumed=1 dispatched=1", stats, gate.dispatched)
+		if stats.Resumed != 1 || len(gate.dispatched) != 1 || gate.dispatched[0].TaskID != "task_1" || gate.dispatched[0].AgentActorID != "agent_1" {
+			t.Fatalf("stats=%+v dispatched=%+v, want Resumed=1 task_1/agent_1", stats, gate.dispatched)
 		}
 	})
 }

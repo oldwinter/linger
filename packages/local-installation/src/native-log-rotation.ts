@@ -4,6 +4,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeSync,
@@ -15,6 +16,8 @@ import path from "node:path";
 export const DEFAULT_NATIVE_LOG_MAX_BYTES = 25 * 1024 * 1024;
 /** Default number of archived rotations kept beside the active log (max 125 MiB/service). */
 export const DEFAULT_NATIVE_LOG_MAX_ROTATIONS = 4;
+/** Total byte budget across all historical .N.log archives for one service (250 MiB). */
+export const DEFAULT_NATIVE_LOG_MAX_ARCHIVE_TOTAL_BYTES = 250 * 1024 * 1024;
 /** Upper bound for configured archive count in a supervisor job payload. */
 export const MAX_NATIVE_LOG_ROTATIONS = 20;
 /** Backoff before retrying a failed rotation or reopen so sustained disk errors do not spin. */
@@ -31,6 +34,7 @@ export interface RotatingNativeLogOptions {
   readonly isPrivateOwner: (info: Stats) => boolean;
   readonly maxBytes?: number;
   readonly maxRotations?: number;
+  readonly maxArchiveTotalBytes?: number;
   readonly retryCooldownMs?: number;
   readonly now?: () => number;
 }
@@ -125,6 +129,10 @@ export function openRotatingNativeLog(
   const maxRotations = Math.max(
     0,
     options.maxRotations ?? DEFAULT_NATIVE_LOG_MAX_ROTATIONS,
+  );
+  const maxArchiveTotalBytes = Math.max(
+    0,
+    options.maxArchiveTotalBytes ?? DEFAULT_NATIVE_LOG_MAX_ARCHIVE_TOTAL_BYTES,
   );
   const retryCooldownMs = Math.max(
     0,
@@ -239,16 +247,82 @@ export function openRotatingNativeLog(
       fd = reopened.fd;
       bytesWritten = reopened.size;
       nextRotateAttemptAt = 0;
+      trimOversizedArchives();
     } catch {
       nextRotateAttemptAt = now() + retryCooldownMs;
       reopenBestEffort();
     }
   };
 
-  // Immediately rotate pre-existing oversized logs on startup.
+  const trimOversizedArchives = (): void => {
+    try {
+      const dir = path.dirname(options.file);
+      const ext = path.extname(options.file);
+      const base = ext
+        ? path.basename(options.file, ext)
+        : path.basename(options.file);
+      const prefix = `${base}.`;
+      const entries = readdirSync(dir);
+      const archives: {
+        readonly filePath: string;
+        readonly index: number;
+        readonly size: number;
+        readonly mtimeMs: number;
+      }[] = [];
+      let totalBytes = 0;
+
+      for (const name of entries) {
+        if (!name.startsWith(prefix)) continue;
+        if (ext && !name.endsWith(ext)) continue;
+        const middle = ext
+          ? name.slice(prefix.length, name.length - ext.length)
+          : name.slice(prefix.length);
+        if (!/^[1-9]\d*$/.test(middle)) continue;
+        const index = Number(middle);
+        if (!Number.isSafeInteger(index) || index < 1) continue;
+        const candidatePath = path.join(dir, name);
+        let info: Stats;
+        try {
+          info = lstatSync(candidatePath);
+        } catch {
+          continue;
+        }
+        if (!info.isFile() || !options.isPrivateOwner(info)) {
+          continue;
+        }
+        archives.push({
+          filePath: candidatePath,
+          index,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+        });
+        totalBytes += info.size;
+      }
+
+      if (totalBytes <= maxArchiveTotalBytes) return;
+
+      // Trim oldest archives first: highest rotation index first, then oldest mtime.
+      archives.sort((a, b) => b.index - a.index || a.mtimeMs - b.mtimeMs);
+      for (const archive of archives) {
+        if (totalBytes <= maxArchiveTotalBytes) break;
+        try {
+          rmSync(archive.filePath, { force: true });
+          totalBytes = Math.max(0, totalBytes - archive.size);
+        } catch {
+          // Best-effort cleanup; continue trimming other archives.
+        }
+      }
+    } catch {
+      // Never fail startup or active log writing on best-effort archive trim.
+    }
+  };
+
+  // Immediately rotate pre-existing oversized logs on startup, then enforce
+  // the total archive byte ceiling to reclaim legacy multi-GB rotated files.
   if (bytesWritten >= maxBytes) {
     rotate();
   }
+  trimOversizedArchives();
 
   return {
     append(line: string): void {

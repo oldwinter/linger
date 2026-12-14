@@ -3,6 +3,8 @@ package native
 import (
 	"log/slog"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // claudeResidents keys each Claude process by its session root: parked, or
@@ -73,13 +75,14 @@ func claudeMismatch(want *claudeShape, spec RunSpec) func(*claudeProcess) []stri
 	}
 }
 
-// claudeShapeEnv is the child environment without the temp variables, which
-// may differ per Operation without changing the process.
+// claudeShapeEnv is the child environment without transient per-Operation
+// variables (temp dirs and lineage tags), which differ per Operation without
+// changing the resident process.
 func claudeShapeEnv(env []string) []string {
 	var out []string
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(name, "TMPDIR") || strings.EqualFold(name, "TMP") || strings.EqualFold(name, "TEMP") || strings.EqualFold(name, "GOTMPDIR") {
+		if strings.EqualFold(name, "TMPDIR") || strings.EqualFold(name, "TMP") || strings.EqualFold(name, "TEMP") || strings.EqualFold(name, "GOTMPDIR") || process.IsLineageEnvKey(name) {
 			continue
 		}
 		out = append(out, entry)
