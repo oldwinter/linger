@@ -11,10 +11,7 @@ import { lazy, Suspense, useEffect, useRef } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import {
-  useExperimentalFeature,
-  useExperimentalFeaturesControl,
-} from "@/features/labs/use-labs";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
@@ -50,7 +47,8 @@ const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
  * between Rooms and dynamically imports Web Audio / World Radio chunks only on use.
  */
 export function BotFmMiniBar(props: BotFmMiniBarProps) {
-  const enabled = useExperimentalFeature("voice-companion-bot-fm");
+  const labs = useExperimentalFeaturesControl();
+  const enabled = labs.isRawEnabled("voice-companion-bot-fm");
   useEffect(() => {
     if (!enabled) {
       resetBotFmSession();

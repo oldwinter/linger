@@ -280,6 +280,45 @@ type RoomRunStatusList struct {
 	Items []RoomRunStatus `json:"items"`
 }
 
+// ParseRunStatusEvent decodes an agent_run.status_changed room event payload.
+// It supports TeamHub's canonical nested envelope `{"kind":"agent_run.status_changed","run":{...}}`
+// as well as legacy flat payloads `{"run_id":"...", ...}` for backward compatibility.
+func ParseRunStatusEvent(ev RoomEventEnvelope) (RoomRunStatus, bool) {
+	if len(ev.Payload) == 0 {
+		return RoomRunStatus{}, false
+	}
+	var env struct {
+		Kind string         `json:"kind"`
+		Run  *RoomRunStatus `json:"run"`
+	}
+	var parsed RoomRunStatus
+	if err := json.Unmarshal(ev.Payload, &env); err == nil && env.Run != nil && strings.TrimSpace(env.Run.RunID) != "" {
+		parsed = *env.Run
+	} else {
+		if err := json.Unmarshal(ev.Payload, &parsed); err != nil || strings.TrimSpace(parsed.RunID) == "" {
+			return RoomRunStatus{}, false
+		}
+	}
+	parsed.RunID = strings.TrimSpace(parsed.RunID)
+	parsed.RoomID = strings.TrimSpace(parsed.RoomID)
+	if parsed.RoomID == "" {
+		parsed.RoomID = strings.TrimSpace(ev.RoomID)
+	}
+	if parsed.Agent.ID == "" && parsed.Agent.DisplayName == "" && ev.Actor != nil {
+		parsed.Agent = RoomRunStatusAgentRef{
+			ID:          ev.Actor.ID,
+			DisplayName: ev.Actor.DisplayName,
+		}
+	}
+	if parsed.CreatedAt.IsZero() {
+		parsed.CreatedAt = ev.OccurredAt
+	}
+	if parsed.UpdatedAt.IsZero() {
+		parsed.UpdatedAt = ev.OccurredAt
+	}
+	return parsed, true
+}
+
 // RoomBackgroundTask represents a delegated background task running in a Room.
 type RoomBackgroundTask struct {
 	ID          string    `json:"id"`

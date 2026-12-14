@@ -63,6 +63,6 @@
   "enterprise_regex_parity_legacy_gaps": [],
   "automation_run_redaction_legacy_gaps": [],
   "daemon_lineage_reaper_legacy_gaps": [],
-  "mobile_deeplink_route_legacy_gaps": ["android:approvals"],
+  "mobile_deeplink_route_legacy_gaps": [],
   "teamhub_auth_rbac_legacy_gaps": []
 }

@@ -16,10 +16,10 @@ import (
 )
 
 type translateRecentRequest struct {
-	SessionID      string `json:"session_id,omitempty"`
-	Seconds        int    `json:"seconds,omitempty"`
-	TargetLanguage string `json:"target_language"`
-	AudioWavBase64 string `json:"audio_wav_base64,omitempty"`
+	SessionID      string  `json:"session_id,omitempty"`
+	Seconds        float64 `json:"seconds,omitempty"`
+	TargetLanguage string  `json:"target_language"`
+	AudioWavBase64 string  `json:"audio_wav_base64,omitempty"`
 }
 
 type translateRecentResponse struct {

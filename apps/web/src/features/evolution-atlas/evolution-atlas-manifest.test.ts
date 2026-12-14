@@ -218,6 +218,15 @@ describe("evolution-atlas manifest invariants", () => {
       if (node.action.kind === "lab-route") {
         expect(validLabIds.has(node.action.featureId)).toBe(true);
       }
+      if (node.id === "world-radio-compact-tabs") {
+        expect(node.tier).toBe("labs");
+        expect(node.labFeatureId).toBe("voice-companion-bot-fm");
+        expect(node.action).toEqual({
+          kind: "lab-route",
+          featureId: "voice-companion-bot-fm",
+          pathSuffix: "/radio",
+        });
+      }
       if (
         node.action.kind === "desktop-shortcut" &&
         node.action.fallbackPathSuffix

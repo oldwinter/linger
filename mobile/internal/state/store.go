@@ -856,6 +856,14 @@ func (s *AppStore) ConsumePendingPairURI() string {
 	return u
 }
 
+// IsBiometricLocked reports whether the app overlay is currently biometric-locked.
+func (s *AppStore) IsBiometricLocked() bool {
+	s.mu.RLock()
+	locked := s.biometricLocked
+	s.mu.RUnlock()
+	return locked
+}
+
 // SetBiometricLocked locks or unlocks the app overlay.
 func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.mu.Lock()
@@ -1635,6 +1643,8 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 				if s.matchesRoutineTenant(inv.TenantID) {
 					targets[inv.ID] = true
 				}
+			} else if inv.Resource == "room-run-status" {
+				s.refreshRoomRunStatusesAsync(ctx, gen, inv.ID)
 			}
 			s.scheduleRefresh(ctx, gen, targets)
 		},

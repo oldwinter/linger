@@ -151,17 +151,15 @@ func (a *App) publicRoutes() []contractRoute {
 }
 
 describe("evolution/guards live Mobile deep-link parity & TeamHub auth/RBAC ratchets", () => {
-  test("Guard 31: mobile-deeplink-route-parity passes within frozen #1323 legacy baseline", () => {
+  test("Guard 31: mobile-deeplink-route-parity passes with zero legacy gaps (#1323 retired)", () => {
     const res = checkMobileDeepLinkRouteParity(REPO_ROOT, LIVE_BASELINE);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.ok(res.measured.acceptedRoutes.includes("approval"));
+    assert.ok(res.measured.acceptedRoutes.includes("approvals"));
     assert.ok(res.measured.acceptedRoutes.includes("pair"));
     assert.ok(res.measured.acceptedRoutes.includes("talk"));
     assert.ok(res.measured.acceptedRoutes.includes("widget"));
-    const allowed = new Set(LIVE_BASELINE.mobile_deeplink_route_legacy_gaps);
-    for (const gap of res.measured.observedGaps) {
-      assert.ok(allowed.has(gap), `unexpected gap outside baseline: ${gap}`);
-    }
+    assert.deepEqual(res.measured.observedGaps, []);
   });
 
   test("Guard 32: teamhub-cross-human-auth-and-enterprise-rbac passes with zero gaps (#1316/#1317/#1320 retired)", () => {

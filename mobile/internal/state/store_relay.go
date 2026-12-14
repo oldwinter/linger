@@ -698,15 +698,38 @@ func (s *AppStore) StopPushBridge() {
 // HandlePushOpened routes the app to the Room, Approval Focus, or Needs You view
 // named by a tapped content-free push notification handle.
 func (s *AppStore) HandlePushOpened(h pushbridge.PushHandle) {
-	if h.Kind == "decision" && strings.TrimSpace(h.DecisionID) != "" {
-		if uri := deeplink.BuildApprovalURI(h.DecisionID, h.RoomID, h.HostID, h.EventID); uri != "" {
-			s.SetPendingDeepLink(uri)
+	if s.IsBiometricLocked() {
+		return
+	}
+	kind := strings.TrimSpace(h.Kind)
+	decisionID := strings.TrimSpace(h.DecisionID)
+	roomID := strings.TrimSpace(h.RoomID)
+	hostID := strings.TrimSpace(h.HostID)
+	eventID := strings.TrimSpace(h.EventID)
+
+	if hostID != "" && !deeplink.IsValidID(hostID) {
+		hostID = ""
+	}
+	if kind == "decision" && decisionID != "" {
+		uri := deeplink.BuildApprovalURI(decisionID, roomID, hostID, eventID)
+		if uri == "" {
 			return
 		}
+		if s.IsBiometricLocked() {
+			return
+		}
+		s.SetPendingDeepLink(uri)
+		return
 	}
-	if h.HostID != "" {
+
+	routeToLive := kind == "terminal_blocked" || roomID == "" || roomID == "needs_you"
+	if !routeToLive && !deeplink.IsValidID(roomID) {
+		return
+	}
+
+	if hostID != "" {
 		for _, host := range s.cfg.Hosts() {
-			if pushbridge.ResolveHostID(host) == h.HostID {
+			if pushbridge.ResolveHostID(host) == hostID {
 				ah, hasActive := s.cfg.ActiveHost()
 				if !hasActive || ah.ID != host.ID {
 					go func(id string) {
@@ -720,14 +743,18 @@ func (s *AppStore) HandlePushOpened(h pushbridge.PushHandle) {
 	var navTab int
 	var navPath string
 	s.mu.Lock()
-	if h.Kind == "terminal_blocked" || h.RoomID == "" || h.RoomID == "needs_you" {
+	if s.biometricLocked {
+		s.mu.Unlock()
+		return
+	}
+	if routeToLive {
 		navTab = TabLive
 		navPath = "/live"
 		s.activeTab = navTab
 		s.queuePlatformRouterLocked(navTab, navPath)
 	} else {
 		navTab = TabRooms
-		navPath = "/rooms/" + h.RoomID
+		navPath = "/rooms/" + roomID
 		s.activeTab = navTab
 		s.queuePlatformRouterLocked(navTab, navPath)
 	}

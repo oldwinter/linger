@@ -1494,42 +1494,38 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 		s.mu.Unlock()
 		s.ScheduleStudioSnapshotRefresh()
 	case "agent_run.status_changed":
-		var p struct {
-			RunID        string `json:"run_id"`
-			Status       string `json:"status"`
-			EventOrdinal int64  `json:"event_ordinal"`
-			Replied      bool   `json:"replied"`
-		}
-		if json.Unmarshal(ev.Payload, &p) == nil && p.RunID != "" {
+		if run, ok := api.ParseRunStatusEvent(ev); ok {
+			if run.RoomID == "" {
+				run.RoomID = ev.RoomID
+			}
+			if run.Agent.DisplayName == "" {
+				run.Agent.DisplayName = i18n.T("role.agent")
+			}
 			s.mu.Lock()
 			updated := false
 			for i := range s.activeRuns {
-				if s.activeRuns[i].RunID == p.RunID {
-					s.activeRuns[i].Status = p.Status
-					s.activeRuns[i].EventOrdinal = p.EventOrdinal
-					s.activeRuns[i].Replied = p.Replied
-					s.activeRuns[i].UpdatedAt = ev.OccurredAt
+				if s.activeRuns[i].RunID == run.RunID {
+					prev := s.activeRuns[i]
+					if run.RoomID == "" {
+						run.RoomID = prev.RoomID
+					}
+					if run.Agent.ID == "" {
+						run.Agent.ID = prev.Agent.ID
+					}
+					if run.Agent.DisplayName == "" || (run.Agent.DisplayName == i18n.T("role.agent") && prev.Agent.DisplayName != "") {
+						run.Agent.DisplayName = prev.Agent.DisplayName
+					}
+					if !prev.CreatedAt.IsZero() && (run.CreatedAt.IsZero() || run.CreatedAt.Equal(ev.OccurredAt)) {
+						run.CreatedAt = prev.CreatedAt
+					}
+					s.activeRuns[i] = run
 					updated = true
 					break
 				}
 			}
-			if !updated && p.Status == "active" {
-				agentName := i18n.T("role.agent")
-				agentID := ""
-				if ev.Actor != nil {
-					agentName = ev.Actor.DisplayName
-					agentID = ev.Actor.ID
-				}
-				s.activeRuns = append(s.activeRuns, api.RoomRunStatus{
-					RunID:        p.RunID,
-					RoomID:       ev.RoomID,
-					Agent:        api.RoomRunStatusAgentRef{ID: agentID, DisplayName: agentName},
-					Status:       p.Status,
-					EventOrdinal: p.EventOrdinal,
-					Replied:      p.Replied,
-					CreatedAt:    ev.OccurredAt,
-					UpdatedAt:    ev.OccurredAt,
-				})
+			isResumableAborted := run.Status == "aborted" && run.ResumeAvailable != nil && *run.ResumeAvailable
+			if !updated && (run.Status == "active" || isResumableAborted) {
+				s.activeRuns = append(s.activeRuns, run)
 			}
 			s.rebuildWorkingRoomsLocked()
 			s.mu.Unlock()

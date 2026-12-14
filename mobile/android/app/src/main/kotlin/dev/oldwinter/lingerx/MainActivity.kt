@@ -1479,6 +1479,7 @@ private fun RenderRunWatchDestination(
         dirtyScopes = viewModel.dirtyScopes,
         onBack = { viewModel.navigateBack() },
         onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+        onSwitchRun = { newRunId -> viewModel.switchRunWatch(roomId, newRunId) },
     )
 }
 

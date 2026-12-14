@@ -34,7 +34,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
-import { useExperimentalFeature } from "@/features/labs/use-labs";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
   setMeetingCoachEnabled,
   useMeetingCoachEnabled,
@@ -397,7 +397,8 @@ function VoiceCompanionPageContent({
 }: VoiceCompanionPageContentProps) {
   const { language, t } = useTranslation();
   const inRouter = useInRouterContext();
-  const worldRadioEnabled = useExperimentalFeature("voice-companion-bot-fm");
+  const labs = useExperimentalFeaturesControl();
+  const worldRadioEnabled = labs.isRawEnabled("voice-companion-bot-fm");
   const effectiveTab: PrimaryWorkspaceTab =
     activeTab === "world-radio" && !worldRadioEnabled ? "briefing" : activeTab;
   const runtime = useOptionalTeamHubRuntime();

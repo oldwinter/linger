@@ -49,14 +49,18 @@ func (t *RunPresentationTracker) HandleRoomEvent(ctx context.Context, ev api.Roo
 	if ev.EventType != "agent_run.status_changed" {
 		return nil
 	}
-	var payload RunStatusEventPayload
-	if err := json.Unmarshal(ev.Payload, &payload); err != nil || payload.RunID == "" {
+	run, ok := api.ParseRunStatusEvent(ev)
+	if !ok {
 		return nil
 	}
-	if payload.EventOrdinal > 0 && payload.EventOrdinal <= t.LastOrdinal(payload.RunID) {
+	if run.EventOrdinal > 0 && run.EventOrdinal <= t.LastOrdinal(run.RunID) {
 		return nil
 	}
-	return t.SyncRun(ctx, ev.RoomID, payload.RunID)
+	roomID := run.RoomID
+	if roomID == "" {
+		roomID = ev.RoomID
+	}
+	return t.SyncRun(ctx, roomID, run.RunID)
 }
 
 // SyncRun pulls any presentation events committed after the last seen ordinal for runID.

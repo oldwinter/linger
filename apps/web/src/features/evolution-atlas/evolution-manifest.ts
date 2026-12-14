@@ -967,10 +967,15 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     commits: ["0391270b", "5a94ebb7"],
     parentIds: ["raycast-quick-panel-graphite"],
     platforms: ["web", "desktop"],
-    tier: "core",
+    tier: "labs",
+    labFeatureId: "voice-companion-bot-fm",
     recentDelta: true,
     activityModule: "rooms",
-    action: { kind: "route", pathSuffix: "/radio" },
+    action: {
+      kind: "lab-route",
+      featureId: "voice-companion-bot-fm",
+      pathSuffix: "/radio",
+    },
   },
 
   {

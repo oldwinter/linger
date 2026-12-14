@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,7 +12,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import java.time.Duration
@@ -39,6 +42,65 @@ data class RunRecoverySummary(
     val showAttemptFraction: Boolean get() = badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED && attemptNumber > 1
     val canManualResume: Boolean get() = resumePrompt != RunResumePromptKind.NONE
     val isCapExhausted: Boolean get() = resumePrompt == RunResumePromptKind.CAP_EXHAUSTED
+    val showRecoveryCallout: Boolean get() = badgeKind != RunRecoveryBadgeKind.NONE || canManualResume
+    val shouldShowFailureCode: Boolean get() = !canManualResume || causeKind == RunRecoveryCauseKind.NONE
+}
+
+enum class RunResumeOutcomeKind {
+    RESUMED,
+    ALREADY_RESUMED,
+    ALREADY_ACTIVE,
+    NOT_RESUMABLE,
+    FAILED,
+}
+
+data class RunResumeOutcome(
+    val kind: RunResumeOutcomeKind,
+    val resumedRunId: String? = null,
+    val errorMessage: String? = null,
+) {
+    val isError: Boolean get() = kind == RunResumeOutcomeKind.NOT_RESUMABLE || kind == RunResumeOutcomeKind.FAILED
+    val shouldSwitchRun: Boolean
+        get() = !resumedRunId.isNullOrBlank() && (
+            kind == RunResumeOutcomeKind.RESUMED ||
+                kind == RunResumeOutcomeKind.ALREADY_RESUMED ||
+                kind == RunResumeOutcomeKind.ALREADY_ACTIVE
+            )
+}
+
+/** Classifies a `runs.resume` corebridge response across all 4 HTTP 200 states plus transport failure. */
+fun parseManualResumeOutcome(resp: ActionResponseDto): RunResumeOutcome {
+    if (!resp.ok) {
+        return RunResumeOutcome(
+            kind = RunResumeOutcomeKind.FAILED,
+            errorMessage = resp.message?.takeIf { it.isNotBlank() },
+        )
+    }
+    val dataObj = resp.data as? JsonObject
+    val status = (dataObj?.get("status") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+    val resumedRunId = (dataObj?.get("resumed_run_id") as? JsonPrimitive)?.contentOrNull?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    return when (status) {
+        "resumed", "" -> RunResumeOutcome(
+            kind = RunResumeOutcomeKind.RESUMED,
+            resumedRunId = resumedRunId,
+        )
+        "already_resumed" -> RunResumeOutcome(
+            kind = RunResumeOutcomeKind.ALREADY_RESUMED,
+            resumedRunId = resumedRunId,
+        )
+        "already_active" -> RunResumeOutcome(
+            kind = RunResumeOutcomeKind.ALREADY_ACTIVE,
+            resumedRunId = resumedRunId,
+        )
+        "not_resumable" -> RunResumeOutcome(
+            kind = RunResumeOutcomeKind.NOT_RESUMABLE,
+        )
+        else -> RunResumeOutcome(
+            kind = RunResumeOutcomeKind.NOT_RESUMABLE,
+            errorMessage = resp.message?.takeIf { it.isNotBlank() },
+        )
+    }
 }
 
 data class RunActivity(
@@ -556,8 +618,15 @@ class RunWatchController(
         if (!gateway.isActive || _state.value.resuming) return
         _state.update { it.copy(resuming = true) }
         scope.launch(Dispatchers.IO) {
-            val resp = dispatchManualResumeRun(gateway, roomId, runId, resumeRequestId)
-            _state.update { it.copy(resuming = false) }
+            val resp = try {
+                dispatchManualResumeRun(gateway, roomId, runId, resumeRequestId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                ActionResponseDto(ok = false, message = t.message)
+            } finally {
+                _state.update { it.copy(resuming = false) }
+            }
             withContext(Dispatchers.Main) { onResult(resp) }
         }
     }

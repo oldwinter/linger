@@ -1,10 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
+import {
+  getBotFmState,
+  notifyWorldRadioPlaybackActive,
+  resetBotFmForTest,
+} from "@/features/bot-fm/store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -36,6 +49,7 @@ afterEach(() => {
     "voice-companion-bot-fm",
     false,
   );
+  resetBotFmForTest();
   vi.restoreAllMocks();
 });
 
@@ -159,5 +173,91 @@ describe("Briefing World Radio responsive layout (#1156)", () => {
     expect(
       screen.getByRole("tab", { name: zhCN.voiceCompanion.tabWorldRadio }),
     ).toBeVisible();
+  });
+
+  it("keeps World Radio tab and BotFmMiniBar usable in Simple Mode when voice-companion-bot-fm Lab is enabled (#1200)", async () => {
+    setExperimentalFeatureEnabled(
+      "acc_radio_layout",
+      "voice-companion-bot-fm",
+      true,
+    );
+    notifyWorldRadioPlaybackActive(true);
+
+    const okClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            error: { code: "NOT_FOUND", message: "No briefing yet" },
+          }),
+          { status: 404, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    });
+    const runtime = createTestTeamHubRuntime();
+    const simpleModeValue = {
+      ComposerTools: () => null,
+      Invitation: () => null,
+      busy: false,
+      choose: vi.fn(),
+      completed: vi.fn(),
+      createRoom: vi.fn(),
+      direct: true,
+      explore: vi.fn(),
+      inChat: true,
+      invitation: undefined,
+      invite: vi.fn(),
+      markExplored: vi.fn(),
+      openActions: vi.fn(),
+      openSearch: vi.fn(),
+      openSettings: vi.fn(),
+      pending: 0,
+      preview: false,
+      reason: undefined,
+      request: undefined,
+      returnToChat: vi.fn(),
+      rooms: [],
+      setRequest: vi.fn(),
+      showExplore: false,
+      simple: true,
+    };
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={simpleModeValue}>
+            <ExperimentalFeaturesProvider accountId="acc_radio_layout">
+              <MemoryRouter
+                initialEntries={["/t/tenant-a/briefing?tab=world-radio"]}
+              >
+                <Routes>
+                  <Route
+                    element={
+                      <>
+                        <BriefingRoutePage
+                          client={okClient}
+                          scope="briefing-simple-mode"
+                        />
+                        <BotFmMiniBar tenantId="tenant-a" />
+                      </>
+                    }
+                    path="/t/:tenantId/briefing"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("tab", { name: "World Radio" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => {
+      expect(screen.getByTestId("world-radio-stage")).toBeVisible();
+      expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+    });
+    expect(getBotFmState().worldRadioActive).toBe(true);
   });
 });

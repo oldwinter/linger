@@ -214,6 +214,24 @@ func TestBuildersRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected approval round-trip: %+v", gotApp)
 	}
 
+	// Plural "approvals" alias parity (#1323).
+	for _, raw := range []string{
+		"lingerx://approvals",
+		"linger://approvals",
+		"lingerx://approvals/dec_77?room_id=room_1&host_id=host_1&event_id=evt_2",
+	} {
+		parsed, pErr := deeplink.Parse(raw)
+		if pErr != nil {
+			t.Fatalf("Parse(%q) failed: %v", raw, pErr)
+		}
+		if parsed.Kind != deeplink.KindApproval {
+			t.Fatalf("Parse(%q).Kind = %q, want %q", raw, parsed.Kind, deeplink.KindApproval)
+		}
+	}
+	if !deeplink.IsValidID("room_123-abc") || deeplink.IsValidID("../escape") || deeplink.IsValidID("room/bad") || deeplink.IsValidID("") {
+		t.Fatal("IsValidID failed boundary check")
+	}
+
 	roomURI := deeplink.BuildRoomURI("room_ops", "host_1", "evt_3")
 	gotRoom, err := deeplink.Parse(roomURI)
 	if err != nil {

@@ -60,7 +60,13 @@
     <string name="runwatch_recovery_resume_anyway">Resume anyway</string>
     <string name="runwatch_recovery_resuming">Resuming\u2026</string>
     <string name="runwatch_recovery_resumed_toast">Interrupted run resumed.</string>
+    <string name="runwatch_recovery_already_resumed_toast">Interrupted run was already resumed.</string>
+    <string name="runwatch_recovery_already_active_toast">An active run is already in progress in this room.</string>
+    <string name="runwatch_recovery_not_resumable_toast">This interrupted run can no longer be resumed.</string>
     <string name="runwatch_recovery_resume_failed_toast">Resume failed. Try again.</string>
+    <string name="runwatch_recovery_badge_interrupted">Interrupted by restart</string>
+    <string name="runwatch_recovery_badge_paused_on_quit">Paused on quit</string>
+    <string name="runwatch_recovery_badge_cap_exhausted">Auto-resume paused</string>
 
     <!-- Live tab: runs, background tasks, snooze -->
     <string name="runwatch_live_tab_runs">Runs</string>

@@ -126,6 +126,12 @@ var (
 	sourceRE    = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 )
 
+// IsValidID reports whether s matches the strict deep-link identifier grammar
+// (1-128 ASCII alphanumerics, underscores, or hyphens starting with alphanumeric).
+func IsValidID(s string) bool {
+	return isValidID(s)
+}
+
 // IsSupportedScheme reports whether raw starts with lingerx:// or linger://.
 func IsSupportedScheme(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
@@ -199,7 +205,7 @@ func Parse(raw string) (Link, error) {
 			RawURI: trimmed,
 		}, nil
 
-	case string(KindApproval):
+	case string(KindApproval), "approvals":
 		if len(segments) > 1 {
 			return Link{}, newParseError(ReasonMalformed, "too many approval path segments")
 		}

@@ -1205,9 +1205,14 @@ export async function translateWorldRadioRecent15s(
       return result;
     }
     const captured = audioEngine?.captureRecentWavBase64(15) ?? null;
+    const rawDurationSeconds = captured?.durationSec ?? 15;
+    const roundedSeconds =
+      Number.isFinite(rawDurationSeconds) && rawDurationSeconds > 0
+        ? Math.max(1, Math.round(rawDurationSeconds))
+        : 15;
     const response = await translateWorldRadioRecent(bridge, {
       ...(activeSessionId ? { session_id: activeSessionId } : {}),
-      seconds: captured?.durationSec ?? 15,
+      seconds: roundedSeconds,
       target_language: lang,
       ...(captured?.wavBase64 ? { audio_wav_base64: captured.wavBase64 } : {}),
     });
