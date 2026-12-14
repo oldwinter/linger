@@ -452,7 +452,7 @@ func formatOnceWaitEventContext(event OnceWaitEvent, receivedAt time.Time) strin
 }
 
 func formatFireDetail(detail string) string {
-	trimmed := strings.TrimSpace(detail)
+	trimmed := strings.TrimSpace(redactRunTextSecrets(detail))
 	if utf8.RuneCountInString(trimmed) <= 500 {
 		return trimmed
 	}

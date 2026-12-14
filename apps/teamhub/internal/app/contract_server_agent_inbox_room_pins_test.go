@@ -1028,3 +1028,88 @@ func TestAgentRoomPinsCrossRoomIDORAndInboxSecretRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentNeedsYouInboxAllFieldsAndHostPathBypasses1236(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	originRoomName := "Deploy /Users/alice/My Projects/origin-room"
+	termRoomName := `Ops C:\users\alice\.ssh\id_rsa`
+	dueText := "Before ~/projects/prod/keys.env rotation"
+	inboxSvc := &fakeAgentInboxService{
+		getFn: func(_ context.Context, _, _ string, _ bool, _ int32) (needsyouinbox.Inbox, error) {
+			return needsyouinbox.Inbox{
+				GeneratedAt: now,
+				Decisions: []needsyouinbox.DecisionItem{{
+					DecisionID: "dec_1236",
+					MessageID:  "msg_1236",
+					RoomID:     "room_1",
+					RoomName:   `Room \\fileserver\finance\payroll.xlsx`,
+					RoomKind:   "group",
+					CardJSON:   json.RawMessage(`{"kind":"decision","title":"Approve ghp_1234567890abcdef1234","status":"pending"}`),
+					CreatedAt:  now,
+				}},
+				WaitingWorkItems: []needsyouinbox.WorkItemEntry{{
+					WorkItem:       workitem.Item{ID: "wi_1236", Number: 1, Kind: "task", Title: "Check /users/alice/code", State: "waiting", Priority: "high", CreatedAt: now, UpdatedAt: now},
+					OriginRoomName: &originRoomName,
+				}},
+				HerdrTerminals: []needsyouinbox.HerdrTerminalItem{{
+					ID:           "comp_1/term_1236",
+					ComputerID:   "comp_1",
+					ComputerName: "Mac /Users/alice/private-host",
+					Address:      "term_1236",
+					Name:         "/Users/alice/private-name",
+					Cwd:          "/users/alice/code",
+					Title:        "Opening /Users/alice/My Projects/secret-app",
+					RoomName:     &termRoomName,
+					BlockReason:  `Allow C:\users\alice\.ssh\id_rsa`,
+					Tail:         `Authorization: Bearer sk-live-SUPERSECRET9999 and ~/projects/prod/keys.env and \\fileserver\finance\payroll.xlsx and th_agent_abcdef1234567890`,
+					UpdatedAt:    now,
+				}},
+				DueTrackingItems: []needsyouinbox.TrackingItemEntry{{
+					ID:        "ti_1236",
+					Kind:      "commitment",
+					Content:   "Rotate AKIAIOSFODNN7EXAMPLE",
+					DueText:   &dueText,
+					SourceRef: "/Users/alice/My Projects/secret-notes.md",
+					CreatedAt: now,
+					UpdatedAt: now,
+				}},
+			}, nil
+		},
+	}
+
+	metaAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	app, _ := newInboxRoomPinsTestApp(metaAuth, inboxSvc, nil, nil)
+	rec := invokeAgentJSON(app.getAgentNeedsYouInbox, http.MethodGet, "/api/agent/v1/inbox/needs-you", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/inbox/needs-you status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, forbidden := range []string{
+		"sk-live-SUPERSECRET9999",
+		"ghp_1234567890abcdef1234",
+		"th_agent_abcdef1234567890",
+		"AKIAIOSFODNN7EXAMPLE",
+		"/users/alice/code",
+		"/Users/alice/private-name",
+		"/Users/alice/private-host",
+		"My Projects",
+		"secret-app",
+		"origin-room",
+		"secret-notes.md",
+		`C:\\users\\alice`,
+		"id_rsa",
+		"~/projects/prod/keys.env",
+		"keys.env",
+		"fileserver",
+		"payroll.xlsx",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/inbox/needs-you leaked %q in body=%s", forbidden, body)
+		}
+	}
+	if !strings.Contains(body, "[REDACTED]") || !strings.Contains(body, "[redacted-path]") {
+		t.Fatalf("expected redaction placeholders in inbox response: %s", body)
+	}
+}

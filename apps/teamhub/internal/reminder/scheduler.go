@@ -504,7 +504,7 @@ func recordManualFireOutcomeTx(ctx context.Context, queries *store.Queries, remi
 		ID:             reminderID,
 		LastFireStatus: "fired",
 		LastFireAt:     requiredTimestamptz(firedAt),
-		LastFireDetail: detail,
+		LastFireDetail: formatFireDetail(detail),
 	}
 	return queries.RecordRoomReminderFireOutcome(ctx, params)
 }

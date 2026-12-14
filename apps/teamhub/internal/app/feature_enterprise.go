@@ -312,6 +312,12 @@ func isAuditorPermittedPath(path, method string) bool {
 }
 
 func isTenantAdminMutationPath(path string) bool {
+	if strings.HasPrefix(path, "/v0/web-search/") ||
+		path == "/v0/external-apps/provider-key" ||
+		strings.HasPrefix(path, "/v0/external-apps/provider-key/") ||
+		strings.HasPrefix(path, "/v0/voice-provider-keys/") {
+		return true
+	}
 	trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
 	if !ok {
 		trimmed, ok = strings.CutPrefix(path, "/v1/tenants/")

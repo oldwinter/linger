@@ -96,17 +96,7 @@ func (s *Service) CreateAgentServer(ctx context.Context, accountID, tenantID, ag
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
 
-	auth, err := queries.AuthorizeAgentMCPServerWrite(ctx, store.AuthorizeAgentMCPServerWriteParams{
-		AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, readErr := queries.AuthorizeAgentMCPServerRead(ctx, store.AuthorizeAgentMCPServerReadParams{
-			AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-		}); readErr == nil {
-			return httpapi.AgentMcpServer{}, ErrForbidden
-		}
-		return httpapi.AgentMcpServer{}, ErrNotFound
-	}
+	auth, err := authorizeAgentMCPServerWrite(ctx, queries, accountID, tenantID, agentActorID)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
 	}
@@ -142,6 +132,58 @@ func (s *Service) CreateAgentServer(ctx context.Context, accountID, tenantID, ag
 	return projectPublicServer(row), nil
 }
 
+// LookupAgentServerNameForWrite authorizes sponsor write access to agentActorID
+// and returns the persisted human-readable Name of mcpServerID so callers can
+// enforce enterprise MCP allowlist policies before updating partial fields.
+func (s *Service) LookupAgentServerNameForWrite(ctx context.Context, accountID, tenantID, agentActorID, mcpServerID string) (string, error) {
+	if s == nil || s.pool == nil {
+		return "", errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) || !validIdentifier(mcpServerID) {
+		return "", ErrNotFound
+	}
+	queries := store.New(s.pool)
+	auth, err := authorizeAgentMCPServerWrite(ctx, queries, accountID, tenantID, agentActorID)
+	if err != nil {
+		return "", err
+	}
+	current, err := queries.GetAgentMCPServerByID(ctx, store.GetAgentMCPServerByIDParams{
+		McpServerID: mcpServerID, TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
+		return "", ErrNotFound
+	}
+	return current.Name, nil
+}
+
+func authorizeAgentMCPServerWrite(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID, agentActorID string,
+) (store.AuthorizeAgentMCPServerWriteRow, error) {
+	auth, err := queries.AuthorizeAgentMCPServerWrite(ctx, store.AuthorizeAgentMCPServerWriteParams{
+		AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, readErr := queries.AuthorizeAgentMCPServerRead(ctx, store.AuthorizeAgentMCPServerReadParams{
+			AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
+		}); readErr == nil {
+			return store.AuthorizeAgentMCPServerWriteRow{}, ErrForbidden
+		}
+		return store.AuthorizeAgentMCPServerWriteRow{}, ErrNotFound
+	}
+	if err != nil {
+		return store.AuthorizeAgentMCPServerWriteRow{}, err
+	}
+	return auth, nil
+}
+
 // UpdateAgentServer updates an existing Per-Agent external MCP server. If the
 // server is disabled or its credentials/target change, active Local MCP Relay
 // routes are immediately revoked so stale authority cannot linger.
@@ -159,17 +201,7 @@ func (s *Service) UpdateAgentServer(ctx context.Context, accountID, tenantID, ag
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
 
-	auth, err := queries.AuthorizeAgentMCPServerWrite(ctx, store.AuthorizeAgentMCPServerWriteParams{
-		AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, readErr := queries.AuthorizeAgentMCPServerRead(ctx, store.AuthorizeAgentMCPServerReadParams{
-			AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-		}); readErr == nil {
-			return httpapi.AgentMcpServer{}, ErrForbidden
-		}
-		return httpapi.AgentMcpServer{}, ErrNotFound
-	}
+	auth, err := authorizeAgentMCPServerWrite(ctx, queries, accountID, tenantID, agentActorID)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
 	}
@@ -221,17 +253,7 @@ func (s *Service) DeleteAgentServer(ctx context.Context, accountID, tenantID, ag
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
 
-	auth, err := queries.AuthorizeAgentMCPServerWrite(ctx, store.AuthorizeAgentMCPServerWriteParams{
-		AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, readErr := queries.AuthorizeAgentMCPServerRead(ctx, store.AuthorizeAgentMCPServerReadParams{
-			AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
-		}); readErr == nil {
-			return ErrForbidden
-		}
-		return ErrNotFound
-	}
+	auth, err := authorizeAgentMCPServerWrite(ctx, queries, accountID, tenantID, agentActorID)
 	if err != nil {
 		return err
 	}

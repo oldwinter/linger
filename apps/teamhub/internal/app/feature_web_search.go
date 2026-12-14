@@ -41,11 +41,27 @@ func (a *App) listWebSearchBackends(c *gin.Context) {
 	c.JSON(http.StatusOK, list)
 }
 
+func (a *App) enforceEnterpriseWebSearchPolicy(c *gin.Context) bool {
+	if !a.cfg.Enterprise.Mode || a.enterprise == nil {
+		return true
+	}
+	if err := a.enterprise.EnforceExternalCapability(
+		c.Request.Context(),
+		currentPrincipal(c).Session.HumanTenantID,
+		policy.CapabilityWebSearch,
+		enterpriseActorFromContext(c),
+	); err != nil {
+		a.writeEnterpriseError(c, "enforce enterprise web search policy", err)
+		return false
+	}
+	return true
+}
+
 // saveWebSearchKey saves one backend's key. From a search_key card it first
 // replays the request the card was posted for with the new key, so the
 // provider proves the key on the call the Agent wanted and the Agent hears
-// its results. Any signed-in Human may save a key; it is never echoed or
-// logged.
+// its results. In Enterprise mode organization admin RBAC and web search policy
+// apply; keys are never echoed or logged.
 func (a *App) saveWebSearchKey(c *gin.Context) {
 	backend := websearch.Backend(c.Param("backend"))
 	var request httpapi.SaveWebSearchKeyRequest
@@ -53,13 +69,10 @@ func (a *App) saveWebSearchKey(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search key request is invalid")
 		return
 	}
-	ctx := c.Request.Context()
-	if a.cfg.Enterprise.Mode && a.enterprise != nil {
-		if err := a.enterprise.EnforceExternalCapability(ctx, currentPrincipal(c).Session.HumanTenantID, policy.CapabilityWebSearch, enterpriseActorFromContext(c)); err != nil {
-			a.writeEnterpriseError(c, "enforce enterprise web search policy", err)
-			return
-		}
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
+		return
 	}
+	ctx := c.Request.Context()
 	var replayed *typedcard.SearchKeyReplay
 	var view websearch.BackendView
 	var err error
@@ -152,6 +165,9 @@ func (a *App) deleteWebSearchKey(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search backend is invalid")
 		return
 	}
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
+		return
+	}
 	if err := a.webSearch.RemoveKey(c.Request.Context(), backend); err != nil {
 		a.internalError(c, "remove web search key", err)
 		return
@@ -165,11 +181,8 @@ func (a *App) setWebSearchDefault(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search default request is invalid")
 		return
 	}
-	if a.cfg.Enterprise.Mode && a.enterprise != nil {
-		if err := a.enterprise.EnforceExternalCapability(c.Request.Context(), currentPrincipal(c).Session.HumanTenantID, policy.CapabilityWebSearch, enterpriseActorFromContext(c)); err != nil {
-			a.writeEnterpriseError(c, "enforce enterprise web search policy", err)
-			return
-		}
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
+		return
 	}
 	chosen, err := a.webSearch.SetDefault(c.Request.Context(), websearch.Backend(request.Backend))
 	switch {
@@ -183,6 +196,9 @@ func (a *App) setWebSearchDefault(c *gin.Context) {
 }
 
 func (a *App) clearWebSearchDefault(c *gin.Context) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
+		return
+	}
 	chosen, err := a.webSearch.ClearDefault(c.Request.Context())
 	if err != nil {
 		a.internalError(c, "clear web search default", err)

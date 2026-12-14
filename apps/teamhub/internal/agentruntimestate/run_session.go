@@ -680,10 +680,10 @@ func PublicRoutineRunErrorFromTerminal(status string, rawTerminal json.RawMessag
 		return ""
 	}
 	if failure := ExtractPublicRuntimeFailure(rawTerminal); failure != nil {
-		if detail := TruncateRoutineRunText(failure.Detail, MaxRoutineRunTextRunes); detail != "" {
+		if detail := TruncateRoutineRunText(RedactRoutineRunText(failure.Detail), MaxRoutineRunTextRunes); detail != "" {
 			return detail
 		}
-		if code := TruncateRoutineRunText(failure.Code, MaxRoutineRunTextRunes); code != "" {
+		if code := TruncateRoutineRunText(RedactRoutineRunText(failure.Code), MaxRoutineRunTextRunes); code != "" {
 			return code
 		}
 	}
@@ -707,9 +707,9 @@ func completeRoutineRunsForTerminalLocalRunTx(
 		Summary string `json:"summary"`
 	}
 	_ = json.Unmarshal(rawTerminal, &payload)
-	summary := TruncateRoutineRunText(payload.Summary, MaxRoutineRunTextRunes)
+	summary := TruncateRoutineRunText(RedactRoutineRunText(payload.Summary), MaxRoutineRunTextRunes)
 	if summary == "" && status == "canceled" {
-		summary = TruncateRoutineRunText(payload.Reason, MaxRoutineRunTextRunes)
+		summary = TruncateRoutineRunText(RedactRoutineRunText(payload.Reason), MaxRoutineRunTextRunes)
 	}
 	errMsg := PublicRoutineRunErrorFromTerminal(status, rawTerminal)
 	seen := make(map[string]struct{}, len(extraMessageIDs)+2)
@@ -765,7 +765,7 @@ func completeCanceledRoutineRunsForMessagesTx(
 	}
 	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
 		Status:       "canceled",
-		Summary:      TruncateRoutineRunText(summary, MaxRoutineRunTextRunes),
+		Summary:      TruncateRoutineRunText(RedactRoutineRunText(summary), MaxRoutineRunTextRunes),
 		ErrorMessage: "",
 		TenantID:     tenantID,
 		RunSessionID: "",

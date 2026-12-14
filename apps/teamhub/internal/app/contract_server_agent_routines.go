@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -1093,8 +1094,12 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 		model.LastFireAt = &firedAt
 	}
 	if value.LastFireDetail != "" {
-		detail := value.LastFireDetail
-		model.LastFireDetail = &detail
+		if detail := agentruntimestate.TruncateRoutineRunText(
+			agentruntimestate.RedactRoutineRunText(value.LastFireDetail),
+			agentruntimestate.MaxRoutineRunTextRunes,
+		); detail != "" {
+			model.LastFireDetail = &detail
+		}
 	}
 	model.TrackingItemId = value.TrackingItemID
 	model.WatchPr = agentWatchPrStateModel(value.WatchPR)

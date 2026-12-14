@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -49,17 +50,6 @@ var (
 	cliActionDomainPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	cliActionDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	jsonNumberPattern      = regexp.MustCompile(`^(-)?(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$`)
-
-	hostPathPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bfile://[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`(?i)/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`(?i)/Library/Application Support/LingerX(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`(?i)~/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
-		regexp.MustCompile(`(?i)(?:/Users|/home|/private|/var/folders)/[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`~/(?:\.[A-Za-z0-9_.-]+|Library)(?:/[^\s"'` + "`" + `<>|;,)\]}]*)?`),
-		regexp.MustCompile(`(?i)[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>|;,)\]}]+`),
-		regexp.MustCompile(`(?i)[A-Za-z]:/Users/[^\s"'` + "`" + `<>|;,)\]}]+`),
-	}
 )
 
 // CliActionConfirmationDecision binds a cli_action_confirmation decision card
@@ -180,15 +170,12 @@ func SanitizeCliActionOutcome(raw string) string {
 	return sanitizeCliActionRedactedText(raw, maxCliActionOutcomeRunes)
 }
 
-// StripHostPaths redacts local host filesystem paths (macOS, Linux, Windows
-// user/private paths, home dotdirs/Library paths, and file:// URLs) before
+// StripHostPaths redacts local host filesystem paths (case-insensitive macOS,
+// Linux, and Windows user/private paths, space-containing path segments,
+// home-relative ~/... paths, Windows UNC paths, and file:// URLs) before
 // returning text to Agents or confirmation card views.
 func StripHostPaths(value string) string {
-	out := value
-	for _, pattern := range hostPathPatterns {
-		out = pattern.ReplaceAllString(out, "[redacted-path]")
-	}
-	return out
+	return agentruntimestate.StripHostPaths(value)
 }
 
 // SanitizeJSONHostPaths recursively redacts host filesystem paths and file://

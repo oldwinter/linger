@@ -400,8 +400,12 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 		model.LastFireAt = &firedAt
 	}
 	if value.LastFireDetail != "" {
-		detail := value.LastFireDetail
-		model.LastFireDetail = &detail
+		if detail := agentruntimestate.TruncateRoutineRunText(
+			agentruntimestate.RedactRoutineRunText(value.LastFireDetail),
+			agentruntimestate.MaxRoutineRunTextRunes,
+		); detail != "" {
+			model.LastFireDetail = &detail
+		}
 	}
 	if value.NextRunAt != nil {
 		model.NextRunAt = value.NextRunAt
@@ -467,12 +471,18 @@ type sanitizedRoutineRunFields struct {
 func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunFields {
 	var fields sanitizedRoutineRunFields
 	if run.Summary != "" {
-		if clamped := agentruntimestate.TruncateRoutineRunText(run.Summary, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(
+			agentruntimestate.RedactRoutineRunText(run.Summary),
+			agentruntimestate.MaxRoutineRunTextRunes,
+		); clamped != "" {
 			fields.Summary = &clamped
 		}
 	}
 	if run.ErrorMessage != "" {
-		if clamped := agentruntimestate.TruncateRoutineRunText(run.ErrorMessage, agentruntimestate.MaxRoutineRunTextRunes); clamped != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(
+			agentruntimestate.RedactRoutineRunText(run.ErrorMessage),
+			agentruntimestate.MaxRoutineRunTextRunes,
+		); clamped != "" {
 			fields.ErrorMessage = &clamped
 		}
 	}

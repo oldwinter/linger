@@ -205,6 +205,7 @@ type App struct {
 	needsYouInbox                  *needsyouinbox.Service
 	mcpContexts                    mcpContextService
 	mcpServers                     *mcpserver.Service
+	agentMCPServerMutator          agentMCPServerMutationService
 	lookAround                     *lookaround.Service
 	agentAuth                      agentauth.Authorizer
 	agentDirectMessages            agentDirectMessageService

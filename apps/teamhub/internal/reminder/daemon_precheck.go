@@ -450,7 +450,7 @@ func sanitizePrecheckOutput(raw string, truncated bool) string {
 			b.WriteRune(r)
 		}
 	}
-	text := strings.TrimSpace(b.String())
+	text := strings.TrimSpace(redactRunTextSecrets(b.String()))
 	if text == "" {
 		return ""
 	}

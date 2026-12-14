@@ -111,7 +111,7 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 		StartedAt:             requiredTimestamptz(startedAt),
 		FinishedAt:            optionalTimestamptz(in.FinishedAt),
 		Summary:               truncateRunText(redactRunTextSecrets(in.Summary), maxRunSummaryRunes),
-		ErrorMessage:          truncateRunText(in.ErrorMessage, maxRunErrorRunes),
+		ErrorMessage:          SanitizeRunText(in.ErrorMessage, maxRunErrorRunes),
 		TriggerPayloadSummary: SanitizeTriggerPayloadSummary(in.TriggerPayloadSummary),
 		RunSessionID:          optionalNonEmptyText(in.RunSessionID),
 		MessageID:             optionalNonEmptyText(in.MessageID),

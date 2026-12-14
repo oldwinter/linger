@@ -239,12 +239,19 @@ func TestEnterpriseOfflineEd25519LicenseLifecycle(t *testing.T) {
 		t.Fatalf("invite during expired_readonly: status=%d body=%s, want 403 LICENSE_EXPIRED_READONLY", invStatus, string(invBody))
 	}
 
-	// Security Policy Lock MUST remain enforced even in expired_readonly.
-	wsStatus, wsBody := env.doJSON(member.client, http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{
+	// Global web-search key writes must reject normal Enterprise members with 403 FORBIDDEN (#1320),
+	// while Security Policy Lock MUST remain enforced for owners even in expired_readonly.
+	memWSStatus, memWSBody := env.doJSON(member.client, http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{
+		"api_key": "tvly-expired-member",
+	})
+	if memWSStatus != http.StatusForbidden || !strings.Contains(string(memWSBody), `"code":"FORBIDDEN"`) {
+		t.Fatalf("member web-search key during expired_readonly: status=%d body=%s, want 403 FORBIDDEN", memWSStatus, string(memWSBody))
+	}
+	wsStatus, wsBody := env.doJSON(env.ownerClient, http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{
 		"api_key": "tvly-expired-test",
 	})
 	if wsStatus != http.StatusForbidden || !strings.Contains(string(wsBody), "POLICY_LOCKED") {
-		t.Fatalf("web-search key during expired_readonly: status=%d body=%s, want 403 POLICY_LOCKED", wsStatus, string(wsBody))
+		t.Fatalf("owner web-search key during expired_readonly: status=%d body=%s, want 403 POLICY_LOCKED", wsStatus, string(wsBody))
 	}
 
 	// Compliance audit exports (both raw chain and multi-format report) MUST still return 200 OK!
@@ -535,16 +542,17 @@ func TestEnterpriseOrgPolicyLockAndAuditLedger(t *testing.T) {
 	compBase := "/v0/tenants/" + e2eTenantID + "/local-computers/" + compID
 	downgradeAttempts := []struct {
 		name   string
+		client *http.Client
 		method string
 		path   string
 		body   any
 	}{
-		{"disable_privacy_airlock", http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "off"}},
-		{"downgrade_privacy_mode", http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "standard"}},
-		{"drop_required_block_category", http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "strict", "block_categories": []string{"SECRET"}}},
-		{"delete_org_glossary_term", http.MethodPut, compBase + "/privacy-router/glossary", map[string]any{"entries": []any{}}},
-		{"force_cloud_override", http.MethodPost, compBase + "/privacy-router/decisions/dec_e2e_1", map[string]any{"choice": "pseudonymize_and_send"}},
-		{"public_cloud_byok_source", http.MethodPost, compBase + "/model-source", map[string]any{
+		{"disable_privacy_airlock", member.client, http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "off"}},
+		{"downgrade_privacy_mode", member.client, http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "standard"}},
+		{"drop_required_block_category", member.client, http.MethodPatch, compBase + "/privacy-router/policy", map[string]any{"mode": "strict", "block_categories": []string{"SECRET"}}},
+		{"delete_org_glossary_term", member.client, http.MethodPut, compBase + "/privacy-router/glossary", map[string]any{"entries": []any{}}},
+		{"force_cloud_override", member.client, http.MethodPost, compBase + "/privacy-router/decisions/dec_e2e_1", map[string]any{"choice": "pseudonymize_and_send"}},
+		{"public_cloud_byok_source", member.client, http.MethodPost, compBase + "/model-source", map[string]any{
 			"mode": "byok",
 			"byok": map[string]any{
 				"base_url": "https://api.openai.com",
@@ -555,14 +563,34 @@ func TestEnterpriseOrgPolicyLockAndAuditLedger(t *testing.T) {
 				"api_key":  "sk-public-denied",
 			},
 		}},
-		{"enable_web_search_key", http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-denied"}},
-		{"disable_local_airgap_mode", http.MethodPut, "/v0/local/airgap", map[string]any{"enabled": false, "source": "topbar"}},
+		{"enable_web_search_key_owner_policy", env.ownerClient, http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-denied"}},
+		{"delete_web_search_key_owner_policy", env.ownerClient, http.MethodDelete, "/v0/web-search/backends/tavily/key", nil},
+		{"clear_web_search_default_owner_policy", env.ownerClient, http.MethodDelete, "/v0/web-search/default", nil},
+		{"disable_local_airgap_mode", member.client, http.MethodPut, "/v0/local/airgap", map[string]any{"enabled": false, "source": "topbar"}},
 	}
 
 	for _, tc := range downgradeAttempts {
-		st, body := env.doJSON(member.client, tc.method, tc.path, tc.body)
+		st, body := env.doJSON(tc.client, tc.method, tc.path, tc.body)
 		if st != http.StatusForbidden || !strings.Contains(string(body), "POLICY_LOCKED") {
 			t.Fatalf("[%s] %s %s: status=%d body=%s, want 403 POLICY_LOCKED", tc.name, tc.method, tc.path, st, string(body))
+		}
+	}
+
+	// Enterprise normal member must be rejected by RBAC (403 FORBIDDEN) on all 4 global config/secret write groups (#1320).
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{"member_delete_web_search_key", http.MethodDelete, "/v0/web-search/backends/tavily/key", nil},
+		{"member_delete_web_search_default", http.MethodDelete, "/v0/web-search/default", nil},
+		{"member_put_external_apps_key", http.MethodPut, "/v0/external-apps/provider-key", map[string]any{"api_key": "cmp-denied"}},
+		{"member_put_voice_provider_key", http.MethodPut, "/v0/voice-provider-keys/openai", map[string]any{"api_key": "sk-denied"}},
+	} {
+		st, body := env.doJSON(member.client, tc.method, tc.path, tc.body)
+		if st != http.StatusForbidden || !strings.Contains(string(body), `"code":"FORBIDDEN"`) {
+			t.Fatalf("[%s] %s %s: status=%d body=%s, want 403 FORBIDDEN", tc.name, tc.method, tc.path, st, string(body))
 		}
 	}
 
@@ -587,6 +615,45 @@ func TestEnterpriseOrgPolicyLockAndAuditLedger(t *testing.T) {
 	res, err := license.VerifyAuditExportJSON(expBody, license.AuditVerifyOptions{})
 	if err != nil || !res.Valid || res.Status != license.AuditVerifyStatusValid {
 		t.Fatalf("PostgreSQL audit hash chain failed verification: res=%+v err=%v", res, err)
+	}
+
+	// Verify allowlist_only partial PATCH without name resolves persisted server Name from DB (#1321).
+	var ownerAnotherMeID string
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT actor_id
+		FROM agent_registrations
+		WHERE tenant_id = $1 AND agent_type = 'anotherme' AND status = 'active'
+		LIMIT 1`, e2eTenantID).Scan(&ownerAnotherMeID); err != nil {
+		t.Fatalf("find owner anotherme agent for MCP test: %v", err)
+	}
+	mcpBase := "/v0/tenants/" + e2eTenantID + "/agents/" + ownerAnotherMeID + "/mcp-servers"
+	createMCPStatus, createMCPBody := env.doJSON(env.ownerClient, http.MethodPost, mcpBase, map[string]any{
+		"name":      "internal-git",
+		"transport": "streamable_http",
+		"url":       "https://mcp.example.com/v1",
+	})
+	if createMCPStatus != http.StatusCreated {
+		t.Fatalf("create allowlisted MCP server: status=%d body=%s", createMCPStatus, string(createMCPBody))
+	}
+	var createdMCP httpapi.AgentMcpServer
+	if err := json.Unmarshal(createMCPBody, &createdMCP); err != nil || createdMCP.McpServerId == "" {
+		t.Fatalf("decode created MCP server: err=%v body=%s", err, string(createMCPBody))
+	}
+	patchMCPStatus, patchMCPBody := env.doJSON(env.ownerClient, http.MethodPatch, mcpBase+"/"+createdMCP.McpServerId, map[string]any{
+		"enabled": false,
+	})
+	if patchMCPStatus != http.StatusOK {
+		t.Fatalf("partial PATCH disable allowlisted MCP server: status=%d body=%s, want 200", patchMCPStatus, string(patchMCPBody))
+	}
+	var patchedMCP httpapi.AgentMcpServer
+	if err := json.Unmarshal(patchMCPBody, &patchedMCP); err != nil || patchedMCP.Enabled {
+		t.Fatalf("expected enabled=false after partial PATCH: %+v err=%v", patchedMCP, err)
+	}
+	renameStatus, renameBody := env.doJSON(env.ownerClient, http.MethodPatch, mcpBase+"/"+createdMCP.McpServerId, map[string]any{
+		"name": "unapproved-external-mcp",
+	})
+	if renameStatus != http.StatusForbidden || !strings.Contains(string(renameBody), "mcp_server_not_allowlisted") {
+		t.Fatalf("rename to unallowlisted MCP server: status=%d body=%s, want 403 mcp_server_not_allowlisted", renameStatus, string(renameBody))
 	}
 }
 

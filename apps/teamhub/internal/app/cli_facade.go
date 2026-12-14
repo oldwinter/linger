@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -244,21 +243,7 @@ func (a *App) authorizeUserArtifactOwnerAction(
 	return auth, ownerActorID, ownerAccountID, true
 }
 
-var agentSensitiveSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?-----end [a-z0-9 -]*private key(?: block)?-----`),
-	regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`),
-	regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`),
-	regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`),
-	regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`),
-	regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`),
-	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`),
-	regexp.MustCompile(`(?i)\bakia[a-z0-9_-]{8,}`),
-	regexp.MustCompile(`\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`),
-	regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`),
-	regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`),
-	regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`),
-	regexp.MustCompile(`\bth_(?:agent|run)_[A-Za-z0-9._-]{16,}\b`),
-}
+var agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
 
 // SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, local host
 // filesystem paths, and embedded credentials/secrets from Agent-visible text.
@@ -266,11 +251,11 @@ func SanitizeAgentSensitiveText(value string) string {
 	if value == "" {
 		return ""
 	}
-	cleaned := strings.ToValidUTF8(value, "")
-	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	cleaned := strings.ReplaceAll(strings.ToValidUTF8(value, ""), "\x00", "")
 	cleaned = StripHostPaths(cleaned)
+	cleaned = agentruntimestate.RedactRoutineRunText(cleaned)
 	for _, pat := range agentSensitiveSecretPatterns {
-		cleaned = pat.ReplaceAllString(cleaned, webhook.RedactedPreviewValue)
+		cleaned = pat.ReplaceAllString(cleaned, "[REDACTED]")
 	}
 	if webhook.RedactAgentText(cleaned) == webhook.RedactedPreviewValue {
 		return webhook.RedactedPreviewValue

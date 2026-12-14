@@ -342,7 +342,7 @@ func sanitizePrecheckDetail(raw []byte, truncated bool) string {
 			lastSpace = false
 		}
 	}
-	cleaned := strings.TrimSpace(b.String())
+	cleaned := strings.TrimSpace(redactRunTextSecrets(b.String()))
 	if truncated {
 		if cleaned == "" {
 			return strings.TrimSpace(precheckTruncatedTag)

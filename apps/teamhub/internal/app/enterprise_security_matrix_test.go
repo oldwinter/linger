@@ -588,8 +588,42 @@ func TestEnterpriseOrgPolicyLockHTTPEnforcementAndDaemonReconcile(t *testing.T) 
 			"api_key":  "sk-public-test",
 		},
 	})
-	// 9. Member cannot save web search key when web search is locked off.
-	assertPolicyLocked("blocked_web_search", http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-test-key"})
+	// 9. Member is blocked by org RBAC on deployment-global web search / provider secret routes,
+	//    and even Owner is blocked by POLICY_LOCKED when web search is locked off.
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{name: "member_put_web_search_key", method: http.MethodPut, path: "/v0/web-search/backends/tavily/key", body: map[string]any{"api_key": "tvly-test-key"}},
+		{name: "member_delete_web_search_key", method: http.MethodDelete, path: "/v0/web-search/backends/tavily/key"},
+		{name: "member_put_web_search_default", method: http.MethodPut, path: "/v0/web-search/default", body: map[string]any{"backend": "tavily"}},
+		{name: "member_delete_web_search_default", method: http.MethodDelete, path: "/v0/web-search/default"},
+		{name: "member_put_external_apps_provider_key", method: http.MethodPut, path: "/v0/external-apps/provider-key", body: map[string]any{"api_key": "cmp-test-key"}},
+		{name: "member_put_voice_provider_key", method: http.MethodPut, path: "/v0/voice-provider-keys/openai", body: map[string]any{"api_key": "sk-voice-test"}},
+	} {
+		rec := h.do("member", tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"code":"FORBIDDEN"`) {
+			t.Fatalf("[%s] %s %s: status=%d body=%s, want 403 FORBIDDEN", tc.name, tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{name: "owner_put_web_search_key", method: http.MethodPut, path: "/v0/web-search/backends/tavily/key", body: map[string]any{"api_key": "tvly-test-key"}},
+		{name: "owner_delete_web_search_key", method: http.MethodDelete, path: "/v0/web-search/backends/tavily/key"},
+		{name: "owner_put_web_search_default", method: http.MethodPut, path: "/v0/web-search/default", body: map[string]any{"backend": "tavily"}},
+		{name: "owner_delete_web_search_default", method: http.MethodDelete, path: "/v0/web-search/default"},
+	} {
+		rec := h.do("owner", tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "POLICY_LOCKED") {
+			t.Fatalf("[%s] %s %s: status=%d body=%s, want 403 POLICY_LOCKED", tc.name, tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
 	// 10. Member cannot create external connection when external apps are locked off.
 	assertPolicyLocked("blocked_external_app", http.MethodPost, "/v0/external-connections", map[string]any{"provider": "github"})
 
@@ -730,10 +764,14 @@ func TestEnterpriseExpiredReadOnlyGracefulDegradation(t *testing.T) {
 		t.Fatalf("expected ZERO_EXFILTRATION_VERIFIED in expired_readonly, got %s", compReport.Summary.Verdict)
 	}
 
-	// 4. Org Policy Lock STILL stays actively enforced in expired_readonly!
-	webSearchRec := h.do("member", http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-secret"})
+	// 4. Org RBAC and Org Policy Lock BOTH stay actively enforced in expired_readonly!
+	memberWebSearchRec := h.do("member", http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-secret"})
+	if memberWebSearchRec.Code != http.StatusForbidden || !strings.Contains(memberWebSearchRec.Body.String(), `"code":"FORBIDDEN"`) {
+		t.Fatalf("expected member RBAC FORBIDDEN in expired_readonly, got status=%d body=%s", memberWebSearchRec.Code, memberWebSearchRec.Body.String())
+	}
+	webSearchRec := h.do("owner", http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "tvly-secret"})
 	if webSearchRec.Code != http.StatusForbidden || !strings.Contains(webSearchRec.Body.String(), "POLICY_LOCKED") {
-		t.Fatalf("expected POLICY_LOCKED still enforced in expired_readonly, got status=%d body=%s", webSearchRec.Code, webSearchRec.Body.String())
+		t.Fatalf("expected POLICY_LOCKED still enforced in expired_readonly for owner, got status=%d body=%s", webSearchRec.Code, webSearchRec.Body.String())
 	}
 
 	// 5. Owner can always renew offline license to restore active state.
