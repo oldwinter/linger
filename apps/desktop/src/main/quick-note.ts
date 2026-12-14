@@ -154,11 +154,21 @@ type AuthLookupResult =
     };
 
 interface ActivePollTarget {
+  readonly scopeKey: string;
   readonly sideChatId: string;
   readonly anotherMeRoomId: string;
   title: string;
   reasoningEffortOverride?: string;
 }
+
+interface ScopedAnotherMeCache {
+  readonly scopeKey: string;
+  readonly roomId: string | undefined;
+  readonly name: string;
+}
+
+const anotherMeScopeKey = (serverUrl: string, tenantId: string): string =>
+  `${serverUrl}|${tenantId}`;
 
 // The unified Quick Panel window (Ask Another Me, Dispatch Task, Quick Note).
 // It runs in an isolated app://quick-note session and bridges TeamHub calls
@@ -180,8 +190,8 @@ export class QuickNoteModule implements Module {
   #autoClosePending = false;
   #autoClosePaused = false;
   #submitQueue: Promise<unknown> = Promise.resolve();
-  #cachedAnotherMeRoomId: string | undefined;
-  #cachedAnotherMeName = DEFAULT_ANOTHER_ME_NAME;
+  #anotherMeCache: ScopedAnotherMeCache | undefined;
+  #cacheEpoch = 0;
   #pollTimer: NodeJS.Timeout | undefined;
   #pollInFlight = false;
   #pollTarget: ActivePollTarget | undefined;
@@ -197,47 +207,84 @@ export class QuickNoteModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#invalidateAnotherMeCache();
     this.#moduleSuspended = Boolean(
       ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
     );
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
-    const fromCapture = (event: IpcMainEvent | IpcMainInvokeEvent): boolean =>
-      event.sender === this.#window?.webContents &&
-      !!event.senderFrame?.url.startsWith(QUICK_NOTE_URL);
+    const fromCapture = (event: IpcMainEvent | IpcMainInvokeEvent): boolean => {
+      const win = this.#liveWindow();
+      return Boolean(
+        win &&
+        event.sender === win.webContents &&
+        event.senderFrame?.url.startsWith(QUICK_NOTE_URL),
+      );
+    };
 
-    const cancel = (event: IpcMainEvent): void => {
-      if (!fromCapture(event)) return;
-      this.#close();
+    const handle = <Args extends unknown[], Result>(
+      channel: string,
+      fn: (...args: Args) => Result,
+    ): void => {
+      ipcMain.handle(
+        channel,
+        (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+          if (!fromCapture(event)) throw new Error("Not allowed");
+          return fn(...(args as Args));
+        },
+      );
+      this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
     };
-    const cancelAutoClose = (event: IpcMainEvent): void => {
-      if (!fromCapture(event)) return;
-      this.#autoClosePending = false;
-      this.#autoClosePaused = false;
-      this.#clearCloseTimer();
+    const on = <Args extends unknown[]>(
+      channel: string,
+      fn: (...args: Args) => void,
+    ): void => {
+      const listener = (event: IpcMainEvent, ...args: unknown[]): void => {
+        if (!fromCapture(event)) return;
+        fn(...(args as Args));
+      };
+      ipcMain.on(channel, listener);
+      this.#unsubscribe.push(() => ipcMain.removeListener(channel, listener));
     };
-    const setAutoClosePaused = (event: IpcMainEvent, paused: unknown): void => {
-      if (!fromCapture(event) || typeof paused !== "boolean") return;
+
+    handle(QUICK_NOTE_IPC.submit, (text: unknown) => this.#submit(text));
+    handle(QUICK_NOTE_IPC.getContext, () => this.#getContext());
+    handle(QUICK_NOTE_IPC.setAskEffort, (effort: unknown) =>
+      this.#setAskEffort(effort),
+    );
+    handle(QUICK_NOTE_IPC.askStart, (input: unknown) => this.#askStart(input));
+    handle(QUICK_NOTE_IPC.askFollowUp, (input: unknown) =>
+      this.#askFollowUp(input),
+    );
+    handle(QUICK_NOTE_IPC.askOpenRecent, (sideChatId: unknown) =>
+      this.#askOpenRecent(sideChatId),
+    );
+    handle(QUICK_NOTE_IPC.askPromote, (sideChatId: unknown) =>
+      this.#askPromote(sideChatId),
+    );
+    handle(QUICK_NOTE_IPC.dispatch, (prompt: unknown) =>
+      this.#dispatch(prompt),
+    );
+
+    on(QUICK_NOTE_IPC.cancel, () => this.#close());
+    on(QUICK_NOTE_IPC.cancelAutoClose, () => this.#resetAutoClose());
+    on(QUICK_NOTE_IPC.setAutoClosePaused, (paused: unknown) => {
+      if (typeof paused !== "boolean") return;
       this.#autoClosePaused = paused;
       if (paused) {
         this.#clearCloseTimer();
       } else if (this.#autoClosePending) {
         this.#armCloseTimer();
       }
-    };
-    const askStopPolling = (event: IpcMainEvent): void => {
-      if (!fromCapture(event)) return;
-      this.#stopAskPolling();
-    };
-    const openRoom = (event: IpcMainEvent, roomId: unknown): void => {
-      if (!fromCapture(event)) return;
+    });
+    on(QUICK_NOTE_IPC.askStopPolling, () => this.#stopAskPolling());
+    on(QUICK_NOTE_IPC.openRoom, (roomId: unknown) => {
       const parsed = safeIdInput.safeParse(roomId);
       if (!parsed.success) return;
       this.#openRoomInMainWindow(parsed.data);
       this.#close();
-    };
-    const startPointChat = (event: IpcMainEvent): void => {
-      if (!fromCapture(event)) return;
+    });
+    on(QUICK_NOTE_IPC.startPointChat, () => {
       this.#close();
       try {
         const pointChat = this.#ctx?.get<
@@ -247,12 +294,11 @@ export class QuickNoteModule implements Module {
       } catch {
         // PointChat module may be absent in isolated tests.
       }
-    };
-    const resize = (event: IpcMainEvent, height: unknown): void => {
-      if (!fromCapture(event) || typeof height !== "number") return;
-      if (!Number.isFinite(height)) return;
-      const win = this.#window;
-      if (!win || win.isDestroyed()) return;
+    });
+    on(QUICK_NOTE_IPC.resize, (height: unknown) => {
+      if (typeof height !== "number" || !Number.isFinite(height)) return;
+      const win = this.#liveWindow();
+      if (!win) return;
       const inset = quickPanelShadowInset(this.#platform);
       if (
         typeof win.getBounds === "function" &&
@@ -276,149 +322,65 @@ export class QuickNoteModule implements Module {
         QUICK_PANEL_WIDTH + pad,
         clampQuickPanelContentHeight(height) + pad,
       );
-    };
-
-    ipcMain.handle(
-      QUICK_NOTE_IPC.submit,
-      (event: IpcMainInvokeEvent, text: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#submit(text);
-      },
-    );
-    ipcMain.handle(QUICK_NOTE_IPC.getContext, (event: IpcMainInvokeEvent) => {
-      if (!fromCapture(event)) throw new Error("Not allowed");
-      return this.#getContext();
     });
-    ipcMain.handle(
-      QUICK_NOTE_IPC.setAskEffort,
-      (event: IpcMainInvokeEvent, effort: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#setAskEffort(effort);
-      },
-    );
-    ipcMain.handle(
-      QUICK_NOTE_IPC.askStart,
-      (event: IpcMainInvokeEvent, input: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#askStart(input);
-      },
-    );
-    ipcMain.handle(
-      QUICK_NOTE_IPC.askFollowUp,
-      (event: IpcMainInvokeEvent, input: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#askFollowUp(input);
-      },
-    );
-    ipcMain.handle(
-      QUICK_NOTE_IPC.askOpenRecent,
-      (event: IpcMainInvokeEvent, sideChatId: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#askOpenRecent(sideChatId);
-      },
-    );
-    ipcMain.handle(
-      QUICK_NOTE_IPC.askPromote,
-      (event: IpcMainInvokeEvent, sideChatId: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#askPromote(sideChatId);
-      },
-    );
-    ipcMain.handle(
-      QUICK_NOTE_IPC.dispatch,
-      (event: IpcMainInvokeEvent, prompt: unknown) => {
-        if (!fromCapture(event)) throw new Error("Not allowed");
-        return this.#dispatch(prompt);
-      },
-    );
 
-    ipcMain.on(QUICK_NOTE_IPC.cancel, cancel);
-    ipcMain.on(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose);
-    ipcMain.on(QUICK_NOTE_IPC.setAutoClosePaused, setAutoClosePaused);
-    ipcMain.on(QUICK_NOTE_IPC.askStopPolling, askStopPolling);
-    ipcMain.on(QUICK_NOTE_IPC.openRoom, openRoom);
-    ipcMain.on(QUICK_NOTE_IPC.startPointChat, startPointChat);
-    ipcMain.on(QUICK_NOTE_IPC.resize, resize);
-
+    const onServerChange = (): void => {
+      this.#invalidateAnotherMeCache();
+      this.#stopAskPolling();
+    };
     this.#unsubscribe.push(
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.submit),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.getContext),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.setAskEffort),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.askStart),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.askFollowUp),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.askOpenRecent),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.askPromote),
-      () => ipcMain.removeHandler(QUICK_NOTE_IPC.dispatch),
-      () => ipcMain.removeListener(QUICK_NOTE_IPC.cancel, cancel),
-      () =>
-        ipcMain.removeListener(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose),
-      () =>
-        ipcMain.removeListener(
-          QUICK_NOTE_IPC.setAutoClosePaused,
-          setAutoClosePaused,
-        ),
-      () =>
-        ipcMain.removeListener(QUICK_NOTE_IPC.askStopPolling, askStopPolling),
-      () => ipcMain.removeListener(QUICK_NOTE_IPC.openRoom, openRoom),
-      () =>
-        ipcMain.removeListener(QUICK_NOTE_IPC.startPointChat, startPointChat),
-      () => ipcMain.removeListener(QUICK_NOTE_IPC.resize, resize),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {
-        if (
-          this.#window &&
-          !this.#window.isDestroyed() &&
-          !quickPanelUsesTransparency(this.#platform)
-        ) {
-          this.#window.setBackgroundColor(colors.content);
+        const win = this.#liveWindow();
+        if (win && !quickPanelUsesTransparency(this.#platform)) {
+          win.setBackgroundColor(colors.content);
         }
       }),
       ctx.bus.on("language.changed", () => {
-        if (this.#window && !this.#window.isDestroyed()) {
+        const win = this.#liveWindow();
+        if (win) {
           const currentLanguage = ctx.get<LanguageModule>("Language").current();
-          this.#window.setTitle(this.#titleForMode(this.#mode));
-          this.#window.webContents.send(
+          win.setTitle(this.#titleForMode(this.#mode));
+          this.#sendToWindow(
+            win,
             QUICK_NOTE_IPC.languageChanged,
             resolvePageMessages(quickNoteMessages, currentLanguage),
           );
         }
       }),
+      ctx.bus.on("server.changed", onServerChange),
+      ctx.bus.on("server.moved", onServerChange),
     );
   }
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#invalidateAnotherMeCache();
     this.#stopAskPolling();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#resetAutoClose();
-    this.#window?.destroy();
-    this.#window = undefined;
+    this.#destroyWindow();
   }
 
   setModuleSuspended(suspended: boolean): void {
     if (this.#moduleSuspended === suspended) return;
     this.#moduleSuspended = suspended;
     if (suspended) {
+      this.#invalidateAnotherMeCache();
       this.#stopAskPolling();
       this.#resetAutoClose();
-      this.#window?.destroy();
-      this.#window = undefined;
+      this.#destroyWindow();
     }
   }
 
   isWindowAlive(): boolean {
-    return Boolean(this.#window && !this.#window.isDestroyed());
+    return Boolean(this.#liveWindow());
   }
 
   toggle(mode: QuickPanelMode = "ask"): void {
     if (this.#moduleSuspended) return;
-    if (
-      this.#window &&
-      !this.#window.isDestroyed() &&
-      this.#window.isVisible?.() &&
-      this.#window.isFocused?.() &&
-      this.#mode === mode
-    ) {
+    const win = this.#liveWindow();
+    if (win && win.isVisible?.() && win.isFocused?.() && this.#mode === mode) {
       this.#close();
       return;
     }
@@ -430,18 +392,18 @@ export class QuickNoteModule implements Module {
     this.#mode = mode;
     this.#resetAutoClose();
     this.#ctx.bus.emit("quick-panel.shown", mode);
-    if (this.#window && !this.#window.isDestroyed()) {
+    const existing = this.#liveWindow();
+    if (existing) {
       const wasHidden =
-        typeof this.#window.isVisible === "function" &&
-        !this.#window.isVisible();
+        typeof existing.isVisible === "function" && !existing.isVisible();
       if (wasHidden) {
-        this.#repositionToCursorDisplay(this.#window);
+        this.#repositionToCursorDisplay(existing);
       }
       this.#lastShownAt = this.#now();
-      this.#window.setTitle(this.#titleForMode(mode));
-      this.#window.webContents.send(QUICK_NOTE_IPC.modeChanged, mode);
-      this.#window.show();
-      this.#window.focus();
+      existing.setTitle(this.#titleForMode(mode));
+      this.#sendToWindow(existing, QUICK_NOTE_IPC.modeChanged, mode);
+      existing.show();
+      existing.focus();
       return;
     }
     const baseOptions = quickPanelWindowOptions(
@@ -489,11 +451,13 @@ export class QuickNoteModule implements Module {
     contents.on("will-attach-webview", (event) => event.preventDefault());
     contents.on("did-finish-load", () => {
       if (this.#window === window && !window.isDestroyed()) {
-        window.webContents.send(QUICK_NOTE_IPC.modeChanged, this.#mode);
+        this.#sendToWindow(window, QUICK_NOTE_IPC.modeChanged, this.#mode);
       }
     });
     window.once("ready-to-show", () => {
-      if (this.#stopping || window.isDestroyed()) return;
+      if (this.#stopping || this.#window !== window || window.isDestroyed()) {
+        return;
+      }
       this.#lastShownAt = this.#now();
       window.show();
       window.focus();
@@ -502,7 +466,8 @@ export class QuickNoteModule implements Module {
       this.#handleBlur(window);
     });
     window.on("closed", () => {
-      if (this.#window === window) this.#window = undefined;
+      if (this.#window !== window) return;
+      this.#window = undefined;
       this.#stopAskPolling();
       this.#resetAutoClose();
     });
@@ -534,6 +499,7 @@ export class QuickNoteModule implements Module {
 
   #repositionToCursorDisplay(win: BrowserWindow): void {
     if (
+      win.isDestroyed() ||
       typeof win.getBounds !== "function" ||
       typeof win.setBounds !== "function"
     ) {
@@ -559,11 +525,81 @@ export class QuickNoteModule implements Module {
     if (this.#now() - this.#lastShownAt < BLUR_DISMISS_GRACE_MS) return;
     this.#stopAskPolling();
     this.#resetAutoClose();
+    if (win.isDestroyed()) return;
     if (typeof win.hide === "function") {
       win.hide();
     } else {
       win.close();
     }
+  }
+
+  #liveWindow(): BrowserWindow | undefined {
+    const win = this.#window;
+    if (!win) return undefined;
+    if (win.isDestroyed()) {
+      this.#window = undefined;
+      this.#stopAskPolling();
+      this.#resetAutoClose();
+      return undefined;
+    }
+    return win;
+  }
+
+  #sendToWindow(win: BrowserWindow, channel: string, ...args: unknown[]): void {
+    if (win.isDestroyed()) return;
+    const contents = win.webContents;
+    if (!contents || contents.isDestroyed?.()) return;
+    contents.send(channel, ...args);
+  }
+
+  #closeWindow(): void {
+    const win = this.#liveWindow();
+    if (win) win.close();
+  }
+
+  #destroyWindow(): void {
+    const win = this.#window;
+    this.#window = undefined;
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+
+  #currentScopeKey(): string | undefined {
+    const config = this.#ctx?.config.get();
+    if (!config?.serverUrl || !config.tenantId) return undefined;
+    return anotherMeScopeKey(config.serverUrl, config.tenantId);
+  }
+
+  #isScopeCurrent(scopeKey: string, epoch: number): boolean {
+    return (
+      !this.#stopping &&
+      this.#cacheEpoch === epoch &&
+      this.#currentScopeKey() === scopeKey
+    );
+  }
+
+  #readAnotherMeCache(scopeKey: string): ScopedAnotherMeCache | undefined {
+    return this.#anotherMeCache?.scopeKey === scopeKey
+      ? this.#anotherMeCache
+      : undefined;
+  }
+
+  #writeAnotherMeCache(
+    scopeKey: string,
+    epoch: number,
+    roomId: string | undefined,
+    name?: string,
+  ): void {
+    if (!this.#isScopeCurrent(scopeKey, epoch)) return;
+    const prevName =
+      this.#anotherMeCache?.scopeKey === scopeKey
+        ? this.#anotherMeCache.name
+        : DEFAULT_ANOTHER_ME_NAME;
+    this.#anotherMeCache = { scopeKey, roomId, name: name ?? prevName };
+  }
+
+  #invalidateAnotherMeCache(): void {
+    this.#cacheEpoch += 1;
+    this.#anotherMeCache = undefined;
   }
 
   #titleForMode(mode: QuickPanelMode): string {
@@ -630,6 +666,7 @@ export class QuickNoteModule implements Module {
     const ctx = this.#ctx!;
     const { serverUrl, tenantId } = ctx.config.get();
     if (!serverUrl || !tenantId) {
+      this.#invalidateAnotherMeCache();
       return {
         ok: false,
         reason: "not_connected",
@@ -638,6 +675,7 @@ export class QuickNoteModule implements Module {
     }
     const cookie = await this.#options.sessionCookie(serverUrl);
     if (!cookie) {
+      this.#invalidateAnotherMeCache();
       return {
         ok: false,
         reason: "not_signed_in",
@@ -669,6 +707,7 @@ export class QuickNoteModule implements Module {
 
   async #getContext(): Promise<QuickPanelContext> {
     const askReasoningEffort = this.#configuredAskEffort();
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return {
@@ -683,6 +722,7 @@ export class QuickNoteModule implements Module {
       };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     const encodedTenant = encodeURIComponent(auth.tenantId);
     try {
       const [anotherMeRes, agentsRes, computersRes] = await Promise.all([
@@ -695,6 +735,9 @@ export class QuickNoteModule implements Module {
         agentsRes.status === 401 ||
         computersRes.status === 401
       ) {
+        if (this.#isScopeCurrent(scopeKey, epoch)) {
+          this.#invalidateAnotherMeCache();
+        }
         return {
           connected: true,
           signedIn: false,
@@ -749,11 +792,10 @@ export class QuickNoteModule implements Module {
         }
       }
 
-      this.#cachedAnotherMeRoomId = roomId;
-      this.#cachedAnotherMeName = anotherMeName;
+      this.#writeAnotherMeCache(scopeKey, epoch, roomId, anotherMeName);
 
       let recentQuickAsks: readonly QuickPanelRecentItem[] = [];
-      if (roomId) {
+      if (roomId && this.#isScopeCurrent(scopeKey, epoch)) {
         const recentRes = await this.#request(
           auth,
           `/v0/rooms/${encodeURIComponent(roomId)}/side-chats?ephemeral=only`,
@@ -794,14 +836,15 @@ export class QuickNoteModule implements Module {
       this.#ctx?.log.warn("quick_panel.context_failed", {
         error: String(error),
       });
+      const cached = this.#isScopeCurrent(scopeKey, epoch)
+        ? this.#readAnotherMeCache(scopeKey)
+        : undefined;
       return {
         connected: true,
         signedIn: true,
-        anotherMeAvailable: Boolean(this.#cachedAnotherMeRoomId),
-        anotherMeName: this.#cachedAnotherMeName,
-        ...(this.#cachedAnotherMeRoomId
-          ? { anotherMeRoomId: this.#cachedAnotherMeRoomId }
-          : {}),
+        anotherMeAvailable: Boolean(cached?.roomId),
+        anotherMeName: cached?.name ?? DEFAULT_ANOTHER_ME_NAME,
+        ...(cached?.roomId ? { anotherMeRoomId: cached.roomId } : {}),
         allowedReasoningEfforts: [],
         askReasoningEffort,
         recentQuickAsks: [],
@@ -812,18 +855,27 @@ export class QuickNoteModule implements Module {
 
   async #ensureAnotherMeRoomId(
     auth: AuthSession,
+    epoch: number,
   ): Promise<
     | { readonly ok: true; readonly roomId: string }
     | { readonly ok: false; readonly message: string }
   > {
-    if (this.#cachedAnotherMeRoomId) {
-      return { ok: true, roomId: this.#cachedAnotherMeRoomId };
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
+    if (!this.#isScopeCurrent(scopeKey, epoch)) {
+      return { ok: false, message: this.#t(quickNoteMessages.askFailed) };
+    }
+    const cached = this.#readAnotherMeCache(scopeKey);
+    if (cached?.roomId) {
+      return { ok: true, roomId: cached.roomId };
     }
     const res = await this.#request(
       auth,
       `/v0/tenants/${encodeURIComponent(auth.tenantId)}/another-me`,
     );
     if (res.status === 401) {
+      if (this.#isScopeCurrent(scopeKey, epoch)) {
+        this.#invalidateAnotherMeCache();
+      }
       return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
     }
     if (!res.ok) {
@@ -836,7 +888,10 @@ export class QuickNoteModule implements Module {
         message: this.#t(quickNoteMessages.anotherMeUnavailable),
       };
     }
-    this.#cachedAnotherMeRoomId = anotherMe.room_id;
+    if (!this.#isScopeCurrent(scopeKey, epoch)) {
+      return { ok: false, message: this.#t(quickNoteMessages.askFailed) };
+    }
+    this.#writeAnotherMeCache(scopeKey, epoch, anotherMe.room_id);
     return { ok: true, roomId: anotherMe.room_id };
   }
 
@@ -845,13 +900,15 @@ export class QuickNoteModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(quickNoteMessages.empty) };
     }
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, message: authResult.message };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     try {
-      const roomResult = await this.#ensureAnotherMeRoomId(auth);
+      const roomResult = await this.#ensureAnotherMeRoomId(auth, epoch);
       if (!roomResult.ok) {
         return { ok: false, message: roomResult.message };
       }
@@ -881,6 +938,7 @@ export class QuickNoteModule implements Module {
         effort: created.reasoning_effort_override ?? "default",
       });
       const target: ActivePollTarget = {
+        scopeKey,
         sideChatId: created.id,
         anotherMeRoomId: roomResult.roomId,
         title: created.title,
@@ -889,7 +947,9 @@ export class QuickNoteModule implements Module {
           : {}),
       };
       const snapshot = await this.#fetchAskSnapshot(auth, target, "queued");
-      this.#startAskPolling(target);
+      if (this.#isScopeCurrent(scopeKey, epoch)) {
+        this.#startAskPolling(target);
+      }
       return { ok: true, snapshot };
     } catch (error) {
       this.#ctx?.log.warn("quick_panel.ask_start_failed", {
@@ -904,13 +964,15 @@ export class QuickNoteModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(quickNoteMessages.empty) };
     }
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, message: authResult.message };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     try {
-      const roomResult = await this.#ensureAnotherMeRoomId(auth);
+      const roomResult = await this.#ensureAnotherMeRoomId(auth, epoch);
       if (!roomResult.ok) {
         return { ok: false, message: roomResult.message };
       }
@@ -930,15 +992,22 @@ export class QuickNoteModule implements Module {
         return { ok: false, message: this.#t(quickNoteMessages.askFailed) };
       }
       const target: ActivePollTarget =
-        this.#pollTarget?.sideChatId === parsed.data.sideChatId
+        this.#pollTarget?.scopeKey === scopeKey &&
+        this.#pollTarget.sideChatId === parsed.data.sideChatId
           ? this.#pollTarget
           : {
+              scopeKey,
               sideChatId: parsed.data.sideChatId,
               anotherMeRoomId: roomResult.roomId,
-              title: this.#pollTarget?.title ?? DEFAULT_ANOTHER_ME_NAME,
+              title:
+                this.#pollTarget?.scopeKey === scopeKey
+                  ? this.#pollTarget.title
+                  : DEFAULT_ANOTHER_ME_NAME,
             };
       const snapshot = await this.#fetchAskSnapshot(auth, target, "queued");
-      this.#startAskPolling(target);
+      if (this.#isScopeCurrent(scopeKey, epoch)) {
+        this.#startAskPolling(target);
+      }
       return { ok: true, snapshot };
     } catch (error) {
       this.#ctx?.log.warn("quick_panel.ask_followup_failed", {
@@ -953,23 +1022,30 @@ export class QuickNoteModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(quickNoteMessages.askFailed) };
     }
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, message: authResult.message };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     try {
-      const roomResult = await this.#ensureAnotherMeRoomId(auth);
+      const roomResult = await this.#ensureAnotherMeRoomId(auth, epoch);
       if (!roomResult.ok) {
         return { ok: false, message: roomResult.message };
       }
       const target: ActivePollTarget = {
+        scopeKey,
         sideChatId: parsed.data,
         anotherMeRoomId: roomResult.roomId,
         title: DEFAULT_ANOTHER_ME_NAME,
       };
       const snapshot = await this.#fetchAskSnapshot(auth, target, "idle");
-      if (snapshot.runStatus !== "idle" && snapshot.runStatus !== "failed") {
+      if (
+        this.#isScopeCurrent(scopeKey, epoch) &&
+        snapshot.runStatus !== "idle" &&
+        snapshot.runStatus !== "failed"
+      ) {
         this.#startAskPolling(target);
       } else {
         this.#stopAskPolling();
@@ -988,16 +1064,16 @@ export class QuickNoteModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(quickNoteMessages.promoteFailed) };
     }
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, message: authResult.message };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     try {
-      const roomResult = await this.#ensureAnotherMeRoomId(auth);
-      if (!roomResult.ok) {
-        return { ok: false, message: roomResult.message };
-      }
+      const roomResult = await this.#ensureAnotherMeRoomId(auth, epoch);
+      if (!roomResult.ok) return { ok: false, message: roomResult.message };
       this.#stopAskPolling();
       const body: SideChatUpdateRequest = { promote: true };
       const res = await this.#request(
@@ -1014,8 +1090,10 @@ export class QuickNoteModule implements Module {
       this.#ctx?.log.info("quick_panel.ask_promoted", {
         sideChatId: parsed.data,
       });
-      this.#openRoomInMainWindow(parsed.data);
-      this.#close();
+      if (this.#isScopeCurrent(scopeKey, epoch)) {
+        this.#openRoomInMainWindow(parsed.data);
+        this.#close();
+      }
       return { ok: true };
     } catch (error) {
       this.#ctx?.log.warn("quick_panel.ask_promote_failed", {
@@ -1030,21 +1108,19 @@ export class QuickNoteModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(quickNoteMessages.empty) };
     }
+    const epoch = this.#cacheEpoch;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, message: authResult.message };
     }
     const { auth } = authResult;
+    const scopeKey = anotherMeScopeKey(auth.serverUrl, auth.tenantId);
     try {
-      const roomResult = await this.#ensureAnotherMeRoomId(auth);
-      if (!roomResult.ok) {
-        return { ok: false, message: roomResult.message };
-      }
+      const roomResult = await this.#ensureAnotherMeRoomId(auth, epoch);
+      if (!roomResult.ok) return { ok: false, message: roomResult.message };
       // Dispatch creates a regular visible Side Chat with no reasoning effort
       // override so it runs directly on Another Me's primary model and harness.
-      const body: SideChatCreateRequest = {
-        initial_prompt: parsed.data,
-      };
+      const body: SideChatCreateRequest = { initial_prompt: parsed.data };
       const res = await this.#request(
         auth,
         `/v0/rooms/${encodeURIComponent(roomResult.roomId)}/side-chats`,
@@ -1063,7 +1139,7 @@ export class QuickNoteModule implements Module {
       this.#ctx?.log.info("quick_panel.task_dispatched", {
         sideChatId: created.id,
       });
-      this.#closeSoon();
+      if (this.#isScopeCurrent(scopeKey, epoch)) this.#closeSoon();
       return { ok: true, sideChatId: created.id, title: created.title };
     } catch (error) {
       this.#ctx?.log.warn("quick_panel.dispatch_failed", {
@@ -1115,7 +1191,7 @@ export class QuickNoteModule implements Module {
 
   #startAskPolling(target: ActivePollTarget): void {
     this.#stopAskPolling();
-    if (this.#stopping || !this.#window || this.#window.isDestroyed()) return;
+    if (this.#stopping || !this.#liveWindow()) return;
     this.#pollTarget = target;
     this.#pollTimer = setInterval(() => {
       void this.#pollOnce();
@@ -1124,21 +1200,22 @@ export class QuickNoteModule implements Module {
   }
 
   async #pollOnce(): Promise<void> {
-    if (
-      this.#pollInFlight ||
-      this.#stopping ||
-      !this.#pollTarget ||
-      !this.#window ||
-      this.#window.isDestroyed()
-    ) {
-      return;
-    }
+    if (this.#pollInFlight || this.#stopping || !this.#pollTarget) return;
+    if (!this.#liveWindow()) return;
     const target = this.#pollTarget;
+    const epoch = this.#cacheEpoch;
     this.#pollInFlight = true;
     try {
       const authResult = await this.#resolveAuth();
-      if (!authResult.ok) {
-        this.#stopAskPolling();
+      if (
+        !authResult.ok ||
+        !this.#isScopeCurrent(target.scopeKey, epoch) ||
+        anotherMeScopeKey(
+          authResult.auth.serverUrl,
+          authResult.auth.tenantId,
+        ) !== target.scopeKey
+      ) {
+        if (this.#pollTarget === target) this.#stopAskPolling();
         return;
       }
       const snapshot = await this.#fetchAskSnapshot(
@@ -1146,15 +1223,15 @@ export class QuickNoteModule implements Module {
         target,
         "idle",
       );
+      const win = this.#liveWindow();
       if (
-        this.#stopping ||
-        this.#pollTarget?.sideChatId !== target.sideChatId ||
-        !this.#window ||
-        this.#window.isDestroyed()
+        !this.#isScopeCurrent(target.scopeKey, epoch) ||
+        this.#pollTarget !== target ||
+        !win
       ) {
         return;
       }
-      this.#window.webContents.send(QUICK_NOTE_IPC.askSnapshot, snapshot);
+      this.#sendToWindow(win, QUICK_NOTE_IPC.askSnapshot, snapshot);
       const hasAgentReply = snapshot.messages.some(
         (item) => item.authorKind === "agent",
       );
@@ -1293,7 +1370,7 @@ export class QuickNoteModule implements Module {
 
   #closeSoon(): void {
     this.#clearCloseTimer();
-    if (this.#stopping || !this.#window || this.#window.isDestroyed()) return;
+    if (this.#stopping || !this.#liveWindow()) return;
     this.#autoClosePending = true;
     if (this.#autoClosePaused) return;
     this.#armCloseTimer();
@@ -1305,8 +1382,7 @@ export class QuickNoteModule implements Module {
       this.#stopping ||
       !this.#autoClosePending ||
       this.#autoClosePaused ||
-      !this.#window ||
-      this.#window.isDestroyed()
+      !this.#liveWindow()
     ) {
       return;
     }
@@ -1315,7 +1391,7 @@ export class QuickNoteModule implements Module {
       this.#autoClosePending = false;
       this.#autoClosePaused = false;
       if (this.#stopping) return;
-      this.#window?.close();
+      this.#closeWindow();
     }, AUTO_CLOSE_MS);
     this.#closeTimer.unref?.();
   }
@@ -1334,7 +1410,7 @@ export class QuickNoteModule implements Module {
   #close(): void {
     this.#stopAskPolling();
     this.#resetAutoClose();
-    this.#window?.close();
+    this.#closeWindow();
   }
 
   #session(): Session {
