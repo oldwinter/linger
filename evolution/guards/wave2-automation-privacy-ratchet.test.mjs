@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkAutomationPrecheckAndRunSanitizationBoundary,
   checkPrivacyAirlockOrgRegexSyncAndTelemetry,
+  checkWebProxyOpenApiPrefixParity,
 } from "./wave2-automation-privacy-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -40,13 +41,23 @@ describe("evolution/guards Wave 2 Airlock & Automation live repository ratchets"
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
-  test("wave2-automation-privacy-ratchet CLI exits 0 with 2 passing guards", () => {
+  test("Guard 27: web-proxy-openapi-prefix-parity passes within frozen #1293 legacy baseline", () => {
+    const res = checkWebProxyOpenApiPrefixParity(REPO_ROOT);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.ok(res.measured.requiredPrefixes.includes("/v0"));
+    assert.ok(res.measured.requiredPrefixes.includes("/api/v1"));
+    assert.ok(res.measured.requiredPrefixes.includes("/v1/voice-companion"));
+    assert.ok(res.measured.requiredPrefixes.includes("/v1/rooms"));
+    assert.ok(res.measured.requiredPrefixes.includes("/v1/tenants"));
+  });
+
+  test("wave2-automation-privacy-ratchet CLI exits 0 with 3 passing guards", () => {
     const stdout = execFileSync(process.execPath, [CLI_PATH, "--json"], {
       encoding: "utf8",
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 2);
+    assert.equal(parsed.checks.length, 3);
     assert.deepEqual(parsed.violations, []);
   });
 });
@@ -236,5 +247,166 @@ describe("evolution/guards Wave 2 Airlock & Automation synthetic regression proo
         res.violations.some((v) => v.includes("ResolveMemoryTidyTarget")),
       );
     });
+  });
+
+  test("Guard 27 catches unproxied new OpenAPI /v1/* prefixes, Node Services shadowing, and emits ratchet-down when #1293 is fixed", () => {
+    const openapi = [
+      "openapi: 3.1.0",
+      "paths:",
+      "  /v0/me:",
+      "    get: {}",
+      "  /api/v1/computers/{id}/herdr-core/status:",
+      "    get: {}",
+      "  /v1/voice-companion/voices:",
+      "    get: {}",
+      "  /v1/rooms/{roomId}/runs/{runId}/resume:",
+      "    post: {}",
+      "  /v1/tenants/{tenantId}/restart-resume-settings:",
+      "    get: {}",
+      "  /v1/new-feature/items:",
+      "    get: {}",
+      "  /hooks/v1/{hookId}:",
+      "    post: {}",
+      "components:",
+      "  schemas: {}",
+    ].join("\n");
+
+    const regressedStatic = [
+      "const reservedPathPrefixes = [",
+      '  "/v0",',
+      '  "/api/v1",',
+      '  "/v1/voice-companion",',
+      '  // "/v1/new-feature",',
+      "];",
+      "export function serviceProxyRoutes(environment) {",
+      "  const agentService = environment.TEAMHUB_NODE_SERVICES_URL;",
+      "  return {",
+      '    "/v0": environment.TEAMHUB_BASE_URL,',
+      '    "/api/v1": environment.TEAMHUB_BASE_URL,',
+      '    "/v1": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/voice-companion": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/runner-gateway": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/local-mcp-relay": agentService,',
+      '    "/v1/context-content": agentService,',
+      "  };",
+      "}",
+    ].join("\n");
+
+    const regressedVite = [
+      "export function resolveDevelopmentProxy(teamHubBaseUrl: string, documentRuntimeUrl: string, agentServiceUrl: string): Record<string, ProxyOptions> {",
+      "  return {",
+      '    "/v0": { target: teamHubBaseUrl },',
+      '    "/api/v1": { target: teamHubBaseUrl },',
+      '    "/v1/voice-companion": { target: teamHubBaseUrl },',
+      '    "/v1/runner-gateway": { target: agentServiceUrl },',
+      '    "/v1/local-mcp-relay": { target: agentServiceUrl },',
+      '    "/v1/context-content": { target: agentServiceUrl },',
+      "  };",
+      "}",
+    ].join("\n");
+
+    const legacyBaseline = {
+      web_proxy_openapi_prefix_legacy_gaps: [
+        "static-host-proxy:/v1/rooms",
+        "static-host-proxy:/v1/tenants",
+        "static-host-reserved:/v1/rooms",
+        "static-host-reserved:/v1/tenants",
+        "vite-proxy:/v1/rooms",
+        "vite-proxy:/v1/tenants",
+      ],
+    };
+
+    withMockTree(
+      {
+        "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml": openapi,
+        "apps/web/static-host.mjs": regressedStatic,
+        "apps/web/vite.config.ts": regressedVite,
+      },
+      (root) => {
+        const res = checkWebProxyOpenApiPrefixParity(root, legacyBaseline);
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes('must not map bare "/v1"')),
+        );
+        assert.ok(
+          res.violations.some((v) => v.includes('"/v1/runner-gateway"')),
+        );
+        assert.ok(
+          res.violations.some(
+            (v) =>
+              v.includes('"/v1/new-feature"') &&
+              v.includes("static-host-reserved"),
+          ),
+        );
+        assert.ok(
+          res.violations.some(
+            (v) =>
+              v.includes('"/v1/new-feature"') &&
+              v.includes("static-host-proxy"),
+          ),
+        );
+        assert.ok(
+          res.violations.some(
+            (v) => v.includes('"/v1/new-feature"') && v.includes("vite-proxy"),
+          ),
+        );
+      },
+    );
+
+    const fixedOpenapi = openapi.replace(
+      "  /v1/new-feature/items:\n    get: {}\n",
+      "",
+    );
+    const fixedStatic = [
+      "const reservedPathPrefixes = [",
+      '  "/v0",',
+      '  "/api/v1",',
+      '  "/v1/voice-companion",',
+      '  "/v1/rooms",',
+      '  "/v1/tenants",',
+      "];",
+      "export function serviceProxyRoutes(environment) {",
+      "  const agentService = environment.TEAMHUB_NODE_SERVICES_URL;",
+      "  return {",
+      '    "/v0": environment.TEAMHUB_BASE_URL,',
+      '    "/api/v1": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/voice-companion": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/rooms": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/tenants": environment.TEAMHUB_BASE_URL,',
+      '    "/v1/runner-gateway": agentService,',
+      '    "/v1/local-mcp-relay": agentService,',
+      '    "/v1/context-content": agentService,',
+      "  };",
+      "}",
+    ].join("\n");
+    const fixedVite = [
+      "export function resolveDevelopmentProxy(teamHubBaseUrl: string, documentRuntimeUrl: string, agentServiceUrl: string): Record<string, ProxyOptions> {",
+      "  return {",
+      '    "/v0": { target: teamHubBaseUrl },',
+      '    "/api/v1": { target: teamHubBaseUrl },',
+      '    "/v1/voice-companion": { target: teamHubBaseUrl },',
+      '    "/v1/rooms": { target: teamHubBaseUrl },',
+      '    "/v1/tenants": { target: teamHubBaseUrl },',
+      '    "/v1/runner-gateway": { target: agentServiceUrl },',
+      '    "/v1/local-mcp-relay": { target: agentServiceUrl },',
+      '    "/v1/context-content": { target: agentServiceUrl },',
+      "  };",
+      "}",
+    ].join("\n");
+
+    withMockTree(
+      {
+        "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml":
+          fixedOpenapi,
+        "apps/web/static-host.mjs": fixedStatic,
+        "apps/web/vite.config.ts": fixedVite,
+      },
+      (root) => {
+        const res = checkWebProxyOpenApiPrefixParity(root, legacyBaseline);
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.equal(res.ratchetDownCandidates.length, 6);
+        assert.deepEqual(res.measured.missingGaps, []);
+      },
+    );
   });
 });
