@@ -1,3 +1,5 @@
+import { studioAlchemyWidgetsMockResponse } from "./command-examples-studio-alchemy-widgets.js";
+
 /**
  * Executable examples, deliberately independent of the server request schemas.
  * They run with a configured Room Context; no example names its Room or Task.
@@ -639,6 +641,63 @@ export const commandExamples: Record<string, string[]> = {
   ],
   wiki_memory_list: ["--kind", "meeting", "--limit", "10"],
   wiki_memory_get: ["memory_0123456789abcdef01234567"],
+  studio_snapshot: [],
+  studio_timelapse: [
+    "--from",
+    "2026-12-13T00:00:00Z",
+    "--to",
+    "2026-12-14T00:00:00Z",
+  ],
+  alchemy_status: ["--months", "6", "--day", "2026-12-14"],
+  alchemy_tickets_generate: ["--month", "2026-12"],
+  alchemy_tickets_update: [
+    "ltick_example_1",
+    "--stamp",
+    "lantern",
+    "--note",
+    "Shipped CLI parity.",
+  ],
+  alchemy_flashback_act: [
+    "--source-ref",
+    "mem_ref_1",
+    "--action",
+    "save_note",
+    "--date",
+    "2026-12-14",
+    "--note",
+    "Keep weekly rhythm steady.",
+  ],
+  alchemy_undercurrents_act: [
+    "lexp_example_1",
+    "--action",
+    "try",
+    "--note",
+    "Protect morning deep work.",
+  ],
+  widgets_list: [],
+  widgets_create: [
+    "--room-id",
+    "room_one",
+    "--message-id",
+    "message_one",
+    "--title",
+    "Release Health",
+    "--html",
+    "<section>All checks green</section>",
+    "--size",
+    "medium",
+    "--rationale",
+    "Track sprint CI",
+  ],
+  widgets_update: [
+    "pwid_example_1",
+    "--size",
+    "wide",
+    "--desktop-pinned",
+    "--rationale",
+    "Pin release metrics",
+  ],
+  widgets_delete: ["pwid_example_1", "--rationale", "Sprint finished"],
 };
 
 export const fileExamples = [
@@ -1349,5 +1408,5 @@ export async function optionalAgentDomainMockResponse(
       content: "# CLI Parity Sync\nShipped Personal Wiki CLI parity.",
     });
   }
-  return undefined;
+  return await studioAlchemyWidgetsMockResponse(endpoint, request);
 }

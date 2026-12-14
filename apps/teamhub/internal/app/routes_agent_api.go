@@ -193,6 +193,17 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/wiki/annotations/delete", nil, a.deleteAgentWikiAnnotation),
 		route(http.MethodGet, "/api/agent/v1/wiki/memory", teamhubagentapi.ListAgentWikiMemoryParams{}, a.listAgentWikiMemory),
 		route(http.MethodPost, "/api/agent/v1/wiki/memory/get", nil, a.getAgentWikiMemory),
+		route(http.MethodGet, "/api/agent/v1/studio/snapshot", teamhubagentapi.GetAgentStudioSnapshotParams{}, a.getAgentStudioSnapshot),
+		route(http.MethodGet, "/api/agent/v1/studio/timelapse", teamhubagentapi.GetAgentStudioTimelapseParams{}, a.getAgentStudioTimelapse),
+		route(http.MethodGet, "/api/agent/v1/alchemy/status", teamhubagentapi.GetAgentAlchemyStatusParams{}, a.getAgentAlchemyStatus),
+		route(http.MethodPost, "/api/agent/v1/alchemy/tickets/generate", nil, a.generateAgentAlchemyTicket),
+		route(http.MethodPost, "/api/agent/v1/alchemy/tickets/update", nil, a.updateAgentAlchemyTicket),
+		route(http.MethodPost, "/api/agent/v1/alchemy/flashback/act", nil, a.actAgentAlchemyFlashback),
+		route(http.MethodPost, "/api/agent/v1/alchemy/undercurrents/act", nil, a.actAgentAlchemyUndercurrent),
+		route(http.MethodGet, "/api/agent/v1/widgets", teamhubagentapi.ListAgentPinnedWidgetsParams{}, a.listAgentPinnedWidgets),
+		route(http.MethodPost, "/api/agent/v1/widgets", nil, a.createAgentPinnedWidget),
+		route(http.MethodPost, "/api/agent/v1/widgets/update", nil, a.updateAgentPinnedWidget),
+		route(http.MethodPost, "/api/agent/v1/widgets/delete", nil, a.deleteAgentPinnedWidget),
 	}
 }
 

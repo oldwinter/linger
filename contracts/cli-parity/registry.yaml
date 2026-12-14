@@ -2,7 +2,7 @@
 # Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
 # must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
 schema_version: 1
-planned_max_count: 25
+planned_max_count: 14
 exemption_reasons:
   - human_decider_only
   - human_auth_or_credentials
@@ -2157,43 +2157,57 @@ operations:
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction
     domain: alchemy
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: alchemy flashback act
+    mapped_cli:
+      - alchemy
+      - flashback
+      - act
+    server_action: alchemy_flashback_act
   - method: GET
     path: /v0/tenants/{tenantId}/life-alchemy/overview
     operation_id: getLifeAlchemyOverview
     domain: alchemy
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: A
-    planned_cli: alchemy status
+    mapped_cli:
+      - alchemy
+      - status
+    server_action: alchemy_status
     notes: Default redact=true; restricted contexts reject redact=false.
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/tickets/generate
     operation_id: generateLifeAlchemyTicket
     domain: alchemy
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: alchemy tickets generate
+    mapped_cli:
+      - alchemy
+      - tickets
+      - generate
+    server_action: alchemy_tickets_generate
   - method: PATCH
     path: /v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}
     operation_id: updateLifeAlchemyTicket
     domain: alchemy
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: alchemy tickets update
+    mapped_cli:
+      - alchemy
+      - tickets
+      - update
+    server_action: alchemy_tickets_update
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action
     operation_id: applyLifeAlchemyUndercurrentAction
     domain: alchemy
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: B
-    planned_cli: alchemy undercurrents act
+    mapped_cli:
+      - alchemy
+      - undercurrents
+      - act
+    server_action: alchemy_undercurrents_act
   - method: GET
     path: /v0/tenants/{tenantId}/local-ai/companion-health
     operation_id: getLocalAiCompanionHealth
@@ -3355,36 +3369,44 @@ operations:
     path: /v0/tenants/{tenantId}/pinned-widgets
     operation_id: listPinnedWidgets
     domain: widgets
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: A
-    planned_cli: widgets list
+    mapped_cli:
+      - widgets
+      - list
+    server_action: widgets_list
   - method: POST
     path: /v0/tenants/{tenantId}/pinned-widgets
     operation_id: createPinnedWidget
     domain: widgets
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: C
-    planned_cli: widgets create
-    notes: Requires ScanContent on html_fragment; desktop_pinned=true requires Tier C confirmation.
+    mapped_cli:
+      - widgets
+      - create
+    server_action: widgets_create
+    notes: Runs ScanContent on title, html_fragment, and summary_json behind Tier C Sponsor confirmation.
   - method: DELETE
     path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}
     operation_id: deletePinnedWidget
     domain: widgets
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: C
-    planned_cli: widgets delete
+    mapped_cli:
+      - widgets
+      - delete
+    server_action: widgets_delete
   - method: PATCH
     path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}
     operation_id: updatePinnedWidget
     domain: widgets
-    status: planned
-    wave: wave-2
+    status: mapped
     tier: C
-    planned_cli: widgets update
-    notes: Requires ScanContent; setting desktop_pinned=true requires Tier C confirmation.
+    mapped_cli:
+      - widgets
+      - update
+    server_action: widgets_update
+    notes: Runs ScanContent on title and summary_json behind Tier C Sponsor confirmation with TOCTOU checks.
   - method: POST
     path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing
     operation_id: renderPinnedBriefing
@@ -3481,19 +3503,23 @@ operations:
     path: /v0/tenants/{tenantId}/studio/snapshot
     operation_id: getLiveStudioSnapshot
     domain: studio
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: studio snapshot
+    mapped_cli:
+      - studio
+      - snapshot
+    server_action: studio_snapshot
     notes: Default redact=true projection without raw sensitive labels.
   - method: GET
     path: /v0/tenants/{tenantId}/studio/timelapse
     operation_id: getLiveStudioTimelapse
     domain: studio
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: studio timelapse
+    mapped_cli:
+      - studio
+      - timelapse
+    server_action: studio_timelapse
     notes: Default redact=true timelapse summary projection.
   - method: GET
     path: /v0/tenants/{tenantId}/system-model-routes

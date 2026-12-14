@@ -19,6 +19,13 @@ func (a *App) liveStudioService() *studio.Service {
 		WithLocalSavingsFetcher(a.fetchLiveStudioLocalSavingsUSD)
 }
 
+func (a *App) optionalLiveStudioService() *studio.Service {
+	if a.pool == nil {
+		return nil
+	}
+	return a.liveStudioService()
+}
+
 // fetchLiveStudioLocalSavingsUSD queries node-services' hybrid-router savings
 // overview for the deployment host owner with a tight timeout, returning 0 when
 // the caller is not the host owner or node-services is unavailable.

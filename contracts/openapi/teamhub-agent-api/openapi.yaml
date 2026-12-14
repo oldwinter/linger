@@ -1926,6 +1926,26 @@ paths:
     $ref: "../paths/agent-wiki-personal.yaml#/memoryList"
   /api/agent/v1/wiki/memory/get:
     $ref: "../paths/agent-wiki-personal.yaml#/memoryGet"
+  /api/agent/v1/studio/snapshot:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/studioSnapshot"
+  /api/agent/v1/studio/timelapse:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/studioTimelapse"
+  /api/agent/v1/alchemy/status:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/alchemyStatus"
+  /api/agent/v1/alchemy/tickets/generate:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/alchemyTicketsGenerate"
+  /api/agent/v1/alchemy/tickets/update:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/alchemyTicketsUpdate"
+  /api/agent/v1/alchemy/flashback/act:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/alchemyFlashbackAct"
+  /api/agent/v1/alchemy/undercurrents/act:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/alchemyUndercurrentsAct"
+  /api/agent/v1/widgets:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/widgets"
+  /api/agent/v1/widgets/update:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/widgetsUpdate"
+  /api/agent/v1/widgets/delete:
+    $ref: "../paths/agent-studio-alchemy-widgets.yaml#/widgetsDelete"
 components:
   schemas:
     AgentMessageCommitMetadata:

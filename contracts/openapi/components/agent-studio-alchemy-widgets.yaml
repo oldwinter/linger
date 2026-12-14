@@ -1,0 +1,1015 @@
+components:
+  schemas:
+    AgentStudioLighting:
+      type: string
+      enum: [day, night_quota_wait]
+      x-enum-varnames:
+        - AgentStudioLightingDay
+        - AgentStudioLightingNightQuotaWait
+
+    AgentStudioAgentState:
+      type: string
+      enum:
+        - idle
+        - working
+        - look_around
+        - needs_you
+        - error
+        - waiting_quota
+        - done
+      x-enum-varnames:
+        - AgentStudioAgentStateIdle
+        - AgentStudioAgentStateWorking
+        - AgentStudioAgentStateLookAround
+        - AgentStudioAgentStateNeedsYou
+        - AgentStudioAgentStateError
+        - AgentStudioAgentStateWaitingQuota
+        - AgentStudioAgentStateDone
+
+    AgentStudioAgentEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - display_name
+        - avatar_key
+        - state
+        - error_streak
+        - compacting
+      properties:
+        actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        avatar_key:
+          type: string
+          maxLength: 128
+        role:
+          type: string
+          maxLength: 120
+        state:
+          $ref: "#/components/schemas/AgentStudioAgentState"
+        activity_label:
+          type: string
+          maxLength: 240
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        work_item_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        decision_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        error_streak:
+          type: integer
+          minimum: 0
+        compacting:
+          type: boolean
+        quota_reset_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        context_occupancy_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        context_window:
+          type: integer
+          format: int64
+          minimum: 1
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentStudioHandoffEdgeKind:
+      type: string
+      enum: [protocol, recent_handoff]
+      x-enum-varnames:
+        - AgentStudioHandoffEdgeKindProtocol
+        - AgentStudioHandoffEdgeKindRecentHandoff
+
+    AgentStudioHandoffEdge:
+      type: object
+      additionalProperties: false
+      required:
+        - from_actor_id
+        - to_actor_id
+        - room_id
+        - kind
+      properties:
+        from_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        to_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 240
+        kind:
+          $ref: "#/components/schemas/AgentStudioHandoffEdgeKind"
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentStudioSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generated_at
+        - studio_lighting
+        - redacted
+        - agents
+        - handoff_edges
+      properties:
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        studio_lighting:
+          $ref: "#/components/schemas/AgentStudioLighting"
+        redacted:
+          type: boolean
+        quota_reset_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentStudioAgentEntry"
+        handoff_edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentStudioHandoffEdge"
+
+    AgentStudioTimelapseEventKind:
+      type: string
+      enum:
+        - working
+        - handoff
+        - look_around
+        - needs_you
+        - error
+        - compacting
+        - waiting_quota
+        - done
+      x-enum-varnames:
+        - AgentStudioTimelapseEventKindWorking
+        - AgentStudioTimelapseEventKindHandoff
+        - AgentStudioTimelapseEventKindLookAround
+        - AgentStudioTimelapseEventKindNeedsYou
+        - AgentStudioTimelapseEventKindError
+        - AgentStudioTimelapseEventKindCompacting
+        - AgentStudioTimelapseEventKindWaitingQuota
+        - AgentStudioTimelapseEventKindDone
+
+    AgentStudioTimelapseSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - active_duration_sec
+        - completed_work_items
+        - merged_prs
+        - look_around_sweeps
+        - quota_waits
+      properties:
+        active_duration_sec:
+          type: integer
+          minimum: 0
+        completed_work_items:
+          type: integer
+          minimum: 0
+        merged_prs:
+          type: integer
+          minimum: 0
+        look_around_sweeps:
+          type: integer
+          minimum: 0
+        quota_waits:
+          type: integer
+          minimum: 0
+        local_savings_usd:
+          type: number
+          minimum: 0
+        tokens_processed:
+          type: integer
+          format: int64
+          minimum: 0
+
+    AgentStudioTimelapseEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - occurred_at
+        - actor_id
+        - display_name
+        - avatar_key
+        - event_kind
+        - label
+        - redacted_label
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        avatar_key:
+          type: string
+          maxLength: 128
+        event_kind:
+          $ref: "#/components/schemas/AgentStudioTimelapseEventKind"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 240
+        redacted_label:
+          type: string
+          minLength: 1
+          maxLength: 240
+        target_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentStudioTimelapseResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - window_start
+        - window_end
+        - redacted
+        - summary
+        - events
+      properties:
+        window_start:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        window_end:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        redacted:
+          type: boolean
+        summary:
+          $ref: "#/components/schemas/AgentStudioTimelapseSummary"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentStudioTimelapseEvent"
+
+    AgentAlchemyStampKind:
+      type: string
+      enum: [paper, compass, lantern, sprout, archive, spark]
+      x-enum-varnames:
+        - AgentAlchemyStampKindPaper
+        - AgentAlchemyStampKindCompass
+        - AgentAlchemyStampKindLantern
+        - AgentAlchemyStampKindSprout
+        - AgentAlchemyStampKindArchive
+        - AgentAlchemyStampKindSpark
+
+    AgentAlchemySourceKind:
+      type: string
+      enum:
+        - daily_report
+        - weekly_report
+        - pocket_note
+        - meeting
+        - work_item
+        - tracking_item
+      x-enum-varnames:
+        - AgentAlchemySourceKindDailyReport
+        - AgentAlchemySourceKindWeeklyReport
+        - AgentAlchemySourceKindPocketNote
+        - AgentAlchemySourceKindMeeting
+        - AgentAlchemySourceKindWorkItem
+        - AgentAlchemySourceKindTrackingItem
+
+    AgentAlchemySourceRef:
+      type: object
+      additionalProperties: false
+      required:
+        - source_kind
+        - source_date
+        - source_ref
+      properties:
+        source_kind:
+          $ref: "#/components/schemas/AgentAlchemySourceKind"
+        source_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 160
+
+    AgentAlchemyHighlight:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - text
+        - source_kind
+        - source_date
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        text:
+          type: string
+          maxLength: 240
+        source_kind:
+          $ref: "#/components/schemas/AgentAlchemySourceKind"
+        source_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        source_ref:
+          type: string
+          maxLength: 160
+
+    AgentAlchemyTicketStats:
+      type: object
+      additionalProperties: false
+      required:
+        - active_days
+        - daily_reports
+        - weekly_reports
+        - pocket_notes
+        - meetings
+        - tasks_resolved
+        - tracking_done
+      properties:
+        active_days:
+          type: integer
+          minimum: 0
+          maximum: 31
+        daily_reports:
+          type: integer
+          minimum: 0
+        weekly_reports:
+          type: integer
+          minimum: 0
+        pocket_notes:
+          type: integer
+          minimum: 0
+        meetings:
+          type: integer
+          minimum: 0
+        tasks_resolved:
+          type: integer
+          minimum: 0
+        tracking_done:
+          type: integer
+          minimum: 0
+
+    AgentAlchemyTicket:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - month_key
+        - serial_no
+        - title
+        - redacted_title
+        - subtitle
+        - stamp_kind
+        - stats_json
+        - highlights
+        - source_refs
+        - redaction_count
+        - flipped_note
+        - is_sample
+        - redacted
+        - generated_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        owner_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        month_key:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+        serial_no:
+          type: string
+          minLength: 1
+          maxLength: 32
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        redacted_title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        subtitle:
+          type: string
+          maxLength: 200
+        stamp_kind:
+          $ref: "#/components/schemas/AgentAlchemyStampKind"
+        stats_json:
+          $ref: "#/components/schemas/AgentAlchemyTicketStats"
+        highlights:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/AgentAlchemyHighlight"
+        source_refs:
+          type: array
+          maxItems: 24
+          items:
+            $ref: "#/components/schemas/AgentAlchemySourceRef"
+        redaction_count:
+          type: integer
+          minimum: 0
+        flipped_note:
+          type: string
+          maxLength: 280
+        is_sample:
+          type: boolean
+        redacted:
+          type: boolean
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentAlchemyFlashbackDistanceKind:
+      type: string
+      enum: [one_year, six_months, three_months, one_month, two_weeks, earlier]
+      x-enum-varnames:
+        - AgentAlchemyFlashbackDistanceOneYear
+        - AgentAlchemyFlashbackDistanceSixMonths
+        - AgentAlchemyFlashbackDistanceThreeMonths
+        - AgentAlchemyFlashbackDistanceOneMonth
+        - AgentAlchemyFlashbackDistanceTwoWeeks
+        - AgentAlchemyFlashbackDistanceEarlier
+
+    AgentAlchemySlowFlashback:
+      type: object
+      additionalProperties: false
+      required:
+        - source_ref
+        - source_kind
+        - source_date
+        - distance_kind
+        - days_ago
+        - excerpt
+        - redacted
+        - redaction_count
+      properties:
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 160
+        source_kind:
+          $ref: "#/components/schemas/AgentAlchemySourceKind"
+        source_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        distance_kind:
+          $ref: "#/components/schemas/AgentAlchemyFlashbackDistanceKind"
+        days_ago:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          maxLength: 120
+        excerpt:
+          type: string
+          maxLength: 320
+        redacted:
+          type: boolean
+        redaction_count:
+          type: integer
+          minimum: 0
+
+    AgentAlchemyUndercurrentStatus:
+      type: string
+      enum: [collecting, surfaced, trying, dismissed, muted]
+      x-enum-varnames:
+        - AgentAlchemyUndercurrentStatusCollecting
+        - AgentAlchemyUndercurrentStatusSurfaced
+        - AgentAlchemyUndercurrentStatusTrying
+        - AgentAlchemyUndercurrentStatusDismissed
+        - AgentAlchemyUndercurrentStatusMuted
+
+    AgentAlchemyUndercurrentSignal:
+      type: object
+      additionalProperties: false
+      required:
+        - metric
+        - required_days
+        - evidence_days
+      properties:
+        metric:
+          type: string
+          maxLength: 64
+        required_days:
+          type: integer
+          minimum: 14
+        evidence_days:
+          type: integer
+          minimum: 0
+        ratio:
+          type: number
+        peak_label:
+          type: string
+          maxLength: 48
+
+    AgentAlchemyUndercurrentExperiment:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - pattern_key
+        - title
+        - hypothesis
+        - evidence_summary
+        - evidence_days
+        - required_days
+        - status
+        - signal
+        - feedback_note
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        pattern_key:
+          type: string
+          pattern: "^[a-z0-9_]{1,64}$"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        hypothesis:
+          type: string
+          minLength: 1
+          maxLength: 320
+        evidence_summary:
+          type: string
+          maxLength: 320
+        evidence_days:
+          type: integer
+          minimum: 0
+          maximum: 365
+        required_days:
+          type: integer
+          minimum: 14
+          maximum: 90
+        status:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentStatus"
+        signal:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentSignal"
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        ends_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        feedback_note:
+          type: string
+          maxLength: 280
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentAlchemyUndercurrentSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - evidence_days
+        - required_days
+      properties:
+        status:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentStatus"
+        evidence_days:
+          type: integer
+          minimum: 0
+        required_days:
+          type: integer
+          minimum: 14
+        muted_experiment_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        experiment:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentExperiment"
+
+    AgentAlchemyOverviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - reference_day
+        - redacted
+        - sample_preview
+        - max_tickets
+        - tickets
+        - undercurrent
+      properties:
+        reference_day:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        redacted:
+          type: boolean
+        sample_preview:
+          type: boolean
+        max_tickets:
+          type: integer
+          minimum: 1
+        tickets:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentAlchemyTicket"
+        slow_flashback:
+          $ref: "#/components/schemas/AgentAlchemySlowFlashback"
+        undercurrent:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentSummary"
+
+    AgentAlchemyGenerateTicketRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        month_key:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+        redact:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentAlchemyUpdateTicketRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - ticket_id
+      properties:
+        ticket_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        flipped_note:
+          type: string
+          maxLength: 280
+        stamp_kind:
+          $ref: "#/components/schemas/AgentAlchemyStampKind"
+        redact:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentAlchemyFlashbackActionKind:
+      type: string
+      enum: [skip, save_note]
+      x-enum-varnames:
+        - AgentAlchemyFlashbackActionKindSkip
+        - AgentAlchemyFlashbackActionKindSaveNote
+
+    AgentAlchemyFlashbackActionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - source_ref
+        - action
+      properties:
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 160
+        action:
+          $ref: "#/components/schemas/AgentAlchemyFlashbackActionKind"
+        flashback_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        note_excerpt:
+          type: string
+          maxLength: 280
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentAlchemyFlashbackActionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - source_ref
+        - action
+        - flashback_date
+        - saved_to_pocket
+      properties:
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 160
+        action:
+          $ref: "#/components/schemas/AgentAlchemyFlashbackActionKind"
+        flashback_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        saved_to_pocket:
+          type: boolean
+
+    AgentAlchemyUndercurrentActionKind:
+      type: string
+      enum: [try, dismiss, mute, unmute]
+      x-enum-varnames:
+        - AgentAlchemyUndercurrentActionKindTry
+        - AgentAlchemyUndercurrentActionKindDismiss
+        - AgentAlchemyUndercurrentActionKindMute
+        - AgentAlchemyUndercurrentActionKindUnmute
+
+    AgentAlchemyUndercurrentActionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - experiment_id
+        - action
+      properties:
+        experiment_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        action:
+          $ref: "#/components/schemas/AgentAlchemyUndercurrentActionKind"
+        feedback_note:
+          type: string
+          maxLength: 280
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWidgetSizePreset:
+      type: string
+      enum: [compact, medium, wide]
+      x-enum-varnames:
+        - AgentWidgetSizePresetCompact
+        - AgentWidgetSizePresetMedium
+        - AgentWidgetSizePresetWide
+
+    AgentWidgetMetricTone:
+      type: string
+      enum: [neutral, positive, warning, danger]
+      x-enum-varnames:
+        - AgentWidgetMetricToneNeutral
+        - AgentWidgetMetricTonePositive
+        - AgentWidgetMetricToneWarning
+        - AgentWidgetMetricToneDanger
+
+    AgentWidgetSummaryMetric:
+      type: object
+      additionalProperties: false
+      required:
+        - label
+        - value
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        value:
+          type: string
+          minLength: 1
+          maxLength: 64
+        tone:
+          $ref: "#/components/schemas/AgentWidgetMetricTone"
+
+    AgentWidgetBriefingConfig:
+      type: object
+      additionalProperties: false
+      required:
+        - days
+        - seconds
+        - room_ids
+      properties:
+        days:
+          type: integer
+          minimum: 1
+          maximum: 31
+        seconds:
+          type: integer
+          minimum: 15
+          maximum: 300
+        room_ids:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    AgentWidgetSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        briefing:
+          $ref: "#/components/schemas/AgentWidgetBriefingConfig"
+        headline:
+          type: string
+          maxLength: 160
+        metrics:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/AgentWidgetSummaryMetric"
+        updated_label:
+          type: string
+          maxLength: 64
+
+    AgentPinnedWidget:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - source_room_id
+        - source_message_id
+        - title
+        - html_bytes
+        - summary_json
+        - size_preset
+        - desktop_pinned
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        owner_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        html_bytes:
+          type: integer
+          minimum: 0
+        html_fragment:
+          type: string
+          maxLength: 131072
+        summary_json:
+          $ref: "#/components/schemas/AgentWidgetSummary"
+        size_preset:
+          $ref: "#/components/schemas/AgentWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentWidgetListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - max_widgets
+        - max_desktop_pinned
+        - desktop_pinned_count
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentPinnedWidget"
+        max_widgets:
+          type: integer
+          minimum: 1
+        max_desktop_pinned:
+          type: integer
+          minimum: 1
+        desktop_pinned_count:
+          type: integer
+          minimum: 0
+
+    AgentWidgetCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - source_room_id
+        - source_message_id
+        - title
+        - html_fragment
+      properties:
+        source_room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        html_fragment:
+          type: string
+          minLength: 1
+          maxLength: 24576
+        summary_json:
+          $ref: "#/components/schemas/AgentWidgetSummary"
+        size_preset:
+          $ref: "#/components/schemas/AgentWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+        rationale:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWidgetUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - widget_id
+      properties:
+        widget_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        size_preset:
+          $ref: "#/components/schemas/AgentWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+        summary_json:
+          $ref: "#/components/schemas/AgentWidgetSummary"
+        rationale:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentWidgetDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - widget_id
+      properties:
+        widget_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        rationale:
+          type: string
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256

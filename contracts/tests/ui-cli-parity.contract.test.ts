@@ -628,6 +628,98 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "wiki_memory_get",
     });
 
+    // Live Studio, Life Alchemy, and Pinned Widgets parity (11 endpoints mapped).
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/studio/snapshot"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["studio", "snapshot"],
+      server_action: "studio_snapshot",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/studio/timelapse"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["studio", "timelapse"],
+      server_action: "studio_timelapse",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/life-alchemy/overview"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["alchemy", "status"],
+      server_action: "alchemy_status",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/life-alchemy/tickets/generate"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["alchemy", "tickets", "generate"],
+      server_action: "alchemy_tickets_generate",
+    });
+    expect(
+      byKey.get("PATCH /v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["alchemy", "tickets", "update"],
+      server_action: "alchemy_tickets_update",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/life-alchemy/flashback/action"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["alchemy", "flashback", "act"],
+      server_action: "alchemy_flashback_act",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["alchemy", "undercurrents", "act"],
+      server_action: "alchemy_undercurrents_act",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/pinned-widgets"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["widgets", "list"],
+      server_action: "widgets_list",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/pinned-widgets"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["widgets", "create"],
+      server_action: "widgets_create",
+    });
+    expect(
+      byKey.get("PATCH /v0/tenants/{tenantId}/pinned-widgets/{widgetId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["widgets", "update"],
+      server_action: "widgets_update",
+    });
+    expect(
+      byKey.get("DELETE /v0/tenants/{tenantId}/pinned-widgets/{widgetId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["widgets", "delete"],
+      server_action: "widgets_delete",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),
