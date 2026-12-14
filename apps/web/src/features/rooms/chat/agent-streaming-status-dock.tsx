@@ -26,6 +26,7 @@ import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
 import { type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { RoomOpenKitchenDockSlot } from "@/features/open-kitchen";
 import { useT } from "@/i18n/use-translation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -1255,27 +1256,29 @@ export function RoomExecutionDock({
       </Suspense>
     ) : null;
 
-  if (entries.length === 0 && backgroundTasks.length === 0) {
-    return taskDialog;
-  }
-
+  const roomId = liveRunControls?.roomId ?? backgroundTaskControls?.roomId;
+  const empty = entries.length === 0 && backgroundTasks.length === 0;
+  const kitchen = { cancelRoomRun, entries, roomId, standalone: empty };
   return (
     <>
-      <RoomExecutionDockBody
-        backgroundTaskControls={backgroundTaskControls}
-        backgroundTasks={backgroundTasks}
-        cancelRoomRun={cancelRoomRun}
-        entries={entries}
-        liveRunControls={liveRunControls}
-        onCancelTask={handleCancelTask}
-        onOpenTask={handleOpenTask}
-        onViewActivity={onViewActivity}
-        runtimePresentationEventsByRunStatusId={
-          runtimePresentationEventsByRunStatusId
-        }
-        scopeKey={scopeKey}
-        t={t}
-      />
+      <RoomOpenKitchenDockSlot dock={kitchen} />
+      {!empty && (
+        <RoomExecutionDockBody
+          backgroundTaskControls={backgroundTaskControls}
+          backgroundTasks={backgroundTasks}
+          cancelRoomRun={cancelRoomRun}
+          entries={entries}
+          liveRunControls={liveRunControls}
+          onCancelTask={handleCancelTask}
+          onOpenTask={handleOpenTask}
+          onViewActivity={onViewActivity}
+          runtimePresentationEventsByRunStatusId={
+            runtimePresentationEventsByRunStatusId
+          }
+          scopeKey={scopeKey}
+          t={t}
+        />
+      )}
       {taskDialog}
     </>
   );

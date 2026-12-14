@@ -40,6 +40,9 @@ func startDaemonControlServer(
 		if handler := toolManager.BrowserBridgeHandler(); handler != nil {
 			server.SetBrowserBridge(handler)
 		}
+		if handler := toolManager.OpenKitchenHTTPHandler(); handler != nil {
+			server.SetOpenKitchenHandler(handler)
+		}
 	}
 	if localVaults != nil {
 		server.SetVaultHandler(localVaults.HTTPHandler())

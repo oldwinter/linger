@@ -5,6 +5,7 @@ import { useMemo } from "react";
 import { ActorAvatar } from "../../members/actor-avatar";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { OpenKitchenInlineViewport } from "@/features/open-kitchen";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -218,6 +219,14 @@ export function AgentLiveActivityPanelTab({
             liveUsage={liveUsage}
             runCreatedAt={runStatus?.created_at}
             telemetry={liveTurnTelemetry}
+          />
+        ) : null}
+        {!hidden ? (
+          <OpenKitchenInlineViewport
+            agentId={actorId}
+            roomId={roomId}
+            runRef={runId}
+            variant="panel"
           />
         ) : null}
         {events.error && !hasEvents && !waitingForDecision ? (

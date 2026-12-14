@@ -531,6 +531,27 @@ func (op *operation) reportBlocker(args json.RawMessage) (json.RawMessage, error
 		op.chromeBlocked = params.Kind
 		op.addChromeSites([]string{site})
 		op.mu.Unlock()
+		if m != nil && m.openKitchen != nil {
+			blockerKind := OpenKitchenBlockerLoginForm
+			switch params.Kind {
+			case "captcha":
+				blockerKind = OpenKitchenBlockerCaptcha
+			case "verification":
+				blockerKind = OpenKitchenBlockerTwoFactor
+			case "login_required":
+				blockerKind = OpenKitchenBlockerLoginForm
+			}
+			if params.Kind == "captcha" || params.Kind == "verification" || params.Kind == "login_required" {
+				displayURL, domain := SanitizeOpenKitchenDisplayURL(params.URL)
+				m.openKitchen.EnterNeedsTakeover(op.ctx, op, &OpenKitchenBlocker{
+					Kind:       blockerKind,
+					Domain:     domain,
+					DisplayURL: displayURL,
+					ReasonCode: "report_blocker:" + params.Kind,
+					DetectedAt: time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+		}
 		text = "Recorded. The Computer's own browser takes no more input in this task. Tell the user in the Room what the page asks for and that they can deal with it in that browser window, report what was done so far, and end the task. When the user replies, a new task reads the page and checks the signed-in account before it goes on."
 		if params.Kind == "rate_limited" {
 			m.paceMu.Lock()

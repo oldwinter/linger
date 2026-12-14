@@ -6,6 +6,7 @@ import {
   DeepLinkRouter,
   extractDeepLinkFromArgv,
 } from "./deep-link.js";
+import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import type { DesktopAboutHost } from "./desktop-ipc.js";
 import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
 import {
@@ -14,6 +15,7 @@ import {
   openObsidianUriOnLinux,
 } from "./local-vaults.js";
 import type { Logger } from "./log.js";
+import { OpenKitchenBridge } from "./open-kitchen.js";
 
 export interface DeepLinkAppLike {
   readonly isPackaged: boolean;
@@ -146,15 +148,23 @@ export function createDesktopLocalVaultsHost(options: {
   readonly userData: string;
   readonly home: string;
   readonly lifecycle: { handleActivate: () => void };
+  readonly optionalPacks?: {
+    snapshot: () => Promise<{
+      packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
+    }>;
+  };
   readonly log: Logger;
 }): DesktopLocalVaultsIpcHost {
   const { app: electronApp, dialog, shell } = options.electron;
   registerPackagedDeepLinkSchemes(electronApp);
+  const resolveDaemonStateDir = () =>
+    path.join(options.daemonDirectory, "state");
+  const requestDaemon = createDaemonControlRequester(
+    resolveDaemonStateDir,
+    process.platform,
+  );
   const localVaults = new LocalVaultsBridge({
-    requestDaemon: createDaemonControlRequester(
-      () => path.join(options.daemonDirectory, "state"),
-      process.platform,
-    ),
+    requestDaemon,
     pickDirectory: async () => {
       const result = await dialog.showOpenDialog({
         properties: ["openDirectory"],
@@ -192,9 +202,24 @@ export function createDesktopLocalVaultsHost(options: {
     deepLinkRouter.enqueueRaw(item.url, item.source);
   }
 
+  const openKitchen = new OpenKitchenBridge({
+    requestDaemon,
+    resolveStateDirectory: resolveDaemonStateDir,
+    platform: process.platform,
+    ...(options.optionalPacks
+      ? {
+          resolveComputerUsePackState: async () => {
+            const snap = await options.optionalPacks!.snapshot();
+            return snap.packs.find((pack) => pack.id === "computer-use")?.state;
+          },
+        }
+      : {}),
+  });
+
   return {
     localVaults,
     deepLinkRouter,
+    openKitchen,
     setDeepLinkDeliverer: (fn) => {
       deliverDeepLink = fn;
     },

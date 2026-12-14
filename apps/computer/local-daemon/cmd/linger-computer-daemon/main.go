@@ -612,6 +612,9 @@ func run(args []string) (resultErr error) {
 		if toolManager.ConnectsEverydayBrowser() {
 			browserConnections = toolManager
 		}
+		if computer.Desktop != nil {
+			toolManager.EnableOpenKitchenAutoPause(true)
+		}
 		defer func() { resultErr = errors.Join(resultErr, toolManager.Close()) }()
 	}
 	// The Desktop app connects over either a private local control bridge
