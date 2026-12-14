@@ -30,12 +30,13 @@ function withTempRepo(files, fn) {
 }
 
 function makeGuard33Fixtures(overrides = {}) {
-  const repeatCalls = (n, extra = "") =>
-    `package app\nfunc mockDomain() {\n${Array.from(
-      { length: n },
-      (_, i) =>
-        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "act_${i}", "lbl")`,
-    ).join("\n")}\n${extra}\n}\n`;
+  const makeHandlers = (names, bodyFn) =>
+    `package app\n${names
+      .map(
+        (name, i) =>
+          `func (a *App) ${name}(ctx *gin.Context) {\n${bodyFn(name, i)}\n}`,
+      )
+      .join("\n")}\n`;
 
   return {
     "apps/teamhub/internal/app/cli_facade.go": `package app
@@ -58,22 +59,69 @@ func ResolveEffectiveRedact(auth agentauth.Authorization, req *bool) (bool, erro
   return false, nil
 }
 `,
-    "apps/teamhub/internal/app/contract_server_agent_widgets.go":
-      repeatCalls(4),
-    "apps/teamhub/internal/app/contract_server_agent_inbox.go": repeatCalls(
-      3,
-      "  _ = SanitizeAgentSensitiveText(x)",
+    "apps/teamhub/internal/app/contract_server_agent_widgets.go": makeHandlers(
+      [
+        "listAgentPinnedWidgets",
+        "createAgentPinnedWidget",
+        "updateAgentPinnedWidget",
+        "deleteAgentPinnedWidget",
+      ],
+      (_, i) =>
+        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "w_${i}", "w")`,
     ),
-    "apps/teamhub/internal/app/contract_server_agent_alchemy.go":
-      repeatCalls(5),
-    "apps/teamhub/internal/app/contract_server_agent_wiki_personal.go":
-      repeatCalls(7, "  _ = SanitizeAgentSensitiveText(x)"),
+    "apps/teamhub/internal/app/contract_server_agent_inbox.go": `${makeHandlers(
+      [
+        "getAgentNeedsYouInbox",
+        "snoozeAgentNeedsYouInboxItem",
+        "unsnoozeAgentNeedsYouInboxItem",
+      ],
+      (name, i) =>
+        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "in_${i}", "in")${
+          name === "getAgentNeedsYouInbox" ? "\n  _ = projectInboxResp()" : ""
+        }`,
+    )}func projectInboxResp() string { return SanitizeAgentSensitiveText("x") }\n`,
+    "apps/teamhub/internal/app/contract_server_agent_alchemy.go": makeHandlers(
+      [
+        "getAgentAlchemyStatus",
+        "generateAgentAlchemyTicket",
+        "updateAgentAlchemyTicket",
+        "actAgentAlchemyFlashback",
+        "actAgentAlchemyUndercurrent",
+      ],
+      (_, i) =>
+        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "al_${i}", "al")`,
+    ),
+    "apps/teamhub/internal/app/contract_server_agent_wiki_personal.go": `${makeHandlers(
+      [
+        "getAgentWikiStatus",
+        "refreshAgentWiki",
+        "getAgentWikiPreview",
+        "getAgentWikiGraph",
+        "listAgentWikiRelated",
+        "listAgentWikiMemory",
+        "getAgentWikiMemory",
+      ],
+      (name, i) =>
+        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "wp_${i}", "wp")${
+          name !== "refreshAgentWiki" ? "\n  _ = sanitizeWikiOut()" : ""
+        }`,
+    )}func sanitizeWikiOut() string { return SanitizeAgentSensitiveText("x") }\n`,
     "apps/teamhub/internal/app/contract_server_agent_wiki_annotations.go":
-      repeatCalls(4),
-    "apps/teamhub/internal/app/contract_server_agent_studio.go": repeatCalls(
-      2,
-      "  _, _ = ResolveEffectiveRedact(auth, req)",
-    ),
+      makeHandlers(
+        [
+          "listAgentWikiAnnotations",
+          "createAgentWikiAnnotation",
+          "updateAgentWikiAnnotation",
+          "deleteAgentWikiAnnotation",
+        ],
+        (_, i) =>
+          `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "wa_${i}", "wa")`,
+      ),
+    "apps/teamhub/internal/app/contract_server_agent_studio.go": `${makeHandlers(
+      ["getAgentStudioSnapshot", "getAgentStudioTimelapse"],
+      (_, i) =>
+        `  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "st_${i}", "st")\n  _ = parseStudioRedact(ctx)`,
+    )}func parseStudioRedact(ctx *gin.Context) bool { r, _ := ResolveEffectiveRedact(auth, nil); return r }\n`,
     "apps/teamhub/internal/app/contract_server_agent_room_lifecycle.go": `package app
 func verifyAgentRoomReadAccess(ctx context.Context, svc agentRoomReadAuthorizer, auth agentauth.Authorization, roomID string) (httpapi.Room, error) {
   if auth.ParticipantTaskID != "" && roomID != ctxRoomID { return httpapi.Room{}, pgx.ErrNoRows }
@@ -114,6 +162,9 @@ var fileTransferClient = netaddr.NewHTTPClient(netaddr.ClientOptions{
   Policy: netaddr.PolicyPublicOnly,
   CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 })
+func (s *Service) StageFile(ctx context.Context) error {
+  return transferFile(ctx, fileTransferClient)
+}
 `,
     "apps/teamhub-cli/src/web-page.ts": `import { isAirgapEnvEnabled } from "@linger/service-kit/airgap";
 import { validatePublicHost } from "@linger/service-kit/netaddr";
@@ -147,7 +198,7 @@ func (s *Service) HideMeeting(ctx context.Context, tid, ownerID, capID string) (
 }
 `,
     "apps/teamhub/internal/app/handlers_personal_wiki.go": `package app
-func (a *App) hidePersonalMeeting(ctx *gin.Context) {
+func (a *App) hideMeeting(ctx *gin.Context) {
   _, _ = a.voice.HideMeeting(ctx, wiki.TenantID, wiki.OwnerActorID, capID)
 }
 `,
@@ -216,6 +267,40 @@ func (a *App) listAgentMessagePins(ctx *gin.Context) {}
         );
       },
     );
+
+    // #1381 PoC: gutting real inbox handlers while adding an uncalled dead helper must fail closed.
+    withTempRepo(
+      makeGuard33Fixtures({
+        "apps/teamhub/internal/app/contract_server_agent_inbox.go": `package app
+func (a *App) getAgentNeedsYouInbox(ctx *gin.Context) {}
+func (a *App) snoozeAgentNeedsYouInboxItem(ctx *gin.Context) {}
+func (a *App) unsnoozeAgentNeedsYouInboxItem(ctx *gin.Context) {}
+func deadDecoyInboxHelper(ctx *gin.Context) {
+  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "a", "a")
+  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "b", "b")
+  _, _, _, _ = a.authorizeUserArtifactOwnerAction(ctx, "c", "c")
+  _ = SanitizeAgentSensitiveText("decoy")
+}
+`,
+      }),
+      (dir) => {
+        const res = checkAgentPersonalArtifactOwnerAndRoomIsolation(dir);
+        assert.equal(res.ok, false);
+        assert.equal(res.measured.domainAuthCounts.inbox, 0);
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("Handler getAgentNeedsYouInbox"),
+          ),
+          res.violations.join("\n"),
+        );
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("SanitizeAgentSensitiveText()"),
+          ),
+          res.violations.join("\n"),
+        );
+      },
+    );
   });
 
   test("Guard 34 catches Connected Apps SSRF, CLI web open redirect/airgap, ManualResumeRun, and HideMeeting regressions", () => {
@@ -246,6 +331,44 @@ func (s *Service) HideMeeting(ctx context.Context, tid, capID string) (bool, err
         assert.ok(res.violations.some((v) => v.includes("openDirect")));
         assert.ok(res.violations.some((v) => v.includes("ManualResumeRun")));
         assert.ok(res.violations.some((v) => v.includes("HideMeeting")));
+      },
+    );
+
+    // #1381 PoC: replacing fileTransferClient with bare &http.Client{} and keeping an uncalled
+    // dead helper (or putting OwnerActorID HideMeeting only in a dead helper) must fail closed.
+    withTempRepo(
+      makeGuard34Fixtures({
+        "apps/teamhub/internal/agentconnectedapps/files.go": `package agentconnectedapps
+var fileTransferClient = &http.Client{}
+func deadClientDecoy() *http.Client {
+  return netaddr.NewHTTPClient(netaddr.ClientOptions{
+    Policy: netaddr.PolicyPublicOnly,
+    CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+  })
+}
+func (s *Service) StageFile(ctx context.Context) error { return transferFile(ctx, fileTransferClient) }
+`,
+        "apps/teamhub/internal/app/handlers_personal_wiki.go": `package app
+func (a *App) hideMeeting(ctx *gin.Context) {
+  _, _ = a.voice.HideMeeting(ctx, wiki.TenantID, "", capID)
+}
+func (a *App) deadHideDecoy(ctx *gin.Context) {
+  _, _ = a.voice.HideMeeting(ctx, wiki.TenantID, wiki.OwnerActorID, capID)
+}
+`,
+      }),
+      (dir) => {
+        const res =
+          checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(dir);
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes("var fileTransferClient")),
+          res.violations.join("\n"),
+        );
+        assert.ok(
+          res.violations.some((v) => v.includes("hideMeeting handler")),
+          res.violations.join("\n"),
+        );
       },
     );
   });

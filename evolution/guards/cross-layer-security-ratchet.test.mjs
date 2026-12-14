@@ -55,7 +55,10 @@ describe("evolution/guards live cross-layer security & parity ratchets", () => {
     }
     for (const cleanTrailingDotTarget of [
       "secguard-go",
+      "service-kit-ts",
+      "desktop-updater",
       "mobile-go",
+      "android-kt",
       "teamhub-urlpreview",
       "daemon-mcpproxy",
       "daemon-worldradio",
@@ -127,18 +130,24 @@ describe("evolution/guards cross-layer synthetic regression proofs", () => {
         `func ${fnName}(h string) error { return netaddr.ValidatePublicHostSyntax(h) }`,
       ].join("\n");
     const healthyTsGroups = [
+      'export function normalizeHost(h: string): string { return h.trim().toLowerCase().replace(/\\.+$/u, ""); }',
+      "export function validateHostSyntax(h: string): string | undefined { const norm = normalizeHost(h); if (isCanonicalIpLiteral(norm)) return undefined; return undefined; }",
       "if (g0 === 0x0064 && g1 === 0xff9b) { if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; if (g2 === 0x0001) return true; }",
       "if (g0 === 0x2001 && g1 === 0x0000) return true;",
       "if (g0 === 0x2002) return true;",
       "if ((g0 & 0xffc0) === 0xfec0) return true;",
     ].join("\n");
     const healthyTs = [
+      'function normalizeHostLiteral(h: string): string { return h.trim().toLowerCase().replace(/\\.+$/, ""); }',
+      "export function isRestrictedNetworkHost(h: string): boolean { const norm = normalizeHostLiteral(h); return Boolean(parseIpv4Octets(norm) || parseIpv6Bytes(norm)); }",
       "const a = bytes[0]===0x00 && bytes[1]===0x64 && bytes[2]===0xff && bytes[3]===0x9b && bytes[4]===0x00 && bytes[5]===0x01;",
       "const t = bytes[0]===0x20 && bytes[1]===0x01 && bytes[2]===0x00 && bytes[3]===0x00;",
       "const b = bytes[0] === 0x20 && bytes[1] === 0x02;",
       "const c = first === 0xfe && (second & 0xc0) === 0xc0;",
     ].join("\n");
     const healthyKt = [
+      "private fun normalizeHost(h: String): String = h.trim().lowercase().trimEnd('.')",
+      "internal fun isPublicHostSyntax(h: String): Boolean { val norm = normalizeHost(h); parseCanonicalIpv4(norm); parseIpv6(norm); return true }",
       "val a = b[0]==0x00 && b[1]==0x64 && b[2]==0xff && b[3]==0x9b && b[4]==0x00 && b[5]==0x01",
       "val t = b[0]==0x20 && b[1]==0x01 && b[2]==0x00 && b[3]==0x00",
       "val d = b[0] == 0x20 && b[1] == 0x02",
@@ -184,6 +193,8 @@ describe("evolution/guards cross-layer synthetic regression proofs", () => {
     const regressed = {
       ...baseAllHealthy,
       "apps/desktop/src/main/update-feed-policy.ts": [
+        'function normalizeHostLiteral(h: string): string { return h.trim().toLowerCase().replace(/\\.+$/, ""); }',
+        "export function isRestrictedNetworkHost(h: string): boolean { const norm = normalizeHostLiteral(h); return Boolean(parseIpv4Octets(norm) || parseIpv6Bytes(norm)); }",
         "// bytes[0]===0x00 && bytes[1]===0x64 && bytes[2]===0xff && bytes[3]===0x9b && bytes[4]===0x00 && bytes[5]===0x01",
         "/* bytes[0]===0x20 && bytes[1]===0x01 && bytes[2]===0x00 && bytes[3]===0x00 bytes[0] === 0x20 && bytes[1] === 0x02 first === 0xfe && (second & 0xc0) === 0xc0 */",
         "export function isRestrictedIpv6Bytes(bytes: Buffer) { return bytes[0] === 0xff; }",
@@ -269,6 +280,47 @@ describe("evolution/guards cross-layer synthetic regression proofs", () => {
       ]);
       assert.ok(
         res.violations.some((v) => v.includes("169.254.169.254")),
+        res.violations.join("\n"),
+      );
+    });
+
+    // #1381 regression: stripping trailing dot AFTER netip.ParseAddr(host) must NOT satisfy
+    // Guard 17 and must NOT emit bogus ratchetDownCandidates, and TS/Kotlin raw-host parses fail closed.
+    const postParseDotStripRegressed = {
+      ...baseAllHealthy,
+      "apps/teamhub/internal/enterprise/sso/ssrf.go": [
+        "package sso",
+        "func ok(a Addr) bool { return netaddr.IsPublicIP(a) }",
+        "func ValidateEndpointURL(raw string) error {",
+        "  if _, err := netip.ParseAddr(host); err == nil { return nil }",
+        '  host = strings.TrimSuffix(host, ".")',
+        "  _ = host",
+        "  return nil",
+        "}",
+      ].join("\n"),
+      "apps/desktop/src/main/update-feed-policy.ts": [
+        'function normalizeHostLiteral(h: string): string { return h.trim().toLowerCase().replace(/\\.+$/, ""); }',
+        "export function isRestrictedNetworkHost(h: string): boolean { const raw = h.trim(); if (parseIpv4Octets(raw)) return true; const norm = normalizeHostLiteral(raw); return Boolean(parseIpv6Bytes(norm)); }",
+        "const a = bytes[0]===0x00 && bytes[1]===0x64 && bytes[2]===0xff && bytes[3]===0x9b && bytes[4]===0x00 && bytes[5]===0x01;",
+        "const t = bytes[0]===0x20 && bytes[1]===0x01 && bytes[2]===0x00 && bytes[3]===0x00;",
+        "const b = bytes[0] === 0x20 && bytes[1] === 0x02;",
+        "const c = first === 0xfe && (second & 0xc0) === 0xc0;",
+      ].join("\n"),
+    };
+    withFixture(postParseDotStripRegressed, (dir) => {
+      const res = checkCrossPlatformIpv6SsrfParity(dir, {
+        ipv6_ssrf_parity_legacy_gaps: [],
+        ssrf_trailing_dot_ip_legacy_gaps: ["teamhub-sso:trailing_dot_ip"],
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.measured.perTarget["teamhub-sso"].trailingDotOk, false);
+      assert.equal(
+        res.measured.perTarget["desktop-updater"].trailingDotOk,
+        false,
+      );
+      assert.equal(res.ratchetDownCandidates.length, 0);
+      assert.ok(
+        res.violations.some((v) => v.includes("desktop-updater")),
         res.violations.join("\n"),
       );
     });

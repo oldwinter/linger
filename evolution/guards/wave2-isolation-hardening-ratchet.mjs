@@ -127,6 +127,76 @@ function readTsFnBody(strippedTs, fnName) {
   return readBalancedBraces(strippedTs, braceStart);
 }
 
+function goFnReachesPattern(startFnName, patternRe, strippedGo, maxDepth = 4) {
+  const visited = new Set();
+  const dfs = (fnName, depth) => {
+    if (visited.has(fnName)) return false;
+    visited.add(fnName);
+    const body = readGoFnBlock(strippedGo, fnName);
+    if (!body) return false;
+    if (patternRe.test(body)) return true;
+    if (depth >= maxDepth) return false;
+    const callRe = /\b(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*\(/g;
+    let m;
+    while ((m = callRe.exec(body)) !== null) {
+      const callee = m[1];
+      if (!visited.has(callee) && dfs(callee, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return dfs(startFnName, 0);
+}
+
+function readGoVarInitializer(strippedGo, varName) {
+  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(`\\bvar\\s+${escaped}\\b[^=\\n]*=`, "m");
+  const match = declRe.exec(strippedGo);
+  if (!match) return null;
+  const start = match.index;
+  let i = match.index + match[0].length;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let quote = null;
+  let sawDelimiter = false;
+  for (; i < strippedGo.length; i += 1) {
+    const ch = strippedGo[i];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      sawDelimiter = true;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0 && braceDepth === 0 && sawDelimiter) {
+        return strippedGo.slice(start, i + 1);
+      }
+    } else if (ch === "{") {
+      braceDepth += 1;
+      sawDelimiter = true;
+    } else if (ch === "}") {
+      braceDepth -= 1;
+      if (parenDepth === 0 && braceDepth === 0 && sawDelimiter) {
+        return strippedGo.slice(start, i + 1);
+      }
+    } else if (ch === "\n" && parenDepth === 0 && braceDepth === 0) {
+      return strippedGo.slice(start, i);
+    }
+  }
+  return strippedGo.slice(start);
+}
+
 function loadRequiredFiles(repoRoot, guardId, specs) {
   const missing = [];
   const loaded = {};
@@ -253,41 +323,105 @@ export function checkAgentPersonalArtifactOwnerAndRoomIsolation(
     );
   }
 
+  // Per-handler function-body verification across all 6 personal artifact domains (#1274/#1275/#1381):
+  // uncalled dead helpers can never satisfy auth or redaction requirements.
   const artifactDomains = [
-    { key: "widgets", minCalls: 4 },
-    { key: "inbox", minCalls: 3 },
-    { key: "alchemy", minCalls: 5 },
-    { key: "wikiPersonal", minCalls: 7 },
-    { key: "wikiAnnotations", minCalls: 4 },
-    { key: "studio", minCalls: 2 },
+    {
+      key: "widgets",
+      handlers: [
+        "listAgentPinnedWidgets",
+        "createAgentPinnedWidget",
+        "updateAgentPinnedWidget",
+        "deleteAgentPinnedWidget",
+      ],
+    },
+    {
+      key: "inbox",
+      handlers: [
+        "getAgentNeedsYouInbox",
+        "snoozeAgentNeedsYouInboxItem",
+        "unsnoozeAgentNeedsYouInboxItem",
+      ],
+      sanitizeHandlers: ["getAgentNeedsYouInbox"],
+    },
+    {
+      key: "alchemy",
+      handlers: [
+        "getAgentAlchemyStatus",
+        "generateAgentAlchemyTicket",
+        "updateAgentAlchemyTicket",
+        "actAgentAlchemyFlashback",
+        "actAgentAlchemyUndercurrent",
+      ],
+    },
+    {
+      key: "wikiPersonal",
+      handlers: [
+        "getAgentWikiStatus",
+        "refreshAgentWiki",
+        "getAgentWikiPreview",
+        "getAgentWikiGraph",
+        "listAgentWikiRelated",
+        "listAgentWikiMemory",
+        "getAgentWikiMemory",
+      ],
+      sanitizeHandlers: [
+        "getAgentWikiStatus",
+        "getAgentWikiPreview",
+        "getAgentWikiGraph",
+        "listAgentWikiRelated",
+        "listAgentWikiMemory",
+        "getAgentWikiMemory",
+      ],
+    },
+    {
+      key: "wikiAnnotations",
+      handlers: [
+        "listAgentWikiAnnotations",
+        "createAgentWikiAnnotation",
+        "updateAgentWikiAnnotation",
+        "deleteAgentWikiAnnotation",
+      ],
+    },
+    {
+      key: "studio",
+      handlers: ["getAgentStudioSnapshot", "getAgentStudioTimelapse"],
+      redactHandlers: ["getAgentStudioSnapshot", "getAgentStudioTimelapse"],
+    },
   ];
+  const ownerAuthRe = /\bauthorizeUserArtifactOwnerAction\s*\(/;
+  const sanitizeRe = /\bSanitizeAgentSensitiveText\s*\(/;
+  const resolveRedactRe = /\bResolveEffectiveRedact\s*\(/;
   const domainAuthCounts = {};
   for (const domain of artifactDomains) {
-    const count = (
-      loaded[domain.key].match(/\bauthorizeUserArtifactOwnerAction\s*\(/g) ?? []
-    ).length;
-    domainAuthCounts[domain.key] = count;
-    if (count < domain.minCalls) {
-      violations.push(
-        `[${guardId}] ${specs[domain.key].rel} has ${count} authorizeUserArtifactOwnerAction() call(s), below required floor ${domain.minCalls} (#1274).`,
-      );
+    let authedCount = 0;
+    for (const handlerName of domain.handlers) {
+      if (goFnReachesPattern(handlerName, ownerAuthRe, loaded[domain.key], 2)) {
+        authedCount += 1;
+      } else {
+        violations.push(
+          `[${guardId}] Handler ${handlerName} in ${specs[domain.key].rel} must call authorizeUserArtifactOwnerAction() (#1274 / #1381).`,
+        );
+      }
     }
-  }
+    domainAuthCounts[domain.key] = authedCount;
 
-  if (!loaded.inbox.includes("SanitizeAgentSensitiveText(")) {
-    violations.push(
-      `[${guardId}] ${specs.inbox.rel} must redact Needs You inbox fields via SanitizeAgentSensitiveText() (#1275).`,
-    );
-  }
-  if (!loaded.wikiPersonal.includes("SanitizeAgentSensitiveText(")) {
-    violations.push(
-      `[${guardId}] ${specs.wikiPersonal.rel} must redact Personal Wiki/Memory text via SanitizeAgentSensitiveText() (#1275).`,
-    );
-  }
-  if (!loaded.studio.includes("ResolveEffectiveRedact(")) {
-    violations.push(
-      `[${guardId}] ${specs.studio.rel} must enforce ResolveEffectiveRedact() for Studio snapshot/timelapse endpoints (#1275).`,
-    );
+    for (const handlerName of domain.sanitizeHandlers ?? []) {
+      if (!goFnReachesPattern(handlerName, sanitizeRe, loaded[domain.key], 4)) {
+        violations.push(
+          `[${guardId}] Handler ${handlerName} in ${specs[domain.key].rel} must reach SanitizeAgentSensitiveText() in its live response path (#1275 / #1381).`,
+        );
+      }
+    }
+    for (const handlerName of domain.redactHandlers ?? []) {
+      if (
+        !goFnReachesPattern(handlerName, resolveRedactRe, loaded[domain.key], 4)
+      ) {
+        violations.push(
+          `[${guardId}] Handler ${handlerName} in ${specs[domain.key].rel} must reach ResolveEffectiveRedact() in its live execution path (#1275 / #1381).`,
+        );
+      }
+    }
   }
 
   const verifyRoomFn = readGoFnBlock(
@@ -402,13 +536,31 @@ export function checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(
       `[${guardId}] calendarBatchHasOnlyNonDeleteOps in ${specs.connectedAccess.rel} must reject dual operations/requests keys, method override headers, and non-GET/POST/PUT/PATCH methods (#1189).`,
     );
   }
+  // Scope Connected Apps SSRF check strictly to `var fileTransferClient` initializer
+  // (plus any helper directly invoked by that initializer) and verify StageFile uses it (#1189 / #1381).
+  const fileTransferInit = readGoVarInitializer(
+    loaded.connectedFiles,
+    "fileTransferClient",
+  );
+  let fileTransferScope = fileTransferInit ?? "";
+  if (fileTransferInit) {
+    const initCallRe = /\b([A-Za-z_]\w*)\s*\(/g;
+    let im;
+    while ((im = initCallRe.exec(fileTransferInit)) !== null) {
+      const helperBody = readGoFnBlock(loaded.connectedFiles, im[1]);
+      if (helperBody) fileTransferScope += `\n${helperBody}`;
+    }
+  }
+  const stageFileFn = readGoFnBlock(loaded.connectedFiles, "StageFile");
   if (
-    !loaded.connectedFiles.includes("netaddr.NewHTTPClient(") ||
-    !loaded.connectedFiles.includes("netaddr.PolicyPublicOnly") ||
-    !loaded.connectedFiles.includes("http.ErrUseLastResponse")
+    !fileTransferInit ||
+    !fileTransferScope.includes("netaddr.NewHTTPClient(") ||
+    !fileTransferScope.includes("netaddr.PolicyPublicOnly") ||
+    !fileTransferScope.includes("http.ErrUseLastResponse") ||
+    (stageFileFn && !stageFileFn.includes("fileTransferClient"))
   ) {
     violations.push(
-      `[${guardId}] fileTransferClient in ${specs.connectedFiles.rel} must use netaddr.NewHTTPClient(PolicyPublicOnly) with http.ErrUseLastResponse redirect blocking (#1189).`,
+      `[${guardId}] var fileTransferClient in ${specs.connectedFiles.rel} must be initialized with netaddr.NewHTTPClient(PolicyPublicOnly) + http.ErrUseLastResponse and used by StageFile (#1189 / #1381).`,
     );
   }
 
@@ -463,20 +615,25 @@ export function checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(
     );
   }
 
-  // 4. Per-Human meeting hide ownership scoping (#1190).
+  // 4. Per-Human meeting hide ownership scoping (#1190 / #1381).
   const hideMeetingFn = readGoFnBlock(loaded.voiceEvents, "HideMeeting");
   if (!hideMeetingFn || !hideMeetingFn.includes("OwnerActorID")) {
     violations.push(
       `[${guardId}] HideMeeting in ${specs.voiceEvents.rel} must scope hidden state by OwnerActorID (#1190).`,
     );
   }
+  const hideMeetingHandlerFn = readGoFnBlock(
+    loaded.personalWikiHandlers,
+    "hideMeeting",
+  );
   if (
+    !hideMeetingHandlerFn ||
     !/a\.voice\.HideMeeting\s*\([^;\n]*wiki\.OwnerActorID/.test(
-      loaded.personalWikiHandlers,
+      hideMeetingHandlerFn,
     )
   ) {
     violations.push(
-      `[${guardId}] ${specs.personalWikiHandlers.rel} must pass wiki.OwnerActorID to a.voice.HideMeeting() (#1190).`,
+      `[${guardId}] hideMeeting handler in ${specs.personalWikiHandlers.rel} must pass wiki.OwnerActorID to a.voice.HideMeeting() (#1190 / #1381).`,
     );
   }
 
