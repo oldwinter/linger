@@ -565,4 +565,80 @@ describe("This day", () => {
       updatedAt: "",
     });
   });
+
+  it("blocks same-frame double-clicks on TodayPocket Save without triggering self-conflict 409 (#1335)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolvePut!: (value: {
+      date: string;
+      text: string;
+      updated_at: string;
+    }) => void;
+    const putSpy = vi.fn(
+      () =>
+        new Promise<{ date: string; text: string; updated_at: string }>(
+          (resolve) => {
+            resolvePut = resolve;
+          },
+        ),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: [
+        {
+          date: "2026-11-14",
+          text: "Initial note",
+          updated_at: "2026-11-14T08:00:00Z",
+        },
+      ],
+      page: { has_more: false },
+      today: "2026-11-14",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [],
+    }));
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/me/pocket-notes/today",
+      putSpy,
+    );
+
+    const router = createMemoryRouter(
+      [{ element: <DayReviewPage />, path: "/t/:tenantId/library/day" }],
+      { initialEntries: ["/t/tenant-northstar/library/day"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const textarea = await screen.findByLabelText("Today's Pocket Note");
+    fireEvent.change(textarea, { target: { value: "Updated pocket note" } });
+    const saveButton = screen.getByRole("button", { name: "Save to Pocket" });
+
+    fireEvent.click(saveButton);
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+
+    resolvePut({
+      date: "2026-11-14",
+      text: "Updated pocket note",
+      updated_at: "2026-11-14T09:00:00Z",
+    });
+
+    expect(
+      await screen.findByText("Saved. Another Me reads this into memory."),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("alert", {
+        name: "Today's Pocket Note was updated elsewhere.",
+      }),
+    ).toBeNull();
+    expect(putSpy).toHaveBeenCalledTimes(1);
+  });
 });

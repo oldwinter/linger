@@ -19,22 +19,54 @@ import { SettingRow, SettingsCard, SettingsSection } from "./settings-ui";
 
 const FRESHNESS_OPTIONS = [10, 20, 30, 60] as const;
 const DEFAULT_FRESHNESS_MINUTES = 20;
+const MIN_FRESHNESS_MINUTES = 5;
+const MAX_FRESHNESS_MINUTES = 120;
 
 const MAX_RETRY_OPTIONS = [1, 2, 3] as const;
 const DEFAULT_MAX_RETRIES = 2;
+const MIN_MAX_RETRIES = 1;
+const MAX_MAX_RETRIES = 5;
 
 const MAX_CONCURRENT_OPTIONS = [1, 2, 3] as const;
 const DEFAULT_MAX_CONCURRENT = 2;
+const MIN_MAX_CONCURRENT = 1;
+const MAX_MAX_CONCURRENT = 4;
 
 export function restartResumeSettingsQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "restart-resume-settings"] as const;
+}
+
+function normalizeNumericSetting(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    return fallback;
+  }
+  return value;
 }
 
 function buildNumericOptions(
   presets: readonly number[],
   current: number,
 ): readonly number[] {
-  if (presets.includes(current)) return presets;
+  if (
+    typeof current !== "number" ||
+    !Number.isFinite(current) ||
+    !Number.isInteger(current) ||
+    current <= 0 ||
+    presets.includes(current)
+  ) {
+    return presets;
+  }
   return [...presets, current].sort((a, b) => a - b);
 }
 
@@ -161,19 +193,37 @@ export function RestartRecoverySettings({
     );
   }
 
+  const enabled = Boolean(settings.enabled);
+  const stalenessWindowMinutes = normalizeNumericSetting(
+    settings.staleness_window_minutes,
+    DEFAULT_FRESHNESS_MINUTES,
+    MIN_FRESHNESS_MINUTES,
+    MAX_FRESHNESS_MINUTES,
+  );
+  const maxAutoAttempts = normalizeNumericSetting(
+    settings.max_auto_attempts,
+    DEFAULT_MAX_RETRIES,
+    MIN_MAX_RETRIES,
+    MAX_MAX_RETRIES,
+  );
+  const maxConcurrentResumes = normalizeNumericSetting(
+    settings.max_concurrent_resumes,
+    DEFAULT_MAX_CONCURRENT,
+    MIN_MAX_CONCURRENT,
+    MAX_MAX_CONCURRENT,
+  );
+  const resumeAfterManualQuit = Boolean(settings.resume_after_manual_quit);
+
   const freshnessOptions = buildNumericOptions(
     FRESHNESS_OPTIONS,
-    settings.staleness_window_minutes,
+    stalenessWindowMinutes,
   );
-  const retryOptions = buildNumericOptions(
-    MAX_RETRY_OPTIONS,
-    settings.max_auto_attempts,
-  );
+  const retryOptions = buildNumericOptions(MAX_RETRY_OPTIONS, maxAutoAttempts);
   const concurrentOptions = buildNumericOptions(
     MAX_CONCURRENT_OPTIONS,
-    settings.max_concurrent_resumes,
+    maxConcurrentResumes,
   );
-  const expertDisabled = saving || !settings.enabled;
+  const expertDisabled = saving || !enabled;
 
   return (
     <SettingsSection
@@ -202,7 +252,7 @@ export function RestartRecoverySettings({
         >
           <input
             aria-label={t(m.autoResumeLabel)}
-            checked={settings.enabled}
+            checked={enabled}
             className="agent-connector-switch"
             data-testid="restart-recovery-enabled-switch"
             disabled={saving}
@@ -216,7 +266,7 @@ export function RestartRecoverySettings({
         {isExpert ? (
           <>
             <SettingRow
-              className={cn(!settings.enabled && "opacity-60")}
+              className={cn(!enabled && "opacity-60")}
               description={t(m.freshnessWindowDescription)}
               label={t(m.freshnessWindowLabel)}
             >
@@ -229,12 +279,12 @@ export function RestartRecoverySettings({
                     const parsed = Number.parseInt(value, 10);
                     if (
                       Number.isFinite(parsed) &&
-                      parsed !== settings.staleness_window_minutes
+                      parsed !== stalenessWindowMinutes
                     ) {
                       applyPatch({ staleness_window_minutes: parsed });
                     }
                   }}
-                  value={String(settings.staleness_window_minutes)}
+                  value={String(stalenessWindowMinutes)}
                   variant="pill"
                 >
                   {freshnessOptions.map((minutes) => (
@@ -249,7 +299,7 @@ export function RestartRecoverySettings({
             </SettingRow>
 
             <SettingRow
-              className={cn(!settings.enabled && "opacity-60")}
+              className={cn(!enabled && "opacity-60")}
               description={t(m.maxRetriesDescription)}
               label={t(m.maxRetriesLabel)}
             >
@@ -260,14 +310,11 @@ export function RestartRecoverySettings({
                   disabled={expertDisabled}
                   onValueChange={(value) => {
                     const parsed = Number.parseInt(value, 10);
-                    if (
-                      Number.isFinite(parsed) &&
-                      parsed !== settings.max_auto_attempts
-                    ) {
+                    if (Number.isFinite(parsed) && parsed !== maxAutoAttempts) {
                       applyPatch({ max_auto_attempts: parsed });
                     }
                   }}
-                  value={String(settings.max_auto_attempts)}
+                  value={String(maxAutoAttempts)}
                   variant="pill"
                 >
                   {retryOptions.map((count) => (
@@ -282,7 +329,7 @@ export function RestartRecoverySettings({
             </SettingRow>
 
             <SettingRow
-              className={cn(!settings.enabled && "opacity-60")}
+              className={cn(!enabled && "opacity-60")}
               description={t(m.maxConcurrentDescription)}
               label={t(m.maxConcurrentLabel)}
             >
@@ -295,12 +342,12 @@ export function RestartRecoverySettings({
                     const parsed = Number.parseInt(value, 10);
                     if (
                       Number.isFinite(parsed) &&
-                      parsed !== settings.max_concurrent_resumes
+                      parsed !== maxConcurrentResumes
                     ) {
                       applyPatch({ max_concurrent_resumes: parsed });
                     }
                   }}
-                  value={String(settings.max_concurrent_resumes)}
+                  value={String(maxConcurrentResumes)}
                   variant="pill"
                 >
                   {concurrentOptions.map((count) => (
@@ -315,7 +362,7 @@ export function RestartRecoverySettings({
             </SettingRow>
 
             <SettingRow
-              className={cn(!settings.enabled && "opacity-60")}
+              className={cn(!enabled && "opacity-60")}
               description={t(m.manualQuitDescription)}
               label={t(m.manualQuitLabel)}
             >
@@ -326,13 +373,13 @@ export function RestartRecoverySettings({
                   disabled={expertDisabled}
                   onValueChange={(value) => {
                     const resumeAfterQuit = value === "auto";
-                    if (resumeAfterQuit !== settings.resume_after_manual_quit) {
+                    if (resumeAfterQuit !== resumeAfterManualQuit) {
                       applyPatch({
                         resume_after_manual_quit: resumeAfterQuit,
                       });
                     }
                   }}
-                  value={settings.resume_after_manual_quit ? "auto" : "manual"}
+                  value={resumeAfterManualQuit ? "auto" : "manual"}
                   variant="pill"
                 >
                   <SelectItem value="manual">

@@ -1,5 +1,5 @@
 import { useMutation, useMutationState } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import type {
@@ -35,6 +35,7 @@ export function AgentRunStopButton({
 }) {
   const t = useT();
   const [requestId] = useState(createTeamHubIdempotencyKey);
+  const inFlightRunIdRef = useRef<string | null>(null);
   const mutationKey = ["room-stop", ...scopeKey, controlKey];
   const previous = useMutationState({
     filters: {
@@ -48,6 +49,11 @@ export function AgentRunStopButton({
   const mutation = useMutation({
     mutationKey,
     mutationFn: (variables: StopVariables) => cancel(variables.requestId),
+    onSettled: (_data, _error, variables) => {
+      if (inFlightRunIdRef.current === variables.runId) {
+        inFlightRunIdRef.current = null;
+      }
+    },
     // The Run status that the Stop ends arrives on the event stream.
     retry: false,
   });
@@ -65,15 +71,19 @@ export function AgentRunStopButton({
         size="compact"
         className="h-7 px-1.5 text-[12px] font-medium text-app-muted hover:bg-transparent hover:text-app-danger"
         disabled={stopping || stopped}
-        onClick={() =>
+        onClick={() => {
+          if (stopping || stopped || inFlightRunIdRef.current === runId) {
+            return;
+          }
+          inFlightRunIdRef.current = runId;
           mutation.mutate({
             requestId:
               previous?.status === "error"
                 ? (previous.variables as StopVariables).requestId
                 : requestId,
             runId,
-          })
-        }
+          });
+        }}
         aria-label={t(m.stopAgentTask, { name })}
       >
         {stopping ? t(m.stopping) : stopped ? t(m.stopped) : t(m.stop)}
@@ -108,6 +118,7 @@ export function AgentRunResendButton({
   scopeKey: readonly string[];
 }) {
   const t = useT();
+  const inFlightRunIdRef = useRef<string | null>(null);
   const mutationKey = ["room-resend", ...scopeKey, controlKey];
   const previous = useMutationState({
     filters: {
@@ -120,6 +131,11 @@ export function AgentRunResendButton({
   const mutation = useMutation({
     mutationKey,
     mutationFn: (_runId: string) => redeliver(),
+    onSettled: (_data, _error, settledRunId) => {
+      if (inFlightRunIdRef.current === settledRunId) {
+        inFlightRunIdRef.current = null;
+      }
+    },
     retry: false,
   });
   const state = previous ?? mutation;
@@ -141,7 +157,16 @@ export function AgentRunResendButton({
         size="compact"
         className="h-7 px-1.5 text-[12px] font-medium text-app-muted hover:bg-transparent hover:text-app-ink"
         disabled={state.status === "pending"}
-        onClick={() => mutation.mutate(runId)}
+        onClick={() => {
+          if (
+            state.status === "pending" ||
+            inFlightRunIdRef.current === runId
+          ) {
+            return;
+          }
+          inFlightRunIdRef.current = runId;
+          mutation.mutate(runId);
+        }}
         aria-label={t(m.resendFollowUp, { name })}
       >
         {t(m.resend)}

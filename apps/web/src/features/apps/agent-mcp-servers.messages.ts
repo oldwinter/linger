@@ -34,6 +34,8 @@ export const agentMcpServerMessages = defineMessages("agentMcpServers", {
   transportStreamableHttp: "Streamable HTTP",
   transportSse: "SSE",
   transportStdio: "Stdio (allowlisted)",
+  transportCustom: "Other ({transport})",
+  transportUnknown: "Unknown transport",
   urlLabel: "HTTPS endpoint URL",
   urlPlaceholder: "https://mcp.example.com/v1",
   bearerTokenLabel: "Bearer token (optional, write-only)",

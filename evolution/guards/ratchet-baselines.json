@@ -80,23 +80,7 @@
     "web-installer:zone_id"
   ],
   "readonly_git_diff_non_value_flag_legacy_sites": ["-U"],
-  "web_proxy_openapi_prefix_legacy_gaps": [
-    "static-host-proxy:/channels/v1",
-    "static-host-proxy:/hooks/v1",
-    "static-host-proxy:/v1/enterprise",
-    "static-host-proxy:/v1/rooms",
-    "static-host-proxy:/v1/tenants",
-    "static-host-reserved:/channels/v1",
-    "static-host-reserved:/hooks/v1",
-    "static-host-reserved:/v1/enterprise",
-    "static-host-reserved:/v1/rooms",
-    "static-host-reserved:/v1/tenants",
-    "vite-proxy:/channels/v1",
-    "vite-proxy:/hooks/v1",
-    "vite-proxy:/v1/enterprise",
-    "vite-proxy:/v1/rooms",
-    "vite-proxy:/v1/tenants"
-  ],
+  "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [
     "GetForTargetAgent",
     "ListForTargetAgent"

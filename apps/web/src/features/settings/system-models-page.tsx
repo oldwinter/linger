@@ -1,6 +1,6 @@
 import { Activity01Icon, ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -188,10 +188,16 @@ export function SystemModelsPage() {
   const topologyUrl = `/t/${encodeURIComponent(tenantId)}/settings/models?tab=local&section=topology`;
   const systemMonitorUrl = `/t/${encodeURIComponent(tenantId)}/settings/system`;
 
+  const inFlightWorkloadsRef = useRef(new Set<TeamHubSystemWorkloadKind>());
+
   async function saveWorkload(
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
   ): Promise<boolean> {
+    if (inFlightWorkloadsRef.current.has(workloadKind)) {
+      return false;
+    }
+    inFlightWorkloadsRef.current.add(workloadKind);
     const { title: workloadTitle } = resolveWorkloadCopy(workloadKind, t);
     setFeedbackByWorkload((previous) => ({
       ...previous,
@@ -215,6 +221,8 @@ export function SystemModelsPage() {
         },
       }));
       return false;
+    } finally {
+      inFlightWorkloadsRef.current.delete(workloadKind);
     }
   }
 
@@ -406,6 +414,7 @@ function WorkloadRouteCard({
   const [pendingAction, setPendingAction] = useState<"reset" | "save" | null>(
     null,
   );
+  const actionInFlightRef = useRef(false);
   const busy = saving || pendingAction !== null;
   const serverSignature = routeServerSignature(item);
   const [draftState, setDraftState] = useState<{
@@ -510,7 +519,8 @@ function WorkloadRouteCard({
   }
 
   async function handleResetToAnotherMe() {
-    if (busy) return;
+    if (busy || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setPendingAction("reset");
     try {
       const ok = await onSave({ mode: "follow_another_me" });
@@ -521,6 +531,7 @@ function WorkloadRouteCard({
         });
       }
     } finally {
+      actionInFlightRef.current = false;
       setPendingAction(null);
     }
   }
@@ -535,12 +546,13 @@ function WorkloadRouteCard({
   }
 
   async function handleSave() {
-    if (busy) return;
+    if (busy || actionInFlightRef.current) return;
     if (draft.mode === "follow_another_me") {
       await handleResetToAnotherMe();
       return;
     }
     if (!canSaveCustom) return;
+    actionInFlightRef.current = true;
     setPendingAction("save");
     try {
       await onSave({
@@ -558,6 +570,7 @@ function WorkloadRouteCard({
           : {}),
       });
     } finally {
+      actionInFlightRef.current = false;
       setPendingAction(null);
     }
   }

@@ -18,6 +18,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { AgentSkillsManager } from "./agent-skills-manager";
 import {
   readRecentSkillKeys,
   recordRecentSkillKey,
@@ -444,6 +445,247 @@ describe("SkillsSettingsPage", () => {
 
     await waitFor(() => expect(scanSpy).toHaveBeenCalledOnce());
     expect(screen.getByTestId("local-skill-count")).toHaveTextContent("0");
+  });
+
+  it("blocks same-frame double-clicks on AgentSkillsManager toggle, bind, save config, and unbind without stale-version 409 (#1334)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const agentId = "actor-codex";
+    let bindingVersion = 4;
+    let enabled = true;
+    let boundLibrary = false;
+    let removed = false;
+
+    runtime.seed.skillManifests = [
+      {
+        access_scope: "owner",
+        availability: "active",
+        config_schema: {
+          properties: { strict: { type: "boolean" } },
+          type: "object",
+        },
+        created_at: "2026-12-01T00:00:00Z",
+        created_by_actor_id: "actor-jenny",
+        description: "Audit code thoroughly.",
+        file_count: 1,
+        manifest_version: "1.0.0",
+        name: "code-audit",
+        owner_actor_id: "actor-jenny",
+        package_name: "code-audit",
+        package_sha256: "a".repeat(64),
+        size_bytes: 256,
+        skill_id: "skill-code-audit",
+        tenant_id: "tenant-northstar",
+        updated_at: "2026-12-01T00:00:00Z",
+        updated_by_actor_id: "actor-jenny",
+      },
+      {
+        access_scope: "owner",
+        availability: "active",
+        config_schema: {},
+        created_at: "2026-12-02T00:00:00Z",
+        created_by_actor_id: "actor-jenny",
+        description: "Format release notes.",
+        file_count: 1,
+        manifest_version: "1.0.0",
+        name: "release-notes",
+        owner_actor_id: "actor-jenny",
+        package_name: "release-notes",
+        package_sha256: "b".repeat(64),
+        size_bytes: 256,
+        skill_id: "skill-release-notes",
+        tenant_id: "tenant-northstar",
+        updated_at: "2026-12-02T00:00:00Z",
+        updated_by_actor_id: "actor-jenny",
+      },
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: bindingVersion,
+        items: [
+          ...(!removed
+            ? [
+                {
+                  agent_actor_id: params.agentId,
+                  binding_version: bindingVersion,
+                  config: { strict: false },
+                  enabled,
+                  id: "binding-code-audit",
+                  skill: {
+                    manifest_version: "1.0.0",
+                    skill_id: "skill-code-audit",
+                  },
+                  tenant_id: "tenant-northstar",
+                  updated_at: "2026-12-03T00:00:00Z",
+                  updated_by_actor_id: "actor-jenny",
+                },
+              ]
+            : []),
+          ...(boundLibrary
+            ? [
+                {
+                  agent_actor_id: params.agentId,
+                  binding_version: bindingVersion,
+                  config: {},
+                  enabled: true,
+                  id: "binding-release-notes",
+                  skill: {
+                    manifest_version: "1.0.0",
+                    skill_id: "skill-release-notes",
+                  },
+                  tenant_id: "tenant-northstar",
+                  updated_at: "2026-12-03T00:00:00Z",
+                  updated_by_actor_id: "actor-jenny",
+                },
+              ]
+            : []),
+        ],
+      }),
+    );
+
+    let releasePut!: () => void;
+    const putSpy = vi.fn(({ body, params }) => {
+      const payload = body as {
+        config: Record<string, unknown>;
+        enabled: boolean;
+        expected_binding_version: number;
+        manifest_version: string;
+      };
+      return new Promise((resolve) => {
+        releasePut = () => {
+          expect(payload.expected_binding_version).toBe(bindingVersion);
+          bindingVersion += 1;
+          if (params.skillId === "skill-code-audit") {
+            enabled = payload.enabled;
+          }
+          if (params.skillId === "skill-release-notes") {
+            boundLibrary = true;
+          }
+          resolve({
+            agent_actor_id: params.agentId,
+            binding_version: bindingVersion,
+            config: payload.config,
+            enabled: payload.enabled,
+            id: `binding-${params.skillId}`,
+            skill: {
+              manifest_version: payload.manifest_version,
+              skill_id: params.skillId,
+            },
+            tenant_id: "tenant-northstar",
+            updated_at: "2026-12-04T00:00:00Z",
+            updated_by_actor_id: "actor-jenny",
+          });
+        };
+      });
+    });
+
+    let releaseDelete!: () => void;
+    const deleteSpy = vi.fn(
+      () =>
+        new Promise<undefined>((resolve) => {
+          releaseDelete = () => {
+            bindingVersion += 1;
+            removed = true;
+            resolve(undefined);
+          };
+        }),
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}",
+      putSpy,
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}",
+      deleteSpy,
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <AgentSkillsManager agentId={agentId} tenantId="tenant-northstar" />
+          ),
+          path: "/t/:tenantId/agents/:agentId/can-do",
+        },
+      ],
+      { initialEntries: [`/t/tenant-northstar/agents/${agentId}/can-do`] },
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Rapid double-click on Disable fires only one PUT.
+    const disableButton = await screen.findByRole("button", {
+      name: "Disable",
+    });
+    fireEvent.click(disableButton);
+    fireEvent.click(disableButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    releasePut();
+    expect(await screen.findByRole("button", { name: "Enable" })).toBeVisible();
+    expect(putSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Rapid double-click on Save config fires only one PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    const configTextarea = screen.getByRole("textbox");
+    fireEvent.change(configTextarea, {
+      target: { value: '{"strict": true}' },
+    });
+    const saveConfigButton = screen.getByRole("button", {
+      name: "Save config",
+    });
+    fireEvent.click(saveConfigButton);
+    fireEvent.click(saveConfigButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(2));
+    releasePut();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Save config" })).toBeNull(),
+    );
+    expect(putSpy).toHaveBeenCalledTimes(2);
+
+    // 3. Rapid double-click on Bind from Library fires only one PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Add from Library" }));
+    const bindButton = await screen.findByRole("button", { name: "Bind" });
+    fireEvent.click(bindButton);
+    fireEvent.click(bindButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(3));
+    releasePut();
+    await waitFor(() =>
+      expect(screen.getByText("/release-notes")).toBeVisible(),
+    );
+    expect(putSpy).toHaveBeenCalledTimes(3);
+
+    // 4. Rapid double-click on Unbind fires only one DELETE.
+    const unbindButton = screen.getByRole("button", {
+      name: "Remove code-audit",
+    });
+    fireEvent.click(unbindButton);
+    fireEvent.click(unbindButton);
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
+    releaseDelete();
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Custom Skills" })).queryByText(
+          "/code-audit",
+        ),
+      ).toBeNull(),
+    );
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
   });
 });
 

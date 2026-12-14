@@ -68,7 +68,8 @@ export function createRunStatusTransport({
           const list = await client.listRoomRunStatuses(input.roomId);
           if (disposed || current !== loads) return;
           const announced = runs;
-          runs = new Map(list.items.map((run) => [run.id, run]));
+          const items = Array.isArray(list?.items) ? list.items : [];
+          runs = new Map(items.map((run) => [run.id, run]));
           // An announcement that arrived during the read and is newer than
           // the snapshot survives it.
           for (const [id, run] of announced) {

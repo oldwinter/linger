@@ -4,7 +4,9 @@ import {
   createRunStatusTransport,
   endedRunRereadMs,
 } from "./run-status-transport";
+import { createTeamHubRunStatusClient } from "./teamhub-run-status-client";
 import { TeamHubError } from "./teamhub-error";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TeamHubEventSignal } from "./event-transport";
 import type {
   TeamHubRoomEvent,
@@ -308,6 +310,47 @@ describe("Run status transport", () => {
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(endedRunRereadMs);
     expect(harness.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("normalizes Go nil items from /v0/rooms/:id/run-statuses without entering an infinite retry loop (#1242)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { client, server } = createTestTeamHubRuntime();
+    const listSpy = vi.fn(() => ({
+      items: null as unknown as TeamHubRoomRunStatus[],
+    }));
+    server.on("GET", "/v0/rooms/{roomId}/run-statuses", listSpy);
+    server.on("GET", "/v0/tasks/{taskId}/runtime-presentation-runs", () => ({
+      active_items: null as unknown as TeamHubRoomRunStatus[],
+      has_more: false,
+      history_items: null as unknown as TeamHubRoomRunStatus[],
+    }));
+
+    const runStatusClient = createTeamHubRunStatusClient(client.api);
+    const transport = createRunStatusTransport({
+      client: runStatusClient,
+      events: { subscribeSignals: () => () => undefined },
+    });
+    const onCollection = vi.fn();
+    const onError = vi.fn();
+    const unsubscribe = transport.subscribe({
+      onCollection,
+      onError,
+      onSessionExpired: vi.fn(),
+      roomId: "room-alpha",
+    });
+
+    await vi.waitFor(() => expect(onCollection).toHaveBeenCalledWith([]));
+    expect(onError).not.toHaveBeenCalled();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(5_000);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    unsubscribe();
+
+    const activities = await runStatusClient.workItems.listActivities("task-1");
+    expect(activities.active_items).toEqual([]);
+    expect(activities.history_items).toEqual([]);
   });
 });
 

@@ -19,9 +19,26 @@ const MULTILINGUAL_LANGUAGE_COUNT = 10;
 interface VoiceModelTraits {
   readonly disk_size_bytes: number;
   readonly id: string;
-  readonly language_count: number;
-  readonly languages?: readonly string[];
-  readonly quality_rating?: string;
+  readonly language_count?: number | null;
+  readonly languages?: readonly string[] | null;
+  readonly quality_rating?: string | null;
+}
+
+function resolveLanguageCount(
+  model: Pick<VoiceModelTraits, "language_count" | "languages">,
+): number {
+  if (
+    typeof model.language_count === "number" &&
+    Number.isFinite(model.language_count) &&
+    model.language_count > 0
+  ) {
+    return Math.trunc(model.language_count);
+  }
+  return Array.isArray(model.languages)
+    ? model.languages.filter(
+        (code) => typeof code === "string" && code.trim().length > 0,
+      ).length
+    : 0;
 }
 
 const LANGUAGE_NAME_MESSAGES: Readonly<Record<string, Message<string>>> = {
@@ -91,7 +108,7 @@ function baseCapability(
   if (compactPeerPresent && isCompactMultilingualSpeechModel(model))
     return m.capabilityTiny;
   if (model.quality_rating === "high-multilingual") return m.capabilityAccurate;
-  if (model.language_count >= MULTILINGUAL_LANGUAGE_COUNT)
+  if (resolveLanguageCount(model) >= MULTILINGUAL_LANGUAGE_COUNT)
     return m.capabilityMultilingual;
   if (model.disk_size_bytes > 0 && model.disk_size_bytes < TINY_MODEL_BYTES)
     return m.capabilityTiny;
@@ -138,18 +155,22 @@ export function voiceModelCapabilityLabels(
 
 function resolveNamedLanguages(
   model: VoiceModelTraits,
+  effectiveCount: number,
   t: Translate,
 ): string | undefined {
   if (
-    model.language_count < 1 ||
-    model.language_count > 2 ||
-    !model.languages ||
+    effectiveCount < 1 ||
+    effectiveCount > 2 ||
+    !Array.isArray(model.languages) ||
     model.languages.length === 0
   ) {
     return undefined;
   }
   const codes: string[] = [];
   for (const raw of model.languages) {
+    if (typeof raw !== "string") {
+      return undefined;
+    }
     const primary = raw.trim().toLowerCase().split(/[-_]/u)[0] ?? "";
     if (!primary || !Object.hasOwn(LANGUAGE_NAME_MESSAGES, primary)) {
       return undefined;
@@ -158,7 +179,7 @@ function resolveNamedLanguages(
       codes.push(primary);
     }
   }
-  if (codes.length !== model.language_count) {
+  if (codes.length !== effectiveCount) {
     return undefined;
   }
   codes.sort((left, right) => Number(right === "en") - Number(left === "en"));
@@ -172,7 +193,11 @@ function resolveNamedLanguages(
 /** The one line under a model's trait: named languages (up to 2) or count, and its size. */
 export function voiceModelSummary(model: VoiceModelTraits, t: Translate) {
   const size = formatSpeechSize(model.disk_size_bytes, t);
-  const namedLanguages = resolveNamedLanguages(model, t);
+  const languageCount = resolveLanguageCount(model);
+  if (languageCount <= 0) {
+    return size;
+  }
+  const namedLanguages = resolveNamedLanguages(model, languageCount, t);
   if (namedLanguages) {
     return t(m.modelSummaryNamed, {
       languages: namedLanguages,
@@ -180,7 +205,7 @@ export function voiceModelSummary(model: VoiceModelTraits, t: Translate) {
     });
   }
   return t(m.modelSummary, {
-    count: model.language_count,
+    count: languageCount,
     size,
   });
 }

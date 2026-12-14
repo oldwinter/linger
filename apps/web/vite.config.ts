@@ -108,6 +108,33 @@ export function resolveDevelopmentProxy(
       ws: true,
       xfwd: true,
     },
+    // External channel callbacks and inbound webhooks are served by TeamHub.
+    "/channels/v1": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
+    "/hooks/v1": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
+    // Enterprise OpenAI-compatible inference and L2 Restart-Resume v1 routes.
+    "/v1/enterprise": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
+    "/v1/rooms": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
+    "/v1/tenants": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
     // Offline Local Voice Companion HTTP endpoints are served by TeamHub on
     // the same origin.
     "/v1/voice-companion": {

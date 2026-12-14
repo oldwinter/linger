@@ -696,4 +696,71 @@ describe("Settings › Phones", () => {
       await within(dialog).findByRole("button", { name: "Copied" }),
     ).toBeVisible();
   });
+
+  it("blocks same-frame rapid double-clicks on Approve and Remove phone actions (#1335)", async () => {
+    let phones: PairedPhone[] = [
+      { ...iphone, status: "pending", confirmation_code: "042137" },
+      pixel,
+    ];
+    const runtime = renderPage(() => phones);
+
+    let resolveApprove!: () => void;
+    const approveSpy = vi.fn(
+      () =>
+        new Promise<undefined>((resolve) => {
+          resolveApprove = () => {
+            phones = [{ ...iphone, status: "approved" }, pixel];
+            resolve(undefined);
+          };
+        }),
+    );
+    let resolveRemove!: () => void;
+    const removeSpy = vi.fn(
+      () =>
+        new Promise<undefined>((resolve) => {
+          resolveRemove = () => {
+            phones = [{ ...iphone, status: "approved" }];
+            resolve(undefined);
+          };
+        }),
+    );
+    runtime.server.on("POST", "/v0/me/phones/{phoneId}/approve", approveSpy);
+    runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", removeSpy);
+
+    const list = await screen.findByRole("list", { name: "Paired phones" });
+    const approveButton = within(list).getByRole("button", { name: "Approve" });
+    fireEvent.click(approveButton);
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(approveSpy).toHaveBeenCalledTimes(1));
+
+    resolveApprove();
+    await waitFor(() =>
+      expect(
+        within(list).queryByRole("button", { name: "Approve" }),
+      ).toBeNull(),
+    );
+    expect(approveSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Actions for Ana's Pixel" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
+    const removeDialog = screen.getByRole("dialog", {
+      name: "Remove Ana's Pixel?",
+    });
+    const confirmRemove = within(removeDialog).getByRole("button", {
+      name: "Remove",
+    });
+    fireEvent.click(confirmRemove);
+    fireEvent.click(confirmRemove);
+    await waitFor(() => expect(removeSpy).toHaveBeenCalledTimes(1));
+
+    resolveRemove();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Remove Ana's Pixel?" }),
+      ).toBeNull(),
+    );
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+  });
 });

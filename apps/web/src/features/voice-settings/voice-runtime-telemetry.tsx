@@ -11,6 +11,7 @@ import type {
   TeamHubLocalTtsRuntime,
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -31,6 +32,33 @@ type VoiceRuntimeSnapshot = Pick<
   | "state"
   | "vram_used_bytes"
 >;
+
+const QUALITY_RATING_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  accurate: m.specQualityAccurate,
+  balanced: m.specQualityBalanced,
+  compact: m.specQualityCompact,
+  fast: m.specQualityFast,
+  "fast-bilingual": m.specQualityFastBilingual,
+  "fast-cjk": m.specQualityFastCjk,
+  "fast-english": m.specQualityFastEnglish,
+  "fast-multilingual": m.specQualityFastMultilingual,
+  "high-multilingual": m.specQualityHighMultilingual,
+  standard: m.specQualityStandard,
+  "studio-multilingual": m.specQualityStudioMultilingual,
+  tiny: m.specQualityTiny,
+};
+
+export function speechQualityRatingLabel(
+  rating: string | null | undefined,
+  t: Translate,
+): string | undefined {
+  if (typeof rating !== "string") return undefined;
+  const normalized = rating.trim().toLowerCase().replace(/_/gu, "-");
+  if (!normalized || !Object.hasOwn(QUALITY_RATING_MESSAGES, normalized)) {
+    return undefined;
+  }
+  return t(QUALITY_RATING_MESSAGES[normalized]!);
+}
 
 function effectiveDeviceLabel(
   device: TeamHubLocalSpeechEffectiveDevice | undefined,
@@ -268,8 +296,9 @@ export function SpeechModelSpecStrip({
     );
   }
   specs.push(t(model.gpu_supported ? m.specGpuSupported : m.specCpuOnly));
-  if (model.quality_rating) {
-    specs.push(model.quality_rating);
+  const qualityLabel = speechQualityRatingLabel(model.quality_rating, t);
+  if (qualityLabel) {
+    specs.push(qualityLabel);
   }
   if (model.license?.trim()) {
     specs.push(model.license.trim());
@@ -283,7 +312,10 @@ export function SpeechModelSpecStrip({
       data-speech-model-specs={model.id}
     >
       {specs.map((spec, idx) => (
-        <span className="inline-flex items-center gap-1.5" key={spec}>
+        <span
+          className="inline-flex items-center gap-1.5"
+          key={`${idx}-${spec}`}
+        >
           {idx > 0 ? <span aria-hidden="true">·</span> : null}
           <span>{spec}</span>
         </span>
@@ -339,7 +371,10 @@ export function TtsModelSpecStrip({
       data-tts-model-specs={model.id}
     >
       {specs.map((spec, idx) => (
-        <span className="inline-flex items-center gap-1.5" key={spec}>
+        <span
+          className="inline-flex items-center gap-1.5"
+          key={`${idx}-${spec}`}
+        >
           {idx > 0 ? <span aria-hidden="true">·</span> : null}
           <span>{spec}</span>
         </span>

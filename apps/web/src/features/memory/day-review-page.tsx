@@ -10,7 +10,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Link,
   useBlocker,
@@ -579,6 +579,7 @@ function TodayPocket({
 
   const text = draft ? draft.text : storedText;
   const isDirty = draft !== null && draft.text !== storedText;
+  const savingRef = useRef(false);
   const save = useMutation({
     mutationFn: (input: { expectedUpdatedAt?: string; text: string }) =>
       teamHubData(
@@ -610,6 +611,9 @@ function TodayPocket({
           serverUpdatedAt: storedUpdatedAt ?? "",
         });
       }
+    },
+    onSettled: () => {
+      savingRef.current = false;
     },
     onSuccess: (note) => {
       setServerConflict(null);
@@ -654,9 +658,15 @@ function TodayPocket({
     });
   }
 
+  function submitSave(input: { expectedUpdatedAt?: string; text: string }) {
+    if (savingRef.current || save.isPending) return;
+    savingRef.current = true;
+    save.mutate(input);
+  }
+
   function handleOverwrite() {
     if (!conflict) return;
-    save.mutate({
+    submitSave({
       expectedUpdatedAt: conflict.serverUpdatedAt,
       text,
     });
@@ -668,7 +678,7 @@ function TodayPocket({
       onSubmit={(event) => {
         event.preventDefault();
         if (conflict) return;
-        save.mutate({
+        submitSave({
           expectedUpdatedAt: draft?.baseUpdatedAt ?? storedUpdatedAt,
           text,
         });

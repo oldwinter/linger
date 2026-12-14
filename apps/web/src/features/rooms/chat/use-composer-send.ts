@@ -1,3 +1,5 @@
+import { useRef } from "react";
+
 import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type { VoiceDocumentSelection } from "../room-drafts";
@@ -71,7 +73,12 @@ export function useComposerSend({
   voice: { voiceMaterials, voiceMode },
   voiceModeTarget,
 }: ComposerSendInput) {
+  const sendingRef = useRef(false);
+
   async function send(overrideDeliveryMode?: TeamHubMessageDeliveryMode) {
+    if (sendingRef.current) {
+      return;
+    }
     const effectiveDeliveryMode = overrideDeliveryMode ?? deliveryMode;
     const normalized = body.trim();
 
@@ -124,12 +131,13 @@ export function useComposerSend({
       return;
     }
 
+    sendingRef.current = true;
     setSubmitting(true);
-    const committedAttachments = selectedFiles;
-    const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
-    const committedDocumentContexts = documentContexts;
-    const hasMentionTokens = Object.keys(mentionTokens).length > 0;
     try {
+      const committedAttachments = selectedFiles;
+      const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
+      const committedDocumentContexts = documentContexts;
+      const hasMentionTokens = Object.keys(mentionTokens).length > 0;
       const value: MessageComposition = {
         ...(attachmentIdempotencyKey && onStageAttachment
           ? {
@@ -184,18 +192,19 @@ export function useComposerSend({
       selectedSkillsRef.current = [];
       onDidSend?.(effectiveDeliveryMode);
     } catch (error) {
-      setDocumentContexts(committedDocumentContexts);
+      setDocumentContexts(documentContexts);
       selectedMentionsRef.current = mentions;
       selectedMentionTokensRef.current = mentionTokens;
       selectedDocumentsRef.current = documentReferences;
       selectedSkillsRef.current = skillReferences;
-      updateBody(normalized, committedDocumentContexts);
+      updateBody(normalized, documentContexts);
       setMessageError(
         error instanceof Error
           ? error.message
           : translate(composerMessages.messageNotSent),
       );
     } finally {
+      sendingRef.current = false;
       setSubmitting(false);
     }
   }

@@ -195,3 +195,96 @@ it("says when there is nothing to resend and keeps the outcome across remounts",
   again.unmount();
   queryClient.clear();
 });
+
+it("deduplicates same-frame rapid double-clicks on Stop and Resend with synchronous locks (#1308)", async () => {
+  let resolveCancel!: () => void;
+  const cancel = vi.fn(
+    () =>
+      new Promise<{
+        agent_actor_id: string;
+        message_ids: string[];
+        run_id: string;
+        status: "cancel_requested";
+      }>((resolve) => {
+        resolveCancel = () =>
+          resolve({
+            agent_actor_id: "actor-a",
+            message_ids: ["msg-1"],
+            run_id: "run-stop-lock",
+            status: "cancel_requested",
+          });
+      }),
+  );
+
+  let rejectResend!: (error: Error) => void;
+  const redeliver = vi
+    .fn<
+      () => Promise<{
+        redelivered_count: number;
+        run_id: string;
+        status: "redelivered";
+      }>
+    >()
+    .mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectResend = reject;
+        }),
+    )
+    .mockResolvedValueOnce({
+      redelivered_count: 1,
+      run_id: "run-resend-lock",
+      status: "redelivered",
+    });
+
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <AgentRunStopButton
+        cancel={cancel}
+        controlKey="actor-a"
+        name="Local"
+        runId="run-stop-lock"
+        scopeKey={["teamhub", "tenant-1", "room-1"]}
+      />
+      <AgentRunResendButton
+        controlKey="actor-b"
+        name="Reviewer"
+        redeliver={redeliver}
+        runId="run-resend-lock"
+        scopeKey={["teamhub", "tenant-1", "room-1"]}
+      />
+    </QueryClientProvider>,
+  );
+
+  const stopButton = screen.getByRole("button", {
+    name: "Stop Local's task",
+  });
+  fireEvent.click(stopButton);
+  fireEvent.click(stopButton);
+  await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+
+  resolveCancel();
+  await waitFor(() => expect(stopButton).toHaveTextContent("Stopping"));
+  expect(cancel).toHaveBeenCalledTimes(1);
+
+  const resendButton = screen.getByRole("button", {
+    name: "Resend unconfirmed follow-up to Reviewer",
+  });
+  fireEvent.click(resendButton);
+  fireEvent.click(resendButton);
+  await waitFor(() => expect(redeliver).toHaveBeenCalledTimes(1));
+
+  rejectResend(new Error("transient outage"));
+  await screen.findByRole("alert");
+
+  // Lock releases on settlement so the user can retry after failure.
+  fireEvent.click(resendButton);
+  await screen.findByText("Resent");
+  expect(redeliver).toHaveBeenCalledTimes(2);
+
+  view.unmount();
+  queryClient.clear();
+});

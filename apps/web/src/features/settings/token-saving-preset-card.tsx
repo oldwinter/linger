@@ -1,5 +1,5 @@
 import { FlashIcon, RotateClockwiseIcon } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -107,6 +107,7 @@ export function TokenSavingPresetCard({
   const [pendingAction, setPendingAction] = useState<"apply" | "reset" | null>(
     null,
   );
+  const actionInFlightRef = useRef(false);
   const [feedback, setFeedback] = useState<{
     readonly error?: boolean;
     readonly text: string;
@@ -206,7 +207,8 @@ export function TokenSavingPresetCard({
   }
 
   async function handleApply() {
-    if (busy || !canApply) return;
+    if (busy || !canApply || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setFeedback(null);
     setPendingAction("apply");
     try {
@@ -247,12 +249,14 @@ export function TokenSavingPresetCard({
     } catch {
       setFeedback({ error: true, text: t(m.presetApplyFailed) });
     } finally {
+      actionInFlightRef.current = false;
       setPendingAction(null);
     }
   }
 
   async function handleReset() {
-    if (busy) return;
+    if (busy || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setFeedback(null);
     setPendingAction("reset");
     try {
@@ -266,6 +270,7 @@ export function TokenSavingPresetCard({
     } catch {
       setFeedback({ error: true, text: t(m.presetApplyFailed) });
     } finally {
+      actionInFlightRef.current = false;
       setPendingAction(null);
     }
   }

@@ -27,7 +27,8 @@ export interface TeamHubRunStatusClient {
 }
 
 function runStatusList(list: TeamHubRoomRunStatusList): TeamHubRunStatusList {
-  return { items: list.items.map(runStatusView) };
+  const items = Array.isArray(list?.items) ? list.items : [];
+  return { items: items.map(runStatusView) };
 }
 
 export function createTeamHubRunStatusClient(
@@ -63,8 +64,14 @@ export function createTeamHubRunStatusClient(
         );
         return {
           ...result,
-          active_items: result.active_items.map(runStatusView),
-          history_items: result.history_items.map(runStatusView),
+          active_items: (Array.isArray(result?.active_items)
+            ? result.active_items
+            : []
+          ).map(runStatusView),
+          history_items: (Array.isArray(result?.history_items)
+            ? result.history_items
+            : []
+          ).map(runStatusView),
         };
       },
     },
