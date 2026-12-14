@@ -82,6 +82,9 @@ export function resolveCrewActionErrorText(
   fallbackMessage: string,
   t: Translate,
 ): string {
+  if (error.kind === "diagnosis_timeout") {
+    return t(m.diagnosisTimeoutNotice);
+  }
   if (error.kind === "diagnosis_invalid") {
     return t(m.diagnosisInvalidNotice);
   }

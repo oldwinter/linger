@@ -87,3 +87,83 @@ export const CREW_AREA_CHIP_SELECTED_STYLE: CSSProperties = {
     "color-mix(in srgb, var(--town-lake-700) 11%, var(--app-surface))",
   borderColor: "color-mix(in srgb, var(--town-lake-700) 48%, transparent)",
 };
+
+export const CREW_BEFORE_PANE_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--app-border) 28%, var(--app-surface))",
+  borderColor: "color-mix(in srgb, var(--app-border) 82%, transparent)",
+};
+
+export const CREW_AFTER_PANE_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--town-lake-700) 7%, var(--app-surface))",
+  borderColor:
+    "color-mix(in srgb, var(--town-lake-700) 24%, var(--app-border))",
+};
+
+export const CREW_ACTION_BADGE_ENTRY_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--town-lake-700) 12%, var(--app-surface))",
+  color: "var(--town-lake-700)",
+};
+
+export const CREW_ACTION_BADGE_ROLE_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--town-foreground) 8%, var(--app-surface))",
+  color: "hsl(var(--town-foreground))",
+};
+
+export const CREW_ACTION_BADGE_GROUP_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--app-brand-amber) 14%, var(--app-surface))",
+  color: "var(--app-status-warning-text)",
+};
+
+export const CREW_FLOW_ENTRY_NODE_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--town-lake-700) 11%, var(--app-surface))",
+  borderColor:
+    "color-mix(in srgb, var(--town-lake-700) 32%, var(--app-border))",
+  color: "var(--town-lake-700)",
+};
+
+export const CREW_FLOW_GATE_BADGE_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--app-brand-amber) 15%, var(--app-surface))",
+  color: "var(--app-status-warning-text)",
+};
+
+export const CREW_MEMBER_CHIP_STYLE: CSSProperties = {
+  backgroundColor: "var(--app-surface)",
+  borderColor:
+    "color-mix(in srgb, var(--town-lake-700) 24%, var(--app-border))",
+};
+
+export const CREW_STEP_ACTIVE_RING_STYLE: CSSProperties = {
+  backgroundColor: "hsl(var(--town-foreground))",
+  boxShadow:
+    "0 0 0 3px color-mix(in srgb, var(--town-lake-700) 20%, transparent)",
+  color: "hsl(var(--town-background))",
+};
+
+export const CREW_PILL_RUNNING_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, hsl(var(--town-popover)) 94%, var(--town-lake-700) 6%)",
+  borderColor:
+    "color-mix(in srgb, var(--town-lake-700) 30%, var(--app-border))",
+  boxShadow: "var(--town-shadow-lg)",
+};
+
+export const CREW_PILL_READY_STYLE: CSSProperties = {
+  backgroundColor:
+    "color-mix(in srgb, var(--town-lake-700) 14%, hsl(var(--town-popover)))",
+  borderColor:
+    "color-mix(in srgb, var(--town-lake-700) 44%, var(--app-border))",
+  boxShadow: "var(--town-shadow-lg)",
+};
+
+export const CREW_PILL_FAILED_STYLE: CSSProperties = {
+  backgroundColor: "var(--app-status-warning-surface)",
+  borderColor: "var(--app-status-warning-border)",
+  boxShadow: "var(--town-shadow-lg)",
+};

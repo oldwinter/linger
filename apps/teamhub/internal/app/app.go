@@ -1390,6 +1390,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.enterprise != nil {
 				a.enterprise.Close()
 			}
+			if a.crew != nil {
+				a.crew.Close()
+			}
 			if a.pool != nil {
 				a.pool.Close()
 			}

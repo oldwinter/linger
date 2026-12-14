@@ -1375,6 +1375,17 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
+            {anotherMeRoomId ? (
+              <Suspense fallback={null}>
+                <LazyCrewHost
+                  accountId={safeIdentity.account.id}
+                  anotherMeRoomId={anotherMeRoomId}
+                  mode="background"
+                  onOpenOrganizer={openCrewOrganizer}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             {activeCrew ? (
               <Suspense fallback={null}>
                 <LazyCrewHost

@@ -51,6 +51,15 @@ export type CrewFeedbackResponse =
   components["schemas"]["CrewFeedbackResponse"];
 export type CrewDiagnoseResponse =
   components["schemas"]["CrewDiagnoseResponse"];
+export type CrewDiagnosisJobStatus =
+  components["schemas"]["CrewDiagnosisJobStatus"];
+export type CrewDiagnosisJobStage =
+  components["schemas"]["CrewDiagnosisJobStage"];
+export type CrewDiagnosisJob = components["schemas"]["CrewDiagnosisJob"];
+export type CrewDiagnoseAcceptedResponse =
+  components["schemas"]["CrewDiagnoseAcceptedResponse"];
+export type CrewDiagnoseCancelResponse =
+  components["schemas"]["CrewDiagnoseCancelResponse"];
 
 export const CREW_TEMPLATE_KINDS: readonly CrewTemplateKind[] = [
   "by_purpose",
@@ -116,6 +125,8 @@ export type CrewErrorKind =
   | "model_unconfigured"
   | "computer_offline"
   | "runtime_unavailable"
+  | "diagnosis_timeout"
+  | "diagnosis_cancelled"
   | "conflict"
   | "unauthorized"
   | "network"

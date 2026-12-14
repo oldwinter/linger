@@ -18,6 +18,12 @@ import (
 
 const (
 	defaultDiagnosisTimeout = 90 * time.Second
+	// maxDiagnosisRepairTimeout bounds the single self-repair follow-up attempt so
+	// validation repair cannot double worst-case tail latency.
+	maxDiagnosisRepairTimeout = 45 * time.Second
+	// minRepairRemainingBudget skips an unfinishable repair round when the job
+	// deadline is nearly exhausted.
+	minRepairRemainingBudget = 5 * time.Second
 	// maxDiagnosisValidationRetries bounds model self-repair to a single follow-up call
 	// on strict validation failure while preserving identical evidence and privacy scope.
 	maxDiagnosisValidationRetries = 1
@@ -82,6 +88,8 @@ type DiagnosisInput struct {
 	Scenarios    []httpapi.CrewScenario
 	Preferences  httpapi.CrewPreferences
 	Evidence     EvidenceBundle
+	// OnStage optionally receives real-time stage transitions during model diagnosis.
+	OnStage func(httpapi.CrewDiagnosisJobStage) `json:"-"`
 }
 
 // DiagnosisDraft is the verified structured judgment returned by Another Me.
@@ -146,6 +154,17 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 	attemptKey := key
 	var lastErr error
 	for attempt := 0; attempt <= maxDiagnosisValidationRetries; attempt++ {
+		if input.OnStage != nil {
+			if attempt == 0 {
+				input.OnStage(httpapi.CrewDiagnosisStageAnalyzingModel)
+			} else {
+				input.OnStage(httpapi.CrewDiagnosisStageRepairingProposal)
+			}
+		}
+		attemptTimeout := d.timeout
+		if attempt > 0 && attemptTimeout > maxDiagnosisRepairTimeout {
+			attemptTimeout = maxDiagnosisRepairTimeout
+		}
 		raw, modelUsed, err := d.models.Structured(ctx, roomagent.ModelCallRequest{
 			Kind: roomagent.KindInsight,
 			Key:  attemptKey,
@@ -156,10 +175,13 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 			Effort:       roomagent.EffortLow,
 			Instructions: instructions,
 			Input:        promptInput,
-			Timeout:      d.timeout,
+			Timeout:      attemptTimeout,
 		}, "anotherme_crew_diagnosis", schema)
 		if err != nil {
 			return DiagnosisDraft{}, mapModelCallError(err)
+		}
+		if input.OnStage != nil {
+			input.OnStage(httpapi.CrewDiagnosisStageValidatingProposal)
 		}
 		draft, err := ParseAndValidateDiagnosisDraft(raw, input, modelUsed)
 		if err == nil {
@@ -167,6 +189,9 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 		}
 		lastErr = err
 		if !errors.Is(err, ErrInvalidModelOutput) || attempt >= maxDiagnosisValidationRetries || ctx.Err() != nil {
+			return DiagnosisDraft{}, err
+		}
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < minRepairRemainingBudget {
 			return DiagnosisDraft{}, err
 		}
 		minimalRepair := shouldUseMinimalRepairSchema(err)
@@ -207,6 +232,12 @@ func mapModelCallError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrDiagnosisTimeout, err)
+	}
 	if errors.Is(err, roomagent.ErrModelCallUnconfigured) {
 		return ErrModelUnconfigured
 	}
@@ -218,6 +249,8 @@ func mapModelCallError(err error) error {
 		switch strings.ToUpper(statusErr.Code) {
 		case "LOCAL_COMPUTER_OFFLINE":
 			return ErrComputerOffline
+		case "MODEL_CALL_TIMEOUT", "TIMEOUT", "DEADLINE_EXCEEDED":
+			return fmt.Errorf("%w: %w", ErrDiagnosisTimeout, err)
 		case "RUNTIME_UNAVAILABLE", "OWNER_UNRESOLVED":
 			return ErrRuntimeUnavailable
 		case "MODEL_CALL_UNCONFIGURED":
@@ -896,11 +929,14 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 	sort.Strings(activeIDs)
 	for _, id := range activeIDs {
 		h := input.Evidence.ActiveHelpers[id]
-		activeList = append(activeList, map[string]any{
+		entry := map[string]any{
 			"actor_id":     h.ActorID,
 			"display_name": h.DisplayName,
-			"description":  clipRunes(h.Description, 200),
-		})
+		}
+		if desc := clipRunes(h.Description, 140); desc != "" {
+			entry["description"] = desc
+		}
+		activeList = append(activeList, entry)
 	}
 	archivedIDs := make([]string, 0, len(input.Evidence.ArchivedHelpers))
 	for id := range input.Evidence.ArchivedHelpers {
@@ -914,20 +950,126 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 		modeIDs = append(modeIDs, string(tpl.Id))
 	}
 
+	// Project groups, scenarios, evidence, feedback, and suppressions into compact
+	// LLM-relevant records (omitting DB IDs, revision numbers, and repeated timestamps)
+	// to reduce prompt token latency without dropping any semantic or safety signal.
+	compactGroups := make([]map[string]any, 0, len(input.Groups))
+	for _, g := range input.Groups {
+		item := map[string]any{
+			"group_key":        g.GroupKey,
+			"name":             g.Name,
+			"template_kind":    g.TemplateKind,
+			"purpose_slot":     g.PurposeSlot,
+			"member_actor_ids": g.MemberActorIds,
+		}
+		if g.FocusArea != nil {
+			item["focus_area"] = *g.FocusArea
+		}
+		compactGroups = append(compactGroups, item)
+	}
+	compactScenarios := make([]map[string]any, 0, len(input.Scenarios))
+	for _, sc := range input.Scenarios {
+		roles := make([]map[string]any, 0, len(sc.Roles))
+		for _, r := range sc.Roles {
+			roleItem := map[string]any{
+				"actor_id":       r.ActorId,
+				"role_kind":      r.RoleKind,
+				"responsibility": clipRunes(r.Responsibility, 140),
+				"handoff_mode":   r.HandoffMode,
+			}
+			if r.HandoffToActorId != nil && *r.HandoffToActorId != "" {
+				roleItem["handoff_to_actor_id"] = *r.HandoffToActorId
+			}
+			roles = append(roles, roleItem)
+		}
+		item := map[string]any{
+			"scenario_key":         sc.ScenarioKey,
+			"name":                 sc.Name,
+			"template_kind":        sc.TemplateKind,
+			"entry_agent_actor_id": sc.EntryAgentActorId,
+			"roles":                roles,
+		}
+		if sc.FocusArea != nil {
+			item["focus_area"] = *sc.FocusArea
+		}
+		compactScenarios = append(compactScenarios, item)
+	}
+	compactEvidence := make([]map[string]any, 0, len(input.Evidence.Items))
+	for _, ev := range input.Evidence.Items {
+		item := map[string]any{
+			"evidence_id": ev.EvidenceId,
+			"kind":        ev.Kind,
+			"summary":     ev.Summary,
+		}
+		if len(ev.HelperActorIds) > 0 {
+			item["helper_actor_ids"] = ev.HelperActorIds
+		}
+		compactEvidence = append(compactEvidence, item)
+	}
+
 	payload := map[string]any{
 		"crew_state_version":       input.StateVersion,
+		"window_days":              input.Evidence.WindowDays,
 		"requested_template_lens":  input.TemplateLens,
-		"selected_focus_areas":     focusAreaStrings(input.FocusAreas),
-		"user_focus_prompt":        strings.TrimSpace(input.FocusPrompt),
 		"active_helpers":           activeList,
-		"archived_helper_ids":      archivedIDs,
-		"current_groups":           input.Groups,
-		"current_scenarios":        input.Scenarios,
-		"preferences":              input.Preferences,
-		"evidence_items":           input.Evidence.Items,
-		"recent_feedback":          input.Evidence.Feedback,
-		"suppressed_matters":       input.Evidence.Suppressions,
+		"evidence_items":           compactEvidence,
 		"builtin_combinable_modes": modeIDs,
+	}
+	if areas := focusAreaStrings(input.FocusAreas); len(areas) > 0 {
+		payload["selected_focus_areas"] = areas
+	}
+	if fp := strings.TrimSpace(input.FocusPrompt); fp != "" {
+		payload["user_focus_prompt"] = fp
+	}
+	if len(archivedIDs) > 0 {
+		payload["archived_helper_ids"] = archivedIDs
+	}
+	if len(compactGroups) > 0 {
+		payload["current_groups"] = compactGroups
+	}
+	if len(compactScenarios) > 0 {
+		payload["current_scenarios"] = compactScenarios
+	}
+	if len(input.Preferences.PreferredTemplates) > 0 || len(input.Preferences.DeclinedMatterKeys) > 0 {
+		prefs := map[string]any{}
+		if len(input.Preferences.PreferredTemplates) > 0 {
+			prefs["preferred_templates"] = input.Preferences.PreferredTemplates
+		}
+		if len(input.Preferences.DeclinedMatterKeys) > 0 {
+			prefs["declined_matter_keys"] = input.Preferences.DeclinedMatterKeys
+		}
+		payload["preferences"] = prefs
+	}
+	if len(input.Evidence.Feedback) > 0 {
+		fbList := make([]map[string]any, 0, len(input.Evidence.Feedback))
+		for _, fb := range input.Evidence.Feedback {
+			item := map[string]any{
+				"outcome":       fb.Outcome,
+				"template_kind": fb.TemplateKind,
+			}
+			if note := clipRunes(fb.Note, 160); note != "" {
+				item["note"] = note
+			}
+			if len(fb.ScenarioKeys) > 0 {
+				item["scenario_keys"] = fb.ScenarioKeys
+			}
+			fbList = append(fbList, item)
+		}
+		payload["recent_feedback"] = fbList
+	}
+	if len(input.Evidence.Suppressions) > 0 {
+		supList := make([]map[string]any, 0, len(input.Evidence.Suppressions))
+		for _, sup := range input.Evidence.Suppressions {
+			item := map[string]any{
+				"matter_key": sup.MatterKey,
+				"scope":      sup.Scope,
+			}
+			if reason := clipRunes(sup.Reason, 120); reason != "" {
+				item["reason"] = reason
+			}
+			supList = append(supList, item)
+		}
+		payload["suppressed_matters"] = supList
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -949,7 +1091,7 @@ func crewDiagnosisSystemPrompt() string {
 		"Choose verdict carefully: return \"needs_input\" with ONE brief, friendly clarifying_question and empty operations when evidence_items is empty and user_focus_prompt is empty; return \"no_change_needed\" with empty operations when current helpers already work smoothly with no recurring bottleneck; return \"propose\" with concrete, applicable operations when evidence_items shows recurring friction (such as repeated manual handoffs or reassignments) or the user provided a concrete user_focus_prompt.",
 		"Use actionable operation kinds with all required fields: upsert_group (payload: group_key, group_name, template_kind, purpose_slot, optional member_actor_ids), assign_group_member (top-level target_actor_id + payload.group_key), upsert_scenario (payload: scenario_key, scenario_name, template_kind, entry_agent_actor_id, optional group_key), and set_scenario_role (top-level target_actor_id + payload: scenario_key, role_kind, responsibility, handoff_mode, optional handoff_to_actor_id). Use remove_group_member or remove_scenario_role ONLY to remove an existing entry in current_groups or current_scenarios.",
 		"Operation IDs, uniqueness, and parent dependencies: assign a distinct, short operation_id to EVERY operation (for example \"op_1\", \"op_2\", \"op_3\", \"op_4\"); NEVER reuse an operation_id across two operations. Emit AT MOST ONE upsert_group per group_key, AT MOST ONE upsert_scenario per scenario_key, AT MOST ONE member operation per (group_key, target_actor_id), and AT MOST ONE role operation per (scenario_key, target_actor_id). assign_group_member NEVER creates a group and set_scenario_role NEVER creates a scenario: whenever you target a group_key not already in current_groups, include an upsert_group with that exact group_key; whenever you target a scenario_key not already in current_scenarios, include an upsert_scenario with that exact scenario_key (a scenario may also stand alone with no group_key).",
-		"Keep the JSON response compact and concise: emit at most 1 to 4 brief facts, 1 to 3 bottlenecks, and only the minimum necessary operations (typically 1 to 4, at most 6). Put initial members of a new group in upsert_group.payload.member_actor_ids instead of emitting redundant assign_group_member operations. Cite only the 1 to 3 primary supporting evidence_id values per item. Keep headline short, summary to 1 to 2 brief sentences, and each before_summary, after_summary, impact_scope, and responsibility to one short sentence (under ~120 characters). Omit optional fields (warm_note, uncertainty_note, suggested_focus_prompts, out_of_scope_followups) unless specifically needed.",
+		"Keep the JSON response compact and concise: emit at most 1 to 4 brief facts, 1 to 3 bottlenecks, and only the minimum necessary operations (typically 1 to 4, at most 6). Put initial members of a new group in upsert_group.payload.member_actor_ids instead of emitting redundant assign_group_member operations. Cite only the 1 to 3 primary supporting evidence_id values per item. Keep headline short, summary to 1 to 2 brief sentences, and each before_summary, after_summary, impact_scope, and responsibility to one crisp sentence (under ~80 characters; avoid repeating identical boilerplate disclaimers across operations). Omit optional fields (warm_note, uncertainty_note, suggested_focus_prompts, out_of_scope_followups) unless specifically needed.",
 		"Write a clear, natural-language headline (a short readable sentence, never punctuation-only) and concise summary.",
 		"Crew operations may ONLY organize groups, group memberships, scenarios, and scenario-local roles. Never claim to create group chats, merge memory, change global helper prompts, alter permissions, create/enable routines, or archive helpers; put any separate archive/create/handoff ideas in out_of_scope_followups with requires_separate_confirmation=true.",
 		"Respect recent_feedback and suppressed_matters: if the user previously gave revert_preferred or dismissed a pattern, do not repeat that same rejected pattern.",

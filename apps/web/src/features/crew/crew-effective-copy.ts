@@ -95,10 +95,66 @@ export function formatEffectiveTargetTitle(
   t: Translator,
 ): string {
   const op = item.operation;
-  if (op.target_kind === "group") return t(m.diffGroupTarget);
-  if (op.target_kind === "scenario") return t(m.diffScenarioTarget);
+  if (op.target_kind === "group") {
+    return (
+      item.effectiveGroupName ?? op.payload.group_name ?? t(m.diffGroupTarget)
+    );
+  }
+  if (op.target_kind === "scenario") {
+    const entry = item.entryHelper ?? item.targetHelper;
+    if (entry?.label) return entry.label;
+    return (
+      item.effectiveScenarioName ??
+      op.payload.scenario_name ??
+      t(m.diffScenarioTarget)
+    );
+  }
   if (item.targetHelper) return formatHelperDisplayText(item.targetHelper, t);
   return op.target_label;
+}
+
+/**
+ * Formats ONLY the row-unique semantic constraint badge(s) for a change card,
+ * avoiding repeating the global "affects new tasks only / keeps chats unchanged"
+ * disclaimer that lives once in the dialog footer.
+ */
+export function formatRowUniqueConstraint(
+  item: EffectiveCrewOperationView,
+  t: Translator,
+): string | undefined {
+  const op = item.operation;
+  switch (op.kind) {
+    case "upsert_scenario":
+      return item.scenarioHasActiveRoles
+        ? undefined
+        : t(m.diffConstraintEntryOnly);
+    case "set_scenario_role": {
+      if (item.effectiveHandoffMode === "direct_report") {
+        // Direct report renders its own structured disclosure box right below.
+        return undefined;
+      }
+      if (item.effectiveHandoffMode === "on_demand") {
+        if (item.handoffRecipient) {
+          return t(m.diffConstraintOnDemandTarget, {
+            recipient: formatHelperDisplayText(item.handoffRecipient, t),
+          });
+        }
+        return t(m.diffConstraintOnDemand);
+      }
+      if (item.handoffRecipient) {
+        return t(m.diffConstraintNextAskFirst, {
+          recipient: formatHelperDisplayText(item.handoffRecipient, t),
+        });
+      }
+      return t(m.diffConstraintAskFirst);
+    }
+    case "remove_group_member":
+    case "remove_scenario_role":
+      return t(m.diffConstraintRemovalSafe);
+    case "upsert_group":
+    case "assign_group_member":
+      return undefined;
+  }
 }
 
 /**

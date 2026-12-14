@@ -30,6 +30,40 @@ export const crewMessages = defineMessages("crew", {
     "Configure a ready model for Another Me before diagnosing your crew. Existing groups remain visible below.",
   diagnosisInvalidNotice:
     "Another Me could not verify a grounded suggestion this time. Try running the check again.",
+  diagnosisTimeoutNotice:
+    "Analysis took longer than expected. No helpers or groups were changed — try running it again.",
+  reanalyzeAction: "Re-analyze",
+
+  // Real-time 3-stage analysis progress & background controls
+  analysisProgressHeading: "Another Me is reviewing your crew",
+  analysisStep1Title: "Gather recent collaboration signals",
+  analysisStep1Pending:
+    "Reading active helpers, existing groups, and recent structured handoff records (chat text is not scanned).",
+  analysisStep1DoneCounts:
+    "Gathered {helpers} helpers and {evidence} collaboration signals · chat text not scanned",
+  analysisStep1DoneFallback:
+    "Gathered recent collaboration signals · chat text not scanned",
+  analysisStep2Title: "Another Me analyzes roles & grouping opportunities",
+  analysisStep2Pending: "Waiting for collaboration signals to finish loading.",
+  analysisStep2Running:
+    "Model reasoning typically takes 15–40 seconds. Closing this window or switching tabs will not interrupt it.",
+  analysisStep2Repairing:
+    "Refining proposal structure to pass safety and evidence checks…",
+  analysisStep2DeepThinkingHint:
+    "Model is still thinking deeply — feel free to continue in the background anytime while you work on other things.",
+  analysisStep2Done: "Drafted grounded role and grouping recommendations.",
+  analysisStep3Title: "Verify safety & build before/after preview",
+  analysisStep3Pending:
+    "When ready, a status pill in the corner will let you open the preview in one click.",
+  analysisStep3Running:
+    "Checking helper availability, dependencies, and unchanged safety guarantees…",
+  analysisElapsedBadge: "Elapsed {seconds}s",
+  analysisSafeCloseNote:
+    "Clicking ×, pressing Esc, or clicking the button below keeps analysis running safely in the background.",
+  continueInBackgroundAction: "Continue in background",
+  cancelAnalysisAction: "Cancel analysis",
+  cancellingAnalysisAction: "Cancelling…",
+  analysisFailedTitle: "Crew analysis did not finish",
 
   // Hero stamps & states
   stampProactive: "Based on recent activity",
@@ -126,6 +160,43 @@ export const crewMessages = defineMessages("crew", {
   diffColumnAfter: "After",
   diffGroupTarget: "Group",
   diffScenarioTarget: "Scenario",
+  diffSectionScenarioTitle: "Scenario workflow · {scenario}",
+  diffSectionGroupTitle: "Helper groups",
+  diffSectionCount: {
+    one: "{count} item",
+    other: "{count} items",
+  },
+  diffFlowLabel: "Suggested path",
+  diffFlowEntryPrefix: "Entry · {name}",
+  diffFlowGateAskFirst: "Ask you first",
+  diffFlowGateDirectReport: "Direct report",
+  diffFlowGateOnDemand: "On demand",
+  diffBadgeScenarioEntry: "Set scenario entry",
+  diffBadgeScenarioRole: "Role assignment",
+  diffBadgeCreateGroup: "New group",
+  diffBadgeCreateGroupWithCount: {
+    one: "New group · {count} helper",
+    other: "New group · {count} helpers",
+  },
+  diffBadgeUpdateGroup: "Update group",
+  diffBadgeUpdateGroupWithCount: {
+    one: "Update group · {count} helper",
+    other: "Update group · {count} helpers",
+  },
+  diffBadgeAssignMember: "Add to group",
+  diffBadgeRemoveMember: "Remove from group",
+  diffBadgeRemoveRole: "Remove role",
+  diffAfterMembersLabel: "Included helpers",
+  diffMembersShowMore: "+{count} more",
+  diffMembersShowLess: "Show fewer",
+  diffConstraintEntryOnly: "Entry helper only · no automatic handoffs",
+  diffConstraintNextAskFirst: "Next: {recipient} (asks you first)",
+  diffConstraintAskFirst: "Asks you before handoff",
+  diffConstraintOnDemand: "Joins only when needed",
+  diffConstraintOnDemandTarget: "Joins only when needed · next: {recipient}",
+  diffConstraintRemovalSafe: "List cleanup only · keeps past chats unchanged",
+  footerSafetyCommitment:
+    "Applies to new tasks only · active tasks, private chats, memory, and helper identities stay unchanged",
   diffKeepAsIs: "Keep as is",
   diffSelectRowAria: "Select adjustment for {target}: {proposed}",
   diffArchivedHelperBadge: "Archived helper",

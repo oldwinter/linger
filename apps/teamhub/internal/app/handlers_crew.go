@@ -42,8 +42,36 @@ func (a *App) diagnoseCrew(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Crew diagnosis request is invalid")
 		return
 	}
+	if req.Async != nil && *req.Async {
+		accepted, err := a.crew.StartDiagnosisForOwner(c.Request.Context(), tenantID, ownerActorID, httpapi.CrewSuggestionOriginManual, req)
+		if a.writeCrewPublicError(c, "start crew diagnosis", err) {
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusAccepted, accepted)
+		return
+	}
 	resp, err := a.crew.DiagnoseForOwner(c.Request.Context(), tenantID, ownerActorID, httpapi.CrewSuggestionOriginManual, req)
 	if a.writeCrewPublicError(c, "diagnose crew", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) cancelCrewDiagnosis(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	ownerActorID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	var req httpapi.CrewDiagnoseCancelRequest
+	if err := decodeOptionalJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Crew diagnosis cancel request is invalid")
+		return
+	}
+	resp, err := a.crew.CancelDiagnosisForOwner(c.Request.Context(), tenantID, ownerActorID, req)
+	if a.writeCrewPublicError(c, "cancel crew diagnosis", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -380,6 +408,10 @@ func (a *App) writeCrewPublicError(c *gin.Context, operation string, err error) 
 		a.writeError(c, http.StatusServiceUnavailable, "CREW_MODEL_UNCONFIGURED", "Crew diagnosis requires a configured model runtime")
 	case errors.Is(err, crew.ErrComputerOffline):
 		a.writeError(c, http.StatusServiceUnavailable, "CREW_COMPUTER_OFFLINE", "Local Computer is offline; reconnect to run crew diagnosis")
+	case errors.Is(err, crew.ErrDiagnosisTimeout):
+		a.writeError(c, http.StatusServiceUnavailable, "CREW_DIAGNOSIS_TIMEOUT", "Crew diagnosis took longer than expected; please try again")
+	case errors.Is(err, crew.ErrDiagnosisCancelled):
+		a.writeError(c, http.StatusConflict, "CREW_DIAGNOSIS_CANCELLED", "Crew diagnosis was cancelled")
 	case errors.Is(err, crew.ErrRuntimeUnavailable):
 		a.writeError(c, http.StatusServiceUnavailable, "CREW_RUNTIME_UNAVAILABLE", "Crew diagnosis runtime is temporarily unavailable")
 	default:

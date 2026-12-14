@@ -19,6 +19,7 @@ import type {
   CrewRevisionSummary,
 } from "./crew-model";
 import {
+  CREW_AFTER_PANE_STYLE,
   CREW_DISCLOSURE_TOGGLE_CLASS,
   CREW_JADE_NOTICE_STYLE,
   CREW_JADE_TEXT_STYLE,
@@ -213,24 +214,32 @@ export function CrewAppliedReviewView({
         </div>
       ) : null}
 
-      <div className="rounded-xl border border-border bg-card p-4">
+      <div className="rounded-2xl border border-border bg-card p-4">
         <h3 className="text-sm font-semibold text-foreground">
           {t(m.appliedListHeading)}
         </h3>
         {appliedSummaryItems.length > 0 ? (
-          <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm text-foreground">
+          <ul className="mt-2.5 space-y-2 text-sm text-foreground">
             {appliedSummaryItems.map((item) => (
-              <li className="[overflow-wrap:anywhere]" key={item.id}>
-                <span className="font-semibold">{item.targetLabel}</span>
-                {" — "}
-                <span>{item.afterSummary}</span>
-                <span
-                  className="text-xs text-muted-foreground"
-                  data-crew-applied-impact-scope={item.id}
-                >
-                  {" · "}
-                  {item.impactScope}
-                </span>
+              <li
+                className="space-y-1 rounded-xl border px-3 py-2.5 [overflow-wrap:anywhere]"
+                key={item.id}
+                style={CREW_AFTER_PANE_STYLE}
+              >
+                <p className="text-sm font-semibold text-foreground">
+                  {item.targetLabel}
+                </p>
+                <p className="text-xs leading-relaxed text-foreground/90">
+                  {item.afterSummary}
+                </p>
+                {item.impactScope ? (
+                  <p
+                    className="text-xs text-muted-foreground"
+                    data-crew-applied-impact-scope={item.id}
+                  >
+                    {item.impactScope}
+                  </p>
+                ) : null}
               </li>
             ))}
           </ul>

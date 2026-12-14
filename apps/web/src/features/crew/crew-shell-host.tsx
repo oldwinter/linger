@@ -1,9 +1,19 @@
-import { lazy, Suspense } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { lazy, Suspense, useEffect, useRef } from "react";
 
 import type { CrewOrganizerOpenIntent } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
+import { CrewBackgroundPill } from "./crew-background-pill";
+import {
+  hydrateCrewDiagnosisFromOverview,
+  resetCrewDiagnosisScope,
+  stopCrewDiagnosisScopePolling,
+} from "./crew-diagnosis-store";
+import { crewScopeKey } from "./crew-model";
 import { CrewProactiveCard } from "./crew-proactive-card";
+import { crewOverviewQueryOptions, useCrewAdapter } from "./crew-queries";
+import type { CrewApiAdapter } from "./crew-transport";
 
 const LazyCrewOrganizerDialog = lazy(async () => ({
   default: (await import("./crew-organizer-dialog")).CrewOrganizerDialog,
@@ -28,7 +38,72 @@ export type CrewShellHostProps =
       readonly mode: "proactive";
       readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
       readonly tenantId: string;
+    }
+  | {
+      readonly accountId: string;
+      readonly adapter?: CrewApiAdapter;
+      readonly anotherMeRoomId?: string;
+      readonly mode: "background";
+      readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
+      readonly tenantId: string;
     };
+
+function CrewBackgroundStatusHost({
+  accountId,
+  adapter: providedAdapter,
+  anotherMeRoomId,
+  onOpenOrganizer,
+  tenantId,
+}: {
+  readonly accountId: string;
+  readonly adapter?: CrewApiAdapter;
+  readonly anotherMeRoomId?: string;
+  readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
+  readonly tenantId: string;
+}) {
+  const queryClient = useQueryClient();
+  const adapter = useCrewAdapter(providedAdapter);
+  const scopeKey = crewScopeKey(accountId, tenantId);
+
+  const overviewQuery = useQuery({
+    ...crewOverviewQueryOptions(adapter, tenantId, accountId),
+    enabled: Boolean(anotherMeRoomId || providedAdapter),
+  });
+
+  useEffect(() => {
+    hydrateCrewDiagnosisFromOverview({
+      accountId,
+      adapter,
+      overview: overviewQuery.data,
+      queryClient,
+      tenantId,
+    });
+  }, [accountId, adapter, overviewQuery.data, queryClient, tenantId]);
+
+  const prevScopeKeyRef = useRef(scopeKey);
+  useEffect(() => {
+    const prevScope = prevScopeKeyRef.current;
+    if (prevScope !== scopeKey) {
+      resetCrewDiagnosisScope(prevScope);
+      prevScopeKeyRef.current = scopeKey;
+    }
+    return () => {
+      stopCrewDiagnosisScopePolling(scopeKey);
+    };
+  }, [scopeKey]);
+
+  return (
+    <CrewBackgroundPill
+      onOpenOrganizer={(suggestionId) =>
+        onOpenOrganizer({
+          entry: "manual",
+          ...(suggestionId ? { initialStep: "preview", suggestionId } : {}),
+        })
+      }
+      scopeKey={scopeKey}
+    />
+  );
+}
 
 /**
  * Single lazy shell entrypoint for Crew UI so `room-shell.tsx` adds only one
@@ -47,11 +122,23 @@ export default function CrewShellHost(props: CrewShellHostProps) {
           anotherMeActorId={props.anotherMeActorId}
           anotherMeName={anotherMeName}
           intent={props.intent}
-          key={`${props.accountId}:${props.tenantId}:${props.intent.suggestionId ?? "manual"}`}
+          key={`${props.accountId}:${props.tenantId}:${props.intent.revisionId ?? props.intent.suggestionId ?? "manual"}`}
           onClose={props.onClose}
           tenantId={props.tenantId}
         />
       </Suspense>
+    );
+  }
+
+  if (props.mode === "background") {
+    return (
+      <CrewBackgroundStatusHost
+        accountId={props.accountId}
+        adapter={props.adapter}
+        anotherMeRoomId={props.anotherMeRoomId}
+        onOpenOrganizer={props.onOpenOrganizer}
+        tenantId={props.tenantId}
+      />
     );
   }
 

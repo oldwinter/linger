@@ -1,25 +1,29 @@
 import {
   AlertCircleIcon,
+  Folder01Icon,
+  Layers01Icon,
   RefreshIcon,
   SquareLock02Icon,
 } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { useT } from "@/i18n/use-translation";
 
 import {
   formatDirectReportScope,
-  formatEffectiveImpactScope,
   formatEffectiveSummary,
   formatEffectiveTargetTitle,
   formatHelperDisplayText,
   formatPlanIssue,
+  formatRowUniqueConstraint,
 } from "./crew-effective-copy";
 import {
   evaluateEffectiveCrewPlan,
   type EffectiveCrewPlan,
 } from "./crew-effective-plan";
+import { CrewMemberChips } from "./crew-member-chips";
 import type {
   CrewActionError,
   CrewGroup,
@@ -30,7 +34,12 @@ import type {
   CrewScenario,
   CrewUnchangedGuaranteeCode,
 } from "./crew-model";
-import { CREW_JADE_TEXT_STYLE, CREW_WARNING_BANNER_CLASS } from "./crew-styles";
+import {
+  CREW_AFTER_PANE_STYLE,
+  CREW_JADE_TEXT_STYLE,
+  CREW_MEMBER_CHIP_STYLE,
+  CREW_WARNING_BANNER_CLASS,
+} from "./crew-styles";
 import { crewMessages as m } from "./crew.messages";
 
 function guaranteeMessage(code: CrewUnchangedGuaranteeCode) {
@@ -159,42 +168,81 @@ export function CrewConfirmStep({
 
   return (
     <div className="space-y-4" data-testid="crew-confirm-step">
-      <div className="space-y-3 rounded-xl border border-border bg-card p-4">
-        <h3 className="text-base font-semibold text-foreground">
+      <div className="space-y-3 rounded-2xl border border-border bg-card p-4">
+        <h3 className="text-sm font-semibold text-foreground">
           {t(m.confirmTitle, { count: selectedItems.length })}
         </h3>
-        <ul className="list-disc space-y-2 pl-5 text-sm text-foreground">
+
+        <ul className="space-y-2.5">
           {selectedItems.map((item) => {
             const op = item.operation;
             const targetName = formatEffectiveTargetTitle(item, t);
             const summaryText = formatEffectiveSummary(item, t);
+            const constraintTag = formatRowUniqueConstraint(item, t);
             const groupMemberLabels = item.groupMembers.map((member) =>
               formatHelperDisplayText(member, t),
             );
+            const avatarActorId =
+              op.kind === "upsert_scenario"
+                ? (item.entryHelper?.actorId ?? item.actorId)
+                : item.actorId;
+            const showHelperAvatar =
+              op.target_kind === "helper" ||
+              (op.kind === "upsert_scenario" && Boolean(avatarActorId));
+
             return (
               <li
-                className="space-y-1 [overflow-wrap:anywhere]"
+                className="space-y-2 rounded-xl border px-3.5 py-3 [overflow-wrap:anywhere]"
                 data-crew-confirm-row={op.operation_id}
                 key={op.operation_id}
+                style={CREW_AFTER_PANE_STYLE}
               >
-                <div>
-                  <span className="font-semibold">{targetName}</span>
-                  {" — "}
-                  <span>{summaryText}</span>
+                <div className="flex items-start gap-2.5">
+                  {showHelperAvatar ? (
+                    <ActorAvatar
+                      actorId={avatarActorId}
+                      kind="agent"
+                      name={targetName}
+                      showTitle={false}
+                      size="xs"
+                    />
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-lg bg-card text-muted-foreground"
+                    >
+                      <Icon
+                        icon={
+                          op.target_kind === "group"
+                            ? Folder01Icon
+                            : Layers01Icon
+                        }
+                        size={14}
+                      />
+                    </span>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p
+                      className="text-sm font-semibold text-foreground"
+                      title={targetName}
+                    >
+                      {targetName}
+                    </p>
+                    <p className="text-xs leading-relaxed text-foreground/90">
+                      {summaryText}
+                    </p>
+                  </div>
                 </div>
-                {groupMemberLabels.length > 0 ? (
-                  <span
-                    className="block text-xs text-muted-foreground"
-                    data-crew-confirm-group-members={op.operation_id}
-                  >
-                    {t(m.diffGroupMembersIncluded, {
-                      names: groupMemberLabels.join(", "),
-                    })}
-                  </span>
-                ) : null}
+
+                <CrewMemberChips
+                  dataAttributeName="data-crew-confirm-group-members"
+                  members={groupMemberLabels}
+                  operationId={op.operation_id}
+                />
+
                 {item.directReport ? (
                   <div
-                    className="space-y-0.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-foreground"
+                    className="space-y-0.5 rounded-lg border border-border/70 bg-card/85 px-2.5 py-1.5 text-xs text-foreground"
                     data-crew-confirm-direct-report={op.operation_id}
                   >
                     <span className="block font-medium">
@@ -242,6 +290,7 @@ export function CrewConfirmStep({
                     </span>
                   </div>
                 ) : null}
+
                 {op.kind === "set_scenario_role" && item.entryHelper ? (
                   <span
                     className="block text-xs text-muted-foreground"
@@ -252,6 +301,7 @@ export function CrewConfirmStep({
                     })}
                   </span>
                 ) : null}
+
                 {item.unlinkedParentGroupName ? (
                   <span
                     className="block text-xs text-muted-foreground"
@@ -262,12 +312,18 @@ export function CrewConfirmStep({
                     })}
                   </span>
                 ) : null}
-                <span
-                  className="block text-xs text-muted-foreground"
-                  data-crew-confirm-impact-scope={op.operation_id}
-                >
-                  {formatEffectiveImpactScope(item, t)}
-                </span>
+
+                {constraintTag ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    <span
+                      className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs text-muted-foreground"
+                      data-crew-confirm-impact-scope={op.operation_id}
+                      style={CREW_MEMBER_CHIP_STYLE}
+                    >
+                      {constraintTag}
+                    </span>
+                  </div>
+                ) : null}
               </li>
             );
           })}
@@ -376,7 +432,7 @@ export function CrewConfirmStep({
         </div>
       ) : null}
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
         <Button disabled={applying} onClick={onBack} tone="secondary">
           {t(m.backToEdit)}
         </Button>

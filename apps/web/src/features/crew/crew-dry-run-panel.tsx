@@ -177,11 +177,14 @@ export function CrewDryRunPanel({
   }
 
   return (
-    <div className="space-y-2.5" data-testid="crew-dry-run-section">
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+    <div
+      className="space-y-2.5 rounded-xl border border-dashed border-border bg-card px-3.5 py-2.5"
+      data-testid="crew-dry-run-section"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           aria-expanded={expanded}
-          className="-ml-1.5 inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+          className="-ml-1.5 inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-semibold transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
           data-testid="crew-dry-run-toggle"
           data-voice-close={expanded ? "" : undefined}
           onClick={onToggle}

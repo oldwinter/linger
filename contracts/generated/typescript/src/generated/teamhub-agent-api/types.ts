@@ -8247,6 +8247,36 @@ export interface components {
       undone_at?: components["schemas"]["Timestamp"];
       review: components["schemas"]["CrewRevisionReview"];
     };
+    /**
+     * @description Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStatus: "running" | "completed" | "failed" | "cancelled";
+    /**
+     * @description Real-time execution stage reported by a tracked crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStage:
+      | "collecting_evidence"
+      | "analyzing_model"
+      | "validating_proposal"
+      | "repairing_proposal"
+      | "saving_suggestion";
+    CrewDiagnosisJob: {
+      job_id: string;
+      status: components["schemas"]["CrewDiagnosisJobStatus"];
+      stage: components["schemas"]["CrewDiagnosisJobStage"];
+      started_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      template_lens: components["schemas"]["CrewTemplateLens"];
+      template_ids?: components["schemas"]["CrewTemplateKind"][];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      helper_count?: number;
+      evidence_count?: number;
+      suggestion_id?: components["schemas"]["Id"];
+      error_code?: string;
+      error_message?: string;
+    };
     CrewOverview: {
       /** Format: int64 */
       crew_state_version: number;
@@ -8260,6 +8290,7 @@ export interface components {
       recent_suggestions: components["schemas"]["CrewSuggestion"][];
       recent_revisions: components["schemas"]["CrewRevisionSummary"][];
       another_me_room_id?: components["schemas"]["Id"];
+      diagnosis_job?: components["schemas"]["CrewDiagnosisJob"];
     };
     CrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
@@ -8268,6 +8299,8 @@ export interface components {
       focus_prompt?: string;
       window_days?: number;
       reopen_suggestion_id?: components["schemas"]["Id"];
+      /** @description When true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior. */
+      async?: boolean;
     };
     CrewDiagnoseResponse: {
       suggestion: components["schemas"]["CrewSuggestion"];

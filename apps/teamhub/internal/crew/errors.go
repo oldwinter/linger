@@ -46,6 +46,10 @@ var (
 	ErrComputerOffline = errors.New("owner local computer is offline")
 	// ErrRuntimeUnavailable reports that the owner's Agent Runtime is not ready.
 	ErrRuntimeUnavailable = errors.New("owner agent runtime is unavailable")
+	// ErrDiagnosisTimeout reports that crew diagnosis exceeded its execution deadline.
+	ErrDiagnosisTimeout = fmt.Errorf("%w: crew diagnosis timed out", ErrRuntimeUnavailable)
+	// ErrDiagnosisCancelled reports that an in-flight crew diagnosis was explicitly cancelled.
+	ErrDiagnosisCancelled = errors.New("crew diagnosis was cancelled")
 	// ErrInvalidModelOutput reports model output failing schema or evidence-citation checks.
 	ErrInvalidModelOutput = errors.New("crew diagnosis model output failed validation")
 )

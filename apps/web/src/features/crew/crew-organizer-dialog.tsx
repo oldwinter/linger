@@ -1,12 +1,13 @@
 import { RefreshIcon, SquareLock02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT } from "@/i18n/use-translation";
 
+import { CrewAnalysisProgressCard } from "./crew-analysis-progress";
 import { CrewAppliedReviewView } from "./crew-applied-review-view";
 import { CrewColdStartView } from "./crew-cold-start-view";
 import { CrewConfirmStep } from "./crew-confirm-step";
@@ -19,6 +20,16 @@ import {
   resolveCrewStaleBannerText,
   resolveCrewStatusNoticeText,
 } from "./crew-dialog-presentation";
+import {
+  cancelCrewDiagnosis,
+  clearCrewDiagnosisError,
+  hydrateCrewDiagnosisFromOverview,
+  markCrewMinimizedToBackground,
+  resetCrewDiagnosisScope,
+  setCrewDialogOpen,
+  startCrewDiagnosis,
+  useCrewDiagnosisState,
+} from "./crew-diagnosis-store";
 import { CrewDiffList } from "./crew-diff-list";
 import { CrewDryRunPanel } from "./crew-dry-run-panel";
 import {
@@ -29,12 +40,6 @@ import {
 import { evaluateEffectiveCrewPlan } from "./crew-effective-plan";
 import { CrewHeroHeader } from "./crew-hero-header";
 import { CrewLifeWheel } from "./crew-life-wheel";
-import {
-  CrewDialogLoadError,
-  CrewDialogLoadingState,
-  CrewDialogPausedFooter,
-  CrewPreDiagnosePanel,
-} from "./crew-pre-diagnose-panel";
 import {
   filterOperationsByFocusAreas,
   findSmallLifeWheelAdjustment,
@@ -61,6 +66,12 @@ import {
   type CrewTemplateLens,
 } from "./crew-model";
 import {
+  CrewDialogLoadError,
+  CrewDialogLoadingState,
+  CrewDialogPausedFooter,
+  CrewPreDiagnosePanel,
+} from "./crew-pre-diagnose-panel";
+import {
   crewOverviewQueryKey,
   crewOverviewQueryOptions,
   crewRevisionReviewQueryKey,
@@ -69,16 +80,16 @@ import {
   useActiveCrewScope,
   useCrewAdapter,
 } from "./crew-queries";
+import {
+  CREW_JADE_NOTICE_STYLE,
+  CREW_WARNING_BANNER_CLASS,
+} from "./crew-styles";
 import { CrewTemplateBar } from "./crew-template-bar";
 import {
   classifyCrewError,
   createCrewIdempotencyKey,
   type CrewApiAdapter,
 } from "./crew-transport";
-import {
-  CREW_JADE_NOTICE_STYLE,
-  CREW_WARNING_BANNER_CLASS,
-} from "./crew-styles";
 import { crewMessages as m } from "./crew.messages";
 import { usePrefersReducedMotion } from "./use-reduced-motion";
 
@@ -115,6 +126,8 @@ export function CrewOrganizerDialog({
   const scopeKey = crewScopeKey(accountId, tenantId);
   const { isScopeCurrent, readScopedAction, startScopedAction } =
     useActiveCrewScope(scopeKey);
+  const diagnosisState = useCrewDiagnosisState(scopeKey);
+  const isDiagnosing = diagnosisState.phase === "running";
 
   const [cheerCount, setCheerCount] = useState(0);
   const [appliedSnapshot, setAppliedSnapshot] = useState<{
@@ -141,6 +154,19 @@ export function CrewOrganizerDialog({
     readonly scopeKey: string;
     readonly suggestionId: string;
   } | null>(null);
+
+  const prevScopeKeyRef = useRef(scopeKey);
+  useEffect(() => {
+    const prevScope = prevScopeKeyRef.current;
+    if (prevScope !== scopeKey) {
+      resetCrewDiagnosisScope(prevScope);
+      prevScopeKeyRef.current = scopeKey;
+    }
+    setCrewDialogOpen(scopeKey, true);
+    return () => {
+      setCrewDialogOpen(scopeKey, false);
+    };
+  }, [scopeKey]);
 
   const overviewQuery = useQuery({
     ...crewOverviewQueryOptions(adapter, tenantId, accountId),
@@ -171,6 +197,19 @@ export function CrewOrganizerDialog({
     () => overview?.recent_revisions ?? [],
     [overview?.recent_revisions],
   );
+
+  // Hydrate persistent diagnosis store whenever overview loads or refreshes
+  // (recovers running backend jobs immediately across page reloads & reopens).
+  useEffect(() => {
+    if (!overview) return;
+    hydrateCrewDiagnosisFromOverview({
+      accountId,
+      adapter,
+      overview,
+      queryClient,
+      tenantId,
+    });
+  }, [accountId, adapter, overview, queryClient, tenantId]);
 
   const selectedRevision: CrewRevisionSummary | undefined = useMemo(() => {
     if (activeRevisionId) {
@@ -210,60 +249,45 @@ export function CrewOrganizerDialog({
     }),
   );
 
-  const diagnoseMutation = useMutation({
-    mutationFn: async (input: {
-      readonly focusAreas?: readonly CrewLifeWheelArea[];
-      readonly focusPrompt?: string;
-      readonly reopenSuggestionId?: string;
-      readonly templateLens?: CrewTemplateLens;
-    }) => {
-      const captured = readScopedAction("dialog");
-      const lens: CrewTemplateLens = input.templateLens ?? "auto";
-      const normalizedAreas =
-        lens === "life_wheel"
-          ? normalizeSelectedLifeAreas(input.focusAreas)
-          : [];
-      const res = await adapter.diagnose(tenantId, {
-        ...(normalizedAreas.length > 0
-          ? { focus_areas: [...normalizedAreas] }
-          : {}),
-        ...(input.focusPrompt ? { focus_prompt: input.focusPrompt } : {}),
-        ...(input.reopenSuggestionId
-          ? { reopen_suggestion_id: input.reopenSuggestionId }
-          : {}),
-        template_lens: lens,
-      });
-      return { captured, lens, normalizedAreas, res };
-    },
-    onMutate: () => {
-      const captured = startScopedAction("dialog", ["dryRun"]);
-      dispatch({ error: null, type: "set_error" });
-      return { captured };
-    },
-    onSuccess: ({ captured, lens, normalizedAreas, res }) => {
-      if (!isScopeCurrent(captured)) return;
-      queryClient.setQueryData<CrewOverview | undefined>(
-        crewOverviewQueryKey(tenantId, accountId),
-        (current) =>
-          current
-            ? {
-                ...current,
-                active_suggestion: res.suggestion,
-                crew_state_version: res.crew_state_version,
-              }
-            : current,
-      );
+  const lastCompletedSeqRef = useRef<{
+    readonly scopeKey: string;
+    readonly seq: number;
+  }>({
+    scopeKey,
+    seq: diagnosisState.completedSeq,
+  });
+
+  // Sync draft immediately when an async or sync background diagnosis completes.
+  useEffect(() => {
+    if (lastCompletedSeqRef.current.scopeKey !== scopeKey) {
+      lastCompletedSeqRef.current = {
+        scopeKey,
+        seq: diagnosisState.completedSeq,
+      };
+      return;
+    }
+    if (
+      diagnosisState.completedSeq > lastCompletedSeqRef.current.seq &&
+      overview &&
+      activeSuggestion
+    ) {
+      lastCompletedSeqRef.current = {
+        scopeKey,
+        seq: diagnosisState.completedSeq,
+      };
       setActiveRevisionId(undefined);
-      const explicitChoice = lens !== "auto";
+      const lens = diagnosisState.activeLens;
+      const explicitChoice =
+        diagnosisState.explicitTemplateSelected && lens !== "auto";
       const preservedAreas =
         lens === "life_wheel"
           ? normalizeSelectedLifeAreas(
-              res.suggestion.focus_areas ?? normalizedAreas,
+              activeSuggestion.focus_areas ?? diagnosisState.activeFocusAreas,
             )
           : [];
       dispatch({
         draft: createInitialCrewDraft({
-          crewStateVersion: res.crew_state_version,
+          crewStateVersion: overview.crew_state_version,
           existingGroups,
           existingScenarios,
           helpersById,
@@ -275,17 +299,24 @@ export function CrewOrganizerDialog({
                 selectedLifeAreas: preservedAreas,
               }
             : undefined,
-          scopeKey: captured.scopeKey,
-          suggestion: res.suggestion,
+          scopeKey,
+          suggestion: activeSuggestion,
         }),
         type: "reset",
       });
-    },
-    onError: (error, _input, context) => {
-      if (!isScopeCurrent(context?.captured)) return;
-      dispatch({ error: classifyCrewError(error), type: "set_error" });
-    },
-  });
+    }
+  }, [
+    activeSuggestion,
+    diagnosisState.activeFocusAreas,
+    diagnosisState.activeLens,
+    diagnosisState.completedSeq,
+    diagnosisState.explicitTemplateSelected,
+    existingGroups,
+    existingScenarios,
+    helpersById,
+    overview,
+    scopeKey,
+  ]);
 
   // Reset draft whenever account/tenant scope, suggestion ID, or crew state version changes.
   useEffect(() => {
@@ -429,6 +460,28 @@ export function CrewOrganizerDialog({
       operations,
     ],
   );
+
+  function triggerDiagnosis(input: {
+    readonly focusAreas?: readonly CrewLifeWheelArea[];
+    readonly focusPrompt?: string;
+    readonly reopenSuggestionId?: string;
+    readonly templateLens?: CrewTemplateLens;
+  }) {
+    startScopedAction("dialog", ["dryRun"]);
+    dispatch({ error: null, type: "set_error" });
+    clearCrewDiagnosisError(scopeKey);
+    setActiveRevisionId(undefined);
+    void startCrewDiagnosis({
+      accountId,
+      adapter,
+      focusAreas: input.focusAreas,
+      focusPrompt: input.focusPrompt,
+      queryClient,
+      reopenSuggestionId: input.reopenSuggestionId,
+      templateLens: input.templateLens,
+      tenantId,
+    });
+  }
 
   const dryRunMutation = useMutation({
     mutationFn: async () => {
@@ -663,7 +716,7 @@ export function CrewOrganizerDialog({
         crewOverviewQueryKey(tenantId, accountId),
         (current) => (current ? { ...current, preferences } : current),
       );
-      diagnoseMutation.mutate({ templateLens: "auto" });
+      triggerDiagnosis({ templateLens: "auto" });
     },
     onError: (error, _variables, context) => {
       if (!isScopeCurrent(context?.captured)) return;
@@ -857,7 +910,7 @@ export function CrewOrganizerDialog({
     const lens: CrewTemplateLens = draft.explicitTemplateSelected
       ? draft.activeTemplateKind
       : "auto";
-    diagnoseMutation.mutate({
+    triggerDiagnosis({
       ...(lens === "life_wheel" && draft.selectedLifeAreas.length > 0
         ? { focusAreas: draft.selectedLifeAreas }
         : {}),
@@ -882,21 +935,39 @@ export function CrewOrganizerDialog({
     if (templateKind === "life_wheel") return;
     if (activeSuggestion.verdict === "needs_input") return;
     // Switching away from life_wheel never passes focus_areas.
-    diagnoseMutation.mutate({ templateLens: templateKind });
+    triggerDiagnosis({ templateLens: templateKind });
   }
 
   async function handleRefresh() {
     const captured = startScopedAction("dialog", ["dryRun"]);
     dispatch({ error: null, type: "set_error" });
+    clearCrewDiagnosisError(scopeKey);
     await overviewQuery.refetch();
     if (!isScopeCurrent(captured)) return;
     diagnoseForCurrentSelection();
   }
 
+  function handleSafeClose() {
+    if (isDiagnosing) {
+      markCrewMinimizedToBackground(scopeKey);
+    }
+    onClose();
+  }
+
+  function handleCancelDiagnosis() {
+    void cancelCrewDiagnosis({
+      accountId,
+      adapter,
+      queryClient,
+      tenantId,
+    });
+  }
+
   const isLoadingOverview = overviewQuery.isPending && !overview;
   const isOverviewError = overviewQuery.isError && !overview;
-  const isDiagnosingFirst =
-    diagnoseMutation.isPending && !activeSuggestion && !selectedRevision;
+  const effectiveActionError =
+    draft.actionError ??
+    (diagnosisState.phase === "failed" ? diagnosisState.error : null);
 
   const availabilityStatus = overview?.availability.status ?? "ready";
   const isUnavailable = availabilityStatus !== "ready";
@@ -991,6 +1062,31 @@ export function CrewOrganizerDialog({
   const selectedCount = effectivePlan.selectedItems.length;
   const hasBlockingPlanIssues = effectivePlan.hasBlockingSelectedIssues;
 
+  const isPreviewMode = Boolean(
+    !isLoadingOverview &&
+    !isOverviewError &&
+    !isDiagnosing &&
+    !isAppliedOrReview &&
+    !isPaused &&
+    !isOptedOut &&
+    !isColdStart &&
+    !isNoChangeNeeded &&
+    !(isUnavailable && !activeSuggestion) &&
+    draft.step === "preview" &&
+    activeSuggestion,
+  );
+
+  const showHeaderReanalyze = Boolean(
+    overview &&
+    activeSuggestion &&
+    !isDiagnosing &&
+    !isAppliedOrReview &&
+    !isPaused &&
+    !isOptedOut &&
+    !isUnavailable &&
+    draft.step === "preview",
+  );
+
   function renderPerspectiveControls(options?: {
     readonly showLifeWheelGenerate?: boolean;
   }) {
@@ -999,20 +1095,20 @@ export function CrewOrganizerDialog({
         <CrewTemplateBar
           activeTemplateKind={draft.activeTemplateKind}
           caption={
-            diagnoseMutation.isPending ? t(m.templateSwitching) : undefined
+            isDiagnosing && activeSuggestion
+              ? t(m.templateSwitching)
+              : undefined
           }
-          disabled={diagnoseMutation.isPending}
+          disabled={isDiagnosing}
           onSelectTemplate={handleSelectTemplate}
           recommendedTemplate={activeSuggestion?.recommended_template}
           showMixedBadge={activeSuggestion?.recommended_template === "mixed"}
         />
         {draft.activeTemplateKind === "life_wheel" ? (
           <CrewLifeWheel
-            disabled={
-              diagnoseMutation.isPending || suggestionActionMutation.isPending
-            }
+            disabled={isDiagnosing || suggestionActionMutation.isPending}
             evidenceByArea={lifeAreaEvidenceMap}
-            generating={diagnoseMutation.isPending}
+            generating={isDiagnosing}
             onClearAreas={() => dispatch({ type: "clear_life_areas" })}
             onGenerate={() => diagnoseForCurrentSelection()}
             onToggleArea={(areaId) =>
@@ -1035,30 +1131,143 @@ export function CrewOrganizerDialog({
     );
   }
 
+  const dialogFooter = isDiagnosing ? (
+    <div
+      className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3"
+      data-testid="crew-analyzing-footer"
+    >
+      <Button
+        data-testid="crew-cancel-diagnose-button"
+        disabled={diagnosisState.cancelling}
+        loading={diagnosisState.cancelling}
+        onClick={handleCancelDiagnosis}
+        size="compact"
+        tone="ghost"
+      >
+        {diagnosisState.cancelling
+          ? t(m.cancellingAnalysisAction)
+          : t(m.cancelAnalysisAction)}
+      </Button>
+      <Button
+        data-testid="crew-continue-background-button"
+        onClick={handleSafeClose}
+        tone="primary"
+      >
+        {t(m.continueInBackgroundAction)}
+      </Button>
+    </div>
+  ) : isPreviewMode ? (
+    <div
+      className="flex w-full flex-col gap-2.5 border-t border-border/80 pt-3 sm:flex-row sm:items-center sm:justify-between"
+      data-testid="crew-preview-footer"
+    >
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <span
+          className="block text-xs font-semibold text-foreground tabular-nums"
+          data-testid="crew-selection-summary"
+        >
+          {t(m.selectedSummary, {
+            selected: selectedCount,
+            total: operations.length,
+          })}
+        </span>
+        <span
+          className="block text-xs text-muted-foreground"
+          data-testid="crew-footer-safety-commitment"
+        >
+          {t(m.footerSafetyCommitment)}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          data-testid="crew-dialog-snooze"
+          disabled={suggestionActionMutation.isPending}
+          onClick={() => suggestionActionMutation.mutate({ kind: "snooze" })}
+          size="compact"
+          tone="ghost"
+        >
+          {t(m.notNowAction)}
+        </Button>
+        <Button
+          data-testid="crew-dialog-optout"
+          disabled={suggestionActionMutation.isPending}
+          onClick={() => suggestionActionMutation.mutate({ kind: "opt_out" })}
+          size="compact"
+          tone="ghost"
+        >
+          {t(m.dontSuggestAgainAction)}
+        </Button>
+        <Button
+          data-testid="crew-review-selected-button"
+          disabled={
+            selectedCount === 0 ||
+            isStaleSuggestion ||
+            isSelectionStaleForPreview ||
+            hasBlockingPlanIssues ||
+            suggestionActionMutation.isPending ||
+            isDiagnosing
+          }
+          onClick={() => dispatch({ step: "confirm", type: "set_step" })}
+          tone="primary"
+        >
+          {selectedCount > 0
+            ? t(m.reviewSelectedAction, { count: selectedCount })
+            : t(m.selectAtLeastOne)}
+        </Button>
+      </div>
+    </div>
+  ) : undefined;
+
   return (
     <ModalDialog
+      className="max-w-[840px]"
+      closeOnBackdrop
       description={t(m.dialogSubtitle)}
-      onCancel={
-        draft.step === "confirm"
-          ? () => dispatch({ step: "preview", type: "set_step" })
-          : undefined
+      footer={dialogFooter}
+      headerActions={
+        showHeaderReanalyze ? (
+          <Button
+            data-testid="crew-header-reanalyze"
+            onClick={() => void handleRefresh()}
+            size="compact"
+            tone="secondary"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            <span>{t(m.reanalyzeAction)}</span>
+          </Button>
+        ) : undefined
       }
-      onClose={onClose}
-      size="lg"
+      onCancel={
+        isDiagnosing
+          ? handleSafeClose
+          : draft.step === "confirm"
+            ? () => dispatch({ step: "preview", type: "set_step" })
+            : undefined
+      }
+      onClose={handleSafeClose}
+      size="xl"
       title={t(m.dialogTitle)}
     >
       <div
-        className="space-y-4 px-5 pt-2 pb-5"
+        className="space-y-4 border-t border-border/70 px-5 pt-4 pb-5"
         data-crew-scope={scopeKey}
         data-testid="crew-organizer-dialog"
       >
-        {isLoadingOverview || isDiagnosingFirst ? (
+        {isLoadingOverview ? (
           <CrewDialogLoadingState />
         ) : isOverviewError ? (
           <CrewDialogLoadError
             onClose={onClose}
             onRetry={() => void overviewQuery.refetch()}
           />
+        ) : isDiagnosing ? (
+          <>
+            {renderPerspectiveControls({ showLifeWheelGenerate: false })}
+            <CrewAnalysisProgressCard
+              job={diagnosisState.job}
+              reducedMotion={reducedMotion}
+            />
+          </>
         ) : (
           <>
             {heroContent ? (
@@ -1110,7 +1319,7 @@ export function CrewOrganizerDialog({
                   {staleBannerText}
                 </span>
                 <Button
-                  loading={diagnoseMutation.isPending}
+                  loading={isDiagnosing}
                   onClick={() => void handleRefresh()}
                   size="compact"
                   tone="secondary"
@@ -1142,9 +1351,9 @@ export function CrewOrganizerDialog({
                   showLifeWheelGenerate: draft.selectedLifeAreas.length > 0,
                 })}
                 <CrewColdStartView
-                  error={diagnoseMutation.isError}
+                  error={Boolean(effectiveActionError)}
                   onSubmitGoal={(goal) => diagnoseForCurrentSelection(goal)}
-                  submitting={diagnoseMutation.isPending}
+                  submitting={isDiagnosing}
                   suggestedPrompts={activeSuggestion.suggested_focus_prompts}
                 />
               </>
@@ -1152,15 +1361,18 @@ export function CrewOrganizerDialog({
               <>
                 <CrewDataScopeNotice variant="diagnose" />
                 {renderPerspectiveControls()}
-                {draft.actionError ? (
+                {effectiveActionError ? (
                   <div
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
                     data-testid="crew-no-change-error"
                     role="alert"
                   >
                     <span className="[overflow-wrap:anywhere]">
-                      {draft.actionError.message?.trim() ||
-                        t(m.loadFailedDescription)}
+                      {resolveCrewActionErrorText(
+                        effectiveActionError,
+                        t(m.loadFailedDescription),
+                        t,
+                      )}
                     </span>
                     <Button
                       onClick={() => void handleRefresh()}
@@ -1180,7 +1392,7 @@ export function CrewOrganizerDialog({
                   </span>
                   <div className="flex items-center gap-2">
                     <Button
-                      loading={diagnoseMutation.isPending}
+                      loading={isDiagnosing}
                       onClick={() => void handleRefresh()}
                       size="compact"
                       tone="secondary"
@@ -1198,7 +1410,7 @@ export function CrewOrganizerDialog({
                 canReopen={Boolean(
                   isPaused && activeSuggestion && !isStaleSuggestion,
                 )}
-                diagnosing={diagnoseMutation.isPending}
+                diagnosing={isDiagnosing}
                 isOptedOut={isOptedOut}
                 isPaused={isPaused}
                 onClose={onClose}
@@ -1275,7 +1487,7 @@ export function CrewOrganizerDialog({
                         draft.activeTemplateKind === "life_wheel" &&
                         draft.selectedLifeAreas.length === 0
                       }
-                      loading={diagnoseMutation.isPending}
+                      loading={isDiagnosing}
                       onClick={() => diagnoseForCurrentSelection()}
                       size="compact"
                       tone="secondary"
@@ -1286,10 +1498,33 @@ export function CrewOrganizerDialog({
                   </div>
                 ) : null}
 
+                {effectiveActionError ? (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
+                    data-testid="crew-preview-error"
+                    role="alert"
+                  >
+                    <span className="[overflow-wrap:anywhere]">
+                      {resolveCrewActionErrorText(
+                        effectiveActionError,
+                        t(m.applyFailedDescription),
+                        t,
+                      )}
+                    </span>
+                    <Button
+                      onClick={() => void handleRefresh()}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(m.refreshLatest)}
+                    </Button>
+                  </div>
+                ) : null}
+
                 <CrewDiffList
                   disabled={
                     isSelectionStaleForPreview ||
-                    diagnoseMutation.isPending ||
+                    isDiagnosing ||
                     suggestionActionMutation.isPending
                   }
                   editingOperationId={draft.editingOperationId}
@@ -1367,89 +1602,11 @@ export function CrewOrganizerDialog({
                   running={dryRunMutation.isPending}
                   selectedOperationIds={draft.selectedIds}
                 />
-
-                {draft.actionError ? (
-                  <div
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
-                    data-testid="crew-preview-error"
-                    role="alert"
-                  >
-                    <span className="[overflow-wrap:anywhere]">
-                      {resolveCrewActionErrorText(
-                        draft.actionError,
-                        t(m.applyFailedDescription),
-                        t,
-                      )}
-                    </span>
-                    <Button
-                      onClick={() => void handleRefresh()}
-                      size="compact"
-                      tone="secondary"
-                    >
-                      {t(m.refreshLatest)}
-                    </Button>
-                  </div>
-                ) : null}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <span
-                    className="text-xs text-muted-foreground tabular-nums"
-                    data-testid="crew-selection-summary"
-                  >
-                    {t(m.selectedSummary, {
-                      selected: selectedCount,
-                      total: operations.length,
-                    })}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      data-testid="crew-dialog-snooze"
-                      disabled={suggestionActionMutation.isPending}
-                      onClick={() =>
-                        suggestionActionMutation.mutate({ kind: "snooze" })
-                      }
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {t(m.notNowAction)}
-                    </Button>
-                    <Button
-                      data-testid="crew-dialog-optout"
-                      disabled={suggestionActionMutation.isPending}
-                      onClick={() =>
-                        suggestionActionMutation.mutate({ kind: "opt_out" })
-                      }
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {t(m.dontSuggestAgainAction)}
-                    </Button>
-                    <Button
-                      data-testid="crew-review-selected-button"
-                      disabled={
-                        selectedCount === 0 ||
-                        isStaleSuggestion ||
-                        isSelectionStaleForPreview ||
-                        hasBlockingPlanIssues ||
-                        suggestionActionMutation.isPending ||
-                        diagnoseMutation.isPending
-                      }
-                      onClick={() =>
-                        dispatch({ step: "confirm", type: "set_step" })
-                      }
-                      tone="primary"
-                    >
-                      {selectedCount > 0
-                        ? t(m.reviewSelectedAction, { count: selectedCount })
-                        : t(m.selectAtLeastOne)}
-                    </Button>
-                  </div>
-                </div>
               </>
             ) : (
               <CrewPreDiagnosePanel
-                actionError={draft.actionError}
-                diagnosing={diagnoseMutation.isPending}
+                actionError={effectiveActionError}
+                diagnosing={isDiagnosing}
                 onClose={onClose}
                 onRetry={() => void handleRefresh()}
                 onStartDiagnose={() => diagnoseForCurrentSelection()}
