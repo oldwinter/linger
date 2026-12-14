@@ -146,6 +146,11 @@ export function buildAutomationRunCommands(
         "",
         "RUN ID  STATUS  TRIGGER  STARTED AT  DETAIL",
         ...runs.map((run) => {
+          const folded =
+            typeof run.folded_event_count === "number" &&
+            run.folded_event_count > 0
+              ? ` (+${run.folded_event_count} folded)`
+              : "";
           const detail =
             typeof run.error_message === "string" && run.error_message
               ? `error: ${singleLineText(run.error_message)}`
@@ -158,7 +163,7 @@ export function buildAutomationRunCommands(
           return [
             singleLineText(run.id),
             singleLineText(run.status),
-            singleLineText(run.trigger_kind),
+            `${singleLineText(run.trigger_kind)}${folded}`,
             singleLineText(run.started_at),
             detail,
           ].join("  ");

@@ -134,6 +134,8 @@ type ListenerEvent struct {
 	Sender        string          `json:"sender,omitempty"`
 	Text          string          `json:"text,omitempty"`
 	IsMention     bool            `json:"is_mention,omitempty"`
+	Reaction      string          `json:"reaction,omitempty"`
+	IsOnMine      bool            `json:"is_on_mine,omitempty"`
 	From          string          `json:"from,omitempty"`
 	Subject       string          `json:"subject,omitempty"`
 	Snippet       string          `json:"snippet,omitempty"` // Cleaned, bounded mail body; not the provider preview.

@@ -2849,6 +2849,7 @@ type RoomReminder struct {
 	MissedRunGraceMinutes   pgtype.Int4        `json:"missed_run_grace_minutes"`
 	RunsInMode              string             `json:"runs_in_mode"`
 	ResultsToMode           string             `json:"results_to_mode"`
+	EventRules              []byte             `json:"event_rules"`
 }
 
 type RoomRoutineListener struct {
@@ -2897,6 +2898,8 @@ type RoutineRun struct {
 	MessageID               pgtype.Text        `json:"message_id"`
 	CreatedAt               pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+	FoldedEventCount        int32              `json:"folded_event_count"`
+	FoldKey                 pgtype.Text        `json:"fold_key"`
 }
 
 type RuntimeLocalComputer struct {

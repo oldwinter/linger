@@ -42,6 +42,7 @@ import {
   describeCronExpression,
   draftFromRoutine,
   emptyRoutineDraft,
+  formatEventRuleChip,
   formatWhen,
   hasCadenceDraftChanged,
   KNOWN_RESULTS_TO_MODES,
@@ -232,6 +233,9 @@ export default function RoutineDialogContent({
 
   const effectiveHasMention = Boolean(mention.trim());
   const isEditingWatchPr = Boolean(routine?.watch_pr);
+  const isEditingEventListener = Boolean(
+    routine && routine.cadence.kind === "event_listener",
+  );
   const isCreatingWatchPr = !routine && draft.mode === "watch_pr";
   const advancedCount = countConfiguredAdvanced(draft, { isCreatingWatchPr });
 
@@ -588,9 +592,11 @@ export default function RoutineDialogContent({
 
   function handleModeChange(nextMode: AutomationEditorMode) {
     if (busy || nextMode === draft.mode) return;
-    // Existing routines cannot convert between regular automations and watch-pr.
-    if (isEditingWatchPr) return;
-    if (routine && nextMode === "watch_pr") return;
+    // Existing routines cannot convert between regular automations, watch-pr, or event listeners.
+    if (isEditingWatchPr || isEditingEventListener) return;
+    if (routine && (nextMode === "watch_pr" || nextMode === "event_listener")) {
+      return;
+    }
     setConfirmingDelete(false);
     setError(null);
     if (nextMode === "recurring") {
@@ -697,7 +703,9 @@ export default function RoutineDialogContent({
     [t],
   );
   const activePrimaryModeTab: PrimaryModeTab =
-    draft.mode === "watch_pr" ? "once_wait" : draft.mode;
+    draft.mode === "watch_pr" || draft.mode === "event_listener"
+      ? "once_wait"
+      : draft.mode;
 
   return (
     <ModalDialog
@@ -831,6 +839,20 @@ export default function RoutineDialogContent({
                   {routine?.watch_pr?.pr_subject}
                 </span>
               </div>
+            ) : isEditingEventListener ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs"
+                data-testid="routine-event-listener-mode-locked"
+              >
+                <span className="font-medium text-foreground">
+                  {t(m.modeEventListener)}
+                </span>
+                <span className="tabular-nums text-[11px] text-muted-foreground">
+                  {t(m.eventListenerRulesCount, {
+                    count: draft.eventRules.length,
+                  })}
+                </span>
+              </div>
             ) : (
               <SegmentedTabs
                 className="w-full"
@@ -906,6 +928,25 @@ export default function RoutineDialogContent({
                 normalizedRunKeyHint={normalizedRunKeyHint}
                 update={update}
               />
+            ) : draft.mode === "event_listener" ? (
+              <div
+                className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface-soft/60 p-3"
+                data-testid="routine-event-listener-rules-readonly"
+              >
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.eventRules.map((rule, index) => (
+                    <code
+                      className="inline-flex max-w-full items-center break-all rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-foreground"
+                      key={`${rule.source}.${rule.event}-${index}`}
+                    >
+                      {formatEventRuleChip(rule)}
+                    </code>
+                  ))}
+                </div>
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  {t(m.eventListenerEditHint)}
+                </p>
+              </div>
             ) : (
               <WatchPrEditor
                 disabled={busy}

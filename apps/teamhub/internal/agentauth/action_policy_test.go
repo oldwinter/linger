@@ -16,8 +16,11 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 184 {
-		t.Fatalf("expected 184 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy + 5 agent CLI file/asset actions) in policy table, got %d", len(all))
+	if len(all) != 185 {
+		t.Fatalf("expected 185 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy + 5 agent CLI file/asset actions + 1 automation P2 event listener) in policy table, got %d", len(all))
+	}
+	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("list_routine_runs"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected list_routine_runs policy: ok=%v policy=%+v", ok, policy)

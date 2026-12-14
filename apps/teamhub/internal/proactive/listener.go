@@ -222,6 +222,14 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		event.ExternalID = firstNonEmpty(listened.ThreadID, listened.MessageID, listened.EventID)
 		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
 		event.Actor = mailActorFromHeader(listened.From, listened.AutoSubmitted)
+		event.Mail = &MailRef{
+			ThreadID:  strings.TrimSpace(listened.ThreadID),
+			MessageID: strings.TrimSpace(listened.MessageID),
+			From:      strings.TrimSpace(listened.From),
+			To:        strings.TrimSpace(listened.To),
+			Subject:   strings.TrimSpace(listened.Subject),
+			LabelIDs:  append([]string(nil), listened.LabelIDs...),
+		}
 		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Thread ID", listened.ThreadID}, {"Labels", strings.Join(listened.LabelIDs, ", ")}},
 			[2]string{"From", listened.From}, [2]string{"To", listened.To}, [2]string{"Subject", listened.Subject}, [2]string{"Body", listened.Snippet})
 	case reminder.ListenerGCal, reminder.ListenerOutlookCalendar:
@@ -231,6 +239,13 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		}
 		event.Kind = "calendar_" + eventKind
 		event.ExternalID = firstNonEmpty(listened.MessageID, listened.EventID)
+		event.Calendar = &CalendarRef{
+			EventID:   strings.TrimSpace(listened.MessageID),
+			Change:    eventKind,
+			Summary:   strings.TrimSpace(listened.Summary),
+			Organizer: strings.TrimSpace(listened.Organizer),
+			Location:  strings.TrimSpace(listened.Location),
+		}
 		event.Summary = summaryLines([2]string{"Change", eventKind}, [2]string{"Event ID", listened.MessageID}, [2]string{"Event", listened.Summary}, [2]string{"Start", calendarText(listened.Start)}, [2]string{"End", calendarText(listened.End)}, [2]string{"Location", listened.Location}, [2]string{"Organizer", listened.Organizer}, [2]string{"Description", listened.Description})
 		// Dedup the evidence, not only the start time or a provider timestamp:
 		// place/instruction changes matter, an otherwise identical revision does not.
@@ -243,9 +258,28 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		if channelID == "" || threadOrMsg == "" {
 			return Event{}, false
 		}
-		event.Kind = "mention"
+		switch {
+		case strings.EqualFold(strings.TrimSpace(listened.EventKind), "reaction"):
+			event.Kind = "reaction"
+		case strings.EqualFold(strings.TrimSpace(listened.EventKind), "message") && !listened.IsMention:
+			event.Kind = "message"
+		default:
+			event.Kind = "mention"
+		}
 		event.ExternalID = channelID + ":" + threadOrMsg
 		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
+		event.Actor = slackActorFromSender(listened.Sender)
+		event.Slack = &SlackRef{
+			Channel:   strings.TrimSpace(listened.Channel),
+			ChannelID: channelID,
+			ThreadID:  strings.TrimSpace(listened.ThreadID),
+			MessageID: strings.TrimSpace(listened.MessageID),
+			Sender:    strings.TrimSpace(listened.Sender),
+			EventKind: event.Kind,
+			IsMention: listened.IsMention || event.Kind == "mention",
+			Reaction:  strings.TrimSpace(listened.Reaction),
+			IsOnMine:  listened.IsOnMine,
+		}
 		channel := ""
 		if listened.Channel != "" {
 			channel = "#" + listened.Channel

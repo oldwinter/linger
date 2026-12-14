@@ -10683,6 +10683,7 @@ func (e RoomSnapshotPayloadKind) Valid() bool {
 const (
 	RoutineCadenceKindCron          RoutineCadenceKind = "cron"
 	RoutineCadenceKindDaily         RoutineCadenceKind = "daily"
+	RoutineCadenceKindEventListener RoutineCadenceKind = "event_listener"
 	RoutineCadenceKindEveryNHours   RoutineCadenceKind = "every_n_hours"
 	RoutineCadenceKindEveryNMinutes RoutineCadenceKind = "every_n_minutes"
 	RoutineCadenceKindOnce          RoutineCadenceKind = "once"
@@ -10696,6 +10697,8 @@ func (e RoutineCadenceKind) Valid() bool {
 	case RoutineCadenceKindCron:
 		return true
 	case RoutineCadenceKindDaily:
+		return true
+	case RoutineCadenceKindEventListener:
 		return true
 	case RoutineCadenceKindEveryNHours:
 		return true
@@ -10730,6 +10733,42 @@ func (e RoutineChangedPayloadChangeKind) Valid() bool {
 	case RoutineChangedPayloadChangeKindFired:
 		return true
 	case RoutineChangedPayloadChangeKindUpdated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineEventRuleSource.
+const (
+	RoutineEventRuleSourceCalendar   RoutineEventRuleSource = "calendar"
+	RoutineEventRuleSourceFeishuMail RoutineEventRuleSource = "feishu_mail"
+	RoutineEventRuleSourceGitHub     RoutineEventRuleSource = "github"
+	RoutineEventRuleSourceGmail      RoutineEventRuleSource = "gmail"
+	RoutineEventRuleSourceLinear     RoutineEventRuleSource = "linear"
+	RoutineEventRuleSourceOutlook    RoutineEventRuleSource = "outlook"
+	RoutineEventRuleSourceSlack      RoutineEventRuleSource = "slack"
+	RoutineEventRuleSourceWebhook    RoutineEventRuleSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventRuleSource enum.
+func (e RoutineEventRuleSource) Valid() bool {
+	switch e {
+	case RoutineEventRuleSourceCalendar:
+		return true
+	case RoutineEventRuleSourceFeishuMail:
+		return true
+	case RoutineEventRuleSourceGitHub:
+		return true
+	case RoutineEventRuleSourceGmail:
+		return true
+	case RoutineEventRuleSourceLinear:
+		return true
+	case RoutineEventRuleSourceOutlook:
+		return true
+	case RoutineEventRuleSourceSlack:
+		return true
+	case RoutineEventRuleSourceWebhook:
 		return true
 	default:
 		return false
@@ -10888,18 +10927,21 @@ func (e RoutineRunStatus) Valid() bool {
 
 // Defines values for RoutineRunTriggerKind.
 const (
-	RoutineRunTriggerKindAppListener RoutineRunTriggerKind = "app_listener"
-	RoutineRunTriggerKindManual      RoutineRunTriggerKind = "manual"
-	RoutineRunTriggerKindOnceWait    RoutineRunTriggerKind = "once_wait"
-	RoutineRunTriggerKindScheduled   RoutineRunTriggerKind = "scheduled"
-	RoutineRunTriggerKindWatchPr     RoutineRunTriggerKind = "watch_pr"
-	RoutineRunTriggerKindWebhook     RoutineRunTriggerKind = "webhook"
+	RoutineRunTriggerKindAppListener   RoutineRunTriggerKind = "app_listener"
+	RoutineRunTriggerKindEventListener RoutineRunTriggerKind = "event_listener"
+	RoutineRunTriggerKindManual        RoutineRunTriggerKind = "manual"
+	RoutineRunTriggerKindOnceWait      RoutineRunTriggerKind = "once_wait"
+	RoutineRunTriggerKindScheduled     RoutineRunTriggerKind = "scheduled"
+	RoutineRunTriggerKindWatchPr       RoutineRunTriggerKind = "watch_pr"
+	RoutineRunTriggerKindWebhook       RoutineRunTriggerKind = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the RoutineRunTriggerKind enum.
 func (e RoutineRunTriggerKind) Valid() bool {
 	switch e {
 	case RoutineRunTriggerKindAppListener:
+		return true
+	case RoutineRunTriggerKindEventListener:
 		return true
 	case RoutineRunTriggerKindManual:
 		return true
@@ -13228,17 +13270,18 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	Accepted           WebhookDeliveryStatus = "accepted"
-	DeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
-	Disabled           WebhookDeliveryStatus = "disabled"
-	FilteredOut        WebhookDeliveryStatus = "filtered_out"
-	PayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
-	RateLimited        WebhookDeliveryStatus = "rate_limited"
-	RoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
-	RoutedProactive    WebhookDeliveryStatus = "routed_proactive"
-	RoutedRoom         WebhookDeliveryStatus = "routed_room"
-	RoutedSubscription WebhookDeliveryStatus = "routed_subscription"
-	SignatureFailed    WebhookDeliveryStatus = "signature_failed"
+	Accepted            WebhookDeliveryStatus = "accepted"
+	DeliveryFailed      WebhookDeliveryStatus = "delivery_failed"
+	Disabled            WebhookDeliveryStatus = "disabled"
+	FilteredOut         WebhookDeliveryStatus = "filtered_out"
+	PayloadInvalid      WebhookDeliveryStatus = "payload_invalid"
+	RateLimited         WebhookDeliveryStatus = "rate_limited"
+	RoutedEventListener WebhookDeliveryStatus = "routed_event_listener"
+	RoutedOnceWait      WebhookDeliveryStatus = "routed_once_wait"
+	RoutedProactive     WebhookDeliveryStatus = "routed_proactive"
+	RoutedRoom          WebhookDeliveryStatus = "routed_room"
+	RoutedSubscription  WebhookDeliveryStatus = "routed_subscription"
+	SignatureFailed     WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
@@ -13255,6 +13298,8 @@ func (e WebhookDeliveryStatus) Valid() bool {
 	case PayloadInvalid:
 		return true
 	case RateLimited:
+		return true
+	case RoutedEventListener:
 		return true
 	case RoutedOnceWait:
 		return true
@@ -27107,6 +27152,9 @@ type RoutineCadence struct {
 	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone.
 	CronExpression *string `json:"cron_expression,omitempty"`
 
+	// EventRules Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener cadences.
+	EventRules *[]RoutineEventRule `json:"event_rules,omitempty"`
+
 	// Hour Local hour for daily and weekly cadences.
 	Hour *int `json:"hour,omitempty"`
 
@@ -27184,6 +27232,43 @@ type RoutineCreateRequest struct {
 	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
+// RoutineEventRule Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions.
+type RoutineEventRule struct {
+	// Contains Optional case-insensitive substring match against event title, summary, or body.
+	Contains *string `json:"contains,omitempty"`
+
+	// Event Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated).
+	Event string `json:"event"`
+
+	// Except Optional actor denylist (for example bots or service accounts).
+	Except *[]string `json:"except,omitempty"`
+
+	// From Optional trigger actor allowlist; `me` is explicitly permitted on github.pr_opened to match the owner's own PRs.
+	From *[]string `json:"from,omitempty"`
+
+	// In Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams).
+	In *[]string `json:"in,omitempty"`
+
+	// Label Optional case-insensitive label filter for github.labeled.
+	Label *string `json:"label,omitempty"`
+
+	// OnMine Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages.
+	OnMine *bool `json:"on_mine,omitempty"`
+
+	// Project Optional Linear project name or identifier filter.
+	Project *string                `json:"project,omitempty"`
+	Source  RoutineEventRuleSource `json:"source"`
+
+	// Subject Optional single subject filter (PR, Issue, Thread, or webhook subject_key).
+	Subject *string `json:"subject,omitempty"`
+
+	// WebhookId Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules.
+	WebhookId *string `json:"webhook_id,omitempty"`
+}
+
+// RoutineEventRuleSource defines model for RoutineEventRuleSource.
+type RoutineEventRuleSource string
+
 // RoutineFireStatus defines model for RoutineFireStatus.
 type RoutineFireStatus string
 
@@ -27219,6 +27304,9 @@ type RoutineRun struct {
 
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
+
+	// FoldedEventCount Number of subsequent matching events folded into this running execution (0 when no events were folded).
+	FoldedEventCount *int `json:"folded_event_count,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`

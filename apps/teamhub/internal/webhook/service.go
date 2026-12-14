@@ -968,6 +968,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}
 		if len(fast.TriggeredOnceWaits) > 0 {
 			result.TriggeredRoutineID = fast.TriggeredOnceWaits[0].RoutineID
+		} else if len(fast.TriggeredEventListeners) > 0 {
+			result.TriggeredRoutineID = fast.TriggeredEventListeners[0].RoutineID
 		}
 		return result, nil
 	}
@@ -983,6 +985,20 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 			SubjectKey:         parsed.SubjectKey,
 			TriggeredRoutineID: fast.TriggeredOnceWaits[0].RoutineID,
 			MessageID:          fast.TriggeredOnceWaits[0].MessageID,
+		}, nil
+	}
+
+	if len(fast.TriggeredEventListeners) > 0 {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_event_listener", http.StatusAccepted, ""); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID:         deliveryID,
+			Status:             "routed_event_listener",
+			EventType:          parsed.EventType,
+			SubjectKey:         parsed.SubjectKey,
+			TriggeredRoutineID: fast.TriggeredEventListeners[0].RoutineID,
+			MessageID:          fast.TriggeredEventListeners[0].MessageID,
 		}, nil
 	}
 

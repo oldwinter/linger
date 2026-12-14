@@ -73,10 +73,44 @@ type GitHubRef struct {
 
 // LinearRef identifies one Linear issue carried on a proactive Event.
 type LinearRef struct {
-	TeamKey   string `json:"team_key"`
-	Number    int64  `json:"number"`
-	EventType string `json:"event_type,omitempty"`
-	CommentID string `json:"comment_id,omitempty"`
+	TeamKey     string `json:"team_key"`
+	Number      int64  `json:"number"`
+	EventType   string `json:"event_type,omitempty"`
+	CommentID   string `json:"comment_id,omitempty"`
+	ProjectName string `json:"project_name,omitempty"`
+	ProjectID   string `json:"project_id,omitempty"`
+}
+
+// SlackRef carries structured Slack metadata for persistent event listener matching.
+type SlackRef struct {
+	Channel   string `json:"channel,omitempty"`
+	ChannelID string `json:"channel_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+	Sender    string `json:"sender,omitempty"`
+	EventKind string `json:"event_kind,omitempty"`
+	IsMention bool   `json:"is_mention,omitempty"`
+	Reaction  string `json:"reaction,omitempty"`
+	IsOnMine  bool   `json:"is_on_mine,omitempty"`
+}
+
+// MailRef carries structured mail metadata for persistent event listener matching.
+type MailRef struct {
+	ThreadID  string   `json:"thread_id,omitempty"`
+	MessageID string   `json:"message_id,omitempty"`
+	From      string   `json:"from,omitempty"`
+	To        string   `json:"to,omitempty"`
+	Subject   string   `json:"subject,omitempty"`
+	LabelIDs  []string `json:"label_ids,omitempty"`
+}
+
+// CalendarRef carries structured calendar metadata for persistent event listener matching.
+type CalendarRef struct {
+	EventID   string `json:"event_id,omitempty"`
+	Change    string `json:"change,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Organizer string `json:"organizer,omitempty"`
+	Location  string `json:"location,omitempty"`
 }
 
 // WebhookRef identifies one inbound Webhook delivery and optional subject
@@ -759,6 +793,8 @@ type LinearEventInput struct {
 	Number            int64
 	EventType         string
 	CommentID         string
+	ProjectName       string
+	ProjectID         string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -793,10 +829,12 @@ func LinearEvent(input LinearEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Linear: &LinearRef{
-			TeamKey:   strings.ToLower(strings.TrimSpace(input.TeamKey)),
-			Number:    input.Number,
-			EventType: kind,
-			CommentID: strings.TrimSpace(input.CommentID),
+			TeamKey:     strings.ToLower(strings.TrimSpace(input.TeamKey)),
+			Number:      input.Number,
+			EventType:   kind,
+			CommentID:   strings.TrimSpace(input.CommentID),
+			ProjectName: strings.TrimSpace(input.ProjectName),
+			ProjectID:   strings.TrimSpace(input.ProjectID),
 		},
 	}, nil
 }
@@ -909,10 +947,45 @@ func ClassifyEventActor(event Event) EventActorKind {
 			return EventActorAutomated
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(event.Source), reminder.ListenerSlack) && event.Actor != nil {
+		if isSlackBotActor(event.Actor) {
+			return EventActorBot
+		}
+	}
 	if event.Actor != nil && event.Actor.Kind == EventActorHuman {
 		return EventActorHuman
 	}
 	return EventActorUnknown
+}
+
+func isSlackBotActor(actor *EventActor) bool {
+	if actor == nil {
+		return false
+	}
+	for _, raw := range []string{actor.ID, actor.Handle, actor.DisplayName} {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" {
+			continue
+		}
+		if norm == "uslackbot" || norm == "slackbot" || strings.HasPrefix(norm, "bot:") || strings.HasSuffix(norm, "[bot]") || strings.HasPrefix(norm, "b0") && len(norm) >= 9 {
+			return true
+		}
+	}
+	return false
+}
+
+func slackActorFromSender(sender string) *EventActor {
+	trimmed := strings.TrimSpace(sender)
+	if trimmed == "" {
+		return nil
+	}
+	actor := &EventActor{ID: trimmed, Handle: trimmed}
+	if isSlackBotActor(actor) {
+		actor.Kind = EventActorBot
+		return actor
+	}
+	actor.Kind = EventActorHuman
+	return actor
 }
 
 // IsHumanAuthoredEvent reports whether an outside event is verified to be

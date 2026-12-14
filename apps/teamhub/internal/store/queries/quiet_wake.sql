@@ -175,6 +175,22 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND routine_run_id=sqlc.arg(routine_run_id)::text
   AND delivered_at IS NULL;
 
+-- name: GetUndeliveredWakeForRoutineRun :one
+SELECT id, body
+FROM proactive_pending_wakes
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND fired_routine_id=sqlc.arg(routine_id)::text
+  AND routine_run_id=sqlc.arg(routine_run_id)::text
+  AND delivered_at IS NULL
+FOR NO KEY UPDATE;
+
+-- name: UpdateUndeliveredWakeBody :execrows
+UPDATE proactive_pending_wakes
+SET body=sqlc.arg(body)::text
+WHERE id=sqlc.arg(id)::text
+  AND delivered_at IS NULL;
+
 -- name: ListUndeliveredWakeRoomIDsForWebhookEndpoint :many
 SELECT DISTINCT room_id
 FROM proactive_pending_wakes

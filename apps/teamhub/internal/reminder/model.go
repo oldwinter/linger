@@ -117,6 +117,9 @@ func cadenceFromRecord(record store.RoomReminder) Cadence {
 	if record.WaitEventKey.Valid {
 		cadence.WaitEventKey = record.WaitEventKey.String
 	}
+	if len(record.EventRules) > 0 {
+		cadence.EventRules = unmarshalEventRules(record.EventRules)
+	}
 	return cadence
 }
 
@@ -151,6 +154,10 @@ func routineRunFromRecord(record store.RoutineRun) RoutineRun {
 	if record.MessageID.Valid {
 		msgID := record.MessageID.String
 		run.MessageID = &msgID
+	}
+	run.FoldedEventCount = int(record.FoldedEventCount)
+	if record.FoldKey.Valid {
+		run.FoldKey = record.FoldKey.String
 	}
 	return run
 }

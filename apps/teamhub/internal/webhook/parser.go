@@ -288,6 +288,17 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	}
 	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 
+	projectName := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.project.name"),
+		stringAt(doc, "data.issue.project.name"),
+	), maxMetadataRunes)
+	projectID := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.project.id"),
+		stringAt(doc, "data.projectId"),
+		stringAt(doc, "data.issue.project.id"),
+		stringAt(doc, "data.issue.projectId"),
+	), maxMetadataRunes)
+
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
 			WebhookEndpointID: endpoint.ID,
@@ -297,6 +308,8 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 			Number:            number,
 			EventType:         eventType,
 			CommentID:         commentID,
+			ProjectName:       projectName,
+			ProjectID:         projectID,
 			State:             state,
 			Summary:           fenced,
 			Actor:             actor,

@@ -25,13 +25,24 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	authority, ok := a.authorizeAgentRoutineContext(c, "create_routine")
+	action := "create_routine"
+	if request.Schedule.Kind == teamhubagentapi.EventListener {
+		action = "manage_event_listener_routine"
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, action)
 	if !ok {
 		return
 	}
 	schedule, err := reminder.ParseSchedule(reminderSchedule(request.Schedule))
 	if a.writeAgentRoutineError(c, err) {
 		return
+	}
+	if schedule.Kind == "event_listener" {
+		resolvedRules, whErr := a.resolveAgentEventRuleWebhooks(c.Request.Context(), authority, schedule.EventRules)
+		if a.writeAgentRoutineError(c, whErr) {
+			return
+		}
+		schedule.EventRules = resolvedRules
 	}
 	var effortOverride, runsInMode, resultsToMode *string
 	if request.ReasoningEffortOverride != nil {
@@ -57,7 +68,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
-		a.finishAgentRoutine(c, result)
+		a.finishAgentRoutineForAuth(c, authority, result)
 		return
 	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
@@ -79,7 +90,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	a.finishAgentRoutine(c, result)
+	a.finishAgentRoutineForAuth(c, authority, result)
 }
 
 func (a *App) listAgentRoutines(c *gin.Context) {
@@ -109,7 +120,7 @@ func (a *App) listAgentRoutines(c *gin.Context) {
 	}
 	routines := make([]teamhubagentapi.AgentRoutine, 0, len(page.Items))
 	for _, item := range page.Items {
-		routines = append(routines, agentRoutineModel(item))
+		routines = append(routines, a.agentRoutineModelForAuth(authority, item))
 	}
 	c.JSON(http.StatusOK, teamhubagentapi.AgentListRoutinesResponse{
 		Routines: routines,
@@ -142,7 +153,7 @@ func (a *App) getAgentRoutine(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, teamhubagentapi.AgentRoutineResponse{
-		Routine: agentRoutineModel(item),
+		Routine: a.agentRoutineModelForAuth(authority, item),
 	})
 }
 
@@ -413,8 +424,16 @@ func buildAgentRoutineTriggerOptions(
 			CliFlags:         []string{"watch-pr", "--for", "--by", "--max-attempts"},
 			RequiresTimezone: false,
 		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindEventListener,
+			Description:      "Persistent multi-rule event listener (`--on`, repeatable 1-8 OR rules, AND filters within a rule) with in-flight folding per business key (up to 20 follow-up events per running execution).",
+			CliFlags:         []string{"--on"},
+			RequiresTimezone: false,
+		},
 	}
 
+	maxEventRules := reminder.MaxEventRulesPerRoutine
+	maxFoldedEvents := reminder.MaxFoldedEventsPerRun
 	limits := teamhubagentapi.AgentRoutineTriggerLimits{
 		MinIntervalMinutes:        10,
 		MaxIntervalMinutes:        10080,
@@ -425,6 +444,8 @@ func buildAgentRoutineTriggerOptions(
 		WatchPrMaxTtlSeconds:      int(reminder.WatchPRMaxDuration.Seconds()),
 		WatchPrDefaultMaxAttempts: reminder.WatchPRDefaultMaxAttempts,
 		WatchPrMaxAttempts:        reminder.WatchPRMaxAttempts,
+		MaxEventRulesPerRoutine:   &maxEventRules,
+		MaxFoldedEventsPerRun:     &maxFoldedEvents,
 	}
 
 	listenerApps := []teamhubagentapi.AgentRoutineAppListenerOptionApp{
@@ -536,20 +557,112 @@ func buildAgentRoutineTriggerOptions(
 	if webhookSummaries == nil {
 		webhookSummaries = []teamhubagentapi.AgentRoutineWebhookSummary{}
 	}
+	eventListenerSources := buildEventListenerTriggerSources(connectedAppKeys, webhookSummaries)
 
 	return teamhubagentapi.AgentRoutineTriggerOptionsResponse{
-		RoomId:            roomID,
-		Cadences:          cadences,
-		Limits:            limits,
-		AppListeners:      appListeners,
-		OnceWaitSources:   onceWaitSources,
-		WatchPrEventKinds: watchPRKinds,
+		RoomId:               roomID,
+		Cadences:             cadences,
+		Limits:               limits,
+		AppListeners:         appListeners,
+		OnceWaitSources:      onceWaitSources,
+		WatchPrEventKinds:    watchPRKinds,
+		EventListenerSources: &eventListenerSources,
 		Webhooks: teamhubagentapi.AgentRoutineWebhookOptions{
 			SupportedAdapters: supportedAdapters,
 			Endpoints:         webhookSummaries,
 		},
 		Availability: availability,
 	}
+}
+
+func buildEventListenerTriggerSources(
+	connectedAppKeys map[string]bool,
+	webhookSummaries []teamhubagentapi.AgentRoutineWebhookSummary,
+) []teamhubagentapi.AgentRoutineEventListenerSourceOption {
+	hasEnabledWebhook := false
+	hasEnabledGitHubWebhook := false
+	hasEnabledLinearWebhook := false
+	for _, ep := range webhookSummaries {
+		if !ep.Enabled {
+			continue
+		}
+		hasEnabledWebhook = true
+		switch ep.Adapter {
+		case teamhubagentapi.WebhookAdapterGitHub:
+			hasEnabledGitHubWebhook = true
+		case teamhubagentapi.WebhookAdapterLinear:
+			hasEnabledLinearWebhook = true
+		}
+	}
+
+	catalog := reminder.EventListenerCatalog()
+	out := make([]teamhubagentapi.AgentRoutineEventListenerSourceOption, 0, len(catalog))
+	for _, spec := range catalog {
+		connected := false
+		hint := ""
+		switch spec.Source {
+		case "github":
+			connected = hasEnabledGitHubWebhook
+			if !connected {
+				hint = "Create an enabled GitHub webhook (teamhub webhook create --adapter github) and register its ingest URL in GitHub repository settings."
+			}
+		case "linear":
+			connected = hasEnabledLinearWebhook
+			if !connected {
+				hint = "Create an enabled Linear webhook (teamhub webhook create --adapter linear) and register its ingest URL in Linear settings."
+			}
+		case "webhook":
+			connected = hasEnabledWebhook
+			if !connected {
+				hint = "Create an enabled inbound webhook (teamhub webhook create) to receive webhook.call events."
+			}
+		case "slack":
+			connected = connectedAppKeys["slack"]
+			if !connected {
+				hint = "Connect Slack in LingerX Connected Apps to receive Slack events."
+			}
+		case "gmail":
+			connected = connectedAppKeys["gmail"]
+			if !connected {
+				hint = "Connect Gmail in LingerX Connected Apps to receive Gmail inbox events."
+			}
+		case "outlook":
+			connected = connectedAppKeys["outlook"]
+			if !connected {
+				hint = "Connect Outlook in LingerX Connected Apps to receive Outlook inbox events."
+			}
+		case "feishu_mail":
+			connected = connectedAppKeys["feishu_mail"]
+			if !connected {
+				hint = "Connect Feishu Mail in LingerX Connected Apps to receive Feishu Mail inbox events."
+			}
+		case "calendar":
+			connected = connectedAppKeys["google_calendar"] || connectedAppKeys["outlook_calendar"] || connectedAppKeys["outlook"]
+			if !connected {
+				hint = "Connect Google Calendar or Outlook Calendar in LingerX Connected Apps to receive calendar events."
+			}
+		}
+
+		events := make([]teamhubagentapi.AgentRoutineOnceWaitEventKindOption, 0, len(spec.Events))
+		for _, ev := range spec.Events {
+			events = append(events, teamhubagentapi.AgentRoutineOnceWaitEventKindOption{
+				Kind:        ev.Event,
+				Description: ev.Description,
+			})
+		}
+		opt := teamhubagentapi.AgentRoutineEventListenerSourceOption{
+			Source:      teamhubagentapi.RoutineEventRuleSource(spec.Source),
+			Description: spec.Description,
+			Connected:   connected,
+			Events:      events,
+			FilterKeys:  append([]string(nil), spec.FilterKeys...),
+		}
+		if hint != "" {
+			opt.ConnectionHint = &hint
+		}
+		out = append(out, opt)
+	}
+	return out
 }
 
 func (a *App) pauseAgentRoutine(c *gin.Context) {
@@ -574,7 +687,7 @@ func (a *App) setAgentRoutineEnabled(c *gin.Context, tool string, enabled bool) 
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
-		a.finishAgentRoutine(c, result)
+		a.finishAgentRoutineForAuth(c, authority, result)
 		return
 	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
@@ -585,7 +698,7 @@ func (a *App) setAgentRoutineEnabled(c *gin.Context, tool string, enabled bool) 
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	a.finishAgentRoutine(c, result)
+	a.finishAgentRoutineForAuth(c, authority, result)
 }
 
 func (a *App) updateAgentRoutine(c *gin.Context) {
@@ -593,7 +706,11 @@ func (a *App) updateAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	authority, ok := a.authorizeAgentRoutineContext(c, "update_routine")
+	action := "update_routine"
+	if request.Schedule != nil && request.Schedule.Kind == teamhubagentapi.EventListener {
+		action = "manage_event_listener_routine"
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, action)
 	if !ok {
 		return
 	}
@@ -606,11 +723,18 @@ func (a *App) updateAgentRoutine(c *gin.Context) {
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
+		if input.Cadence != nil && input.Cadence.Kind == "event_listener" {
+			resolvedRules, whErr := a.resolveAgentEventRuleWebhooks(c.Request.Context(), authority, input.Cadence.EventRules)
+			if a.writeAgentRoutineError(c, whErr) {
+				return
+			}
+			input.Cadence.EventRules = resolvedRules
+		}
 		result, err := a.reminders.UpdateForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, agentauth.IdempotencyKey("update_routine", request.InvocationId), hashRoutineBody(raw), input)
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
-		a.finishAgentRoutine(c, result)
+		a.finishAgentRoutineForAuth(c, authority, result)
 		return
 	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
@@ -621,11 +745,18 @@ func (a *App) updateAgentRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
+	if input.Cadence != nil && input.Cadence.Kind == "event_listener" {
+		resolvedRules, whErr := a.resolveAgentEventRuleWebhooks(c.Request.Context(), authority, input.Cadence.EventRules)
+		if a.writeAgentRoutineError(c, whErr) {
+			return
+		}
+		input.Cadence.EventRules = resolvedRules
+	}
 	result, err := a.reminders.Update(c.Request.Context(), reminder.AgentCaller(room), request.RoutineId, agentauth.IdempotencyKey("update_routine", request.InvocationId), hashRoutineBody(raw), input)
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	a.finishAgentRoutine(c, result)
+	a.finishAgentRoutineForAuth(c, authority, result)
 }
 
 // agentRoutineUpdateInput changes only the fields the request carries. The raw
@@ -789,6 +920,10 @@ func agentRoutineRunModel(run reminder.RoutineRun) teamhubagentapi.RoutineRun {
 	model.TriggerPayloadSummary = fields.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
+	if run.FoldedEventCount > 0 || run.TriggerKind == reminder.RunTriggerEventListener {
+		count := run.FoldedEventCount
+		model.FoldedEventCount = &count
+	}
 	return model
 }
 
@@ -806,7 +941,7 @@ func (a *App) runAgentRoutine(c *gin.Context) {
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
-		a.finishAgentRoutine(c, result)
+		a.finishAgentRoutineForAuth(c, authority, result)
 		return
 	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
@@ -817,7 +952,7 @@ func (a *App) runAgentRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	a.finishAgentRoutine(c, result)
+	a.finishAgentRoutineForAuth(c, authority, result)
 }
 
 func (a *App) deleteAgentRoutine(c *gin.Context) {
@@ -882,6 +1017,8 @@ func (a *App) resolveAgentRoutineRoom(
 		return reminder.Authority{}, false
 	}
 	room.Principal = authority.Principal
+	room.IsTaskContext = authority.ParticipantTaskID != "" || authority.Target.Kind == "task"
+	room.ExternalNonOwner = authority.ExternalAttribution.ExternalNonOwner
 	return room, true
 }
 
@@ -897,6 +1034,73 @@ func (a *App) finishAgentRoutine(c *gin.Context, result reminder.Result) {
 	c.JSON(http.StatusOK, teamhubagentapi.AgentRoutineResponse{
 		Routine: agentRoutineModel(result.Value),
 	})
+}
+
+func (a *App) finishAgentRoutineForAuth(c *gin.Context, authority agentauth.Authorization, result reminder.Result) {
+	c.JSON(http.StatusOK, teamhubagentapi.AgentRoutineResponse{
+		Routine: a.agentRoutineModelForAuth(authority, result.Value),
+	})
+}
+
+func (a *App) resolveAgentEventRuleWebhooks(
+	ctx context.Context,
+	authority agentauth.Authorization,
+	rules []reminder.EventRule,
+) ([]reminder.EventRule, error) {
+	hasWebhook := false
+	for _, r := range rules {
+		if strings.TrimSpace(r.WebhookID) != "" {
+			hasWebhook = true
+			break
+		}
+	}
+	if !hasWebhook {
+		return rules, nil
+	}
+	if a.webhooks == nil || authority.Principal == nil || authority.UserArtifactOwnerActorID == "" {
+		return nil, reminder.ErrForbidden
+	}
+	whAuth := webhook.Authority{
+		TenantID:         authority.TenantID,
+		OwnerActorID:     authority.UserArtifactOwnerActorID,
+		CreatedByActorID: authority.AgentActorID,
+	}
+	out := make([]reminder.EventRule, len(rules))
+	for i, r := range rules {
+		out[i] = r
+		handle := strings.TrimSpace(r.WebhookID)
+		if handle == "" {
+			continue
+		}
+		realID, err := a.decodeAgentWebhookID(whAuth, handle)
+		if err != nil {
+			return nil, reminder.ErrEventRuleInvalid
+		}
+		if _, err := a.webhooks.Get(ctx, whAuth, realID); err != nil {
+			return nil, reminder.ErrEventRuleInvalid
+		}
+		out[i].WebhookID = realID
+	}
+	return out, nil
+}
+
+func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value reminder.Reminder) teamhubagentapi.AgentRoutine {
+	var encodeWebhook func(realID string) string
+	if authority.Principal != nil && authority.UserArtifactOwnerActorID != "" {
+		whAuth := webhook.Authority{
+			TenantID:         authority.TenantID,
+			OwnerActorID:     authority.UserArtifactOwnerActorID,
+			CreatedByActorID: authority.AgentActorID,
+		}
+		encodeWebhook = func(realID string) string {
+			handle, err := a.encodeAgentWebhookID(whAuth, realID)
+			if err != nil {
+				return "[redacted]"
+			}
+			return handle
+		}
+	}
+	return agentRoutineModelWithWebhookEncoder(value, encodeWebhook)
 }
 
 func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
@@ -933,6 +1137,11 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine once_wait specification is invalid", []teamhubagentapi.AgentApiErrorIssue{{
 			Path: "schedule.wait_event_key", Code: "invalid_once_wait",
 			Message: "Provide wait_event_source (github, linear, or webhook), wait_event_key, and a future run_at deadline.",
+		}})
+	case errors.Is(err, reminder.ErrEventRuleInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine event_listener specification is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "schedule.event_rules", Code: "invalid_event_rules",
+			Message: "Provide 1-8 valid --on event rules matching supported sources, events, filter keys, and owned opaque webhook handles.",
 		}})
 	case errors.Is(err, reminder.ErrWatchPRInvalid):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Watch-PR specification is invalid", []teamhubagentapi.AgentApiErrorIssue{{
@@ -1054,10 +1263,109 @@ func reminderSchedule(schedule teamhubagentapi.AgentRoutineScheduleInput) remind
 	if schedule.WaitEventKinds != nil {
 		parsed.WaitEventKinds = append([]string(nil), (*schedule.WaitEventKinds)...)
 	}
+	if schedule.EventRules != nil {
+		parsed.EventRules = agentEventRulesFromAPI(*schedule.EventRules)
+	}
 	return parsed
 }
 
+func agentEventRulesFromAPI(items []teamhubagentapi.RoutineEventRule) []reminder.EventRule {
+	out := make([]reminder.EventRule, 0, len(items))
+	for _, item := range items {
+		rule := reminder.EventRule{
+			Source: string(item.Source),
+			Event:  item.Event,
+		}
+		if item.In != nil {
+			rule.In = append([]string(nil), (*item.In)...)
+		}
+		if item.Subject != nil {
+			rule.Subject = *item.Subject
+		}
+		if item.Contains != nil {
+			rule.Contains = *item.Contains
+		}
+		if item.From != nil {
+			rule.From = append([]string(nil), (*item.From)...)
+		}
+		if item.Except != nil {
+			rule.Except = append([]string(nil), (*item.Except)...)
+		}
+		if item.Label != nil {
+			rule.Label = *item.Label
+		}
+		if item.Project != nil {
+			rule.Project = *item.Project
+		}
+		if item.OnMine != nil {
+			rule.OnMine = *item.OnMine
+		}
+		if item.WebhookId != nil {
+			rule.WebhookID = *item.WebhookId
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
+func agentEventRulesToAPI(items []reminder.EventRule, encodeWebhook func(realID string) string) []teamhubagentapi.RoutineEventRule {
+	out := make([]teamhubagentapi.RoutineEventRule, 0, len(items))
+	for _, item := range items {
+		model := teamhubagentapi.RoutineEventRule{
+			Source: teamhubagentapi.RoutineEventRuleSource(item.Source),
+			Event:  item.Event,
+		}
+		if len(item.In) > 0 {
+			in := append([]string(nil), item.In...)
+			model.In = &in
+		}
+		if item.Subject != "" {
+			s := item.Subject
+			model.Subject = &s
+		}
+		if item.Contains != "" {
+			c := item.Contains
+			model.Contains = &c
+		}
+		if len(item.From) > 0 {
+			from := append([]string(nil), item.From...)
+			model.From = &from
+		}
+		if len(item.Except) > 0 {
+			except := append([]string(nil), item.Except...)
+			model.Except = &except
+		}
+		if item.Label != "" {
+			l := item.Label
+			model.Label = &l
+		}
+		if item.Project != "" {
+			p := item.Project
+			model.Project = &p
+		}
+		if item.OnMine {
+			v := true
+			model.OnMine = &v
+		}
+		if item.WebhookID != "" {
+			var exposed string
+			if encodeWebhook != nil {
+				exposed = encodeWebhook(item.WebhookID)
+			} else {
+				exposed = "[redacted]"
+			}
+			model.WebhookId = &exposed
+		}
+		out = append(out, model)
+	}
+	return out
+}
+
 func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
+	return agentRoutineModelWithWebhookEncoder(value, nil)
+}
+
+func agentRoutineModelWithWebhookEncoder(value reminder.Reminder, encodeWebhook func(realID string) string) teamhubagentapi.AgentRoutine {
 	model := teamhubagentapi.AgentRoutine{
 		Id: value.ID, Name: value.Name, Instruction: reminder.StripWatchPRState(value.Instruction), Enabled: value.Enabled,
 		Revision: value.Revision, RoomId: optionalNonEmptyString(value.RoomID),
@@ -1066,7 +1374,7 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	if value.Listener != nil {
 		model.Listener = &teamhubagentapi.AgentRoutineListener{App: teamhubagentapi.AgentRoutineListenerApp(value.Listener.App)}
 	} else {
-		model.Schedule = agentRoutineSchedule(value.Cadence)
+		model.Schedule = agentRoutineScheduleWithWebhookEncoder(value.Cadence, encodeWebhook)
 	}
 	model.MentionActorId = value.MentionActorID
 	model.ModelOverride = value.ModelOverride
@@ -1110,7 +1418,7 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	return model
 }
 
-func agentRoutineSchedule(cadence reminder.Cadence) *teamhubagentapi.AgentRoutineSchedule {
+func agentRoutineScheduleWithWebhookEncoder(cadence reminder.Cadence, encodeWebhook func(realID string) string) *teamhubagentapi.AgentRoutineSchedule {
 	schedule := reminder.ScheduleFromCadence(cadence)
 	model := &teamhubagentapi.AgentRoutineSchedule{
 		Kind: teamhubagentapi.AgentRoutineScheduleKind(schedule.Kind), IntervalMinutes: schedule.IntervalMinutes, RunAt: schedule.RunAt,
@@ -1143,6 +1451,10 @@ func agentRoutineSchedule(cadence reminder.Cadence) *teamhubagentapi.AgentRoutin
 	if len(schedule.WaitEventKinds) > 0 {
 		kinds := append([]string(nil), schedule.WaitEventKinds...)
 		model.WaitEventKinds = &kinds
+	}
+	if len(schedule.EventRules) > 0 {
+		rules := agentEventRulesToAPI(schedule.EventRules, encodeWebhook)
+		model.EventRules = &rules
 	}
 	return model
 }

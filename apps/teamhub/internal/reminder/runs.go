@@ -44,6 +44,7 @@ type routineRunInsert struct {
 	TriggerPayloadSummary string
 	RunSessionID          string
 	MessageID             string
+	FoldKey               string
 }
 
 func validateWorkItemForAuthorityTx(
@@ -115,6 +116,7 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 		TriggerPayloadSummary: SanitizeTriggerPayloadSummary(in.TriggerPayloadSummary),
 		RunSessionID:          optionalNonEmptyText(in.RunSessionID),
 		MessageID:             optionalNonEmptyText(in.MessageID),
+		FoldKey:               optionalNonEmptyText(in.FoldKey),
 	})
 }
 

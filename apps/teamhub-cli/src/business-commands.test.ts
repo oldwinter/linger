@@ -436,7 +436,7 @@ describe("business command normalization", () => {
     ).toEqual({ routine_id: "routine_one", mention_actor_id: null });
     for (const options of [
       {},
-      { "--name": "x", "--on": "true", "--off": "true" },
+      { "--name": "x", "--enable": "true", "--off": "true" },
       { "--name": "x", "--mention-actor-id": "self", "--no-mention": "true" },
       { "--name": "x", "--expected-revision": "0" },
     ] as Record<string, string>[])

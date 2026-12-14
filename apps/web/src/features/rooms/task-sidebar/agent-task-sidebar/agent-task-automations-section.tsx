@@ -30,9 +30,11 @@ import {
   roomRoutinesQueryOptions,
 } from "../../room-queries";
 import {
+  formatEventRuleChip,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
+  routineEventRules,
   waitEventSourceLabel,
 } from "../routine-cadence";
 import { RoutineDialog } from "../routine-dialog";
@@ -195,6 +197,11 @@ export function AgentTaskAutomationsSection({
         {visibleRoutines.map((routine) => {
           const scheduled = isScheduled(routine);
           const listener = isListenerRoutine(routine);
+          const isEventListener =
+            scheduled && routine.cadence.kind === "event_listener";
+          const firstEventRule = isEventListener
+            ? routineEventRules(routine.cadence)[0]
+            : undefined;
           const isWait = scheduled && routine.cadence.kind === "once_wait";
           const isPrWatch = Boolean(routine.watch_pr);
           const listenerApp = listener
@@ -206,7 +213,7 @@ export function AgentTaskAutomationsSection({
             (scheduled ? routine.cadence.kind : "");
           const nextLabel = !routine.enabled
             ? t(m.routinePaused)
-            : listener
+            : listener || isEventListener
               ? t(m.routineListenerWatching)
               : isPrWatch
                 ? t(m.routinePrWatchBadge)
@@ -217,6 +224,12 @@ export function AgentTaskAutomationsSection({
                     : "";
           const editable =
             !roomArchived && scheduled && isEditableRoutine(routine);
+          const tooltip =
+            listener && listenerApp
+              ? `${title} · ${listenerApp}`
+              : firstEventRule
+                ? `${title} · ${formatEventRuleChip(firstEventRule)}`
+                : title;
 
           return (
             <div
@@ -230,15 +243,13 @@ export function AgentTaskAutomationsSection({
                 onClick={() => {
                   if (editable && scheduled) setDialogTarget(routine);
                 }}
-                title={
-                  listener && listenerApp ? `${title} · ${listenerApp}` : title
-                }
+                title={tooltip}
                 type="button"
               >
                 <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
                   <Icon
                     icon={
-                      listener
+                      listener || isEventListener
                         ? Plug01Icon
                         : isWait
                           ? AlarmClockIcon

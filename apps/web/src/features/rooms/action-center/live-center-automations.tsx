@@ -38,9 +38,11 @@ import {
 } from "../room-queries";
 import { formatCompactFutureTime } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import {
+  formatEventRuleChip,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
+  routineEventRules,
   waitEventSourceLabel,
 } from "../task-sidebar/routine-cadence";
 import { RoutineDialog } from "../task-sidebar/routine-dialog";
@@ -117,6 +119,16 @@ export function selectLiveCenterAutomations({
       : "";
 
     if (q) {
+      const eventRuleTokens = routineEventRules(routine.cadence).flatMap(
+        (rule) => [
+          rule.source,
+          rule.event,
+          `${rule.source}.${rule.event}`,
+          ...(Array.isArray(rule.in) ? rule.in : []),
+          ...(rule.label ? [rule.label] : []),
+          ...(rule.project ? [rule.project] : []),
+        ],
+      );
       const hay = [
         safeTrim(routine.name),
         safeTrim(routine.instruction),
@@ -124,6 +136,7 @@ export function selectLiveCenterAutomations({
         listenerApp,
         safeTrim(routine.cadence?.wait_event_source),
         safeTrim(routine.watch_pr?.pr_subject),
+        ...eventRuleTokens,
       ]
         .filter(Boolean)
         .join(" ")
@@ -391,6 +404,13 @@ function LiveCenterAutomationsSectionConnected({
             const cadenceKind = scheduled
               ? safeTrim(routine.cadence?.kind)
               : "";
+            const isEventListener = cadenceKind === "event_listener";
+            const eventRuleChip = isEventListener
+              ? (() => {
+                  const firstRule = routineEventRules(routine.cadence)[0];
+                  return firstRule ? formatEventRuleChip(firstRule) : "";
+                })()
+              : "";
             const isWait = cadenceKind === "once_wait";
             const isPrWatch = Boolean(routine.watch_pr);
             const listenerApp = listener
@@ -404,7 +424,7 @@ function LiveCenterAutomationsSectionConnected({
               t(m.untitledAutomation);
             const nextLabel = !routine.enabled
               ? t(tm.routinePaused)
-              : listener
+              : listener || isEventListener
                 ? t(tm.routineListenerWatching)
                 : isPrWatch
                   ? t(tm.routinePrWatchBadge)
@@ -423,6 +443,16 @@ function LiveCenterAutomationsSectionConnected({
                       : "";
             const editable = scheduled && isEditableRoutine(routine);
             const isBusy = busyRoutineIds.has(routine.id);
+            const subtitle =
+              listener && listenerApp
+                ? roomName
+                  ? `${listenerApp} · ${roomName}`
+                  : listenerApp
+                : eventRuleChip
+                  ? roomName
+                    ? `${eventRuleChip} · ${roomName}`
+                    : eventRuleChip
+                  : roomName;
 
             return (
               <div
@@ -448,7 +478,7 @@ function LiveCenterAutomationsSectionConnected({
                   <span className="flex size-4 shrink-0 items-center justify-center text-app-muted">
                     <Icon
                       icon={
-                        listener
+                        listener || isEventListener
                           ? Plug01Icon
                           : isWait
                             ? AlarmClockIcon
@@ -469,11 +499,7 @@ function LiveCenterAutomationsSectionConnected({
                       {title}
                     </p>
                     <p className="truncate text-[11px] leading-4 text-muted-foreground">
-                      {listener && listenerApp
-                        ? roomName
-                          ? `${listenerApp} · ${roomName}`
-                          : listenerApp
-                        : roomName}
+                      {subtitle}
                     </p>
                   </div>
                   {nextLabel ? (

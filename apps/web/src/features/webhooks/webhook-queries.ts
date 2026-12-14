@@ -310,6 +310,8 @@ export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {
       return { label: m.deliveryStatusRoutedRoom, tone: "success" };
     case "routed_once_wait":
       return { label: m.deliveryStatusRoutedOnceWait, tone: "success" };
+    case "routed_event_listener":
+      return { label: m.deliveryStatusRoutedEventListener, tone: "success" };
     case "accepted":
       return { label: m.deliveryStatusAccepted, tone: "info" };
     case "filtered_out":

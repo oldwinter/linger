@@ -121,6 +121,7 @@ components:
         - routed_proactive
         - routed_room
         - routed_once_wait
+        - routed_event_listener
         - filtered_out
         - signature_failed
         - rate_limited

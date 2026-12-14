@@ -25,6 +25,7 @@ import {
 } from "./input-issues.js";
 import { renderBusinessResult } from "./business-render.js";
 import { buildAutomationRunCommands } from "./automation-run-commands.js";
+import { parseEventRulesDsl } from "./event-rule-parser.js";
 import { resolveRelativeRfc3339 } from "./relative-time.js";
 
 type Json = Record<string, unknown>;
@@ -71,6 +72,7 @@ const scheduleFlags = [
   "--cron",
   "--wait-source",
   "--wait-run",
+  "--on",
   "--timezone",
   "--weekday",
   "--wait-key",
@@ -186,6 +188,8 @@ const triggerOptionsOutputSchema = {
         watch_pr_max_ttl_seconds: { type: "integer" },
         watch_pr_default_max_attempts: { type: "integer" },
         watch_pr_max_attempts: { type: "integer" },
+        max_event_rules_per_routine: { type: "integer" },
+        max_folded_events_per_run: { type: "integer" },
       },
     },
     app_listeners: {
@@ -248,6 +252,39 @@ const triggerOptionsOutputSchema = {
         properties: {
           kind: { type: "string" },
           description: { type: "string" },
+        },
+      },
+    },
+    event_listener_sources: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "source",
+          "description",
+          "connected",
+          "events",
+          "filter_keys",
+        ],
+        properties: {
+          source: { type: "string" },
+          description: { type: "string" },
+          connected: { type: "boolean" },
+          connection_hint: { type: "string" },
+          events: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["kind", "description"],
+              properties: {
+                kind: { type: "string" },
+                description: { type: "string" },
+              },
+            },
+          },
+          filter_keys: { type: "array", items: { type: "string" } },
         },
       },
     },
@@ -325,9 +362,11 @@ export function createAutomationCommandDefinitions(
       waitConclusion = option(args, "--wait-conclusion"),
       by = option(args, "--by"),
       forDuration = option(args, "--for"),
+      onRules = values(args, "--on"),
       timezone = option(args, "--timezone"),
       weekdays = values(args, "--weekday");
     const primaryWait = waitSource !== undefined || waitRun !== undefined;
+    const primaryEventListener = onRules.length > 0;
     const simple = [
       daily,
       weekly,
@@ -337,6 +376,7 @@ export function createAutomationCommandDefinitions(
       inDuration,
       cron,
       primaryWait ? "wait" : undefined,
+      primaryEventListener ? "event_listener" : undefined,
     ].filter((value) => value !== undefined).length;
     if (jsonProvided) {
       if (
@@ -361,12 +401,15 @@ export function createAutomationCommandDefinitions(
       return jsonSource(args, reader, "--schedule", "--schedule-file");
     }
     if (!simple)
-      throw missingFlag([...scheduleFlags.slice(0, 9), "--schedule"]);
+      throw missingFlag([...scheduleFlags.slice(0, 10), "--schedule"]);
     if (simple > 1)
       throw conflictingFlags(
         scheduleFlags
-          .slice(0, 9)
-          .filter((name) => option(args, name) !== undefined),
+          .slice(0, 10)
+          .filter(
+            (name) =>
+              option(args, name) !== undefined || values(args, name).length > 0,
+          ),
       );
     const hasWaitExtras =
       waitKey !== undefined ||
@@ -374,6 +417,27 @@ export function createAutomationCommandDefinitions(
       waitConclusion !== undefined ||
       by !== undefined ||
       forDuration !== undefined;
+    if (primaryEventListener) {
+      if (weekdays.length) throw conflictingFlags(["--on", "--weekday"]);
+      if (hasWaitExtras) {
+        const extraFlag = [
+          "--wait-key",
+          "--wait-kind",
+          "--wait-conclusion",
+          "--by",
+          "--for",
+        ].find(
+          (name) =>
+            option(args, name) !== undefined || values(args, name).length > 0,
+        )!;
+        throw conflictingFlags(["--on", extraFlag]);
+      }
+      return {
+        kind: "event_listener",
+        event_rules: parseEventRulesDsl(onRules),
+        ...optional("timezone", timezone),
+      };
+    }
     if (primaryWait) {
       if (weekdays.length)
         throw conflictingFlags([
@@ -566,7 +630,8 @@ export function createAutomationCommandDefinitions(
         "--timezone",
       ].some((name) => option(args, name) !== undefined) ||
       values(args, "--weekday").length > 0 ||
-      values(args, "--wait-kind").length > 0;
+      values(args, "--wait-kind").length > 0 ||
+      values(args, "--on").length > 0;
     return provided ? schedule(args, reader) : undefined;
   }
 
@@ -577,6 +642,8 @@ export function createAutomationCommandDefinitions(
     const sources = (result.once_wait_sources as Json[] | undefined) ?? [];
     const watchPrKinds =
       (result.watch_pr_event_kinds as Json[] | undefined) ?? [];
+    const eventListenerSources =
+      (result.event_listener_sources as Json[] | undefined) ?? [];
     const webhooks = (result.webhooks as Json | undefined) ?? {};
     const adapters =
       (webhooks.supported_adapters as string[] | undefined) ?? [];
@@ -610,7 +677,7 @@ export function createAutomationCommandDefinitions(
           `  ${singleLineText(c.kind)}  [${Array.isArray(c.cli_flags) ? (c.cli_flags as string[]).join(", ") : ""}]  ${singleLineText(c.description)}`,
       ),
       "",
-      `Limits: min_interval=${String(limits.min_interval_minutes)}m, max_interval=${String(limits.max_interval_minutes)}m, max_per_room=${String(limits.max_routines_per_room)}, once_wait_default_ttl=${Math.round(Number(limits.once_wait_default_ttl_seconds ?? 0) / 86_400)}d, watch_pr_default=${Math.round(Number(limits.watch_pr_default_ttl_seconds ?? 0) / 3600)}h (max ${Math.round(Number(limits.watch_pr_max_ttl_seconds ?? 0) / 86_400)}d)`,
+      `Limits: min_interval=${String(limits.min_interval_minutes)}m, max_interval=${String(limits.max_interval_minutes)}m, max_per_room=${String(limits.max_routines_per_room)}, once_wait_default_ttl=${Math.round(Number(limits.once_wait_default_ttl_seconds ?? 0) / 86_400)}d, watch_pr_default=${Math.round(Number(limits.watch_pr_default_ttl_seconds ?? 0) / 3600)}h (max ${Math.round(Number(limits.watch_pr_max_ttl_seconds ?? 0) / 86_400)}d)${typeof limits.max_event_rules_per_routine === "number" ? `, max_event_rules=${String(limits.max_event_rules_per_routine)}` : ""}${typeof limits.max_folded_events_per_run === "number" ? `, max_folded_events=${String(limits.max_folded_events_per_run)}` : ""}`,
       "",
       `App listeners${listenersStatusNotes.length ? ` (${listenersStatusNotes.join(", ")})` : ""}:`,
       ...listeners.map(
@@ -628,6 +695,32 @@ export function createAutomationCommandDefinitions(
           `    once_wait kinds: ${kinds.map((k) => singleLineText(k.kind)).join(", ")}`,
         ];
       }),
+      ...(eventListenerSources.length
+        ? [
+            "",
+            "Persistent event listener sources (--on):",
+            ...eventListenerSources.flatMap((s) => {
+              const evs = (s.events as Json[] | undefined) ?? [];
+              const filters = (s.filter_keys as string[] | undefined) ?? [];
+              const status = s.connected ? "connected" : "not connected";
+              const header = `  ${singleLineText(s.source)}  [${status}]  filters=${filters.join(",") || "none"}  — ${singleLineText(s.description)}`;
+              const sub: string[] = [header];
+              if (evs.length) {
+                sub.push(
+                  `    events: ${evs.map((e) => singleLineText(e.kind)).join(", ")}`,
+                );
+              }
+              if (
+                !s.connected &&
+                typeof s.connection_hint === "string" &&
+                s.connection_hint
+              ) {
+                sub.push(`    setup: ${singleLineText(s.connection_hint)}`);
+              }
+              return sub;
+            }),
+          ]
+        : []),
       ...(watchPrKinds.length
         ? [
             "",
@@ -862,7 +955,11 @@ export function createAutomationCommandDefinitions(
                 ),
                 ...jsonOptions(
                   "schedule",
-                  "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
+                  "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
+                ),
+                "--on": flag(
+                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
+                  true,
                 ),
                 "--daily": flag("Daily local time as HH:MM."),
                 "--weekly": flag("Weekly local time as HH:MM."),
@@ -1080,7 +1177,11 @@ export function createAutomationCommandDefinitions(
         },
         ...jsonOptions(
           "schedule",
-          "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
+          "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
+        ),
+        "--on": flag(
+          'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
+          true,
         ),
         "--daily": flag("Daily local time as HH:MM."),
         "--weekly": flag("Weekly local time as HH:MM."),
@@ -1160,7 +1261,7 @@ export function createAutomationCommandDefinitions(
           description: "Clear the precheck command.",
           boolean: true,
         },
-        "--on": { description: `Enable the ${noun}.`, boolean: true },
+        "--enable": { description: `Enable the ${noun}.`, boolean: true },
         "--off": { description: `Pause the ${noun}.`, boolean: true },
         "--expected-revision": flag(
           `Revision from teamhub ${group} show or list; resolved automatically when omitted.`,
@@ -1184,11 +1285,15 @@ export function createAutomationCommandDefinitions(
               ),
             ],
           );
-        const on = option(args, "--on") !== undefined,
+        const enableFlag = option(args, "--enable") !== undefined,
           off = option(args, "--off") !== undefined;
-        if (on && off)
-          throw invalidInput("Choose --on or --off, not both.", [
-            inputIssue("--on", "conflict", "give only one of --on, --off."),
+        if (enableFlag && off)
+          throw invalidInput("Choose --enable or --off, not both.", [
+            inputIssue(
+              "--enable",
+              "conflict",
+              "give only one of --enable, --off.",
+            ),
           ]);
         const model = option(args, "--model"),
           clearModel = option(args, "--no-model") !== undefined;
@@ -1259,11 +1364,11 @@ export function createAutomationCommandDefinitions(
           ...(clearPrecheck
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),
-          ...optional("enabled", on !== off ? on : undefined),
+          ...optional("enabled", enableFlag !== off ? enableFlag : undefined),
         };
         if (Object.keys(patch).length === 0)
           throw invalidInput(
-            "Provide --name, --content, a schedule flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --on or --off.",
+            "Provide --name, --content, a schedule or --on flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --enable or --off.",
             [
               inputIssue(
                 "input",

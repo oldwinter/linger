@@ -487,4 +487,56 @@ describe("RoutineRunsDrawer", () => {
       newerRunning,
     );
   });
+
+  it("renders event_listener trigger label and folded follow-up event badge when folded_event_count > 0", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/routines/{routineId}/runs", () => ({
+      items: [
+        makeRun("run-folded", {
+          status: "running",
+          trigger_kind: "event_listener",
+          folded_event_count: 3,
+          finished_at: undefined,
+          summary: "folded #3 github.comment oldwinter/linger#42",
+        }),
+        makeRun("run-plain", {
+          status: "succeeded",
+          trigger_kind: "event_listener",
+          folded_event_count: 0,
+        }),
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoutineRunsDrawer
+            client={runtime.client}
+            onClose={vi.fn()}
+            routine={sampleRoutine()}
+            tenantId={TENANT_ID}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const drawer = await screen.findByTestId("routine-runs-drawer-rt-1");
+    const foldedRow = await within(drawer).findByTestId(
+      "routine-run-row-run-folded",
+    );
+    expect(within(foldedRow).getByText("Event listener")).toBeVisible();
+    expect(
+      within(foldedRow).getByText("Folded 3 follow-up events"),
+    ).toBeVisible();
+
+    const plainRow = within(drawer).getByTestId("routine-run-row-run-plain");
+    expect(within(plainRow).getByText("Event listener")).toBeVisible();
+    expect(
+      within(plainRow).queryByText(/Folded \d+ follow-up event/),
+    ).toBeNull();
+  });
 });

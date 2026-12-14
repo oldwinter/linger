@@ -316,3 +316,28 @@ func projectWatchPRTriggerPayloadSummary(ev WatchPREvent, tr WatchPRTransition) 
 	}
 	return truncateRunText(fence.NeutralizeTags(string(encoded)), maxRunPayloadSummaryRunes)
 }
+
+func projectEventListenerTriggerPayloadSummary(ev EventListenerEvent, rule EventRule) string {
+	projected := map[string]any{}
+	if source := sanitizeOnceWaitHeaderField(ev.Source); source != "" {
+		projected["source"] = source
+	}
+	if eventName := sanitizeOnceWaitHeaderField(redactRunTextSecrets(rule.Event, ev.WebhookEndpointID)); eventName != "" {
+		projected["event"] = eventName
+	}
+	if scope := sanitizeOnceWaitHeaderField(redactRunTextSecrets(ev.Scope, ev.WebhookEndpointID)); scope != "" {
+		projected["scope"] = scope
+	}
+	if subject := sanitizeRunSubject(ev.Subject, ev.WebhookEndpointID); subject != "" {
+		projected["subject"] = subject
+	}
+	if conclusion := NormalizeWorkflowConclusion(ev.Conclusion); conclusion != "" {
+		projected["conclusion"] = conclusion
+	}
+	redacted := RedactTriggerPayloadMap(projected, ev.WebhookEndpointID)
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return ""
+	}
+	return truncateRunText(fence.NeutralizeTags(string(encoded)), maxRunPayloadSummaryRunes)
+}

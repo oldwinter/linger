@@ -381,6 +381,7 @@ func (s *Service) CreateForTargetAgent(
 		WaitEventSource: optionalNonEmptyText(normalized.cadence.WaitEventSource),
 		WaitEventKey:    optionalNonEmptyText(normalized.cadence.WaitEventKey),
 		WaitEventKinds:  normalized.cadence.WaitEventKinds,
+		EventRules:      marshalEventRulesOrNil(normalized.cadence.EventRules),
 		Enabled:         normalized.enabled,
 		NextRunAt:       optionalTimestamptz(next),
 		TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,

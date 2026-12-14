@@ -312,6 +312,41 @@ func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) 
 	return column_1, err
 }
 
+const getUndeliveredWakeForRoutineRun = `-- name: GetUndeliveredWakeForRoutineRun :one
+SELECT id, body
+FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND fired_routine_id=$3::text
+  AND routine_run_id=$4::text
+  AND delivered_at IS NULL
+FOR NO KEY UPDATE
+`
+
+type GetUndeliveredWakeForRoutineRunParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	RoutineID    string `json:"routine_id"`
+	RoutineRunID string `json:"routine_run_id"`
+}
+
+type GetUndeliveredWakeForRoutineRunRow struct {
+	ID   string `json:"id"`
+	Body string `json:"body"`
+}
+
+func (q *Queries) GetUndeliveredWakeForRoutineRun(ctx context.Context, arg GetUndeliveredWakeForRoutineRunParams) (GetUndeliveredWakeForRoutineRunRow, error) {
+	row := q.db.QueryRow(ctx, getUndeliveredWakeForRoutineRun,
+		arg.TenantID,
+		arg.RoomID,
+		arg.RoutineID,
+		arg.RoutineRunID,
+	)
+	var i GetUndeliveredWakeForRoutineRunRow
+	err := row.Scan(&i.ID, &i.Body)
+	return i, err
+}
+
 const insertPendingWake = `-- name: InsertPendingWake :exec
 INSERT INTO proactive_pending_wakes (id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, source, connection_grant,
                                      local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, routine_run_id, deliver_at, urgent, external_trigger)
@@ -589,4 +624,24 @@ type StartConversationWindowProgressParams struct {
 func (q *Queries) StartConversationWindowProgress(ctx context.Context, arg StartConversationWindowProgressParams) error {
 	_, err := q.db.Exec(ctx, startConversationWindowProgress, arg.RoomID, arg.TenantID, arg.JudgedCount)
 	return err
+}
+
+const updateUndeliveredWakeBody = `-- name: UpdateUndeliveredWakeBody :execrows
+UPDATE proactive_pending_wakes
+SET body=$1::text
+WHERE id=$2::text
+  AND delivered_at IS NULL
+`
+
+type UpdateUndeliveredWakeBodyParams struct {
+	Body string `json:"body"`
+	ID   string `json:"id"`
+}
+
+func (q *Queries) UpdateUndeliveredWakeBody(ctx context.Context, arg UpdateUndeliveredWakeBodyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateUndeliveredWakeBody, arg.Body, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

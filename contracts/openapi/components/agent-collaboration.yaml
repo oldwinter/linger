@@ -1956,6 +1956,7 @@ components:
               once,
               cron,
               once_wait,
+              event_listener,
             ]
         time:
           type: string
@@ -2012,6 +2013,13 @@ components:
             minLength: 1
             maxLength: 64
           description: Optional list of event kinds that satisfy a once_wait Routine.
+        event_rules:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "./routines.yaml#/components/schemas/RoutineEventRule"
+          description: Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener.
     AgentRoutineScheduleInput:
       type: object
       additionalProperties: false
@@ -2029,6 +2037,7 @@ components:
               once,
               cron,
               once_wait,
+              event_listener,
             ]
         time:
           type: string
@@ -2085,6 +2094,13 @@ components:
             minLength: 1
             maxLength: 64
           description: Optional list of event kinds that satisfy a once_wait Routine.
+        event_rules:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "./routines.yaml#/components/schemas/RoutineEventRule"
+          description: Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener.
     AgentRoutineListener:
       type: object
       additionalProperties: false
@@ -2614,6 +2630,7 @@ components:
             - once
             - once_wait
             - watch_pr
+            - event_listener
         description:
           type: string
         cli_flags:
@@ -2663,6 +2680,14 @@ components:
         watch_pr_max_attempts:
           type: integer
           minimum: 1
+        max_event_rules_per_routine:
+          type: integer
+          minimum: 1
+          description: Maximum number of `--on` rules allowed on one persistent event_listener Automation.
+        max_folded_events_per_run:
+          type: integer
+          minimum: 1
+          description: Maximum number of subsequent matching events folded into one running execution sharing the same business key.
     AgentRoutineAppListenerOption:
       type: object
       additionalProperties: false
@@ -2727,6 +2752,36 @@ components:
           description: Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind).
           items:
             $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
+    AgentRoutineEventListenerSourceOption:
+      type: object
+      additionalProperties: false
+      required:
+        - source
+        - description
+        - connected
+        - events
+        - filter_keys
+      properties:
+        source:
+          $ref: "./routines.yaml#/components/schemas/RoutineEventRuleSource"
+        description:
+          type: string
+        connected:
+          type: boolean
+          description: Whether the backing connector or webhook endpoint is currently connected or configured for this owner.
+        connection_hint:
+          type: string
+          description: Actionable setup hint when connected is false.
+        events:
+          type: array
+          description: Canonical `<event>` names supported under `<source>.<event>` for persistent `--on` listeners.
+          items:
+            $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
+        filter_keys:
+          type: array
+          items:
+            type: string
+          description: Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id).
     AgentRoutineTriggerDependencyStatus:
       type: string
       enum:
@@ -2819,6 +2874,11 @@ components:
           description: Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait).
           items:
             $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
+        event_listener_sources:
+          type: array
+          description: Wired persistent `--on` event listener sources, their canonical events, supported filter keys, and current connection state.
+          items:
+            $ref: "#/components/schemas/AgentRoutineEventListenerSourceOption"
         webhooks:
           $ref: "#/components/schemas/AgentRoutineWebhookOptions"
         availability:

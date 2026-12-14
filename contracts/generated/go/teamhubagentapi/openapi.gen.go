@@ -1821,6 +1821,7 @@ func (e AgentRoutineAppListenerOptionApp) Valid() bool {
 const (
 	AgentRoutineCadenceOptionKindCron          AgentRoutineCadenceOptionKind = "cron"
 	AgentRoutineCadenceOptionKindDaily         AgentRoutineCadenceOptionKind = "daily"
+	AgentRoutineCadenceOptionKindEventListener AgentRoutineCadenceOptionKind = "event_listener"
 	AgentRoutineCadenceOptionKindEveryNMinutes AgentRoutineCadenceOptionKind = "every_n_minutes"
 	AgentRoutineCadenceOptionKindOnce          AgentRoutineCadenceOptionKind = "once"
 	AgentRoutineCadenceOptionKindOnceWait      AgentRoutineCadenceOptionKind = "once_wait"
@@ -1834,6 +1835,8 @@ func (e AgentRoutineCadenceOptionKind) Valid() bool {
 	case AgentRoutineCadenceOptionKindCron:
 		return true
 	case AgentRoutineCadenceOptionKindDaily:
+		return true
+	case AgentRoutineCadenceOptionKindEventListener:
 		return true
 	case AgentRoutineCadenceOptionKindEveryNMinutes:
 		return true
@@ -1905,6 +1908,7 @@ func (e AgentRoutineOnceWaitSourceOptionSource) Valid() bool {
 const (
 	AgentRoutineScheduleKindCron          AgentRoutineScheduleKind = "cron"
 	AgentRoutineScheduleKindDaily         AgentRoutineScheduleKind = "daily"
+	AgentRoutineScheduleKindEventListener AgentRoutineScheduleKind = "event_listener"
 	AgentRoutineScheduleKindEveryNHours   AgentRoutineScheduleKind = "every_n_hours"
 	AgentRoutineScheduleKindEveryNMinutes AgentRoutineScheduleKind = "every_n_minutes"
 	AgentRoutineScheduleKindOnce          AgentRoutineScheduleKind = "once"
@@ -1918,6 +1922,8 @@ func (e AgentRoutineScheduleKind) Valid() bool {
 	case AgentRoutineScheduleKindCron:
 		return true
 	case AgentRoutineScheduleKindDaily:
+		return true
+	case AgentRoutineScheduleKindEventListener:
 		return true
 	case AgentRoutineScheduleKindEveryNHours:
 		return true
@@ -1962,6 +1968,7 @@ func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 const (
 	Cron          AgentRoutineScheduleInputKind = "cron"
 	Daily         AgentRoutineScheduleInputKind = "daily"
+	EventListener AgentRoutineScheduleInputKind = "event_listener"
 	EveryNHours   AgentRoutineScheduleInputKind = "every_n_hours"
 	EveryNMinutes AgentRoutineScheduleInputKind = "every_n_minutes"
 	Once          AgentRoutineScheduleInputKind = "once"
@@ -1975,6 +1982,8 @@ func (e AgentRoutineScheduleInputKind) Valid() bool {
 	case Cron:
 		return true
 	case Daily:
+		return true
+	case EventListener:
 		return true
 	case EveryNHours:
 		return true
@@ -4268,6 +4277,42 @@ func (e RoomJuryVerdictFormat) Valid() bool {
 	}
 }
 
+// Defines values for RoutineEventRuleSource.
+const (
+	RoutineEventRuleSourceCalendar   RoutineEventRuleSource = "calendar"
+	RoutineEventRuleSourceFeishuMail RoutineEventRuleSource = "feishu_mail"
+	RoutineEventRuleSourceGitHub     RoutineEventRuleSource = "github"
+	RoutineEventRuleSourceGmail      RoutineEventRuleSource = "gmail"
+	RoutineEventRuleSourceLinear     RoutineEventRuleSource = "linear"
+	RoutineEventRuleSourceOutlook    RoutineEventRuleSource = "outlook"
+	RoutineEventRuleSourceSlack      RoutineEventRuleSource = "slack"
+	RoutineEventRuleSourceWebhook    RoutineEventRuleSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventRuleSource enum.
+func (e RoutineEventRuleSource) Valid() bool {
+	switch e {
+	case RoutineEventRuleSourceCalendar:
+		return true
+	case RoutineEventRuleSourceFeishuMail:
+		return true
+	case RoutineEventRuleSourceGitHub:
+		return true
+	case RoutineEventRuleSourceGmail:
+		return true
+	case RoutineEventRuleSourceLinear:
+		return true
+	case RoutineEventRuleSourceOutlook:
+		return true
+	case RoutineEventRuleSourceSlack:
+		return true
+	case RoutineEventRuleSourceWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineReasoningEffort.
 const (
 	RoutineReasoningEffortHigh   RoutineReasoningEffort = "high"
@@ -4354,18 +4399,21 @@ func (e RoutineRunStatus) Valid() bool {
 
 // Defines values for RoutineRunTriggerKind.
 const (
-	RoutineRunTriggerKindAppListener RoutineRunTriggerKind = "app_listener"
-	RoutineRunTriggerKindManual      RoutineRunTriggerKind = "manual"
-	RoutineRunTriggerKindOnceWait    RoutineRunTriggerKind = "once_wait"
-	RoutineRunTriggerKindScheduled   RoutineRunTriggerKind = "scheduled"
-	RoutineRunTriggerKindWatchPr     RoutineRunTriggerKind = "watch_pr"
-	RoutineRunTriggerKindWebhook     RoutineRunTriggerKind = "webhook"
+	RoutineRunTriggerKindAppListener   RoutineRunTriggerKind = "app_listener"
+	RoutineRunTriggerKindEventListener RoutineRunTriggerKind = "event_listener"
+	RoutineRunTriggerKindManual        RoutineRunTriggerKind = "manual"
+	RoutineRunTriggerKindOnceWait      RoutineRunTriggerKind = "once_wait"
+	RoutineRunTriggerKindScheduled     RoutineRunTriggerKind = "scheduled"
+	RoutineRunTriggerKindWatchPr       RoutineRunTriggerKind = "watch_pr"
+	RoutineRunTriggerKindWebhook       RoutineRunTriggerKind = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the RoutineRunTriggerKind enum.
 func (e RoutineRunTriggerKind) Valid() bool {
 	switch e {
 	case RoutineRunTriggerKindAppListener:
+		return true
+	case RoutineRunTriggerKindEventListener:
 		return true
 	case RoutineRunTriggerKindManual:
 		return true
@@ -4945,17 +4993,18 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	WebhookDeliveryStatusAccepted           WebhookDeliveryStatus = "accepted"
-	WebhookDeliveryStatusDeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
-	WebhookDeliveryStatusDisabled           WebhookDeliveryStatus = "disabled"
-	WebhookDeliveryStatusFilteredOut        WebhookDeliveryStatus = "filtered_out"
-	WebhookDeliveryStatusPayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
-	WebhookDeliveryStatusRateLimited        WebhookDeliveryStatus = "rate_limited"
-	WebhookDeliveryStatusRoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
-	WebhookDeliveryStatusRoutedProactive    WebhookDeliveryStatus = "routed_proactive"
-	WebhookDeliveryStatusRoutedRoom         WebhookDeliveryStatus = "routed_room"
-	WebhookDeliveryStatusRoutedSubscription WebhookDeliveryStatus = "routed_subscription"
-	WebhookDeliveryStatusSignatureFailed    WebhookDeliveryStatus = "signature_failed"
+	WebhookDeliveryStatusAccepted            WebhookDeliveryStatus = "accepted"
+	WebhookDeliveryStatusDeliveryFailed      WebhookDeliveryStatus = "delivery_failed"
+	WebhookDeliveryStatusDisabled            WebhookDeliveryStatus = "disabled"
+	WebhookDeliveryStatusFilteredOut         WebhookDeliveryStatus = "filtered_out"
+	WebhookDeliveryStatusPayloadInvalid      WebhookDeliveryStatus = "payload_invalid"
+	WebhookDeliveryStatusRateLimited         WebhookDeliveryStatus = "rate_limited"
+	WebhookDeliveryStatusRoutedEventListener WebhookDeliveryStatus = "routed_event_listener"
+	WebhookDeliveryStatusRoutedOnceWait      WebhookDeliveryStatus = "routed_once_wait"
+	WebhookDeliveryStatusRoutedProactive     WebhookDeliveryStatus = "routed_proactive"
+	WebhookDeliveryStatusRoutedRoom          WebhookDeliveryStatus = "routed_room"
+	WebhookDeliveryStatusRoutedSubscription  WebhookDeliveryStatus = "routed_subscription"
+	WebhookDeliveryStatusSignatureFailed     WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
@@ -4972,6 +5021,8 @@ func (e WebhookDeliveryStatus) Valid() bool {
 	case WebhookDeliveryStatusPayloadInvalid:
 		return true
 	case WebhookDeliveryStatusRateLimited:
+		return true
+	case WebhookDeliveryStatusRoutedEventListener:
 		return true
 	case WebhookDeliveryStatusRoutedOnceWait:
 		return true
@@ -8644,6 +8695,23 @@ type AgentRoutineCommandRequest struct {
 	TargetAgentId *Id `json:"target_agent_id,omitempty"`
 }
 
+// AgentRoutineEventListenerSourceOption defines model for AgentRoutineEventListenerSourceOption.
+type AgentRoutineEventListenerSourceOption struct {
+	// Connected Whether the backing connector or webhook endpoint is currently connected or configured for this owner.
+	Connected bool `json:"connected"`
+
+	// ConnectionHint Actionable setup hint when connected is false.
+	ConnectionHint *string `json:"connection_hint,omitempty"`
+	Description    string  `json:"description"`
+
+	// Events Canonical `<event>` names supported under `<source>.<event>` for persistent `--on` listeners.
+	Events []AgentRoutineOnceWaitEventKindOption `json:"events"`
+
+	// FilterKeys Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id).
+	FilterKeys []string               `json:"filter_keys"`
+	Source     RoutineEventRuleSource `json:"source"`
+}
+
 // AgentRoutineIdRequest defines model for AgentRoutineIdRequest.
 type AgentRoutineIdRequest struct {
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
@@ -8696,6 +8764,9 @@ type AgentRoutineSchedule struct {
 	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
 	CronExpression *string `json:"cron_expression,omitempty"`
 
+	// EventRules Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener.
+	EventRules *[]RoutineEventRule `json:"event_rules,omitempty"`
+
 	// IntervalHours Repeat interval in whole hours for every_n_hours (1 to 168), accepted on input for compatibility with older clients and stored in minutes. Responses always use every_n_minutes with interval_minutes. Do not send a clock or timezone with it.
 	IntervalHours *int `json:"interval_hours,omitempty"`
 
@@ -8735,6 +8806,9 @@ type AgentRoutineScheduleWaitEventSource string
 type AgentRoutineScheduleInput struct {
 	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
 	CronExpression *string `json:"cron_expression,omitempty"`
+
+	// EventRules Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener.
+	EventRules *[]RoutineEventRule `json:"event_rules,omitempty"`
 
 	// IntervalHours Repeat interval in whole hours for every_n_hours (1 to 168), accepted on input for compatibility with older clients and stored in minutes. Responses always use every_n_minutes with interval_minutes. Do not send a clock or timezone with it.
 	IntervalHours *int `json:"interval_hours,omitempty"`
@@ -8784,15 +8858,21 @@ type AgentRoutineTriggerDependencyStatus string
 
 // AgentRoutineTriggerLimits defines model for AgentRoutineTriggerLimits.
 type AgentRoutineTriggerLimits struct {
-	IntervalStepMinutes       int `json:"interval_step_minutes"`
-	MaxIntervalMinutes        int `json:"max_interval_minutes"`
-	MaxRoutinesPerRoom        int `json:"max_routines_per_room"`
-	MinIntervalMinutes        int `json:"min_interval_minutes"`
-	OnceWaitDefaultTtlSeconds int `json:"once_wait_default_ttl_seconds"`
-	WatchPrDefaultMaxAttempts int `json:"watch_pr_default_max_attempts"`
-	WatchPrDefaultTtlSeconds  int `json:"watch_pr_default_ttl_seconds"`
-	WatchPrMaxAttempts        int `json:"watch_pr_max_attempts"`
-	WatchPrMaxTtlSeconds      int `json:"watch_pr_max_ttl_seconds"`
+	IntervalStepMinutes int `json:"interval_step_minutes"`
+
+	// MaxEventRulesPerRoutine Maximum number of `--on` rules allowed on one persistent event_listener Automation.
+	MaxEventRulesPerRoutine *int `json:"max_event_rules_per_routine,omitempty"`
+
+	// MaxFoldedEventsPerRun Maximum number of subsequent matching events folded into one running execution sharing the same business key.
+	MaxFoldedEventsPerRun     *int `json:"max_folded_events_per_run,omitempty"`
+	MaxIntervalMinutes        int  `json:"max_interval_minutes"`
+	MaxRoutinesPerRoom        int  `json:"max_routines_per_room"`
+	MinIntervalMinutes        int  `json:"min_interval_minutes"`
+	OnceWaitDefaultTtlSeconds int  `json:"once_wait_default_ttl_seconds"`
+	WatchPrDefaultMaxAttempts int  `json:"watch_pr_default_max_attempts"`
+	WatchPrDefaultTtlSeconds  int  `json:"watch_pr_default_ttl_seconds"`
+	WatchPrMaxAttempts        int  `json:"watch_pr_max_attempts"`
+	WatchPrMaxTtlSeconds      int  `json:"watch_pr_max_ttl_seconds"`
 }
 
 // AgentRoutineTriggerOptionsResponse defines model for AgentRoutineTriggerOptionsResponse.
@@ -8800,7 +8880,10 @@ type AgentRoutineTriggerOptionsResponse struct {
 	AppListeners []AgentRoutineAppListenerOption `json:"app_listeners"`
 	Availability AgentRoutineTriggerAvailability `json:"availability"`
 	Cadences     []AgentRoutineCadenceOption     `json:"cadences"`
-	Limits       AgentRoutineTriggerLimits       `json:"limits"`
+
+	// EventListenerSources Wired persistent `--on` event listener sources, their canonical events, supported filter keys, and current connection state.
+	EventListenerSources *[]AgentRoutineEventListenerSourceOption `json:"event_listener_sources,omitempty"`
+	Limits               AgentRoutineTriggerLimits                `json:"limits"`
 
 	// OnceWaitSources Plain once_wait event sources and their real parsed event kinds for automation create --wait-source / --wait-kind.
 	OnceWaitSources []AgentRoutineOnceWaitSourceOption `json:"once_wait_sources"`
@@ -11560,6 +11643,43 @@ type ReferenceSegmentTargetType string
 // RoomJuryVerdictFormat Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
 type RoomJuryVerdictFormat string
 
+// RoutineEventRule Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions.
+type RoutineEventRule struct {
+	// Contains Optional case-insensitive substring match against event title, summary, or body.
+	Contains *string `json:"contains,omitempty"`
+
+	// Event Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated).
+	Event string `json:"event"`
+
+	// Except Optional actor denylist (for example bots or service accounts).
+	Except *[]string `json:"except,omitempty"`
+
+	// From Optional trigger actor allowlist; `me` is explicitly permitted on github.pr_opened to match the owner's own PRs.
+	From *[]string `json:"from,omitempty"`
+
+	// In Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams).
+	In *[]string `json:"in,omitempty"`
+
+	// Label Optional case-insensitive label filter for github.labeled.
+	Label *string `json:"label,omitempty"`
+
+	// OnMine Optional filter for slack.reaction (`on=mine`) matching reactions on the owner's own messages.
+	OnMine *bool `json:"on_mine,omitempty"`
+
+	// Project Optional Linear project name or identifier filter.
+	Project *string                `json:"project,omitempty"`
+	Source  RoutineEventRuleSource `json:"source"`
+
+	// Subject Optional single subject filter (PR, Issue, Thread, or webhook subject_key).
+	Subject *string `json:"subject,omitempty"`
+
+	// WebhookId Optional webhook endpoint identifier (opaque Agent API handle in Agent API; raw webhook ID in public API) for webhook.call rules.
+	WebhookId *string `json:"webhook_id,omitempty"`
+}
+
+// RoutineEventRuleSource defines model for RoutineEventRuleSource.
+type RoutineEventRuleSource string
+
 // RoutineReasoningEffort defines model for RoutineReasoningEffort.
 type RoutineReasoningEffort string
 
@@ -11577,6 +11697,9 @@ type RoutineRun struct {
 
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
+
+	// FoldedEventCount Number of subsequent matching events folded into this running execution (0 when no events were folded).
+	FoldedEventCount *int `json:"folded_event_count,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`

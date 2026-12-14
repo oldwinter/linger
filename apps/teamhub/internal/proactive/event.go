@@ -53,6 +53,11 @@ type Event struct {
 	Linear *LinearRef `json:"linear,omitempty"`
 	// Webhook names the endpoint and folding subject of an inbound webhook event.
 	Webhook *WebhookRef `json:"webhook,omitempty"`
+	// Slack, Mail, and Calendar carry structured connector metadata for
+	// persistent `--on` event listener matching.
+	Slack    *SlackRef    `json:"slack,omitempty"`
+	Mail     *MailRef     `json:"mail,omitempty"`
+	Calendar *CalendarRef `json:"calendar,omitempty"`
 	// Actor carries structured origin metadata so Subscription routing can
 	// distinguish verified human follow-ups from bot, CI, automated, or system
 	// events before deciding whether to resume an ended Task.
@@ -209,13 +214,14 @@ var ErrNoJudge = errors.New("proactive event judge is unavailable")
 // FastRouteOutcome reports synchronous subscription and once_wait routing
 // performed without invoking the asynchronous proactive LLM judge.
 type FastRouteOutcome struct {
-	RoutedTasks          []SubscriptionDeliveryOutcome
-	TriggeredOnceWaits   []reminder.OnceWaitTriggerResult
-	WatchPRHandled       int
-	WatchPRSwallowed     int
-	DeliveredTasks       int
-	SkippedNonHumanEnded int
-	Revoked              bool
+	RoutedTasks             []SubscriptionDeliveryOutcome
+	TriggeredOnceWaits      []reminder.OnceWaitTriggerResult
+	TriggeredEventListeners []reminder.EventListenerTriggerResult
+	WatchPRHandled          int
+	WatchPRSwallowed        int
+	DeliveredTasks          int
+	SkippedNonHumanEnded    int
+	Revoked                 bool
 }
 
 // RouteEventFast synchronously checks active once_wait Routines and active
@@ -242,6 +248,11 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	outcome.TriggeredOnceWaits = onceWaitDispatch.Triggered
 	outcome.WatchPRHandled = onceWaitDispatch.HandledCount
 	outcome.WatchPRSwallowed = onceWaitDispatch.SwallowedCount
+	eventListeners, err := s.routeEventListenerEvent(ctx, owner, event)
+	if err != nil {
+		return FastRouteOutcome{}, err
+	}
+	outcome.TriggeredEventListeners = eventListeners
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, "", now)
 	if revoked(err) {
 		outcome.Revoked = true
@@ -305,6 +316,10 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		return Outcome{}, waitErr
 	}
 	triggeredOnceWaits := onceWaitDispatch.Triggered
+	triggeredEventListeners, listenerErr := s.routeEventListenerEvent(ctx, owner, event)
+	if listenerErr != nil {
+		return Outcome{}, listenerErr
+	}
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, accountLabel, now)
 	if revoked(err) {
 		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
@@ -314,20 +329,32 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	}
 	if routed.delivered > 0 {
 		return Outcome{
-			Candidate:          candidate,
-			Skipped:            "routed_to_subscription",
-			RoutedTasks:        routed.outcomes,
-			TriggeredOnceWaits: triggeredOnceWaits,
-			WatchPRSwallowed:   onceWaitDispatch.SwallowedCount,
+			Candidate:               candidate,
+			Skipped:                 "routed_to_subscription",
+			RoutedTasks:             routed.outcomes,
+			TriggeredOnceWaits:      triggeredOnceWaits,
+			TriggeredEventListeners: triggeredEventListeners,
+			WatchPRSwallowed:        onceWaitDispatch.SwallowedCount,
 		}, nil
 	}
 	if len(triggeredOnceWaits) > 0 {
 		return Outcome{
-			Candidate:          candidate,
-			Skipped:            "routed_to_once_wait",
-			RoutedTasks:        routed.outcomes,
-			TriggeredOnceWaits: triggeredOnceWaits,
-			WatchPRSwallowed:   onceWaitDispatch.SwallowedCount,
+			Candidate:               candidate,
+			Skipped:                 "routed_to_once_wait",
+			RoutedTasks:             routed.outcomes,
+			TriggeredOnceWaits:      triggeredOnceWaits,
+			TriggeredEventListeners: triggeredEventListeners,
+			WatchPRSwallowed:        onceWaitDispatch.SwallowedCount,
+		}, nil
+	}
+	if len(triggeredEventListeners) > 0 {
+		return Outcome{
+			Candidate:               candidate,
+			Skipped:                 "routed_to_event_listener",
+			RoutedTasks:             routed.outcomes,
+			TriggeredOnceWaits:      triggeredOnceWaits,
+			TriggeredEventListeners: triggeredEventListeners,
+			WatchPRSwallowed:        onceWaitDispatch.SwallowedCount,
 		}, nil
 	}
 	if onceWaitDispatch.SwallowedCount > 0 {

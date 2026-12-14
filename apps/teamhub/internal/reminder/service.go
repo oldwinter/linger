@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -172,6 +173,11 @@ func (s *Service) HumanRoomAuthority(ctx context.Context, accountID, roomID stri
 		return Authority{}, err
 	}
 	return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID, Archived: record.RoomArchived}, nil
+}
+
+// RoomIDForHumanRoutine returns the Room ID owning routineID for a Human caller.
+func (s *Service) RoomIDForHumanRoutine(ctx context.Context, accountID, routineID string) (string, error) {
+	return HumanCaller(accountID).routineRoom(ctx, store.New(s.pool), strings.TrimSpace(routineID))
 }
 
 // AgentRoomAuthority admits an Agent to the Routines of the Room it acts in.
@@ -392,6 +398,11 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
+		if normalized.cadence.Kind == "event_listener" {
+			if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+				return Result{}, err
+			}
+		}
 		if err := requireTemplateAgentActive(ctx, queries, store.RoomReminder{
 			TenantID:       authority.TenantID,
 			RoomID:         roomID,
@@ -434,6 +445,7 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			WaitEventSource: optionalNonEmptyText(normalized.cadence.WaitEventSource),
 			WaitEventKey:    optionalNonEmptyText(normalized.cadence.WaitEventKey),
 			WaitEventKinds:  normalized.cadence.WaitEventKinds,
+			EventRules:      marshalEventRulesOrNil(normalized.cadence.EventRules),
 			Enabled:         normalized.enabled,
 			NextRunAt:       optionalTimestamptz(next),
 			TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
@@ -558,6 +570,11 @@ func (s *Service) applyUpdateTx(
 	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
 		return Result{}, err
 	}
+	if current.CadenceKind.String == "event_listener" || (input.Cadence != nil && normalized.cadence.Kind == "event_listener") {
+		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+			return Result{}, err
+		}
+	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -666,7 +683,7 @@ func (s *Service) applyUpdateTx(
 	}
 	next := value.NextRunAt
 	var err error
-	if listener || !value.Enabled {
+	if listener || !value.Enabled || value.Cadence.Kind == "event_listener" {
 		next = nil
 	} else if input.Cadence != nil || input.Enabled != nil || next == nil {
 		if next, err = upcomingRun(value.Cadence, true, s.currentTime()); err != nil {
@@ -684,6 +701,7 @@ func (s *Service) applyUpdateTx(
 		WaitEventSource:         optionalNonEmptyText(value.Cadence.WaitEventSource),
 		WaitEventKey:            optionalNonEmptyText(value.Cadence.WaitEventKey),
 		WaitEventKinds:          value.Cadence.WaitEventKinds,
+		EventRules:              marshalEventRulesOrNil(value.Cadence.EventRules),
 		WorkItemID:              optionalText(value.WorkItemID),
 		ReasoningEffortOverride: optionalText(value.ReasoningEffortOverride),
 		MissedRunGraceMinutes:   optionalInt4(value.MissedRunGraceMinutes),
@@ -730,6 +748,11 @@ func (s *Service) applyDeleteTx(
 	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
 		return Result{}, err
 	}
+	if current.CadenceKind.String == "event_listener" {
+		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+			return Result{}, err
+		}
+	}
 	if expectedRevision != 0 && current.Revision != expectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -758,6 +781,11 @@ func (s *Service) RunNow(ctx context.Context, caller Caller, routineID, key stri
 func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, record store.RoomReminder) (Result, error) {
 	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); err != nil {
 		return Result{}, err
+	}
+	if record.CadenceKind.String == "event_listener" {
+		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+			return Result{}, err
+		}
 	}
 	if len(record.Trigger) > 0 {
 		return Result{}, ErrAppListener
@@ -904,7 +932,7 @@ func changed(ctx context.Context, queries *store.Queries, authority Authority, r
 
 // upcomingRun is the first occurrence of an enabled Routine from now.
 func upcomingRun(cadence Cadence, enabled bool, now time.Time) (*time.Time, error) {
-	if !enabled {
+	if !enabled || cadence.Kind == "event_listener" {
 		return nil, nil
 	}
 	next, err := nextRunAt(cadence, now.UTC())
@@ -952,7 +980,40 @@ func checkMutableRoutineForAuthorityTx(
 	if authority.Archived {
 		return ErrRoomArchived
 	}
+	if record.CadenceKind.String == "event_listener" {
+		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+			return err
+		}
+	}
 	return guardInternalQuotaResetMutationTx(ctx, queries, authority, record)
+}
+
+func guardEventListenerAgentMutationTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+) error {
+	if authority.Principal == nil {
+		return nil
+	}
+	if authority.IsTaskContext || authority.ExternalNonOwner {
+		return fmt.Errorf("%w: persistent event listeners are forbidden in Task or external non-Owner contexts", ErrForbidden)
+	}
+	if queries != nil && authority.RoomID != "" {
+		_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+			TenantID:     authority.TenantID,
+			AgentActorID: authority.ActorID,
+			TaskID:       "",
+			RoomID:       authority.RoomID,
+		})
+		if err == nil {
+			return fmt.Errorf("%w: persistent event listeners are forbidden in an external non-Owner context", ErrForbidden)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
 }
 
 // guardInternalQuotaResetMutationTx rejects Agent mutations (update, pause,
@@ -988,6 +1049,9 @@ func touchesProtectedRoutineFields(input UpdateInput) bool {
 
 func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput) bool {
 	if touchesProtectedRoutineFields(input) {
+		return true
+	}
+	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || input.Cadence.Kind == "event_listener") {
 		return true
 	}
 	if input.WorkItemID != nil {

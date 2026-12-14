@@ -36,6 +36,8 @@ var (
 	ErrCronInvalid = fmt.Errorf("%w: cron", ErrInvalid)
 	// ErrWaitEventInvalid is a malformed once_wait event specification.
 	ErrWaitEventInvalid = fmt.Errorf("%w: once_wait", ErrInvalid)
+	// ErrEventRuleInvalid is a malformed event_listener rule specification.
+	ErrEventRuleInvalid = fmt.Errorf("%w: event_rules", ErrInvalid)
 	// ErrWatchPRInvalid is a malformed composite watch-pr specification.
 	ErrWatchPRInvalid = fmt.Errorf("%w: watch_pr", ErrInvalid)
 	// ErrModelOverrideInvalid is an invalid model_override identifier.
@@ -85,29 +87,34 @@ type Schedule struct {
 	WaitEventSource string
 	WaitEventKey    string
 	WaitEventKinds  []string
+	// EventRules configures a persistent "event_listener" Routine (1-8 OR rules).
+	EventRules []EventRule
 }
 
 type Authority struct {
-	TenantID  string
-	RoomID    string
-	ActorID   string
-	Archived  bool
-	Principal *agentcredential.Principal
+	TenantID         string
+	RoomID           string
+	ActorID          string
+	Archived         bool
+	Principal        *agentcredential.Principal
+	IsTaskContext    bool
+	ExternalNonOwner bool
 }
 
 // Cadence is the persisted Routine schedule shape.
 type Cadence struct {
-	Kind            string     `json:"kind"`
-	Timezone        string     `json:"timezone"`
-	Hour            *int       `json:"hour,omitempty"`
-	Minute          *int       `json:"minute,omitempty"`
-	Weekdays        []string   `json:"weekdays,omitempty"`
-	IntervalMinutes *int       `json:"interval_minutes,omitempty"`
-	RunAt           *time.Time `json:"run_at,omitempty"`
-	CronExpression  string     `json:"cron_expression,omitempty"`
-	WaitEventSource string     `json:"wait_event_source,omitempty"`
-	WaitEventKey    string     `json:"wait_event_key,omitempty"`
-	WaitEventKinds  []string   `json:"wait_event_kinds,omitempty"`
+	Kind            string      `json:"kind"`
+	Timezone        string      `json:"timezone"`
+	Hour            *int        `json:"hour,omitempty"`
+	Minute          *int        `json:"minute,omitempty"`
+	Weekdays        []string    `json:"weekdays,omitempty"`
+	IntervalMinutes *int        `json:"interval_minutes,omitempty"`
+	RunAt           *time.Time  `json:"run_at,omitempty"`
+	CronExpression  string      `json:"cron_expression,omitempty"`
+	WaitEventSource string      `json:"wait_event_source,omitempty"`
+	WaitEventKey    string      `json:"wait_event_key,omitempty"`
+	WaitEventKinds  []string    `json:"wait_event_kinds,omitempty"`
+	EventRules      []EventRule `json:"event_rules,omitempty"`
 }
 
 // PrecheckResult reports the outcome of running a Routine's precheck command.
@@ -147,12 +154,13 @@ const (
 
 // Supported Routine execution history trigger kinds.
 const (
-	RunTriggerScheduled   = "scheduled"
-	RunTriggerManual      = "manual"
-	RunTriggerOnceWait    = "once_wait"
-	RunTriggerWatchPR     = "watch_pr"
-	RunTriggerWebhook     = "webhook"
-	RunTriggerAppListener = "app_listener"
+	RunTriggerScheduled     = "scheduled"
+	RunTriggerManual        = "manual"
+	RunTriggerOnceWait      = "once_wait"
+	RunTriggerWatchPR       = "watch_pr"
+	RunTriggerWebhook       = "webhook"
+	RunTriggerAppListener   = "app_listener"
+	RunTriggerEventListener = "event_listener"
 )
 
 // Supported Routine execution history statuses.
@@ -199,6 +207,8 @@ type RoutineRun struct {
 	TriggerPayloadSummary   string     `json:"trigger_payload_summary,omitempty"`
 	RunSessionID            *string    `json:"run_session_id,omitempty"`
 	MessageID               *string    `json:"message_id,omitempty"`
+	FoldedEventCount        int        `json:"folded_event_count,omitempty"`
+	FoldKey                 string     `json:"-"`
 	CreatedAt               time.Time  `json:"created_at"`
 	UpdatedAt               time.Time  `json:"updated_at"`
 }

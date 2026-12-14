@@ -177,6 +177,7 @@ export const webhooksMessages = defineMessages("webhooks", {
   deliveryStatusRoutedProactive: "Routed to pipeline",
   deliveryStatusRoutedRoom: "Routed to Room",
   deliveryStatusRoutedOnceWait: "Resumed Automation",
+  deliveryStatusRoutedEventListener: "Triggered Automation",
   deliveryStatusFilteredOut: "Filtered out",
   deliveryStatusSignatureFailed: "Signature failed",
   deliveryStatusRateLimited: "Rate limited",

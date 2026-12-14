@@ -418,4 +418,84 @@ describe("RemindersPanel dialog and classification regressions", () => {
     fireEvent.click(screen.getByRole("button", { name: /Done/ }));
     expect(screen.getByText("Matched CI wait")).toBeVisible();
   });
+
+  it("renders event_listener rules with redaction and preserves event_rules losslessly on rename", async () => {
+    const eventListenerRoutine: TeamHubRoutine = {
+      ...createReminder(),
+      id: "routine_evt_listener",
+      name: "CI & Webhook Listener",
+      instruction: "Investigate failures immediately",
+      cadence: {
+        kind: "event_listener",
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "github",
+            event: "ci_failed",
+            in: ["oldwinter/linger"],
+            contains: "secret-keyword-never-render",
+          },
+          {
+            source: "webhook",
+            event: "call",
+            webhook_id: "wh_0123456789abcdef0123456789abcdef",
+          },
+        ],
+      },
+      enabled: true,
+      next_run_at: undefined,
+      revision: 9,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>(() => ({
+      ...eventListenerRoutine,
+      name: "Renamed Listener",
+      revision: 10,
+    }));
+
+    renderPanel(
+      { listRoomRoutines: list([eventListenerRoutine]), updateRoutine },
+      false,
+    );
+
+    const section = await screen.findByRole("region", {
+      name: "Event listeners",
+    });
+    expect(within(section).getByText("CI & Webhook Listener")).toBeVisible();
+    expect(within(section).getByText("Event listener")).toBeVisible();
+    expect(screen.queryByText(/secret-keyword-never-render/)).toBeNull();
+    expect(
+      screen.queryByText(/wh_0123456789abcdef0123456789abcdef/),
+    ).toBeNull();
+
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Edit automation" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit automation",
+    });
+    expect(
+      within(dialog).getByTestId("routine-event-listener-mode-locked"),
+    ).toBeVisible();
+    const readonlyRules = within(dialog).getByTestId(
+      "routine-event-listener-rules-readonly",
+    );
+    expect(readonlyRules).toHaveTextContent(
+      "github.ci_failed in=oldwinter/linger contains=•••",
+    );
+    expect(readonlyRules).toHaveTextContent("webhook.call webhook_id=•••");
+    expect(readonlyRules).not.toHaveTextContent("secret-keyword-never-render");
+    expect(readonlyRules).not.toHaveTextContent(
+      "wh_0123456789abcdef0123456789abcdef",
+    );
+
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Renamed Listener" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
+    expect(sentBody(updateRoutine, 0)).toEqual({
+      expected_revision: 9,
+      name: "Renamed Listener",
+    });
+  });
 });

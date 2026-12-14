@@ -194,6 +194,132 @@ const creatableOnceWaitScheduleSchema = buildOnceWaitScheduleSchema(
   creatableWaitEventSourceSchema,
 );
 
+const eventRuleSourceSchema = z.enum([
+  "github",
+  "linear",
+  "webhook",
+  "slack",
+  "gmail",
+  "outlook",
+  "feishu_mail",
+  "calendar",
+]);
+
+const eventRuleSchema = z
+  .object({
+    source: eventRuleSourceSchema.describe(
+      "Wired event source family for this rule.",
+    ),
+    event: z
+      .string()
+      .min(1)
+      .max(64)
+      .describe("Canonical event name within source."),
+    in: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(200)
+          .describe(
+            "One scope identifier (GitHub repo, Slack channel, or Linear team).",
+          ),
+      )
+      .min(1)
+      .max(16)
+      .optional()
+      .describe(
+        "Optional scope allowlist (GitHub repos, Slack channels, or Linear teams).",
+      ),
+    subject: z
+      .string()
+      .min(1)
+      .max(512)
+      .optional()
+      .describe(
+        "Optional single PR, Issue, Thread, or webhook subject filter.",
+      ),
+    contains: z
+      .string()
+      .min(1)
+      .max(512)
+      .optional()
+      .describe(
+        "Optional case-insensitive text substring filter (up to 512 chars).",
+      ),
+    from: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .describe("One actor identifier or `me` (for github.pr_opened)."),
+      )
+      .min(1)
+      .max(16)
+      .optional()
+      .describe(
+        "Optional trigger actor allowlist (`me` is supported on github.pr_opened).",
+      ),
+    except: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .describe("One excluded actor or bot identifier."),
+      )
+      .min(1)
+      .max(16)
+      .optional()
+      .describe(
+        "Optional actor denylist (for example bots or service accounts).",
+      ),
+    label: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Optional case-insensitive label filter for github.labeled."),
+    project: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe("Optional Linear project name or ID filter."),
+    on_mine: z
+      .boolean()
+      .optional()
+      .describe("Optional filter for slack.reaction (on=mine)."),
+    webhook_id: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Optional opaque webhook handle for webhook.call rules."),
+  })
+  .strict()
+  .describe("One structured --on event listener rule.");
+
+const eventListenerScheduleSchema = z
+  .object({
+    kind: z
+      .literal("event_listener")
+      .describe(
+        "Persistently listen for external events matching any of 1-8 structured --on rules (OR across rules, AND across filters).",
+      ),
+    event_rules: z
+      .array(eventRuleSchema)
+      .min(1)
+      .max(8)
+      .describe("1-8 structured event listener rules."),
+    timezone: timezoneSchema.optional(),
+  })
+  .strict()
+  .describe(
+    "Persistent multi-rule event listener with in-flight folding per business key.",
+  );
+
 export const routineScheduleSchema = z
   .discriminatedUnion("kind", [
     dailyScheduleSchema,
@@ -203,9 +329,10 @@ export const routineScheduleSchema = z
     onceScheduleSchema,
     cronScheduleSchema,
     onceWaitScheduleSchema,
+    eventListenerScheduleSchema,
   ])
   .describe(
-    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching event or at the run_at deadline.",
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching event or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
   );
 
 export const writableRoutineScheduleSchema = z
@@ -217,9 +344,10 @@ export const writableRoutineScheduleSchema = z
     onceScheduleSchema,
     cronScheduleSchema,
     creatableOnceWaitScheduleSchema,
+    eventListenerScheduleSchema,
   ])
   .describe(
-    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching external event (github, linear, or webhook) or at the run_at deadline.",
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching external event (github, linear, or webhook) or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
   );
 
 const modelOverrideSchema = z
