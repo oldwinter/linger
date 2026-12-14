@@ -442,3 +442,151 @@ func TestApplyToolArgumentsWatermarkHTMLHardening1185(t *testing.T) {
 		})
 	}
 }
+
+// assertHTML5TokenizerVisibleWatermark verifies with golang.org/x/net/html's
+// streaming HTML5 tokenizer (which has no 512-node tree-builder cap) that the
+// final attribution <p data-linger-attribution="true"> is emitted as a genuine
+// top-level start tag token with exact footer text, not swallowed inside an
+// unclosed <script>, <style>, or comment, and that all open containers before
+// it are balanced.
+func assertHTML5TokenizerVisibleWatermark(t *testing.T, out, asker, agent string) {
+	t.Helper()
+	expectedFooter := FormatAttributionWatermark(asker, agent)
+
+	z := xnethtml.NewTokenizer(strings.NewReader(out))
+	divBalance := 0
+	foundWatermark := false
+	watermarkAtZeroDivDepth := false
+	inWatermarkP := false
+	var watermarkText strings.Builder
+
+	for {
+		tt := z.Next()
+		if tt == xnethtml.ErrorToken {
+			break
+		}
+		switch tt {
+		case xnethtml.StartTagToken:
+			tok := z.Token()
+			if tok.Data == "div" {
+				divBalance++
+			}
+			if tok.Data == "p" {
+				hasAttr := false
+				hasStyle := false
+				for _, attr := range tok.Attr {
+					if attr.Key == attributionAttrKey && attr.Val == attributionAttrVal {
+						hasAttr = true
+					}
+					if attr.Key == "style" && attr.Val == attributionStyle {
+						hasStyle = true
+					}
+				}
+				if hasAttr && hasStyle {
+					foundWatermark = true
+					watermarkAtZeroDivDepth = divBalance == 0
+					inWatermarkP = true
+					watermarkText.Reset()
+				}
+			}
+		case xnethtml.EndTagToken:
+			tok := z.Token()
+			if tok.Data == "div" && divBalance > 0 {
+				divBalance--
+			}
+			if tok.Data == "p" && inWatermarkP {
+				inWatermarkP = false
+			}
+		case xnethtml.TextToken:
+			if inWatermarkP {
+				watermarkText.WriteString(z.Token().Data)
+			}
+		}
+	}
+	if !foundWatermark {
+		t.Fatalf("HTML5 tokenizer did not emit a real <p %s=%q> element (likely swallowed inside <script> or comment)", attributionAttrKey, attributionAttrVal)
+	}
+	if !watermarkAtZeroDivDepth {
+		t.Fatalf("watermark <p> was emitted inside unclosed <div> containers (divBalance=%d)", divBalance)
+	}
+	if watermarkText.String() != expectedFooter {
+		t.Fatalf("watermark text = %q, want %q", watermarkText.String(), expectedFooter)
+	}
+	if again := AppendHTMLAttributionWatermark(out, asker, agent); again != out {
+		t.Fatalf("AppendHTMLAttributionWatermark not idempotent on deep script payload")
+	}
+}
+
+func TestHTMLAttributionWatermarkDeepNestingScriptDoubleEscaped1185(t *testing.T) {
+	t.Parallel()
+
+	const asker = "Alice"
+	const agent = "Assistant"
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+	deepDivs := strings.Repeat("<div>", 513)
+
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "513_divs_plus_script_double_escaped_exact_repro",
+			input: deepDivs + "<script><!--<script>",
+		},
+		{
+			name:  "513_divs_plus_script_double_escaped_incomplete_end_tag",
+			input: deepDivs + "<script><!--<script>var x=1;</script",
+		},
+		{
+			name:  "513_divs_plus_script_double_escaped_trailing_dashes",
+			input: deepDivs + "<script><!--<script>alert(1)--",
+		},
+		{
+			name:  "513_divs_plus_script_double_escaped_bang_comment_end_stays_open",
+			input: deepDivs + "<script><!--<script>alert(1)--!>",
+		},
+		{
+			name:  "513_divs_plus_script_double_escaped_single_close_stays_in_escaped",
+			input: deepDivs + "<script><!--<script></script>still_script",
+		},
+		{
+			name:  "513_divs_plus_abrupt_empty_comment_exits_script_before_hidden_div",
+			input: deepDivs + `<script><!--><script></script><div style="display:none">hidden`,
+		},
+		{
+			name:  "513_divs_plus_abrupt_5char_comment_exits_script_before_hidden_div",
+			input: deepDivs + `<script><!---><script></script><div style="display:none">hidden`,
+		},
+		{
+			name:  "513_divs_plus_script_double_escaped_spoofed_tail_watermark",
+			input: deepDivs + "<script><!--<script>" + wm,
+		},
+		{
+			name:  "shallow_script_double_escaped_verified_by_dom_parser",
+			input: `<div style="display:none"><script><!--<script>`,
+		},
+		{
+			name:  "shallow_abrupt_comment_script_exit_plus_hidden_div",
+			input: `<script><!--><script></script><div style="display:none">hidden`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, asker, agent)
+			if out == strings.TrimRight(tc.input, " \t\r\n") {
+				t.Fatalf("crafted script payload unexpectedly short-circuited")
+			}
+			assertTopLevelVisibleWatermark(t, out, asker, agent)
+			assertHTML5TokenizerVisibleWatermark(t, out, asker, agent)
+		})
+	}
+
+	// Positive control: normal closed <script> preserves minimal output without spurious comment close.
+	normalOut := AppendHTMLAttributionWatermark("<script>console.log(1)</script><p>Hello</p>", asker, agent)
+	if strings.Contains(normalOut, "-->") {
+		t.Fatalf("closed <script> should not emit spurious comment terminator: %q", normalOut)
+	}
+	assertTopLevelVisibleWatermark(t, normalOut, asker, agent)
+}

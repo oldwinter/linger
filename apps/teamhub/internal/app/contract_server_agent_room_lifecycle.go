@@ -22,9 +22,13 @@ import (
 
 const cliActionCodeRoomDelete = "room.delete"
 
-type agentRoomReadAuthorizer interface {
-	GetRoom(ctx context.Context, accountID, roomID string) (httpapi.Room, error)
+type agentActiveRoomMembershipChecker interface {
 	IsAgentActiveRoomMember(ctx context.Context, tenantID, agentActorID, roomID string) (bool, error)
+}
+
+type agentRoomReadAuthorizer interface {
+	agentActiveRoomMembershipChecker
+	GetRoom(ctx context.Context, accountID, roomID string) (httpapi.Room, error)
 }
 
 type agentRoomLifecycleService interface {

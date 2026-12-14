@@ -228,7 +228,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			DecisionId:                entry.DecisionID,
 			MessageId:                 entry.MessageID,
 			RoomId:                    entry.RoomID,
-			RoomName:                  entry.RoomName,
+			RoomName:                  truncateRunesStr(SanitizeAgentSensitiveText(entry.RoomName), 240),
 			RoomKind:                  teamhubagentapi.AgentNeedsYouInboxRoomKind(entry.RoomKind),
 			ParentRoomId:              entry.ParentRoomID,
 			AlterEgoTaskId:            entry.AlterEgoTaskID,
@@ -241,13 +241,11 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			CardStatus:                cardStatus,
 			ExpiresAt:                 card.ExpiresAt,
 		}
-		if card.Requester != nil && strings.TrimSpace(card.Requester.DisplayName) != "" {
-			name := strings.TrimSpace(card.Requester.DisplayName)
-			item.RequesterName = &name
+		if card.Requester != nil {
+			item.RequesterName = sanitizedOptionalString(card.Requester.DisplayName, 120)
 		}
-		if card.DecisionOwner != nil && strings.TrimSpace(card.DecisionOwner.DisplayName) != "" {
-			name := strings.TrimSpace(card.DecisionOwner.DisplayName)
-			item.DeciderName = &name
+		if card.DecisionOwner != nil {
+			item.DeciderName = sanitizedOptionalString(card.DecisionOwner.DisplayName, 120)
 		}
 		decisions = append(decisions, item)
 	}
@@ -274,7 +272,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			State:              entry.WorkItem.State,
 			Priority:           entry.WorkItem.Priority,
 			OriginRoomId:       entry.WorkItem.OriginRoomID,
-			OriginRoomName:     entry.OriginRoomName,
+			OriginRoomName:     sanitizedOptionalStringPtr(entry.OriginRoomName, 240),
 			WaitReason:         waitReason,
 			TaskStatus:         taskStatus,
 			NeedsApproval:      entry.NeedsApproval,
@@ -291,18 +289,18 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 		terminals = append(terminals, teamhubagentapi.AgentNeedsYouInboxHerdrTerminalItem{
 			Id:             entry.ID,
 			ComputerId:     entry.ComputerID,
-			ComputerName:   entry.ComputerName,
+			ComputerName:   truncateRunesStr(SanitizeAgentSensitiveText(entry.ComputerName), 240),
 			ComputerOnline: entry.ComputerOnline,
 			Address:        entry.Address,
-			Machine:        optionalNonEmptyString(entry.Machine),
+			Machine:        sanitizedOptionalString(entry.Machine, 240),
 			Turn:           entry.Turn,
 			StatusMs:       entry.StatusMs,
-			App:            optionalNonEmptyString(entry.App),
-			Name:           optionalNonEmptyString(entry.Name),
+			App:            sanitizedOptionalString(entry.App, 240),
+			Name:           sanitizedOptionalString(entry.Name, 240),
 			Cwd:            sanitizedOptionalString(entry.Cwd, 512),
 			Title:          sanitizedOptionalString(entry.Title, 500),
 			RoomId:         entry.RoomID,
-			RoomName:       entry.RoomName,
+			RoomName:       sanitizedOptionalStringPtr(entry.RoomName, 240),
 			WorkItemId:     entry.WorkItemID,
 			BlockKind:      optionalNonEmptyString(entry.BlockKind),
 			BlockReason:    sanitizedOptionalString(entry.BlockReason, 2000),
@@ -320,7 +318,7 @@ func projectAgentNeedsYouInbox(inbox needsyouinbox.Inbox) teamhubagentapi.AgentN
 			Kind:         teamhubagentapi.AgentNeedsYouInboxTrackingItemKind(entry.Kind),
 			Content:      truncateRunesStr(SanitizeAgentSensitiveText(entry.Content), 240),
 			DueAt:        entry.DueAt,
-			DueText:      entry.DueText,
+			DueText:      sanitizedOptionalStringPtr(entry.DueText, 240),
 			SourceRef:    truncateRunesStr(SanitizeAgentSensitiveText(entry.SourceRef), 2048),
 			Overdue:      entry.Overdue,
 			CreatedAt:    entry.CreatedAt,
@@ -352,6 +350,13 @@ func sanitizedOptionalString(raw string, maxRunes int) *string {
 	}
 	clean := truncateRunesStr(SanitizeAgentSensitiveText(trimmed), maxRunes)
 	return &clean
+}
+
+func sanitizedOptionalStringPtr(raw *string, maxRunes int) *string {
+	if raw == nil {
+		return nil
+	}
+	return sanitizedOptionalString(*raw, maxRunes)
 }
 
 func truncateRunesStr(raw string, maxRunes int) string {

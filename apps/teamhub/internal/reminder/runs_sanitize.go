@@ -29,12 +29,18 @@ var (
 	runSecretGitHubTokenPattern = regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`)
 	runSecretOpenAIKeyPattern   = regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`)
 	runSecretStripeKeyPattern   = regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`)
-	runSecretPEMPattern         = regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`)
+	runSecretPEMPattern         = regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`)
 	runWebhookSubjectPrefix     = regexp.MustCompile(`(?i)^wh_[0-9a-f]{16,32}:`)
 )
 
 func truncateRunText(raw string, limit int) string {
 	return agentruntimestate.TruncateRoutineRunText(raw, limit)
+}
+
+// SanitizeRunText redacts credentials, PEM private keys, and host paths before
+// applying a rune cap for persisted routine_runs summary and error fields.
+func SanitizeRunText(raw string, limit int) string {
+	return truncateRunText(redactRunTextSecrets(raw), limit)
 }
 
 // SanitizeTriggerPayloadSummary recursively redacts secrets, credentials,
@@ -103,6 +109,7 @@ func redactRunTextSecrets(raw string, extraSecretTokens ...string) string {
 		s = replaceCaseInsensitive(s, tok, redactedRunValue)
 	}
 	for _, pat := range []*regexp.Regexp{
+		runSecretPEMPattern,
 		runSecretIngestPathPattern,
 		runSecretWebhookSecPattern,
 		runSecretWebhookIDPattern,
@@ -113,11 +120,10 @@ func redactRunTextSecrets(raw string, extraSecretTokens ...string) string {
 		runSecretGitHubTokenPattern,
 		runSecretOpenAIKeyPattern,
 		runSecretStripeKeyPattern,
-		runSecretPEMPattern,
 	} {
 		s = pat.ReplaceAllString(s, redactedRunValue)
 	}
-	return s
+	return agentruntimestate.RedactRoutineRunText(s)
 }
 
 func replaceCaseInsensitive(haystack, needle, replacement string) string {

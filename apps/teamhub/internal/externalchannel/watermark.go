@@ -682,13 +682,14 @@ func closeOpenHTMLContextsWithStatus(fragment string) htmlContextCloseResult {
 			if htmlRawTextTags[tagName] {
 				closeMarker := "</" + tagName
 				var rel int
+				closeSuffix := closeMarker + ">"
 				if tagName == "script" {
-					rel = findHTMLScriptCloseTag(fragment[i:])
+					rel, closeSuffix = findHTMLScriptCloseTag(fragment[i:])
 				} else {
 					rel = findHTMLCloseTag(fragment[i:], closeMarker)
 				}
 				if rel < 0 {
-					suffix.WriteString(closeMarker + ">")
+					suffix.WriteString(closeSuffix)
 					break
 				}
 				endNext, endClosed, _, endQuote := scanHTMLTagRemainder(fragment, i+rel+len(closeMarker))
@@ -737,56 +738,124 @@ func isHTMLTagDelimiter(rest string, pos int) bool {
 
 // findHTMLScriptCloseTag locates the closing "</script" tag in HTML5 script
 // data, tracking escaped ("<!--") and double-escaped ("<!-- ... <script>")
-// states directly on raw UTF-8 bytes with ASCII case folding.
-func findHTMLScriptCloseTag(rest string) int {
+// states per WHATWG HTML5 13.2.5.6 and 13.2.5.14-13.2.5.33 directly on raw
+// UTF-8 bytes with ASCII case folding. When no closing tag is found before EOF,
+// it returns (-1, closeSuffix) where closeSuffix escapes any active
+// double-escaped state before closing "</script>".
+func findHTMLScriptCloseTag(rest string) (int, string) {
 	const (
-		scriptNormal = iota
-		scriptEscaped
-		scriptDoubleEscaped
+		scriptData = iota
+		scriptDataEscaped
+		scriptDataEscapedDash
+		scriptDataEscapedDashDash
+		scriptDataDoubleEscaped
+		scriptDataDoubleEscapedDash
+		scriptDataDoubleEscapedDashDash
 	)
-	state := scriptNormal
+	state := scriptData
 	for i := 0; i < len(rest); {
 		switch state {
-		case scriptNormal:
+		case scriptData:
 			if strings.HasPrefix(rest[i:], "<!--") {
-				state = scriptEscaped
+				// Per WHATWG 13.2.5.19, "<!--" enters script data escaped dash
+				// dash state so "<!-->" and "<!--->" exit immediately to
+				// script data state.
+				state = scriptDataEscapedDashDash
 				i += 4
 				continue
 			}
 			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
-				return i
+				return i, ""
 			}
 			i++
-		case scriptEscaped:
-			if strings.HasPrefix(rest[i:], "-->") {
-				state = scriptNormal
-				i += 3
+		case scriptDataEscaped:
+			if rest[i] == '-' {
+				state = scriptDataEscapedDash
+				i++
 				continue
 			}
-			if hasASCIIPrefixFold(rest[i:], "<script") && i+7 < len(rest) && isHTMLTagDelimiter(rest, i+7) {
-				state = scriptDoubleEscaped
-				i += 7
-				continue
-			}
-			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
-				return i
+			if rest[i] == '<' {
+				if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
+					return i, ""
+				}
+				if hasASCIIPrefixFold(rest[i:], "<script") && i+7 < len(rest) && isHTMLTagDelimiter(rest, i+7) {
+					state = scriptDataDoubleEscaped
+					i += 8
+					continue
+				}
 			}
 			i++
-		case scriptDoubleEscaped:
-			if strings.HasPrefix(rest[i:], "-->") {
-				state = scriptNormal
-				i += 3
+		case scriptDataEscapedDash:
+			switch rest[i] {
+			case '-':
+				state = scriptDataEscapedDashDash
+				i++
+			case '<':
+				state = scriptDataEscaped
+			default:
+				state = scriptDataEscaped
+				i++
+			}
+		case scriptDataEscapedDashDash:
+			switch rest[i] {
+			case '-':
+				i++
+			case '>':
+				state = scriptData
+				i++
+			case '<':
+				state = scriptDataEscaped
+			default:
+				state = scriptDataEscaped
+				i++
+			}
+		case scriptDataDoubleEscaped:
+			if rest[i] == '-' {
+				state = scriptDataDoubleEscapedDash
+				i++
 				continue
 			}
-			if hasASCIIPrefixFold(rest[i:], "</script") && isHTMLTagDelimiter(rest, i+8) {
-				state = scriptEscaped
-				i += 8
+			if rest[i] == '<' &&
+				hasASCIIPrefixFold(rest[i:], "</script") &&
+				i+8 < len(rest) &&
+				isHTMLTagDelimiter(rest, i+8) {
+				state = scriptDataEscaped
+				i += 9
 				continue
 			}
 			i++
+		case scriptDataDoubleEscapedDash:
+			switch rest[i] {
+			case '-':
+				state = scriptDataDoubleEscapedDashDash
+				i++
+			case '<':
+				state = scriptDataDoubleEscaped
+			default:
+				state = scriptDataDoubleEscaped
+				i++
+			}
+		case scriptDataDoubleEscapedDashDash:
+			switch rest[i] {
+			case '-':
+				i++
+			case '>':
+				state = scriptData
+				i++
+			case '<':
+				state = scriptDataDoubleEscaped
+			default:
+				state = scriptDataDoubleEscaped
+				i++
+			}
 		}
 	}
-	return -1
+	switch state {
+	case scriptDataDoubleEscaped, scriptDataDoubleEscapedDash, scriptDataDoubleEscapedDashDash:
+		return -1, " --></script>"
+	default:
+		return -1, "</script>"
+	}
 }
 
 // findHTMLCloseTag scans raw HTML bytes directly using ASCII case folding for

@@ -196,21 +196,15 @@ describe("evolution/guards live Wave 2 parity, redaction, and lineage ratchets",
     assert.deepEqual(res.measured.observedGaps, []);
   });
 
-  test("Guard 29: Automation run secret redaction completeness passes with monotonic #1299 baseline on live repo", () => {
+  test("Guard 29: Automation run secret redaction completeness passes with zero #1299 gaps on live repo", () => {
     const res = checkAutomationRunSecretRedactionCompleteness(
       REPO_ROOT,
       LIVE_BASELINE,
     );
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.pemCoverage.coversFull, false);
-    assert.equal(res.measured.pemCoverage.coversTruncated, false);
-    assert.deepEqual(res.measured.observedGaps, [
-      "pem-multiline-body",
-      "pem-truncated-body",
-      "reminder-last-fire-detail",
-      "reminder-run-error-message",
-      "terminal-local-run-summary",
-    ]);
+    assert.equal(res.measured.pemCoverage.coversFull, true);
+    assert.equal(res.measured.pemCoverage.coversTruncated, true);
+    assert.deepEqual(res.measured.observedGaps, []);
   });
 
   test("Guard 30: Local-Daemon cross-PGID lineage reaper safety invariants pass with zero #1302 debt", () => {

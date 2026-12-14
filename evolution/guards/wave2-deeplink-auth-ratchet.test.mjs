@@ -164,16 +164,13 @@ describe("evolution/guards live Mobile deep-link parity & TeamHub auth/RBAC ratc
     }
   });
 
-  test("Guard 32: teamhub-cross-human-auth-and-enterprise-rbac passes within frozen #1320 baseline (#1316/#1317 retired)", () => {
+  test("Guard 32: teamhub-cross-human-auth-and-enterprise-rbac passes with zero gaps (#1316/#1317/#1320 retired)", () => {
     const res = checkTeamHubCrossHumanAuthAndEnterpriseRbac(
       REPO_ROOT,
       LIVE_BASELINE,
     );
     assert.equal(res.ok, true, res.violations.join("\n"));
-    const allowed = new Set(LIVE_BASELINE.teamhub_auth_rbac_legacy_gaps);
-    for (const gap of res.measured.observedGaps) {
-      assert.ok(allowed.has(gap), `unexpected gap outside baseline: ${gap}`);
-    }
+    assert.deepEqual(res.measured.observedGaps, []);
   });
 
   test("standalone CLI exits 0 with 2 checks on live repo", () => {

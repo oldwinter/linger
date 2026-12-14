@@ -773,3 +773,220 @@ func TestAgentStudioAlchemyWidgetsUserArtifactOwnerIsolation(t *testing.T) {
 		t.Fatalf("bob widgets list: status=%d actor=%q", rec.Code, widgetsSvc.lastOwnerActorID)
 	}
 }
+
+type fakeAgentPinnedWidgetsServiceWithMembership struct {
+	*fakeAgentPinnedWidgetsService
+	memberRooms map[string]bool
+}
+
+func (f *fakeAgentPinnedWidgetsServiceWithMembership) IsAgentActiveRoomMember(_ context.Context, _, _, roomID string) (bool, error) {
+	return f.memberRooms[roomID], nil
+}
+
+func TestAgentPinnedWidgetsIncludeHTMLAndCrossRoomIsolation1258(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	baseWidgets := map[string]pinnedwidget.Widget{
+		"pwid_member": {
+			ID:              "pwid_member",
+			TenantID:        "tenant_1",
+			OwnerActorID:    "actor_sponsor_1",
+			SourceRoomID:    "room_member",
+			SourceMessageID: "msg_member",
+			Title:           "Sprint status from /Users/alice/My Projects/sprint",
+			HTMLFragment:    "<div>CONFIDENTIAL from /Users/alice/private: OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop and ~/projects/prod/keys.env</div>",
+			Summary: pinnedwidget.Summary{
+				Headline:     "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload123.sig456 at /users/alice/code",
+				UpdatedLabel: `Synced \\fileserver\finance\payroll.xlsx`,
+				Metrics: []pinnedwidget.SummaryMetric{
+					{Label: "Host /Users/alice/dev", Value: "whsec_SUPERSECRET999"},
+				},
+			},
+			SizePreset:    pinnedwidget.SizePresetCompact,
+			DesktopPinned: true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		},
+		"pwid_secret_nonmember": {
+			ID:              "pwid_secret_nonmember",
+			TenantID:        "tenant_1",
+			OwnerActorID:    "actor_sponsor_1",
+			SourceRoomID:    "room_executive_secret_nonmember",
+			SourceMessageID: "msg_secret",
+			Title:           "Board M&A Acquisition Plan",
+			HTMLFragment:    "<div>CONFIDENTIAL M&A from /Users/alice/private: OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop</div>",
+			SizePreset:      pinnedwidget.SizePresetCompact,
+			DesktopPinned:   true,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		},
+		"pwid_briefing_cross_room": {
+			ID:              "pwid_briefing_cross_room",
+			TenantID:        "tenant_1",
+			OwnerActorID:    "actor_sponsor_1",
+			SourceRoomID:    "room_member",
+			SourceMessageID: "msg_brief",
+			Title:           "Executive Briefing",
+			HTMLFragment:    "<div>briefing</div>",
+			Summary: pinnedwidget.Summary{
+				Briefing: &pinnedwidget.Briefing{
+					Days:    7,
+					Seconds: 60,
+					RoomIDs: []string{"room_member", "room_executive_secret_nonmember"},
+				},
+			},
+			SizePreset:    pinnedwidget.SizePresetWide,
+			DesktopPinned: true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		},
+		"pwid_other_member_room": {
+			ID:              "pwid_other_member_room",
+			TenantID:        "tenant_1",
+			OwnerActorID:    "actor_sponsor_1",
+			SourceRoomID:    "room_other_joined",
+			SourceMessageID: "msg_other",
+			Title:           "Other Joined Room Card",
+			HTMLFragment:    "<div>other room</div>",
+			SizePreset:      pinnedwidget.SizePresetCompact,
+			DesktopPinned:   false,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		},
+	}
+
+	makeSvc := func() *fakeAgentPinnedWidgetsServiceWithMembership {
+		cloned := make(map[string]pinnedwidget.Widget, len(baseWidgets))
+		for k, v := range baseWidgets {
+			cloned[k] = v
+		}
+		return &fakeAgentPinnedWidgetsServiceWithMembership{
+			fakeAgentPinnedWidgetsService: &fakeAgentPinnedWidgetsService{widgets: cloned},
+			memberRooms: map[string]bool{
+				"room_member":       true,
+				"room_other_joined": true,
+			},
+		}
+	}
+
+	// 1. Restricted contexts MUST reject ?include_html=true with 403 OPERATION_FORBIDDEN (#1258).
+	restrictedCases := []struct {
+		name string
+		auth agentauth.Authorization
+	}{
+		{"general_agent", newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false)},
+		{"task_context_alter_ego", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false)},
+		{"read_only_sweep", newParityPolicyAuth("anotherme", agentcredential.PolicyModeReadOnlySweep, "", false)},
+		{"external_non_owner", newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", true)},
+	}
+	for _, tc := range restrictedCases {
+		t.Run("reject_include_html_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.auth.RoomID = "room_member"
+			app, _ := newStudioAlchemyWidgetsTestApp(tc.auth, nil, nil, makeSvc())
+			rec := invokeAgentGET(app.listAgentPinnedWidgets, "/api/agent/v1/widgets?include_html=true")
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s ?include_html=true status=%d want 403 body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "CONFIDENTIAL") || strings.Contains(rec.Body.String(), "sk-proj-") {
+				t.Fatalf("%s ?include_html=true leaked widget content: %s", tc.name, rec.Body.String())
+			}
+		})
+	}
+
+	// 2. Bound General Agent without include_html only sees widgets whose SourceRoomID and Briefing.RoomIDs it belongs to.
+	genAuth := newParityPolicyAuth("general", agentcredential.PolicyModeDefault, "", false)
+	genAuth.RoomID = "room_member"
+	genApp, _ := newStudioAlchemyWidgetsTestApp(genAuth, nil, nil, makeSvc())
+	genRec := invokeAgentGET(genApp.listAgentPinnedWidgets, "/api/agent/v1/widgets")
+	if genRec.Code != http.StatusOK {
+		t.Fatalf("general widgets list status=%d body=%s", genRec.Code, genRec.Body.String())
+	}
+	var genResp teamhubagentapi.AgentWidgetListResponse
+	if err := json.Unmarshal(genRec.Body.Bytes(), &genResp); err != nil {
+		t.Fatalf("decode general widgets list: %v", err)
+	}
+	if len(genResp.Items) != 2 || genResp.DesktopPinnedCount != 1 {
+		t.Fatalf("general widgets list got %d items (desktop=%d), want 2 items (desktop=1): %+v", len(genResp.Items), genResp.DesktopPinnedCount, genResp.Items)
+	}
+	genBody := genRec.Body.String()
+	for _, forbidden := range []string{
+		"room_executive_secret_nonmember",
+		"Board M&A Acquisition Plan",
+		"Executive Briefing",
+		"/Users/alice",
+		"/users/alice",
+		"fileserver",
+		"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+		"whsec_SUPERSECRET999",
+		"sk-proj-1234567890abcdefghijklmnop",
+	} {
+		if strings.Contains(genBody, forbidden) {
+			t.Fatalf("general widgets list leaked %q: %s", forbidden, genBody)
+		}
+	}
+
+	// 3. alter_ego Task scoped to room_member only sees widgets from room_member (not room_other_joined or non-member rooms).
+	taskAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "task_1", false)
+	taskAuth.RoomID = "room_member"
+	taskApp, _ := newStudioAlchemyWidgetsTestApp(taskAuth, nil, nil, makeSvc())
+	taskRec := invokeAgentGET(taskApp.listAgentPinnedWidgets, "/api/agent/v1/widgets")
+	if taskRec.Code != http.StatusOK {
+		t.Fatalf("task widgets list status=%d body=%s", taskRec.Code, taskRec.Body.String())
+	}
+	var taskResp teamhubagentapi.AgentWidgetListResponse
+	if err := json.Unmarshal(taskRec.Body.Bytes(), &taskResp); err != nil {
+		t.Fatalf("decode task widgets list: %v", err)
+	}
+	if len(taskResp.Items) != 1 || taskResp.Items[0].Id != "pwid_member" || taskResp.Items[0].HtmlFragment != nil {
+		t.Fatalf("task widgets list expected only pwid_member without html_fragment, got %+v", taskResp.Items)
+	}
+
+	// 4. Fail-closed: General Agent without a room-membership checker sees zero widgets.
+	noCheckerSvc := &fakeAgentPinnedWidgetsService{widgets: baseWidgets}
+	noCheckerApp, _ := newStudioAlchemyWidgetsTestApp(genAuth, nil, nil, noCheckerSvc)
+	noCheckerRec := invokeAgentGET(noCheckerApp.listAgentPinnedWidgets, "/api/agent/v1/widgets")
+	if noCheckerRec.Code != http.StatusOK {
+		t.Fatalf("fail-closed widgets list status=%d body=%s", noCheckerRec.Code, noCheckerRec.Body.String())
+	}
+	var noCheckerResp teamhubagentapi.AgentWidgetListResponse
+	if err := json.Unmarshal(noCheckerRec.Body.Bytes(), &noCheckerResp); err != nil || len(noCheckerResp.Items) != 0 {
+		t.Fatalf("fail-closed widgets list expected 0 items, got %+v err=%v", noCheckerResp, err)
+	}
+
+	// 5. Unrestricted AnotherMe can request ?include_html=true, and secrets + host paths are sanitized in HTML and metadata.
+	metaAuth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	metaApp, _ := newStudioAlchemyWidgetsTestApp(metaAuth, nil, nil, makeSvc())
+	metaRec := invokeAgentGET(metaApp.listAgentPinnedWidgets, "/api/agent/v1/widgets?include_html=true")
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("anotherme ?include_html=true status=%d body=%s", metaRec.Code, metaRec.Body.String())
+	}
+	metaBody := metaRec.Body.String()
+	for _, forbidden := range []string{
+		"sk-proj-1234567890abcdefghijklmnop",
+		"/Users/alice",
+		"/users/alice",
+		"~/projects/prod/keys.env",
+		"fileserver",
+		"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+		"whsec_SUPERSECRET999",
+	} {
+		if strings.Contains(metaBody, forbidden) {
+			t.Fatalf("anotherme ?include_html=true leaked %q: %s", forbidden, metaBody)
+		}
+	}
+	var metaResp teamhubagentapi.AgentWidgetListResponse
+	if err := json.Unmarshal(metaRec.Body.Bytes(), &metaResp); err != nil || len(metaResp.Items) != 4 {
+		t.Fatalf("anotherme ?include_html=true expected 4 widgets, got %+v err=%v", metaResp, err)
+	}
+	foundMemberHTML := false
+	for _, item := range metaResp.Items {
+		if item.Id == "pwid_member" && item.HtmlFragment != nil && strings.Contains(*item.HtmlFragment, "[redacted-path]") && strings.Contains(*item.HtmlFragment, "[REDACTED]") {
+			foundMemberHTML = true
+		}
+	}
+	if !foundMemberHTML {
+		t.Fatalf("expected sanitized html_fragment with placeholders on pwid_member: %s", metaBody)
+	}
+}

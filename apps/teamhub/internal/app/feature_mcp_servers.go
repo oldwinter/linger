@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -14,6 +16,21 @@ import (
 )
 
 const listMCPServersAction = "list_mcp_servers"
+
+type agentMCPServerMutationService interface {
+	LookupAgentServerNameForWrite(ctx context.Context, accountID, tenantID, agentActorID, mcpServerID string) (string, error)
+	UpdateAgentServer(ctx context.Context, accountID, tenantID, agentActorID, mcpServerID string, req httpapi.AgentMcpServerUpdateRequest) (httpapi.AgentMcpServer, error)
+}
+
+func (a *App) mcpServerMutator() agentMCPServerMutationService {
+	if a.agentMCPServerMutator != nil {
+		return a.agentMCPServerMutator
+	}
+	if a.mcpServers != nil {
+		return a.mcpServers
+	}
+	return nil
+}
 
 func (a *App) registerMCPServers(cfg config.Config) error {
 	box, err := secretBox(cfg.ExternalApps.SecretEncryptionKey)
@@ -59,24 +76,59 @@ func (a *App) createAgentMcpServer(c *gin.Context) {
 	c.JSON(http.StatusCreated, created)
 }
 
+func (a *App) resolveAgentMcpServerPolicyName(
+	c *gin.Context,
+	mutator agentMCPServerMutationService,
+	request httpapi.AgentMcpServerUpdateRequest,
+) (string, bool) {
+	if request.Name != nil {
+		trimmed := strings.TrimSpace(*request.Name)
+		if trimmed == "" {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "MCP server name cannot be empty")
+			return "", false
+		}
+		return trimmed, true
+	}
+	if mutator == nil {
+		a.internalError(c, "lookup Agent MCP server", errors.New("MCP server service is not configured"))
+		return "", false
+	}
+	name, err := mutator.LookupAgentServerNameForWrite(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("tenantId"),
+		c.Param("agentId"),
+		c.Param("mcpServerId"),
+	)
+	if a.writeMCPServerError(c, "lookup Agent MCP server", err) {
+		return "", false
+	}
+	return name, true
+}
+
 func (a *App) updateAgentMcpServer(c *gin.Context) {
 	var request httpapi.AgentMcpServerUpdateRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "MCP server update request is invalid")
 		return
 	}
+	mutator := a.mcpServerMutator()
 	if a.cfg.Enterprise.Mode && a.enterprise != nil {
-		serverID := c.Param("mcpServerId")
-		if request.Name != nil && *request.Name != "" {
-			serverID = *request.Name
+		serverName, ok := a.resolveAgentMcpServerPolicyName(c, mutator, request)
+		if !ok {
+			return
 		}
-		if err := a.enterprise.EnforceMCPPolicy(c.Request.Context(), c.Param("tenantId"), serverID, enterpriseActorFromContext(c)); err != nil {
+		if err := a.enterprise.EnforceMCPPolicy(c.Request.Context(), c.Param("tenantId"), serverName, enterpriseActorFromContext(c)); err != nil {
 			a.writeEnterpriseError(c, "enforce enterprise MCP policy", err)
 			return
 		}
 	}
+	if mutator == nil {
+		a.internalError(c, "update Agent MCP server", errors.New("MCP server service is not configured"))
+		return
+	}
 	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMCPEdit, c.Param("agentId"), "Before updating MCP server")
-	updated, err := a.mcpServers.UpdateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), c.Param("mcpServerId"), request)
+	updated, err := mutator.UpdateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), c.Param("mcpServerId"), request)
 	if a.writeMCPServerError(c, "update Agent MCP server", err) {
 		return
 	}

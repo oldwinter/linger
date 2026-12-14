@@ -78,3 +78,52 @@ func TestListTenantRoutinesRejectsCrossTenantSpace(t *testing.T) {
 		t.Fatalf("cross-tenant status = %d %s, want 404", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestRoutineAndRunReadModelsRedactSecretsAndHostPaths1299(t *testing.T) {
+	t.Parallel()
+
+	leakedDetail := "exit 1: sk-proj-LEAKEDKEY9876543210 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig whsec_SUPERSECRET999 /Users/alice/.ssh/id_ed25519"
+	rem := reminder.Reminder{
+		ID:             "rem_1299",
+		RoomID:         "room_1",
+		Name:           "Nightly Check",
+		Instruction:    "Check status",
+		LastFireDetail: leakedDetail,
+		Cadence:        reminder.Cadence{Kind: "daily", Timezone: "UTC"},
+	}
+
+	pubModel := reminderModel(rem)
+	if pubModel.LastFireDetail == nil {
+		t.Fatal("expected non-nil public LastFireDetail")
+	}
+	agentModel := agentRoutineModel(rem)
+	if agentModel.LastFireDetail == nil {
+		t.Fatal("expected non-nil agent LastFireDetail")
+	}
+	runFields := sanitizeRoutineRunModelFields(reminder.RoutineRun{
+		Summary:      leakedDetail,
+		ErrorMessage: "failed with -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7V2SECRETBODY\n-----END RSA PRIVATE KEY-----",
+	})
+	if runFields.Summary == nil || runFields.ErrorMessage == nil {
+		t.Fatalf("expected non-nil sanitized summary/error: %+v", runFields)
+	}
+
+	for label, got := range map[string]string{
+		"public_last_fire_detail": *pubModel.LastFireDetail,
+		"agent_last_fire_detail":  *agentModel.LastFireDetail,
+		"run_summary":             *runFields.Summary,
+		"run_error_message":       *runFields.ErrorMessage,
+	} {
+		for _, bad := range []string{
+			"sk-proj-LEAKEDKEY9876543210",
+			"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+			"whsec_SUPERSECRET999",
+			"/Users/alice/.ssh/id_ed25519",
+			"MIIEpAIBAAKCAQEA7V2SECRETBODY",
+		} {
+			if strings.Contains(got, bad) {
+				t.Errorf("%s leaked %q in %q", label, bad, got)
+			}
+		}
+	}
+}

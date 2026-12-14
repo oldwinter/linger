@@ -15,9 +15,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pinnedwidget"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -165,6 +167,12 @@ func (a *App) listAgentPinnedWidgets(c *gin.Context) {
 		return
 	}
 	includeHTML := reqHTML != nil && *reqHTML
+	if includeHTML {
+		unredacted := false
+		if _, allowed := a.resolveAgentRedactFlag(c, auth, &unredacted); !allowed {
+			return
+		}
+	}
 	svc, ok := a.requirePinnedWidgetsService(c)
 	if !ok {
 		return
@@ -173,8 +181,27 @@ func (a *App) listAgentPinnedWidgets(c *gin.Context) {
 	if a.writeAgentPinnedWidgetError(c, "list agent pinned widgets", err) {
 		return
 	}
+	restrictedRoomScope := auth.AgentType != "anotherme" || auth.ParticipantTaskID != ""
+	var roomMembershipCache map[string]bool
+	if restrictedRoomScope {
+		roomMembershipCache = make(map[string]bool, len(result.Items))
+	}
 	items := make([]teamhubagentapi.AgentPinnedWidget, 0, len(result.Items))
+	desktopPinnedCount := 0
 	for _, w := range result.Items {
+		if restrictedRoomScope {
+			allowed, err := a.canAgentReadPinnedWidget(c.Request.Context(), svc, auth, w, roomMembershipCache)
+			if err != nil {
+				a.writeAgentPinnedWidgetError(c, "verify agent pinned widget room membership", err)
+				return
+			}
+			if !allowed {
+				continue
+			}
+		}
+		if w.DesktopPinned {
+			desktopPinnedCount++
+		}
 		items = append(items, projectAgentPinnedWidget(w, includeHTML))
 	}
 	c.Header("Cache-Control", "no-store")
@@ -182,8 +209,62 @@ func (a *App) listAgentPinnedWidgets(c *gin.Context) {
 		Items:              items,
 		MaxWidgets:         result.MaxWidgets,
 		MaxDesktopPinned:   result.MaxDesktopPinned,
-		DesktopPinnedCount: result.DesktopPinnedCount,
+		DesktopPinnedCount: desktopPinnedCount,
 	})
+}
+
+func (a *App) canAgentReadPinnedWidget(
+	ctx context.Context,
+	svc agentPinnedWidgetsService,
+	auth agentauth.Authorization,
+	w pinnedwidget.Widget,
+	cache map[string]bool,
+) (bool, error) {
+	var checkMember func(context.Context, string, string, string) (bool, error)
+	if checker, ok := svc.(agentActiveRoomMembershipChecker); ok {
+		checkMember = checker.IsAgentActiveRoomMember
+	} else if a.agentRoomLifecycle != nil {
+		checkMember = a.agentRoomLifecycle.IsAgentActiveRoomMember
+	} else if a.collaboration != nil {
+		checkMember = a.collaboration.IsAgentActiveRoomMember
+	}
+	if checkMember == nil {
+		return false, nil
+	}
+	srcRoomID := strings.TrimSpace(w.SourceRoomID)
+	if srcRoomID == "" {
+		return false, nil
+	}
+	requiredRooms := make([]string, 0, 1)
+	requiredRooms = append(requiredRooms, srcRoomID)
+	if w.Summary.Briefing != nil {
+		for _, rid := range w.Summary.Briefing.RoomIDs {
+			trimmed := strings.TrimSpace(rid)
+			if trimmed == "" {
+				return false, nil
+			}
+			requiredRooms = append(requiredRooms, trimmed)
+		}
+	}
+	ctxRoomID := strings.TrimSpace(auth.RoomID)
+	for _, rid := range requiredRooms {
+		if auth.ParticipantTaskID != "" && (ctxRoomID == "" || rid != ctxRoomID) {
+			return false, nil
+		}
+		isMember, cached := cache[rid]
+		if !cached {
+			var err error
+			isMember, err = checkMember(ctx, auth.TenantID, auth.AgentActorID, rid)
+			if err != nil {
+				return false, err
+			}
+			cache[rid] = isMember
+		}
+		if !isMember {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (a *App) createAgentPinnedWidget(c *gin.Context) {
@@ -663,11 +744,11 @@ func fromAgentWidgetSummary(src *teamhubagentapi.AgentWidgetSummary) *pinnedwidg
 func projectAgentPinnedWidget(w pinnedwidget.Widget, includeHTML bool) teamhubagentapi.AgentPinnedWidget {
 	summary := teamhubagentapi.AgentWidgetSummary{}
 	if w.Summary.Headline != "" {
-		val := w.Summary.Headline
+		val := SanitizeAgentSensitiveText(w.Summary.Headline)
 		summary.Headline = &val
 	}
 	if w.Summary.UpdatedLabel != "" {
-		val := w.Summary.UpdatedLabel
+		val := SanitizeAgentSensitiveText(w.Summary.UpdatedLabel)
 		summary.UpdatedLabel = &val
 	}
 	if w.Summary.Briefing != nil {
@@ -680,7 +761,10 @@ func projectAgentPinnedWidget(w pinnedwidget.Widget, includeHTML bool) teamhubag
 	if len(w.Summary.Metrics) > 0 {
 		metrics := make([]teamhubagentapi.AgentWidgetSummaryMetric, 0, len(w.Summary.Metrics))
 		for _, m := range w.Summary.Metrics {
-			item := teamhubagentapi.AgentWidgetSummaryMetric{Label: m.Label, Value: m.Value}
+			item := teamhubagentapi.AgentWidgetSummaryMetric{
+				Label: SanitizeAgentSensitiveText(m.Label),
+				Value: SanitizeAgentSensitiveText(m.Value),
+			}
 			if m.Tone != "" {
 				tone := teamhubagentapi.AgentWidgetMetricTone(m.Tone)
 				item.Tone = &tone
@@ -695,7 +779,7 @@ func projectAgentPinnedWidget(w pinnedwidget.Widget, includeHTML bool) teamhubag
 		OwnerActorId:    w.OwnerActorID,
 		SourceRoomId:    w.SourceRoomID,
 		SourceMessageId: w.SourceMessageID,
-		Title:           w.Title,
+		Title:           SanitizeAgentSensitiveText(w.Title),
 		HtmlBytes:       len(w.HTMLFragment),
 		SummaryJson:     summary,
 		SizePreset:      teamhubagentapi.AgentWidgetSizePreset(w.SizePreset),
@@ -704,8 +788,11 @@ func projectAgentPinnedWidget(w pinnedwidget.Widget, includeHTML bool) teamhubag
 		UpdatedAt:       w.UpdatedAt,
 	}
 	if includeHTML {
-		htmlCopy := w.HTMLFragment
-		out.HtmlFragment = &htmlCopy
+		sanitizedHTML := SanitizeAgentSensitiveText(w.HTMLFragment)
+		if len(agentpackage.ScanContent("widget_fragment.html", sanitizedHTML)) > 0 {
+			sanitizedHTML = webhook.RedactedPreviewValue
+		}
+		out.HtmlFragment = &sanitizedHTML
 	}
 	return out
 }

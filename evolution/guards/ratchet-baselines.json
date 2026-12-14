@@ -61,18 +61,8 @@
   "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [],
   "enterprise_regex_parity_legacy_gaps": [],
-  "automation_run_redaction_legacy_gaps": [
-    "pem-multiline-body",
-    "pem-truncated-body",
-    "reminder-last-fire-detail",
-    "reminder-run-error-message",
-    "terminal-local-run-summary"
-  ],
+  "automation_run_redaction_legacy_gaps": [],
   "daemon_lineage_reaper_legacy_gaps": [],
   "mobile_deeplink_route_legacy_gaps": ["android:approvals"],
-  "teamhub_auth_rbac_legacy_gaps": [
-    "enterprise-rbac:external-apps-provider-key",
-    "enterprise-rbac:voice-provider-keys",
-    "enterprise-rbac:web-search-global-write"
-  ]
+  "teamhub_auth_rbac_legacy_gaps": []
 }
