@@ -68,7 +68,7 @@ func (a *App) pinAgentMessage(c *gin.Context) {
 		return
 	}
 	messageID := strings.TrimSpace(req.MessageId)
-	if messageID == "" || len(messageID) > 128 || strings.ContainsAny(messageID, " \t\r\n") {
+	if !isValidAgentIdentifier(messageID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "message_id is required")
 		return
 	}
@@ -105,7 +105,7 @@ func (a *App) unpinAgentMessage(c *gin.Context) {
 		return
 	}
 	messageID := strings.TrimSpace(req.MessageId)
-	if messageID == "" || len(messageID) > 128 || strings.ContainsAny(messageID, " \t\r\n") {
+	if !isValidAgentIdentifier(messageID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "message_id is required")
 		return
 	}

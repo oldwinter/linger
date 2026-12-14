@@ -12,6 +12,11 @@ import (
 // updateRoomArchive archives or restores a Room for its owner. Repeating the
 // current archive state keeps the existing archived_at timestamp.
 func (a *App) updateRoomArchive(c *gin.Context) {
+	roomID := c.Param("roomId")
+	if !isValidAgentIdentifier(roomID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room_id is invalid")
+		return
+	}
 	// A pointer distinguishes an omitted `archived` field from false so an
 	// empty body cannot silently restore an archived Room.
 	var request struct {
@@ -22,7 +27,7 @@ func (a *App) updateRoomArchive(c *gin.Context) {
 		return
 	}
 	room, err := a.collaboration.SetRoomArchive(
-		c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), *request.Archived,
+		c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, *request.Archived,
 	)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

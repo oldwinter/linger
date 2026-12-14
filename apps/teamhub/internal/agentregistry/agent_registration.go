@@ -145,10 +145,10 @@ func availabilityWithLocalRuntimeStatus(
 	}
 }
 
-// NormalizeAgentDescription trims a description and reports whether it fits the Unicode rune limit.
+// NormalizeAgentDescription trims a description and reports whether it fits the Unicode rune limit without NUL bytes.
 func NormalizeAgentDescription(description string) (string, bool) {
 	description = strings.TrimSpace(description)
-	return description, utf8.ValidString(description) && utf8.RuneCountInString(description) <= MaxDescriptionRunes
+	return description, utf8.ValidString(description) && !strings.ContainsRune(description, '\x00') && utf8.RuneCountInString(description) <= MaxDescriptionRunes
 }
 
 // AgentPlacementTargetUnavailableMessage explains a refused placement. The

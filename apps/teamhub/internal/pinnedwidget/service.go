@@ -206,7 +206,9 @@ func NewServiceWithRunner(queries Queries, inTx TxRunner, newID func() string, l
 
 // List returns the signed-in owner's pinned widgets ordered newest first.
 func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (ListResult, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" ||
+		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) ||
+		hasControlRune(tenantID) || hasControlRune(ownerActorID) {
 		return ListResult{}, fmt.Errorf("%w: tenant_id and owner_actor_id are required", ErrInvalidInput)
 	}
 	rows, err := s.queries.ListPinnedWidgetsByOwner(ctx, store.ListPinnedWidgetsByOwnerParams{
@@ -251,11 +253,14 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 
 // Get returns one pinned live card owned by ownerActorID in tenantID.
 func (s *Service) Get(ctx context.Context, tenantID, ownerActorID, widgetID string) (Widget, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(widgetID) == "" {
+	widgetID = strings.TrimSpace(widgetID)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
+		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) || !utf8.ValidString(widgetID) ||
+		hasControlRune(tenantID) || hasControlRune(ownerActorID) || hasControlRune(widgetID) {
 		return Widget{}, fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
 	}
 	row, err := s.queries.GetPinnedWidgetByIDForOwner(ctx, store.GetPinnedWidgetByIDForOwnerParams{
-		ID:           strings.TrimSpace(widgetID),
+		ID:           widgetID,
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 	})
@@ -268,15 +273,71 @@ func (s *Service) Get(ctx context.Context, tenantID, ownerActorID, widgetID stri
 	return widgetFromRow(row), nil
 }
 
+// ValidateCreateInput validates create fields before confirmation-card creation
+// or database persistence so malformed UTF-8, NUL bytes, or control characters
+// fail fast with ErrInvalidInput.
+func ValidateCreateInput(input CreateInput) error {
+	sourceRoomID := strings.TrimSpace(input.SourceRoomID)
+	sourceMessageID := strings.TrimSpace(input.SourceMessageID)
+	if sourceRoomID == "" || sourceMessageID == "" ||
+		!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) ||
+		hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID) {
+		return fmt.Errorf("%w: source_room_id and source_message_id are required", ErrInvalidInput)
+	}
+	if _, err := validateTitle(input.Title); err != nil {
+		return err
+	}
+	if _, err := validateHTMLFragment(input.HTMLFragment); err != nil {
+		return err
+	}
+	if input.SizePreset != nil {
+		if _, err := validateSizePreset(*input.SizePreset); err != nil {
+			return err
+		}
+	}
+	if _, err := encodeAndValidateSummary(input.Summary); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateUpdateInput validates update fields before confirmation-card creation
+// or database persistence.
+func ValidateUpdateInput(input UpdateInput) error {
+	if input.Title == nil && input.SizePreset == nil && input.DesktopPinned == nil && input.Summary == nil {
+		return fmt.Errorf("%w: at least one updatable field is required", ErrInvalidInput)
+	}
+	if input.Title != nil {
+		if _, err := validateTitle(*input.Title); err != nil {
+			return err
+		}
+	}
+	if input.SizePreset != nil {
+		if _, err := validateSizePreset(*input.SizePreset); err != nil {
+			return err
+		}
+	}
+	if input.Summary != nil {
+		if _, err := encodeAndValidateSummary(input.Summary); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Create validates and persists a new pinned live card inside a serialized
 // owner transaction so concurrent requests cannot bypass capacity caps.
 func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, input CreateInput) (Widget, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" ||
+		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) ||
+		hasControlRune(tenantID) || hasControlRune(ownerActorID) {
 		return Widget{}, fmt.Errorf("%w: tenant_id and owner_actor_id are required", ErrInvalidInput)
 	}
 	sourceRoomID := strings.TrimSpace(input.SourceRoomID)
 	sourceMessageID := strings.TrimSpace(input.SourceMessageID)
-	if sourceRoomID == "" || sourceMessageID == "" || hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID) {
+	if sourceRoomID == "" || sourceMessageID == "" ||
+		!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) ||
+		hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID) {
 		return Widget{}, fmt.Errorf("%w: source_room_id and source_message_id are required", ErrInvalidInput)
 	}
 	title, err := validateTitle(input.Title)
@@ -393,7 +454,10 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 // Update modifies title, size_preset, desktop_pinned, or summary_json on an
 // existing widget owned by ownerActorID in tenantID.
 func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID string, input UpdateInput) (Widget, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(widgetID) == "" {
+	widgetID = strings.TrimSpace(widgetID)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
+		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) || !utf8.ValidString(widgetID) ||
+		hasControlRune(tenantID) || hasControlRune(ownerActorID) || hasControlRune(widgetID) {
 		return Widget{}, fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
 	}
 	if input.Title == nil && input.SizePreset == nil && input.DesktopPinned == nil && input.Summary == nil {
@@ -515,7 +579,10 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 
 // Delete removes one pinned live card owned by ownerActorID in tenantID.
 func (s *Service) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(widgetID) == "" {
+	widgetID = strings.TrimSpace(widgetID)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
+		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) || !utf8.ValidString(widgetID) ||
+		hasControlRune(tenantID) || hasControlRune(ownerActorID) || hasControlRune(widgetID) {
 		return fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
 	}
 	return s.inTx(ctx, func(q Queries) error {

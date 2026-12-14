@@ -193,10 +193,7 @@ describe("evolution/guards live Wave 2 parity, redaction, and lineage ratchets",
     assert.equal(res.measured.limits.MaxRegexPatternLen.daemon, 256);
     assert.equal(res.measured.limits.CategoryMaxLen.teamhub, 64);
     assert.equal(res.measured.limits.CategoryMaxLen.daemon, 64);
-    assert.deepEqual(res.measured.observedGaps, [
-      "teamhub:category-leading-upper",
-      "teamhub:policy-nul-byte-guard",
-    ]);
+    assert.deepEqual(res.measured.observedGaps, []);
   });
 
   test("Guard 29: Automation run secret redaction completeness passes with monotonic #1299 baseline on live repo", () => {

@@ -101,6 +101,18 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 			directPeerActive = peer.Active
 			directPeerArchived = peer.Archived
 		}
+	} else if isChannel, err := queries.IsChannelRoom(ctx, roomID); err != nil {
+		return httpapi.Room{}, err
+	} else if isChannel {
+		// Mirror Room deletion policy: active external Channel Rooms (e.g.
+		// iMessage) cannot be archived while their peer Agent is not revoked.
+		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
+		if peerErr != nil {
+			return httpapi.Room{}, peerErr
+		}
+		if peerNotRevoked {
+			return httpapi.Room{}, ErrDirectRoomImmutable
+		}
 	}
 	if managed, err := queries.HasWorkRoomLink(ctx, roomID); err != nil {
 		return httpapi.Room{}, err

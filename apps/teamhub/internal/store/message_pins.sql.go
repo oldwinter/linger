@@ -14,6 +14,15 @@ import (
 const getHumanMessagePinAuthority = `-- name: GetHumanMessagePinAuthority :one
 SELECT message.id AS message_id,message.tenant_id,message.room_id,caller.id AS actor_id
 FROM messages message
+JOIN rooms room
+  ON room.id=message.room_id
+ AND room.tenant_id=message.tenant_id
+ AND room.archived_at IS NULL
+ AND room.deletion_started_at IS NULL
+ AND room.deleted_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id=room.parent_room_id
+ AND parent_room.tenant_id=room.tenant_id
 JOIN actors caller
   ON caller.tenant_id=message.tenant_id
  AND caller.account_id=$1::text
@@ -25,7 +34,16 @@ JOIN room_members membership
 WHERE message.id=$2::text
   AND message.room_id=$3::text
   AND message.message_kind='conversation'
-FOR KEY SHARE OF message,membership
+  AND (
+      room.parent_room_id IS NULL
+      OR (
+          parent_room.id IS NOT NULL
+          AND parent_room.archived_at IS NULL
+          AND parent_room.deletion_started_at IS NULL
+          AND parent_room.deleted_at IS NULL
+      )
+  )
+FOR KEY SHARE OF message,room,membership
 `
 
 type GetHumanMessagePinAuthorityParams struct {
@@ -65,6 +83,7 @@ JOIN room_members membership
  AND membership.room_id=collaboration_membership_room_id(room.id)
  AND membership.actor_id=caller.id
 WHERE room.id=$2::text
+  AND room.deletion_started_at IS NULL
   AND room.deleted_at IS NULL
 FOR KEY SHARE OF room,membership
 `

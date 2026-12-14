@@ -36,13 +36,16 @@ func lockDeliveryScope(ctx context.Context, tx pgx.Tx, queries *store.Queries, i
 
 // UpdateForHuman updates mutable metadata, snooze timing, waiting metadata, and external links on a Work Item.
 func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key string, input UpdateInput) (Result[Item], error) {
+	if containsInvalidText(workItemID) {
+		return Result[Item]{}, ErrInvalid
+	}
 	normalized, err := normalizeUpdate(input)
 	if err != nil {
 		return Result[Item]{}, err
 	}
 	operation := "update:" + workItemID
 	hash := requestHash(normalized)
-	command, err := s.beginHumanItemCommand(ctx, accountID, workItemID)
+	command, err := s.beginHumanItemCommandWithOptions(ctx, accountID, workItemID, normalized.touchesHierarchy())
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -91,7 +94,7 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 			}
 		}
 	}
-	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor.ID, normalized, true)
+	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor, normalized, true)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -113,7 +116,7 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "metadata_updated", command.actor.ID, "", "", ""); err != nil {
 		return Result[Item]{}, err
 	}
-	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -125,6 +128,9 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 
 // TransitionForHuman transitions a Work Item's lifecycle state on behalf of a signed-in Human.
 func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID, key string, input TransitionInput) (Result[Item], error) {
+	if containsInvalidText(workItemID) {
+		return Result[Item]{}, ErrInvalid
+	}
 	normalized, err := normalizeTransition(input)
 	if err != nil {
 		return Result[Item]{}, err
@@ -167,7 +173,7 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -178,7 +184,7 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 }
 
 func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID, key string, input VersionInput, archived bool) (Result[Item], error) {
-	if input.ExpectedVersion < 1 {
+	if containsInvalidText(workItemID) || input.ExpectedVersion < 1 {
 		return Result[Item]{}, ErrInvalid
 	}
 	action := "unarchive"
@@ -236,7 +242,7 @@ func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID
 	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, activityKind, command.actor.ID, "", "", ""); err != nil {
 		return Result[Item]{}, err
 	}
-	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -247,11 +253,35 @@ func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID
 }
 
 func (s *Service) beginHumanItemCommand(ctx context.Context, accountID, workItemID string) (humanItemCommand, error) {
+	return s.beginHumanItemCommandWithOptions(ctx, accountID, workItemID, false)
+}
+
+func (s *Service) beginHumanItemCommandWithOptions(ctx context.Context, accountID, workItemID string, lockHierarchy bool) (humanItemCommand, error) {
+	if containsInvalidText(workItemID) {
+		return humanItemCommand{}, ErrInvalid
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return humanItemCommand{}, err
 	}
 	queries := store.New(tx)
+	if lockHierarchy {
+		// Serialize tenant-wide parent reparenting before taking row locks so
+		// concurrent multi-node cycles and 2-node swaps never race or deadlock.
+		preview, previewErr := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{ID: workItemID, AccountID: accountID})
+		if errors.Is(previewErr, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
+			return humanItemCommand{}, ErrNotFound
+		}
+		if previewErr != nil {
+			_ = tx.Rollback(ctx)
+			return humanItemCommand{}, previewErr
+		}
+		if err := queries.LockWorkItemHierarchy(ctx, preview.TenantID); err != nil {
+			_ = tx.Rollback(ctx)
+			return humanItemCommand{}, err
+		}
+	}
 	item, err := queries.GetWorkItemForHumanForUpdate(ctx, store.GetWorkItemForHumanForUpdateParams{ID: workItemID, AccountID: accountID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		_ = tx.Rollback(ctx)
@@ -269,12 +299,20 @@ func (s *Service) beginHumanItemCommand(ctx context.Context, accountID, workItem
 	return humanItemCommand{tx: tx, queries: queries, actor: actor, item: item}, nil
 }
 
-func itemCommandResult(ctx context.Context, queries *store.Queries, record store.WorkItem, actorID string) (Result[Item], error) {
-	item, err := loadItemForViewer(ctx, queries, record, actorID)
+func itemCommandResult(ctx context.Context, queries *store.Queries, record store.WorkItem, actor store.Actor) (Result[Item], error) {
+	var (
+		item Item
+		err  error
+	)
+	if actor.Kind == "agent" {
+		item, err = loadItemForAgentViewer(ctx, queries, record, actor.ID)
+	} else {
+		item, err = loadItemForViewer(ctx, queries, record, actor.ID)
+	}
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	if err := appendChangedEvents(ctx, queries, item, actorID); err != nil {
+	if err := appendChangedEvents(ctx, queries, item, actor.ID); err != nil {
 		return Result[Item]{}, err
 	}
 	return Result[Item]{Value: item}, nil
@@ -302,7 +340,7 @@ func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
 	}
 	if input.ParentWorkItemID != nil {
 		trimmed := strings.TrimSpace(*input.ParentWorkItemID)
-		if trimmed == "" {
+		if trimmed == "" || containsInvalidText(trimmed) {
 			return UpdateInput{}, ErrInvalid
 		}
 		input.ParentWorkItemID = &trimmed
@@ -316,19 +354,19 @@ func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
 	}
 	if input.GoalID != nil {
 		trimmed := strings.TrimSpace(*input.GoalID)
-		if trimmed == "" {
+		if trimmed == "" || containsInvalidText(trimmed) {
 			return UpdateInput{}, ErrInvalid
 		}
 		input.GoalID = &trimmed
 	}
 	if input.Title != nil {
 		trimmed := strings.TrimSpace(*input.Title)
-		if trimmed == "" || utf8.RuneCountInString(trimmed) > 240 {
+		if trimmed == "" || containsInvalidText(trimmed) || utf8.RuneCountInString(trimmed) > 240 {
 			return UpdateInput{}, ErrInvalid
 		}
 		input.Title = &trimmed
 	}
-	if input.Description != nil && utf8.RuneCountInString(*input.Description) > 50000 {
+	if input.Description != nil && (containsInvalidText(*input.Description) || utf8.RuneCountInString(*input.Description) > 50000) {
 		return UpdateInput{}, ErrInvalid
 	}
 	if input.Priority != nil && !validRequired(*input.Priority, "low", "medium", "high", "urgent") {
@@ -390,6 +428,9 @@ func normalizeTransition(input TransitionInput) (TransitionInput, error) {
 		input.WakeSource = &normalized
 	}
 	input.ForceReason = strings.TrimSpace(input.ForceReason)
+	if containsInvalidText(input.ForceReason) {
+		return TransitionInput{}, ErrInvalid
+	}
 	if input.Force {
 		if input.State != "resolved" || input.ForceReason == "" || utf8.RuneCountInString(input.ForceReason) > maxForceCloseReasonRunes {
 			return TransitionInput{}, ErrInvalid
@@ -404,7 +445,7 @@ func applyWorkItemMetadataUpdateInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	item store.WorkItem,
-	actorID string,
+	actor store.Actor,
 	normalized UpdateInput,
 	allowGoalAndSnooze bool,
 ) (store.WorkItem, error) {
@@ -442,7 +483,7 @@ func applyWorkItemMetadataUpdateInTx(
 		if normalized.ClearGoal {
 			goalID = pgtype.Text{}
 		} else if normalized.GoalID != nil {
-			if err := validateGoalForOwner(ctx, queries, item.TenantID, actorID, *normalized.GoalID); err != nil {
+			if err := validateGoalForOwner(ctx, queries, item.TenantID, actor.ID, *normalized.GoalID); err != nil {
 				return store.WorkItem{}, err
 			}
 			goalID = optionalText(*normalized.GoalID)
@@ -459,7 +500,7 @@ func applyWorkItemMetadataUpdateInTx(
 		}
 		externalLinksJSON = encodedLinks
 	}
-	parentWorkItemID, err := resolveUpdatedParentID(ctx, queries, item, normalized.ParentWorkItemID, normalized.ClearParent)
+	parentWorkItemID, err := resolveUpdatedParentID(ctx, queries, item, actor, normalized.ParentWorkItemID, normalized.ClearParent)
 	if err != nil {
 		return store.WorkItem{}, err
 	}
@@ -474,7 +515,7 @@ func applyWorkItemMetadataUpdateInTx(
 		GoalID:           goalID,
 		ParentWorkItemID: parentWorkItemID,
 		DeliverablesJson: deliverablesJSON,
-		UpdatedByActorID: actorID, ID: item.ID, TenantID: item.TenantID,
+		UpdatedByActorID: actor.ID, ID: item.ID, TenantID: item.TenantID,
 	})
 }
 

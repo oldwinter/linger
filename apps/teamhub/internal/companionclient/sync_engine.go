@@ -96,12 +96,63 @@ func (s *Service) syncWithLockHeld(ctx context.Context, tenantID, accountID stri
 	}
 	defer keys.Zeroize()
 
-	localFiles, err := s.collectAndScanAll(ctx, tenantID, accountID)
+	localFiles, err := s.collectWithOpenConflicts(ctx, tenantID, accountID)
 	if err != nil {
 		return SyncResult{}, err
 	}
 
 	return s.pushFilesWithCAS(ctx, &state, bearerToken, keys, localFiles, "sync")
+}
+
+// collectWithOpenConflicts collects live adapter files and preserves any still-open
+// conflict copies (for example under agents-bundle/, whose adapter skips ".conflict-"
+// files) so subsequent Sync / StartAutoSync passes never silently wipe unresolved
+// conflict copies from Companion Cloud.
+func (s *Service) collectWithOpenConflicts(ctx context.Context, tenantID, accountID string) ([]SyncFile, error) {
+	localFiles, err := s.collectAndScanAll(ctx, tenantID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	conflicts, err := s.repo.ListConflicts(ctx, tenantID, accountID, true)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]struct{}, len(localFiles))
+	for _, f := range localFiles {
+		if !f.Deleted {
+			present[normalizeSyncPath(f.Path)] = struct{}{}
+		}
+	}
+	added := false
+	for _, cf := range conflicts {
+		if cf.Status != ConflictStatusOpen {
+			continue
+		}
+		cp := normalizeSyncPath(cf.ConflictPath)
+		if cp == "" {
+			continue
+		}
+		if _, exists := present[cp]; exists {
+			continue
+		}
+		present[cp] = struct{}{}
+		ts := cf.CreatedAt.UTC()
+		if ts.IsZero() {
+			ts = s.now().UTC()
+		}
+		localFiles = append(localFiles, SyncFile{
+			Path:      cp,
+			Content:   []byte(cf.LocalContent),
+			UpdatedAt: ts,
+		})
+		added = true
+	}
+	if added {
+		slices.SortFunc(localFiles, func(a, b SyncFile) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+	}
+	return localFiles, nil
 }
 
 // autoSyncWithLockHeld runs one background auto-sync pass and skips redundant
@@ -136,7 +187,7 @@ func (s *Service) autoSyncWithLockHeld(ctx context.Context, tenantID, accountID 
 	}
 	defer keys.Zeroize()
 
-	localFiles, err := s.collectAndScanAll(ctx, tenantID, accountID)
+	localFiles, err := s.collectWithOpenConflicts(ctx, tenantID, accountID)
 	if err != nil {
 		return SyncResult{}, false, err
 	}
@@ -540,6 +591,9 @@ func (s *Service) reconcileConflict(
 					localChanged := lf.Deleted || fileContentSHA256(lf.Content) != baseEntry.SHA256
 					if !localChanged {
 						appliedToLocal = append(appliedToLocal, SyncFile{Path: p, Deleted: true, UpdatedAt: now})
+						if isUnstoredAdapterConflictPath(p) {
+							_ = s.dismissOpenConflictByPath(ctx, state.TenantID, state.AccountID, p)
+						}
 						continue
 					}
 				}
@@ -556,6 +610,13 @@ func (s *Service) reconcileConflict(
 			}
 			merged = append(merged, rf)
 			appliedToLocal = append(appliedToLocal, rf)
+			if !rf.Deleted && isUnstoredAdapterConflictPath(p) {
+				remoteDev := remotePayload.DeviceID
+				if remoteDev == "" {
+					remoteDev = headRecord.DeviceID
+				}
+				_ = s.ensureOpenMirroredConflictRecord(ctx, state.TenantID, state.AccountID, p, rf.Content, remoteByPath, localCommitID, headRecord.CommitID, remoteDev)
+			}
 		case bytes.Equal(lf.Content, rf.Content) && lf.Deleted == rf.Deleted:
 			merged = append(merged, lf)
 		case baseByPath != nil:
@@ -1212,19 +1273,96 @@ func ConflictFilePath(sourcePath, remoteDeviceID string, ts time.Time) string {
 	if ext == "" {
 		ext = ".md"
 	}
-	dev := strings.Trim(deviceSlugUnsafePattern.ReplaceAllString(strings.TrimSpace(remoteDeviceID), "-"), "-")
+	dev := strings.ToLower(strings.Trim(deviceSlugUnsafePattern.ReplaceAllString(strings.TrimSpace(remoteDeviceID), "-"), "-"))
 	if dev == "" {
 		dev = "remote"
 	}
 	if len(dev) > 24 {
 		dev = dev[:24]
 	}
-	stamp := ts.UTC().Format("20060102T150405Z")
+	stamp := ts.UTC().Format("20060102t150405z")
 	filename := fmt.Sprintf("%s.conflict-%s-%s%s", stem, dev, stamp, ext)
 	if dir == "." || dir == "" {
 		return filename
 	}
 	return dir + "/" + filename
+}
+
+func isUnstoredAdapterConflictPath(p string) bool {
+	return strings.HasPrefix(p, "agents-bundle/") && strings.Contains(p, ".conflict-")
+}
+
+func sourcePathFromConflictPath(conflictPath string) string {
+	dir := path.Dir(conflictPath)
+	base := path.Base(conflictPath)
+	idx := strings.Index(base, ".conflict-")
+	if idx <= 0 {
+		return conflictPath
+	}
+	ext := path.Ext(base)
+	sourceBase := base[:idx] + ext
+	if dir == "." || dir == "" {
+		return sourceBase
+	}
+	return dir + "/" + sourceBase
+}
+
+func (s *Service) dismissOpenConflictByPath(ctx context.Context, tenantID, accountID, conflictPath string) error {
+	conflicts, err := s.repo.ListConflicts(ctx, tenantID, accountID, true)
+	if err != nil {
+		return err
+	}
+	target := normalizeSyncPath(conflictPath)
+	for _, cf := range conflicts {
+		if cf.Status == ConflictStatusOpen && normalizeSyncPath(cf.ConflictPath) == target {
+			if _, err := s.repo.ResolveConflict(ctx, cf.ID, tenantID, accountID, ConflictStatusDismissed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) ensureOpenMirroredConflictRecord(
+	ctx context.Context,
+	tenantID, accountID, conflictPath string,
+	conflictContent []byte,
+	remoteByPath map[string]SyncFile,
+	localCommitID, remoteCommitID, remoteDeviceID string,
+) error {
+	conflicts, err := s.repo.ListConflicts(ctx, tenantID, accountID, true)
+	if err != nil {
+		return err
+	}
+	target := normalizeSyncPath(conflictPath)
+	for _, cf := range conflicts {
+		if cf.Status == ConflictStatusOpen && normalizeSyncPath(cf.ConflictPath) == target {
+			return nil
+		}
+	}
+	sourcePath := sourcePathFromConflictPath(target)
+	localText := ""
+	if utf8.Valid(conflictContent) {
+		localText = string(conflictContent)
+	}
+	remoteText := ""
+	if srcFile, ok := remoteByPath[sourcePath]; ok && utf8.Valid(srcFile.Content) {
+		remoteText = string(srcFile.Content)
+	}
+	_, err = s.repo.CreateConflict(ctx, SyncConflictRecord{
+		ID:             idgen.New("cmpcf"),
+		TenantID:       tenantID,
+		AccountID:      accountID,
+		SourcePath:     sourcePath,
+		ConflictPath:   target,
+		LocalCommitID:  localCommitID,
+		RemoteCommitID: remoteCommitID,
+		RemoteDeviceID: remoteDeviceID,
+		LocalContent:   localText,
+		RemoteContent:  remoteText,
+		Status:         ConflictStatusOpen,
+	})
+	return err
 }
 
 func buildRollbackApplySet(currentFiles, targetFiles []SyncFile, now time.Time) []SyncFile {

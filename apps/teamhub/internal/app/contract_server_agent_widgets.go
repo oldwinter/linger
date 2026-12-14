@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
@@ -204,18 +206,33 @@ func (a *App) createAgentPinnedWidget(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "html_fragment exceeds the 24 KiB Agent confirmation payload limit")
 		return
 	}
+	if hasControlOrInvalidUTF8(derefString(req.Rationale), true) || hasControlOrInvalidUTF8(derefString(req.OperationId), false) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Pinned widget request contains invalid characters")
+		return
+	}
 	summary := fromAgentWidgetSummary(req.SummaryJson)
 	if scanWidgetContentForSecrets(title, req.HtmlFragment, summary) {
 		a.writeAgentAPIError(c, http.StatusUnprocessableEntity, teamhubagentapi.AgentApiErrorCodeInvalidInput, "Pinned widget content was blocked by secret scanning")
-		return
-	}
-	if _, ok := a.requirePinnedWidgetsService(c); !ok {
 		return
 	}
 	var sizePreset *string
 	if req.SizePreset != nil {
 		val := string(*req.SizePreset)
 		sizePreset = &val
+	}
+	if err := pinnedwidget.ValidateCreateInput(pinnedwidget.CreateInput{
+		SourceRoomID:    srcRoom,
+		SourceMessageID: srcMsg,
+		Title:           title,
+		HTMLFragment:    req.HtmlFragment,
+		Summary:         summary,
+		SizePreset:      sizePreset,
+		DesktopPinned:   req.DesktopPinned,
+	}); a.writeAgentPinnedWidgetError(c, "validate create agent pinned widget", err) {
+		return
+	}
+	if _, ok := a.requirePinnedWidgetsService(c); !ok {
+		return
 	}
 	paramsBytes, err := json.Marshal(widgetCreateConfirmParams{
 		TenantID:        auth.TenantID,
@@ -269,7 +286,7 @@ func (a *App) updateAgentPinnedWidget(c *gin.Context) {
 		return
 	}
 	widgetID := strings.TrimSpace(req.WidgetId)
-	if widgetID == "" || len(widgetID) > 128 || strings.ContainsAny(widgetID, " \t\r\n") {
+	if !isValidAgentIdentifier(widgetID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "widget_id is required")
 		return
 	}
@@ -277,9 +294,26 @@ func (a *App) updateAgentPinnedWidget(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Provide at least one field to update (title, size_preset, desktop_pinned, or summary_json)")
 		return
 	}
+	if hasControlOrInvalidUTF8(derefString(req.Rationale), true) || hasControlOrInvalidUTF8(derefString(req.OperationId), false) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Pinned widget update contains invalid characters")
+		return
+	}
 	summary := fromAgentWidgetSummary(req.SummaryJson)
 	if scanWidgetContentForSecrets(derefString(req.Title), "", summary) {
 		a.writeAgentAPIError(c, http.StatusUnprocessableEntity, teamhubagentapi.AgentApiErrorCodeInvalidInput, "Pinned widget update was blocked by secret scanning")
+		return
+	}
+	var sizePreset *string
+	if req.SizePreset != nil {
+		val := string(*req.SizePreset)
+		sizePreset = &val
+	}
+	if err := pinnedwidget.ValidateUpdateInput(pinnedwidget.UpdateInput{
+		Title:         req.Title,
+		SizePreset:    sizePreset,
+		DesktopPinned: req.DesktopPinned,
+		Summary:       summary,
+	}); a.writeAgentPinnedWidgetError(c, "validate update agent pinned widget", err) {
 		return
 	}
 	svc, ok := a.requirePinnedWidgetsService(c)
@@ -289,11 +323,6 @@ func (a *App) updateAgentPinnedWidget(c *gin.Context) {
 	existing, err := svc.Get(c.Request.Context(), auth.TenantID, ownerActorID, widgetID)
 	if a.writeAgentPinnedWidgetError(c, "preflight update agent pinned widget", err) {
 		return
-	}
-	var sizePreset *string
-	if req.SizePreset != nil {
-		val := string(*req.SizePreset)
-		sizePreset = &val
 	}
 	paramsBytes, err := json.Marshal(widgetUpdateConfirmParams{
 		TenantID:      auth.TenantID,
@@ -350,8 +379,12 @@ func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
 		return
 	}
 	widgetID := strings.TrimSpace(req.WidgetId)
-	if widgetID == "" || len(widgetID) > 128 || strings.ContainsAny(widgetID, " \t\r\n") {
+	if !isValidAgentIdentifier(widgetID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Explicit widget_id is required to delete a pinned widget")
+		return
+	}
+	if hasControlOrInvalidUTF8(derefString(req.Rationale), true) || hasControlOrInvalidUTF8(derefString(req.OperationId), false) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Pinned widget deletion request contains invalid characters")
 		return
 	}
 	svc, ok := a.requirePinnedWidgetsService(c)
@@ -675,4 +708,34 @@ func projectAgentPinnedWidget(w pinnedwidget.Widget, includeHTML bool) teamhubag
 		out.HtmlFragment = &htmlCopy
 	}
 	return out
+}
+
+func isValidAgentIdentifier(value string) bool {
+	if value == "" || len(value) > 128 || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlOrInvalidUTF8(value string, allowMultiline bool) bool {
+	if !utf8.ValidString(value) {
+		return true
+	}
+	for _, r := range value {
+		if r == '\x00' {
+			return true
+		}
+		if unicode.IsControl(r) {
+			if allowMultiline && (r == '\n' || r == '\r' || r == '\t') {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }

@@ -37,15 +37,15 @@ func NormalizeDeliverables(raw []Deliverable) ([]Deliverable, error) {
 			return nil, ErrInvalid
 		}
 		label := strings.TrimSpace(item.Label)
-		if label == "" || utf8.RuneCountInString(label) > maxDeliverableLabelRunes {
+		if label == "" || containsInvalidText(label) || utf8.RuneCountInString(label) > maxDeliverableLabelRunes {
 			return nil, ErrInvalid
 		}
 		ref := strings.TrimSpace(item.Ref)
-		if utf8.RuneCountInString(ref) > maxDeliverableRefRunes {
+		if containsInvalidText(ref) || utf8.RuneCountInString(ref) > maxDeliverableRefRunes {
 			return nil, ErrInvalid
 		}
 		summary := strings.TrimSpace(item.Summary)
-		if utf8.RuneCountInString(summary) > maxDeliverableSummaryRunes {
+		if containsInvalidText(summary) || utf8.RuneCountInString(summary) > maxDeliverableSummaryRunes {
 			return nil, ErrInvalid
 		}
 		normalized = append(normalized, Deliverable{

@@ -60,10 +60,7 @@
   "readonly_git_diff_non_value_flag_legacy_sites": [],
   "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [],
-  "enterprise_regex_parity_legacy_gaps": [
-    "teamhub:category-leading-upper",
-    "teamhub:policy-nul-byte-guard"
-  ],
+  "enterprise_regex_parity_legacy_gaps": [],
   "automation_run_redaction_legacy_gaps": [
     "pem-multiline-body",
     "pem-truncated-body",

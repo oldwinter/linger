@@ -175,7 +175,7 @@ export function LocalAiTopologyPanel({
 
   const gatewayQuery = useQuery({
     ...localGatewayQueryOptions(client, tenantId, computerId),
-    enabled: queriesEnabled && gatewayView === undefined,
+    enabled: ownerDiagnosticsEnabled && gatewayView === undefined,
   });
   const effectiveGatewayView = gatewayView ?? gatewayQuery.data;
 

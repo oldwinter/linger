@@ -72,7 +72,7 @@ WHERE wi.id=sqlc.arg(id)::text
       EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=sqlc.arg(agent_actor_id)::text) OR
       EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=sqlc.arg(agent_actor_id)::text)
   )
-FOR UPDATE OF wi;
+FOR NO KEY UPDATE OF wi;
 
 -- name: ListWorkItemsForAgent :many
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,

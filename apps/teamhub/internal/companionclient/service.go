@@ -465,6 +465,11 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 		// Online unlock: prefer remote vault header(s). When no explicit vault_id
 		// is supplied, discover the account's existing cloud vault(s) via
 		// GET /v1/sync/vaults so a second device joins the exact shared vault.
+		// If the cloud endpoint is unreachable and this device already holds a
+		// persisted local recovery envelope for the target vault, fall back to
+		// offline local envelope unwrapping instead of failing unlock.
+		canFallbackLocal := hasLocalRecoveryEnvelope(state) && (explicitVaultID == "" || explicitVaultID == state.VaultID)
+		cloudUnreachable := false
 		if bearer != "" {
 			candidates := make([]string, 0, 4)
 			seen := map[string]struct{}{}
@@ -484,55 +489,66 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 			} else {
 				vaults, listErr := s.cloud.ListVaults(ctx, state.EndpointURL, bearer)
 				if listErr != nil {
-					return RecoveryPhraseResult{}, listErr
+					if errors.Is(listErr, ErrCloudUpstream) && canFallbackLocal {
+						cloudUnreachable = true
+					} else {
+						return RecoveryPhraseResult{}, listErr
+					}
+				} else {
+					for _, v := range vaults {
+						addCandidate(v.VaultID)
+					}
+					addCandidate(state.VaultID)
 				}
-				for _, v := range vaults {
-					addCandidate(v.VaultID)
-				}
-				addCandidate(state.VaultID)
 			}
 
 			foundRemoteHeader := false
-			for _, candidateID := range candidates {
-				header, found, hErr := s.cloud.GetVaultHeader(ctx, state.EndpointURL, bearer, candidateID)
-				if hErr != nil {
-					return RecoveryPhraseResult{}, hErr
-				}
-				if !found {
-					continue
-				}
-				foundRemoteHeader = true
-				hSalt, decErr := base64.RawURLEncoding.DecodeString(header.Salt)
-				if decErr != nil {
-					return RecoveryPhraseResult{}, fmt.Errorf("decode vault header salt: %w", decErr)
-				}
-				hWrapped, decErr := base64.RawURLEncoding.DecodeString(header.WrappedMasterKey)
-				if decErr != nil {
-					return RecoveryPhraseResult{}, fmt.Errorf("decode wrapped master key: %w", decErr)
-				}
-				mk, tag, unwrapErr := unwrapVaultMasterKey(input.Mnemonic, candidateID, hSalt, hWrapped, header.VerifyTag)
-				if unwrapErr != nil {
-					if explicitVaultID != "" {
-						return RecoveryPhraseResult{}, unwrapErr
+			if !cloudUnreachable {
+				for _, candidateID := range candidates {
+					header, found, hErr := s.cloud.GetVaultHeader(ctx, state.EndpointURL, bearer, candidateID)
+					if hErr != nil {
+						if errors.Is(hErr, ErrCloudUpstream) && !foundRemoteHeader && canFallbackLocal {
+							cloudUnreachable = true
+							break
+						}
+						return RecoveryPhraseResult{}, hErr
 					}
-					continue
+					if !found {
+						continue
+					}
+					foundRemoteHeader = true
+					hSalt, decErr := base64.RawURLEncoding.DecodeString(header.Salt)
+					if decErr != nil {
+						return RecoveryPhraseResult{}, fmt.Errorf("decode vault header salt: %w", decErr)
+					}
+					hWrapped, decErr := base64.RawURLEncoding.DecodeString(header.WrappedMasterKey)
+					if decErr != nil {
+						return RecoveryPhraseResult{}, fmt.Errorf("decode wrapped master key: %w", decErr)
+					}
+					mk, tag, unwrapErr := unwrapVaultMasterKey(input.Mnemonic, candidateID, hSalt, hWrapped, header.VerifyTag)
+					if unwrapErr != nil {
+						if explicitVaultID != "" {
+							return RecoveryPhraseResult{}, unwrapErr
+						}
+						continue
+					}
+					targetVaultID = candidateID
+					masterKey = mk
+					salt = hSalt
+					wrapped = hWrapped
+					verifyTag = tag
+					break
 				}
-				targetVaultID = candidateID
-				masterKey = mk
-				salt = hSalt
-				wrapped = hWrapped
-				verifyTag = tag
-				break
 			}
 			if len(masterKey) == 0 && foundRemoteHeader {
 				return RecoveryPhraseResult{}, ErrVerifyTagMismatch
 			}
 		}
 
-		// Local envelope unlock (offline, ModeLocalOnly, Air-Gapped, or a vault
-		// generated locally before signing into an empty Companion Cloud account).
-		// NEVER derive wrappingKey as masterKey; always unwrap the persisted
-		// wrappedMaster ciphertext and verify VerifyTag.
+		// Local envelope unlock (offline, ModeLocalOnly, Air-Gapped, unreachable
+		// cloud fallback, or a vault generated locally before signing into an
+		// empty Companion Cloud account). NEVER derive wrappingKey as masterKey;
+		// always unwrap the persisted wrappedMaster ciphertext and verify VerifyTag.
 		if len(masterKey) == 0 {
 			if explicitVaultID != "" && state.VaultID != "" && explicitVaultID != state.VaultID {
 				return RecoveryPhraseResult{}, ErrVaultNotFound
@@ -557,8 +573,9 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 			verifyTag = tag
 
 			// If we unlocked a locally-generated envelope while online and the
-			// cloud had no vault yet, upload the header so other devices can join.
-			if bearer != "" {
+			// cloud was reachable with no vault yet, upload the header so other
+			// devices can join.
+			if bearer != "" && !cloudUnreachable {
 				if putErr := s.cloud.PutVaultHeader(ctx, state.EndpointURL, bearer, targetVaultID, CloudVaultHeader{
 					VaultID:          targetVaultID,
 					Salt:             base64.RawURLEncoding.EncodeToString(salt),
@@ -588,7 +605,7 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 		if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 			return RecoveryPhraseResult{}, err
 		}
-		if state.SyncEnabled && !state.AirGapped && state.Mode != ModeLocalOnly && state.EndpointURL != "" && len(state.AuthTokenSealed) > 0 {
+		if !cloudUnreachable && state.SyncEnabled && !state.AirGapped && state.Mode != ModeLocalOnly && state.EndpointURL != "" && len(state.AuthTokenSealed) > 0 {
 			s.TriggerAutoSync()
 		}
 		return RecoveryPhraseResult{

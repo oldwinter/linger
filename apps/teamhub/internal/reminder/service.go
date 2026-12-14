@@ -192,7 +192,7 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 // Get returns one Routine living in authority.RoomID.
 func (s *Service) Get(ctx context.Context, authority Authority, routineID string) (Reminder, error) {
 	routineID = strings.TrimSpace(routineID)
-	if routineID == "" {
+	if !isValidRoutineID(routineID) {
 		return Reminder{}, ErrInvalid
 	}
 	record, err := store.New(s.pool).GetRoomReminder(ctx, store.GetRoomReminderParams{
@@ -215,7 +215,7 @@ func (s *Service) ListForTenantHuman(ctx context.Context, accountID, tenantID st
 	}
 	if filter.RoomID != nil {
 		roomID := strings.TrimSpace(*filter.RoomID)
-		if roomID == "" {
+		if !isValidRoutineID(roomID) {
 			return Page{}, ErrInvalid
 		}
 		params.RoomID = pgtype.Text{String: roomID, Valid: true}
@@ -347,6 +347,9 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		resultsToMode = ResultsToThread
 	}
 	hasMention := input.MentionActorID != nil && strings.TrimSpace(*input.MentionActorID) != ""
+	if hasMention && !isValidRoutineID(strings.TrimSpace(*input.MentionActorID)) {
+		return normalizedCreateInput{}, ErrInvalid
+	}
 	if err := ValidateOrchestrationCombination(runsInMode, resultsToMode, hasMention); err != nil {
 		return normalizedCreateInput{}, err
 	}
@@ -354,7 +357,7 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 	var trackingID, trackingPurpose pgtype.Text
 	if input.TrackingItemID != "" || input.TrackingPurpose != "" {
 		purpose := strings.TrimSpace(input.TrackingPurpose)
-		if input.TrackingItemID == "" || purpose == "" || utf8.RuneCountInString(purpose) > 500 {
+		if !isValidRoutineID(strings.TrimSpace(input.TrackingItemID)) || purpose == "" || hasInvalidRoutineText(purpose) || utf8.RuneCountInString(purpose) > 500 {
 			return normalizedCreateInput{}, ErrInvalid
 		}
 		trackingID = pgtype.Text{String: input.TrackingItemID, Valid: true}
@@ -864,6 +867,9 @@ func (s *Service) write(ctx context.Context, caller Caller, operation, key strin
 func (s *Service) routineWrite(ctx context.Context, caller Caller, operation, routineID, key string, requestHash []byte,
 	apply func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, current store.RoomReminder) (Result, error),
 ) (Result, error) {
+	if !isValidRoutineID(strings.TrimSpace(routineID)) {
+		return Result{}, ErrInvalid
+	}
 	room := func(queries *store.Queries) (string, error) { return caller.routineRoom(ctx, queries, routineID) }
 	return s.write(ctx, caller, operation, key, requestHash, room, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority) (Result, error) {
 		current, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{

@@ -403,7 +403,7 @@ WHERE wi.id=$1::text
       EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=$3::text) OR
       EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=$3::text)
   )
-FOR UPDATE OF wi
+FOR NO KEY UPDATE OF wi
 `
 
 type GetWorkItemForAgentForUpdateParams struct {

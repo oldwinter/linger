@@ -546,7 +546,7 @@ func TestSyncCASConflictPreservesLosslessConflictCopyAndResolves(t *testing.T) {
 	if snap["wiki/notes/plan.md"] != "# Plan from Device B\n" {
 		t.Fatalf("source path content = %q, want remote content", snap["wiki/notes/plan.md"])
 	}
-	wantConflictPath := "wiki/notes/plan.conflict-device_beta-20261213T102030Z.md"
+	wantConflictPath := "wiki/notes/plan.conflict-device_beta-20261213t102030z.md"
 	if snap[wantConflictPath] != "# Plan from Device A\n" {
 		t.Fatalf("lossless conflict copy %q = %q, want local content; full map=%v", wantConflictPath, snap[wantConflictPath], snap)
 	}

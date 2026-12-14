@@ -358,7 +358,7 @@ func (s *Service) UpdateTicket(ctx context.Context, tenantID, ownerActorID, tick
 		return Ticket{}, err
 	}
 	ticketID = strings.TrimSpace(ticketID)
-	if ticketID == "" {
+	if !isValidLifeAlchemyID(ticketID) {
 		return Ticket{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
 	}
 	if input.FlippedNote == nil && input.StampKind == nil {
@@ -540,7 +540,7 @@ func (s *Service) ApplyUndercurrentAction(ctx context.Context, tenantID, ownerAc
 		return UndercurrentExperiment{}, err
 	}
 	experimentID = strings.TrimSpace(experimentID)
-	if experimentID == "" {
+	if !isValidLifeAlchemyID(experimentID) {
 		return UndercurrentExperiment{}, fmt.Errorf("%w: experiment_id is required", ErrInvalidInput)
 	}
 	targetStatus, err := resolveUndercurrentActionTarget(input.Action)
@@ -1384,8 +1384,20 @@ func parseOptionalDay(raw string, now time.Time) (time.Time, error) {
 	return startOfUTCDay(parsed), nil
 }
 
+func isValidLifeAlchemyID(value string) bool {
+	if value == "" || len(value) > 128 || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func requireOwner(tenantID, ownerActorID string) error {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" {
+	if !isValidLifeAlchemyID(strings.TrimSpace(tenantID)) || !isValidLifeAlchemyID(strings.TrimSpace(ownerActorID)) {
 		return fmt.Errorf("%w: tenant_id and owner_actor_id are required", ErrInvalidInput)
 	}
 	return nil

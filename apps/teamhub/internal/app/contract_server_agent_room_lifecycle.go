@@ -67,7 +67,7 @@ func resolveAgentTargetRoomID(requested *string, auth agentauth.Authorization) (
 	if requested != nil && strings.TrimSpace(*requested) != "" {
 		roomID = strings.TrimSpace(*requested)
 	}
-	if roomID == "" || len(roomID) > 128 || strings.ContainsAny(roomID, " \t\r\n") {
+	if !isValidAgentIdentifier(roomID) {
 		return "", false
 	}
 	return roomID, true

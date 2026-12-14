@@ -39,7 +39,7 @@ func validateCrossAgentContext(auth agentauth.Authorization, targetAgentActorID 
 		return "", fmt.Errorf("%w: cross-Agent Routine operation requires a Room Context", ErrForbidden)
 	}
 	targetAgentActorID = strings.TrimSpace(targetAgentActorID)
-	if targetAgentActorID == "" {
+	if !isValidRoutineID(targetAgentActorID) {
 		return "", ErrInvalid
 	}
 	if auth.ExternalAttribution.ExternalNonOwner {
@@ -470,7 +470,7 @@ func (s *Service) GetForTargetAgent(
 		return Reminder{}, err
 	}
 	routineID = strings.TrimSpace(routineID)
-	if routineID == "" {
+	if !isValidRoutineID(routineID) {
 		return Reminder{}, ErrInvalid
 	}
 	tx, err := s.pool.Begin(ctx)

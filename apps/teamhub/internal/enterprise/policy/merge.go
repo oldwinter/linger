@@ -22,6 +22,9 @@ func ValidateOrgPolicy(org OrgSecurityPolicy) error {
 		return fmt.Errorf("%w: invalid model_source_policy %q", ErrInvalidPolicy, org.ModelSourcePolicy)
 	}
 	for _, raw := range org.AllowedEgressDomains {
+		if containsPolicyNULByte(raw) {
+			return fmt.Errorf("%w: allowed_egress_domains entry must not contain NUL bytes", ErrInvalidPolicy)
+		}
 		entry, err := ParseAllowlistEntry(raw)
 		if err != nil {
 			return fmt.Errorf("allowed_egress_domains: %w", err)
@@ -33,15 +36,15 @@ func ValidateOrgPolicy(org OrgSecurityPolicy) error {
 		}
 	}
 	for _, cat := range org.PrivacyRequiredBlockCategories {
-		if !isValidCategoryName(normalizeCategory(cat)) {
+		if containsPolicyNULByte(cat) || !isValidCategoryName(normalizeCategory(cat)) {
 			return fmt.Errorf("%w: invalid privacy_required_block_categories entry %q", ErrInvalidPolicy, cat)
 		}
 	}
 	for _, entry := range org.PrivacyOrgGlossary {
-		if strings.TrimSpace(entry.Term) == "" {
-			return fmt.Errorf("%w: privacy_org_glossary term must not be empty", ErrInvalidPolicy)
+		if containsPolicyNULByte(entry.Term) || strings.TrimSpace(entry.Term) == "" {
+			return fmt.Errorf("%w: privacy_org_glossary term must not be empty or contain NUL bytes", ErrInvalidPolicy)
 		}
-		if !isValidCategoryName(normalizeCategory(entry.Category)) {
+		if containsPolicyNULByte(entry.Category) || !isValidCategoryName(normalizeCategory(entry.Category)) {
 			return fmt.Errorf("%w: invalid privacy_org_glossary category %q", ErrInvalidPolicy, entry.Category)
 		}
 	}
@@ -49,8 +52,8 @@ func ValidateOrgPolicy(org OrgSecurityPolicy) error {
 		return fmt.Errorf("privacy_org_regex_rules: %w", err)
 	}
 	for _, srv := range org.MCPAllowedServers {
-		if normalizeServerID(srv) == "" {
-			return fmt.Errorf("%w: mcp_allowed_servers entry must not be empty", ErrInvalidPolicy)
+		if containsPolicyNULByte(srv) || normalizeServerID(srv) == "" {
+			return fmt.Errorf("%w: mcp_allowed_servers entry must not be empty or contain NUL bytes", ErrInvalidPolicy)
 		}
 	}
 	return nil

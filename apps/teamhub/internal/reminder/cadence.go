@@ -35,9 +35,25 @@ var weekdayIndex = map[string]time.Weekday{
 	"saturday":  time.Saturday,
 }
 
+func hasInvalidRoutineText(value string) bool {
+	return !utf8.ValidString(value) || strings.ContainsRune(value, '\x00')
+}
+
+func isValidRoutineID(value string) bool {
+	if value == "" || utf8.RuneCountInString(value) > 128 || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeName(value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxNameRunes {
+	if trimmed == "" || hasInvalidRoutineText(trimmed) || utf8.RuneCountInString(trimmed) > maxNameRunes {
 		return "", ErrInvalid
 	}
 	return trimmed, nil
@@ -45,7 +61,7 @@ func normalizeName(value string) (string, error) {
 
 func normalizePrompt(value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxPromptRunes {
+	if trimmed == "" || hasInvalidRoutineText(trimmed) || utf8.RuneCountInString(trimmed) > maxPromptRunes {
 		return "", ErrInvalid
 	}
 	return trimmed, nil

@@ -115,10 +115,11 @@ func (s *Service) ForgetMemory(
 	input ForgetMemoryInput,
 ) (httpapi.ForgetMemoryResponse, error) {
 	fact := strings.TrimSpace(input.Fact)
-	if fact == "" || !utf8.ValidString(fact) || utf8.RuneCountInString(fact) > maxForgetFactRunes {
+	if fact == "" || !utf8.ValidString(fact) || strings.ContainsRune(fact, '\x00') || utf8.RuneCountInString(fact) > maxForgetFactRunes {
 		return httpapi.ForgetMemoryResponse{}, ErrInvalid
 	}
-	if strings.TrimSpace(input.TenantID) == "" || strings.TrimSpace(input.OwnerActorID) == "" {
+	if strings.TrimSpace(input.TenantID) == "" || strings.TrimSpace(input.OwnerActorID) == "" ||
+		strings.ContainsRune(input.TenantID, '\x00') || strings.ContainsRune(input.OwnerActorID, '\x00') {
 		return httpapi.ForgetMemoryResponse{}, ErrInvalid
 	}
 	scope := input.Scope
@@ -129,13 +130,19 @@ func (s *Service) ForgetMemory(
 		return httpapi.ForgetMemoryResponse{}, ErrInvalid
 	}
 	reason := strings.TrimSpace(input.Reason)
-	if !utf8.ValidString(reason) || utf8.RuneCountInString(reason) > maxForgetReasonRunes {
+	if !utf8.ValidString(reason) || strings.ContainsRune(reason, '\x00') || utf8.RuneCountInString(reason) > maxForgetReasonRunes {
 		return httpapi.ForgetMemoryResponse{}, ErrInvalid
 	}
 	targetAgentID := strings.TrimSpace(input.TargetAgentID)
+	if !utf8.ValidString(targetAgentID) || strings.ContainsRune(targetAgentID, '\x00') {
+		return httpapi.ForgetMemoryResponse{}, ErrInvalid
+	}
 	callerActorID := strings.TrimSpace(input.CallerActorID)
 	if callerActorID == "" {
 		callerActorID = input.OwnerActorID
+	}
+	if !utf8.ValidString(callerActorID) || strings.ContainsRune(callerActorID, '\x00') {
+		return httpapi.ForgetMemoryResponse{}, ErrInvalid
 	}
 
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (httpapi.ForgetMemoryResponse, error) {

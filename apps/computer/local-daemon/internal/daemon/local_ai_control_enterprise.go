@@ -1332,11 +1332,9 @@ func (c *LocalAiController) orgPolicyStatusMapLocked(org *privacy.OrgPolicy) map
 	for _, cat := range org.RequiredBlockCategories {
 		reqCats = append(reqCats, string(cat))
 	}
-	activeRegex := 0
-	for _, r := range org.RegexRules {
-		if !r.Disabled && strings.TrimSpace(r.Pattern) != "" {
-			activeRegex++
-		}
+	activeRules := sanitizePolicyRegexRules(org.RegexRules)
+	if activeRules == nil {
+		activeRules = []privacy.OrgRegexRule{}
 	}
 	resp := map[string]any{
 		"org_policy_locked":         true,
@@ -1346,7 +1344,8 @@ func (c *LocalAiController) orgPolicyStatusMapLocked(org *privacy.OrgPolicy) map
 		"effective_mode":            c.policy.Mode,
 		"required_block_categories": reqCats,
 		"org_glossary_count":        len(org.OrgGlossary),
-		"org_regex_rule_count":      activeRegex,
+		"org_regex_rule_count":      len(activeRules),
+		"regex_rules":               activeRules,
 		"disallow_cloud_override":   org.EffectiveDisallowCloudOverride(),
 		"network_mode":              org.NetworkMode,
 		"locked_fields":             org.LockedFields(),

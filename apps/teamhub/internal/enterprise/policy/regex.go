@@ -7,6 +7,7 @@ import (
 	"regexp/syntax"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // emptyMatchProbes are deterministic probe strings tested against compiled
@@ -47,9 +48,27 @@ type RegexMatcher struct {
 	rules []compiledRegexRule
 }
 
+func containsPolicyNULByte(value string) bool {
+	return !utf8.ValidString(value) || strings.ContainsRune(value, '\x00')
+}
+
+func validateRegexRuleTextFields(rule RegexRule) error {
+	if containsPolicyNULByte(rule.ID) ||
+		containsPolicyNULByte(rule.Name) ||
+		containsPolicyNULByte(rule.Pattern) ||
+		containsPolicyNULByte(rule.Category) ||
+		containsPolicyNULByte(rule.Replacement) {
+		return fmt.Errorf("%w: regex rule %q must not contain NUL bytes or invalid UTF-8", ErrInvalidPolicy, strings.ReplaceAll(rule.ID, "\x00", ""))
+	}
+	return nil
+}
+
 // ValidateRegexRule validates a single RE2 redaction rule against length,
 // syntax, NFA complexity, and non-empty-match invariants.
 func ValidateRegexRule(rule RegexRule) (*regexp.Regexp, error) {
+	if err := validateRegexRuleTextFields(rule); err != nil {
+		return nil, err
+	}
 	cat := normalizeCategory(rule.Category)
 	if !isValidCategoryName(cat) {
 		return nil, fmt.Errorf("%w: invalid regex category %q", ErrInvalidPolicy, rule.Category)
@@ -116,7 +135,10 @@ func isValidCategoryName(cat string) bool {
 	if len(cat) == 0 || len(cat) > 64 {
 		return false
 	}
-	for i := 0; i < len(cat); i++ {
+	if cat[0] < 'A' || cat[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(cat); i++ {
 		c := cat[i]
 		isUpper := c >= 'A' && c <= 'Z'
 		isDigit := c >= '0' && c <= '9'
@@ -143,6 +165,9 @@ func CompileRegexRules(rules []RegexRule) (*RegexMatcher, error) {
 	seenIDs := make(map[string]struct{}, len(rules))
 	compiled := make([]compiledRegexRule, 0, len(rules))
 	for i, raw := range rules {
+		if err := validateRegexRuleTextFields(raw); err != nil {
+			return nil, err
+		}
 		id := strings.TrimSpace(raw.ID)
 		if id != "" {
 			if _, dup := seenIDs[id]; dup {

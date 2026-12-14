@@ -608,14 +608,18 @@ func TestEnterpriseOrgPolicyLockHTTPEnforcementAndDaemonReconcile(t *testing.T) 
 
 	daemonMu.Lock()
 	defer daemonMu.Unlock()
-	var sawPolicySync, sawGlossarySync bool
+	var sawOrgPolicySync, sawPolicySync, sawGlossarySync bool
 	for _, call := range daemonActions {
 		action, _ := call["action"].(string)
 		payload, _ := call["payload"].(map[string]any)
 		switch action {
+		case "update_org_policy":
+			if rules, ok := payload["regex_rules"].([]any); ok && len(rules) == 1 {
+				sawOrgPolicySync = true
+			}
 		case "update_policy":
 			if payload["mode"] == "strict" {
-				if rules, ok := payload["regex_rules"].([]any); ok && len(rules) == 1 {
+				if _, hasRegex := payload["regex_rules"]; !hasRegex {
 					sawPolicySync = true
 				}
 			}
@@ -626,9 +630,9 @@ func TestEnterpriseOrgPolicyLockHTTPEnforcementAndDaemonReconcile(t *testing.T) 
 			}
 		}
 	}
-	if !sawPolicySync || !sawGlossarySync {
-		t.Fatalf("expected daemon reconcile to push merged strict policy+regex and merged glossary; sawPolicy=%v sawGlossary=%v actions=%+v",
-			sawPolicySync, sawGlossarySync, daemonActions)
+	if !sawOrgPolicySync || !sawPolicySync || !sawGlossarySync {
+		t.Fatalf("expected daemon reconcile to push org policy regex via update_org_policy, strict policy without overwriting personal regex_rules, and merged glossary; sawOrgPolicy=%v sawPolicy=%v sawGlossary=%v actions=%+v",
+			sawOrgPolicySync, sawPolicySync, sawGlossarySync, daemonActions)
 	}
 
 	// Verify policy.violation_blocked audit events recorded.

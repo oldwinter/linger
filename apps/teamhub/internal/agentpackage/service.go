@@ -101,27 +101,28 @@ type ImportAgentOverride struct {
 
 // ImportOptions controls dry-run preview and confirmed single-Agent or bundle import.
 type ImportOptions struct {
-	DryRun                bool
-	Passphrase            string
-	NameOverride          string
-	ComputerID            string
-	WorkspaceGrantID      string
-	RuntimeType           string
-	Model                 string
-	ReasoningEffort       string
-	VisibilityScope       string
-	ConflictPolicy        string
-	WorkspaceMergePolicy  string
-	ImportMemory          bool
-	ImportSkills          bool
-	ImportSchedules       bool
-	ImportLookAround      bool
-	ImportMCPServers      bool
-	ImportPersonalProfile bool
-	ImportMyRules         bool
-	ImportAccountSettings bool
-	AgentOverrides        []ImportAgentOverride
-	FallbackAgentActorID  string
+	DryRun                   bool
+	Passphrase               string
+	NameOverride             string
+	ComputerID               string
+	WorkspaceGrantID         string
+	RuntimeType              string
+	Model                    string
+	ReasoningEffort          string
+	VisibilityScope          string
+	ConflictPolicy           string
+	WorkspaceMergePolicy     string
+	ImportMemory             bool
+	ImportSkills             bool
+	ImportSchedules          bool
+	ImportLookAround         bool
+	ImportMCPServers         bool
+	ImportPersonalProfile    bool
+	ImportMyRules            bool
+	ImportAccountSettings    bool
+	AgentOverrides           []ImportAgentOverride
+	FallbackAgentActorID     string
+	PruneAbsentGeneralAgents bool
 }
 
 // DefaultImportOptions returns safe import defaults matching v1/v2 expectations.
@@ -453,6 +454,8 @@ func (s *Service) ImportForSponsor(
 	}
 
 	// Build per-Agent resolution plans first (used for both dry-run and confirmed import).
+	initialExistingAgents := append([]existingSponsorAgent(nil), existingAgents...)
+	retainedActorIDs := make(map[string]bool, len(packages))
 	notifiedManagementIDs := make([]string, 0, len(packages))
 	usedNames := make(map[string]bool, len(existingAgents))
 	for _, ea := range existingAgents {
@@ -544,6 +547,7 @@ func (s *Service) ImportForSponsor(
 				AvatarKey:    existingMatch.avatarKey,
 				DirectRoomID: directRoomID,
 			}
+			retainedActorIDs[existingMatch.actorID] = true
 			outcome.Agents = append(outcome.Agents, agentOut)
 			if idx == 0 {
 				outcome.Parsed = agentOut.Parsed
@@ -568,6 +572,7 @@ func (s *Service) ImportForSponsor(
 		}
 		agentOut.Parsed = updatedPkg
 		agentOut.ImportedAgent = impSummary
+		retainedActorIDs[impSummary.ActorID] = true
 		if mgmtID != "" {
 			notifiedManagementIDs = append(notifiedManagementIDs, mgmtID)
 		}
@@ -613,6 +618,47 @@ func (s *Service) ImportForSponsor(
 		}
 	}
 
+	// Confirmed full-snapshot sync / Time Machine rollback pruning: remove or
+	// archive Sponsor-owned General Agents that are absent from the synced
+	// bundle so cross-device deletions converge instead of resurrecting.
+	// Protected Another Me agents are never pruned.
+	if !opts.DryRun && opts.PruneAbsentGeneralAgents && bundle != nil && s.agents != nil {
+		for _, ea := range initialExistingAgents {
+			if ea.agentType == "anotherme" || retainedActorIDs[ea.actorID] {
+				continue
+			}
+			if _, delErr := s.agents.ExecuteTenantAgentDeletion(ctx, accountID, tenantID, ea.actorID); delErr != nil {
+				if errors.Is(delErr, pgx.ErrNoRows) {
+					continue
+				}
+				if errors.Is(delErr, collaboration.ErrPendingCardDecision) || errors.Is(delErr, agentregistry.ErrAgentDeletionUnavailable) {
+					rev := ea.configurationRevision
+					if rev < 1 {
+						rev = 1
+					}
+					activePolicy := httpapi.AgentArchiveActiveRunPolicyCancelAndArchive
+					pendingPolicy := httpapi.AgentArchivePendingDecisionPolicyKeepOpen
+					archiveKey := fmt.Sprintf("companion-sync-prune:%s:%d", ea.actorID, rev)
+					if _, archErr := s.agents.ArchiveTenantAgent(ctx, accountID, tenantID, ea.actorID, archiveKey, httpapi.AgentArchiveRequest{
+						ExpectedConfigurationRevision: rev,
+						ActiveRunPolicy:               &activePolicy,
+						PendingDecisionPolicy:         &pendingPolicy,
+					}); archErr != nil && !errors.Is(archErr, pgx.ErrNoRows) {
+						return ImportOutcome{}, archErr
+					}
+					if ea.agentManagementID != "" {
+						notifiedManagementIDs = append(notifiedManagementIDs, ea.agentManagementID)
+					}
+					continue
+				}
+				return ImportOutcome{}, delErr
+			}
+			if ea.agentManagementID != "" {
+				notifiedManagementIDs = append(notifiedManagementIDs, ea.agentManagementID)
+			}
+		}
+	}
+
 	// Confirmed workspace module import (L1 Personal Profile, User Memory, My Rules, Account Settings, Shared MCPs).
 	if !opts.DryRun && bundle != nil {
 		wsResult, wsChecklist := s.importWorkspaceModules(ctx, queries, accountID, tenantID, caller.ID, bundle, opts, computers)
@@ -648,14 +694,15 @@ func (s *Service) SponsorAccountForActor(ctx context.Context, tenantID, sponsorA
 }
 
 type existingSponsorAgent struct {
-	actorID           string
-	agentManagementID string
-	displayName       string
-	description       string
-	agentType         string
-	avatarKey         string
-	computerID        string
-	workspaceGrantID  string
+	actorID               string
+	agentManagementID     string
+	displayName           string
+	description           string
+	agentType             string
+	avatarKey             string
+	computerID            string
+	workspaceGrantID      string
+	configurationRevision int64
 }
 
 func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponsorActorID string) ([]string, error) {
@@ -685,7 +732,7 @@ func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponso
 
 func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, sponsorActorID string) ([]existingSponsorAgent, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.actor_id, COALESCE(r.agent_management_id, ''), a.display_name, r.description, r.agent_type, COALESCE(r.avatar_key, ''), COALESCE(r.computer_id, ''), COALESCE(r.workspace_grant_id, '')
+		SELECT r.actor_id, COALESCE(r.agent_management_id, ''), a.display_name, r.description, r.agent_type, COALESCE(r.avatar_key, ''), COALESCE(r.computer_id, ''), COALESCE(r.workspace_grant_id, ''), r.configuration_revision
 		FROM agent_registrations r
 		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
 		WHERE r.tenant_id = $1
@@ -700,7 +747,7 @@ func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, spons
 	out := make([]existingSponsorAgent, 0)
 	for rows.Next() {
 		var item existingSponsorAgent
-		if err := rows.Scan(&item.actorID, &item.agentManagementID, &item.displayName, &item.description, &item.agentType, &item.avatarKey, &item.computerID, &item.workspaceGrantID); err != nil {
+		if err := rows.Scan(&item.actorID, &item.agentManagementID, &item.displayName, &item.description, &item.agentType, &item.avatarKey, &item.computerID, &item.workspaceGrantID, &item.configurationRevision); err != nil {
 			return nil, err
 		}
 		out = append(out, item)

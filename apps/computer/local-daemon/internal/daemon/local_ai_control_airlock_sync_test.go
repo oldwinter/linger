@@ -515,3 +515,92 @@ func TestLocalAiControlAuditEventEndToEndProxyHotLLM(t *testing.T) {
 		t.Fatalf("unexpected end-to-end proxy telemetry: route_from=%q route_to=%q engine_used=%q", ev.RouteFrom, ev.RouteTo, ev.EngineUsed)
 	}
 }
+
+func TestOrgPolicyStatusExposesOrgRegexRulesAndClearsWithoutWipingPersonalRules(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-org-personal-sep")
+	defer ctrl.CloseEnterpriseAudit()
+
+	// Configure a personal regex rule on the Daemon.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+		"regex_rules": []map[string]any{
+			{"id": "personal-1", "name": "Personal", "pattern": `\bMYPROJ-\d{6}\b`, "category": "CUSTOM_PROJECT"},
+		},
+	})); err != nil {
+		t.Fatalf("add personal regex rule: %v", err)
+	}
+
+	// Push an org policy with an org regex rule via update_org_policy.
+	if _, err := ctrl.Execute("update_org_policy", mustJSON(map[string]any{
+		"version":  "v1",
+		"locked":   true,
+		"min_mode": "standard",
+		"regex_rules": []map[string]any{
+			{"id": "org-1", "name": "Org", "pattern": `\bACME-\d{4}\b`, "category": "CORP_ID"},
+		},
+	})); err != nil {
+		t.Fatalf("update_org_policy v1: %v", err)
+	}
+
+	// airlock_status must report org_policy.regex_rules separately from merged airlock.regex_rules (#1300).
+	status, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status: %v", err)
+	}
+	orgMap, ok := status["org_policy"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected org_policy map in airlock_status, got %+v", status)
+	}
+	rawOrgRules, _ := json.Marshal(orgMap["regex_rules"])
+	var orgRules []privacy.OrgRegexRule
+	if err := json.Unmarshal(rawOrgRules, &orgRules); err != nil || len(orgRules) != 1 || orgRules[0].ID != "org-1" {
+		t.Fatalf("expected org_policy.regex_rules=[org-1], got %s (err=%v)", string(rawOrgRules), err)
+	}
+
+	// Clearing org regex rules via update_org_policy(regex_rules=[]) must succeed without POLICY_LOCKED
+	// and preserve the user's personal MYPROJ rule!
+	if _, err := ctrl.Execute("update_org_policy", mustJSON(map[string]any{
+		"version":     "v2",
+		"locked":      true,
+		"min_mode":    "standard",
+		"regex_rules": []map[string]any{},
+	})); err != nil {
+		t.Fatalf("update_org_policy clear org regex rules failed: %v", err)
+	}
+	det := ctrl.AirlockConfig().Detector
+	findings := det.Detect(context.Background(), "Personal MYPROJ-123456 and old ACME-9999").Findings
+	if len(findings) != 1 || findings[0].Category != "CUSTOM_PROJECT" {
+		t.Fatalf("expected personal MYPROJ rule preserved and org ACME rule removed, got %+v", findings)
+	}
+}
+
+func TestGameModeEnabledPersistsAcrossDaemonRestart(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	ctrl1 := NewLocalAiController("comp-gm-persist")
+	defer ctrl1.CloseEnterpriseAudit()
+	ctrl1.SetStateDir(stateDir)
+
+	if _, err := ctrl1.Execute("set_game_mode", mustJSON(map[string]any{"enabled": false})); err != nil {
+		t.Fatalf("set_game_mode(false): %v", err)
+	}
+
+	// Simulate Daemon restart with same stateDir.
+	ctrl2 := NewLocalAiController("comp-gm-persist")
+	defer ctrl2.CloseEnterpriseAudit()
+	ctrl2.SetStateDir(stateDir)
+
+	status, err := ctrl2.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status after restart: %v", err)
+	}
+	gm, ok := status["game_mode"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing game_mode in mesh_status: %+v", status)
+	}
+	if enabled, _ := gm["enabled"].(bool); enabled {
+		t.Fatalf("expected persisted game_mode.enabled=false after restart, got %+v", gm)
+	}
+}

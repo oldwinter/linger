@@ -25,6 +25,7 @@ export const computeMeshMessages = defineMessages("computeMesh", {
   gameModeActionNone: "No active yield",
   gameModeActionPausedBackground: "Background jobs paused",
   gameModeActionRerouted: "Rerouted to peer",
+  gameModeActionResumedAfterCooldown: "Resumed after cooldown",
   gameModeActionUnloaded: "Local models unloaded",
   gameModeTrigger: "Detected foreground app: {process}",
   gameModeCooldown: "Cooldown remaining: {seconds}s",

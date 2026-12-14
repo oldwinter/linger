@@ -114,10 +114,11 @@ const (
 )
 
 type storedAirlockConfig struct {
-	Schema     string                 `json:"schema"`
-	Policy     LocalAiPolicyState     `json:"policy"`
-	Glossary   []LocalAiGlossaryEntry `json:"glossary"`
-	RegexRules []privacy.OrgRegexRule `json:"regex_rules,omitempty"`
+	Schema          string                 `json:"schema"`
+	Policy          LocalAiPolicyState     `json:"policy"`
+	Glossary        []LocalAiGlossaryEntry `json:"glossary"`
+	RegexRules      []privacy.OrgRegexRule `json:"regex_rules,omitempty"`
+	GameModeEnabled *bool                  `json:"game_mode_enabled,omitempty"`
 }
 
 type approvedDecisionOverride struct {
@@ -393,6 +394,9 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 			c.regexRules = sanitizePolicyRegexRules(stored.RegexRules)
 			_ = c.syncDetectorRegexRulesLocked()
 		}
+	}
+	if stored.GameModeEnabled != nil {
+		c.gameMode.SetEnabled(*stored.GameModeEnabled)
 	}
 	c.mu.Unlock()
 }
@@ -1415,9 +1419,13 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 
 func (c *LocalAiController) setGameMode(enabled bool) map[string]any {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.gameMode.SetEnabled(enabled)
-	return c.gameModeStatusLocked()
+	resp := c.gameModeStatusLocked()
+	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
+	c.mu.Unlock()
+
+	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
+	return resp
 }
 
 func (c *LocalAiController) gameModeStatusLocked() map[string]any {

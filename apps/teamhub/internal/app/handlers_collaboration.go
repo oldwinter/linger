@@ -71,7 +71,12 @@ func (a *App) listRooms(c *gin.Context) {
 }
 
 func (a *App) getRoom(c *gin.Context) {
-	room, err := a.collaboration.GetRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"))
+	roomID := c.Param("roomId")
+	if !isValidAgentIdentifier(roomID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "room_id is invalid")
+		return
+	}
+	room, err := a.collaboration.GetRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID)
 	if a.notFoundOrError(c, "get room", err) {
 		return
 	}
@@ -80,15 +85,26 @@ func (a *App) getRoom(c *gin.Context) {
 
 // validRoomText reports whether a Room name and description fit the bounds
 // roomcreation enforces: characters, not UTF-8 bytes, counted after trimming so
-// surrounding spaces do not spend a name's 120.
+// surrounding spaces do not spend a name's 120, and free of NUL bytes or
+// invalid UTF-8 sequences.
 func validRoomText(name, description *string) bool {
-	if name != nil &&
-		(strings.TrimSpace(*name) == "" ||
-			utf8.RuneCountInString(strings.TrimSpace(*name)) > roomcreation.MaxNameRunes) {
-		return false
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" ||
+			!utf8.ValidString(trimmed) ||
+			strings.ContainsRune(trimmed, '\x00') ||
+			utf8.RuneCountInString(trimmed) > roomcreation.MaxNameRunes {
+			return false
+		}
 	}
-	return description == nil ||
-		utf8.RuneCountInString(*description) <= roomcreation.MaxDescriptionRunes
+	if description != nil {
+		if !utf8.ValidString(*description) ||
+			strings.ContainsRune(*description, '\x00') ||
+			utf8.RuneCountInString(*description) > roomcreation.MaxDescriptionRunes {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) createRoom(c *gin.Context) {

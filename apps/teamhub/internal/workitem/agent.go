@@ -15,6 +15,7 @@ import (
 // ListForAgent returns a page of Work Items visible to the authenticated Agent.
 func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, filter ListFilter) (Page, error) {
 	if filter.Limit < 1 || filter.Limit > 200 || len(filter.Cursor) > 512 ||
+		containsInvalidText(filter.ParentWorkItemID) || containsInvalidText(filter.WorkRoomID) ||
 		!validOptional(filter.Kind, "issue", "task") ||
 		!validOptional(filter.State, "open", "in_progress", "waiting", "resolved") {
 		return Page{}, ErrInvalid
@@ -42,7 +43,7 @@ func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, fi
 	if hasMore {
 		records = records[:filter.Limit]
 	}
-	items, err := loadItemsForViewer(ctx, queries, records, actor.ID)
+	items, err := loadItemsForAgentViewer(ctx, queries, records, actor.ID)
 	if err != nil {
 		return Page{}, err
 	}
@@ -54,6 +55,9 @@ func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, fi
 }
 
 func (s *Service) GetForAgent(ctx context.Context, agentManagementID, workItemID string) (Item, error) {
+	if containsInvalidText(workItemID) {
+		return Item{}, ErrInvalid
+	}
 	queries := store.New(s.pool)
 	actor, err := agentActor(ctx, queries, agentManagementID)
 	if err != nil {
@@ -68,7 +72,7 @@ func (s *Service) GetForAgent(ctx context.Context, agentManagementID, workItemID
 	if err != nil {
 		return Item{}, err
 	}
-	return loadItemForViewer(ctx, queries, record, actor.ID)
+	return loadItemForAgentViewer(ctx, queries, record, actor.ID)
 }
 
 func (s *Service) CreateForAgent(ctx context.Context, agentManagementID, key string, input CreateInput) (Result[Item], error) {
@@ -135,6 +139,11 @@ func CreateForAgentInTx(ctx context.Context, tx pgx.Tx, agentManagementID string
 
 func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Actor, normalized CreateInput, mandate *Mandate) (Result[Item], error) {
 	tenantID := actor.TenantID
+	if normalized.ParentWorkItemID != "" {
+		if err := queries.LockWorkItemHierarchy(ctx, tenantID); err != nil {
+			return Result[Item]{}, err
+		}
+	}
 	if normalized.OriginRoomID != "" {
 		if err := roomcreation.LockMembership(ctx, queries, normalized.OriginRoomID); err != nil {
 			return Result[Item]{}, err
@@ -149,7 +158,7 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 	if _, err := resolveAgentCreateAssignees(ctx, queries, tenantID, normalized); err != nil {
 		return Result[Item]{}, err
 	}
-	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
+	record, err := insertWorkItemInTx(ctx, queries, actor, normalized)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -174,7 +183,7 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 			return Result[Item]{}, err
 		}
 	}
-	item, err := loadItemForViewer(ctx, queries, record, actor.ID)
+	item, err := loadItemForAgentViewer(ctx, queries, record, actor.ID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -225,11 +234,14 @@ func (s *Service) UpdateForAgent(
 	agentManagementID, workItemID, key string,
 	input UpdateInput,
 ) (Result[Item], error) {
+	if containsInvalidText(workItemID) {
+		return Result[Item]{}, ErrInvalid
+	}
 	normalized, err := normalizeUpdate(input)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	command, err := s.beginAgentCommentCommand(ctx, agentManagementID, workItemID)
+	command, err := s.beginAgentCommentCommandWithOptions(ctx, agentManagementID, workItemID, normalized.touchesHierarchy())
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -259,14 +271,14 @@ func (s *Service) UpdateForAgent(
 	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor.ID, normalized, false)
+	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor, normalized, false)
 	if err != nil {
 		return Result[Item]{}, err
 	}
 	if err := createActivity(ctx, command.queries, record.ID, record.TenantID, "metadata_updated", command.actor.ID, "", "", ""); err != nil {
 		return Result[Item]{}, err
 	}
-	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -278,6 +290,9 @@ func (s *Service) UpdateForAgent(
 
 // TransitionForAgent transitions an assigned Work Item's lifecycle state on behalf of an Agent.
 func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, workItemID, key string, input TransitionInput) (Result[Item], error) {
+	if containsInvalidText(workItemID) {
+		return Result[Item]{}, ErrInvalid
+	}
 	normalized, err := normalizeTransition(input)
 	if err != nil {
 		return Result[Item]{}, err
@@ -320,7 +335,7 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor)
 	if err != nil {
 		return Result[Item]{}, err
 	}

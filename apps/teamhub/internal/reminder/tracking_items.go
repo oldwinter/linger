@@ -102,14 +102,22 @@ type TrackingService struct{ pool *pgxpool.Pool }
 // NewTrackingService returns a TrackingService backed by pool.
 func NewTrackingService(pool *pgxpool.Pool) *TrackingService { return &TrackingService{pool: pool} }
 
+func hasInvalidTrackingText(value string) bool {
+	return !utf8.ValidString(value) || strings.ContainsRune(value, '\x00')
+}
+
 func validateTrackingFields(fields TrackingFields) error {
 	if fields.Kind != "todo" && fields.Kind != "question" && fields.Kind != "meeting" {
+		return ErrTrackingInvalid
+	}
+	if hasInvalidTrackingText(fields.Content) || hasInvalidTrackingText(fields.SourceRef) ||
+		hasInvalidTrackingText(fields.SourceDate) || hasInvalidTrackingText(fields.SourceTimezone) {
 		return ErrTrackingInvalid
 	}
 	if strings.TrimSpace(fields.Content) == "" || utf8.RuneCountInString(fields.Content) > 200 || strings.TrimSpace(fields.SourceRef) == "" || len(fields.SourceRef) > 2048 {
 		return ErrTrackingInvalid
 	}
-	if fields.DueText != nil && (strings.TrimSpace(*fields.DueText) == "" || utf8.RuneCountInString(*fields.DueText) > 500) {
+	if fields.DueText != nil && (hasInvalidTrackingText(*fields.DueText) || strings.TrimSpace(*fields.DueText) == "" || utf8.RuneCountInString(*fields.DueText) > 500) {
 		return ErrTrackingInvalid
 	}
 	if _, err := time.Parse("2006-01-02", fields.SourceDate); err != nil {
@@ -150,7 +158,7 @@ func scanTrackingItem(row pgx.Row) (TrackingItem, error) {
 // List is keyset-paged with no per-owner total limit. includeClosed is for
 // nightly reconciliation: completed facts must be seen before pruning them.
 func (s *TrackingService) List(ctx context.Context, owner TrackingOwner, cursor string, limit int, includeClosed bool) (TrackingPage, error) {
-	if owner.TenantID == "" || owner.ActorID == "" || limit < 1 || limit > 200 {
+	if owner.TenantID == "" || owner.ActorID == "" || hasInvalidTrackingText(cursor) || limit < 1 || limit > 200 {
 		return TrackingPage{}, ErrTrackingInvalid
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+trackingColumns+` FROM memory_index.tracking_items i
@@ -190,7 +198,7 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 		if err := validateTrackingFields(item.TrackingFields); err != nil {
 			return TrackingResult{}, err
 		}
-		if strings.TrimSpace(item.IdempotencyKey) == "" || len(item.IdempotencyKey) > 200 {
+		if hasInvalidTrackingText(item.IdempotencyKey) || strings.TrimSpace(item.IdempotencyKey) == "" || len(item.IdempotencyKey) > 200 {
 			return TrackingResult{}, ErrTrackingInvalid
 		}
 		id := trackingStableID(owner, item.IdempotencyKey)
@@ -203,13 +211,13 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 		if err := validateTrackingFields(item.TrackingFields); err != nil {
 			return TrackingResult{}, err
 		}
-		if item.ID == "" || item.ExpectedRevision < 1 || seen[item.ID] || (item.Status != "open" && item.Status != "done") {
+		if item.ID == "" || hasInvalidTrackingText(item.ID) || item.ExpectedRevision < 1 || seen[item.ID] || (item.Status != "open" && item.Status != "done") {
 			return TrackingResult{}, ErrTrackingInvalid
 		}
 		seen[item.ID] = true
 	}
 	for _, item := range changes.Delete {
-		if item.ID == "" || item.ExpectedRevision < 1 || seen[item.ID] {
+		if item.ID == "" || hasInvalidTrackingText(item.ID) || item.ExpectedRevision < 1 || seen[item.ID] {
 			return TrackingResult{}, ErrTrackingInvalid
 		}
 		seen[item.ID] = true
@@ -317,7 +325,7 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 
 // Done marks one tracking item done at its expected revision.
 func (s *TrackingService) Done(ctx context.Context, owner TrackingOwner, version TrackingVersion) (TrackingItem, error) {
-	if version.ID == "" || version.ExpectedRevision < 1 {
+	if version.ID == "" || hasInvalidTrackingText(version.ID) || version.ExpectedRevision < 1 {
 		return TrackingItem{}, ErrTrackingInvalid
 	}
 	// One statement keeps the revision check and state transition atomic.

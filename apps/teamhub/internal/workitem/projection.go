@@ -9,11 +9,19 @@ import (
 )
 
 func loadItems(ctx context.Context, queries *store.Queries, records []store.WorkItem) ([]Item, error) {
-	return loadItemsForViewer(ctx, queries, records, "")
+	return loadItemsForViewerWithScope(ctx, queries, records, "", "")
 }
 
 func loadItemForViewer(ctx context.Context, queries *store.Queries, record store.WorkItem, viewerActorID string) (Item, error) {
-	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, viewerActorID)
+	items, err := loadItemsForViewerWithScope(ctx, queries, []store.WorkItem{record}, viewerActorID, "")
+	if err != nil {
+		return Item{}, err
+	}
+	return items[0], nil
+}
+
+func loadItemForAgentViewer(ctx context.Context, queries *store.Queries, record store.WorkItem, agentActorID string) (Item, error) {
+	items, err := loadItemsForViewerWithScope(ctx, queries, []store.WorkItem{record}, agentActorID, agentActorID)
 	if err != nil {
 		return Item{}, err
 	}
@@ -21,6 +29,14 @@ func loadItemForViewer(ctx context.Context, queries *store.Queries, record store
 }
 
 func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID string) ([]Item, error) {
+	return loadItemsForViewerWithScope(ctx, queries, records, viewerActorID, "")
+}
+
+func loadItemsForAgentViewer(ctx context.Context, queries *store.Queries, records []store.WorkItem, agentActorID string) ([]Item, error) {
+	return loadItemsForViewerWithScope(ctx, queries, records, agentActorID, agentActorID)
+}
+
+func loadItemsForViewerWithScope(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID, agentViewerActorID string) ([]Item, error) {
 	if len(records) == 0 {
 		return []Item{}, nil
 	}
@@ -87,7 +103,7 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 	if err != nil {
 		return nil, err
 	}
-	parentRefs, childRefs, err := loadHierarchySummaries(ctx, queries, records[0].TenantID, records, workItemIDs)
+	parentRefs, childRefs, err := loadHierarchySummaries(ctx, queries, records[0].TenantID, records, workItemIDs, agentViewerActorID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,9 +206,11 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 		}
 		if record.ParentWorkItemID.Valid && record.ParentWorkItemID.String != "" {
 			parentID := record.ParentWorkItemID.String
-			item.ParentWorkItemID = &parentID
 			if ref, ok := parentRefs[parentID]; ok {
+				item.ParentWorkItemID = &parentID
 				item.ParentWorkItem = ref
+			} else if agentViewerActorID == "" {
+				item.ParentWorkItemID = &parentID
 			}
 		}
 		if record.WaitingWatchdogNotifiedAt.Valid {

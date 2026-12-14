@@ -124,7 +124,7 @@ func (a *App) updateAgentAlchemyTicket(c *gin.Context) {
 		return
 	}
 	ticketID := strings.TrimSpace(req.TicketId)
-	if ticketID == "" || len(ticketID) > 128 || strings.ContainsAny(ticketID, " \t\r\n") {
+	if !isValidAgentIdentifier(ticketID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "ticket_id is required")
 		return
 	}
@@ -167,7 +167,7 @@ func (a *App) actAgentAlchemyFlashback(c *gin.Context) {
 		return
 	}
 	sourceRef := strings.TrimSpace(req.SourceRef)
-	if sourceRef == "" || len(sourceRef) > 160 {
+	if sourceRef == "" || len(sourceRef) > 160 || hasControlOrInvalidUTF8(sourceRef, false) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "source_ref is required")
 		return
 	}
@@ -213,7 +213,7 @@ func (a *App) actAgentAlchemyUndercurrent(c *gin.Context) {
 		return
 	}
 	expID := strings.TrimSpace(req.ExperimentId)
-	if expID == "" || len(expID) > 128 || strings.ContainsAny(expID, " \t\r\n") {
+	if !isValidAgentIdentifier(expID) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "experiment_id is required")
 		return
 	}
