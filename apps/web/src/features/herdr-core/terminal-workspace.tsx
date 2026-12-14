@@ -157,7 +157,6 @@ export function TerminalWorkspace({
   const [draggingSplit, setDraggingSplit] = useState(false);
   const draggingSplitRef = useRef(false);
   const latestLayoutRef = useRef(layout);
-  latestLayoutRef.current = layout;
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
@@ -216,6 +215,7 @@ export function TerminalWorkspace({
     if (warmPane) warmInactivePanes.push(warmPane);
   }
   useLayoutEffect(() => {
+    latestLayoutRef.current = layout;
     if (!draggingSplitRef.current) {
       writePreference(key, JSON.stringify(layout));
     }
