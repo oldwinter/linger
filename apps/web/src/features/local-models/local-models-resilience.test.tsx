@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { Suspense } from "react";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -289,5 +295,145 @@ describe("local-models chaos resilience (#593)", () => {
     expect(
       await screen.findByRole("heading", { name: "Models" }),
     ).toBeVisible();
+  });
+
+  it("renders ModelsPage when model.availability is null/missing and deduplicates rapid double-click Download (#1305)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computer = runtime.seed.localComputers[0]!;
+    const downloadableModel = localModel({
+      engine: "omlx",
+      fit: "unified",
+      id: "qwen3-8b-downloadable",
+      memory_bytes: gb(6),
+      name: "Qwen3 8B Downloadable",
+      pool: "unified",
+      recommended: true,
+      state: "absent",
+    });
+    const nullAvailabilityModel = {
+      ...localModel({
+        engine: "omlx",
+        fit: "unified",
+        id: "qwen3-null-avail",
+        memory_bytes: gb(4),
+        name: "Qwen3 Null Avail",
+        pool: "unified",
+        state: "absent",
+      }),
+      availability: null as never,
+    };
+
+    const view: LocalModelsView = {
+      available: true,
+      computer: {
+        computer_id: computer.computer_id,
+        display_name: computer.display_name,
+        host: {
+          arch: "arm64",
+          disk_free_bytes: gb(120),
+          engine_label: "oMLX",
+          gpus: [],
+          os_label: "macOS",
+          platform: "darwin",
+          ram_total_bytes: gb(24),
+        },
+        status: "online",
+      },
+      models: [modelView(downloadableModel), modelView(nullAvailabilityModel)],
+      observed_at: "2026-12-08T00:00:00Z",
+      pools: [memoryPool("unified", 18)],
+      viewer_is_owner: true,
+    };
+
+    let actionCalls = 0;
+    let resolveAction!: (response: Response) => void;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source",
+        ({ params }) =>
+          Response.json({
+            computer_id: params.computerId,
+            online: true,
+            viewer_is_owner: true,
+          }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+        () => view,
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+        ({ params }) =>
+          Response.json(
+            { action: "refresh", computer_id: params.computerId },
+            { status: 202 },
+          ),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions",
+        () => {
+          actionCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolveAction = resolve;
+          });
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, "tenant-northstar"),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      {
+        initialEntries: [
+          `/t/tenant-northstar/settings/models?computer=${encodeURIComponent(computer.computer_id)}`,
+        ],
+      },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Qwen3 8B Downloadable")).toBeVisible();
+    const downloadButton = screen.getByRole("button", { name: /^Download/ });
+    // Two synchronous clicks before React Query flips pending state must send only 1 POST.
+    fireEvent.click(downloadButton);
+    fireEvent.click(downloadButton);
+    await waitFor(() => expect(actionCalls).toBe(1));
+    expect(actionCalls).toBe(1);
+
+    resolveAction(
+      Response.json(
+        {
+          action: "download",
+          computer_id: computer.computer_id,
+          model_id: downloadableModel.id,
+        },
+        { status: 202 },
+      ),
+    );
   });
 });

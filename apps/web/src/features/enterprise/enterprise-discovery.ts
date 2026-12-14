@@ -241,7 +241,7 @@ export function canMutateEnterpriseConsole(
 ): boolean {
   if (!status?.enterprise_mode) return false;
   if (isEnterpriseAuditorOnly(status.caller_role)) return false;
-  return status.license.allow_admin_write;
+  return Boolean(status.license?.allow_admin_write);
 }
 
 export function canEditEnterpriseOrganization(
@@ -249,7 +249,7 @@ export function canEditEnterpriseOrganization(
 ): boolean {
   if (!status?.enterprise_mode) return false;
   if (!isEnterpriseOwner(status)) return false;
-  return status.license.allow_admin_write;
+  return Boolean(status.license?.allow_admin_write);
 }
 
 export function canInstallEnterpriseLicense(
@@ -257,7 +257,7 @@ export function canInstallEnterpriseLicense(
 ): boolean {
   if (!status?.enterprise_mode) return false;
   if (!isEnterpriseOwner(status)) return false;
-  return status.license.allow_license_install;
+  return Boolean(status.license?.allow_license_install);
 }
 
 export function publicEnterpriseSSOProvidersQueryOptions(

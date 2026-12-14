@@ -75,7 +75,7 @@ import {
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
 import {
   WikiRefreshButton,
-  wikiRefreshOutcomeMessage,
+  resolveWikiRefreshOutcomeMessage,
 } from "./wiki-refresh-button";
 import {
   usePersonalWikiRefresh,
@@ -693,9 +693,7 @@ function WikiOverview({
       : pageRefresh.data && refreshingPageTitle
         ? t(m.refreshPageOutcome, {
             outcome: t(
-              pageRefresh.data.outcome === "no_sources"
-                ? m.targetedRefreshNoSources
-                : wikiRefreshOutcomeMessage[pageRefresh.data.outcome],
+              resolveWikiRefreshOutcomeMessage(pageRefresh.data.outcome, true),
             ),
             title: refreshingPageTitle,
           })

@@ -30,7 +30,7 @@ import {
   type WikiRefreshFailureReason,
   type WikiRefreshStatus,
 } from "./wiki-refresh";
-import { wikiRefreshOutcomeMessage } from "./wiki-refresh-button";
+import { resolveWikiRefreshOutcomeMessage } from "./wiki-refresh-button";
 import {
   dismissWikiRefreshFailure,
   readDismissedWikiRefreshFailure,
@@ -314,9 +314,10 @@ export function WikiRefreshDiagnosticsBar({
       ? null
       : request.data
         ? t(
-            activeDocId && request.data.outcome === "no_sources"
-              ? m.targetedRefreshNoSources
-              : wikiRefreshOutcomeMessage[request.data.outcome],
+            resolveWikiRefreshOutcomeMessage(
+              request.data.outcome,
+              Boolean(activeDocId),
+            ),
           )
         : null;
 

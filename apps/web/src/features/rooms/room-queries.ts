@@ -541,15 +541,20 @@ function requireMessagePinListScope(
   tenantId: string,
   roomId: string,
 ) {
-  const items = Array.isArray(list?.items) ? list.items : [];
+  const rawItems = Array.isArray(list?.items) ? list.items : [];
+  const items = rawItems.filter((pin): pin is NonNullable<typeof pin> =>
+    Boolean(pin?.message),
+  );
   return requireScope(
     items.every(
       (pin) =>
-        pin?.message?.room_id === roomId &&
+        pin.message.room_id === roomId &&
         pin.message.tenant_id === tenantId &&
-        pin.message.author?.tenant_id === tenantId,
+        (!pin.message.author || pin.message.author.tenant_id === tenantId),
     ),
-    items === list.items ? list : { ...list, items },
+    items.length === rawItems.length && rawItems === list.items
+      ? list
+      : { ...list, items },
   );
 }
 

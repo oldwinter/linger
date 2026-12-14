@@ -169,8 +169,8 @@ export function UpdateDriverDialog({
   const resolved = liveModel
     ? isInstalledModel
       ? !engineDriverBlocked
-      : liveModel.availability.downloadable ||
-        liveModel.availability.reason?.code !== "DRIVER_UPDATE_REQUIRED"
+      : Boolean(liveModel.availability?.downloadable) ||
+        liveModel.availability?.reason?.code !== "DRIVER_UPDATE_REQUIRED"
     : view.models.some(
         (item) =>
           modelStatus(item.model) === "available" ||

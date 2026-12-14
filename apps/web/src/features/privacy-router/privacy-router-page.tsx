@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -71,6 +71,8 @@ export function PrivacyRouterPage({
   const [searchParams, setSearchParams] = useSearchParams();
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
+  const submittingDecisionIdsRef = useRef<Set<string>>(new Set());
+  const dryRunPendingRef = useRef(false);
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const activeComputer = useActiveComputer({
@@ -144,7 +146,9 @@ export function PrivacyRouterPage({
 
   const overview = overviewQuery.data;
   const pendingDecisions = Array.isArray(overview?.pending_decisions)
-    ? overview.pending_decisions
+    ? overview.pending_decisions.filter((decision) =>
+        Boolean(decision && typeof decision.decision_id === "string"),
+      )
     : [];
   const pendingDecisionCount = pendingDecisions.length;
   const policyMode = overview?.policy?.mode;
@@ -153,7 +157,9 @@ export function PrivacyRouterPage({
     ? overview.pricing_models
     : [];
   const glossaryEntries = Array.isArray(overview?.glossary)
-    ? overview.glossary
+    ? overview.glossary.filter((entry) =>
+        Boolean(entry && typeof entry.term === "string"),
+      )
     : [];
 
   const routeTenantId = useParams().tenantId;
@@ -221,12 +227,17 @@ export function PrivacyRouterPage({
   }
 
   function handleSubmitDecision(decisionId: string, choice: DecisionChoice) {
+    if (submittingDecisionIdsRef.current.has(decisionId)) return;
+    submittingDecisionIdsRef.current.add(decisionId);
     setMutationError(null);
     setDecisionNotice(null);
     submitDecision.mutate(
       { decisionId, choice },
       {
         onError: reportMutationError,
+        onSettled: () => {
+          submittingDecisionIdsRef.current.delete(decisionId);
+        },
         onSuccess: () => setDecisionNotice(t(m.decisionRecordedNotice)),
       },
     );
@@ -258,7 +269,13 @@ export function PrivacyRouterPage({
   }
 
   function handleRunDryRun(text: string) {
-    compareClassifiers.mutate(text);
+    if (dryRunPendingRef.current || compareClassifiers.isPending) return;
+    dryRunPendingRef.current = true;
+    compareClassifiers.mutate(text, {
+      onSettled: () => {
+        dryRunPendingRef.current = false;
+      },
+    });
   }
 
   return (

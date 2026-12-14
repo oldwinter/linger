@@ -359,7 +359,7 @@ function seedEnterpriseServer(
     .on("GET", "/v0/tenants/{tenantId}/enterprise/members", () => ({
       members,
       occupied_seats: status.occupied_seats,
-      seat_cap: status.license.effective_seat_cap,
+      seat_cap: status.license?.effective_seat_cap ?? 1,
     }))
     .on("GET", "/v0/tenants/{tenantId}/enterprise/members/invitations", () => ({
       invitations,
@@ -376,7 +376,7 @@ function seedEnterpriseServer(
       "/v0/tenants/{tenantId}/enterprise/inference-pool/nodes",
       () => ({
         nodes,
-        max_inference_nodes: status.license.effective_max_inference_nodes,
+        max_inference_nodes: status.license?.effective_max_inference_nodes ?? 0,
       }),
     )
     .on(
@@ -1277,5 +1277,47 @@ describe("Enterprise low-intrusion integration points", () => {
         document.querySelector('[data-enterprise-add-node="true"]'),
       ).not.toBeNull();
     }
+  });
+
+  it("renders EnterpriseSettingsPage safely when license.effective_modules is null or license itself is null (#1279)", async () => {
+    const baseStatus = makeStatus();
+
+    // Case 1: license.effective_modules is Go null.
+    const runtimeNullModules = createTestTeamHubRuntime();
+    seedEnterpriseServer(runtimeNullModules, {
+      status: {
+        ...baseStatus,
+        license: {
+          ...baseStatus.license,
+          effective_modules: null as never,
+        },
+      },
+    });
+    renderConsole(runtimeNullModules);
+    expect(await screen.findByText("Northstar Defense Labs")).toBeVisible();
+    expect(document.querySelectorAll("[data-enterprise-module]").length).toBe(
+      6,
+    );
+
+    cleanup();
+
+    // Case 2: entire license object is Go null.
+    const runtimeNullLicense = createTestTeamHubRuntime();
+    seedEnterpriseServer(runtimeNullLicense, {
+      status: {
+        ...baseStatus,
+        license: null as never,
+      },
+    });
+    renderConsole(runtimeNullLicense);
+    expect(await screen.findByText("Northstar Defense Labs")).toBeVisible();
+    expect(
+      document.querySelector(
+        '[data-enterprise-license-unlicensed-banner="true"]',
+      ),
+    ).not.toBeNull();
+    expect(document.querySelectorAll("[data-enterprise-module]").length).toBe(
+      6,
+    );
   });
 });

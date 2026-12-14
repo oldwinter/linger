@@ -116,6 +116,7 @@ function SharedGardenSurface({ token }: { token: string }) {
   const guideSectionRef = useRef<HTMLElement | null>(null);
   const guideInputRef = useRef<HTMLInputElement | null>(null);
   const articleTopRef = useRef<HTMLElement | null>(null);
+  const askPendingRef = useRef(false);
 
   const prefersReducedMotion = () =>
     typeof window !== "undefined" &&
@@ -169,7 +170,12 @@ function SharedGardenSurface({ token }: { token: string }) {
   const snapshot = data?.snapshot;
   const pageSwitchError = gardenQuery.isError && Boolean(snapshot);
   const pages = useMemo(
-    () => (Array.isArray(data?.pages) ? data.pages : []),
+    () =>
+      Array.isArray(data?.pages)
+        ? data.pages.filter((p): p is NonNullable<typeof p> =>
+            Boolean(p && typeof p.slug === "string"),
+          )
+        : [],
     [data?.pages],
   );
   const activePage = data?.active_page ?? null;
@@ -184,9 +190,16 @@ function SharedGardenSurface({ token }: { token: string }) {
     if (!q) return pages;
     return pages.filter(
       (p) =>
-        p.title.toLowerCase().includes(q) ||
-        p.collection.toLowerCase().includes(q) ||
-        (p.excerpt ?? "").toLowerCase().includes(q),
+        (typeof p.title === "string" ? p.title : "")
+          .toLowerCase()
+          .includes(q) ||
+        (typeof p.collection === "string" ? p.collection : "")
+          .toLowerCase()
+          .includes(q) ||
+        (typeof p.excerpt === "string" ? p.excerpt : "")
+          .toLowerCase()
+          .includes(q) ||
+        p.slug.toLowerCase().includes(q),
     );
   }, [filterText, pages]);
 
@@ -195,9 +208,10 @@ function SharedGardenSurface({ token }: { token: string }) {
       const history: AskHistoryMessage[] = exchanges
         .filter(
           (item) =>
-            item.response.mode !== "out_of_scope" &&
+            item.response?.mode !== "out_of_scope" &&
+            typeof item.question === "string" &&
             item.question.trim().length > 0 &&
-            typeof item.response.answer === "string" &&
+            typeof item.response?.answer === "string" &&
             item.response.answer.trim().length > 0,
         )
         .slice(-3)
@@ -220,6 +234,9 @@ function SharedGardenSurface({ token }: { token: string }) {
       }
       setGuideError(t(m.guideErrorGeneric));
     },
+    onSettled: () => {
+      askPendingRef.current = false;
+    },
     onSuccess: (response, question) => {
       setGuideError(null);
       setQuestionInput("");
@@ -236,7 +253,8 @@ function SharedGardenSurface({ token }: { token: string }) {
 
   const submitQuestion = (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
-    if (!trimmed || askMutation.isPending) return;
+    if (!trimmed || askPendingRef.current || askMutation.isPending) return;
+    askPendingRef.current = true;
     setGuideError(null);
     askMutation.mutate(trimmed);
   };
@@ -256,7 +274,7 @@ function SharedGardenSurface({ token }: { token: string }) {
       : pages;
     const seenTitles = new Set<string>();
     for (const page of orderedPages) {
-      const title = page.title.trim();
+      const title = typeof page.title === "string" ? page.title.trim() : "";
       if (!title || seenTitles.has(title)) continue;
       seenTitles.add(title);
       prompts.push(t(m.guideStarterSummarizePage, { title }));
@@ -414,11 +432,16 @@ function SharedGardenSurface({ token }: { token: string }) {
                             type="button"
                           >
                             <span className="truncate font-medium text-app-ink">
-                              {page.title}
+                              {(typeof page.title === "string" &&
+                                page.title.trim()) ||
+                                page.slug}
                             </span>
-                            <span className="mt-0.5 truncate text-[11px] text-app-muted">
-                              {page.collection}
-                            </span>
+                            {typeof page.collection === "string" &&
+                            page.collection.trim() ? (
+                              <span className="mt-0.5 truncate text-[11px] text-app-muted">
+                                {page.collection}
+                              </span>
+                            ) : null}
                           </button>
                         </li>
                       );
@@ -449,12 +472,15 @@ function SharedGardenSurface({ token }: { token: string }) {
                 ) : null}
                 {activePage ? (
                   <article>
-                    <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
-                      <span className="inline-flex items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink">
-                        <Icon icon={BookOpen02Icon} size={12} />
-                        <span>{activePage.collection}</span>
-                      </span>
-                    </div>
+                    {typeof activePage.collection === "string" &&
+                    activePage.collection.trim() ? (
+                      <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
+                        <span className="inline-flex items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink">
+                          <Icon icon={BookOpen02Icon} size={12} />
+                          <span>{activePage.collection}</span>
+                        </span>
+                      </div>
+                    ) : null}
 
                     <SharedWikiGardenMarkdown
                       approvedSlugs={approvedSlugs}
@@ -463,7 +489,9 @@ function SharedGardenSurface({ token }: { token: string }) {
                     />
 
                     {Array.isArray(activePage.backlinks) &&
-                    activePage.backlinks.length > 0 ? (
+                    activePage.backlinks.some(
+                      (bl) => bl && typeof bl.slug === "string",
+                    ) ? (
                       <section
                         aria-label={t(m.backlinksHeading)}
                         className="mt-8 border-t border-app-border pt-4"
@@ -472,17 +500,25 @@ function SharedGardenSurface({ token }: { token: string }) {
                           {t(m.backlinksHeading)}
                         </h2>
                         <div className="flex flex-wrap gap-2">
-                          {activePage.backlinks.map((bl) => (
-                            <button
-                              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-3 py-1.5 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                              key={bl.slug}
-                              onClick={() => selectPageSlug(bl.slug)}
-                              type="button"
-                            >
-                              <Icon icon={LinkSquare02Icon} size={12} />
-                              <span>{bl.title}</span>
-                            </button>
-                          ))}
+                          {activePage.backlinks
+                            .filter((bl): bl is NonNullable<typeof bl> =>
+                              Boolean(bl && typeof bl.slug === "string"),
+                            )
+                            .map((bl) => (
+                              <button
+                                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-3 py-1.5 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                                key={bl.slug}
+                                onClick={() => selectPageSlug(bl.slug)}
+                                type="button"
+                              >
+                                <Icon icon={LinkSquare02Icon} size={12} />
+                                <span>
+                                  {(typeof bl.title === "string" &&
+                                    bl.title.trim()) ||
+                                    bl.slug}
+                                </span>
+                              </button>
+                            ))}
                         </div>
                       </section>
                     ) : null}
@@ -552,41 +588,59 @@ function SharedGardenSurface({ token }: { token: string }) {
                           {item.question}
                         </p>
                         <p className="whitespace-pre-wrap leading-relaxed text-app-body">
-                          {item.response.mode === "out_of_scope"
+                          {item.response?.mode === "out_of_scope"
                             ? t(m.guideOutOfScopeAnswer)
-                            : item.response.answer}
+                            : (item.response?.answer ?? "")}
                         </p>
-                        {item.response.mode === "extractive_fallback" ? (
+                        {item.response?.mode === "extractive_fallback" ? (
                           <span className="inline-block rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[10px] text-app-muted">
                             {t(m.guideModeFallbackBadge)}
                           </span>
-                        ) : item.response.mode === "out_of_scope" ? (
+                        ) : item.response?.mode === "out_of_scope" ? (
                           <span className="inline-block rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-[10px] text-app-muted">
                             {t(m.guideModeOutOfScopeBadge)}
                           </span>
                         ) : null}
-                        {Array.isArray(item.response.citations) &&
-                        item.response.citations.length > 0 ? (
+                        {Array.isArray(item.response?.citations) &&
+                        item.response.citations.some(
+                          (cite) => cite && typeof cite.page_slug === "string",
+                        ) ? (
                           <div className="border-t border-app-border/70 pt-2">
                             <p className="mb-1.5 text-[11px] font-medium text-app-muted">
                               {t(m.guideCitationsLabel)}
                             </p>
                             <div className="flex flex-wrap gap-1.5">
-                              {item.response.citations.map((cite) => (
-                                <button
-                                  aria-label={t(m.guideOpenCitation, {
-                                    title: cite.title,
-                                  })}
-                                  className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                                  key={cite.page_slug}
-                                  onClick={() => selectPageSlug(cite.page_slug)}
-                                  title={cite.excerpt}
-                                  type="button"
-                                >
-                                  <Icon icon={BookOpen02Icon} size={11} />
-                                  <span>{cite.title}</span>
-                                </button>
-                              ))}
+                              {item.response.citations
+                                .filter(
+                                  (cite): cite is NonNullable<typeof cite> =>
+                                    Boolean(
+                                      cite &&
+                                      typeof cite.page_slug === "string",
+                                    ),
+                                )
+                                .map((cite) => {
+                                  const citeTitle =
+                                    (typeof cite.title === "string" &&
+                                      cite.title.trim()) ||
+                                    cite.page_slug;
+                                  return (
+                                    <button
+                                      aria-label={t(m.guideOpenCitation, {
+                                        title: citeTitle,
+                                      })}
+                                      className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                                      key={cite.page_slug}
+                                      onClick={() =>
+                                        selectPageSlug(cite.page_slug)
+                                      }
+                                      title={cite.excerpt ?? ""}
+                                      type="button"
+                                    >
+                                      <Icon icon={BookOpen02Icon} size={11} />
+                                      <span>{citeTitle}</span>
+                                    </button>
+                                  );
+                                })}
                             </div>
                           </div>
                         ) : null}

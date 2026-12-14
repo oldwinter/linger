@@ -67,7 +67,7 @@ function selectActiveTrack(
 }
 
 export interface AirlockDryRunTesterProps {
-  readonly policy: PrivacyPolicyState;
+  readonly policy: PrivacyPolicyState | null | undefined;
   readonly classifierStatus?: PrivacyClassifierStatus;
   readonly compareResult: PrivacyClassifierCompareResponse | null;
   readonly compareError: string | null;

@@ -174,7 +174,7 @@ export function EnterpriseSettingsPage() {
   const canWrite = canMutateEnterpriseConsole(status);
   const canWriteOrg = canEditEnterpriseOrganization(status);
   const canInstall = canInstallEnterpriseLicense(status);
-  const decision = status.license;
+  const decision = status.license ?? null;
 
   return (
     <div
@@ -217,17 +217,17 @@ export function EnterpriseSettingsPage() {
         </Button>
       </header>
 
-      {decision.clock_rollback_detected ? (
+      {decision?.clock_rollback_detected ? (
         <div data-enterprise-clock-rollback-banner="true">
           <FormFeedback tone="danger">
             {t(m.licenseClockRollbackBanner, {
-              seconds: decision.clock_rollback_seconds,
+              seconds: decision.clock_rollback_seconds ?? 0,
             })}
           </FormFeedback>
         </div>
       ) : null}
 
-      {decision.state === "expired_readonly" ? (
+      {decision?.state === "expired_readonly" ? (
         <div data-enterprise-license-expired-banner="true">
           <FormFeedback tone="danger">
             <span className="inline-flex items-center gap-2">
@@ -238,20 +238,20 @@ export function EnterpriseSettingsPage() {
         </div>
       ) : null}
 
-      {decision.state === "grace" ? (
+      {decision?.state === "grace" ? (
         <div
           className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-app-warning"
           data-enterprise-license-grace-banner="true"
           role="status"
         >
           {t(m.licenseGraceBanner, {
-            days: decision.grace_days_remaining,
+            days: decision.grace_days_remaining ?? 0,
             date: formatDateShort(decision.grace_ends_at),
           })}
         </div>
       ) : null}
 
-      {decision.state === "unlicensed" ? (
+      {(decision?.state ?? "unlicensed") === "unlicensed" ? (
         <div data-enterprise-license-unlicensed-banner="true">
           <FormFeedback tone="info">
             {t(m.licenseUnlicensedBanner)}

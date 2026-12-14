@@ -136,6 +136,12 @@ export function SkillContentViewer({
   }
 
   const content = contentQuery.data;
+  const skillMd = typeof content.skill_md === "string" ? content.skill_md : "";
+  const files = Array.isArray(content.files)
+    ? content.files.filter((file): file is NonNullable<typeof file> =>
+        Boolean(file && typeof file.path === "string"),
+      )
+    : [];
   const canEdit = Boolean(editableAgentId) && !content.is_default;
 
   return (
@@ -166,7 +172,7 @@ export function SkillContentViewer({
               {canEdit ? (
                 <Button
                   onClick={() => {
-                    setDraft(content.skill_md);
+                    setDraft(skillMd);
                     setEditError(null);
                     setPublishedVersion(null);
                     setEditing(true);
@@ -239,17 +245,17 @@ export function SkillContentViewer({
         </div>
       ) : (
         <pre className="workspace-scrollbar max-h-80 overflow-auto rounded-lg border border-border/80 bg-muted/30 p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground">
-          {content.skill_md}
+          {skillMd}
         </pre>
       )}
 
-      {content.files.length > 0 ? (
+      {files.length > 0 ? (
         <div className="flex flex-col gap-1.5">
           <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-            {t(m.packageFilesHeading)} ({content.files.length})
+            {t(m.packageFilesHeading)} ({files.length})
           </h4>
           <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-card text-xs">
-            {content.files.map((file) => (
+            {files.map((file) => (
               <li
                 className="flex items-center justify-between gap-2 px-3 py-1.5"
                 key={file.path}
@@ -258,7 +264,7 @@ export function SkillContentViewer({
                   {file.path}
                 </span>
                 <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                  {formatSkillBytes(file.size_bytes)}
+                  {formatSkillBytes(file.size_bytes ?? 0)}
                 </span>
               </li>
             ))}

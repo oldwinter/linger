@@ -300,4 +300,103 @@ describe("PrivacyRouterPage", () => {
       PrivacyRouterApiError,
     );
   });
+
+  it("renders cleanly when Go returns null session_audit and null policy (#1303)", async () => {
+    const base = makeOverview();
+    const overviewWithNulls = {
+      ...base,
+      glossary: null,
+      pending_decisions: null,
+      policy: null,
+      session_audit: null,
+    } as unknown as PrivacyRouterOverview;
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overviewWithNulls),
+      updatePrivacyPolicy: vi.fn().mockResolvedValue(base.policy),
+      updateGlossary: vi.fn().mockResolvedValue([]),
+      purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+      submitDecision: vi.fn().mockResolvedValue(undefined),
+      setReferenceModel: vi.fn().mockResolvedValue(base.savings),
+    };
+
+    renderPage(client);
+
+    expect(await screen.findByText(/0 masked · 0 restored/)).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Privacy Airlock" }),
+    ).toBeVisible();
+  });
+
+  it("deduplicates rapid double-clicks on pending Airlock decisions and Dry-Run compare (#1303)", async () => {
+    const base = makeOverview();
+    const overview: PrivacyRouterOverview = {
+      ...base,
+      pending_decisions: [
+        {
+          decision_id: "dec-42",
+          session_id: "sess-live",
+          endpoint: "https://api.anthropic.com/v1/messages",
+          reason: "Detected private key material",
+          entity_counts: { PRIVATE_KEY: 1 },
+          choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+          created_at: "2026-12-02T16:31:00Z",
+        },
+      ],
+    };
+
+    let resolveDecision!: () => void;
+    const submitDecision = vi.fn<PrivacyRouterClient["submitDecision"]>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecision = resolve;
+        }),
+    );
+    let resolveCompare!: (value: PrivacyClassifierCompareResponse) => void;
+    const compareClassifiers = vi.fn<
+      NonNullable<PrivacyRouterClient["compareClassifiers"]>
+    >(
+      () =>
+        new Promise<PrivacyClassifierCompareResponse>((resolve) => {
+          resolveCompare = resolve;
+        }),
+    );
+
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overview),
+      updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+      updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+      purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+      submitDecision,
+      setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      compareClassifiers,
+    };
+
+    renderPage(client);
+
+    const decisionButton = await screen.findByRole("button", {
+      name: "Pseudonymize & send",
+    });
+    fireEvent.click(decisionButton);
+    fireEvent.click(decisionButton);
+    await waitFor(() => expect(submitDecision).toHaveBeenCalledTimes(1));
+    expect(submitDecision).toHaveBeenCalledTimes(1);
+
+    resolveDecision();
+    await screen.findByText(/Decision saved/i);
+
+    const textarea = screen.getByLabelText("Sample prompt");
+    fireEvent.change(textarea, {
+      target: { value: "Contact ops@northstar.internal" },
+    });
+    const runDryRunButton = screen.getByRole("button", {
+      name: "Test redaction",
+    });
+    fireEvent.click(runDryRunButton);
+    fireEvent.click(runDryRunButton);
+    await waitFor(() => expect(compareClassifiers).toHaveBeenCalledTimes(1));
+    expect(compareClassifiers).toHaveBeenCalledTimes(1);
+
+    resolveCompare(makeCompareResponse());
+    await screen.findByText(/\{\{EMAIL_1\}\}/);
+  });
 });

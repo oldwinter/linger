@@ -47,7 +47,7 @@ export interface ModelEntry extends LocalModelView {
 export function hasMemoryFitShortfall(model: LocalModel): boolean {
   return (
     model.fit === "none" ||
-    model.availability.reason?.code === "MEMORY_INSUFFICIENT"
+    model.availability?.reason?.code === "MEMORY_INSUFFICIENT"
   );
 }
 
@@ -69,7 +69,7 @@ export function isStandbyNoRoomModel(model: LocalModel): boolean {
  */
 export function modelStatus(model: LocalModel): ModelStatus {
   if (model.state !== "absent") return model.state;
-  if (!model.availability.downloadable || model.fit === "none")
+  if (!model.availability?.downloadable || model.fit === "none")
     return "unavailable";
   return "available";
 }
@@ -93,7 +93,7 @@ const unsupportedReasons: ReadonlySet<string> = new Set([
  * no fit either.
  */
 export function blockedReason(model: LocalModel): BlockedReason {
-  const code = model.availability.reason?.code;
+  const code = model.availability?.reason?.code;
   if (code && unsupportedReasons.has(code)) return "unsupported";
   if (model.fit === "none" || code === "MEMORY_INSUFFICIENT")
     return "too_large";
@@ -256,9 +256,9 @@ function compareGroupVariants(
       memoryShortfallBytes(a.model) - memoryShortfallBytes(b.model);
     if (shortfallDiff !== 0) return shortfallDiff;
     const aNeed =
-      a.model.availability.reason?.need_bytes ?? a.model.memory_bytes;
+      a.model.availability?.reason?.need_bytes ?? a.model.memory_bytes;
     const bNeed =
-      b.model.availability.reason?.need_bytes ?? b.model.memory_bytes;
+      b.model.availability?.reason?.need_bytes ?? b.model.memory_bytes;
     if (aNeed !== bNeed) return aNeed - bNeed;
   }
   const fitDiff = fitOrder[a.model.fit] - fitOrder[b.model.fit];
@@ -285,14 +285,14 @@ function compareGroupVariants(
 }
 
 function isActionableUnavailableReason(model: LocalModel): boolean {
-  const code = model.availability.reason?.code;
+  const code = model.availability?.reason?.code;
   return (
     code === "DRIVER_UPDATE_REQUIRED" || code === "RUNTIME_DEPENDENCY_MISSING"
   );
 }
 
 function memoryShortfallBytes(model: LocalModel): number {
-  const reason = model.availability.reason;
+  const reason = model.availability?.reason;
   if (
     reason?.code === "MEMORY_INSUFFICIENT" &&
     reason.need_bytes !== undefined &&
@@ -803,7 +803,7 @@ export function memoryReclaimable(
   view: LocalModelsView,
   model: LocalModel,
 ): boolean {
-  const reason = model.availability.reason;
+  const reason = model.availability?.reason;
   if (
     reason?.code !== "MEMORY_INSUFFICIENT" ||
     reason.need_bytes === undefined
@@ -866,8 +866,8 @@ export function hostBlocker(view: LocalModelsView): HostBlockerReason | null {
   if (hasDownloadableOrActive) return null;
   for (const code of hostBlockerPriority) {
     const match = models.find(
-      ({ model }) => model.availability.reason?.code === code,
-    )?.model.availability.reason;
+      ({ model }) => model.availability?.reason?.code === code,
+    )?.model.availability?.reason;
     if (match && match.code === code) {
       return match as HostBlockerReason;
     }
@@ -1244,7 +1244,7 @@ export function diskStorageSummary(
   );
   const diskInsufficientInLibrary = entries.some(
     (entry) =>
-      entry.model.availability.reason?.code === "DISK_INSUFFICIENT" ||
+      entry.model.availability?.reason?.code === "DISK_INSUFFICIENT" ||
       entry.model.error?.code === "DISK_INSUFFICIENT",
   );
   const lowDisk =

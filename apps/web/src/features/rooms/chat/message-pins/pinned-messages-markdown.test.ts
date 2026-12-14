@@ -105,4 +105,29 @@ describe("pinnedMessagesMarkdown", () => {
   it("writes nothing when no pin is listed", () => {
     expect(document([])).toBe("");
   });
+
+  it("handles null pins, null message, null author, and null raw_message without throwing (#1241)", () => {
+    const degradedPin = {
+      ...pin("message-null", "placeholder"),
+      message: {
+        ...pin("message-null", "placeholder").message,
+        author: null as never,
+        raw_message: null as never,
+      },
+    };
+    const nullMessagePin = {
+      ...pin("message-missing", "placeholder"),
+      message: null as never,
+    };
+
+    expect(document(null as never)).toBe("");
+    expect(document([nullMessagePin, degradedPin])).toBe(
+      [
+        "# Pinned messages in Design",
+        "",
+        "**Unknown author, 2026-10-09 10:00**",
+        "https://rooms.example.com/t/tenant-1/rooms/room-1/chat?message=message-null",
+      ].join("\n"),
+    );
+  });
 });

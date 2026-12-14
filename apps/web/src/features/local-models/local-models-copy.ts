@@ -230,7 +230,7 @@ type MemoryShortfallSource = Pick<
 function memoryShortfallNeedBytes(
   model: MemoryShortfallSource,
 ): number | undefined {
-  const reason = model.availability.reason;
+  const reason = model.availability?.reason;
   if (
     reason?.code === "MEMORY_INSUFFICIENT" &&
     reason.need_bytes !== undefined
@@ -269,7 +269,7 @@ function memoryShortfallDetailCopy(
   t: Translate,
 ): string {
   const reason =
-    model.availability.reason?.code === "MEMORY_INSUFFICIENT"
+    model.availability?.reason?.code === "MEMORY_INSUFFICIENT"
       ? model.availability.reason
       : undefined;
   const needBytes = memoryShortfallNeedBytes(model);

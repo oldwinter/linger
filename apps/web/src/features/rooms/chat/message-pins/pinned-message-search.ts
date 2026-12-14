@@ -5,10 +5,10 @@ import {
 
 /** What the Pinned panel shows of a pin: its Message text and author. */
 export interface PinnedMessageSearchTarget {
-  message: {
-    author: { display_name: string };
-    raw_message: string;
-  };
+  message?: {
+    author?: { display_name?: string | null } | null;
+    raw_message?: string | null;
+  } | null;
 }
 
 export interface PinnedMessageSearchResult<Pin> {
@@ -26,16 +26,25 @@ export function searchPinnedMessages<Pin extends PinnedMessageSearchTarget>(
   pins: readonly Pin[],
   query: string,
 ): PinnedMessageSearchResult<Pin> {
-  const words = normalizeSearchQuery(query).split(/\s+/u).filter(Boolean);
+  const safePins = Array.isArray(pins)
+    ? pins.filter((pin): pin is Pin => Boolean(pin?.message))
+    : [];
+  const words = normalizeSearchQuery(typeof query === "string" ? query : "")
+    .split(/\s+/u)
+    .filter(Boolean);
   const items = words.length
-    ? pins.filter((pin) =>
+    ? safePins.filter((pin) =>
         words.every((word) =>
           matchesSearchQuery(word, [
-            pin.message.raw_message,
-            pin.message.author.display_name,
+            typeof pin.message?.raw_message === "string"
+              ? pin.message.raw_message
+              : "",
+            typeof pin.message?.author?.display_name === "string"
+              ? pin.message.author.display_name
+              : "",
           ]),
         ),
       )
-    : [...pins];
+    : [...safePins];
   return { count: items.length, items };
 }

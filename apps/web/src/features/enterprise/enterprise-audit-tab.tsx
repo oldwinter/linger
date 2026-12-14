@@ -313,7 +313,7 @@ export function EnterpriseAuditTab({
             const html = buildComplianceHtmlCertificate({
               organizationName:
                 status.organization?.display_name ??
-                status.license.customer_name ??
+                status.license?.customer_name ??
                 tenantId,
               report: { ...report, events: reportEvents },
               summary: reportCompliance,

@@ -3,16 +3,21 @@ import { describe, expect, it } from "vitest";
 import { translate } from "@/i18n/language";
 
 import {
+  blockedReason,
+  diskStorageSummary,
+  hasMemoryFitShortfall,
   hostBlocker,
   loadCheck,
   memoryReclaimable,
   modelEntries,
   modelFitsCurrentMemory,
+  modelStatus,
   poolHolderBytes,
   poolLabel,
   poolOtherBytes,
   poolUnaccountedBytes,
 } from "./local-models-rules";
+import { assignableLocalModelAgents } from "./local-model-agents";
 import {
   gb,
   gpuPool,
@@ -112,5 +117,63 @@ describe("local-models Go null slice resilience (#1196)", () => {
     expect(
       memoryReclaimable(viewWithNullPoolsAndModels, unavailableModel),
     ).toBe(false);
+  });
+
+  it("handles missing or null model.availability without throwing (#1305)", () => {
+    const missingAvailability = {
+      ...localModel({
+        fit: "gpu",
+        id: "missing-availability",
+        memory_bytes: gb(4),
+        name: "Missing Availability",
+        pool: "gpu:0",
+        state: "absent",
+      }),
+      availability: undefined as never,
+    };
+    const nullAvailability = {
+      ...localModel({
+        fit: "gpu",
+        id: "null-availability",
+        memory_bytes: gb(4),
+        name: "Null Availability",
+        pool: "gpu:0",
+        state: "absent",
+      }),
+      availability: null as never,
+    };
+
+    const view = {
+      ...labView(),
+      models: [modelView(missingAvailability), modelView(nullAvailability)],
+    };
+
+    expect(modelStatus(missingAvailability)).toBe("unavailable");
+    expect(modelStatus(nullAvailability)).toBe("unavailable");
+    expect(hasMemoryFitShortfall(missingAvailability)).toBe(false);
+    expect(hasMemoryFitShortfall(nullAvailability)).toBe(false);
+    expect(blockedReason(missingAvailability)).toBe("unsupported");
+    expect(blockedReason(nullAvailability)).toBe("unsupported");
+    expect(memoryReclaimable(view, missingAvailability)).toBe(false);
+    expect(hostBlocker(view)).toBeNull();
+    const entries = modelEntries(view);
+    expect(entries.map((entry) => entry.status)).toEqual([
+      "unavailable",
+      "unavailable",
+    ]);
+    expect(diskStorageSummary(view, entries).lowDisk).toBe(false);
+    expect(
+      assignableLocalModelAgents({
+        agents: [],
+        availability: [
+          {
+            actor_id: "agent-1",
+            availability: null,
+          } as never,
+        ],
+        computerId: "comp-1",
+        currentActorId: "human-1",
+      }),
+    ).toEqual([]);
   });
 });

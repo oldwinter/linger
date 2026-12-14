@@ -1425,3 +1425,139 @@ describe("Message Pin action", () => {
     );
   });
 });
+
+describe("PinnedMessagesControl Go null-safety (#1241)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("searches pins with null raw_message and null author without crashing HighlightedText", async () => {
+    const { client, queryClient } = setup((server) =>
+      server.on("GET", pinsPath, () =>
+        pinList([
+          {
+            message: message({
+              author: {
+                display_name: "Alice",
+                id: "human-1",
+                kind: "human",
+                tenant_id: "tenant-1",
+              },
+              id: "message-null-raw",
+              raw_message: null as never,
+            }),
+            pinned_at: "2026-10-09T08:00:00.000Z",
+            pinned_by_actor_id: "human-1",
+          },
+          {
+            message: message({
+              author: null as never,
+              id: "message-null-author",
+              raw_message: "Release checklist",
+            }),
+            pinned_at: "2026-10-09T08:05:00.000Z",
+            pinned_by_actor_id: "human-1",
+          },
+          {
+            message: null as never,
+            pinned_at: "2026-10-09T08:10:00.000Z",
+            pinned_by_actor_id: "human-1",
+          },
+        ]),
+      ),
+    );
+
+    render(
+      <PinnedMessagesControl
+        onJump={vi.fn()}
+        roomId="room-1"
+        roomName="Design"
+        tenantId="tenant-1"
+      />,
+      { wrapper: wrapper(queryClient, client) },
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: translate(roomSurface.pinnedMessages),
+      }),
+    );
+
+    const searchBox = await screen.findByRole("searchbox", {
+      name: translate(roomSurface.searchPinnedMessages),
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: translate(roomSurface.retryPinnedMessages),
+      }),
+    ).toBeNull();
+
+    // Searching by author matches the null-raw_message pin and highlights without throwing.
+    fireEvent.change(searchBox, { target: { value: "Alice" } });
+    expect(screen.getByText("Alice")).toBeVisible();
+
+    // Searching by body matches the null-author pin without throwing.
+    fireEvent.change(searchBox, { target: { value: "Release" } });
+    expect(screen.getByText(/checklist/)).toBeVisible();
+  });
+
+  it("renders empty state when Go returns items: null instead of failing into retry", async () => {
+    const { client, queryClient } = setup((server) =>
+      server.on("GET", pinsPath, () => ({ items: null })),
+    );
+
+    render(
+      <PinnedMessagesControl
+        onJump={vi.fn()}
+        roomId="room-1"
+        roomName="Design"
+        tenantId="tenant-1"
+      />,
+      { wrapper: wrapper(queryClient, client) },
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: translate(roomSurface.pinnedMessages),
+      }),
+    );
+
+    expect(
+      await screen.findByText(translate(roomSurface.noPinnedMessages)),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: translate(roomSurface.retryPinnedMessages),
+      }),
+    ).toBeNull();
+  });
+
+  it("still fails closed when a pin belongs to a different tenant or room", async () => {
+    const { client, queryClient } = setup((server) =>
+      server.on("GET", pinsPath, () =>
+        pinList([
+          {
+            message: message({
+              author: {
+                display_name: "Mallory",
+                id: "human-2",
+                kind: "human",
+                tenant_id: "tenant-other",
+              },
+              id: "message-cross-tenant",
+            }),
+            pinned_at: "2026-10-09T08:00:00.000Z",
+            pinned_by_actor_id: "human-2",
+          },
+        ]),
+      ),
+    );
+
+    await expect(
+      queryClient.fetchQuery(
+        roomPinsQueryOptions(client, "tenant-1", "room-1"),
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+});

@@ -67,7 +67,9 @@ export function PinnedMessagesControl({
   });
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const pins = data?.items ?? [];
+  const pins = Array.isArray(data?.items)
+    ? data.items.filter((pin): pin is MessagePin => Boolean(pin?.message?.id))
+    : [];
   // The filter is view state for this opening in this Room; closing the panel
   // or opening another Room starts it over.
   const [query, setQuery] = useState("");
@@ -337,7 +339,7 @@ export function PinnedMessagesControl({
                             <p className="truncate text-2xs font-medium text-app-subtle">
                               <HighlightedText
                                 query={query}
-                                text={pin.message.author.display_name}
+                                text={pin.message.author?.display_name ?? ""}
                               />
                             </p>
                             <p className="line-clamp-2 text-xs text-app-ink">
@@ -345,7 +347,9 @@ export function PinnedMessagesControl({
                                 query={query}
                                 text={
                                   markdownPlainText(pin.message.raw_message) ||
-                                  pin.message.raw_message
+                                  (typeof pin.message.raw_message === "string"
+                                    ? pin.message.raw_message
+                                    : "")
                                 }
                               />
                             </p>

@@ -123,7 +123,8 @@ export function EnterpriseLicenseTab({
   tenantId,
 }: EnterpriseLicenseTabProps) {
   const t = useT();
-  const decision: EnterpriseLicenseDecision = status.license;
+  const decision: EnterpriseLicenseDecision | null | undefined = status.license;
+  const effectiveModules = decision?.effective_modules ?? {};
   const org = status.organization;
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -149,13 +150,13 @@ export function EnterpriseLicenseTab({
   const parsedEnvelope = rawEnvelope.trim()
     ? parseLicenseEnvelopeText(rawEnvelope)
     : null;
-  const seatCap = Math.max(1, decision.effective_seat_cap);
-  const occupiedSeats = status.occupied_seats;
+  const seatCap = Math.max(1, decision?.effective_seat_cap ?? 1);
+  const occupiedSeats = status.occupied_seats ?? 0;
   const seatPercent = Math.min(
     100,
     Math.round((occupiedSeats / seatCap) * 100),
   );
-  const daysUntilExpiry = computeDaysUntil(decision.expires_at);
+  const daysUntilExpiry = computeDaysUntil(decision?.expires_at);
 
   function handleLicenseFiles(files: File[]) {
     if (!effectiveCanInstallLicense) return;
@@ -226,9 +227,9 @@ export function EnterpriseLicenseTab({
         <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
           <p className="text-xs text-muted-foreground">{t(m.customerLabel)}</p>
           <p className="mt-1 truncate text-sm font-semibold text-foreground">
-            {decision.customer_name || org?.display_name || "—"}
+            {decision?.customer_name || org?.display_name || "—"}
           </p>
-          {decision.license_id ? (
+          {decision?.license_id ? (
             <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
               {decision.license_id}
             </p>
@@ -240,10 +241,14 @@ export function EnterpriseLicenseTab({
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <StatusPill tone="info">
               <Icon icon={ShieldCheckIcon} size={12} />
-              <span>{t(editionLabelMessage(decision.edition))}</span>
+              <span>
+                {t(editionLabelMessage(decision?.edition ?? "community"))}
+              </span>
             </StatusPill>
-            <StatusPill tone={licenseStateTone(decision.state)}>
-              {t(licenseStateMessage(decision.state))}
+            <StatusPill
+              tone={licenseStateTone(decision?.state ?? "unlicensed")}
+            >
+              {t(licenseStateMessage(decision?.state ?? "unlicensed"))}
             </StatusPill>
           </div>
         </div>
@@ -251,7 +256,7 @@ export function EnterpriseLicenseTab({
         <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
           <p className="text-xs text-muted-foreground">{t(m.validityLabel)}</p>
           <p className="mt-1 font-mono text-xs font-medium tabular-nums text-foreground">
-            {decision.expires_at
+            {decision?.expires_at
               ? t(m.validityRange, {
                   from: formatDateShort(decision.not_before),
                   to: formatDateShort(decision.expires_at),
@@ -272,11 +277,11 @@ export function EnterpriseLicenseTab({
             {t(m.signingKeyLabel)}
           </p>
           <p className="mt-1 truncate font-mono text-xs font-medium text-foreground">
-            {decision.key_id || "—"}
+            {decision?.key_id || "—"}
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
             {t(m.nodeCapSummary, {
-              count: decision.effective_max_inference_nodes,
+              count: decision?.effective_max_inference_nodes ?? 0,
             })}
           </p>
         </div>
@@ -321,7 +326,7 @@ export function EnterpriseLicenseTab({
         <SettingsRow>
           <div className="grid w-full grid-cols-1 gap-2 py-1 sm:grid-cols-2 lg:grid-cols-3">
             {MODULE_KEYS.map(({ key, message }) => {
-              const enabled = Boolean(decision.effective_modules[key]);
+              const enabled = Boolean(effectiveModules[key]);
               return (
                 <div
                   className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2"

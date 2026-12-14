@@ -280,7 +280,12 @@ export function useRoomConversation({
     enabled: live,
   });
   const pinnedMessageIds = useMemo(
-    () => new Set((pins.data?.items ?? []).map((pin) => pin.message.id)),
+    () =>
+      new Set(
+        (Array.isArray(pins.data?.items) ? pins.data.items : [])
+          .map((pin) => pin?.message?.id)
+          .filter((id): id is string => typeof id === "string"),
+      ),
     [pins.data],
   );
   const togglePin = useMessagePinToggle({

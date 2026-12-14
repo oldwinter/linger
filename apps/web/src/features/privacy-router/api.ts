@@ -115,17 +115,17 @@ export interface PrivacyClassifierCompareResponse {
 }
 
 export function normalizeClassifierEngine(
-  policy: Pick<
-    PrivacyPolicyState,
-    "classifier_engine" | "local_classifier_enabled"
-  >,
+  policy:
+    | Pick<PrivacyPolicyState, "classifier_engine" | "local_classifier_enabled">
+    | null
+    | undefined,
 ): PrivacyClassifierEngine {
-  const raw = policy.classifier_engine as string | undefined;
+  const raw = policy?.classifier_engine as string | undefined;
   if (raw === "l1_only") return "l1_only";
   if (raw === "hot_llm" || raw === "dedicated_ner" || raw === "cascade") {
     return "hot_llm";
   }
-  return policy.local_classifier_enabled ? "hot_llm" : "l1_only";
+  return policy?.local_classifier_enabled ? "hot_llm" : "l1_only";
 }
 
 export interface SessionAuditSummary {

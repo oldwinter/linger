@@ -1500,6 +1500,7 @@ function Library({
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
   const mutationKey = localModelActionMutationKey(tenantId, computerId);
+  const pendingActionsRef = useRef<Set<string>>(new Set());
   const action = useMutation({
     mutationFn: (input: LocalModelActionInput) =>
       actOnLocalComputerModel(client, tenantId, computerId, input),
@@ -1556,11 +1557,15 @@ function Library({
     // The Computer answers at once; a fresh read shows what it started even
     // before its next snapshot hint.
     onSettled: async (_result, error, input) => {
-      const queryKey = localModelsQueryKey(tenantId, computerId);
-      const revision =
-        queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-      await queryClient.invalidateQueries({ queryKey });
-      if (!error) handoff.confirm(input, revision);
+      try {
+        const queryKey = localModelsQueryKey(tenantId, computerId);
+        const revision =
+          queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+        await queryClient.invalidateQueries({ queryKey });
+        if (!error) handoff.confirm(input, revision);
+      } finally {
+        pendingActionsRef.current.delete(`${input.modelId}:${input.action}`);
+      }
     },
   });
   const assignMutation = useMutation({
@@ -1861,6 +1866,9 @@ function Library({
   }
 
   function act(input: LocalModelActionInput) {
+    const actionKey = `${input.modelId}:${input.action}`;
+    if (pendingActionsRef.current.has(actionKey)) return;
+    pendingActionsRef.current.add(actionKey);
     setDialog(null);
     if (
       input.action === "cancel" ||
