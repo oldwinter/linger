@@ -35,6 +35,10 @@ import {
   checkTeamHubCrossHumanAuthAndEnterpriseRbac,
 } from "./wave2-deeplink-auth-ratchet.mjs";
 import {
+  checkAgentPersonalArtifactOwnerAndRoomIsolation,
+  checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary,
+} from "./wave2-isolation-hardening-ratchet.mjs";
+import {
   checkAutomationRunSecretRedactionCompleteness,
   checkDaemonLineageReaperSafetyInvariants,
   checkEnterpriseRegexCrossStackParity,
@@ -955,6 +959,8 @@ export function runAllAntiRegressionRatchets(
     checkDaemonLineageReaperSafetyInvariants(repoRoot, baseline),
     checkMobileDeepLinkRouteParity(repoRoot, baseline),
     checkTeamHubCrossHumanAuthAndEnterpriseRbac(repoRoot, baseline),
+    checkAgentPersonalArtifactOwnerAndRoomIsolation(repoRoot),
+    checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
