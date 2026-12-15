@@ -1,4 +1,4 @@
-import type { Translate } from "@/i18n/language";
+import { formatLocale, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
 import { actionHomeMessages as m } from "./action-home.messages";
@@ -66,6 +66,7 @@ export function actionHomeVerbLabel(
 export function formatActionHomeFact(
   item: ActionHomeItem,
   t: Translate,
+  locale: string = formatLocale(),
 ): string {
   if (item.source === "connector_alert" && item.connector) {
     const appLabel = item.connector.account_label
@@ -78,6 +79,30 @@ export function formatActionHomeFact(
       return t(m.factConnectorUnconfirmed, { app: appLabel });
     }
     return t(m.factConnectorFailed, { app: appLabel });
+  }
+  if (item.source === "needs_you" && item.category === "waiting_work_item") {
+    // Action Home only sends a combined fact. Translate the two TeamHub
+    // display templates at its end, leaving titles and custom reasons intact.
+    const boundary = item.fact.lastIndexOf(" — ");
+    if (boundary < 0) return item.fact;
+    const title = item.fact.slice(0, boundary);
+    const reason = item.fact.slice(boundary + 3);
+    const quota =
+      /^(.+) subscription quota resets at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))$/u.exec(
+        reason,
+      );
+    if (quota) {
+      const time = formatCompactDueTime(quota[2], locale);
+      if (time)
+        return t(m.factQuotaReset, { title, provider: quota[1]!, time });
+    }
+    if (
+      /^Interrupted by LingerX update, restart, or Computer reconnect(?: \([a-z_]+\))?; waiting to resume automatically\.$/u.test(
+        reason,
+      )
+    ) {
+      return t(m.factInterrupted, { title });
+    }
   }
   return item.fact;
 }

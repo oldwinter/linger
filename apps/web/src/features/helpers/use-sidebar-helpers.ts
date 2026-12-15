@@ -14,6 +14,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 
+import { helperOverviewQueryKey } from "./helper-overview";
 import {
   buildHelperDirectory,
   readCollapsedPurposeGroups,
@@ -103,13 +104,7 @@ export function useSidebarHelpers({
   // Hydrate real enabled routines when editing a Helper from the sidebar so
   // purpose conversion knows exact reminder counts and preserves pause defaults.
   const editOverviewQuery = useQuery({
-    queryKey: [
-      "teamhub",
-      tenantId,
-      "agent",
-      editingAgentId,
-      "helper-overview",
-    ] as const,
+    queryKey: helperOverviewQueryKey(tenantId, editingAgentId),
     queryFn: async () => {
       const { helperOverviewQueryOptions } = await import("./helper-contract");
       return helperOverviewQueryOptions(

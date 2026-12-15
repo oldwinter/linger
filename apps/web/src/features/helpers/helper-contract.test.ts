@@ -9,6 +9,7 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { latestHelperAgent } from "./helper-overview";
 import {
   extractNeverRedlinesFromInstructions,
   extractPermanentRulesFromInstructions,
@@ -60,6 +61,19 @@ function makeAgent(
 describe("helper-contract wire integration", () => {
   afterEach(() => {
     resetLanguageForTest();
+  });
+
+  it("takes the entire newer direct snapshot while the overview refreshes, preferring the overview on ties", () => {
+    const overview = makeAgent();
+    const direct = makeAgent({
+      configuration_revision: 5,
+      instructions: "Updated instructions",
+    });
+    expect(latestHelperAgent(overview, direct)).toBe(direct);
+    expect(latestHelperAgent(direct, overview)).toBe(direct);
+    expect(latestHelperAgent(overview, makeAgent())).toBe(overview);
+    expect(latestHelperAgent(undefined, direct)).toBe(direct);
+    expect(latestHelperAgent(overview, undefined)).toBe(overview);
   });
 
   it("maps UI HelperPurpose cleanly to and from canonical TeamHub OpenAPI values", () => {

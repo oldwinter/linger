@@ -38,6 +38,7 @@ import { createPortal } from "react-dom";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { tenantHelperOverviews } from "@/features/helpers/helper-overview";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { tenantLocalModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -334,6 +335,7 @@ export async function invalidateAgentProfileQueries(
   tenantId: string,
 ) {
   await Promise.all([
+    queryClient.invalidateQueries(tenantHelperOverviews(tenantId)),
     queryClient.invalidateQueries({
       queryKey: tenantActorsQueryKey(tenantId),
     }),
