@@ -103,7 +103,7 @@ func ValidateNodeURL(rawURL string) (*url.URL, error) {
 			Err:        errOut,
 		}
 	}
-	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	lowerHost := strings.TrimRight(strings.ToLower(host), ".")
 	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, &PoolError{
 			Code:       ErrCodeSSRFBlocked,
@@ -112,7 +112,7 @@ func ValidateNodeURL(rawURL string) (*url.URL, error) {
 			Err:        fmt.Errorf("%w: %w", ErrSSRFBlocked, ErrIMDSBlocked),
 		}
 	}
-	if netaddr.IsNonCanonicalNumericHost(host) {
+	if netaddr.IsNonCanonicalNumericHost(lowerHost) {
 		return nil, &PoolError{
 			Code:       ErrCodeSSRFBlocked,
 			Message:    fmt.Sprintf("non-canonical numeric host %q is blocked", host),
@@ -120,7 +120,7 @@ func ValidateNodeURL(rawURL string) (*url.URL, error) {
 			Err:        ErrSSRFBlocked,
 		}
 	}
-	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+	if addr, parseErr := netip.ParseAddr(lowerHost); parseErr == nil {
 		if err := ValidateNodeIP(addr); err != nil {
 			return nil, err
 		}
@@ -217,16 +217,16 @@ func (d *nodeSSRFDialer) dialPoolNode(ctx context.Context, network, addr string)
 		}
 		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
-	lowerHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	lowerHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if imdsHostnames[lowerHost] || netaddr.IsMetadataHostname(lowerHost) {
 		return nil, fmt.Errorf("%w: %w: host %q", ErrSSRFBlocked, ErrIMDSBlocked, host)
 	}
-	if netaddr.IsNonCanonicalNumericHost(host) {
+	if netaddr.IsNonCanonicalNumericHost(lowerHost) {
 		return nil, fmt.Errorf("%w: pool node non-canonical numeric host %q is blocked", ErrSSRFBlocked, host)
 	}
 
 	var candidates []netip.Addr
-	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+	if ip, parseErr := netip.ParseAddr(lowerHost); parseErr == nil {
 		if err := ValidateNodeIP(ip); err != nil {
 			return nil, err
 		}

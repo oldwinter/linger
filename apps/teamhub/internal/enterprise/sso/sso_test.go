@@ -942,3 +942,22 @@ func TestSSRFIPv6SpecialPrefixParity(t *testing.T) {
 		}
 	}
 }
+
+func TestSSRFBlocksTrailingDotIPv4Literals(t *testing.T) {
+	t.Parallel()
+
+	for _, rawURL := range []string{
+		"https://169.254.169.254./",
+		"https://169.254.169.254../",
+		"https://100.100.100.200./",
+	} {
+		for _, allowLAN := range []bool{false, true} {
+			if _, err := ValidateEndpointURL(rawURL, SSRFPolicy{AllowPrivateLANIssuer: allowLAN}); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateEndpointURL(%q, allowLAN=%v) = %v, want ErrSSRFBlocked", rawURL, allowLAN, err)
+			}
+		}
+	}
+	if _, err := ValidateEndpointURL("https://127.0.0.1./", SSRFPolicy{AllowPrivateLANIssuer: false}); !errors.Is(err, ErrSSRFBlocked) {
+		t.Errorf("ValidateEndpointURL(127.0.0.1., allowLAN=false) = %v, want ErrSSRFBlocked", err)
+	}
+}

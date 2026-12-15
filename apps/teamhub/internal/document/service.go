@@ -204,7 +204,7 @@ func NewWithRuntime(pool *pgxpool.Pool, runtime Runtime, objects artifactstore.O
 // Get reads one active Document in a consistent read-only snapshot and records
 // its recent open separately under READ COMMITTED.
 func (s *Service) Get(ctx context.Context, accountID, documentID string) (Document, error) {
-	if accountID == "" || documentID == "" {
+	if accountID == "" || documentID == "" || invalidDocumentText(accountID) || invalidDocumentText(documentID) {
 		return Document{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -275,7 +275,7 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page[Document], er
 }
 
 func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Document], error) {
-	if input.AccountID == "" || input.RoomID == "" || input.Limit < 1 || input.Limit > 100 {
+	if input.AccountID == "" || input.RoomID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.RoomID) || input.Limit < 1 || input.Limit > 100 {
 		return Page[Document]{}, ErrInvalidInput
 	}
 	cursor, err := decodeCursor(input.Cursor, "room", input.AccountID, input.RoomID)
@@ -335,7 +335,7 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 }
 
 func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiInput) (Page[Document], error) {
-	if input.AccountID == "" || input.TenantID == "" || input.Limit < 1 || input.Limit > 100 {
+	if input.AccountID == "" || input.TenantID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || input.Limit < 1 || input.Limit > 100 {
 		return Page[Document]{}, ErrInvalidInput
 	}
 	cursor, err := decodeCursor(input.Cursor, "wiki", input.AccountID, input.TenantID)

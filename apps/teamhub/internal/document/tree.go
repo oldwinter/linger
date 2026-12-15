@@ -129,7 +129,9 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 
 func (s *Service) CreateFolder(ctx context.Context, input CreateFolderInput) (Placement, error) {
 	input.Name = strings.TrimSpace(input.Name)
-	if input.AccountID == "" || !validFolderName(input.Name) {
+	if input.AccountID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) ||
+		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) ||
+		!validFolderName(input.Name) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -179,6 +181,8 @@ func (s *Service) CreateFolder(ctx context.Context, input CreateFolderInput) (Pl
 func (s *Service) UpdatePlacement(ctx context.Context, input UpdatePlacementInput) (Placement, error) {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.AccountID == "" || input.PlacementID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.PlacementID) ||
+		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) ||
 		(input.Name == "" && input.ParentID == nil && !input.MoveToRoot) ||
 		(input.ParentID != nil && input.MoveToRoot) || !folderUpdateNameValid(input.Name) {
 		return Placement{}, ErrInvalidInput
@@ -323,7 +327,8 @@ func placementSubtreeCheck(ctx context.Context, tx pgx.Tx, tenantID, rootID, can
 }
 
 func (s *Service) DeleteFolder(ctx context.Context, input DeleteFolderInput) error {
-	if input.AccountID == "" || input.PlacementID == "" {
+	if input.AccountID == "" || input.PlacementID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.PlacementID) {
 		return ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})

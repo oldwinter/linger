@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -209,6 +210,44 @@ func (a *App) getAutoReviewOverview(c *gin.Context) {
 	c.JSON(http.StatusOK, overview)
 }
 
+func (a *App) requireEnterpriseOutboundGuardAdmin(c *gin.Context, reason, message string) bool {
+	if a == nil || !a.cfg.Enterprise.Mode {
+		return true
+	}
+	p := currentPrincipal(c)
+	switch p.OrgRole {
+	case ent.RoleOwner, ent.RoleAdmin, ent.RoleSecurityAdmin:
+		return true
+	default:
+		if a.enterprise != nil {
+			a.recordEnterpriseAccessDenied(c, p, reason)
+		}
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", message)
+		return false
+	}
+}
+
+func clampOutboundConfigWithEnterpriseLock(cfg outboundguard.Config, lock policy.AutoReviewLock) outboundguard.Config {
+	cfg = outboundguard.NormalizeConfig(cfg)
+	if !lock.Locked {
+		return cfg
+	}
+	cfg.Enabled = true
+	if lock.MaxOutboundRPM > 0 && cfg.MaxRequestsPerMinute > lock.MaxOutboundRPM {
+		cfg.MaxRequestsPerMinute = lock.MaxOutboundRPM
+	}
+	if lock.MaxOutboundRPH > 0 && cfg.MaxRequestsPerHour > lock.MaxOutboundRPH {
+		cfg.MaxRequestsPerHour = lock.MaxOutboundRPH
+	}
+	if cfg.MaxRequestsPerHour < cfg.MaxRequestsPerMinute {
+		cfg.MaxRequestsPerHour = cfg.MaxRequestsPerMinute
+	}
+	if lock.MaxConsecutiveErrors > 0 && cfg.ConsecutiveErrorThreshold > lock.MaxConsecutiveErrors {
+		cfg.ConsecutiveErrorThreshold = lock.MaxConsecutiveErrors
+	}
+	return cfg
+}
+
 func (a *App) updateAutoReviewConfig(c *gin.Context) {
 	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
@@ -222,6 +261,11 @@ func (a *App) updateAutoReviewConfig(c *gin.Context) {
 	if !a.decodeLocalAiLabJSON(c, &req, "Invalid Auto-review config patch.") {
 		return
 	}
+	if req.CircuitBreaker != nil {
+		if !a.requireEnterpriseOutboundGuardAdmin(c, "autoreview_breaker_config_denied", "Only organization administrators can modify tenant outbound circuit breaker settings.") {
+			return
+		}
+	}
 
 	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
 	enabled := true
@@ -232,49 +276,63 @@ func (a *App) updateAutoReviewConfig(c *gin.Context) {
 	if req.LocalModel != nil && req.LocalModel.PreferLocalModel != nil {
 		preferLocal = *req.LocalModel.PreferLocalModel
 	}
-	breakerEnabled := true
-	maxRPM := 15
-	maxRPH := 80
-	maxConsec := 3
-	baseCooldown := 900
-	maxCooldown := 7200
+
+	// Merge partial PATCH onto the current tenant config (clamped to any org lock)
+	// and normalize BEFORE validating against enterprise ceilings so benign
+	// partial updates do not false-positive 403 and explicit 0 cannot bypass caps.
+	nextBreaker := clampOutboundConfigWithEnterpriseLock(a.outboundGuardService().GetTenantConfig(tenantID), entLock)
 	if req.CircuitBreaker != nil {
 		if req.CircuitBreaker.Enabled != nil {
-			breakerEnabled = *req.CircuitBreaker.Enabled
+			nextBreaker.Enabled = *req.CircuitBreaker.Enabled
 		}
 		if req.CircuitBreaker.MaxRequestsPerMinute != nil {
-			maxRPM = *req.CircuitBreaker.MaxRequestsPerMinute
+			nextBreaker.MaxRequestsPerMinute = *req.CircuitBreaker.MaxRequestsPerMinute
 		}
 		if req.CircuitBreaker.MaxRequestsPerHour != nil {
-			maxRPH = *req.CircuitBreaker.MaxRequestsPerHour
+			nextBreaker.MaxRequestsPerHour = *req.CircuitBreaker.MaxRequestsPerHour
 		}
 		if req.CircuitBreaker.ConsecutiveErrorThreshold != nil {
-			maxConsec = *req.CircuitBreaker.ConsecutiveErrorThreshold
+			nextBreaker.ConsecutiveErrorThreshold = *req.CircuitBreaker.ConsecutiveErrorThreshold
 		}
 		if req.CircuitBreaker.BaseCooldownSeconds != nil {
-			baseCooldown = *req.CircuitBreaker.BaseCooldownSeconds
+			nextBreaker.BaseCooldownSeconds = *req.CircuitBreaker.BaseCooldownSeconds
 		}
 		if req.CircuitBreaker.MaxCooldownSeconds != nil {
-			maxCooldown = *req.CircuitBreaker.MaxCooldownSeconds
+			nextBreaker.MaxCooldownSeconds = *req.CircuitBreaker.MaxCooldownSeconds
 		}
+		nextBreaker = outboundguard.NormalizeConfig(nextBreaker)
 	}
-	if err := policy.ValidateAutoReviewConfigUpdate(entLock, enabled, preferLocal, breakerEnabled, maxRPM, maxRPH, maxConsec); err != nil {
+	if err := policy.ValidateAutoReviewConfigUpdate(
+		entLock,
+		enabled,
+		preferLocal,
+		nextBreaker.Enabled,
+		nextBreaker.MaxRequestsPerMinute,
+		nextBreaker.MaxRequestsPerHour,
+		nextBreaker.ConsecutiveErrorThreshold,
+	); err != nil {
 		a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, err.Error())
 		return
 	}
 
-	// Update TeamHub-side outbound guard limits immediately for connectors & web search.
-	a.outboundGuardService().UpdateTenantConfig(tenantID, outboundguard.Config{
-		Enabled:                   breakerEnabled,
-		MaxRequestsPerMinute:      maxRPM,
-		MaxRequestsPerHour:        maxRPH,
-		ConsecutiveErrorThreshold: maxConsec,
-		BaseCooldownSeconds:       baseCooldown,
-		MaxCooldownSeconds:        maxCooldown,
-	})
+	// Update TeamHub-side outbound guard limits only when circuit_breaker was patched.
+	if req.CircuitBreaker != nil {
+		nextBreaker = clampOutboundConfigWithEnterpriseLock(nextBreaker, entLock)
+		a.outboundGuardService().UpdateTenantConfig(tenantID, nextBreaker)
+	}
 
 	if online {
 		payload, _ := convertJSON[map[string]any](req)
+		if req.CircuitBreaker != nil && payload != nil {
+			if cb, ok := payload["circuit_breaker"].(map[string]any); ok {
+				cb["enabled"] = nextBreaker.Enabled
+				cb["max_requests_per_minute"] = nextBreaker.MaxRequestsPerMinute
+				cb["max_requests_per_hour"] = nextBreaker.MaxRequestsPerHour
+				cb["consecutive_error_threshold"] = nextBreaker.ConsecutiveErrorThreshold
+				cb["base_cooldown_seconds"] = nextBreaker.BaseCooldownSeconds
+				cb["max_cooldown_seconds"] = nextBreaker.MaxCooldownSeconds
+			}
+		}
 		if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_update_config", payload); err != nil {
 			if a.writeAutoReviewDaemonError(c, err) {
 				return
@@ -366,6 +424,9 @@ func (a *App) deleteAutoReviewRule(c *gin.Context) {
 func (a *App) resetAutoReviewCircuitBreaker(c *gin.Context) {
 	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	if !a.requireEnterpriseOutboundGuardAdmin(c, "autoreview_breaker_reset_denied", "Only organization administrators can reset tenant outbound circuit breakers.") {
 		return
 	}
 	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)

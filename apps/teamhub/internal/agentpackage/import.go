@@ -686,6 +686,20 @@ func parseAgentFiles(slug string, files map[string][]byte, encrypted, runSecretS
 			if entry.CadenceKind != "" && len(entry.Trigger) > 0 {
 				return ParsedPackage{}, fmt.Errorf("%w: routine %q cannot declare both cadence_kind and trigger", ErrInvalidArchive, entry.Name)
 			}
+			if entry.CadenceKind == "event_listener" {
+				if len(entry.EventRules) == 0 || len(entry.EventRules) > 8 {
+					return ParsedPackage{}, fmt.Errorf("%w: event_listener routine %q requires 1..8 event_rules", ErrInvalidArchive, entry.Name)
+				}
+				entry.EventRules, _ = sanitizeRoutineEventRules(entry.EventRules)
+				if len(entry.EventRules) == 0 {
+					return ParsedPackage{}, fmt.Errorf("%w: event_listener routine %q has no valid event_rules", ErrInvalidArchive, entry.Name)
+				}
+				if routineEventRulesNeedWebhookRebind(entry.EventRules) {
+					warnings = append(warnings, fmt.Sprintf("Event-listener routine %q requires rebinding a webhook endpoint on this workspace before enabling.", entry.Name))
+				}
+			} else if len(entry.EventRules) > 0 {
+				return ParsedPackage{}, fmt.Errorf("%w: routine %q declares event_rules without cadence_kind=event_listener", ErrInvalidArchive, entry.Name)
+			}
 			if entry.Enabled {
 				entry.WasEnabled = true
 				stripped = append(stripped, StrippedItem{

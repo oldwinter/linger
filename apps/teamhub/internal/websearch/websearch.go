@@ -197,13 +197,34 @@ func (f *Failure) KeyFailure() bool {
 
 // Request is one search or page open.
 type Request struct {
-	Command string   `json:"command"`
-	Backend Backend  `json:"backend,omitempty"`
-	Query   string   `json:"query,omitempty"`
-	Limit   int      `json:"limit,omitempty"`
-	Recency string   `json:"recency,omitempty"`
-	Sites   []string `json:"sites,omitempty"`
-	URL     string   `json:"url,omitempty"`
+	Command  string   `json:"command"`
+	Backend  Backend  `json:"backend,omitempty"`
+	Query    string   `json:"query,omitempty"`
+	Limit    int      `json:"limit,omitempty"`
+	Recency  string   `json:"recency,omitempty"`
+	Sites    []string `json:"sites,omitempty"`
+	URL      string   `json:"url,omitempty"`
+	TenantID string   `json:"-"`
+}
+
+type tenantContextKey struct{}
+
+// WithTenantID attaches the calling tenant ID to ctx so outbound rate-limit
+// accounting stays strictly isolated per tenant.
+func WithTenantID(ctx context.Context, tenantID string) context.Context {
+	trimmed := strings.TrimSpace(tenantID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, tenantContextKey{}, trimmed)
+}
+
+func tenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(tenantContextKey{}).(string)
+	return strings.TrimSpace(val)
 }
 
 // Result is one search result.
@@ -810,8 +831,12 @@ func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
 			guardTarget = norm
 		}
 	}
+	guardTenantID := strings.TrimSpace(request.TenantID)
+	if guardTenantID == "" {
+		guardTenantID = tenantIDFromContext(ctx)
+	}
 	if s.outboundGuard != nil {
-		if check := s.outboundGuard.CheckAndConsume("", guardTarget); !check.Allowed {
+		if check := s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget); !check.Allowed {
 			return Outcome{}, &Failure{
 				Code:       CodeRateLimited,
 				Backend:    b,
@@ -831,9 +856,9 @@ func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
 	var failure *Failure
 	if s.outboundGuard != nil {
 		if err == nil {
-			s.outboundGuard.RecordOutcome("", guardTarget, 200, 0)
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 200, 0)
 		} else if errors.As(err, &failure) && failure.Code == CodeRateLimited {
-			s.outboundGuard.RecordOutcome("", guardTarget, 429, failure.RetryAfter)
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
 		}
 	}
 	switch {

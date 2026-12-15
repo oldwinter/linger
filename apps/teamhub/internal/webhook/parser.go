@@ -50,14 +50,31 @@ func ParseEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[
 func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {
 	subjectFromVal := extractSafeSubject(doc, endpoint.Filters.SubjectFrom, endpoint.ID)
 
+	var (
+		parsed parsedWebhook
+		err    error
+	)
 	switch endpoint.Adapter {
 	case AdapterGitHub:
-		return parseGitHubWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
+		parsed, err = parseGitHubWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	case AdapterLinear:
-		return parseLinearWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
+		parsed, err = parseLinearWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	default:
-		return parseGenericWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
+		parsed, err = parseGenericWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	}
+	if err != nil {
+		return parsedWebhook{}, err
+	}
+	parsed.EventType = sanitizeWebhookString(parsed.EventType)
+	parsed.DeliveryID = sanitizeWebhookString(parsed.DeliveryID)
+	parsed.SubjectKey = sanitizeWebhookString(parsed.SubjectKey)
+	parsed.DedupeKey = sanitizeWebhookString(parsed.DedupeKey)
+	parsed.Event.Source = sanitizeWebhookString(parsed.Event.Source)
+	parsed.Event.ExternalID = sanitizeWebhookString(parsed.Event.ExternalID)
+	parsed.Event.State = sanitizeWebhookString(parsed.Event.State)
+	parsed.Event.Kind = sanitizeWebhookString(parsed.Event.Kind)
+	parsed.Event.Summary = sanitizeWebhookString(parsed.Event.Summary)
+	return parsed, nil
 }
 
 func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
@@ -672,7 +689,7 @@ func joinNonEmpty(sep string, values ...string) string {
 // brackets so external text cannot close enclosing XML-style data fences, and
 // caps length.
 func sanitizeLine(raw string, maxRunes int) string {
-	cleaned := strings.NewReplacer("\x00", "", "\r", " ", "\n", " ", "<", "[", ">", "]").Replace(strings.TrimSpace(raw))
+	cleaned := strings.NewReplacer("\x00", "", "\r", " ", "\n", " ", "<", "[", ">", "]").Replace(strings.ToValidUTF8(strings.TrimSpace(raw), ""))
 	runes := []rune(cleaned)
 	if len(runes) > maxRunes {
 		return fmt.Sprintf("%s...", string(runes[:maxRunes]))
@@ -685,7 +702,7 @@ func sanitizeLine(raw string, maxRunes int) string {
 // text fields (run name, commit title, branch, path) can never spoof reserved
 // tokens such as "[conclusion=failure]".
 func sanitizeWorkflowUntrustedLine(raw string, maxRunes int) string {
-	cleaned := strings.NewReplacer("\x00", "", "\r", " ", "\n", " ", "<", "［", ">", "］", "[", "［", "]", "］").Replace(strings.TrimSpace(raw))
+	cleaned := strings.NewReplacer("\x00", "", "\r", " ", "\n", " ", "<", "［", ">", "］", "[", "［", "]", "］").Replace(strings.ToValidUTF8(strings.TrimSpace(raw), ""))
 	runes := []rune(cleaned)
 	if len(runes) > maxRunes {
 		return fmt.Sprintf("%s...", string(runes[:maxRunes]))

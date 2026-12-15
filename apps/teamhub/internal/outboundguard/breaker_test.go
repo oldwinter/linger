@@ -1,6 +1,7 @@
 package outboundguard
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -54,4 +55,91 @@ func TestOutboundGuardWindowAndConsecutive429TripAndReset(t *testing.T) {
 	if blocked := svc.CheckAndConsume("t1", "https://resy.com/slots"); blocked.Allowed {
 		t.Fatalf("expected resy.com blocked while circuit open")
 	}
+}
+
+func TestOutboundGuardTenantIsolationOverflowAndHardBucketCap1511(t *testing.T) {
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	svc := New(func() time.Time { return now })
+
+	t.Run("cross_tenant_and_unscoped_strictly_isolated", func(t *testing.T) {
+		svc.UpdateTenantConfig("tenant_A", Config{
+			Enabled:                   true,
+			MaxRequestsPerMinute:      1,
+			MaxRequestsPerHour:        10,
+			ConsecutiveErrorThreshold: 1,
+			BaseCooldownSeconds:       600,
+			MaxCooldownSeconds:        3600,
+		})
+		_ = svc.CheckAndConsume("tenant_A", "https://secretcorp.com/api")
+		if res := svc.CheckAndConsume("tenant_A", "https://secretcorp.com/api"); res.Allowed {
+			t.Fatalf("expected tenant_A secretcorp.com to trip")
+		}
+		// Even unscoped empty-tenant traffic must never leak into tenant_B.
+		_ = svc.RecordOutcome("", "https://unscoped.internal/path", 429, time.Minute)
+
+		if alertsB := svc.ActiveAlerts("tenant_B"); len(alertsB) != 0 {
+			t.Fatalf("tenant_B leaked cross-tenant alerts: %+v", alertsB)
+		}
+		if statesB := svc.TargetStates("tenant_B"); len(statesB) != 0 {
+			t.Fatalf("tenant_B leaked cross-tenant target states: %+v", statesB)
+		}
+		if cleared := svc.Reset("tenant_B", "secretcorp.com"); cleared != 0 {
+			t.Fatalf("tenant_B reset cleared = %d, want 0", cleared)
+		}
+		if cleared := svc.Reset("tenant_B", "*"); cleared != 0 {
+			t.Fatalf("tenant_B wildcard reset cleared = %d, want 0", cleared)
+		}
+		if cleared := svc.Reset("", "*"); cleared != 0 {
+			t.Fatalf("empty tenant reset cleared = %d, want 0", cleared)
+		}
+		if res := svc.CheckAndConsume("tenant_A", "https://secretcorp.com/api"); res.Allowed {
+			t.Fatalf("tenant_A circuit must remain open after tenant_B reset attempt")
+		}
+	})
+
+	t.Run("huge_cooldown_clamped_against_int64_overflow", func(t *testing.T) {
+		saved := svc.UpdateTenantConfig("tenant_overflow", Config{
+			Enabled:                   true,
+			MaxRequestsPerMinute:      5,
+			MaxRequestsPerHour:        50,
+			ConsecutiveErrorThreshold: 1,
+			BaseCooldownSeconds:       10000000000,
+			MaxCooldownSeconds:        10000000000,
+		})
+		if saved.BaseCooldownSeconds > MaxAllowedCooldownSeconds || saved.MaxCooldownSeconds > MaxAllowedCooldownSeconds {
+			t.Fatalf("expected cooldowns clamped <= %d, got %+v", MaxAllowedCooldownSeconds, saved)
+		}
+		alert := svc.RecordOutcome("tenant_overflow", "https://rate.example.com/v1", 429, 0)
+		if alert == nil {
+			t.Fatalf("expected 429 to trip breaker")
+		}
+		cooldownUntil, err := time.Parse(time.RFC3339, alert.CooldownUntil)
+		if err != nil {
+			t.Fatalf("parse CooldownUntil %q: %v", alert.CooldownUntil, err)
+		}
+		if !cooldownUntil.After(now) {
+			t.Fatalf("CooldownUntil %s must be in the future relative to %s (overflow regression)", cooldownUntil, now)
+		}
+		if next := svc.CheckAndConsume("tenant_overflow", "https://rate.example.com/v1"); next.Allowed {
+			t.Fatalf("expected target blocked while circuit open after clamped cooldown")
+		}
+	})
+
+	t.Run("hard_bucket_cap_enforced_when_all_targets_open", func(t *testing.T) {
+		svc.UpdateTenantConfig("tenant_cap", Config{
+			Enabled:                   true,
+			MaxRequestsPerMinute:      5,
+			MaxRequestsPerHour:        50,
+			ConsecutiveErrorThreshold: 1,
+			BaseCooldownSeconds:       600,
+			MaxCooldownSeconds:        3600,
+		})
+		for i := range 300 {
+			_ = svc.RecordOutcome("tenant_cap", fmt.Sprintf("https://target-%03d.example.com/x", i), 429, 0)
+		}
+		states := svc.TargetStates("tenant_cap")
+		if len(states) > maxTargetsPerTenant {
+			t.Fatalf("tracked targets = %d, want <= %d", len(states), maxTargetsPerTenant)
+		}
+	})
 }

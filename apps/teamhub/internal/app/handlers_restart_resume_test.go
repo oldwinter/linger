@@ -121,6 +121,16 @@ func TestRestartResumeEnterpriseRBACAndRequestIDValidation(t *testing.T) {
 	if !isTenantAdminMutationPath("/v1/tenants/ten_ent/restart-resume-settings") {
 		t.Fatal("expected /v1/tenants/:id/restart-resume-settings to be a tenant admin mutation path")
 	}
+	for _, globalAdminPath := range []string{
+		"/v0/mobile/relays",
+		"/v0/mobile/relays/relay_1",
+		"/v0/local/runtime-modules",
+		"/v0/local/airgap",
+	} {
+		if !isTenantAdminMutationPath(globalAdminPath) {
+			t.Fatalf("expected %s to be classified as tenant admin mutation path", globalAdminPath)
+		}
+	}
 	if isTenantAdminMutationPath("/v1/tenants/ten_ent/restart-resume-shutdown-hint") {
 		t.Fatal("did not expect shutdown-hint to be classified as tenant admin mutation path")
 	}

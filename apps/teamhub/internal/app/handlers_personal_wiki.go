@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -159,6 +161,10 @@ func (a *App) listPersonalMemoryEntries(c *gin.Context) {
 // Capture, its Documents and what Memory already took in are kept.
 func (a *App) hideMeeting(c *gin.Context) {
 	captureSessionID := c.Param("captureSessionId")
+	if captureSessionID == "" || !utf8.ValidString(captureSessionID) || strings.ContainsRune(captureSessionID, 0) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture session ID is invalid")
+		return
+	}
 	wiki, err := a.currentPersonalWiki(c)
 	if a.writePersonalWikiError(c, "authorize meeting hide", err) {
 		return

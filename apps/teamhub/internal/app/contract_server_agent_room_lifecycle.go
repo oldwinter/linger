@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -239,7 +240,7 @@ func (a *App) deleteAgentRoom(c *gin.Context) {
 		return
 	}
 	roomID := strings.TrimSpace(req.RoomId)
-	if roomID == "" || len(roomID) > 128 || strings.ContainsAny(roomID, " \t\r\n") {
+	if roomID == "" || len(roomID) > 128 || !utf8.ValidString(roomID) || strings.ContainsAny(roomID, " \t\r\n\x00") {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Explicit room_id is required to delete a Room")
 		return
 	}

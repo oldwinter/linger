@@ -1181,6 +1181,8 @@ func (s *Service) recordDelivery(
 ) error {
 	if summary == nil {
 		summary = map[string]any{}
+	} else {
+		summary = sanitizeWebhookJSONMap(summary)
 	}
 	encoded, err := json.Marshal(summary)
 	if err != nil {
@@ -1198,14 +1200,14 @@ func (s *Service) recordDelivery(
 		TenantID:         ep.TenantID,
 		OwnerActorID:     ep.OwnerActorID,
 		Adapter:          string(ep.Adapter),
-		EventType:        truncateString(eventType, 200),
-		SubjectKey:       truncateString(subjectKey, 512),
-		DedupeKey:        truncateString(dedupeKey, 256),
+		EventType:        truncateString(sanitizeWebhookString(eventType), 200),
+		SubjectKey:       truncateString(sanitizeWebhookString(subjectKey), 512),
+		DedupeKey:        truncateString(sanitizeWebhookString(dedupeKey), 256),
 		Status:           status,
 		HttpStatus:       int32(httpStatus),
 		PayloadSummary:   encoded,
 		SanitizedHeaders: encodedHeaders,
-		ErrorCode:        truncateString(errorCode, 128),
+		ErrorCode:        truncateString(sanitizeWebhookString(errorCode), 128),
 		ReceivedAt:       pgtype.Timestamptz{Time: receivedAt.UTC(), Valid: true},
 	})
 	return err
@@ -1215,6 +1217,9 @@ func validateTargets(ctx context.Context, queries *store.Queries, auth Authority
 	var outRoom, outAgent pgtype.Text
 	if roomID != nil && strings.TrimSpace(*roomID) != "" {
 		trimmed := strings.TrimSpace(*roomID)
+		if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
+			return pgtype.Text{}, pgtype.Text{}, ErrInvalid
+		}
 		if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
 			RoomID:       trimmed,
 			TenantID:     auth.TenantID,
@@ -1229,6 +1234,9 @@ func validateTargets(ctx context.Context, queries *store.Queries, auth Authority
 	}
 	if agentID != nil && strings.TrimSpace(*agentID) != "" {
 		trimmed := strings.TrimSpace(*agentID)
+		if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
+			return pgtype.Text{}, pgtype.Text{}, ErrInvalid
+		}
 		if _, err := queries.ValidateWebhookTargetAgent(ctx, store.ValidateWebhookTargetAgentParams{
 			AgentActorID: trimmed,
 			TenantID:     auth.TenantID,

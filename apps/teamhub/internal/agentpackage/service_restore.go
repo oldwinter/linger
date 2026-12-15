@@ -693,7 +693,7 @@ func (s *Service) loadAgentSchedules(ctx context.Context, tenantID, agentActorID
 		SELECT r.id, r.name, COALESCE(r.cadence_kind, ''), r.timezone, COALESCE(r.cron_expression, ''),
 		       r.hour, r.minute, r.weekdays, r.interval_minutes, r.run_at,
 		       COALESCE(r.wait_event_source, ''), COALESCE(r.wait_event_key, ''), r.wait_event_kinds,
-		       r."trigger", r.instruction, COALESCE(r.model_override, ''), r.enabled,
+		       r.event_rules, r."trigger", r.instruction, COALESCE(r.model_override, ''), r.enabled,
 		       (r.precheck_command IS NOT NULL AND r.precheck_command <> '') AS has_precheck,
 		       CASE WHEN rm.direct_agent_actor_id IS NOT NULL THEN 'direct' ELSE 'group' END AS room_kind,
 		       COALESCE(rm.name, '') AS room_name
@@ -715,6 +715,7 @@ func (s *Service) loadAgentSchedules(ctx context.Context, tenantID, agentActorID
 			item                          RawScheduleInput
 			hour, minute, intervalMinutes pgtype.Int4
 			runAt                         pgtype.Timestamptz
+			eventRulesRaw                 []byte
 			triggerRaw                    []byte
 			roomKind, roomName            string
 		)
@@ -732,6 +733,7 @@ func (s *Service) loadAgentSchedules(ctx context.Context, tenantID, agentActorID
 			&item.WaitEventSource,
 			&item.WaitEventKey,
 			&item.WaitEventKinds,
+			&eventRulesRaw,
 			&triggerRaw,
 			&item.Instruction,
 			&item.ModelOverride,
@@ -757,6 +759,28 @@ func (s *Service) loadAgentSchedules(ctx context.Context, tenantID, agentActorID
 		if runAt.Valid {
 			t := runAt.Time.UTC()
 			item.RunAt = &t
+		}
+		if len(eventRulesRaw) > 0 {
+			var rules []reminder.EventRule
+			if json.Unmarshal(eventRulesRaw, &rules) == nil && len(rules) > 0 {
+				portable := make([]RoutineEventRule, 0, len(rules))
+				for _, rule := range rules {
+					portable = append(portable, RoutineEventRule{
+						Source:             rule.Source,
+						Event:              rule.Event,
+						In:                 slices.Clone(rule.In),
+						Subject:            rule.Subject,
+						Contains:           rule.Contains,
+						From:               slices.Clone(rule.From),
+						Except:             slices.Clone(rule.Except),
+						Label:              rule.Label,
+						Project:            rule.Project,
+						NeedsWebhookRebind: strings.TrimSpace(rule.WebhookID) != "",
+						WebhookID:          strings.TrimSpace(rule.WebhookID),
+					})
+				}
+				item.EventRules = portable
+			}
 		}
 		if len(triggerRaw) > 0 {
 			var specs []reminder.ListenerSpec
@@ -1033,6 +1057,9 @@ func (s *Service) insertDisabledRoutines(
 			warnings = append(warnings, fmt.Sprintf("Routine %q could not be created: %v", entry.Name, err))
 			continue
 		}
+		if entry.CadenceKind == "event_listener" && routineEventRulesNeedWebhookRebind(entry.EventRules) {
+			warnings = append(warnings, fmt.Sprintf("Event-listener routine %q was imported disabled; rebind its webhook endpoint before enabling.", entry.Name))
+		}
 		existingKeys[dedupeKey] = true
 		imported++
 	}
@@ -1141,9 +1168,50 @@ func buildDisabledReminderParams(
 			params.WaitEventKinds = slices.Clone(entry.WaitEventKinds)
 		}
 		return params, true
+	case "event_listener":
+		ownerID := strings.TrimSpace(sponsorActorID)
+		if ownerID == "" || len(entry.EventRules) == 0 || len(entry.EventRules) > 8 {
+			return store.CreateRoomReminderParams{}, false
+		}
+		rules := make([]reminder.EventRule, 0, len(entry.EventRules))
+		for _, rule := range entry.EventRules {
+			src := strings.TrimSpace(rule.Source)
+			evt := strings.TrimSpace(rule.Event)
+			if src == "" || evt == "" {
+				return store.CreateRoomReminderParams{}, false
+			}
+			rules = append(rules, reminder.EventRule{
+				Source:   src,
+				Event:    evt,
+				In:       slices.Clone(rule.In),
+				Subject:  strings.TrimSpace(rule.Subject),
+				Contains: strings.TrimSpace(rule.Contains),
+				From:     slices.Clone(rule.From),
+				Except:   slices.Clone(rule.Except),
+				Label:    strings.TrimSpace(rule.Label),
+				Project:  strings.TrimSpace(rule.Project),
+			})
+		}
+		rulesJSON, err := json.Marshal(rules)
+		if err != nil {
+			return store.CreateRoomReminderParams{}, false
+		}
+		params.CadenceKind = pgtype.Text{String: "event_listener", Valid: true}
+		params.EventRules = rulesJSON
+		params.EventOwnerActorID = pgtype.Text{String: ownerID, Valid: true}
+		return params, true
 	default:
 		return store.CreateRoomReminderParams{}, false
 	}
+}
+
+func routineEventRulesNeedWebhookRebind(rules []RoutineEventRule) bool {
+	for _, r := range rules {
+		if r.NeedsWebhookRebind || strings.EqualFold(strings.TrimSpace(r.Source), "webhook") {
+			return true
+		}
+	}
+	return false
 }
 
 type fallbackPlacement struct {
