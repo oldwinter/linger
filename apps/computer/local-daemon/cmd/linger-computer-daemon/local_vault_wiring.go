@@ -23,14 +23,15 @@ func maybeDispatchLocalCLI() {
 	}
 }
 
-func openDaemonVaults(stateDir string) (*vaults.Service, *credvault.Service, func() error, error) {
+func openDaemonVaults(stateDir string, allowHeadlessPrivateFSFallback ...bool) (*vaults.Service, *credvault.Service, func() error, error) {
 	localVaults, err := vaults.NewService(vaults.ServiceOptions{StateDirectory: stateDir})
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	allowFallback := len(allowHeadlessPrivateFSFallback) > 0 && allowHeadlessPrivateFSFallback[0]
 	credentialVault, err := credvault.NewService(credvault.ServiceOptions{
 		StateDirectory:         stateDir,
-		AllowPrivateFSFallback: true,
+		AllowPrivateFSFallback: allowFallback,
 	})
 	if err != nil {
 		_ = localVaults.Close()

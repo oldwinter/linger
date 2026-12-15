@@ -245,11 +245,144 @@ describe("CredentialVaultBridge & IPC guards", () => {
 
     const cleared = await bridge.clearAll();
     expect(cleared).toEqual({ ok: true, removedCount: 1 });
+    await expect(
+      fs.stat(path.join(dir, CREDENTIAL_VAULT_KEY_FILENAME)),
+    ).rejects.toThrow();
 
     // No secret values or master key base64 may ever appear in logs.
     const serializedLogs = JSON.stringify(logs);
     expect(serializedLogs).not.toContain("UltraSecretVaultPassword!77");
     expect(serializedLogs).not.toContain("OneTimeSecretPassword!88");
+  });
+
+  it("refuses Linux basic_text safeStorage without falling back to daemon privatefs (#1546)", async () => {
+    const dir = await makeTempDir();
+    const basicTextStorage = createAesMockSafeStorage({
+      backend: "basic_text",
+    });
+    const keyring = new CredentialVaultKeyring({
+      storageDir: dir,
+      safeStorage: basicTextStorage,
+      platform: "linux",
+    });
+
+    const requestDaemon = vi.fn(async (method: string, reqPath: string) => {
+      if (reqPath === "/credential-vault/status") {
+        return {
+          status: 200,
+          body: {
+            available: true,
+            storage_backend: "privatefs",
+            locked: false,
+            entry_count: 0,
+          },
+        };
+      }
+      throw new Error(`unexpected daemon call: ${method} ${reqPath}`);
+    });
+
+    const bridge = new CredentialVaultBridge({ keyring, requestDaemon });
+    const status = await bridge.status();
+    expect(status.available).toBe(false);
+    expect(status.storageBackend).toBe("unavailable");
+    expect(status.degradedReason).toMatch(/basic_text/i);
+
+    await expect(
+      bridge.save({
+        kind: "login",
+        title: "ERP Prod",
+        domains: ["erp.acme.com"],
+        username: "alice",
+        password: "MustNeverPersistUnderBasicText!",
+      }),
+    ).rejects.toThrow(/basic_text/i);
+    // Must never send POST /credential-vault/entries or /unlock when safeStorage refuses.
+    expect(
+      requestDaemon.mock.calls.some(
+        ([method, p]) =>
+          method === "POST" &&
+          (p === "/credential-vault/entries" ||
+            p === "/credential-vault/unlock"),
+      ),
+    ).toBe(false);
+  });
+
+  it("automatically re-unlocks and retries once when daemon restarts and returns 423 VAULT_LOCKED (#1546)", async () => {
+    const dir = await makeTempDir();
+    const safeStorage = createAesMockSafeStorage();
+    const keyring = new CredentialVaultKeyring({
+      storageDir: dir,
+      safeStorage,
+      platform: "darwin",
+    });
+
+    let daemonLocked = true;
+    let unlockCount = 0;
+    const requestDaemon = vi.fn(async (method: string, reqPath: string) => {
+      if (reqPath === "/credential-vault/unlock" && method === "POST") {
+        unlockCount += 1;
+        daemonLocked = false;
+        return { status: 200, body: { available: true, locked: false } };
+      }
+      if (daemonLocked) {
+        return {
+          status: 423,
+          body: {
+            error: {
+              code: "VAULT_LOCKED",
+              message: "Local credential vault is locked",
+            },
+          },
+        };
+      }
+      if (reqPath === "/credential-vault/entries" && method === "POST") {
+        return {
+          status: 200,
+          body: {
+            vault_ref: "vault_erp_prod",
+            kind: "login",
+            title: "ERP Prod",
+            domains: ["erp.acme.com"],
+            allow_agent_read: false,
+            available_fields: ["username", "password"],
+            created_at: "2026-12-15T00:00:00Z",
+            updated_at: "2026-12-15T00:00:00Z",
+          },
+        };
+      }
+      if (reqPath === "/credential-vault/entries/reveal" && method === "POST") {
+        return {
+          status: 200,
+          body: {
+            vault_ref: "vault_erp_prod",
+            kind: "login",
+            username: "alice",
+            password: "RecoveredPassword!1",
+          },
+        };
+      }
+      return { status: 200, body: { ok: true } };
+    });
+
+    const bridge = new CredentialVaultBridge({ keyring, requestDaemon });
+
+    // First save unlocks the daemon once.
+    await bridge.save({
+      kind: "login",
+      title: "ERP Prod",
+      domains: ["erp.acme.com"],
+      username: "alice",
+      password: "RecoveredPassword!1",
+    });
+    expect(unlockCount).toBe(1);
+
+    // Simulate local-daemon restart wiping in-memory master key.
+    daemonLocked = true;
+
+    // Next reveal hits 423 VAULT_LOCKED, resets #daemonUnlocked, re-unlocks, and succeeds.
+    const revealed = await bridge.reveal("vault_erp_prod");
+    expect(revealed.password).toBe("RecoveredPassword!1");
+    expect(unlockCount).toBe(2);
   });
 
   it("enforces strict Zod validation on IPC handlers and rejects unknown keys or invalid vault_ref", async () => {

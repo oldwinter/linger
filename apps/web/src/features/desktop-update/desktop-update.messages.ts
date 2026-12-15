@@ -56,6 +56,8 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
     "LingerX couldn't check whether a newer version is available. Verify your network or proxy settings and check again.",
   notesEmptyFallback:
     "Detailed release notes aren't available for this version. It includes general improvements and stability fixes.",
+  notesLatestFallbackLead:
+    "Detailed notes for this build aren't bundled yet. Showing latest release notes (v{version}):",
   notesUpToDate: "You are running the latest available version of LingerX.",
 
   // Footer action buttons
@@ -73,6 +75,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   checkAgain: "Check Again",
   checkForUpdates: "Check for Updates",
   checkingCta: "Checking…",
+  viewReleaseNotes: "View Release Notes",
 
   // 5-second What's New Highlight gift rail & guard report
   giftTitle: "What's New Highlight",

@@ -152,9 +152,6 @@ export class CredentialVaultKeyring {
           : {}),
       };
     }
-    if (!sealed) {
-      return { safeStorageAvailable: true, hasSealedKey: false };
-    }
     const probeReason = this.#probeUnavailableReason();
     return {
       safeStorageAvailable: probeReason === undefined,
@@ -344,6 +341,12 @@ export class CredentialVaultKeyring {
   }
 }
 
+function isVaultLockedResponse(res: DaemonControlHttpResult): boolean {
+  if (res.status !== 423) return false;
+  const doc = res.body as { error?: { code?: unknown } } | null;
+  return doc?.error?.code === undefined || doc.error.code === "VAULT_LOCKED";
+}
+
 function extractError(res: DaemonControlHttpResult): string {
   const doc = res.body as {
     error?: { code?: unknown; message?: unknown };
@@ -403,14 +406,29 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
         entry_count?: number;
         degraded_reason?: string;
       };
+      if (!passive.safeStorageAvailable) {
+        return {
+          available: false,
+          storageBackend: "unavailable",
+          locked: passive.hasSealedKey,
+          entryCount:
+            typeof body.entry_count === "number" &&
+            Number.isFinite(body.entry_count)
+              ? body.entry_count
+              : 0,
+          ...(passive.degradedReason || body.degraded_reason
+            ? { degradedReason: passive.degradedReason ?? body.degraded_reason }
+            : {}),
+        };
+      }
       const storageBackend: DesktopCredentialVaultBackend =
-        body.storage_backend && body.storage_backend !== "unavailable"
+        body.storage_backend &&
+        body.storage_backend !== "unavailable" &&
+        body.storage_backend !== "privatefs"
           ? body.storage_backend
-          : passive.safeStorageAvailable
-            ? "safe_storage"
-            : "unavailable";
+          : "safe_storage";
       return {
-        available: Boolean(body.available || passive.safeStorageAvailable),
+        available: true,
         storageBackend,
         locked: Boolean(body.locked),
         entryCount:
@@ -461,8 +479,7 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
   async save(
     input: DesktopCredentialVaultSaveInput,
   ): Promise<DesktopCredentialVaultEntrySummary> {
-    await this.#ensureUnlocked();
-    const res = await this.#requestDaemon(
+    const res = await this.#requestUnlockedDaemon(
       "POST",
       "/credential-vault/entries",
       input,
@@ -480,8 +497,7 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
     if (!VAULT_REF_RE.test(norm)) {
       throw new Error("Invalid vault_ref");
     }
-    await this.#ensureUnlocked();
-    const res = await this.#requestDaemon(
+    const res = await this.#requestUnlockedDaemon(
       "POST",
       "/credential-vault/entries/reveal",
       { vault_ref: norm },
@@ -497,8 +513,7 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
     if (!VAULT_REF_RE.test(norm)) {
       throw new Error("Invalid vault_ref");
     }
-    await this.#ensureUnlocked();
-    const res = await this.#requestDaemon(
+    const res = await this.#requestUnlockedDaemon(
       "POST",
       "/credential-vault/entries/delete",
       { vault_ref: norm },
@@ -518,6 +533,7 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
     if (res.status < 200 || res.status >= 300) {
       throw new Error(extractError(res));
     }
+    await this.#keyring.clearKey();
     this.#daemonUnlocked = false;
     const body = res.body as { removed_count?: unknown } | null;
     return {
@@ -530,14 +546,20 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
   async submitSecureForm(
     request: DesktopSecureFormSubmitRequest,
   ): Promise<DesktopSecureFormSubmitResult> {
-    if (request.save_to_vault || request.existing_vault_ref) {
-      await this.#ensureUnlocked();
-    }
-    const res = await this.#requestDaemon(
-      "POST",
-      "/credential-vault/secure-fill",
-      request,
+    const needsVault = Boolean(
+      request.save_to_vault || request.existing_vault_ref,
     );
+    const res = needsVault
+      ? await this.#requestUnlockedDaemon(
+          "POST",
+          "/credential-vault/secure-fill",
+          request,
+        )
+      : await this.#requestDaemon(
+          "POST",
+          "/credential-vault/secure-fill",
+          request,
+        );
     if (res.status < 200 || res.status >= 300) {
       throw new Error(extractError(res));
     }
@@ -558,24 +580,31 @@ export class CredentialVaultBridge implements DesktopCredentialVaultApi {
     };
   }
 
+  async #requestUnlockedDaemon(
+    method: "GET" | "POST",
+    reqPath: string,
+    body?: unknown,
+  ): Promise<DaemonControlHttpResult> {
+    await this.#ensureUnlocked();
+    const res = await this.#requestDaemon(method, reqPath, body);
+    if (!isVaultLockedResponse(res)) {
+      return res;
+    }
+    // Local daemon may have restarted and wiped its volatile master key;
+    // invalidate cached unlock state, re-push key once, and retry.
+    this.#daemonUnlocked = false;
+    await this.#ensureUnlocked();
+    return this.#requestDaemon(method, reqPath, body);
+  }
+
   async #ensureUnlocked(): Promise<void> {
     if (this.#daemonUnlocked) {
       return;
     }
     const loaded = await this.#keyring.loadOrCreateKey();
     if (!loaded.ok || !loaded.key) {
-      // Allow graceful operation if local-daemon is already unlocked with its
-      // own owner-only privatefs key, otherwise surface safeStorage error.
-      const st = await this.#requestDaemon("GET", "/credential-vault/status");
-      const body = st.body as { available?: boolean; locked?: boolean } | null;
-      if (
-        st.status >= 200 &&
-        st.status < 300 &&
-        body?.available &&
-        !body?.locked
-      ) {
-        return;
-      }
+      // Never fall back to a daemon privatefs key when OS Keychain / Electron
+      // safeStorage refuses (e.g. Linux basic_text). Fail closed immediately.
       throw new Error(
         loaded.degradedReason ??
           "OS Keychain / Electron safeStorage is unavailable.",

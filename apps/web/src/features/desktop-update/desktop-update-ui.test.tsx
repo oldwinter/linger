@@ -1442,4 +1442,68 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       desktopUpdateMessages.subWaitingBreaking.source,
     );
   });
+
+  it("falls back to latest available release notes and offers View Release Notes when idle Changelog lacks exact version (#1572)", async () => {
+    const openDownloadPage = vi.fn(async () => {});
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: {
+        appVersion: "0.9.0",
+        shellVersion: "0.9.0",
+        lastSeenChangelogVersion: "0.9.0",
+      },
+      changelog: SAMPLE_FEED,
+      openDownloadPage,
+    });
+
+    render(<DesktopUpdateEntry />);
+    act(() => {
+      expect(openDesktopUpdatePanel()).toBe(true);
+    });
+
+    const dialog = await screen.findByRole("dialog", { name: "LingerX 0.9.0" });
+    expect(
+      await within(dialog).findByText(
+        /Showing latest release notes \(v0\.1\.17\)/,
+      ),
+    ).toBeVisible();
+    expect(within(dialog).getByText(/Incremental hot updates:/)).toBeVisible();
+    const notesBtn = within(dialog).getByRole("button", {
+      name: desktopUpdateMessages.viewReleaseNotes.source,
+    });
+    expect(notesBtn).toBeVisible();
+    fireEvent.click(notesBtn);
+    expect(openDownloadPage).toHaveBeenCalledOnce();
+  });
+
+  it("still provides View Release Notes button in idle Changelog sheet when feed is completely empty (#1572)", async () => {
+    const openDownloadPage = vi.fn(async () => {});
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: {
+        appVersion: "0.9.0",
+        shellVersion: "0.9.0",
+        lastSeenChangelogVersion: "0.9.0",
+      },
+      changelog: null,
+      openDownloadPage,
+    });
+
+    render(<DesktopUpdateEntry />);
+    act(() => {
+      expect(openDesktopUpdatePanel()).toBe(true);
+    });
+
+    const dialog = await screen.findByRole("dialog", { name: "LingerX 0.9.0" });
+    expect(
+      await within(dialog).findByText(
+        desktopUpdateMessages.notesUpToDate.source,
+      ),
+    ).toBeVisible();
+    const notesBtn = within(dialog).getByRole("button", {
+      name: desktopUpdateMessages.viewReleaseNotes.source,
+    });
+    fireEvent.click(notesBtn);
+    expect(openDownloadPage).toHaveBeenCalledOnce();
+  });
 });

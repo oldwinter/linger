@@ -5,7 +5,12 @@
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { Translate } from "@/i18n/language";
 
-import { containsSecretPattern, redactInlineSecrets } from "./privacy-mask";
+import {
+  containsSecretPattern,
+  redactInlineSecrets,
+  sanitizePromptMarkdownText,
+  wrapUntrustedTeachTaskContext,
+} from "./privacy-mask";
 import { runTeachTaskSideChatPrompt } from "./side-chat-bridge";
 import {
   listActiveRedlineTexts,
@@ -70,7 +75,7 @@ export async function executeSafeSampleDryRun(input: {
   readonly pollTimeoutMs?: number;
 }): Promise<TeachTaskDryRunRecord> {
   const { client, roomId, draft, t } = input;
-  const safeSample = redactInlineSecrets(input.sampleInput.trim());
+  const safeSample = sanitizePromptMarkdownText(input.sampleInput);
   const preflight = evaluateDraftDryRunPreflight(draft, t);
   const nowIso = new Date().toISOString();
 
@@ -91,18 +96,21 @@ export async function executeSafeSampleDryRun(input: {
   const markdown = serializeDraftToSkillMarkdown(draft, t);
 
   if (client && roomId) {
+    const fencedDraft = wrapUntrustedTeachTaskContext(
+      markdown,
+      "teach_task_skill_draft",
+    );
+    const fencedSample = safeSample
+      ? wrapUntrustedTeachTaskContext(safeSample, "teach_task_dry_run_sample")
+      : "Safe sample input: (default mock sample)";
     const prompt = [
       "[SAFE DRY-RUN PREVIEW — DO NOT PERFORM REAL EXTERNAL ACTIONS]",
       "Walk through this personal Skill using only the harmless sample input below.",
       "Verify each step, confirm where masked credentials ({{vault_or_user_input}}) will be requested, and confirm where you will pause for user approval before external sending, form submission, or payment.",
       "Do NOT send messages, submit real forms, or make payments during this dry run.",
-      safeSample
-        ? `Safe sample input: ${safeSample}`
-        : "Safe sample input: (default mock sample)",
+      fencedSample,
       "",
-      "```markdown",
-      markdown,
-      "```",
+      fencedDraft,
     ].join("\n");
 
     const sideChat = await runTeachTaskSideChatPrompt({

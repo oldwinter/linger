@@ -720,6 +720,11 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 		h.mu.Unlock()
 		return
 	}
+	if (h.manager != nil && h.manager.vaultInjectionInFlight.Load() > 0) ||
+		(rec.op != nil && rec.op.isVaultScreenshotSuppressed()) {
+		h.mu.Unlock()
+		return
+	}
 	captureFn := captureOpenKitchenFrame
 	if h.captureFrameFn != nil {
 		captureFn = h.captureFrameFn
@@ -740,6 +745,11 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 	}
 	rec = h.sessions[sessionID]
 	if rec == nil || !isActiveOpenKitchenState(rec.state) {
+		h.mu.Unlock()
+		return
+	}
+	if (h.manager != nil && h.manager.vaultInjectionInFlight.Load() > 0) ||
+		(rec.op != nil && rec.op.isVaultScreenshotSuppressed()) {
 		h.mu.Unlock()
 		return
 	}
@@ -1286,6 +1296,26 @@ func (op *operation) checkBrowserAirgap(name string, args json.RawMessage) error
 	return nil
 }
 
+// checkBrowserAirgapForURL enforces Flight Mode against a verified live page URL.
+func (op *operation) checkBrowserAirgapForURL(targetURL string) error {
+	if !airgap.Enabled() {
+		return nil
+	}
+	trimmed := strings.TrimSpace(targetURL)
+	if trimmed == "" {
+		return op.recordBrowserAirgapBlock(vaultFillToolName)
+	}
+	if !isLoopbackOrLocalBrowserURL(trimmed) {
+		return op.recordBrowserAirgapBlock(trimmed)
+	}
+	if !strings.EqualFold(trimmed, "about:blank") {
+		if err := airgap.CheckURL(trimmed); err != nil {
+			return op.recordBrowserAirgapBlock(trimmed)
+		}
+	}
+	return nil
+}
+
 // runOpenKitchenBrowserCall wraps nativeBrowserCall with Flight Mode guard,
 // low-overhead throttled frame updates, Network Activity tracking, site-session
 // indexing, and automatic Take Over pause/resume without ever holding browser
@@ -1305,6 +1335,9 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	if err := op.checkBrowserAirgap(name, args); err != nil {
 		return nil, err
 	}
+	if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
+		return nil, ErrVaultScreenshotBlocked
+	}
 	if op.manager != nil && !op.manager.HasManagedBrowserTools() {
 		if op.manager.openKitchen != nil {
 			op.manager.openKitchen.RecordPackRequired(op)
@@ -1320,7 +1353,15 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 		hub.RecordStepStart(op, name, args)
 	}
 
-	result, err := op.nativeBrowserCallWithVaultPlaceholders(ctx, name, args)
+	var (
+		result json.RawMessage
+		err    error
+	)
+	if name == vaultFillToolName {
+		result, err = op.vaultFillCall(ctx, args)
+	} else {
+		result, err = op.nativeBrowserCallWithVaultPlaceholders(ctx, name, args)
+	}
 	if err != nil {
 		if op.openKitchenStopped.Load() {
 			return nil, ErrOpenKitchenStopped
@@ -1332,7 +1373,12 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	}
 
 	text, frameURLs, isErr := extractToolResultTextAndFrames(result)
-	observedURL, pageTitle := extractPageURLAndTitle(text)
+	var observedURL, pageTitle string
+	if isPageStateBrowserTool(name) {
+		if pageSection := extractStructuredPageSection(text); pageSection != "" {
+			observedURL, pageTitle = extractPageURLAndTitle(pageSection)
+		}
+	}
 	navURL := requestedNavigateURL(name, args)
 	effectiveURL := observedURL
 	if effectiveURL == "" {

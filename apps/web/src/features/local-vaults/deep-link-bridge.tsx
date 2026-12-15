@@ -55,7 +55,13 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
         const agents = page.items ?? [];
         const matched =
           agents.find((a) => a.actor.id === trimmed) ??
-          agents.find((a) => a.actor.handle?.toLowerCase() === stripped) ??
+          (stripped
+            ? agents.find(
+                (a) =>
+                  a.actor.handle?.trim().replace(/^@/, "").toLowerCase() ===
+                  stripped,
+              )
+            : undefined) ??
           agents.find(
             (a) => a.actor.display_name.toLowerCase() === trimmed.toLowerCase(),
           );

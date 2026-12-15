@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -13,9 +14,27 @@ import (
 )
 
 const (
-	vaultListToolName = "vault_list"
-	vaultFillToolName = "vault_fill"
+	vaultListToolName       = "vault_list"
+	vaultFillToolName       = "vault_fill"
+	vaultScreenshotGuardTTL = 30 * time.Second
 )
+
+// ErrVaultScreenshotBlocked is returned when browser_take_screenshot is called
+// while a credential fill is in flight or immediately after sensitive secrets
+// were injected into the current page.
+var ErrVaultScreenshotBlocked = errors.New("VAULT_SCREENSHOT_BLOCKED: screenshots are temporarily suppressed while credential vault secrets are injected on this page; submit or navigate away first")
+
+const vaultPasswordInputCheckJS = `(element) => {
+  const tag = element && element.tagName ? String(element.tagName).toLowerCase() : "";
+  const type = element && typeof element.type === "string" ? element.type.toLowerCase() : "";
+  return {
+    __lingerVaultTargetCheck: true,
+    tag,
+    type,
+    isPassword: tag === "input" && type === "password",
+    url: String(window.location.href || "")
+  };
+}`
 
 var vaultPlaceholderRE = regexp.MustCompile(`\{\{vault:(vault_[a-z0-9][a-z0-9_-]{1,63})\.([a-z0-9_]+)\}\}`)
 
@@ -55,11 +74,11 @@ func (op *operation) scrubSensitiveBytes(raw []byte) []byte {
 	}
 	out := raw
 	if op != nil && op.secretScrubber != nil {
-		out = op.secretScrubber.ScrubBytes(out)
+		out = op.secretScrubber.ScrubJSONBytes(out)
 	}
 	if op != nil {
 		if shared := op.manager.activeSecretScrubber(); shared != nil {
-			out = shared.ScrubBytes(out)
+			out = shared.ScrubJSONBytes(out)
 		}
 	}
 	return out
@@ -217,6 +236,214 @@ type vaultFillFieldSpec struct {
 	Type    string `json:"type"`
 }
 
+func (op *operation) beginVaultInjection() func() {
+	if op == nil {
+		return func() {}
+	}
+	op.vaultFillInFlight.Add(1)
+	if op.manager != nil {
+		op.manager.vaultInjectionInFlight.Add(1)
+	}
+	return func() {
+		op.vaultFillInFlight.Add(-1)
+		if op.manager != nil {
+			op.manager.vaultInjectionInFlight.Add(-1)
+		}
+	}
+}
+
+func normalizeGuardURL(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return strings.TrimSpace(rawURL)
+	}
+	parsed.Fragment = ""
+	parsed.RawQuery = ""
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + parsed.Path
+}
+
+func sameURLHost(a, b string) bool {
+	pa, errA := url.Parse(strings.TrimSpace(a))
+	pb, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || pa.Hostname() == "" || pb.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSuffix(pa.Hostname(), "."), strings.TrimSuffix(pb.Hostname(), "."))
+}
+
+func (op *operation) recordVaultSecretFilled(pageURL string) {
+	if op == nil {
+		return
+	}
+	op.vaultScreenGuardMu.Lock()
+	op.vaultScreenGuardURL = normalizeGuardURL(pageURL)
+	op.vaultScreenGuardUntil = time.Now().Add(vaultScreenshotGuardTTL)
+	op.vaultScreenGuardMu.Unlock()
+}
+
+func (op *operation) maybeClearVaultScreenshotGuardOnNavigate(newURL string) {
+	if op == nil || strings.TrimSpace(newURL) == "" {
+		return
+	}
+	norm := normalizeGuardURL(newURL)
+	op.vaultScreenGuardMu.Lock()
+	if op.vaultScreenGuardURL != "" && norm != op.vaultScreenGuardURL {
+		op.vaultScreenGuardURL = ""
+		op.vaultScreenGuardUntil = time.Time{}
+	}
+	op.vaultScreenGuardMu.Unlock()
+}
+
+func (op *operation) isVaultScreenshotSuppressed() bool {
+	if op == nil {
+		return false
+	}
+	if op.vaultFillInFlight.Load() > 0 {
+		return true
+	}
+	if op.manager != nil && op.manager.vaultInjectionInFlight.Load() > 0 {
+		return true
+	}
+	op.vaultScreenGuardMu.Lock()
+	until := op.vaultScreenGuardUntil
+	op.vaultScreenGuardMu.Unlock()
+	return !until.IsZero() && time.Now().Before(until)
+}
+
+func (op *operation) enforceVaultBrowserGuards(ctx context.Context, name string, args json.RawMessage) error {
+	if op == nil {
+		return nil
+	}
+	if op.openKitchenStopped.Load() {
+		return ErrOpenKitchenStopped
+	}
+	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+		if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {
+			if op.openKitchenStopped.Load() {
+				return ErrOpenKitchenStopped
+			}
+			return waitErr
+		}
+	}
+	if op.openKitchenStopped.Load() {
+		return ErrOpenKitchenStopped
+	}
+	if err := op.checkBrowserAirgap(name, args); err != nil {
+		return err
+	}
+	if err := op.refuseBrowserOnChromeSite(name, args); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (op *operation) callBrowserForVault(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	if op != nil && op.vaultBrowserCallFn != nil {
+		return op.vaultBrowserCallFn(ctx, name, args)
+	}
+	return op.nativeBrowserCall(ctx, name, args)
+}
+
+// queryLiveBrowserURL queries the live top-level page URL directly from the
+// active browser session. It NEVER trusts cached op.pages.current() or
+// untrusted tool output such as browser_console_messages.
+func (op *operation) queryLiveBrowserURL(ctx context.Context) (string, error) {
+	snapRaw, err := op.callBrowserForVault(ctx, "browser_snapshot", json.RawMessage(`{}`))
+	if err != nil {
+		return "", fmt.Errorf("VAULT_PAGE_UNKNOWN: cannot verify active browser domain: %w", err)
+	}
+	liveURL := extractPageURLFromToolResult(snapRaw)
+	if strings.TrimSpace(liveURL) == "" {
+		return "", errors.New("VAULT_PAGE_UNKNOWN: cannot verify active browser domain from live browser snapshot")
+	}
+	return liveURL, nil
+}
+
+func requiresPasswordInputDOM(fieldName string) bool {
+	switch strings.ToLower(strings.TrimSpace(fieldName)) {
+	case "password", "secret", "passphrase", "pin":
+		return true
+	default:
+		return false
+	}
+}
+
+type vaultTargetDOMCheck struct {
+	Marker     bool   `json:"__lingerVaultTargetCheck"`
+	Tag        string `json:"tag"`
+	Type       string `json:"type"`
+	IsPassword bool   `json:"isPassword"`
+	URL        string `json:"url"`
+}
+
+func parseVaultTargetDOMCheck(result json.RawMessage) (vaultTargetDOMCheck, bool) {
+	var reply struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(result, &reply) != nil || reply.IsError {
+		return vaultTargetDOMCheck{}, false
+	}
+	for _, item := range reply.Content {
+		if item.Type != "text" || !strings.Contains(item.Text, "__lingerVaultTargetCheck") {
+			continue
+		}
+		text := item.Text
+		// Scan for the JSON object containing our check marker inside Playwright's
+		// `### Result` output (or direct JSON response).
+		markerIdx := strings.Index(text, "__lingerVaultTargetCheck")
+		if markerIdx < 0 {
+			continue
+		}
+		start := strings.LastIndex(text[:markerIdx], "{")
+		if start < 0 {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(text[start:]))
+		var check vaultTargetDOMCheck
+		if err := dec.Decode(&check); err == nil && check.Marker {
+			return check, true
+		}
+	}
+	return vaultTargetDOMCheck{}, false
+}
+
+func verifyPasswordInputViaCaller(
+	ctx context.Context,
+	call func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error),
+	ref, elementLabel string,
+) (string, error) {
+	trimmedRef := strings.TrimSpace(ref)
+	if trimmedRef == "" {
+		return "", errors.New("VAULT_TARGET_NOT_PASSWORD: password field requires a valid target element ref")
+	}
+	label := strings.TrimSpace(elementLabel)
+	if label == "" {
+		label = "password"
+	}
+	evalArgs, err := json.Marshal(map[string]any{
+		"element":  label,
+		"ref":      trimmedRef,
+		"target":   trimmedRef,
+		"function": vaultPasswordInputCheckJS,
+	})
+	if err != nil {
+		return "", err
+	}
+	res, callErr := call(ctx, "browser_evaluate", evalArgs)
+	if callErr != nil {
+		return "", fmt.Errorf("VAULT_TARGET_NOT_PASSWORD: failed to verify target DOM element is <input type=\"password\">: %w", callErr)
+	}
+	check, ok := parseVaultTargetDOMCheck(res)
+	if !ok || !check.IsPassword || check.Tag != "input" || check.Type != "password" {
+		return "", fmt.Errorf("VAULT_TARGET_NOT_PASSWORD: refused to inject password into non-password DOM element (tag=%q type=%q); target must be <input type=\"password\">", check.Tag, check.Type)
+	}
+	return strings.TrimSpace(check.URL), nil
+}
+
 func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
 	svc := op.manager.getCredentialVault()
 	if svc == nil {
@@ -233,12 +460,6 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 	if len(params.Fields) == 0 || len(params.Fields) > 12 {
 		return nil, errors.New("INVALID_REQUEST: vault_fill requires 1 to 12 target fields")
 	}
-
-	pageURL, _ := op.pages.current()
-	if strings.TrimSpace(pageURL) == "" {
-		return nil, errors.New("VAULT_PAGE_UNKNOWN: cannot verify active browser domain; call browser_snapshot or browser_navigate first")
-	}
-
 	fieldNames := make([]string, 0, len(params.Fields))
 	for _, f := range params.Fields {
 		if strings.TrimSpace(f.Field) == "" || strings.TrimSpace(f.Ref) == "" {
@@ -247,11 +468,57 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 		fieldNames = append(fieldNames, f.Field)
 	}
 
-	resolved, err := svc.ResolveForFill(params.VaultRef, pageURL, fieldNames)
+	// Enforce Open Kitchen Stop / PauseGate, Flight Mode (Air-Gap), and Chrome
+	// site guards BEFORE touching the browser or decrypting any secret.
+	if err := op.enforceVaultBrowserGuards(ctx, vaultFillToolName, args); err != nil {
+		return nil, err
+	}
+
+	if op.manager != nil {
+		var releaseLane func()
+		var laneErr error
+		ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+		if laneErr != nil {
+			return nil, laneErr
+		}
+		defer releaseLane()
+	}
+
+	// Query LIVE top-level page URL directly from the browser (never cached op.pages).
+	liveURL, err := op.queryLiveBrowserURL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := op.checkBrowserAirgapForURL(liveURL); err != nil {
+		return nil, err
+	}
+	if err := op.refuseBrowserOnURL(liveURL); err != nil {
+		return nil, err
+	}
+
+	// Verify target DOM input type === "password" BEFORE resolving any password secret.
+	for _, f := range params.Fields {
+		if !requiresPasswordInputDOM(f.Field) {
+			continue
+		}
+		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, f.Ref, f.Element)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+		if evalURL != "" && !sameURLHost(liveURL, evalURL) {
+			return nil, errors.New("VAULT_DOMAIN_MISMATCH: active browser page host changed during password target verification")
+		}
+	}
+
+	resolved, err := svc.ResolveForFill(params.VaultRef, liveURL, fieldNames)
 	if err != nil {
 		return nil, err
 	}
 	defer resolved.Clear()
+
+	endInjection := op.beginVaultInjection()
+	defer endInjection()
+	op.recordVaultSecretFilled(liveURL)
 
 	// Register every resolved secret for output scrubbing BEFORE sending any
 	// input to Playwright so echoed snapshots or errors can never leak them.
@@ -305,7 +572,7 @@ func (op *operation) injectFieldsViaBrowser(
 			return err
 		}
 		defer credentialvault.ZeroBytes(typeArgs)
-		result, callErr := op.nativeBrowserCall(ctx, "browser_type", typeArgs)
+		result, callErr := op.callBrowserForVault(ctx, "browser_type", typeArgs)
 		if callErr != nil {
 			return callErr
 		}
@@ -342,7 +609,7 @@ func (op *operation) injectFieldsViaBrowser(
 		return err
 	}
 	defer credentialvault.ZeroBytes(fillArgs)
-	result, callErr := op.nativeBrowserCall(ctx, "browser_fill_form", fillArgs)
+	result, callErr := op.callBrowserForVault(ctx, "browser_fill_form", fillArgs)
 	if callErr != nil {
 		return callErr
 	}
@@ -351,7 +618,7 @@ func (op *operation) injectFieldsViaBrowser(
 	}
 	if submit {
 		pressArgs := json.RawMessage(`{"key":"Enter"}`)
-		_, _ = op.nativeBrowserCall(ctx, "browser_press_key", pressArgs)
+		_, _ = op.callBrowserForVault(ctx, "browser_press_key", pressArgs)
 	}
 	return nil
 }
@@ -361,19 +628,52 @@ func (op *operation) injectFieldsViaBrowser(
 // summaries and airgap checks never see plaintext secret bytes, and wipes the
 // resolved secret material immediately after nativeBrowserCall returns.
 func (op *operation) nativeBrowserCallWithVaultPlaceholders(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
-	resolvedArgs, cleanup, _, err := op.resolveVaultPlaceholders(name, args)
-	if err != nil {
-		return nil, err
+	if (name == "browser_fill_form" || name == "browser_type") && strings.Contains(string(args), "{{vault:") {
+		if op.manager != nil {
+			var releaseLane func()
+			var laneErr error
+			ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+			if laneErr != nil {
+				return nil, laneErr
+			}
+			defer releaseLane()
+		}
+		endInjection := op.beginVaultInjection()
+		defer endInjection()
+		resolvedArgs, cleanup, _, err := op.resolveVaultPlaceholders(ctx, name, args)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		return op.nativeBrowserCall(ctx, name, resolvedArgs)
 	}
-	defer cleanup()
-	return op.nativeBrowserCall(ctx, name, resolvedArgs)
+	return op.nativeBrowserCall(ctx, name, args)
+}
+
+func extractTargetRefFromMap(obj map[string]any) string {
+	for _, key := range []string{"ref", "target"} {
+		if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func extractElementLabelFromMap(obj map[string]any) string {
+	for _, key := range []string{"element", "name"} {
+		if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // resolveVaultPlaceholders intercepts Hark-Pro-style {{vault:<ref>.<field>}}
 // placeholders inside browser_fill_form / browser_type arguments right before
-// dispatching to Playwright, verifying domain binding at the drop point and
-// registering resolved secrets in the output scrubber.
-func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage) (resolvedArgs json.RawMessage, cleanup func(), substituted bool, err error) {
+// dispatching to Playwright, verifying live domain binding and password DOM
+// input type at the drop point and registering resolved secrets in the output
+// scrubber.
+func (op *operation) resolveVaultPlaceholders(ctx context.Context, name string, args json.RawMessage) (resolvedArgs json.RawMessage, cleanup func(), substituted bool, err error) {
 	noop := func() {}
 	if name != "browser_fill_form" && name != "browser_type" {
 		return args, noop, false, nil
@@ -385,9 +685,20 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 	if svc == nil {
 		return nil, noop, false, errors.New("VAULT_UNAVAILABLE: local credential vault is not enabled on this Computer")
 	}
-	pageURL, _ := op.pages.current()
-	if strings.TrimSpace(pageURL) == "" {
-		return nil, noop, false, errors.New("VAULT_PAGE_UNKNOWN: cannot verify active browser domain for vault placeholder resolution")
+	if err := op.enforceVaultBrowserGuards(ctx, name, args); err != nil {
+		return nil, noop, false, err
+	}
+
+	// Query LIVE top-level page URL directly from the browser (never cached op.pages).
+	liveURL, urlErr := op.queryLiveBrowserURL(ctx)
+	if urlErr != nil {
+		return nil, noop, false, urlErr
+	}
+	if err := op.checkBrowserAirgapForURL(liveURL); err != nil {
+		return nil, noop, false, err
+	}
+	if err := op.refuseBrowserOnURL(liveURL); err != nil {
+		return nil, noop, false, err
 	}
 
 	var payload map[string]any
@@ -402,7 +713,7 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 		}
 	}
 
-	resolveString := func(s string) (string, bool, error) {
+	resolveString := func(s, targetRef, targetLabel string) (string, bool, error) {
 		matches := vaultPlaceholderRE.FindAllStringSubmatch(s, -1)
 		if len(matches) == 0 {
 			return s, false, nil
@@ -410,7 +721,16 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 		out := s
 		for _, m := range matches {
 			token, ref, field := m[0], m[1], m[2]
-			fill, resErr := svc.ResolveForFill(ref, pageURL, []string{field})
+			if requiresPasswordInputDOM(field) {
+				evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, targetRef, targetLabel)
+				if verifyErr != nil {
+					return "", false, verifyErr
+				}
+				if evalURL != "" && !sameURLHost(liveURL, evalURL) {
+					return "", false, errors.New("VAULT_DOMAIN_MISMATCH: active browser page host changed during password target verification")
+				}
+			}
+			fill, resErr := svc.ResolveForFill(ref, liveURL, []string{field})
 			if resErr != nil {
 				return "", false, resErr
 			}
@@ -419,6 +739,7 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 			if sec == nil {
 				return "", false, errors.New("VAULT_FIELD_MISSING: referenced vault field is missing")
 			}
+			op.recordVaultSecretFilled(liveURL)
 			op.registerSecretForScrubbing(sec.Bytes())
 			out = strings.ReplaceAll(out, token, string(sec.Bytes()))
 		}
@@ -429,7 +750,7 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 	switch name {
 	case "browser_type":
 		if text, ok := payload["text"].(string); ok {
-			next, sub, resErr := resolveString(text)
+			next, sub, resErr := resolveString(text, extractTargetRefFromMap(payload), extractElementLabelFromMap(payload))
 			if resErr != nil {
 				clearAll()
 				return nil, noop, false, resErr
@@ -447,7 +768,7 @@ func (op *operation) resolveVaultPlaceholders(name string, args json.RawMessage)
 					continue
 				}
 				if val, ok := obj["value"].(string); ok {
-					next, sub, resErr := resolveString(val)
+					next, sub, resErr := resolveString(val, extractTargetRefFromMap(obj), extractElementLabelFromMap(obj))
 					if resErr != nil {
 						clearAll()
 						return nil, noop, false, resErr
@@ -525,6 +846,9 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	}
 	defer release()
 
+	m.vaultInjectionInFlight.Add(1)
+	defer m.vaultInjectionInFlight.Add(-1)
+
 	// Step 1: Query LIVE page URL directly from the browser right now.
 	snapRaw, snapErr := client.request(ctx, "tools/call", map[string]any{
 		"name":      "browser_snapshot",
@@ -539,6 +863,30 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	}
 	if !credentialvault.MatchDomain(liveURL, targetDomain) {
 		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
+	}
+
+	// Step 1b: Verify any password/secret target DOM node is a real <input type="password">.
+	clientCaller := func(callCtx context.Context, toolName string, toolArgs json.RawMessage) (json.RawMessage, error) {
+		return client.request(callCtx, "tools/call", map[string]any{
+			"name":      toolName,
+			"arguments": toolArgs,
+		})
+	}
+	for _, field := range req.Fields {
+		if !requiresPasswordInputDOM(field.FieldType) && !requiresPasswordInputDOM(field.VaultField) {
+			continue
+		}
+		ref := strings.TrimSpace(field.BrowserRef)
+		if ref == "" {
+			ref = strings.TrimSpace(field.ID)
+		}
+		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, clientCaller, ref, field.Label)
+		if verifyErr != nil {
+			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "non_password_input"}, nil
+		}
+		if evalURL != "" && !credentialvault.MatchDomain(evalURL, targetDomain) {
+			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
+		}
 	}
 
 	// Step 2: Prepare resolved injection values (supporting existing vault_ref
@@ -781,19 +1129,24 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 
 func extractPageURLFromToolResult(result json.RawMessage) string {
 	var reply struct {
+		IsError bool `json:"isError"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if json.Unmarshal(result, &reply) != nil {
+	if json.Unmarshal(result, &reply) != nil || reply.IsError {
 		return ""
 	}
 	for _, item := range reply.Content {
 		if item.Type != "text" {
 			continue
 		}
-		if match := pageURL.FindStringSubmatch(item.Text); match != nil {
+		pageSection := extractStructuredPageSection(item.Text)
+		if pageSection == "" {
+			continue
+		}
+		if match := pageURL.FindStringSubmatch(pageSection); match != nil {
 			return strings.TrimSpace(match[1])
 		}
 	}

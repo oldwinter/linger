@@ -24,6 +24,7 @@ import {
   buildBrowserDomTeardownScript,
   buildBrowserPasswordFieldCheckScript,
   parseBrowserDomHookMessage,
+  TEACH_TASK_ISOLATED_WORLD_ID,
 } from "./browser-dom-hook.js";
 import {
   classifyFieldMaskReason,
@@ -40,7 +41,12 @@ export interface PreviewWebContentsLike {
   isDestroyed(): boolean;
   getURL(): string;
   getTitle?(): string;
-  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+  executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
+  executeJavaScriptInIsolatedWorld?(
+    worldId: number,
+    scripts: readonly { readonly code: string }[],
+    userGesture?: boolean,
+  ): Promise<unknown>;
   capturePage?(): Promise<{
     isEmpty?(): boolean;
     getSize(): { width: number; height: number };
@@ -180,7 +186,13 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     const snapshot = this.#recorder.start(options);
     const sessionId = snapshot.sessionId;
     if (options.mode !== "native_ax") {
-      await this.#tryAttachPreview(options.previewId, sessionId);
+      const attached = await this.#tryAttachPreview(
+        options.previewId,
+        sessionId,
+      );
+      if (!attached && options.previewId) {
+        this.#recorder.setAttachedPreview(null);
+      }
     }
     if (options.mode !== "isolated_browser") {
       const bridge = await this.#ensureNativeBridge();
@@ -429,10 +441,24 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
 
     const nonce = randomBytes(16).toString("hex");
     const contents = target.webContents;
+    if (typeof contents.executeJavaScriptInIsolatedWorld !== "function") {
+      // Fail closed: never inject DOM observer scripts into the untrusted
+      // page's main JavaScript world (#1517).
+      return false;
+    }
     const inject = (): void => {
-      if (contents.isDestroyed()) return;
+      if (
+        contents.isDestroyed() ||
+        typeof contents.executeJavaScriptInIsolatedWorld !== "function"
+      ) {
+        return;
+      }
       void contents
-        .executeJavaScript(buildBrowserDomObserverScript(nonce), false)
+        .executeJavaScriptInIsolatedWorld(
+          TEACH_TASK_ISOLATED_WORLD_ID,
+          [{ code: buildBrowserDomObserverScript(nonce) }],
+          false,
+        )
         .catch(() => undefined);
     };
 
@@ -485,9 +511,15 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
           contents.removeListener("did-navigate-in-page", onNavigate);
           contents.removeListener("dom-ready", onDomReady);
           contents.removeListener("destroyed", onDestroyed);
-          void contents
-            .executeJavaScript(buildBrowserDomTeardownScript(nonce), false)
-            .catch(() => undefined);
+          if (typeof contents.executeJavaScriptInIsolatedWorld === "function") {
+            void contents
+              .executeJavaScriptInIsolatedWorld(
+                TEACH_TASK_ISOLATED_WORLD_ID,
+                [{ code: buildBrowserDomTeardownScript(nonce) }],
+                false,
+              )
+              .catch(() => undefined);
+          }
         }
       },
     };
@@ -507,10 +539,16 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   async #pageHasPasswordInput(
     contents: PreviewWebContentsLike,
   ): Promise<boolean> {
-    if (contents.isDestroyed()) return true;
+    if (
+      contents.isDestroyed() ||
+      typeof contents.executeJavaScriptInIsolatedWorld !== "function"
+    ) {
+      return true;
+    }
     try {
-      const result = await contents.executeJavaScript(
-        buildBrowserPasswordFieldCheckScript(),
+      const result = await contents.executeJavaScriptInIsolatedWorld(
+        TEACH_TASK_ISOLATED_WORLD_ID,
+        [{ code: buildBrowserPasswordFieldCheckScript() }],
         false,
       );
       if (
@@ -523,7 +561,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       }
       return false;
     } catch {
-      return false;
+      return true;
     }
   }
 

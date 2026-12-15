@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
@@ -563,5 +563,111 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     expect(
       document.querySelector('[data-local-vaults-empty="true"]'),
     ).toBeNull();
+  });
+
+  it("resolves TeamHub @-prefixed actor.handle for linger://agent and linger://ask deep links (#1564)", async () => {
+    const fakeApi = {
+      GET: vi.fn(async () => ({
+        data: {
+          items: [
+            {
+              actor: {
+                id: "actor_anotherme_54438948e0a8bbe757bb334f6daadd29",
+                display_name: "Linger",
+                handle: "@actor_anotherme_54438948e0a8bbe757bb334f6daadd29",
+              },
+              direct_room_id: "room_linger_dm",
+              status: "active",
+            },
+            {
+              actor: {
+                id: "actor_research_01",
+                display_name: "Research",
+                handle: "@research",
+              },
+              direct_room_id: "room_research_dm",
+              status: "active",
+            },
+          ],
+        },
+        response: new Response(null, { status: 200 }),
+      })),
+      POST: vi.fn(),
+    };
+    let currentPath = "";
+    function LocationProbe() {
+      const loc = useLocation();
+      currentPath = loc.pathname;
+      return <div data-testid="current-path">{loc.pathname}</div>;
+    }
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          })
+        }
+      >
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: { api: fakeApi },
+              events: { subscribe: vi.fn(() => () => undefined) },
+              runStatuses: { subscribe: vi.fn(() => () => undefined) },
+            } as never
+          }
+        >
+          <MemoryRouter initialEntries={["/t/ten_1/rooms/room_other/chat"]}>
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <LocationProbe />
+                    <DeepLinkShellBridge tenantId="ten_1" />
+                  </>
+                }
+                path="*"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. linger://agent/@research resolves @-prefixed actor.handle -> navigates to room_research_dm.
+    fireEvent(
+      window,
+      new CustomEvent("linger:deep-link", {
+        detail: {
+          id: "dl_agent_at_1",
+          kind: "agent",
+          agentRef: "@research",
+          receivedAt: "2026-12-15T10:00:00Z",
+        },
+      }),
+    );
+    await waitFor(() => {
+      expect(currentPath).toBe("/t/ten_1/rooms/room_research_dm/chat");
+    });
+
+    // 2. linger://ask?agent=actor_anotherme_... (and @-prefixed handle) resolves room_linger_dm.
+    fireEvent(
+      window,
+      new CustomEvent("linger:deep-link", {
+        detail: {
+          id: "dl_ask_at_2",
+          kind: "ask",
+          agentRef: "@actor_anotherme_54438948e0a8bbe757bb334f6daadd29",
+          prompt: "Summarize today",
+          prefillOnly: true,
+          receivedAt: "2026-12-15T10:00:01Z",
+        },
+      }),
+    );
+    await waitFor(() => {
+      expect(currentPath).toBe("/t/ten_1/rooms/room_linger_dm/chat");
+    });
+    expect(fakeApi.POST).not.toHaveBeenCalled();
   });
 });

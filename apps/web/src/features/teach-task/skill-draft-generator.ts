@@ -16,7 +16,12 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { createVaultMirrorClient } from "@/features/teamhub/teamhub-vault-mirror-client";
 import type { Translate } from "@/i18n/language";
 
-import { redactInlineSecrets, scrubUrlForTrajectory } from "./privacy-mask";
+import {
+  redactInlineSecrets,
+  sanitizePromptMarkdownText,
+  scrubUrlForTrajectory,
+  wrapUntrustedTeachTaskContext,
+} from "./privacy-mask";
 import { runTeachTaskSideChatPrompt } from "./side-chat-bridge";
 import { teachTaskMessages as m } from "./teach-task.messages";
 import {
@@ -87,7 +92,8 @@ function summarizeStepForDraft(
   step: TeachTaskRecordedStep,
   t: Translate,
 ): TeachTaskDraftStep {
-  const safeTarget = redactInlineSecrets(step.targetLabel);
+  const safeTarget = sanitizePromptMarkdownText(step.targetLabel);
+  const safeAppName = sanitizePromptMarkdownText(step.appName);
   const safeUrl = scrubUrlForTrajectory(step.url);
 
   let title: string;
@@ -108,7 +114,7 @@ function summarizeStepForDraft(
       title = t(m.defaultStepInputTitle, { target: safeTarget });
       detail = t(m.defaultStepInputDetail, {
         target: safeTarget,
-        value: redactInlineSecrets(step.valueSummary),
+        value: sanitizePromptMarkdownText(step.valueSummary),
       });
     } else {
       title = t(m.defaultStepInputTitle, { target: safeTarget });
@@ -118,7 +124,7 @@ function summarizeStepForDraft(
     title = t(m.defaultStepSelectTitle, { target: safeTarget });
     detail = t(m.defaultStepSelectDetail, {
       target: safeTarget,
-      value: redactInlineSecrets(step.valueSummary ?? safeTarget),
+      value: sanitizePromptMarkdownText(step.valueSummary ?? safeTarget),
     });
   } else if (step.kind === "submit") {
     title = t(m.defaultStepSubmitTitle, { target: safeTarget });
@@ -126,13 +132,13 @@ function summarizeStepForDraft(
   } else if (step.kind === "click") {
     title = t(m.defaultStepClickTitle, { target: safeTarget });
     detail = t(m.defaultStepClickDetail, {
-      app: step.appName,
+      app: safeAppName,
       target: safeTarget,
     });
   } else {
     title = t(m.defaultStepGenericTitle, { target: safeTarget });
     detail = t(m.defaultStepGenericDetail, {
-      app: step.appName,
+      app: safeAppName,
       target: safeTarget,
     });
   }
@@ -161,7 +167,7 @@ function deriveRequiredAccounts(
   for (const step of steps) {
     if (step.masked) {
       const label = t(m.defaultAccountCredentialLabel, {
-        target: redactInlineSecrets(step.targetLabel),
+        target: sanitizePromptMarkdownText(step.targetLabel),
       });
       if (!seenLabels.has(label)) {
         seenLabels.add(label);
@@ -261,7 +267,7 @@ export function listActiveRedlineTexts(
   if (redlines.confirmPayment) lines.push(t(m.redlinePayment));
   if (redlines.confirmDestructive) lines.push(t(m.redlineDestructive));
   for (const custom of redlines.customRules) {
-    const clean = redactInlineSecrets(custom.trim());
+    const clean = sanitizePromptMarkdownText(custom);
     if (clean) lines.push(clean);
   }
   return lines;
@@ -276,26 +282,25 @@ export function serializeDraftToSkillMarkdown(
   t: Translate,
 ): string {
   const safeSlug = deriveValidSkillSlug(draft.slug || draft.title);
-  const safeDescription = redactInlineSecrets(
-    (draft.summary || draft.title || t(m.defaultSkillSummary))
-      .trim()
-      .replace(/\r?\n/gu, " "),
+  const safeDescription = sanitizePromptMarkdownText(
+    draft.summary || draft.title || t(m.defaultSkillSummary),
   ).slice(0, MAX_SKILL_DESCRIPTION_LENGTH);
   const version = `1.0.${Math.max(0, Math.floor(draft.versionMinor))}`;
 
-  const safeTitle = redactInlineSecrets(draft.title.trim() || safeSlug);
-  const safeScenario = redactInlineSecrets(
-    draft.scenarioAndTriggers.trim() || t(m.defaultScenarioGeneric),
-  );
+  const safeTitle = sanitizePromptMarkdownText(draft.title) || safeSlug;
+  const safeScenario =
+    sanitizePromptMarkdownText(draft.scenarioAndTriggers) ||
+    t(m.defaultScenarioGeneric);
 
   const accountsBlock =
     draft.requiredAccounts.length > 0
       ? draft.requiredAccounts
           .map((item) => {
-            const label = redactInlineSecrets(item.label.trim());
+            const label = sanitizePromptMarkdownText(item.label);
             const placeholder =
-              item.placeholder.trim() || TEACH_TASK_MASK_PLACEHOLDER;
-            const note = redactInlineSecrets(item.note.trim());
+              sanitizePromptMarkdownText(item.placeholder) ||
+              TEACH_TASK_MASK_PLACEHOLDER;
+            const note = sanitizePromptMarkdownText(item.note);
             return `- **${label}**: \`${placeholder}\`${note ? ` — ${note}` : ""}`;
           })
           .join("\n")
@@ -303,11 +308,12 @@ export function serializeDraftToSkillMarkdown(
 
   const stepsBlock = draft.steps
     .map((step, index) => {
-      const heading = redactInlineSecrets(step.title.trim());
-      const detail = redactInlineSecrets(step.detail.trim());
-      const urlNote = step.url
-        ? ` (${scrubUrlForTrajectory(step.url) ?? ""})`
+      const heading = sanitizePromptMarkdownText(step.title);
+      const detail = sanitizePromptMarkdownText(step.detail);
+      const scrubbedUrl = step.url
+        ? sanitizePromptMarkdownText(scrubUrlForTrajectory(step.url) ?? "")
         : "";
+      const urlNote = scrubbedUrl ? ` (${scrubbedUrl})` : "";
       const maskNote = step.masked ? ` [${TEACH_TASK_MASK_PLACEHOLDER}]` : "";
       return `${index + 1}. **${heading}**${maskNote}${urlNote}${detail ? `\n   - ${detail}` : ""}`;
     })
@@ -318,7 +324,7 @@ export function serializeDraftToSkillMarkdown(
       ? draft.successCriteria
       : [t(m.defaultSuccessCriterion1)]
   )
-    .map((line) => `- [ ] ${redactInlineSecrets(line.trim())}`)
+    .map((line) => `- [ ] ${sanitizePromptMarkdownText(line)}`)
     .join("\n");
 
   const fallbackBlock = (
@@ -326,14 +332,14 @@ export function serializeDraftToSkillMarkdown(
       ? draft.fallbackHandling
       : [t(m.defaultFallback1)]
   )
-    .map((line) => `- ${redactInlineSecrets(line.trim())}`)
+    .map((line) => `- ${sanitizePromptMarkdownText(line)}`)
     .join("\n");
 
   const redlines = listActiveRedlineTexts(draft.approvalRedlines, t);
   const redlinesBlock = (
     redlines.length > 0 ? redlines : [t(m.redlineExternalSend)]
   )
-    .map((line) => `- [x] ${line}`)
+    .map((line) => `- [x] ${sanitizePromptMarkdownText(line)}`)
     .join("\n");
 
   const body = [
@@ -481,14 +487,16 @@ export async function refineDraftWithAssistant(input: {
   const { client, roomId, draft, t } = input;
   const timeoutMs = input.pollTimeoutMs ?? 12_000;
   const markdown = serializeDraftToSkillMarkdown(draft, t);
+  const fencedDraft = wrapUntrustedTeachTaskContext(
+    markdown,
+    "teach_task_skill_draft",
+  );
   const prompt = [
     "Refine this locally recorded personal Skill draft so it is clear, concise, and easy for a non-technical user to read.",
     "Keep all 6 sections intact and keep every {{vault_or_user_input}} placeholder unchanged.",
     "Return ONLY valid JSON with optional keys: title, summary, scenarioAndTriggers, successCriteria (string[]), fallbackHandling (string[]).",
     "",
-    "```markdown",
-    markdown,
-    "```",
+    fencedDraft,
   ].join("\n");
 
   const sideChat = await runTeachTaskSideChatPrompt({
@@ -515,13 +523,15 @@ export async function refineDraftWithAssistant(input: {
     refined: true,
     draft: {
       ...draft,
-      ...(parsed.title ? { title: redactInlineSecrets(parsed.title) } : {}),
+      ...(parsed.title
+        ? { title: sanitizePromptMarkdownText(parsed.title) }
+        : {}),
       ...(parsed.summary
-        ? { summary: redactInlineSecrets(parsed.summary) }
+        ? { summary: sanitizePromptMarkdownText(parsed.summary) }
         : {}),
       ...(parsed.scenarioAndTriggers
         ? {
-            scenarioAndTriggers: redactInlineSecrets(
+            scenarioAndTriggers: sanitizePromptMarkdownText(
               parsed.scenarioAndTriggers,
             ),
           }
@@ -529,14 +539,14 @@ export async function refineDraftWithAssistant(input: {
       ...(parsed.successCriteria?.length
         ? {
             successCriteria: parsed.successCriteria.map((line) =>
-              redactInlineSecrets(line),
+              sanitizePromptMarkdownText(line),
             ),
           }
         : {}),
       ...(parsed.fallbackHandling?.length
         ? {
             fallbackHandling: parsed.fallbackHandling.map((line) =>
-              redactInlineSecrets(line),
+              sanitizePromptMarkdownText(line),
             ),
           }
         : {}),
@@ -608,10 +618,11 @@ export function buildAutomationPrefillFromDraft(input: {
     deriveValidSkillSlug(draft.slug || draft.title);
   const redlines = listActiveRedlineTexts(draft.approvalRedlines, t);
   const redlineSummary = redlines.join("; ");
+  const safeTitle = sanitizePromptMarkdownText(draft.title) || slug;
   const instructionLines = [
     t(m.automationPrefillInstructionIntro, {
       slug,
-      title: draft.title.trim() || slug,
+      title: safeTitle,
     }),
   ];
   if (redlineSummary) {
@@ -622,7 +633,7 @@ export function buildAutomationPrefillFromDraft(input: {
 
   return {
     draftId: draft.id,
-    skillTitle: draft.title.trim() || slug,
+    skillTitle: safeTitle,
     skillSlug: slug,
     ...(draft.savedSkill?.skillId ? { skillId: draft.savedSkill.skillId } : {}),
     ...(draft.targetAgentActorId

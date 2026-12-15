@@ -2,6 +2,230 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.8.0",
+      "publishedAt": "2026-12-15",
+      "zh": {
+        "headline": "全类型自动化与事件监听上线，对话回执与跨端体验全面打磨",
+        "highlights": [
+          {
+            "icon": "zap",
+            "title": "全类型自动化中心与持久化事件监听（--on）",
+            "summary": "上线覆盖定时任务、主动巡检、Webhook 与事件等待的统一自动化管理中心与运行历史抽屉，全面支持通用持续事件监听（--on）与在途事件折叠，并在实时中心同步展示自动化计数与跳转入口。"
+          },
+          {
+            "icon": "message",
+            "title": "全新决策确认回执气泡与清爽终端工作区",
+            "summary": "回答助手的决策提问后改为右对齐确认回执气泡，原题引用与回答层次更清晰；移除多余的飞行中纠偏快捷条，对齐集成终端侧栏图标并同步支持 Android 端浏览自动化任务与历史。"
+          },
+          {
+            "icon": "shield",
+            "title": "跨端稳定性与安全体验加固",
+            "summary": "消除后台检查 Companion 状态时误触 macOS 钥匙串弹窗的问题，全面加固空数据容错、防重复提交并发锁与窄屏布局，并提升运行引擎异常恢复与重启续跑可靠性。"
+          }
+        ],
+        "fixes": [
+          "修复后台检查 Companion 状态时误触 macOS 钥匙串（Keychain）弹窗的问题",
+          "消除资料库切换到实时中心时的过渡闪烁，并将划词选区浮层改为不透明置顶",
+          "修复 Pi 运行时第二轮对话偶发未分类失败及 Windows 投影覆盖重试异常",
+          "加固工作项、文档、房间、会议、模型、Wiki 与 Skills 页面在空数据与快速连点下的容错能力",
+          "修复 Android 语音包镜像超时切换并改进推送、深链与 World Radio 体验"
+        ]
+      },
+      "en": {
+        "headline": "Full-type Automations, persistent event listeners, and cross-platform polish",
+        "highlights": [
+          {
+            "icon": "zap",
+            "title": "Unified Automation Hub and persistent --on event listeners",
+            "summary": "Launches the unified Automation creation and management hub covering schedules, proactive Look Around checks, webhooks, and event waits with a live run-history drawer, plus generic persistent --on listeners with in-flight burst folding."
+          },
+          {
+            "icon": "message",
+            "title": "Right-aligned decision receipt bubbles and cleaner workspace UX",
+            "summary": "Answered decision prompts now render as clean right-aligned confirmation receipts with expandable question quotes, removes the unused Mid-flight Steer bar, aligns the Terminal rail icon, and brings Automation visibility to Android."
+          },
+          {
+            "icon": "shield",
+            "title": "Cross-platform reliability and macOS Keychain quietness",
+            "summary": "Stops passive Companion status checks from triggering macOS Keychain prompts, adds null-safety and double-submit locks across core pages, and strengthens runtime recovery and restart-resume resilience."
+          }
+        ],
+        "fixes": [
+          "Stopped passive Companion status checks from triggering macOS Keychain prompts",
+          "Eliminated Library-to-Live-Center transition flicker and made chat selection popovers opaque above selections",
+          "Eliminated Pi turn-2 unclassified failures and improved Windows projection overwrite retries",
+          "Added empty-data crash guards and double-submit protection across work items, docs, rooms, meetings, wiki, and skills",
+          "Fixed Android voice pack mirror failover on connect timeouts and hardened push/deep-link handling"
+        ]
+      }
+    },
+    {
+      "version": "0.7.1",
+      "publishedAt": "2026-12-14",
+      "zh": {
+        "headline": "内存治理、安全纵深加固与桌面更新稳定性修复",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "title": "Phase 1 内存治理与自适应背压",
+            "summary": "为本地守护进程、Runner Gateway 与 TeamHub 引入统一内存治理与自适应背压机制，支持跨进程组血缘收割，并稳定化 Antigravity 运行时与 herdr-core 集成终端。"
+          },
+          {
+            "icon": "shield",
+            "title": "隐私气闸、工作区路径与全栈安全加固",
+            "summary": "加固隐私气闸规则同步与 JSON 差分防护，收紧 Quick Note 按房间缓存与工作区/Inspector 路径校验，并强化 Chrome 扩展 CDP 隔离、Voice 作用域与移动端推送校验。"
+          },
+          {
+            "icon": "wrench",
+            "title": "桌面更新器与 Web 全域容错修复",
+            "summary": "修复本地 TUN Fake-IP 代理环境下更新下载与版本降级防护，补齐 Personal Wiki、Memory 与 Live Studio CLI 平权，并消除多界面 Go 空切片引发的渲染异常。"
+          }
+        ],
+        "fixes": [
+          "区分检查更新失败与真实新版本提示，防止误弹升级入口并阻止低版本覆盖高版本壳",
+          "修复 Quick Note 在已销毁窗口上的异常调用并按房间隔离缓存",
+          "补齐全域 Go nil 切片防御与表单交互并发锁，避免空列表崩溃与重复提交",
+          "对齐 Look Around 频率预设、工作日开关与企业所有者 RBAC 权限边界"
+        ]
+      },
+      "en": {
+        "headline": "Memory governance, defense-in-depth security, and updater reliability",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "title": "Phase 1 memory governance and adaptive backpressure",
+            "summary": "Introduces coordinated memory governance, cross-PGID process reaping, and adaptive backpressure across Local Daemon, Runner Gateway, and TeamHub while stabilizing Antigravity and herdr-core terminals."
+          },
+          {
+            "icon": "shield",
+            "title": "Privacy Airlock, workspace paths, and full-stack security hardening",
+            "summary": "Hardens Privacy Airlock rule sync and JSON differential checks, isolates Quick Note room caches and workspace/Inspector path validation, and strengthens Chrome extension CDP isolation and mobile push checks."
+          },
+          {
+            "icon": "wrench",
+            "title": "Desktop updater fixes and Web null-safety sweep",
+            "summary": "Fixes update downloads behind local TUN Fake-IP proxies with downgrade guards, expands Personal Wiki/Memory/Studio CLI parity, and fixes Go nil-slice crashes across Web views."
+          }
+        ],
+        "fixes": [
+          "Distinguished update check failures from real available updates and prevented bundle version downgrades",
+          "Isolated Quick Note caches per room and guarded calls against destroyed Electron windows",
+          "Hardened Web views against Go nil-slice payloads and concurrent double submissions",
+          "Enforced Look Around schedule presets, weekday-only switches, and enterprise owner RBAC boundaries"
+        ]
+      }
+    },
+    {
+      "version": "0.7.0",
+      "publishedAt": "2026-12-14",
+      "zh": {
+        "headline": "Point & Chat 屏幕指哪问哪、跨重启续跑与 AnotherMe Crew 上线",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "title": "LingerX Point & Chat 跨应用屏幕指哪问哪",
+            "summary": "上线全局屏幕元素拾取与双浮窗问答卡片，支持原生无障碍语义提取与本地 4 层隐私脱敏，在不暴露敏感密码框的前提下直接就地向助手提问。"
+          },
+          {
+            "icon": "zap",
+            "title": "L2 跨重启断点续跑与自动化术语升级",
+            "summary": "打通 Web、Desktop 与 Android 全端零伪造消息的跨重启任务续跑与恢复控制台；统一「自动化（Automation）」跨端路由与体验，并加固 watch-pr 状态机与 CLI 平权。"
+          },
+          {
+            "icon": "layout",
+            "title": "AnotherMe Crew 平衡轮与本地声音克隆闭环",
+            "summary": "新增八维人生平衡轮与可逆助手分工规划，打通端到端本地声纹克隆、侧边栏自定义分组同步及新建 Bot 运行时/模型三级自动继承。"
+          }
+        ],
+        "fixes": [
+          "新建 Bot 自动按显式参数、发起 Agent 与 Another Me 三级继承运行时与模型配置",
+          "打通 Companion 端到端加密同步闭环与 Android 安全配对",
+          "加固归档解包、Slim 版按需能力包接线、IPv6 SSRF 与跨 Shell 输出路径守卫",
+          "修复 Meeting Coach 会话隔离与本地声音克隆缺失语音运行时时的前置门控"
+        ]
+      },
+      "en": {
+        "headline": "Point & Chat screen pickup, Restart-Resume recovery, and AnotherMe Crew",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "title": "LingerX Point & Chat cross-app screen pickup",
+            "summary": "Launches global native accessibility element pickup and floating Q&A cards with 4-layer local privacy redaction so you can ask about any screen element without leaking secure fields."
+          },
+          {
+            "icon": "zap",
+            "title": "L2 Restart-Resume recovery and unified Automations",
+            "summary": "Completes zero-forged-message Restart-Resume across Web, Desktop, and Android with a recovery console, unifies Automation navigation and terminology, and expands sidebar/room/inbox CLI parity."
+          },
+          {
+            "icon": "layout",
+            "title": "AnotherMe Crew Life Wheel and local voice cloning",
+            "summary": "Introduces the 8-axis Life Wheel and reversible helper delegation, end-to-end local voice cloning, synced custom sidebar groups, and 3-tier runtime/model inheritance for new helpers."
+          }
+        ],
+        "fixes": [
+          "Added 3-tier runtime, model, and reasoning inheritance when creating new Agents and Helpers",
+          "Completed Companion E2EE multi-device sync and hardened Android secure pairing",
+          "Hardened archive extraction, Slim optional-pack wiring, IPv6 SSRF checks, and cross-shell output path guards",
+          "Isolated Meeting Coach sessions per host and gated voice workers when speech runtime is absent"
+        ]
+      }
+    },
+    {
+      "version": "0.6.0",
+      "publishedAt": "2026-12-13",
+      "zh": {
+        "headline": "轻量安装包体系、私有化企业底座与本地模型健康体检",
+        "highlights": [
+          {
+            "icon": "plug",
+            "title": "<10 MB 在线引导安装器与按需能力包",
+            "summary": "重构跨平台分发体系，推出 <10 MB 在线引导安装器、精简核心版与全量离线包，语音、Computer Use 与 Windows Shell 支持按需拉取与 Ed25519 签名校验。"
+          },
+          {
+            "icon": "layout",
+            "title": "极简/专家双模式、macOS 托盘与个人知识库",
+            "summary": "Web、Desktop 与 Android 统一支持极简/专家模式切换与单码扫码配对；上线全新 macOS 菜单栏托盘、Live Center、World Radio、多 Agent Wiki 提案与本地知识库挂载。"
+          },
+          {
+            "icon": "cpu",
+            "title": "本地模型健康体检、进化星图与企业治理底座",
+            "summary": "上线本地模型端到端健康体检与 48 小时自动回滚、Evolution Atlas 进化星图视图，并新增私有化企业身份、审计策略与共享推理池支持。"
+          }
+        ],
+        "fixes": [
+          "修复本地守护进程空闲遥测 fork 风暴与 macOS MallocStackLogging 日志刷屏",
+          "修复本地模型队列并发塌陷、MCP 代理取消竞态与首屏 CSS 体积预算",
+          "加固 RSI 脱敏器与确定性 BM25F 记忆检索，提升助手上下文召回质量"
+        ]
+      },
+      "en": {
+        "headline": "Slim installers, on-demand packs, Local Model Checkup, and Enterprise base",
+        "highlights": [
+          {
+            "icon": "plug",
+            "title": "<10 MB Web Installers, Slim core, and signed optional packs",
+            "summary": "Rebuilds cross-platform delivery with <10 MB online web installers, Slim daily builds, and Offline-Full bundles, loading Voice, Computer Use, and Windows Shell packs on demand with Ed25519 verification."
+          },
+          {
+            "icon": "layout",
+            "title": "Simple/Expert modes, macOS menu bar tray, and Local Vaults",
+            "summary": "Unifies Simple/Expert mode switching and single-QR mobile pairing across Web, Desktop, and Android, alongside a redesigned macOS menu bar tray, Live Center, World Radio, Wiki proposals, and local vault mounting."
+          },
+          {
+            "icon": "cpu",
+            "title": "Local Model Checkup, Evolution Atlas, and On-Prem Enterprise",
+            "summary": "Adds end-to-end local model health checkups with 48-hour automatic rollback, the Evolution Atlas view, and on-prem enterprise identity, policy audit, and shared inference pools."
+          }
+        ],
+        "fixes": [
+          "Fixed local daemon idle telemetry fork storms and noisy macOS MallocStackLogging output",
+          "Fixed local model queue concurrency collapse, MCP proxy cancellation races, and initial CSS budgets",
+          "Hardened redaction pipelines and deterministic BM25F memory retrieval"
+        ]
+      }
+    },
+    {
       "version": "0.2.5",
       "publishedAt": "2026-12-11",
       "zh": {

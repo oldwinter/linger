@@ -81,6 +81,9 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 			"failed", callErr != nil,
 		)
 	}()
+	if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
+		return nil, ErrVaultScreenshotBlocked
+	}
 	args, err := op.rewriteWorkspaceFileNavigate(name, args)
 	if err != nil {
 		return nil, err
@@ -838,7 +841,12 @@ func (op *operation) requestBrowserTimed(ctx context.Context, name string, args 
 		timing.snapshotBytes = len(result)
 		timing.inlineSkippedDisk = !hadLink
 	}
-	op.pages.observe(result)
+	op.pages.observeTool(name, result)
+	if isPageStateBrowserTool(name) {
+		if observedURL := extractPageURLFromToolResult(result); observedURL != "" {
+			op.maybeClearVaultScreenshotGuardOnNavigate(observedURL)
+		}
+	}
 	return op.scrubSensitiveBytes(result), nil
 }
 
@@ -875,7 +883,10 @@ func inlineSnapshot(result json.RawMessage, workspace, output string) json.RawMe
 			return "### Snapshot\n```yaml\n" + strings.TrimRight(string(data), "\n") + "\n```"
 		})
 	}
-	encoded, _ := json.Marshal(reply)
+	encoded, err := marshalJSONNoEscapeHTML(reply)
+	if err != nil {
+		return result
+	}
 	return encoded
 }
 
