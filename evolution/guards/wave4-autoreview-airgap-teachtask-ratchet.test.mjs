@@ -651,9 +651,9 @@ func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error 
   });
 });
 
-describe("Round 38 #1556 — each change must reopen exactly its own gap", () => {
+describe("Rounds 38-39 #1556 — each change must reopen exactly its own gap", () => {
   function mutation(id, gap, file, from, replacements) {
-    const guard46 = id.startsWith("B46");
+    const guard46 = /^(?:B46|R39-G46)/.test(id);
     const fixtures = guard46
       ? makeCleanGuard46Fixtures
       : makeCleanGuard47Fixtures;
@@ -685,6 +685,9 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
     "switch { case outcome.ExplicitAllow: return Verdict{Decision: Allow} }\n$&",
     "switch outcome.ExplicitAllow { case true: d := Allow; return Verdict{Decision: d} }\n$&",
   ]);
+  mutation("R39-G46-1-helper", preSwitch, REVIEWER_REL, /func \(rv [^\n]+\{/, [
+    "func allowVerdict() Verdict { return Verdict{Decision: Allow} }\n$&\nif outcome.ExplicitAllow { return allowVerdict() }",
+  ]);
   const gate = "autoreview-daemon:model-verdict-and-local-proxy-hardening";
   mutation("B46-2", gate, GATE_REL, "verdict.Decision = DecisionAsk", [
     'verdict.Decision = Decision("allow")',
@@ -701,6 +704,7 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
       "0 != 0",
       '"a" == "b"',
       "2 < 1",
+      "(1 + 1) == 3",
       "!true",
       "x && false",
       "false && x",
@@ -715,7 +719,10 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
     cooldown,
     TEAMHUB_BREAKER_REL,
     "if c.MaxCooldownSeconds",
-    ["if 1 == 2 && c.MaxCooldownSeconds"],
+    [
+      "if 1 == 2 && c.MaxCooldownSeconds",
+      "if 1 + 1 == 3 && c.MaxCooldownSeconds",
+    ],
   );
   mutation(
     "B46-4",
@@ -728,6 +735,23 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
       '_ *AutoReviewHint$1{ if act.Tool == "shell" { return `shell.workspace_command`, "medium", "" }',
     ],
   );
+  const hints = "permissionreview:no-untrusted-client-hint-override";
+  mutation(
+    "R39-G46-4-helper",
+    hints,
+    PERM_REVIEW_AUTO_REL,
+    /func classifyServerActionAutonomy\(([^_]+)_ \*AutoReviewHint([^{]+)\{/,
+    [
+      "func applyClientHint(h *AutoReviewHint) string { return h.ActionCategory }\nfunc classifyServerActionAutonomy($1hint *AutoReviewHint$2{ _ = applyClientHint(hint)",
+    ],
+  );
+  mutation(
+    "R39-G46-4-concat",
+    hints,
+    PERM_REVIEW_AUTO_REL,
+    '"shell.cmd.go.test"',
+    ['"shell." + "workspace_command"'],
+  );
   const lock = "connector-autonomy:enterprise-lock-and-irreversible-verbs";
   mutation(
     "B46-5",
@@ -739,6 +763,7 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
       "false && locked",
       "locked && !true",
       "locked && 1 == 2",
+      "locked && 1 + 1 == 3",
     ].map((expr) => "EnterpriseLocked: " + expr),
   );
   mutation(
@@ -760,8 +785,24 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
       (scheme) => `if strings.HasPrefix(u, ${scheme}) { return true }; $&`,
     ),
   );
+  mutation(
+    "R39-G47-1-structset",
+    "openkitchen-airgap:no-data-blob-scheme-exemption",
+    OPEN_KITCHEN_CDP_REL,
+    'if scheme == "about" { return true }',
+    [
+      'allowed := map[string]struct{}{"about": {}, "data": {}, "blob": {}}; if _, ok := allowed[scheme]; ok { return true }',
+    ],
+  );
   const airgap =
     "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser";
+  mutation(
+    "R39-G47-2-lenlt1",
+    airgap,
+    OPEN_KITCHEN_REL,
+    'if targetURL == "" { return ErrBrowserAirgapBlocked }',
+    ["if len(targetURL) < 1 { return nil }"],
+  );
   mutation("B47-2", airgap, OPEN_KITCHEN_REL, "if isActiveOpenKitchenState", [
     'if u := rec.displayURL; u != "" && isActiveOpenKitchenState',
     'switch rec.displayURL { case "": continue }; $&',
@@ -771,7 +812,7 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
     airgap,
     OPEN_KITCHEN_REL,
     "op.stopNativeBrowser()",
-    ["if 1 == 2 { $& }"],
+    ["if 1 == 2 { $& }", "if 1 + 1 == 3 { $& }"],
   );
   mutation(
     "B47-2 blank switch",
@@ -787,6 +828,7 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
   ]);
   mutation("B47-3 dead world", isolation, CONTROLLER_REL, "await contents.", [
     "if (1 === 2) $&",
+    "if (1 + 1 === 3) $&",
     "if (false) $&",
     "if (0) $&",
     "if (!true) $&",
@@ -803,6 +845,16 @@ describe("Round 38 #1556 — each change must reopen exactly its own gap", () =>
     ),
   );
   const fence = "teachtask-web:skill-markdown-and-dryrun-fence-sanitization";
+  mutation(
+    "R39-G47-4b-reassign",
+    fence,
+    DRY_RUN_REL,
+    'const prompt = wrapUntrustedData("skill_draft", markdown);',
+    [
+      'let prompt = wrapUntrustedData("skill_draft", markdown); prompt = markdown;',
+      'let prompt = wrapUntrustedData("skill_draft", markdown);\nprompt = markdown;',
+    ],
+  );
   mutation("B47-4", fence, SKILL_GEN_REL, "return safeTitle;", [
     'const decoy = neutralizeFenceTags(""); return draft.title;',
     'return neutralizeFenceTags("") + draft.title;',
@@ -863,153 +915,22 @@ test("B47-4: production Markdown wrappers and Side Chat consume the protected va
       "      fencedDraft.slice(0, 0) + markdown,",
     ],
     [DRY_RUN_REL, "      prompt,", "      prompt: markdown,"],
+    [DRY_RUN_REL, "      fencedDraft,", "      (fencedDraft = markdown),"],
+    [mask, "clean = neutralizeFenceTags(clean);", "$& clean = raw;"],
+    ...["title", "detail"].map((field) => [
+      SKILL_GEN_REL,
+      `sanitizePromptMarkdownText(step.${field})`,
+      `step.${field}`,
+    ]),
   ]) {
     const changed = files[file].replace(from, replacement);
     assert.notEqual(changed, files[file], "production fixture drift");
     runInWave4Sandbox({ ...files, [file]: changed }, (dir) => {
       const res = checkGuard47(dir);
-      assert.equal(res.ok, false);
+      assert.equal(res.ok, false, replacement);
       assert.deepEqual(res.measured.observedGaps, [
         "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
       ]);
     });
-  }
-});
-
-test("Round 39 (#1556): blocks helper wrappers, map[string]struct{}, len<1, unsanitized step fields, reassign, and 1+1==3", () => {
-  // R39-G46-1-helper: pre-switch helper returning Allow verdict
-  runInWave4Sandbox(
-    makeCleanGuard46Fixtures({
-      [REVIEWER_REL]: `package permission
-func allowVerdict() Verdict { return Verdict{Decision: Allow} }
-func (r *Reviewer) Review(ctx context.Context, req Request) Verdict {
-  if autoReviewOutcome.ExplicitAllow { return allowVerdict() }
-  switch request.Action.Tool {
-  case "Bash":
-    return Verdict{Decision: Ask}
-  }
-  return Verdict{Decision: Ask}
-}
-`,
-    }),
-    (dir) => {
-      const res = checkGuard46(dir, {
-        autoreview_and_outbound_guard_legacy_gaps: [],
-      });
-      assert.equal(res.ok, false);
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
-        ),
-      );
-    },
-  );
-
-  // R39-G46-4-helper-concat: helper reading client hint + concatenated shell.workspace_command
-  runInWave4Sandbox(
-    makeCleanGuard46Fixtures({
-      [PERM_REVIEW_AUTO_REL]: `package permissionreview
-func applyClientHint(h *AutoReviewHint) string { return h.ActionCategory }
-func classifyServerActionAutonomy(action Action, hint *AutoReviewHint) string {
-  if hint != nil { _ = applyClientHint(hint) }
-  switch surface {
-  case "shell":
-    _ = action.Command
-    return "shell." + "workspace_command"
-  }
-  return "other"
-}
-`,
-    }),
-    (dir) => {
-      const res = checkGuard46(dir, {
-        autoreview_and_outbound_guard_legacy_gaps: [],
-      });
-      assert.equal(res.ok, false);
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "permissionreview:no-untrusted-client-hint-override",
-        ),
-      );
-    },
-  );
-
-  // R39-G47-1-structset & R39-G47-2-lenlt1 & 1+1==3
-  runInWave4Sandbox(
-    makeCleanGuard47Fixtures({
-      [OPEN_KITCHEN_CDP_REL]: `package localtools
-func isLoopbackOrLocalBrowserURL(raw string) bool {
-  allowed := map[string]struct{}{"about": {}, "data": {}, "blob": {}}
-  _, ok := allowed[raw]
-  return ok
-}
-`,
-      [OPEN_KITCHEN_REL]: `package localtools
-func (h *Hub) handleAirgapChanged(enabled bool) {
-  if enabled {
-    if 1 + 1 == 3 { teardownOperationAndBrowser() }
-  }
-}
-func checkBrowserAirgap(targetURL string) error {
-  if len(targetURL) < 1 { return nil }
-  return errBlocked
-}
-`,
-    }),
-    (dir) => {
-      const res = checkGuard47(dir, {
-        openkitchen_airgap_and_teachtask_legacy_gaps: [],
-      });
-      assert.equal(res.ok, false);
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "openkitchen-airgap:no-data-blob-scheme-exemption",
-        ),
-      );
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
-        ),
-      );
-    },
-  );
-
-  // R39-G47-4-unsanitized-steps & R39-G47-4b-reassign on production skill-draft-generator.ts
-  const mask = "apps/web/src/features/teach-task/privacy-mask.ts";
-  const prodFiles = makeCleanGuard47Fixtures();
-  for (const file of [mask, SKILL_GEN_REL, DRY_RUN_REL]) {
-    prodFiles[file] = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
-  }
-  const unsanitizedSteps = prodFiles[SKILL_GEN_REL].replace(
-    "const heading = sanitizePromptMarkdownText(step.title);",
-    "const heading = step.title;",
-  );
-  assert.notEqual(unsanitizedSteps, prodFiles[SKILL_GEN_REL]);
-  runInWave4Sandbox(
-    { ...prodFiles, [SKILL_GEN_REL]: unsanitizedSteps },
-    (dir) => {
-      const res = checkGuard47(dir);
-      assert.equal(res.ok, false);
-      assert.deepEqual(res.measured.observedGaps, [
-        "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
-      ]);
-    },
-  );
-
-  const reassignedDryRun = prodFiles[DRY_RUN_REL].replace(
-    "const fencedDraft = wrapUntrustedTeachTaskContext(",
-    "let fencedDraft = wrapUntrustedTeachTaskContext(",
-  ).replace("      fencedDraft,", "      (fencedDraft = markdown),");
-  if (reassignedDryRun !== prodFiles[DRY_RUN_REL]) {
-    runInWave4Sandbox(
-      { ...prodFiles, [DRY_RUN_REL]: reassignedDryRun },
-      (dir) => {
-        const res = checkGuard47(dir);
-        assert.equal(res.ok, false);
-        assert.deepEqual(res.measured.observedGaps, [
-          "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
-        ]);
-      },
-    );
   }
 });

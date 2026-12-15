@@ -1086,9 +1086,14 @@ function checkedFenceWrappers(source, serialize, dryRun) {
   const neutralized = /\b(\w+)\s*=\s*neutralizeFenceTags\s*\(\s*\1\s*\)/.exec(
     sanitize,
   );
+  if (!neutralized) return false;
+  const raw = /\bsanitizePromptMarkdownText\s*\(\s*(\w+)/.exec(sanitize)?.[1];
+  const after = sanitize.slice(neutralized.index + neutralized[0].length);
+  // Formatting the clean value is fine. Restoring the untrusted argument is not.
+  if (!raw || new RegExp(`\\b${neutralized[1]}\\s*=\\s*${raw}\\b`).test(after))
+    return false;
   return Boolean(
-    neutralized &&
-    new RegExp(`\\breturn\\s+${neutralized[1]}\\b`).test(sanitize) &&
+    new RegExp(`\\breturn\\s+${neutralized[1]}\\b`).test(after) &&
     /\breturn\s+wrapUntrustedData\s*\(\s*content\s*,/.test(wrap),
   );
 }
@@ -1133,8 +1138,9 @@ function fencedExpression(expr, raw, safe) {
 
 function fencedBindings(code, raw) {
   const safe = new Set();
+  // Leave the separator for the next match, including same-line reassignment.
   const stmtRe =
-    /(?:^|[\n;{}])[ \t]*(?:(const|let|var)\s+)?(\w+)\s*=(?!=)\s*([^;]+);/gm;
+    /(?:^|[\n;{}])[ \t]*(?:(const|let|var)\s+)?(\w+)\s*=(?!=)\s*([^;]+)(?=;)/gm;
   for (const [, keyword, name, rhs] of code.matchAll(stmtRe)) {
     if (fencedExpression(rhs, raw, safe)) {
       safe.add(name);

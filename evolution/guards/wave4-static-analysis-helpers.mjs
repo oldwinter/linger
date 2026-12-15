@@ -15,6 +15,7 @@ import {
   readBalancedBraces,
   stripCStyleComments,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
+import { stripStringLiterals } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
@@ -174,6 +175,15 @@ function scalar(expr, depth = 0) {
   ) {
     return value.slice(1, -1);
   }
+  // A comparison operand can itself be a parenthesized boolean expression.
+  // Re-enter the truth evaluator only for compound expressions, never bare names.
+  if (
+    value.startsWith("!") ||
+    splitTopLevelComparison(value) ||
+    splitTopLevelOp(value, "&&").length > 1 ||
+    splitTopLevelOp(value, "||").length > 1
+  )
+    return constantTruth(value, depth + 1);
   const addSub = findTopLevelBinaryOp(value, ["+", "-"]);
   if (addSub) {
     const left = scalar(value.slice(0, addSub.idx), depth + 1);
@@ -386,7 +396,9 @@ export function stripDeadFalseBranches(src) {
       const condStart = start + tail.search(/\S/);
       const parens = readBalancedParens(src, condStart);
       const next = parens && condStart + parens.length;
-      const jsStyle = parens && !/^\s*(?:&&|\|\|)/.test(src.slice(next));
+      // Go permits a parenthesized left operand, e.g. if (1 + 1) == 3.
+      const jsStyle =
+        parens && !/^\s*(?:&&|\|\||[!=]=|[<>+\-*/%])/.test(src.slice(next));
       const body = jsStyle
         ? next + src.slice(next).search(/\S/)
         : findGoIfOpenBrace(src, start);
@@ -443,11 +455,12 @@ export function goStringLiteralRe(exactText) {
 const goAssignment =
   /(?:^|[\n;{:])[ \t]*(?:(?:if|switch|var|const)\s+)?([A-Za-z_]\w*)\s*(?:\*?[A-Za-z_][\w.*[\]]*\s+)?(?::=|=(?!=))\s*([^\n;{}]+)/g;
 
-function goBindings(code, seeds, accepts) {
+function goBindings(code, seeds, accepts, invalidateReassigned = false) {
   const names = new Set(seeds);
   for (const [, name, value] of code.matchAll(goAssignment)) {
-    if (name !== "_" && accepts(unwrapOuterParens(value), names))
-      names.add(name);
+    if (name === "_") continue;
+    if (accepts(unwrapOuterParens(value), names)) names.add(name);
+    else if (invalidateReassigned) names.delete(name);
   }
   return names;
 }
@@ -478,13 +491,19 @@ export function propagateGoAssignedVars(
 export function collectGoDirectAliases(
   code,
   seeds,
-  { allowWrappers = [] } = {},
+  { allowWrappers = [], invalidateReassigned = false } = {},
 ) {
-  return goBindings(code, seeds, (value, names) => {
-    const call = /^([\w.]+)\s*\((.*)\)$/.exec(value);
-    if (call && allowWrappers.includes(call[1])) value = call[2];
-    return names.has(unwrapOuterParens(value.replace(/^[*&]\s*/, "")));
-  });
+  return goBindings(
+    code,
+    seeds,
+    (value, names) => {
+      const call = /^([\w.]+)\s*\((.*)\)$/.exec(value);
+      if (call && allowWrappers.includes(call[1]))
+        value = splitTopLevelOp(call[2], ",")[0].trim();
+      return names.has(unwrapOuterParens(value.replace(/^[*&]\s*/, "")));
+    },
+    invalidateReassigned,
+  );
 }
 
 function stripTsTypeAssertions(rawExpr) {
@@ -564,7 +583,8 @@ export function collectTsDestructuredMemberAliases(code, roots, property) {
   const fields = [...receivers].map((name) => `${name}.${property}`);
   const aliases = collectTsDirectAliases(code, fields);
   const escProp = escapeRegex(property);
-  const destructRe = /\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*([^;\n]+)/g;
+  const destructRe =
+    /\b(?:const|let|var)\s*\{([^}]+)\}(?:\s*:\s*[^=;\n]+)?\s*=\s*([^;\n]+)/g;
   for (const [, bindingList, rhsRaw] of code.matchAll(destructRe)) {
     const rhs = stripTsTypeAssertions(rhsRaw);
     if (!receivers.has(rhs)) continue;
@@ -616,7 +636,7 @@ export function collectCalledGoHelperBodies(fileSrc, snippet, maxDepth = 2) {
   const walk = (chunk, depth) => {
     if (depth > maxDepth || !chunk) return;
     const callRe = /\b([A-Za-z_]\w*)\s*\(/g;
-    for (const [, name] of chunk.matchAll(callRe)) {
+    for (const [, name] of stripStringLiterals(chunk).matchAll(callRe)) {
       if (GO_CALL_KEYWORDS.has(name) || visited.has(name)) continue;
       visited.add(name);
       const body = readGoFnBlock(fileSrc, name);
@@ -626,7 +646,7 @@ export function collectCalledGoHelperBodies(fileSrc, snippet, maxDepth = 2) {
       walk(live, depth + 1);
     }
   };
-  walk(snippet, 1);
+  walk(stripDeadFalseBranches(snippet), 1);
   return bodies;
 }
 
@@ -644,10 +664,14 @@ function findLocalTsCallbackSpec(scope, fnName) {
     }
   }
   const varDecl = new RegExp(
-    `\\b(?:const|let|var)\\s+${esc}(?:\\s*:[^=]+)?\\s*=\\s*([^;]+);`,
+    `\\b(?:const|let|var)\\s+${esc}(?:\\s*:[^=;]+)?\\s*=\\s*`,
   ).exec(scope);
   if (varDecl) {
-    const rhs = varDecl[1].trim();
+    const start = varDecl.index + varDecl[0].length;
+    const rhs = scope
+      .slice(start, findBracelessStmtEnd(scope, start))
+      .replace(/;$/, "")
+      .trim();
     const arrow =
       /^(?:\(\s*(\w+)?[^)]*\)|(\w+))\s*(?::[^=]+)?=>\s*([\s\S]+)$/.exec(rhs);
     if (arrow) {
@@ -668,59 +692,58 @@ function findLocalTsCallbackSpec(scope, fnName) {
   return null;
 }
 
-function isVerifiedNonNullPredicateBody(arg, rawBody, scope, depth = 0) {
-  if (depth > 3 || !arg) return false;
-  const liveBody = stripDeadFalseBranches(rawBody).trim();
-  let expr = liveBody;
-  if (liveBody.startsWith("{")) {
-    const retMatches = [...liveBody.matchAll(/\breturn\s+([^;}\n]+)/g)];
-    if (retMatches.length === 0) return false;
-    // Every non-trivial return must reject null (a single early `if (!arg) return false; return true;` is valid).
-    const earlyRejectNull = new RegExp(
-      `\\bif\\s*\\([^)]*(?:!\\s*${arg}\\b|\\b${arg}\\s*===?\\s*null\\b|\\btypeof\\s+${arg}\\s*!==?\\s*["']object["'])[^)]*\\)\\s*(?:\\{[^}]*)?\\breturn\\s+false\\b`,
-    ).test(liveBody);
-    if (earlyRejectNull) return true;
-    if (retMatches.length !== 1) return false;
-    expr = retMatches[0][1].trim();
-  }
+// A conjunction needs one non-null check. Every reachable alternative in a
+// disjunction needs its own check. A name alone is never evidence of a check.
+function verifiesNonNullExpression(arg, raw, scope, depth) {
+  if (depth > 10) return false;
+  const expr = unwrapOuterParens(raw);
   if (constantTruth(expr) !== undefined) return false;
-  // Reject any top-level `||` disjunct that is always true or admits null (`arg === null` / `!arg`).
-  const disjuncts = splitTopLevelOp(unwrapOuterParens(expr), "||");
-  if (
-    disjuncts.some((d) => {
-      const u = unwrapOuterParens(d);
-      return (
-        constantTruth(u) === true ||
-        new RegExp(
-          `^(?:!\\s*${arg}|${arg}\\s*===?\\s*null|null\\s*===?\\s*${arg})$`,
-        ).test(u)
-      );
-    })
-  ) {
-    return false;
-  }
-  const directCheck = new RegExp(
-    `\\bBoolean\\s*\\(\\s*${arg}\\s*\\)|\\b${arg}\\s*(?:!==?\\s*null\\b|&&)|\\bnull\\s*!==?\\s*${arg}\\b|\\btypeof\\s+${arg}\\s*===?\\s*["']object["']|!!\\s*${arg}\\b`,
-  );
-  if (directCheck.test(expr)) return true;
-  const helperCall = new RegExp(
-    `\\b((?:is|has)[A-Z]\\w*)\\s*\\(\\s*${arg}\\b`,
-  ).exec(expr);
-  if (helperCall) {
-    const spec = findLocalTsCallbackSpec(scope, helperCall[1]);
-    if (spec) {
-      return isVerifiedNonNullPredicateBody(
-        spec.param,
-        spec.body,
-        scope,
-        depth + 1,
-      );
-    }
-    return /^(?:isRecord|isNonNull\w*|isDefined|isNotNull\w*)$/.test(
-      helperCall[1],
+  const verifies = (part) =>
+    verifiesNonNullExpression(arg, part, scope, depth + 1);
+  const alternatives = splitTopLevelOp(expr, "||");
+  if (alternatives.length > 1) {
+    return alternatives.every(
+      (part) => isAlwaysFalseExpr(part) || verifies(part),
     );
   }
-  return false;
+  const checks = splitTopLevelOp(expr, "&&");
+  if (checks.length > 1) return checks.some(verifies);
+  if (
+    expr === arg ||
+    new RegExp(
+      `^(?:!!\\s*${arg}|${arg}\\s*!==?\\s*null|null\\s*!==?\\s*${arg})$`,
+    ).test(expr)
+  )
+    return true;
+  const call = /^([A-Za-z_]\w*)\s*\(/.exec(expr);
+  if (!call) return false;
+  const args = readBalancedParens(expr, call[0].length - 1);
+  if (!args || call[0].length - 1 + args.length !== expr.length) return false;
+  const input = unwrapOuterParens(args);
+  if (call[1] === "Boolean") return verifies(input);
+  if (input !== arg) return false;
+  const spec = findLocalTsCallbackSpec(scope, call[1]);
+  return Boolean(
+    spec &&
+    isVerifiedNonNullPredicateBody(spec.param, spec.body, scope, depth + 1),
+  );
+}
+
+function isVerifiedNonNullPredicateBody(arg, rawBody, scope, depth = 0) {
+  if (depth > 10 || !arg) return false;
+  const live = stripDeadFalseBranches(rawBody).trim();
+  if (!live.startsWith("{"))
+    return verifiesNonNullExpression(arg, live, scope, depth);
+  // Only an unconditional leading null rejection can justify a later return true.
+  const earlyReject = new RegExp(
+    `^\\{\\s*if\\s*\\(\\s*(?:!\\s*${arg}|${arg}\\s*===?\\s*null|null\\s*===?\\s*${arg})\\s*\\)\\s*\\{?\\s*return\\s+false\\s*[;}]`,
+  );
+  if (earlyReject.test(live)) return true;
+  const singleReturn = /^\{\s*return\s+([^;{}]+?);?\s*\}$/.exec(live);
+  return Boolean(
+    singleReturn &&
+    verifiesNonNullExpression(arg, singleReturn[1], scope, depth),
+  );
 }
 
 export function hasRealNonNullFilterCall(code, open, fullScope = code) {
@@ -738,14 +761,7 @@ export function hasRealNonNullFilterCall(code, open, fullScope = code) {
         1,
       );
     }
-    // Only allow verified imported type-guard names (never unverified local/unknown stubs).
-    const importedRe = new RegExp(
-      `\\bimport\\s+[^;]*\\b${escapeRegex(predicate)}\\b`,
-    );
-    return (
-      /^(?:isRecord|isNonNull\w*|isDefined|isNotNull\w*)$/.test(predicate) &&
-      importedRe.test(fullScope)
-    );
+    return false;
   }
   const arrow =
     /^(?:\(\s*(\w+)?[^)]*\)|(\w+))\s*(?::[^=]+)?=>\s*([\s\S]+)$/.exec(
