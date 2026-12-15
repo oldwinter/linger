@@ -843,19 +843,21 @@ func (s *Service) executeWithAttribution(
 		canRemember = false
 	}
 	if tier != tierReadOnly {
-		category, _, boundary := classifyConnectorAutonomy(connection.AppKey, input.ToolSlug, "")
-		if boundary != "" {
+		irreversible, catLocked, disableAutonomy := s.evaluateConnectorAutonomyBeforeExecute(
+			ctx,
+			connection,
+			confirmationAction{ToolSlug: input.ToolSlug, ToolVersion: input.ToolVersion, Arguments: input.Arguments},
+			canRemember,
+		)
+		if irreversible {
 			hold = true
 			canRemember = false
 		}
-		if s != nil && s.enterpriseAutoReviewLock != nil {
-			catLocked, disableAutonomy := s.enterpriseAutoReviewLock(ctx, routeTenantID(ctx), category)
-			if catLocked || disableAutonomy {
-				if catLocked || tier != tierDirectWrite || writePolicy == externalsource.WritePolicyAlwaysAllow {
-					hold = true
-				}
-				canRemember = false
+		if catLocked || disableAutonomy {
+			if catLocked || tier != tierDirectWrite || writePolicy == externalsource.WritePolicyAlwaysAllow {
+				hold = true
 			}
+			canRemember = false
 		}
 	}
 	if hold {

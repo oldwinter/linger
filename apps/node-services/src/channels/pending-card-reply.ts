@@ -28,7 +28,10 @@ import {
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
-import { readPendingApprovalReactionMeta } from "./reaction-approval-lingerx.js";
+import {
+  constantTimeStringEqual,
+  readPendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
 import {
   findSupersedingQuestionWalForCard,
   isPendingCardSuperseded,
@@ -37,6 +40,7 @@ import {
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
+  ownerExternalId?: string | undefined;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
 }
 
@@ -202,6 +206,16 @@ export async function handlePendingCardReply(
     return expectedTarget
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
+  }
+  const ownerId = runner.ownerExternalId?.trim() ?? "";
+  const senderId = senderExternalId.trim();
+  if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+    ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
+      binding_id: runner.bindingId,
+      provider: runner.adapter.provider,
+      external_id: externalId,
+    });
+    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
   }
   const cardOrigin = readPendingCardOriginMeta(card);
   const cardRoomId =

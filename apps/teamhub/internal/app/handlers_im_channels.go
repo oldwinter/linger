@@ -317,8 +317,8 @@ func (a *App) ingestInternalIMChannelInbound(c *gin.Context) {
 func (a *App) getInternalIMChannelDecisionState(c *gin.Context) {
 	bindingID := c.Param("bindingId")
 	decisionID := c.Param("decisionId")
-	if hasInvalidNULOrUTF8(bindingID) || hasInvalidNULOrUTF8(decisionID) {
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+	if typedcard.HasInvalidNULOrUTF8(bindingID) || typedcard.HasInvalidNULOrUTF8(decisionID) {
+		a.writeInvalidCardError(c)
 		return
 	}
 	open, err := a.imChannels.CheckDecisionOpen(c.Request.Context(), bindingID, decisionID)
@@ -331,8 +331,8 @@ func (a *App) getInternalIMChannelDecisionState(c *gin.Context) {
 func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
 	bindingID := c.Param("bindingId")
 	decisionID := c.Param("decisionId")
-	if hasInvalidNULOrUTF8(bindingID) || hasInvalidNULOrUTF8(decisionID) {
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+	if typedcard.HasInvalidNULOrUTF8(bindingID) || typedcard.HasInvalidNULOrUTF8(decisionID) {
+		a.writeInvalidCardError(c)
 		return
 	}
 	var request teamhubinternal.InternalIMChannelDecisionRequest
@@ -357,8 +357,8 @@ func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
 	if request.Source != nil {
 		source = strings.TrimSpace(string(*request.Source))
 	}
-	if hasInvalidNULOrUTF8(senderExternalID) || hasInvalidNULOrUTF8(source) || hasInvalidDecisionCommandStrings(decisionID, cmd) {
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+	if typedcard.HasInvalidNULOrUTF8(senderExternalID) || typedcard.HasInvalidNULOrUTF8(source) || typedcard.HasInvalidDecisionCommandStrings(decisionID, cmd) {
+		a.writeInvalidCardError(c)
 		return
 	}
 	err := a.imChannels.DecideCardVerified(c.Request.Context(), bindingID, decisionID, imchannel.VerifiedDecisionInput{

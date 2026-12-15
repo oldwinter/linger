@@ -12,7 +12,6 @@ import (
 
 func TestDecideDecisionAndInternalIMChannelRejectNULBytes1495(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	application := &App{}
 

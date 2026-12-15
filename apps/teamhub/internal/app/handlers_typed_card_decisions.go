@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
@@ -63,8 +61,8 @@ func (a *App) decideDecision(c *gin.Context) {
 		command.SavedVaultRef = *request.SavedVaultRef
 	}
 	decisionID := c.Param("decisionId")
-	if hasInvalidDecisionCommandStrings(decisionID, command) {
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+	if typedcard.HasInvalidDecisionCommandStrings(decisionID, command) {
+		a.writeInvalidCardError(c)
 		return
 	}
 	result, err := a.typedCards.DecideDecision(c.Request.Context(), currentPrincipal(c).Session.AccountID,
@@ -100,13 +98,17 @@ func (a *App) writeTypedCardError(c *gin.Context, err error) bool {
 	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, workitem.ErrConflict):
 		a.writeError(c, http.StatusConflict, "CARD_CONFLICT", "typed card state conflicts with the request")
 	case errors.Is(err, typedcard.ErrInvalid), errors.Is(err, workitem.ErrInvalid):
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+		a.writeInvalidCardError(c)
 	case errors.Is(err, typedcard.ErrForbidden):
 		a.writeError(c, http.StatusForbidden, "CARD_FORBIDDEN", "the acting Actor cannot decide this card")
 	default:
 		return false
 	}
 	return true
+}
+
+func (a *App) writeInvalidCardError(c *gin.Context) {
+	a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
 }
 
 // decisionAnswers reads a question card's answers as plain values: a string,
@@ -118,61 +120,4 @@ func decisionAnswers(answers map[string]httpapi.DecisionAnswerValue) (map[string
 	}
 	var values map[string]any
 	return values, json.Unmarshal(encoded, &values)
-}
-
-func hasInvalidNULOrUTF8(s string) bool {
-	return strings.IndexByte(s, 0) >= 0 || !utf8.ValidString(s)
-}
-
-func hasInvalidNULOrUTF8Value(v any) bool {
-	switch x := v.(type) {
-	case string:
-		return hasInvalidNULOrUTF8(x)
-	case []string:
-		for _, item := range x {
-			if hasInvalidNULOrUTF8(item) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if hasInvalidNULOrUTF8Value(item) {
-				return true
-			}
-		}
-	case map[string]any:
-		for k, val := range x {
-			if hasInvalidNULOrUTF8(k) || hasInvalidNULOrUTF8Value(val) {
-				return true
-			}
-		}
-	case map[string]string:
-		for k, val := range x {
-			if hasInvalidNULOrUTF8(k) || hasInvalidNULOrUTF8(val) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasInvalidDecisionCommandStrings(decisionID string, cmd typedcard.DecisionAnswerCommand) bool {
-	if hasInvalidNULOrUTF8(decisionID) ||
-		hasInvalidNULOrUTF8(cmd.Decision) ||
-		hasInvalidNULOrUTF8(cmd.Comment) ||
-		hasInvalidNULOrUTF8(cmd.ConnectionID) ||
-		hasInvalidNULOrUTF8(cmd.ApprovalScope) ||
-		hasInvalidNULOrUTF8(cmd.SavedVaultRef) ||
-		hasInvalidNULOrUTF8(cmd.ExpectedPayloadDigest) {
-		return true
-	}
-	if cmd.EditedBody != nil && hasInvalidNULOrUTF8(*cmd.EditedBody) {
-		return true
-	}
-	if cmd.EditedSubject != nil && hasInvalidNULOrUTF8(*cmd.EditedSubject) {
-		return true
-	}
-	return hasInvalidNULOrUTF8Value(cmd.Links) ||
-		hasInvalidNULOrUTF8Value(cmd.AttachmentUploadIDs) ||
-		hasInvalidNULOrUTF8Value(cmd.Answers)
 }
