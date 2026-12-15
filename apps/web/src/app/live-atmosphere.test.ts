@@ -14,11 +14,18 @@ import {
   setLiveAtmospherePhaseOverride,
   setLiveAtmosphereSyncWorldRadio,
 } from "./live-atmosphere";
+import {
+  OFFLINE_ATMOSPHERE_CITIES,
+  offlineAtmosphereCityLabel,
+} from "./live-atmosphere-cities";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { resetThemeForTest, setThemePreference } from "./theme";
 
 afterEach(() => {
   resetLiveAtmosphereForTest();
   resetThemeForTest();
+  resetLanguageForTest();
   localStorage.clear();
   vi.restoreAllMocks();
 });
@@ -104,5 +111,17 @@ describe("Subtle Live Atmosphere (offline solar & World Radio sync)", () => {
     expect(getLiveAtmosphereSnapshot().source).toBe("world-radio");
     publishWorldRadioAtmosphereStation(null);
     expect(getLiveAtmosphereSnapshot().source).toBe("city");
+  });
+
+  it("localizes offline atmosphere city names in zh-CN (#1528)", async () => {
+    await setLanguage("zh-CN");
+    const shanghai = OFFLINE_ATMOSPHERE_CITIES.find((c) => c.id === "shanghai");
+    const tokyo = OFFLINE_ATMOSPHERE_CITIES.find((c) => c.id === "tokyo");
+    expect(shanghai && offlineAtmosphereCityLabel(shanghai, translate)).toBe(
+      zhCN.liveAtmosphere.cityShanghai,
+    );
+    expect(tokyo && offlineAtmosphereCityLabel(tokyo, translate)).toBe(
+      zhCN.liveAtmosphere.cityTokyo,
+    );
   });
 });

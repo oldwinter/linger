@@ -98,14 +98,21 @@ export function RemindersPanel({
   const [historyRoutine, setHistoryRoutine] = useState<TeamHubRoutine | null>(
     null,
   );
-  const routines = (listQuery.data?.items ?? []).filter(
-    (item) =>
-      !agentActorId ||
-      (isScheduled(item) &&
-        (item.created_by_actor_id === agentActorId ||
-          item.mention_actor_id === agentActorId ||
-          (includeMessageOnly && !item.mention_actor_id))),
-  );
+  const routines = (
+    Array.isArray(listQuery.data?.items) ? listQuery.data.items : []
+  )
+    .filter(
+      (item): item is TeamHubRoutine =>
+        Boolean(item) && typeof item === "object",
+    )
+    .filter(
+      (item) =>
+        !agentActorId ||
+        (isScheduled(item) &&
+          (item.created_by_actor_id === agentActorId ||
+            item.mention_actor_id === agentActorId ||
+            (includeMessageOnly && !item.mention_actor_id))),
+    );
   const open =
     openId && openId !== "new"
       ? routines
@@ -361,7 +368,13 @@ function RoutineAgenda({
     (routine) => !routine.enabled && !isDone(routine),
   );
   const done = scheduled.filter(isDone);
-  const upcoming = [...reminders].sort((a, b) => runTime(a) - runTime(b));
+  const upcoming = [...reminders].sort((a, b) => {
+    const left = runTime(a);
+    const right = runTime(b);
+    const safeLeft = Number.isFinite(left) ? left : Number.POSITIVE_INFINITY;
+    const safeRight = Number.isFinite(right) ? right : Number.POSITIVE_INFINITY;
+    return safeLeft - safeRight;
+  });
   const upgradeCandidate = !roomArchived
     ? routines.find(
         (routine) =>
@@ -486,22 +499,25 @@ function RoutineAgenda({
         <SettingsGroup label={t(m.upcoming)} meta={upcoming.length}>
           <ul>
             {upcoming.map((routine) => {
-              const { day, distance } = dayHeading(
-                new Date(runTime(routine)),
-                new Date(),
-                t,
-              );
-              const time = formatTimeOfDay(
-                new Date(runTime(routine)).toISOString(),
-              );
+              const runTimestamp = runTime(routine);
+              const runDate = Number.isFinite(runTimestamp)
+                ? new Date(runTimestamp)
+                : null;
+              const { day, distance } = runDate
+                ? dayHeading(runDate, new Date(), t)
+                : { day: "—", distance: "" };
+              const time = runDate
+                ? formatTimeOfDay(runDate.toISOString())
+                : "";
+              const detail = !runDate
+                ? "—"
+                : distance
+                  ? t(m.upcomingDetailDistance, { day, time, distance })
+                  : t(m.upcomingDetail, { day, time });
               return (
                 <RoutineRow
                   {...rowProps}
-                  detail={
-                    distance
-                      ? t(m.upcomingDetailDistance, { day, time, distance })
-                      : t(m.upcomingDetail, { day, time })
-                  }
+                  detail={detail}
                   key={routine.id}
                   laterAt={
                     routine.cadence.kind === "once"

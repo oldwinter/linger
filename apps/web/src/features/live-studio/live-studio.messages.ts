@@ -50,6 +50,7 @@ export const liveStudioMessages = defineMessages("liveStudio", {
   stateError: "Error",
   stateWaitingQuota: "Waiting quota",
   stateDone: "Done",
+  stateUnknown: "Unknown status",
 
   // Desk states & easter eggs
   deskCardAria: "{name}, {state}",

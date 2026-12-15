@@ -41,6 +41,7 @@ import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   dedupeRuleLines,
@@ -418,6 +419,8 @@ export function HelperCreateEditDialog({
     return entries;
   }, [customExperience, selectedExperiences]);
 
+  const submitPendingRef = useRef(false);
+
   const mutation = useMutation({
     mutationFn: async () => {
       if (isEdit && editTarget) {
@@ -489,6 +492,9 @@ export function HelperCreateEditDialog({
         purpose,
         tenantId,
       });
+    },
+    onSettled: () => {
+      submitPendingRef.current = false;
     },
     onSuccess: async (result) => {
       onSaved?.(result);
@@ -628,7 +634,7 @@ export function HelperCreateEditDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSubmit || mutation.isPending) return;
+    if (!canSubmit || submitPendingRef.current || mutation.isPending) return;
     if (isEdit && editTarget?.isWorking) return;
     if (
       isEdit &&
@@ -639,6 +645,7 @@ export function HelperCreateEditDialog({
       setConfirmConversion(true);
       return;
     }
+    submitPendingRef.current = true;
     mutation.mutate();
   }
 
@@ -1218,7 +1225,7 @@ export function HelperCreateEditDialog({
                   maxLength={MAX_NEVER_REDLINE_LENGTH}
                   onChange={(event) => setCustomNeverDraft(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (event.key === "Enter" && !isImeComposition(event)) {
                       event.preventDefault();
                       addCustomNeverRule();
                     }

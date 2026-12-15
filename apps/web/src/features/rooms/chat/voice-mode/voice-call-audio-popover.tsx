@@ -14,6 +14,7 @@ import {
 } from "@/features/voice-settings/voice-settings-queries";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { voiceCallMessages as m } from "./voice-call-experience.messages";
 
@@ -87,7 +88,20 @@ export function VoiceCallAudioPopover({
     onError: () => {
       setSaveError(t(m.audioSaveError));
     },
+    onSettled: () => {
+      updatingRef.current = false;
+    },
   });
+  const updatingRef = useRef(false);
+
+  const commitVoiceSetting = (patch: {
+    tts_speed?: number;
+    tts_voice?: string;
+  }) => {
+    if (updatingRef.current || updateMutation.isPending) return;
+    updatingRef.current = true;
+    updateMutation.mutate(patch);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -100,6 +114,7 @@ export function VoiceCallAudioPopover({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         setOpen(false);
@@ -192,9 +207,7 @@ export function VoiceCallAudioPopover({
                       data-voice-risk="never"
                       disabled={updateMutation.isPending}
                       key={speed}
-                      onClick={() =>
-                        updateMutation.mutate({ tts_speed: speed })
-                      }
+                      onClick={() => commitVoiceSetting({ tts_speed: speed })}
                       type="button"
                     >
                       {`${speed}×`}
@@ -212,7 +225,7 @@ export function VoiceCallAudioPopover({
                 align="left"
                 aria-label={t(m.audioVoiceLabel)}
                 onValueChange={(value) => {
-                  updateMutation.mutate({
+                  commitVoiceSetting({
                     tts_voice: value === "__default__" ? "" : value,
                   });
                 }}

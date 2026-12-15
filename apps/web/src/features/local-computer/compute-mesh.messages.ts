@@ -27,6 +27,7 @@ export const computeMeshMessages = defineMessages("computeMesh", {
   gameModeActionRerouted: "Rerouted to peer",
   gameModeActionResumedAfterCooldown: "Resumed after cooldown",
   gameModeActionUnloaded: "Local models unloaded",
+  gameModeActionOther: "Custom yield policy active",
   gameModeTrigger: "Detected foreground app: {process}",
   gameModeCooldown: "Cooldown remaining: {seconds}s",
   gameModeReroutedPeer: "Rerouted peer: {peer}",

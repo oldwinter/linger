@@ -13,6 +13,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopPinnedCardsApi } from "@/app/desktop-shell";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LiveCenterLivePanelsDock } from "./live-center-live-panels-dock";
@@ -841,5 +843,142 @@ describe("Live Panels & Interactive Pages (T09)", () => {
         updated_at: "2026-12-15T09:00:00Z",
       } as LivePanelShare),
     ).toContain("/s/panel/tok_safe");
+  });
+
+  it("locks duplicate habit check-in/refresh/share writes, ignores IME Escape in floating host, and localizes habit units in zh-CN (#1499)", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    let patchCalls = 0;
+    const patchGate: { resolve?: () => void } = {};
+    let shareCalls = 0;
+    const shareGate: { resolve?: () => void } = {};
+
+    const habitWidget = makeLivePanelWidget(
+      {
+        version: 1,
+        template_kind: "habit_tracker",
+        blocks: [
+          {
+            id: "b-habits",
+            kind: "habit_tracker",
+            title: "Habits",
+            habits: [
+              {
+                best_streak: 2,
+                current_today: 0,
+                history: [],
+                id: "h-1",
+                name: "Reading",
+                streak_days: 2,
+                target_per_day: 1,
+                unit: zhCN.livePanels.habitDefaultUnitSessions,
+              },
+            ],
+          },
+        ],
+      },
+      { id: "lp_habit_1499" },
+    );
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        items: [habitWidget],
+      }))
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}",
+        async () => {
+          patchCalls += 1;
+          await new Promise<void>((resolve) => {
+            patchGate.resolve = resolve;
+          });
+          return habitWidget;
+        },
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares",
+        () => ({ items: [] }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares",
+        async () => {
+          shareCalls += 1;
+          await new Promise<void>((resolve) => {
+            shareGate.resolve = resolve;
+          });
+          return {
+            share: {
+              allow_team_live_refresh: true,
+              created_at: "2026-12-15T09:00:00Z",
+              id: "sh_once",
+              share_token: "tok_once",
+              share_url: "https://garden.example/s/panel/tok_once",
+              title: habitWidget.title,
+              updated_at: "2026-12-15T09:00:00Z",
+            },
+          };
+        },
+      );
+
+    openFloatingLivePanel("tenant-1", habitWidget.id);
+    const queryClient = createQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider>
+            <MemoryRouter>
+              <LivePanelCard tenantId="tenant-1" widget={habitWidget} />
+              <LivePanelShareDialog
+                onClose={vi.fn()}
+                open
+                tenantId="tenant-1"
+                widget={habitWidget}
+              />
+              <LivePanelFloatingHost tenantId="tenant-1" />
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Habit default unit input in zh-CN must NOT be hardcoded English "sessions".
+    const unitInput = screen.getAllByPlaceholderText(
+      zhCN.livePanels.habitAddUnitPlaceholder,
+    )[0] as HTMLInputElement;
+    expect(unitInput.value).toBe(zhCN.livePanels.habitDefaultUnitSessions);
+    expect(unitInput.value).not.toBe("sessions");
+
+    // Same-tick double-click on +1 check-in fires only 1 PATCH (no self-409).
+    const habitCard = screen.getAllByTestId("live-panel-habit-h-1")[0]!;
+    const checkInBtn = within(habitCard).getByRole("button");
+    fireEvent.click(checkInBtn);
+    fireEvent.click(checkInBtn);
+    await waitFor(() => expect(patchCalls).toBe(1));
+    patchGate.resolve?.();
+
+    // Same-tick double-click on create share fires only 1 POST /shares.
+    const shareBtn = screen.getByTestId("live-panel-share-submit");
+    fireEvent.click(shareBtn);
+    fireEvent.click(shareBtn);
+    await waitFor(() => expect(shareCalls).toBe(1));
+    shareGate.resolve?.();
+
+    // Floating host must ignore Escape during IME composition.
+    expect(
+      await screen.findByTestId("live-panel-floating-window"),
+    ).toBeVisible();
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        isComposing: true,
+        key: "Escape",
+      }),
+    );
+    expect(screen.getByTestId("live-panel-floating-window")).toBeVisible();
+
+    closeFloatingLivePanel();
+    resetLanguageForTest();
   });
 });

@@ -21,6 +21,7 @@ import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { useOnboardingLx } from "./bridge";
 import { useWorkspaceMode } from "./context";
@@ -50,8 +51,9 @@ export function OnboardingLxChecklistDrawer() {
     staleTime: 60_000,
   });
   const pairedPhoneCount =
-    (phonesQuery.data?.items.length ?? 0) +
-    (desktopState?.quickPhonePairing?.pairedDeviceCount ?? 0);
+    (Array.isArray(phonesQuery.data?.items)
+      ? phonesQuery.data.items.length
+      : 0) + (desktopState?.quickPhonePairing?.pairedDeviceCount ?? 0);
   useEffect(() => {
     if (pairedPhoneCount > 0 && !state.milestones.phone_paired) {
       onboarding.recordMilestone("phone_paired");
@@ -88,6 +90,7 @@ export function OnboardingLxChecklistDrawer() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (isImeComposition(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onboarding.setChecklistOpen(false);

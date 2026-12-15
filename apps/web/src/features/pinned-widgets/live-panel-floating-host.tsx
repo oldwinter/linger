@@ -11,6 +11,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { LivePanelCard } from "./live-panel-card";
 import {
@@ -113,6 +114,7 @@ function LivePanelFloatingHostActive({
   useEffect(() => {
     if (!floating || floating.tenantId !== tenantId) return;
     function onKeyDown(event: KeyboardEvent) {
+      if (isImeComposition(event)) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
         closeFloatingLivePanel();
       }

@@ -14,8 +14,20 @@ export function pairedPhonesQueryKey() {
 
 export function pairedPhonesQueryOptions(client: TeamHubClient) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(client.api.GET("/v0/me/phones", { signal })),
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
+        client.api.GET("/v0/me/phones", { signal }),
+      );
+      return {
+        ...data,
+        items: Array.isArray(data?.items)
+          ? data.items.filter(
+              (item): item is PairedPhone =>
+                Boolean(item) && typeof item === "object",
+            )
+          : [],
+      };
+    },
     queryKey: pairedPhonesQueryKey(),
     retry: false,
     staleTime: 2_000,

@@ -210,4 +210,31 @@ describe("jump places", () => {
     ).toContain("Settings");
     expect(filterJumpPlaces(places, "no such place")).toEqual([]);
   });
+
+  it("handles Go room.name: null and direct_peer: null without throwing localeCompare (#1401)", () => {
+    const places = buildJumpPlaces({
+      meetings: [],
+      rooms: [
+        null as never,
+        {
+          direct_peer: null as never,
+          id: "room-null-name",
+          kind: "group",
+          name: null as never,
+        } as never,
+        {
+          direct_peer: null as never,
+          id: "room-beta",
+          kind: "group",
+          name: "Beta Room",
+        } as never,
+      ],
+      tenantId: "tenant-1",
+    });
+
+    const roomIds = places
+      .filter((place) => place.id.startsWith("room-"))
+      .map((place) => place.id);
+    expect(roomIds).toEqual(["room-room-null-name", "room-room-beta"]);
+  });
 });

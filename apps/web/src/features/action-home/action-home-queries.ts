@@ -35,6 +35,7 @@ import {
 } from "./action-home-model";
 import {
   addSessionIgnoredActionId,
+  readLocalActionHomeMutes,
   removeLocalActionHomeMute,
   removeSessionIgnoredActionId,
   upsertLocalActionHomeMute,
@@ -168,6 +169,7 @@ export function useActionHomeController({
     () => new Set(),
   );
   const busyRef = useRef<Set<string>>(new Set());
+  const undoPendingRef = useRef(false);
   const [receipt, setReceipt] = useState<ActionHomeReceipt | null>(null);
   const [undoing, setUndoing] = useState(false);
 
@@ -235,7 +237,8 @@ export function useActionHomeController({
   }, []);
 
   const runUndo = useCallback(async () => {
-    if (!receipt?.undo || undoing) return;
+    if (!receipt?.undo || undoPendingRef.current || undoing) return;
+    undoPendingRef.current = true;
     setUndoing(true);
     try {
       await receipt.undo.run();
@@ -250,6 +253,7 @@ export function useActionHomeController({
         tone: "danger",
       });
     } finally {
+      undoPendingRef.current = false;
       setUndoing(false);
     }
   }, [invalidateRelated, pushReceipt, receipt, t, undoing]);
@@ -735,6 +739,7 @@ export function useActionHomeController({
           undo: {
             label: t(m.undoAction),
             run: async () => {
+              const previousMutes = readLocalActionHomeMutes(tenantId);
               removeLocalActionHomeMute(tenantId, ruleKey);
               try {
                 const updated = await teamHubData(
@@ -752,7 +757,10 @@ export function useActionHomeController({
                   );
                 }
               } catch (error) {
-                if (!isUnsupportedStatus(error)) throw error;
+                if (!isUnsupportedStatus(error)) {
+                  writeLocalActionHomeMutes(tenantId, previousMutes);
+                  throw error;
+                }
               }
             },
           },
@@ -816,6 +824,7 @@ export function useActionHomeMuteManager(
 
   const unmuteMutation = useMutation({
     mutationFn: async (ruleKey: string) => {
+      const previousMutes = readLocalActionHomeMutes(tenantId);
       removeLocalActionHomeMute(tenantId, ruleKey);
       try {
         const res = await teamHubData(
@@ -833,7 +842,10 @@ export function useActionHomeMuteManager(
           );
         }
       } catch (error) {
-        if (!isUnsupportedStatus(error)) throw error;
+        if (!isUnsupportedStatus(error)) {
+          writeLocalActionHomeMutes(tenantId, previousMutes);
+          throw error;
+        }
       }
     },
     onSettled: async () => {

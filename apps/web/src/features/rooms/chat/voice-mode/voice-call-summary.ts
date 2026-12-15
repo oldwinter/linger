@@ -5,11 +5,14 @@
  * heuristics).
  */
 
+import { type Translate, translate } from "@/i18n/language";
+
 import {
   escapeRecapHtml,
   formatRecapDurationMs,
   renderRecapLivePageShell,
 } from "../recap-live-page";
+import { voiceCallMessages as m } from "./voice-call-experience.messages";
 
 export interface VoiceCallTranscriptEntry {
   readonly id: string;
@@ -162,9 +165,13 @@ export function buildVoiceCallSummaryRecord(input: {
  */
 export function buildVoiceCallLivePageHtml(
   summary: VoiceCallSummaryRecord,
+  t: Translate = translate,
 ): string {
   const duration = formatVoiceCallDuration(summary.durationMs);
-  const title = `Voice Call with ${summary.assistantName}`;
+  const title = t(m.livePageTitleWithAssistant, {
+    assistant: summary.assistantName,
+  });
+  const stamp = summary.endedAt.slice(0, 16).replace("T", " ");
   const actionItemsHtml =
     summary.actionItems.length > 0
       ? summary.actionItems
@@ -173,7 +180,7 @@ export function buildVoiceCallLivePageHtml(
               `<li class="action-item"><label><input type="checkbox"${item.checked ? " checked" : ""} /><span>${escapeRecapHtml(item.text)}</span></label></li>`,
           )
           .join("")
-      : `<li class="muted">No structured action items captured.</li>`;
+      : `<li class="muted">${escapeRecapHtml(t(m.livePageNoActionItems))}</li>`;
 
   const transcriptHtml = summary.transcript
     .map(
@@ -184,7 +191,7 @@ export function buildVoiceCallLivePageHtml(
 
   return renderRecapLivePageShell({
     title,
-    headerHtml: `<h1>${escapeRecapHtml(title)}</h1><span class="meta">${escapeRecapHtml(duration)} · ${summary.transcript.length} turns · ${escapeRecapHtml(summary.endedAt.slice(0, 16).replace("T", " "))}</span>`,
-    bodyHtml: `<section><h2>Action Items</h2><ul class="actions">${actionItemsHtml}</ul></section><section><h2>Full Transcript</h2><div>${transcriptHtml}</div></section>`,
+    headerHtml: `<h1>${escapeRecapHtml(title)}</h1><span class="meta">${escapeRecapHtml(t(m.livePageMetaSummary, { duration, stamp, turns: String(summary.transcript.length) }))}</span>`,
+    bodyHtml: `<section><h2>${escapeRecapHtml(t(m.livePageActionItemsHeading))}</h2><ul class="actions">${actionItemsHtml}</ul></section><section><h2>${escapeRecapHtml(t(m.livePageFullTranscriptHeading))}</h2><div>${transcriptHtml}</div></section>`,
   });
 }

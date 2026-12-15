@@ -17,6 +17,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { redactInlineSecrets } from "./privacy-mask";
 import { TeachTaskSurfaceCard } from "./teach-task-card";
@@ -531,11 +532,15 @@ export function TeachTaskDraftEditor({
                   </div>
                 </div>
 
-                {step.screenshotAnchor ? (
+                {step.screenshotAnchor &&
+                typeof step.screenshotAnchor.dataUrl === "string" &&
+                /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(
+                  step.screenshotAnchor.dataUrl.trim(),
+                ) ? (
                   <img
                     alt={step.title}
                     className="max-h-24 w-auto self-start rounded border border-border object-contain"
-                    src={step.screenshotAnchor.dataUrl}
+                    src={step.screenshotAnchor.dataUrl.trim()}
                   />
                 ) : null}
               </li>
@@ -593,7 +598,7 @@ export function TeachTaskDraftEditor({
             className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
             onChange={(event) => setNewSuccessItem(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeComposition(event)) {
                 event.preventDefault();
                 addStringItem("successCriteria", newSuccessItem, () =>
                   setNewSuccessItem(""),
@@ -668,7 +673,7 @@ export function TeachTaskDraftEditor({
             className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
             onChange={(event) => setNewFallbackItem(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeComposition(event)) {
                 event.preventDefault();
                 addStringItem("fallbackHandling", newFallbackItem, () =>
                   setNewFallbackItem(""),
@@ -775,7 +780,7 @@ export function TeachTaskDraftEditor({
             className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
             onChange={(event) => setNewCustomRedline(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeComposition(event)) {
                 event.preventDefault();
                 addCustomRedline();
               }

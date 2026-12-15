@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import {
   BriefingActionHomeBar,
   LiveCenterActionHomeStrip,
+  SimpleChatActionStrip,
   SimpleHomeActionDesk,
 } from "./action-home-hosts";
 import { ActionHomeMuteSettingsSection } from "./action-home-mute-settings";
@@ -492,5 +494,94 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     expect(
       screen.getByText("Two meetings overlap at 14:00"),
     ).toBeInTheDocument();
+  });
+
+  it("handles unmute 500 with error rollback, guards invalid muted_at, locks double-click restore, and collapses chat-strip on <640px (#1530)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let deleteCalls = 0;
+    const deleteGate: { resolve?: () => void } = {};
+    const badDateRule: ActionHomeMuteRule = {
+      category: "code_health",
+      label: "Cleanup tips",
+      muted_at: "not-a-valid-date",
+      rule_key: "look_around.code_health",
+      source: "look_around",
+    };
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home/mutes", () => ({
+        items: [badDateRule],
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/action-home/mutes/{ruleKey}",
+        async () => {
+          deleteCalls += 1;
+          await new Promise<void>((resolve) => {
+            deleteGate.resolve = resolve;
+          });
+          return teamHubErrorResponse(500, "INTERNAL", "Server failed");
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionHomeMuteSettingsSection tenantId="tenant_500" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const row = await screen.findByTestId(
+      "action-home-mute-row-look_around.code_health",
+    );
+    expect(row.textContent).not.toContain("Invalid Date");
+
+    const restoreBtn = screen.getByTestId(
+      "action-home-unmute-look_around.code_health",
+    );
+    fireEvent.click(restoreBtn);
+    fireEvent.click(restoreBtn);
+    await waitFor(() => expect(deleteCalls).toBe(1));
+    deleteGate.resolve?.();
+
+    expect(await screen.findByTestId("action-home-mutes-error")).toBeVisible();
+    // Rule must stay preserved after rollback on 500.
+    expect(
+      screen.getByTestId("action-home-mute-row-look_around.code_health"),
+    ).toBeVisible();
+    expect(deleteCalls).toBe(1);
+
+    // Narrow mobile viewport (<640px) defaults SimpleChatActionStrip collapsed.
+    const previousWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 390,
+      writable: true,
+    });
+    try {
+      const harness = createHarness(sampleItems());
+      harness.renderWithProviders(
+        <SimpleChatActionStrip tenantId="tenant_mobile" />,
+      );
+      const section = await screen.findByTestId("action-home-section");
+      expect(section).toBeVisible();
+      expect(
+        screen.queryByTestId("action-home-card-decision:dec_email_1"),
+      ).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: previousWidth,
+        writable: true,
+      });
+    }
   });
 });

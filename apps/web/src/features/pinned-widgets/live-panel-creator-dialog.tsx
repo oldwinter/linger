@@ -6,7 +6,7 @@ import {
   Target01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { desktopPinnedCards } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -111,6 +111,7 @@ export function LivePanelCreatorDialog({
   const [boundRoutineId, setBoundRoutineId] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   const routinesQuery = useQuery({
     ...livePanelRoutinesQueryOptions(client, tenantId),
@@ -120,7 +121,8 @@ export function LivePanelCreatorDialog({
   const routines = routinesQuery.data?.items ?? [];
 
   async function handleCreate() {
-    if (submitting) return;
+    if (submittingRef.current || submitting) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorText(null);
     try {
@@ -167,6 +169,7 @@ export function LivePanelCreatorDialog({
         setErrorText(t(m.creatorErrorGeneric));
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

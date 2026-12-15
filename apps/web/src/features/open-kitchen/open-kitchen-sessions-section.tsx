@@ -7,7 +7,7 @@ import {
   RefreshIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -57,6 +57,9 @@ export function OpenKitchenSessionsSection({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [installPlanSize, setInstallPlanSize] = useState<number | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
+  const signingOutRef = useRef(false);
+  const clearingAllRef = useRef(false);
+  const installingPackRef = useRef(false);
 
   const loadSites = useCallback(async () => {
     if (!getOpenKitchenBridge()) return;
@@ -95,37 +98,49 @@ export function OpenKitchenSessionsSection({
       : undefined;
 
   async function handleSignOut(domain: string) {
+    if (signingOutRef.current || clearingAllRef.current || clearingAll) return;
+    signingOutRef.current = true;
     setSigningOutDomain(domain);
     setErrorText(null);
-    const res = await clearOpenKitchenSiteSession(domain);
-    setSigningOutDomain(null);
-    if (!res.ok) {
-      setErrorText(t(m.sessionsError));
-      return;
-    }
-    if (res.profileSites) {
-      setData(normalizeOpenKitchenProfileSites(res.profileSites));
-    } else {
-      await loadSites();
+    try {
+      const res = await clearOpenKitchenSiteSession(domain);
+      if (!res.ok) {
+        setErrorText(t(m.sessionsError));
+        return;
+      }
+      if (res.profileSites) {
+        setData(normalizeOpenKitchenProfileSites(res.profileSites));
+      } else {
+        await loadSites();
+      }
+    } finally {
+      signingOutRef.current = false;
+      setSigningOutDomain(null);
     }
   }
 
   async function handleClearAll() {
+    if (clearingAllRef.current || clearingAll) return;
+    clearingAllRef.current = true;
     setClearingAll(true);
     setErrorText(null);
-    const res = await clearAllOpenKitchenSessions();
-    setClearingAll(false);
-    setConfirmClearAll(false);
-    if (!res.ok) {
-      setErrorText(t(m.sessionsError));
-      return;
+    try {
+      const res = await clearAllOpenKitchenSessions();
+      setConfirmClearAll(false);
+      if (!res.ok) {
+        setErrorText(t(m.sessionsError));
+        return;
+      }
+      if (res.profileSites) {
+        setData(normalizeOpenKitchenProfileSites(res.profileSites));
+      } else {
+        setData({ profileIsolated: true, sites: [] });
+      }
+      void refreshOpenKitchenSnapshot();
+    } finally {
+      clearingAllRef.current = false;
+      setClearingAll(false);
     }
-    if (res.profileSites) {
-      setData(normalizeOpenKitchenProfileSites(res.profileSites));
-    } else {
-      setData({ profileIsolated: true, sites: [] });
-    }
-    void refreshOpenKitchenSnapshot();
   }
 
   async function handlePreviewPackInstall() {
@@ -144,7 +159,14 @@ export function OpenKitchenSessionsSection({
   }
 
   async function handleConfirmPackInstall() {
-    if (!optionalPacks?.install) return;
+    if (
+      !optionalPacks?.install ||
+      installingPackRef.current ||
+      installingPack
+    ) {
+      return;
+    }
+    installingPackRef.current = true;
     setInstallingPack(true);
     setErrorText(null);
     try {
@@ -158,6 +180,7 @@ export function OpenKitchenSessionsSection({
     } catch {
       setErrorText(t(m.packInstallError));
     } finally {
+      installingPackRef.current = false;
       setInstallingPack(false);
     }
   }
@@ -170,18 +193,18 @@ export function OpenKitchenSessionsSection({
       )}
       data-testid="open-kitchen-sessions-section"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">
               {t(m.sessionsHeading)}
             </h3>
-            <span className="inline-flex items-center gap-1 rounded-full bg-app-surface-soft px-2 py-0.5 text-2xs font-medium text-app-muted">
+            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-app-surface-soft px-2 py-0.5 text-2xs font-medium text-app-muted">
               <Icon icon={Shield01Icon} size={11} />
               {t(m.sessionsIsolatedBadge)}
             </span>
             {airgapEnabled ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-2 py-0.5 text-2xs font-medium text-(--app-status-warning-text)">
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-2 py-0.5 text-2xs font-medium text-(--app-status-warning-text)">
                 <Icon icon={AirplaneModeIcon} size={11} />
                 {t(m.flightModeBadge)}
               </span>
@@ -191,7 +214,7 @@ export function OpenKitchenSessionsSection({
             {t(m.sessionsSubtitle)}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <Button
             disabled={loading}
             onClick={() => void loadSites()}
@@ -315,23 +338,23 @@ export function OpenKitchenSessionsSection({
             const busy = signingOutDomain === site.domain;
             return (
               <li
-                className="flex items-center justify-between gap-3 px-3 py-2.5"
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:flex-nowrap"
                 key={site.domain}
               >
-                <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
                   <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-app-muted">
                     <Icon icon={Globe02Icon} size={14} />
                   </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-xs font-medium text-foreground">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="min-w-0 truncate text-xs font-medium text-foreground">
                         {site.domain}
                       </span>
                       {site.activeSession ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-app-status-success-surface px-1.5 py-0.5 text-2xs font-medium text-app-status-success-text">
+                        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-app-status-success-surface px-1.5 py-0.5 text-2xs font-medium text-app-status-success-text">
                           <span
                             aria-hidden="true"
-                            className="size-1.5 rounded-full bg-emerald-500"
+                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
                           />
                           {t(m.sessionsActiveBadge)}
                         </span>

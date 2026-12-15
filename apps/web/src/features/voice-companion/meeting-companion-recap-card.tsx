@@ -6,7 +6,7 @@ import {
   Shield01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -73,6 +73,7 @@ export function MeetingCompanionRecapCard({
   const [copied, setCopied] = useState(false);
   const [creatingPage, setCreatingPage] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
+  const creatingPageRef = useRef(false);
 
   const participants = Array.isArray(recap.participants)
     ? recap.participants.filter(
@@ -121,12 +122,13 @@ export function MeetingCompanionRecapCard({
   }
 
   async function handleCreateLivePage() {
-    if (creatingPage) return;
-    const html = buildMeetingMinutesLivePageHtml(safeRecap);
+    if (creatingPageRef.current || creatingPage) return;
+    const html = buildMeetingMinutesLivePageHtml(safeRecap, t);
     if (!runtime) {
       downloadLivePageHtml(safeRecap.title, html);
       return;
     }
+    creatingPageRef.current = true;
     setCreatingPage(true);
     setPageError(null);
     try {
@@ -150,6 +152,7 @@ export function MeetingCompanionRecapCard({
     } catch (cause) {
       setPageError(cause instanceof Error ? cause.message : String(cause));
     } finally {
+      creatingPageRef.current = false;
       setCreatingPage(false);
     }
   }

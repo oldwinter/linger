@@ -68,4 +68,9 @@ export const voiceCallMessages = defineMessages("voiceCallExperience", {
   recapFollowUpPromptPrefix: "Following up on our voice call action item: ",
   recapFollowUpCallPrompt:
     "Let's follow up on our {duration} voice call. Here are the key points:\n{summary}",
+  livePageTitleWithAssistant: "Voice Call with {assistant}",
+  livePageMetaSummary: "{duration} · {turns} turns · {stamp}",
+  livePageActionItemsHeading: "Action Items",
+  livePageNoActionItems: "No structured action items captured.",
+  livePageFullTranscriptHeading: "Full Transcript",
 });

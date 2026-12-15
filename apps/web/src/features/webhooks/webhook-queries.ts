@@ -122,9 +122,12 @@ export function webhookDeliveriesQueryOptions(
  * `ingest_path` (e.g. `/hooks/v1/wh_...`).
  */
 export function buildWebhookCallbackUrl(
-  ingestPath: string,
+  ingestPath: string | null | undefined,
   configuredBaseUrl?: string,
 ): string {
+  if (typeof ingestPath !== "string" || ingestPath.trim().length === 0) {
+    return "";
+  }
   const normalizedPath = ingestPath.startsWith("/")
     ? ingestPath
     : `/${ingestPath}`;
@@ -285,15 +288,26 @@ export function whereRulesToDrafts(
  * values (which may hold token-like secrets or private header values).
  */
 export function formatRedactedWhereRuleSummary(rule: WebhookWhereRule): string {
-  if (rule.op === "exists") return `${rule.path} exists`;
-  if (rule.op === "not_exists") return `${rule.path} !exists`;
+  if (!rule || typeof rule !== "object") return "";
+  const path = typeof rule.path === "string" ? rule.path : "";
+  if (rule.op === "exists") return `${path} exists`;
+  if (rule.op === "not_exists") return `${path} !exists`;
   if (rule.op === "in") {
     const count = Array.isArray(rule.values) ? rule.values.length : 0;
-    return `${rule.path} in (${count})`;
+    return `${path} in (${count})`;
   }
+  const rawOp: unknown = rule.op;
   const opToken =
-    rule.op === "eq" ? "=" : rule.op === "neq" ? "!=" : "contains";
-  return `${rule.path} ${opToken} •••`;
+    rawOp === "eq"
+      ? "="
+      : rawOp === "neq"
+        ? "!="
+        : rawOp === "contains"
+          ? "contains"
+          : typeof rawOp === "string" && rawOp.trim().length > 0
+            ? rawOp.trim()
+            : "?";
+  return `${path} ${opToken} •••`;
 }
 
 export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {

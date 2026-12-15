@@ -29,8 +29,9 @@ function describeBreakerReason(
         status: String(alert.last_status_code ?? 429),
       });
     case "upstream_rate_limited":
-    default:
       return t(m.breakerReasonUpstreamRateLimit);
+    default:
+      return t(m.breakerReasonUnknown);
   }
 }
 

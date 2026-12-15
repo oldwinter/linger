@@ -220,4 +220,70 @@ describe("ComputeMeshSection", () => {
       unmount();
     }
   });
+
+  it("filters peers:[null], localizes unknown active_action, wraps trigger_process, and locks same-tick Game Mode double-clicks (#1374)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let putCalls = 0;
+    const putGate: { resolve?: () => void } = {};
+    runtime.server
+      .on("GET", "/v0/local-computers/{computerId}/compute-mesh", () => ({
+        computer_id: "comp-chaos",
+        peers: [
+          null as never,
+          {
+            active_slots: 1,
+            display_name: "Studio Mac",
+            free_vram_gb: 24,
+            healthy: true,
+            id: "peer-local",
+            is_local: true,
+            latency_ms: 1,
+            max_slots: 4,
+            thermal_throttled: false,
+            total_vram_gb: 32,
+          },
+        ],
+        game_mode: {
+          active_action: "future_thermal_shed_v9" as never,
+          enabled: false,
+          state: "yielding",
+          trigger_process:
+            "VeryLongGameExecutableNameWithoutSpacesForMobileOverflowCheck.app",
+        },
+        is_local_fallback: false,
+        online: true,
+        supported: true,
+      }))
+      .on(
+        "PUT",
+        "/v0/local-computers/{computerId}/compute-mesh/game-mode",
+        async () => {
+          putCalls += 1;
+          await new Promise<void>((resolve) => {
+            putGate.resolve = resolve;
+          });
+          return {
+            active_action: "none",
+            enabled: true,
+            state: "normal",
+          };
+        },
+      );
+
+    renderSection("comp-chaos", runtime, true);
+
+    expect(await screen.findByText("Custom yield policy active")).toBeVisible();
+    expect(screen.queryByText("future_thermal_shed_v9")).toBeNull();
+    expect(screen.getByText("Studio Mac")).toBeVisible();
+
+    const toggle = screen.getByRole("switch", {
+      name: "Toggle Game Mode Auto-Yield",
+    });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(putCalls).toBe(1));
+    putGate.resolve?.();
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
+    expect(putCalls).toBe(1);
+  });
 });

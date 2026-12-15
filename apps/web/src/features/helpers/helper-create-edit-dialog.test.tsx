@@ -697,6 +697,13 @@ describe("HelperCreateEditDialog", () => {
     fireEvent.click(noFabricateChip);
 
     const customInput = screen.getByTestId("helper-never-custom-input");
+    // Chinese IME composition Enter must not commit raw pinyin (#1502).
+    fireEvent.change(customInput, {
+      target: { value: "bu yao fa you jian" },
+    });
+    fireEvent.keyDown(customInput, { isComposing: true, key: "Enter" });
+    expect(customInput).toHaveValue("bu yao fa you jian");
+
     fireEvent.change(customInput, {
       target: { value: "Never change production files" },
     });
@@ -704,6 +711,8 @@ describe("HelperCreateEditDialog", () => {
 
     const submitButton = screen.getByRole("button", { name: "Create helper" });
     expect(submitButton).not.toBeDisabled();
+    fireEvent.click(submitButton);
+    // Same-tick duplicate submit must be blocked by synchronous useRef lock (#1502).
     fireEvent.click(submitButton);
 
     await waitFor(() => {
@@ -713,6 +722,7 @@ describe("HelperCreateEditDialog", () => {
     const instructions =
       typeof rawInstructions === "string" ? rawInstructions : "";
     expect(instructions).toContain("## Never");
+    expect(instructions).not.toContain("bu yao fa you jian");
     expect(instructions).toContain("never share draft URLs");
     expect(instructions).toContain("Never fabricate data, numbers, or sources");
     expect(instructions).toContain("Never change production files");

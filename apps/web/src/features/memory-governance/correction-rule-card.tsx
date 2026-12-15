@@ -6,7 +6,7 @@ import {
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -225,6 +225,9 @@ export function CorrectionRuleCard({
         updatedBook,
       };
     },
+    onSettled: () => {
+      savePendingRef.current = false;
+    },
     onSuccess: async (result) => {
       queryClient.setQueryData(myRulesQueryKey(tenantId), result.updatedBook);
       await Promise.all([
@@ -243,9 +246,15 @@ export function CorrectionRuleCard({
     },
   });
 
+  const savePendingRef = useRef(false);
+  const rollbackPendingRef = useRef(false);
+
   const rollbackMutation = useMutation({
     mutationFn: async (snapshotId: string) =>
       mirrorClient.restoreSnapshot(tenantId, snapshotId),
+    onSettled: () => {
+      rollbackPendingRef.current = false;
+    },
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: myRulesQueryKey(tenantId) }),
@@ -285,8 +294,19 @@ export function CorrectionRuleCard({
           {!savedBanner.rolledBack && savedBanner.snapshotId ? (
             <Button
               data-testid="correction-rule-rollback-button"
+              disabled={rollbackMutation.isPending}
               loading={rollbackMutation.isPending}
-              onClick={() => rollbackMutation.mutate(savedBanner.snapshotId!)}
+              onClick={() => {
+                if (
+                  rollbackPendingRef.current ||
+                  rollbackMutation.isPending ||
+                  !savedBanner.snapshotId
+                ) {
+                  return;
+                }
+                rollbackPendingRef.current = true;
+                rollbackMutation.mutate(savedBanner.snapshotId);
+              }}
               size="compact"
               tone="secondary"
               type="button"
@@ -303,7 +323,7 @@ export function CorrectionRuleCard({
           ) : null}
           <Link
             className="text-xs font-medium text-app-muted underline-offset-2 transition-colors hover:text-foreground hover:underline"
-            to={`/t/${encodeURIComponent(tenantId)}/settings/rules`}
+            to={`/t/${encodeURIComponent(tenantId)}/settings/my-rules`}
           >
             {t(m.manageRulesLink)}
           </Link>
@@ -391,14 +411,22 @@ export function CorrectionRuleCard({
               </Button>
               <Button
                 data-testid="correction-rule-confirm-button"
-                disabled={!ruleText.trim()}
+                disabled={!ruleText.trim() || saveMutation.isPending}
                 loading={saveMutation.isPending}
-                onClick={() =>
+                onClick={() => {
+                  if (
+                    !ruleText.trim() ||
+                    savePendingRef.current ||
+                    saveMutation.isPending
+                  ) {
+                    return;
+                  }
+                  savePendingRef.current = true;
                   saveMutation.mutate({
                     fingerprint: suggestion.fingerprint,
                     text: ruleText,
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="primary"
                 type="button"

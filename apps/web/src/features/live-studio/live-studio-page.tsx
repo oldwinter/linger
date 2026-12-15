@@ -51,11 +51,20 @@ export function LiveStudioPage() {
   const snapshot = snapshotQuery.data;
   const timelapse = timelapseQuery.data;
   const snapshotAgents = useMemo(
-    () => (Array.isArray(snapshot?.agents) ? snapshot.agents : []),
+    () =>
+      Array.isArray(snapshot?.agents)
+        ? snapshot.agents.filter(
+            (agent): agent is NonNullable<typeof agent> =>
+              Boolean(agent) && typeof agent === "object",
+          )
+        : [],
     [snapshot?.agents],
   );
   const snapshotHandoffEdges = Array.isArray(snapshot?.handoff_edges)
-    ? snapshot.handoff_edges
+    ? snapshot.handoff_edges.filter(
+        (edge): edge is NonNullable<typeof edge> =>
+          Boolean(edge) && typeof edge === "object",
+      )
     : [];
 
   const selectedAgent = useMemo(() => {
@@ -72,7 +81,10 @@ export function LiveStudioPage() {
   });
 
   const timelapseEvents = Array.isArray(timelapse?.events)
-    ? timelapse.events
+    ? timelapse.events.filter(
+        (event): event is NonNullable<typeof event> =>
+          Boolean(event) && typeof event === "object",
+      )
     : [];
   const showMorningBanner = Boolean(
     !bannerDismissed && timelapseEvents.length > 0,

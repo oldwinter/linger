@@ -1,5 +1,5 @@
 import { BellOffIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -46,31 +46,50 @@ function ActionHomeMuteSettingsConnected({
   const headingId = useId();
   const manager = useActionHomeMuteManager(client, tenantId);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [restoringAll, setRestoringAll] = useState(false);
+  const actionPendingRef = useRef(false);
 
   const handleRestoreOne = async (ruleKey: string, label: string) => {
-    if (busyKey || restoringAll) return;
+    if (actionPendingRef.current || busyKey || restoringAll) return;
+    actionPendingRef.current = true;
     setBusyKey(ruleKey);
     setStatusMessage(null);
+    setErrorMessage(null);
     try {
       await manager.unmute(ruleKey);
       setStatusMessage(t(m.settingsRestoredToast, { label }));
+    } catch {
+      setErrorMessage(t(m.settingsRestoreFailed));
     } finally {
+      actionPendingRef.current = false;
       setBusyKey(null);
     }
   };
 
   const handleRestoreAll = async () => {
-    if (restoringAll || manager.rules.length === 0) return;
+    if (
+      actionPendingRef.current ||
+      restoringAll ||
+      busyKey !== null ||
+      manager.rules.length === 0
+    ) {
+      return;
+    }
+    actionPendingRef.current = true;
     setRestoringAll(true);
     setStatusMessage(null);
+    setErrorMessage(null);
     try {
       for (const rule of [...manager.rules]) {
         await manager.unmute(rule.rule_key);
       }
       setStatusMessage(t(m.settingsRestoredAllToast));
+    } catch {
+      setErrorMessage(t(m.settingsRestoreFailed));
     } finally {
+      actionPendingRef.current = false;
       setRestoringAll(false);
     }
   };
@@ -111,6 +130,16 @@ function ActionHomeMuteSettingsConnected({
         {t(m.settingsDescription)}
       </p>
 
+      {errorMessage ? (
+        <p
+          className="mt-3 text-xs font-medium text-app-danger"
+          data-testid="action-home-mutes-error"
+          role="alert"
+        >
+          {errorMessage}
+        </p>
+      ) : null}
+
       {statusMessage ? (
         <p
           className="mt-3 flex items-center gap-1.5 text-xs font-medium text-app-success"
@@ -139,12 +168,16 @@ function ActionHomeMuteSettingsConnected({
         >
           {manager.rules.map((rule) => {
             const label = localizeActionHomeMuteLabel(rule, t);
-            const mutedDate = rule.muted_at
-              ? new Date(rule.muted_at).toLocaleDateString(locale, {
-                  day: "numeric",
-                  month: "short",
-                })
-              : "";
+            const parsedMutedAt = rule.muted_at
+              ? new Date(rule.muted_at)
+              : null;
+            const mutedDate =
+              parsedMutedAt && !Number.isNaN(parsedMutedAt.getTime())
+                ? parsedMutedAt.toLocaleDateString(locale, {
+                    day: "numeric",
+                    month: "short",
+                  })
+                : "";
             return (
               <li
                 className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"

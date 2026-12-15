@@ -225,10 +225,15 @@ describe("CorrectionRuleCard", () => {
     });
 
     fireEvent.click(screen.getByTestId("correction-rule-confirm-button"));
+    // Same-tick second click must be blocked by synchronous useRef lock (#1502).
+    fireEvent.click(screen.getByTestId("correction-rule-confirm-button"));
 
     expect(
       await screen.findByTestId("correction-rule-saved-banner"),
     ).toBeVisible();
+    // Manage Rules link must route to /settings/my-rules, not dead /settings/rules (#1502).
+    const manageLink = screen.getByRole("link", { name: "Manage rules" });
+    expect(manageLink).toHaveAttribute("href", "/t/t-1/settings/my-rules");
     expect(createdPayloads).toEqual([
       {
         note: "Saved from repeated conversation correction",

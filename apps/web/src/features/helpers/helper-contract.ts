@@ -43,7 +43,6 @@ import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel
 import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
 import {
   appendPermanentRuleToInstructions,
-  extractPermanentRulesFromInstructions,
   mergeNeverRedlinesIntoInstructions,
 } from "./helper-brief";
 export {
@@ -229,26 +228,28 @@ export interface CompleteHelperGoalInput {
   };
 }
 
-/**
- * Formats helper guidance for real Agent creation while keeping user-facing
- * boundaries explicit (reminders never auto-enabled; reference helpers stay quiet;
- * reused experience includes only explicitly confirmed items).
- */
-export function composeHelperInstructions({
-  confirmedExperiences,
+const MANAGED_PURPOSE_LINES = new Set([
+  "Focus on completing the user's goal cleanly and clearly.",
+  "Provide ongoing follow-up help. Never enable proactive reminders without explicit user confirmation.",
+  "Answer questions on demand using saved notes and provided materials, citing sources whenever used. Stay quiet without proactive reminders.",
+]);
+
+const MANAGED_HEADER_PREFIXES = [
+  "Completion criteria:",
+  "Preferred cadence:",
+  "Priority reference sources:",
+  "Scope:",
+] as const;
+
+function composeManagedHeaderLines({
   description,
   expectation,
-  neverRules,
-  permanentRules,
   purpose,
 }: {
-  readonly confirmedExperiences?: readonly string[];
   readonly description: string;
   readonly expectation: string;
-  readonly neverRules?: readonly string[];
-  readonly permanentRules?: readonly string[];
   readonly purpose: HelperPurpose;
-}): string {
+}): string[] {
   const lines: string[] = [];
   if (purpose === "goal") {
     lines.push("Focus on completing the user's goal cleanly and clearly.");
@@ -273,6 +274,34 @@ export function composeHelperInstructions({
   if (description.trim()) {
     lines.push(`Scope: ${description.trim()}`);
   }
+  return lines;
+}
+
+/**
+ * Formats helper guidance for real Agent creation while keeping user-facing
+ * boundaries explicit (reminders never auto-enabled; reference helpers stay quiet;
+ * reused experience includes only explicitly confirmed items).
+ */
+export function composeHelperInstructions({
+  confirmedExperiences,
+  description,
+  expectation,
+  neverRules,
+  permanentRules,
+  purpose,
+}: {
+  readonly confirmedExperiences?: readonly string[];
+  readonly description: string;
+  readonly expectation: string;
+  readonly neverRules?: readonly string[];
+  readonly permanentRules?: readonly string[];
+  readonly purpose: HelperPurpose;
+}): string {
+  const lines = composeManagedHeaderLines({
+    description,
+    expectation,
+    purpose,
+  });
   if (confirmedExperiences && confirmedExperiences.length > 0) {
     lines.push("Confirmed reusable experience:");
     for (const item of confirmedExperiences) {
@@ -290,6 +319,71 @@ export function composeHelperInstructions({
     }
   }
   return result;
+}
+
+/**
+ * Updates helper instructions without overwriting user-authored prose,
+ * `Confirmed reusable experience:`, `## Never`, or `## Permanent Rules`.
+ * Replaces only the leading auto-generated header block when present, or
+ * synthesizes from scratch only when existing instructions are empty.
+ */
+export function resolveUpdatedHelperInstructions(input: {
+  readonly description: string;
+  readonly existingInstructions: string;
+  readonly expectation: string;
+  readonly neverRules?: readonly string[];
+  readonly purpose?: HelperPurpose;
+}): string {
+  const existing = (input.existingInstructions ?? "").replace(/\r\n?/g, "\n");
+  const trimmedExisting = existing.trim();
+
+  let base: string;
+  if (!trimmedExisting) {
+    base = input.purpose
+      ? composeManagedHeaderLines({
+          description: input.description,
+          expectation: input.expectation,
+          purpose: input.purpose,
+        }).join("\n")
+      : "";
+  } else {
+    const lines = trimmedExisting.split("\n");
+    const firstLine = lines[0]?.trim() ?? "";
+    if (input.purpose && MANAGED_PURPOSE_LINES.has(firstLine)) {
+      let cursor = 1;
+      while (cursor < lines.length) {
+        const line = lines[cursor]?.trim() ?? "";
+        if (
+          line.length > 0 &&
+          MANAGED_HEADER_PREFIXES.some((prefix) => line.startsWith(prefix))
+        ) {
+          cursor += 1;
+        } else {
+          break;
+        }
+      }
+      const nextHeader = composeManagedHeaderLines({
+        description: input.description,
+        expectation: input.expectation,
+        purpose: input.purpose,
+      }).join("\n");
+      const remainder = lines.slice(cursor).join("\n").replace(/^\n+/, "");
+      if (!remainder) {
+        base = nextHeader;
+      } else {
+        const separator = remainder.startsWith("#") ? "\n\n" : "\n";
+        base = `${nextHeader}${separator}${remainder}`;
+      }
+    } else {
+      // Custom instructions authored by the user: preserve verbatim.
+      base = trimmedExisting;
+    }
+  }
+
+  if (input.neverRules !== undefined) {
+    return mergeNeverRedlinesIntoInstructions(base, input.neverRules);
+  }
+  return base;
 }
 
 export async function invalidateHelperQueries(
@@ -415,23 +509,13 @@ export async function updateHelperProfile(
   queryClient: QueryClient,
   input: UpdateHelperInput,
 ): Promise<void> {
-  const preservedPermanentRules = extractPermanentRulesFromInstructions(
-    input.existingInstructions,
-  );
-  const nextInstructions = input.purpose
-    ? composeHelperInstructions({
-        description: input.description,
-        expectation: input.expectation,
-        neverRules: input.neverRules,
-        permanentRules: preservedPermanentRules,
-        purpose: input.purpose,
-      })
-    : input.neverRules !== undefined
-      ? mergeNeverRedlinesIntoInstructions(
-          input.existingInstructions,
-          input.neverRules,
-        )
-      : input.existingInstructions;
+  const nextInstructions = resolveUpdatedHelperInstructions({
+    description: input.description,
+    existingInstructions: input.existingInstructions,
+    expectation: input.expectation,
+    neverRules: input.neverRules,
+    purpose: input.purpose,
+  });
 
   await teamHubData(
     client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {

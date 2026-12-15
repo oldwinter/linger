@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OpenKitchenSessionsSection } from "./open-kitchen-sessions-section";
@@ -480,5 +486,64 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
     expect(await screen.findByText("github.com")).toBeVisible();
     // Unsafe external HTTP frameDataUrl must never be rendered in <img src>.
     expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("surfaces listProfileSites IPC errors and locks same-tick double-clicks on Open Kitchen IPC actions (#1531)", async () => {
+    const startTakeover = vi.fn(() => new Promise<{ ok: boolean }>(() => {}));
+    const stopSession = vi.fn(() => new Promise<{ ok: boolean }>(() => {}));
+    const clearSiteSession = vi.fn(
+      () => new Promise<{ ok: boolean }>(() => {}),
+    );
+    installMockDesktopOpenKitchen(
+      makeSnapshot([makeSession({ state: "browsing" })]),
+      {
+        clearSiteSession,
+        listProfileSites: vi.fn(async () => {
+          throw new Error("IPC bridge failed");
+        }),
+        startTakeover,
+        stopSession,
+      },
+    );
+
+    render(
+      <>
+        <OpenKitchenInlineViewport roomId="room-1" variant="dock" />
+        <OpenKitchenSessionsSection />
+      </>,
+    );
+
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    const takeoverBtn = screen.getByTestId("open-kitchen-voluntary-takeover");
+    fireEvent.click(takeoverBtn);
+    fireEvent.click(takeoverBtn);
+    expect(startTakeover).toHaveBeenCalledTimes(1);
+
+    const stopBtn = screen.getByTestId("open-kitchen-emergency-stop");
+    fireEvent.click(stopBtn);
+    fireEvent.click(stopBtn);
+    expect(stopSession).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    installMockDesktopOpenKitchen(makeSnapshot([]), {
+      clearSiteSession,
+      listProfileSites: vi.fn(async () => ({
+        profileIsolated: true,
+        sites: [
+          {
+            activeSession: true,
+            cookieCount: 2,
+            domain: "github.com",
+            origin: "https://github.com",
+          },
+        ],
+      })),
+    });
+    render(<OpenKitchenSessionsSection />);
+    const signOutBtn = await screen.findByRole("button", { name: "Sign out" });
+    fireEvent.click(signOutBtn);
+    fireEvent.click(signOutBtn);
+    expect(clearSiteSession).toHaveBeenCalledTimes(1);
   });
 });

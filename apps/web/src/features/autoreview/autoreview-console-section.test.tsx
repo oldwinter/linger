@@ -307,4 +307,122 @@ describe("AutoreviewConsoleSection", () => {
       screen.getByTestId("irreversible-boundary-future_credential_export_v2"),
     ).toHaveTextContent("Protected irreversible boundary");
   });
+
+  it("localizes unknown breaker reasons without {reason} and blocks same-tick double-clicks across all 6 writes (#1532)", async () => {
+    const overview = makeOverview({
+      circuit_breaker_alerts: [
+        {
+          can_manual_reset: true,
+          consecutive_errors: 2,
+          cooldown_until: "2026-12-15T12:00:00Z",
+          limit_per_hour: 80,
+          limit_per_minute: 15,
+          reason: "burst_anomaly_v2" as never,
+          requests_last_hour: 4,
+          requests_last_minute: 4,
+          source: "daemon",
+          target: "api.github.com",
+          tripped_at: "2026-12-15T11:45:00Z",
+        },
+      ],
+    });
+    const gates: Record<string, (() => void) | undefined> = {};
+    const makeDeferred = <T,>(key: string, value: T) =>
+      vi.fn(
+        () =>
+          new Promise<T>((resolve) => {
+            gates[key] = () => resolve(value);
+          }),
+      );
+    const client: AutoReviewClient = {
+      deleteRule: makeDeferred("delete", {
+        deleted: true,
+        personal_rules: (overview.personal_rules ?? []).filter(
+          (r) => r.id !== "rule_ask_1",
+        ),
+        rule_id: "rule_ask_1",
+      }),
+      evaluateDryRun: makeDeferred("dryRun", {
+        action_category: "shell:read",
+        can_remember: false,
+        clean_approval_streak: 0,
+        decision: "allow" as const,
+        engine: "deterministic_fallback",
+        injection_detected: false,
+        latency_ms: 2,
+        local_zero_egress: true,
+        rationale: "Safe",
+        reason_code: "low_risk_read",
+        risk_tier: "low" as const,
+        suggest_auto_allow: false,
+      }),
+      getOverview: vi.fn(async () => overview),
+      resetBreaker: makeDeferred("reset", {
+        circuit_breaker_alerts: [],
+        circuit_breaker_targets: [],
+        cleared: 1,
+        target: "api.github.com",
+      }),
+      revokeAutonomy: makeDeferred("revoke", {
+        autonomy_categories: overview.autonomy_categories,
+        category: "browser:docs_read",
+        revoked: true,
+      }),
+      updateConfig: makeDeferred("config", overview),
+      upsertRule: makeDeferred("upsert", {
+        personal_rules: overview.personal_rules,
+      }),
+    };
+    renderConsole(client);
+
+    const banner = await screen.findByTestId("outbound-breaker-alert-banner");
+    expect(banner).toHaveTextContent(
+      "Automated rate-limit protection triggered",
+    );
+    expect(banner.textContent).not.toContain("{reason}");
+
+    const saveBtn = screen.getByTestId("autoreview-save-config-button");
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Natural-language rule" }),
+      {
+        target: { value: "Ask before deploying" },
+      },
+    );
+    const addBtn = screen.getByTestId("autoreview-add-rule-button");
+    fireEvent.click(addBtn);
+    fireEvent.click(addBtn);
+
+    const deleteBtn = screen.getByTestId("autoreview-delete-rule-rule_ask_1");
+    fireEvent.click(deleteBtn);
+    fireEvent.click(deleteBtn);
+
+    const resetBtn = screen.getByTestId("breaker-reset-api.github.com");
+    fireEvent.click(resetBtn);
+    fireEvent.click(resetBtn);
+
+    const revokeBtn = screen.getByTestId("autonomy-revoke-browser:docs_read");
+    fireEvent.click(revokeBtn);
+    fireEvent.click(revokeBtn);
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Sample command or target URL" }),
+      { target: { value: "ls -la" } },
+    );
+    const dryRunBtn = screen.getByTestId("autoreview-dry-run-button");
+    fireEvent.click(dryRunBtn);
+    fireEvent.click(dryRunBtn);
+
+    await waitFor(() => {
+      expect(client.updateConfig).toHaveBeenCalledTimes(1);
+      expect(client.upsertRule).toHaveBeenCalledTimes(1);
+      expect(client.deleteRule).toHaveBeenCalledTimes(1);
+      expect(client.resetBreaker).toHaveBeenCalledTimes(1);
+      expect(client.revokeAutonomy).toHaveBeenCalledTimes(1);
+      expect(client.evaluateDryRun).toHaveBeenCalledTimes(1);
+    });
+    Object.values(gates).forEach((resolve) => resolve?.());
+  });
 });
