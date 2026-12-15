@@ -409,20 +409,28 @@ func (c *Client) CreateLinearWebhook(
 	return out, nil
 }
 
-// ListLinearWebhooks lists webhooks registered in the connected Linear
+// ListLinearWebhooks lists all webhooks registered in the connected Linear
 // workspace via GraphQL so uncertain creates can be reconciled by callback URL.
+// It fails closed with ErrWebhookListTruncated whenever pagination cannot be
+// traversed to completion (missing cursor, cursor cycle, or page cap reached).
 func (c *Client) ListLinearWebhooks(ctx context.Context, connectedAccountID string) ([]LinearWebhook, error) {
-	const (
-		maxPages = 5
-		query    = `query ListWebhooks($after: String) {
+	return c.listLinearWebhooks(ctx, connectedAccountID, 50)
+}
+
+func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID string, maxPages int) ([]LinearWebhook, error) {
+	const query = `query ListWebhooks($after: String) {
   webhooks(first: 100, after: $after) {
     nodes { id label url enabled team { id } }
     pageInfo { hasNextPage endCursor }
   }
 }`
-	)
+	if maxPages <= 0 {
+		maxPages = 50
+	}
 	var out []LinearWebhook
 	var afterCursor string
+	seenCursors := make(map[string]struct{}, 4)
+	seenHookIDs := make(map[string]struct{}, 16)
 	for page := 0; page < maxPages; page++ {
 		var vars map[string]any
 		if afterCursor != "" {
@@ -449,11 +457,16 @@ func (c *Client) ListLinearWebhooks(ctx context.Context, connectedAccountID stri
 			return nil, err
 		}
 		for _, node := range data.Webhooks.Nodes {
-			if strings.TrimSpace(node.ID) == "" {
+			id := strings.TrimSpace(node.ID)
+			if id == "" {
 				continue
 			}
+			if _, dup := seenHookIDs[id]; dup {
+				continue
+			}
+			seenHookIDs[id] = struct{}{}
 			item := LinearWebhook{
-				ID:      strings.TrimSpace(node.ID),
+				ID:      id,
 				Label:   strings.TrimSpace(node.Label),
 				URL:     strings.TrimSpace(node.URL),
 				Enabled: node.Enabled,
@@ -463,12 +476,23 @@ func (c *Client) ListLinearWebhooks(ctx context.Context, connectedAccountID stri
 			}
 			out = append(out, item)
 		}
-		if !data.Webhooks.PageInfo.HasNextPage || strings.TrimSpace(data.Webhooks.PageInfo.EndCursor) == "" {
-			break
+		if !data.Webhooks.PageInfo.HasNextPage {
+			return out, nil
 		}
-		afterCursor = strings.TrimSpace(data.Webhooks.PageInfo.EndCursor)
+		nextCursor := strings.TrimSpace(data.Webhooks.PageInfo.EndCursor)
+		if nextCursor == "" {
+			return nil, fmt.Errorf("%w: Linear webhook pagination reported hasNextPage without endCursor", ErrWebhookListTruncated)
+		}
+		if _, visited := seenCursors[nextCursor]; visited {
+			return nil, fmt.Errorf("%w: Linear webhook pagination cursor cycle", ErrWebhookListTruncated)
+		}
+		seenCursors[nextCursor] = struct{}{}
+		if page == maxPages-1 {
+			return nil, fmt.Errorf("%w: Linear webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
+		}
+		afterCursor = nextCursor
 	}
-	return out, nil
+	return nil, fmt.Errorf("%w: Linear webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
 }
 
 // DeleteLinearWebhook removes a managed Linear webhook via GraphQL webhookDelete.

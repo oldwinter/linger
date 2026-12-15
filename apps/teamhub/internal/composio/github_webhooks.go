@@ -4,11 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+// ErrWebhookListTruncated reports that remote webhook listing could not
+// traverse all pages (page limit reached, missing cursor, invalid Link header,
+// or pagination cycle) so reconciliation must fail closed instead of treating a
+// partial list as complete.
+var ErrWebhookListTruncated = errors.New("remote webhook list was truncated before pagination completed")
 
 // DefaultGitHubManagedWebhookEvents is the curated event set registered when
 // LingerX automatically provisions a managed repository webhook via GitHub OAuth.
@@ -93,21 +100,38 @@ func (c *Client) CreateGitHubRepoWebhook(
 	}, nil
 }
 
-// ListGitHubRepoWebhooks lists repository webhooks configured on owner/repo
-// through the connected GitHub OAuth account via Composio's proxy.
+// ListGitHubRepoWebhooks lists all repository webhooks configured on owner/repo
+// through the connected GitHub OAuth account via Composio's proxy. It traverses
+// every page (honoring both Link rel="next" headers and full-page continuation)
+// and returns ErrWebhookListTruncated instead of returning a partial list.
 func (c *Client) ListGitHubRepoWebhooks(ctx context.Context, connectedAccountID, owner, repo string) ([]GitHubRepoWebhook, error) {
+	return c.listGitHubRepoWebhooks(ctx, connectedAccountID, owner, repo, 100, 50)
+}
+
+func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID, owner, repo string, perPage, maxPages int) ([]GitHubRepoWebhook, error) {
 	owner = strings.TrimSpace(owner)
 	repo = strings.TrimSpace(repo)
 	if owner == "" || repo == "" {
 		return nil, errors.New("invalid GitHub repository scope")
 	}
-	const (
-		perPage  = 100
-		maxPages = 5
-	)
+	if perPage <= 0 {
+		perPage = 100
+	}
+	if maxPages <= 0 {
+		maxPages = 50
+	}
 	var out []GitHubRepoWebhook
 	basePath := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/hooks"
+	endpoint := basePath + "?per_page=" + strconv.Itoa(perPage) + "&page=1"
+	seenEndpoints := make(map[string]struct{}, 4)
+	seenHookIDs := make(map[string]struct{}, 16)
+
 	for page := 1; page <= maxPages; page++ {
+		if _, visited := seenEndpoints[endpoint]; visited {
+			return nil, fmt.Errorf("%w: GitHub webhook pagination cycle", ErrWebhookListTruncated)
+		}
+		seenEndpoints[endpoint] = struct{}{}
+
 		var wire []struct {
 			ID     int64    `json:"id"`
 			Active bool     `json:"active"`
@@ -116,30 +140,112 @@ func (c *Client) ListGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 				URL string `json:"url"`
 			} `json:"config"`
 		}
-		endpoint := basePath + "?per_page=" + strconv.Itoa(perPage) + "&page=" + strconv.Itoa(page)
-		if err := c.proxy(ctx, proxyRequest{
+		headers, err := c.proxyWithHeaders(ctx, proxyRequest{
 			ConnectedAccountID: connectedAccountID,
 			Endpoint:           endpoint,
 			Method:             http.MethodGet,
-		}, &wire, "list GitHub repository webhooks"); err != nil {
+		}, &wire, "list GitHub repository webhooks")
+		if err != nil {
 			return nil, err
 		}
 		for _, item := range wire {
 			if item.ID <= 0 {
 				continue
 			}
+			idStr := strconv.FormatInt(item.ID, 10)
+			if _, dup := seenHookIDs[idStr]; dup {
+				continue
+			}
+			seenHookIDs[idStr] = struct{}{}
 			out = append(out, GitHubRepoWebhook{
-				ID:        strconv.FormatInt(item.ID, 10),
+				ID:        idStr,
 				Active:    item.Active,
 				Events:    item.Events,
 				ConfigURL: strings.TrimSpace(item.Config.URL),
 			})
 		}
-		if len(wire) < perPage {
+
+		linkHeader := strings.TrimSpace(headerValue(headers, "link"))
+		if linkHeader != "" {
+			nextEndpoint, hasNext, valid, hasPaginationRel := parseGitHubWebhookLinkHeader(linkHeader, basePath)
+			if hasNext {
+				if !valid {
+					return nil, fmt.Errorf("%w: invalid GitHub Link next header", ErrWebhookListTruncated)
+				}
+				if page == maxPages {
+					return nil, fmt.Errorf("%w: GitHub webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
+				}
+				endpoint = nextEndpoint
+				continue
+			}
+			if len(wire) < perPage || hasPaginationRel {
+				return out, nil
+			}
+		} else if len(wire) < perPage {
+			return out, nil
+		}
+
+		if page == maxPages {
+			return nil, fmt.Errorf("%w: GitHub webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
+		}
+		endpoint = basePath + "?per_page=" + strconv.Itoa(perPage) + "&page=" + strconv.Itoa(page+1)
+	}
+	return nil, fmt.Errorf("%w: GitHub webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
+}
+
+func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) (nextEndpoint string, hasNext bool, valid bool, hasPaginationRel bool) {
+	rest := linkHeader
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " \t,")
+		if len(rest) == 0 {
 			break
 		}
+		if rest[0] != '<' {
+			if comma := strings.IndexByte(rest, ','); comma >= 0 {
+				rest = rest[comma+1:]
+				continue
+			}
+			break
+		}
+		closeIdx := strings.IndexByte(rest, '>')
+		if closeIdx < 0 {
+			break
+		}
+		rawTarget := strings.TrimSpace(rest[1:closeIdx])
+		rest = rest[closeIdx+1:]
+
+		paramPart := rest
+		if comma := strings.IndexByte(rest, ','); comma >= 0 {
+			paramPart = rest[:comma]
+			rest = rest[comma+1:]
+		} else {
+			rest = ""
+		}
+
+		for _, param := range strings.Split(paramPart, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+				continue
+			}
+			relVal := strings.Trim(strings.TrimSpace(v), `"`)
+			for _, token := range strings.Fields(relVal) {
+				switch strings.ToLower(token) {
+				case "prev", "first", "last":
+					hasPaginationRel = true
+				case "next":
+					parsed, err := url.Parse(rawTarget)
+					if err != nil || parsed.RawQuery == "" {
+						return "", true, false, true
+					}
+					if parsed.EscapedPath() != expectedPath && parsed.Path != expectedPath {
+						return "", true, false, true
+					}
+					return expectedPath + "?" + parsed.RawQuery, true, true, true
+				}
+			}
+		}
 	}
-	return out, nil
+	return "", hasNext, false, hasPaginationRel
 }
 
 // DeleteGitHubRepoWebhook removes a managed GitHub repository webhook.

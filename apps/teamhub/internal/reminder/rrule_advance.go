@@ -8,31 +8,17 @@ import (
 
 func hourlyHourSlots(hourUTC time.Time, minutes []int, loc *time.Location) []time.Time {
 	localHour := hourUTC.In(loc)
+	baseMinute := localHour.Minute()
 	slots := make([]time.Time, 0, len(minutes))
 	for _, m := range minutes {
-		var cand time.Time
-		if localHour.Minute() == 0 {
-			cand = hourUTC.Add(time.Duration(m) * time.Minute)
-			candLocal := cand.In(loc)
-			if candLocal.Year() != localHour.Year() ||
-				candLocal.Month() != localHour.Month() ||
-				candLocal.Day() != localHour.Day() ||
-				candLocal.Hour() != localHour.Hour() ||
-				candLocal.Minute() != m {
-				continue
-			}
-		} else if localHour.Minute() == m {
-			cand = hourUTC
-		} else {
-			candLocal := time.Date(localHour.Year(), localHour.Month(), localHour.Day(), localHour.Hour(), m, 0, 0, loc)
-			if candLocal.Year() != localHour.Year() ||
-				candLocal.Month() != localHour.Month() ||
-				candLocal.Day() != localHour.Day() ||
-				candLocal.Hour() != localHour.Hour() ||
-				candLocal.Minute() != m {
-				continue
-			}
-			cand = candLocal.UTC()
+		cand := hourUTC.Add(time.Duration(m-baseMinute) * time.Minute)
+		candLocal := cand.In(loc)
+		if candLocal.Year() != localHour.Year() ||
+			candLocal.Month() != localHour.Month() ||
+			candLocal.Day() != localHour.Day() ||
+			candLocal.Hour() != localHour.Hour() ||
+			candLocal.Minute() != m {
+			continue
 		}
 		slots = append(slots, cand)
 	}
@@ -113,6 +99,10 @@ func (r RRuleSchedule) countHourlyInRange(
 		kEnd := int64(endUTC.Sub(baseHour)/step) + 2
 		transitions := findDSTTransitionDaysBetween(afterUTC, endUTC, loc)
 		trIdx := 0
+		var (
+			hasLast     bool
+			lastEmitted time.Time
+		)
 
 		for k := kStart; k <= kEnd; {
 			hourUTC := baseHour.Add(time.Duration(k) * step)
@@ -139,12 +129,15 @@ func (r RRuleSchedule) countHourlyInRange(
 					lastHourUTC := hourUTC.Add(time.Duration(fullHours-1) * step)
 					_, offStart := hourUTC.In(loc).Zone()
 					_, offEnd := lastHourUTC.In(loc).Zone()
-					if offStart == offEnd && lastHourUTC.In(loc).Minute() == 0 {
+					firstSlot := hourUTC.Add(time.Duration(minutes[0]) * time.Minute)
+					if offStart == offEnd && lastHourUTC.In(loc).Minute() == 0 && (!hasLast || firstSlot.After(lastEmitted)) {
 						add := fullHours * int64(len(minutes))
 						if limit > 0 && int64(count)+add >= int64(limit) {
 							return limit
 						}
 						count += int(add)
+						lastEmitted = lastHourUTC.Add(time.Duration(minutes[len(minutes)-1]) * time.Minute)
+						hasLast = true
 						k += fullHours
 						continue
 					}
@@ -154,6 +147,11 @@ func (r RRuleSchedule) countHourlyInRange(
 				if cand.Before(dtstartUTC) || !cand.After(afterUTC) || cand.After(endUTC) {
 					continue
 				}
+				if hasLast && !cand.After(lastEmitted) {
+					continue
+				}
+				lastEmitted = cand
+				hasLast = true
 				count++
 				if limit > 0 && count >= limit {
 					return limit
@@ -363,13 +361,14 @@ func (r RRuleSchedule) countMonthlyInRange(
 	return count
 }
 
-// violatesMinIntervalExactCount evaluates consecutive firing gaps strictly
-// within the first maxCount real occurrences of r in loc, stopping at the exact
-// maxCount-th occurrence without ever probing beyond the rule's lifetime.
-func (r RRuleSchedule) violatesMinIntervalExactCount(
+// violatesMinIntervalExactCountAfter evaluates consecutive firing gaps strictly
+// within the first maxCount real occurrences of r in loc satisfying
+// cand >= dtstartUTC (and cand > afterUTC when afterUTC is non-zero), stopping
+// at the exact maxCount-th occurrence without probing beyond the rule's lifetime.
+func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 	minGap time.Duration,
 	minMinutes int,
-	dtstartUTC time.Time,
+	afterUTC, dtstartUTC time.Time,
 	loc *time.Location,
 	maxCount int,
 ) bool {
@@ -381,7 +380,19 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 		prev    time.Time
 		count   int
 	)
+	eligible := func(cand time.Time) bool {
+		if cand.Before(dtstartUTC) {
+			return false
+		}
+		if !afterUTC.IsZero() && !cand.After(afterUTC) {
+			return false
+		}
+		return true
+	}
 	observe := func(cand time.Time) (violated bool, done bool) {
+		if hasPrev && cand.Equal(prev) {
+			return false, false
+		}
 		if hasPrev && cand.Sub(prev) < minGap {
 			return true, true
 		}
@@ -394,18 +405,27 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 		if hasPrev {
 			return prev
 		}
+		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
+			return afterUTC
+		}
 		return dtstartUTC
 	}
 
 	switch r.Freq {
 	case RRuleFreqHourly:
-		return r.violatesMinIntervalExactCountHourly(minGap, minMinutes, dtstartUTC, loc, maxCount, &hasPrev, &prev, &count, observe, lastAnchor)
+		return r.violatesMinIntervalExactCountHourly(minGap, minMinutes, afterUTC, dtstartUTC, loc, maxCount, &hasPrev, &prev, &count, eligible, observe, lastAnchor)
 	case RRuleFreqDaily:
 		dtstartLocal := dtstartUTC.In(loc)
 		hours := r.effectiveHours(dtstartLocal)
 		minutes := r.effectiveMinutes(dtstartLocal)
 		anchorDay := calendarDateOf(dtstartLocal)
-		for k := 0; ; k++ {
+		k := 0
+		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
+			if diff := calendarDaysBetween(anchorDay, calendarDateOf(afterUTC.In(loc))); diff > 0 {
+				k = max(diff/r.Interval-1, 0)
+			}
+		}
+		for ; ; k++ {
 			day := anchorDay.AddDate(0, 0, k*r.Interval)
 			if day.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 				return false
@@ -414,7 +434,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 				continue
 			}
 			for _, cand := range expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc) {
-				if cand.Before(dtstartUTC) {
+				if !eligible(cand) {
 					continue
 				}
 				if violated, done := observe(cand); done {
@@ -428,7 +448,11 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 		minutes := r.effectiveMinutes(dtstartLocal)
 		offsets := r.weeklyWeekdayOffsets(dtstartLocal)
 		anchorWeekStart := startOfWeek(calendarDateOf(dtstartLocal), r.Wkst)
-		for k := 0; ; k++ {
+		k := 0
+		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
+			k = rruleWeeklyInitialStep(anchorWeekStart, startOfWeek(calendarDateOf(afterUTC.In(loc)), r.Wkst), r.Interval)
+		}
+		for ; ; k++ {
 			weekStart := anchorWeekStart.AddDate(0, 0, k*r.Interval*7)
 			if weekStart.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 				return false
@@ -439,7 +463,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 					continue
 				}
 				for _, cand := range expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc) {
-					if cand.Before(dtstartUTC) {
+					if !eligible(cand) {
 						continue
 					}
 					if violated, done := observe(cand); done {
@@ -453,7 +477,15 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 		hours := r.effectiveHours(dtstartLocal)
 		minutes := r.effectiveMinutes(dtstartLocal)
 		anchorYM := dtstartLocal.Year()*12 + int(dtstartLocal.Month()-1)
-		for k := 0; ; k++ {
+		k := 0
+		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
+			afterLocal := afterUTC.In(loc)
+			afterYM := afterLocal.Year()*12 + int(afterLocal.Month()-1)
+			if diff := afterYM - anchorYM; diff > 0 {
+				k = max(diff/r.Interval-1, 0)
+			}
+		}
+		for ; ; k++ {
 			ym := anchorYM + k*r.Interval
 			year := ym / 12
 			month := time.Month(ym%12 + 1)
@@ -463,7 +495,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 			}
 			for _, day := range r.matchingDaysInMonth(year, month, dtstartLocal.Day()) {
 				for _, cand := range expandDaySlots(year, month, day, hours, minutes, loc) {
-					if cand.Before(dtstartUTC) {
+					if !eligible(cand) {
 						continue
 					}
 					if violated, done := observe(cand); done {
@@ -480,12 +512,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCount(
 func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	minGap time.Duration,
 	minMinutes int,
-	dtstartUTC time.Time,
+	afterUTC, dtstartUTC time.Time,
 	loc *time.Location,
 	maxCount int,
 	hasPrev *bool,
 	prev *time.Time,
 	count *int,
+	eligible func(time.Time) bool,
 	observe func(time.Time) (bool, bool),
 	lastAnchor func() time.Time,
 ) bool {
@@ -501,7 +534,16 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 			trIdx         int
 			intraGapSmall bool
 			wrapGapSmall  bool
+			kStart        int64
 		)
+		if !afterUTC.IsZero() && afterUTC.After(baseHour) {
+			kStart = int64(afterUTC.Sub(baseHour) / step)
+			if kStart >= 2 {
+				kStart -= 2
+			} else {
+				kStart = 0
+			}
+		}
 		for i := 1; i < len(minutes); i++ {
 			if minutes[i]-minutes[i-1] < minMinutes {
 				intraGapSmall = true
@@ -510,13 +552,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 		}
 		wrapGapSmall = (r.Interval*60-minutes[len(minutes)-1])+minutes[0] < minMinutes
 
-		for k := int64(0); ; {
+		for k := kStart; ; {
 			hourUTC := baseHour.Add(time.Duration(k) * step)
 			if hourUTC.After(lastAnchor().AddDate(rruleSearchYears, 0, 2)) {
 				return false
 			}
 			// Fast-forward DST-free full-hour blocks strictly within remaining maxCount.
-			if *hasPrev && !hourUTC.Before(dtstartUTC) && hourUTC.In(loc).Minute() == 0 {
+			if *hasPrev && !hourUTC.Before(dtstartUTC) && (afterUTC.IsZero() || hourUTC.After(afterUTC)) && hourUTC.In(loc).Minute() == 0 {
 				remaining := maxCount - *count
 				fullHours := remaining / len(minutes)
 				if fullHours >= 2 {
@@ -573,7 +615,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 				}
 			}
 			for _, cand := range hourlyHourSlots(hourUTC, minutes, loc) {
-				if cand.Before(dtstartUTC) {
+				if !eligible(cand) {
 					continue
 				}
 				if violated, done := observe(cand); done {
@@ -593,7 +635,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	}
 	dtstartDay := calendarDateOf(dtstartLocal)
 	anchorHour := dtstartLocal.Hour()
-	for day := dtstartDay; ; day = day.AddDate(0, 0, 1) {
+	startDay := dtstartDay
+	if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
+		if candidateDay := calendarDateOf(afterUTC.In(loc)).AddDate(0, 0, -1); candidateDay.After(startDay) {
+			startDay = candidateDay
+		}
+	}
+	for day := startDay; ; day = day.AddDate(0, 0, 1) {
 		if day.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 			return false
 		}
@@ -601,7 +649,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 			continue
 		}
 		for _, cand := range expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc) {
-			if cand.Before(dtstartUTC) {
+			if !eligible(cand) {
 				continue
 			}
 			if !r.matchesHourlyInterval(dtstartDay, day, anchorHour, cand, loc) {

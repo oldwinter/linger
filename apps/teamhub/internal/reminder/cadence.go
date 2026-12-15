@@ -413,7 +413,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 			if _, serr := parsed.unboundedCopy().Next(dtstart.Add(-time.Second), dtstart, loc); serr != nil {
 				return Cadence{}, fmt.Errorf("%w: no satisfiable occurrence for dtstart", ErrRRuleInvalid)
 			}
-			if parsed.ViolatesMinInterval(minIntervalMinutes, dtstart, loc) {
+			if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, time.Time{}, dtstart, loc, cadence.RRuleFireCount) {
 				return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
 			}
 		} else if parsed.Count == nil && !parsed.HasUntil {
@@ -756,10 +756,43 @@ func nextRunAt(cadence Cadence, after time.Time) (time.Time, error) {
 		if normalized.RRuleDTStart != nil {
 			dtstart = normalized.RRuleDTStart.UTC().Truncate(time.Second)
 		}
+		if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, after, dtstart, loc, normalized.RRuleFireCount) {
+			return time.Time{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+		}
 		return parsed.Next(after, dtstart, loc)
 	default:
 		return time.Time{}, ErrInvalid
 	}
+}
+
+// validateRRuleCadenceAt verifies that an RRULE cadence with its resolved
+// anchor (RRuleDTStart) and consumed RRuleFireCount satisfies the minimum
+// 10-minute interval across all actual remaining firing points after now.
+func validateRRuleCadenceAt(cadence Cadence, now time.Time) error {
+	normalized, err := validateCadenceWithOptions(cadence, true)
+	if err != nil {
+		return err
+	}
+	if normalized.Kind != "rrule" {
+		return nil
+	}
+	parsed, err := ParseRRule(normalized.RRule)
+	if err != nil {
+		return err
+	}
+	loc, err := time.LoadLocation(normalized.Timezone)
+	if err != nil {
+		return fmt.Errorf("%w: timezone", ErrInvalid)
+	}
+	afterUTC := now.UTC()
+	dtstart := afterUTC.Truncate(time.Second)
+	if normalized.RRuleDTStart != nil {
+		dtstart = normalized.RRuleDTStart.UTC().Truncate(time.Second)
+	}
+	if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, afterUTC, dtstart, loc, normalized.RRuleFireCount) {
+		return fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+	}
+	return nil
 }
 
 // nextOccurrenceAt advances a fired or skipped occurrence to the next future

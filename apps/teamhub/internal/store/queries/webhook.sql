@@ -471,6 +471,12 @@ WHERE e.id = sqlc.arg(id)::text
       SELECT 1
       FROM managed_oauth_webhooks m
       WHERE m.webhook_endpoint_id = e.id
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhook_provisions p
+      WHERE p.webhook_endpoint_id = e.id
+        AND p.status IN ('in_flight', 'uncertain')
   );
 
 -- name: GetManagedOAuthWebhookByScope :one

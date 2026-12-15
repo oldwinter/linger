@@ -3,6 +3,7 @@ package externalsource
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -231,10 +232,11 @@ func (s *Service) reconcileUncertainManagedWebhookProvisions(ctx context.Context
 		}
 		matchedIDs, listErr := findRemoteOrphanWebhooksByCallback(ctx, cleaner, row, activeUpstream)
 		if listErr != nil {
-			if !composio.IsProviderNotFoundError(listErr) && !composio.IsRemoteWebhookPermissionError(listErr) {
-				return listErr
-			}
-			matchedIDs = nil
+			// Fail closed on every remote listing error (including 401/403
+			// permission denial, collection-level 404, Composio API errors, and
+			// truncated pagination): never treat an incomplete or rejected list
+			// as proof that no orphan remote webhook exists before revoking OAuth.
+			return listErr
 		}
 		for _, remoteID := range matchedIDs {
 			if derr := deleteRemoteWebhookWithActiveFallback(ctx, cleaner, row.Provider, row.TargetScope, remoteID, row.UpstreamConnectionID, activeUpstream); derr != nil {
@@ -273,7 +275,7 @@ func findRemoteOrphanWebhooksByCallback(
 		case "github":
 			owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/")
 			if !ok || owner == "" || repo == "" {
-				return nil, nil
+				return nil, fmt.Errorf("invalid GitHub target scope %q for webhook reconciliation", row.TargetScope)
 			}
 			hooks, err := cleaner.ListGitHubRepoWebhooks(ctx, targetUpstream, owner, repo)
 			if err != nil {
@@ -299,11 +301,11 @@ func findRemoteOrphanWebhooksByCallback(
 			}
 			return ids, nil
 		default:
-			return nil, nil
+			return nil, fmt.Errorf("unsupported provider %q for webhook reconciliation", row.Provider)
 		}
 	}
 	matched, err := listWithUpstream(row.UpstreamConnectionID)
-	if err != nil && !composio.IsProviderNotFoundError(err) && activeUpstream != "" {
+	if err != nil && activeUpstream != "" {
 		fallbackMatched, fallbackErr := listWithUpstream(activeUpstream)
 		if fallbackErr == nil {
 			return fallbackMatched, nil

@@ -536,13 +536,15 @@ func (s *Service) applyUpdateTx(
 	if input.Instruction != nil {
 		value.Instruction = normalized.instruction
 	}
+	now := s.currentTime()
 	if input.Cadence != nil {
 		updatedCadence := normalized.cadence
 		if updatedCadence.Kind == "rrule" {
 			// Preserve dtstart and fire count when the canonical rule, timezone,
 			// and (if explicitly provided) dtstart are unchanged; otherwise keep
-			// the validated normalized dtstart (explicit or DefaultDTStart) and
-			// reset only rrule_fire_count.
+			// the explicit dtstart or resolve DefaultDTStart from now and reset
+			// rrule_fire_count. Re-validate all remaining firing points after now
+			// against the effective anchor and remaining COUNT.
 			sameRuleAndTZ := current.CadenceKind.String == "rrule" &&
 				current.Rrule.Valid && current.Rrule.String == updatedCadence.RRule &&
 				current.Timezone == updatedCadence.Timezone &&
@@ -554,10 +556,13 @@ func (s *Service) applyUpdateTx(
 				updatedCadence.RRuleFireCount = int(current.RruleFireCount)
 			} else {
 				if updatedCadence.RRuleDTStart == nil {
-					dt := resolveDefaultRRuleDTStart(updatedCadence.RRule, updatedCadence.Timezone, s.currentTime())
+					dt := resolveDefaultRRuleDTStart(updatedCadence.RRule, updatedCadence.Timezone, now)
 					updatedCadence.RRuleDTStart = &dt
 				}
 				updatedCadence.RRuleFireCount = 0
+			}
+			if err := validateRRuleCadenceAt(updatedCadence, now); err != nil {
+				return Result{}, err
 			}
 		} else {
 			updatedCadence.RRuleDTStart = nil
@@ -692,7 +697,7 @@ func (s *Service) applyUpdateTx(
 	if listener || !value.Enabled || value.Cadence.Kind == "event_listener" {
 		next = nil
 	} else if input.Cadence != nil || input.Enabled != nil || next == nil {
-		if next, err = upcomingRun(value.Cadence, true, s.currentTime()); err != nil {
+		if next, err = upcomingRun(value.Cadence, true, now); err != nil {
 			return Result{}, err
 		}
 	}

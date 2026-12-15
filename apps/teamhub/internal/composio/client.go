@@ -618,9 +618,14 @@ func classifyConnectionStatus(status string, disabled bool) ConnectionStatusRepo
 }
 
 func (c *Client) proxy(ctx context.Context, request proxyRequest, target any, operation string) error {
+	_, err := c.proxyWithHeaders(ctx, request, target, operation)
+	return err
+}
+
+func (c *Client) proxyWithHeaders(ctx context.Context, request proxyRequest, target any, operation string) (map[string]string, error) {
 	binding, err := c.authorizeConnection(ctx, request.ConnectedAccountID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Composio requires the owning user for proxy calls when project 2FA is enabled.
 	// Derive it from our connection authority, never from the caller.
@@ -632,36 +637,36 @@ func (c *Client) proxy(ctx context.Context, request proxyRequest, target any, op
 	for attempt := 0; ; attempt++ {
 		var response proxyResponse
 		if err := c.requestJSON(ctx, http.MethodPost, "/api/v3.1/tools/execute/proxy", request, &response, operation); err != nil {
-			return err
+			return nil, err
 		}
 		if response.Status == http.StatusTooManyRequests && attempt < retryLimit {
 			delay := parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), c.maxRetryAfter)
 			if err := waitRetry(ctx, delay); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
 		if response.Status == http.StatusTooManyRequests {
-			return &RateLimitError{Operation: operation, RetryAfter: parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), 0), Source: ErrorSourceProvider}
+			return nil, &RateLimitError{Operation: operation, RetryAfter: parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), 0), Source: ErrorSourceProvider}
 		}
 		if response.Status < 200 || response.Status >= 300 {
-			return &remoteError{operation: operation, status: response.Status, source: ErrorSourceProvider}
+			return nil, &remoteError{operation: operation, status: response.Status, source: ErrorSourceProvider}
 		}
 		payload := response.Data
 		if text, ok := target.(*string); ok {
 			if err := json.Unmarshal(payload, text); err != nil {
-				return fmt.Errorf("Composio %s returned invalid text", operation)
+				return nil, fmt.Errorf("Composio %s returned invalid text", operation)
 			}
-			return nil
+			return response.Headers, nil
 		}
 		var encoded string
 		if len(payload) > 0 && payload[0] == '"' && json.Unmarshal(payload, &encoded) == nil {
 			payload = []byte(encoded)
 		}
 		if err := json.Unmarshal(payload, target); err != nil {
-			return fmt.Errorf("Composio %s returned an invalid response", operation)
+			return nil, fmt.Errorf("Composio %s returned an invalid response", operation)
 		}
-		return nil
+		return response.Headers, nil
 	}
 }
 

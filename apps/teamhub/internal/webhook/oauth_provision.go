@@ -338,13 +338,13 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 	}
 
 	cleanupLocal := func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stagedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = s.Delete(cleanupCtx, Authority{
-			TenantID:         req.TenantID,
-			OwnerActorID:     req.OwnerActorID,
-			CreatedByActorID: createdByActorID,
-		}, created.Endpoint.ID)
+		// Only remove staged disabled managed endpoints that have no active
+		// managed_oauth_webhooks row and no unreconciled (in_flight/uncertain)
+		// provision ledger entry so ON DELETE CASCADE can never drop an
+		// unreconciled remote webhook provision.
+		_, _ = store.New(s.pool).DeleteStagedDisabledManagedWebhookEndpoint(stagedCtx, created.Endpoint.ID)
 	}
 
 	callbackURL := callbackOrigin + "/hooks/v1/" + created.Endpoint.ID
@@ -485,8 +485,15 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		remoteWebhookID,
 	)
 	if saveErr != nil {
-		s.enqueueAndAttemptRemoteCleanup(ctx, provisionID, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
-		cleanupLocal()
+		if handoffErr := s.enqueueAndAttemptRemoteCleanup(ctx, provisionID, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID); handoffErr == nil {
+			cleanupLocal()
+		} else {
+			// Cleanup handoff did not commit: keep the disabled staged endpoint
+			// and mark the provision uncertain so reconciliation removes the
+			// remote webhook by callback URL before OAuth revocation instead of
+			// cascade-deleting the provision ledger row via ON DELETE CASCADE.
+			markUncertain()
+		}
 		return makeSummary(ProvisionStatusManualRequired, "Could not persist managed OAuth webhook metadata; configure the webhook manually.")
 	}
 	if connStale {
@@ -494,8 +501,12 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_ = s.ProcessManagedWebhookCleanup(cleanupCtx, cleanupID)
 			cancel()
+			cleanupLocal()
+		} else if strings.TrimSpace(remoteWebhookID) == "" {
+			cleanupLocal()
+		} else {
+			markUncertain()
 		}
-		cleanupLocal()
 		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Connected %s OAuth account changed or disconnected during webhook setup; reconnect %s or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
 	}
 	if reusedByRace {
@@ -504,8 +515,12 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_ = s.ProcessManagedWebhookCleanup(cleanupCtx, cleanupID)
 			cancel()
+			cleanupLocal()
+		} else if strings.TrimSpace(remoteWebhookID) == "" {
+			cleanupLocal()
+		} else {
+			markUncertain()
 		}
-		cleanupLocal()
 		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), safeTarget))
 	}
 
@@ -869,15 +884,15 @@ func AddJobWorkers(workers *river.Workers, service *Service, logger *slog.Logger
 func (s *Service) enqueueAndAttemptRemoteCleanup(
 	ctx context.Context,
 	provisionID, tenantID, ownerActorID, connID, upstreamConnectionID, provider, targetScope, remoteWebhookID string,
-) {
+) error {
 	if s == nil || s.pool == nil || strings.TrimSpace(upstreamConnectionID) == "" || strings.TrimSpace(remoteWebhookID) == "" {
-		return
+		return errors.New("managed OAuth remote webhook cleanup handoff prerequisites missing")
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	tx, err := s.pool.Begin(cleanupCtx)
 	if err != nil {
-		return
+		return err
 	}
 	defer func() { _ = tx.Rollback(cleanupCtx) }()
 	q := store.New(tx)
@@ -892,23 +907,24 @@ func (s *Service) enqueueAndAttemptRemoteCleanup(
 		RemoteWebhookID:      remoteWebhookID,
 	})
 	if err != nil {
-		return
+		return err
 	}
 	if err := jobs.InsertTx(cleanupCtx, tx, RemoteWebhookCleanupArgs{CleanupID: row.ID}, nil); err != nil {
-		return
+		return err
 	}
 	if strings.TrimSpace(provisionID) != "" {
 		if err := q.UpdateManagedOAuthWebhookProvisionStatus(cleanupCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
 			Status: "aborted",
 			ID:     provisionID,
 		}); err != nil {
-			return
+			return err
 		}
 	}
 	if err := tx.Commit(cleanupCtx); err != nil {
-		return
+		return err
 	}
 	_ = s.ProcessManagedWebhookCleanup(cleanupCtx, row.ID)
+	return nil
 }
 
 // ProcessManagedWebhookCleanup executes one idempotent remote cleanup row from

@@ -228,10 +228,20 @@ func (r RRuleSchedule) unboundedCopy() RRuleSchedule {
 // real DST transitions (spring-forward / fall-back), month-end, and leap-year
 // boundaries.
 func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, loc *time.Location) bool {
+	return r.ViolatesMinIntervalAfter(minMinutes, time.Time{}, dtstart, loc, 0)
+}
+
+// ViolatesMinIntervalAfter reports whether any two consecutive remaining firing
+// times of r strictly after after (or from dtstart when after is zero), given
+// fireCount already-consumed fires against COUNT, occur fewer than minMinutes
+// apart in loc.
+func (r RRuleSchedule) ViolatesMinIntervalAfter(
+	minMinutes int,
+	after, dtstart time.Time,
+	loc *time.Location,
+	fireCount int,
+) bool {
 	if minMinutes <= 1 {
-		return false
-	}
-	if r.Count != nil && *r.Count <= 1 {
 		return false
 	}
 	if loc == nil {
@@ -242,22 +252,36 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 	} else {
 		dtstart = dtstart.UTC().Truncate(time.Second)
 	}
+	var afterUTC time.Time
+	if !after.IsZero() {
+		afterUTC = after.UTC()
+	}
 
 	minGap := time.Duration(minMinutes) * time.Minute
 
 	const maxExactFiniteCheck = 5000
 
-	// For finite COUNT rules, evaluate real localized occurrences strictly up to
-	// *r.Count (never falling back to unbounded probes after 5000) so out-of-
-	// lifetime DST transitions are never falsely rejected.
+	// For finite COUNT rules, evaluate real localized remaining occurrences
+	// strictly up to remaining = *r.Count - fireCount (never falling back to
+	// unbounded probes after 5000) so out-of-lifetime DST transitions are never
+	// falsely rejected while late-enabled or anchored schedules are checked
+	// against their actual remaining firing points.
 	if r.Count != nil {
-		return r.violatesMinIntervalExactCount(minGap, minMinutes, dtstart, loc, *r.Count)
+		remaining := *r.Count - max(fireCount, 0)
+		if remaining <= 1 {
+			return false
+		}
+		return r.violatesMinIntervalExactCountAfter(minGap, minMinutes, afterUTC, dtstart, loc, remaining)
 	}
 
 	// For UNTIL rules, honor r's exact UNTIL boundary directly (never strip UNTIL).
 	if r.HasUntil {
 		untilUTC := r.resolveUntilUTC(loc)
-		prev, err := r.Next(dtstart.Add(-time.Second), dtstart, loc)
+		startAfter := dtstart.Add(-time.Second)
+		if !afterUTC.IsZero() && afterUTC.After(startAfter) {
+			startAfter = afterUTC
+		}
+		prev, err := r.Next(startAfter, dtstart, loc)
 		if err != nil {
 			return false
 		}
@@ -275,7 +299,8 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 	}
 
 	// Unbounded rule: fast analytical check within a single hour, followed by
-	// real-time probes from dtstart and across DST / month-end / leap-year transitions.
+	// real-time probes from max(dtstart, after) and across DST / month-end /
+	// leap-year transitions.
 	if len(r.ByMinute) >= 2 {
 		for i := 1; i < len(r.ByMinute); i++ {
 			if r.ByMinute[i]-r.ByMinute[i-1] < minMinutes {
@@ -283,10 +308,18 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 			}
 		}
 	}
-	if r.violatesMinIntervalWindow(minGap, dtstart.Add(-time.Second), dtstart, loc, rruleMinCheckEvents) {
+	startAfter := dtstart.Add(-time.Second)
+	if !afterUTC.IsZero() && afterUTC.After(startAfter) {
+		startAfter = afterUTC
+	}
+	if r.violatesMinIntervalWindow(minGap, startAfter, dtstart, loc, rruleMinCheckEvents) {
 		return true
 	}
-	return r.violatesMinIntervalProbes(minGap, minMinutes, dtstart, dtstart, time.Time{}, loc)
+	probeStart := dtstart
+	if !afterUTC.IsZero() && afterUTC.After(probeStart) {
+		probeStart = afterUTC
+	}
+	return r.violatesMinIntervalProbes(minGap, minMinutes, dtstart, probeStart, time.Time{}, loc)
 }
 
 func (r RRuleSchedule) violatesMinIntervalWindow(minGap time.Duration, afterStart, anchor time.Time, zone *time.Location, limit int) bool {

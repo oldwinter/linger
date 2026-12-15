@@ -122,6 +122,23 @@ func (e Event) authorize(ctx context.Context, queries *store.Queries) error {
 	return e.Grant.Check(ctx, queries)
 }
 
+// authorizeLocked re-checks external authority inside a routing transaction,
+// acquiring FOR SHARE on webhook_endpoints when admitted by a webhook endpoint
+// so concurrent Delete/Disconnect settlement (which locks webhook_endpoints
+// FOR UPDATE before settling and deleting) serializes cleanly.
+func (e Event) authorizeLocked(ctx context.Context, queries *store.Queries) error {
+	if computerID := strings.TrimSpace(e.ComputerID); computerID != "" {
+		return reminder.CheckComputer(ctx, queries, e.TenantID, e.OwnerActorID, computerID)
+	}
+	if webhookID := strings.TrimSpace(e.WebhookEndpointID); webhookID != "" {
+		return reminder.CheckWebhookEndpointLocked(ctx, queries, e.TenantID, e.OwnerActorID, webhookID)
+	}
+	if e.Grant == nil || e.Grant.TenantID != e.TenantID {
+		return reminder.ErrGrantRevoked
+	}
+	return e.Grant.Check(ctx, queries)
+}
+
 func revoked(err error) bool {
 	return errors.Is(err, reminder.ErrGrantRevoked) ||
 		errors.Is(err, reminder.ErrComputerRemoved) ||
@@ -613,7 +630,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(s.pool).WithTx(tx)
-	if err := event.authorize(ctx, queries); err != nil {
+	if err := event.authorizeLocked(ctx, queries); err != nil {
 		return err
 	}
 	chat, err := queries.GetAnotherMeChat(ctx, store.GetAnotherMeChatParams{
@@ -635,11 +652,6 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	human, err := queries.GetActor(ctx, store.GetActorParams{ID: owner.ActorID, TenantID: owner.TenantID})
 	if err != nil {
 		return err
-	}
-	if hookID := strings.TrimSpace(event.WebhookEndpointID); hookID != "" {
-		if err := reminder.CheckWebhookEndpointLocked(ctx, queries, owner.TenantID, owner.ActorID, hookID); err != nil {
-			return err
-		}
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
 		Grant: event.Grant, ComputerID: event.ComputerID, WebhookEndpointID: event.WebhookEndpointID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,

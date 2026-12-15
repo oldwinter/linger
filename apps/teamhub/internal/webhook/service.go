@@ -20,7 +20,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -1160,6 +1159,10 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if ep.TargetRoomID != nil && strings.TrimSpace(*ep.TargetRoomID) != "" {
 		msgID, err := s.deliverToTargetRoom(ctx, ep, deliveryID, parsed)
 		if err != nil {
+			if errors.Is(err, ErrDisabled) {
+				_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "disabled", http.StatusForbidden, "webhook_disabled")
+				return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+			}
 			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "room_delivery_failed")
 			return ReceiveResult{}, err
 		}
@@ -1173,7 +1176,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	// Default path: enqueue into the proactive River event pipeline inside the
-	// same transaction that finalizes the delivery outcome.
+	// same transaction that finalizes the delivery outcome, holding FOR SHARE
+	// on webhook_endpoints so concurrent delete/disconnect serializes cleanly.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
@@ -1181,6 +1185,15 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	txQueries := store.New(tx)
+	if err := lockWebhookEndpointAuthorizedForShareTx(ctx, txQueries, ep); err != nil {
+		_ = tx.Rollback(ctx)
+		if errors.Is(err, ErrDisabled) {
+			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "disabled", http.StatusForbidden, "webhook_disabled")
+			return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+		}
+		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
+		return ReceiveResult{}, err
+	}
 	if err := proactive.EnqueueEventTx(ctx, tx, parsed.Event); err != nil {
 		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
 		return ReceiveResult{}, err
@@ -1198,76 +1211,6 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		EventType:  parsed.EventType,
 		SubjectKey: parsed.SubjectKey,
 	}, nil
-}
-
-func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, deliveryID string, parsed parsedWebhook) (string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	queries := store.New(tx)
-
-	if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
-		RoomID:       *ep.TargetRoomID,
-		TenantID:     ep.TenantID,
-		OwnerActorID: ep.OwnerActorID,
-	}); err != nil {
-		return "", err
-	}
-	author, err := queries.GetActor(ctx, store.GetActorParams{ID: ep.OwnerActorID, TenantID: ep.TenantID})
-	if err != nil {
-		return "", err
-	}
-	segments := []messagecreation.Segment{}
-	kind := "conversation"
-	if ep.TargetAgentID != nil && strings.TrimSpace(*ep.TargetAgentID) != "" {
-		targetAgentID := strings.TrimSpace(*ep.TargetAgentID)
-		if _, memberErr := queries.ValidateWebhookTargetAgent(ctx, store.ValidateWebhookTargetAgentParams{
-			AgentActorID: targetAgentID,
-			TenantID:     ep.TenantID,
-			RoomID:       pgtype.Text{String: *ep.TargetRoomID, Valid: true},
-		}); memberErr != nil {
-			return "", memberErr
-		}
-		agent, agentErr := queries.GetActor(ctx, store.GetActorParams{ID: targetAgentID, TenantID: ep.TenantID})
-		if agentErr != nil || agent.Kind != "agent" {
-			return "", ErrInvalid
-		}
-		segments = append(segments,
-			messagecreation.Segment{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
-			messagecreation.Segment{Type: "text", Content: " [Inbound webhook event]\n" + parsed.Event.Summary},
-		)
-		kind = "agent_runtime"
-	}
-	if len(segments) == 0 {
-		segments = []messagecreation.Segment{
-			{Type: "text", Content: "[Inbound webhook event]\n" + parsed.Event.Summary},
-		}
-	}
-	content, err := messagecreation.Normalize(segments)
-	if err != nil {
-		return "", err
-	}
-	created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
-		TenantID:        ep.TenantID,
-		RoomID:          *ep.TargetRoomID,
-		Author:          author,
-		Content:         content,
-		Kind:            kind,
-		DeliveryMode:    "queue",
-		ExternalTrigger: true,
-	})
-	if err != nil {
-		return "", err
-	}
-	if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_room", http.StatusAccepted, ""); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", err
-	}
-	return created.Message.ID, nil
 }
 
 func (s *Service) updateDeliveryOutcome(

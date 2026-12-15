@@ -673,3 +673,180 @@ func TestRRuleRound2Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestRRuleRound4Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("R4-P2-1 Australia/Lord_Howe 2026-04-05 half-hour fallback triggers and counts 01:00 strictly once", func(t *testing.T) {
+		lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hourlyTop, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 2026-04-05 02:00+11:00 falls back 30 minutes to 01:30+10:30 at 2026-04-04T15:00:00Z.
+		// 01:00 only occurs once (at 14:00Z = 01:00+11:00), followed by 02:00+10:30 (15:30Z).
+		dtstart := time.Date(2026, time.April, 5, 0, 0, 0, 0, lordHowe).UTC() // 2026-04-04T13:00:00Z
+		want := []string{
+			"2026-04-04T14:00:00Z", // 01:00+11:00
+			"2026-04-04T15:30:00Z", // 02:00+10:30
+			"2026-04-04T16:30:00Z", // 03:00+10:30
+			"2026-04-04T17:30:00Z", // 04:00+10:30
+		}
+		cur := dtstart
+		for i, expected := range want {
+			got, err := hourlyTop.Next(cur, dtstart, lordHowe)
+			if err != nil {
+				t.Fatalf("step %d Next failed: %v", i, err)
+			}
+			if got.Format(time.RFC3339) != expected {
+				t.Fatalf("R4-P2-1 step %d Next = %s (%s), want %s", i, got.Format(time.RFC3339), got.In(lordHowe).Format(time.RFC3339), expected)
+			}
+			cur = got
+		}
+
+		// AdvanceThrough across 00:00+11:00 .. 03:00+10:30 must consume exactly 4 (not 5!).
+		adv, err := hourlyTop.AdvanceThrough(dtstart, time.Date(2026, time.April, 4, 16, 30, 0, 0, time.UTC), dtstart, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough across Lord_Howe fallback: %v", err)
+		}
+		if adv.Consumed != 4 || adv.Exhausted || adv.NextRunAt.Format(time.RFC3339) != "2026-04-04T17:30:00Z" {
+			t.Fatalf("R4-P2-1 VIOLATION: short span AdvanceThrough = %+v, want Consumed=4 NextRunAt=2026-04-04T17:30:00Z", adv)
+		}
+
+		// COUNT=4 across 00:00..02:00+10:30 must consume 3 (not exhaust at 4!) and schedule 03:00+10:30.
+		hourlyCount4, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0;COUNT=4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		advC4, err := hourlyCount4.AdvanceThrough(dtstart, time.Date(2026, time.April, 4, 15, 30, 0, 0, time.UTC), dtstart, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough COUNT=4 across Lord_Howe fallback: %v", err)
+		}
+		if advC4.Consumed != 3 || advC4.Exhausted || advC4.NextRunAt.Format(time.RFC3339) != "2026-04-04T16:30:00Z" {
+			t.Fatalf("R4-P2-1 VIOLATION: COUNT=4 AdvanceThrough = %+v, want Consumed=3 Exhausted=false NextRunAt=2026-04-04T16:30:00Z", advC4)
+		}
+
+		// Large multi-day skip across 2026-04-03 .. 2026-04-08 must match exact step-by-step Next count.
+		spanStart := time.Date(2026, time.April, 3, 0, 0, 0, 0, lordHowe).UTC()
+		spanEnd := time.Date(2026, time.April, 8, 0, 0, 0, 0, lordHowe).UTC()
+		stepped := 1
+		prev := spanStart
+		for {
+			nxt, nerr := hourlyTop.Next(prev, spanStart, lordHowe)
+			if nerr != nil {
+				t.Fatal(nerr)
+			}
+			if !nxt.After(prev) {
+				t.Fatalf("non-monotonic Next: prev=%s nxt=%s", prev, nxt)
+			}
+			if nxt.After(spanEnd) {
+				break
+			}
+			stepped++
+			prev = nxt
+		}
+		advBig, err := hourlyTop.AdvanceThrough(spanStart, spanEnd, spanStart, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough large span across Lord_Howe fallback: %v", err)
+		}
+		if advBig.Consumed != stepped || !advBig.NextRunAt.Equal(prev.Add(time.Hour)) {
+			t.Fatalf("R4-P2-1 VIOLATION: large span Consumed=%d Next=%s, want Consumed=%d Next=%s",
+				advBig.Consumed, advBig.NextRunAt.Format(time.RFC3339), stepped, prev.Add(time.Hour).Format(time.RFC3339))
+		}
+
+		// ViolatesMinInterval must NOT falsely reject hourly :00 across Lord_Howe fallback.
+		hourlyCount50, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0;COUNT=50")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hourlyCount50.ViolatesMinInterval(10, spanStart, lordHowe) {
+			t.Fatal("R4-P2-1 VIOLATION: FREQ=HOURLY;BYMINUTE=0;COUNT=50 across Lord_Howe fallback falsely violated 10m min interval")
+		}
+
+		// Also verify BYMINUTE=0,30,45 stays strictly monotonic across 01:30+11 -> 01:45+11 -> 01:30+10:30 -> 01:45+10:30 -> 02:00+10:30.
+		multiMin, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0,30,45")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantMulti := []string{
+			"2026-04-04T14:00:00Z", // 01:00+11:00
+			"2026-04-04T14:30:00Z", // 01:30+11:00
+			"2026-04-04T14:45:00Z", // 01:45+11:00
+			"2026-04-04T15:00:00Z", // 01:30+10:30
+			"2026-04-04T15:15:00Z", // 01:45+10:30
+			"2026-04-04T15:30:00Z", // 02:00+10:30
+		}
+		multiStart := time.Date(2026, time.April, 4, 13, 45, 0, 0, time.UTC) // 00:45+11:00
+		cur = multiStart
+		for i, expected := range wantMulti {
+			got, err := multiMin.Next(cur, dtstart, lordHowe)
+			if err != nil {
+				t.Fatalf("multi step %d: %v", i, err)
+			}
+			if got.Format(time.RFC3339) != expected {
+				t.Fatalf("multi step %d = %s, want %s", i, got.Format(time.RFC3339), expected)
+			}
+			cur = got
+		}
+		advMulti, err := multiMin.AdvanceThrough(multiStart, time.Date(2026, time.April, 4, 15, 30, 0, 0, time.UTC), dtstart, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("multi AdvanceThrough: %v", err)
+		}
+		if advMulti.Consumed != 1+len(wantMulti) {
+			t.Fatalf("multi AdvanceThrough Consumed=%d, want %d", advMulti.Consumed, 1+len(wantMulti))
+		}
+	})
+
+	t.Run("R4-P2-2 bounded COUNT RRULE re-validates remaining fires after anchor drift at enable/update", func(t *testing.T) {
+		anchor0002 := time.Date(2026, time.May, 1, 0, 2, 0, 0, time.UTC)
+		at0006 := time.Date(2026, time.May, 1, 0, 6, 0, 0, time.UTC)
+		at0102 := time.Date(2026, time.May, 1, 1, 2, 0, 0, time.UTC)
+
+		cad := Cadence{
+			Kind:           "rrule",
+			Timezone:       "UTC",
+			RRule:          "FREQ=HOURLY;BYMINUTE=0,5;COUNT=2",
+			RRuleDTStart:   &anchor0002,
+			RRuleFireCount: 0,
+		}
+		// At 00:02: remaining 2 fires are 00:05 and 01:00 (55m >= 10m) -> valid.
+		if err := validateRRuleCadenceAt(cad, anchor0002); err != nil {
+			t.Fatalf("validateRRuleCadenceAt(00:02) = %v, want nil", err)
+		}
+		next0002, err := nextRunAt(cad, anchor0002)
+		if err != nil || next0002.Format(time.RFC3339) != "2026-05-01T00:05:00Z" {
+			t.Fatalf("nextRunAt(00:02) = (%v, %v), want 00:05Z", next0002, err)
+		}
+
+		// At 00:06 with fireCount=0: remaining 2 fires would be 01:00 and 01:05 (5m < 10m) -> MUST fail!
+		if err := validateRRuleCadenceAt(cad, at0006); !errors.Is(err, ErrRRuleInvalid) {
+			t.Fatalf("R4-P2-2 VIOLATION: validateRRuleCadenceAt(00:06, fireCount=0) = %v, want ErrRRuleInvalid", err)
+		}
+		if _, err := nextRunAt(cad, at0006); !errors.Is(err, ErrRRuleInvalid) {
+			t.Fatalf("R4-P2-2 VIOLATION: nextRunAt(00:06, fireCount=0) = %v, want ErrRRuleInvalid", err)
+		}
+
+		// At 00:06 with fireCount=1 (00:05 already fired): only 1 remaining fire (01:00) -> MUST pass!
+		cadOneFired := cad
+		cadOneFired.RRuleFireCount = 1
+		if err := validateRRuleCadenceAt(cadOneFired, at0006); err != nil {
+			t.Fatalf("validateRRuleCadenceAt(00:06, fireCount=1) = %v, want nil", err)
+		}
+		nextOneFired, err := nextRunAt(cadOneFired, at0006)
+		if err != nil || nextOneFired.Format(time.RFC3339) != "2026-05-01T01:00:00Z" {
+			t.Fatalf("nextRunAt(00:06, fireCount=1) = (%v, %v), want 01:00Z", nextOneFired, err)
+		}
+
+		// At 01:02 with fireCount=0: remaining 2 fires are 01:05 and 02:00 (55m >= 10m) -> valid!
+		if err := validateRRuleCadenceAt(cad, at0102); err != nil {
+			t.Fatalf("validateRRuleCadenceAt(01:02, fireCount=0) = %v, want nil", err)
+		}
+		next0102, err := nextRunAt(cad, at0102)
+		if err != nil || next0102.Format(time.RFC3339) != "2026-05-01T01:05:00Z" {
+			t.Fatalf("nextRunAt(01:02, fireCount=0) = (%v, %v), want 01:05Z", next0102, err)
+		}
+	})
+}

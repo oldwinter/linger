@@ -248,17 +248,23 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 	if err != nil {
 		return normalizedCreateInput{}, err
 	}
+	now := s.currentTime()
 	if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
-		deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
+		deadline := now.Add(DefaultOnceWaitTTL).Truncate(time.Second)
 		input.Cadence.RunAt = &deadline
 	}
 	if input.Cadence.Kind == "rrule" && input.Cadence.RRuleDTStart == nil {
-		dtstart := resolveDefaultRRuleDTStart(input.Cadence.RRule, input.Cadence.Timezone, s.currentTime())
+		dtstart := resolveDefaultRRuleDTStart(input.Cadence.RRule, input.Cadence.Timezone, now)
 		input.Cadence.RRuleDTStart = &dtstart
 	}
 	cadence, err := validateCadence(input.Cadence)
 	if err != nil {
 		return normalizedCreateInput{}, err
+	}
+	if cadence.Kind == "rrule" {
+		if err := validateRRuleCadenceAt(cadence, now); err != nil {
+			return normalizedCreateInput{}, err
+		}
 	}
 	modelOverride, err := normalizeModelOverride(input.ModelOverride)
 	if err != nil {
@@ -372,10 +378,9 @@ func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput
 			deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
 			cadenceInput.RunAt = &deadline
 		}
-		if cadenceInput.Kind == "rrule" && cadenceInput.RRuleDTStart == nil {
-			dtstart := resolveDefaultRRuleDTStart(cadenceInput.RRule, cadenceInput.Timezone, s.currentTime())
-			cadenceInput.RRuleDTStart = &dtstart
-		}
+		// Do not fabricate RRuleDTStart before loading the existing Routine in
+		// applyUpdateTx: bounded RRULE min-interval validation must run against
+		// the actual preserved or newly resolved anchor and remaining COUNT.
 		if out.cadence, err = validateCadence(cadenceInput); err != nil {
 			return normalizedUpdateInput{}, err
 		}
