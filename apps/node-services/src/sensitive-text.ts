@@ -62,12 +62,13 @@ export function redactSensitiveText(value: string): string {
       /((?:^|[\s;|&])(?:-u|--user)[ \t]+)(?!\[Redacted\])[^\s,;"':]+:[^\s,;"']+/gi,
       `$1${REDACTED}:${REDACTED}`,
     )
+    .replace(/otpauth:\/\/[^\s"'<>)}\]]+/giu, "[Redacted TOTP URI]")
     .replace(
-      /(--(?:password|passwd|api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret)(?:[ \t]+|[ \t]*=[ \t]*))(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,;&#]))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;"'#]+)/gi,
+      /(--(?:password|passwd|api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|totp[_-]?secret|vault[_-]?master[_-]?key|secret)(?:[ \t]+|[ \t]*=[ \t]*))(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,;&#]))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;"'#]+)/gi,
       `$1${REDACTED}`,
     )
     .replace(
-      /(((?:\\){1,4}")[A-Za-z0-9_-]{0,40}(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|webhook[_-]?secret|secret|token)\2\s*:\s*\2)(?!\[Redacted\])(?:(?!\2)[^"\r\n])+(\2)/gi,
+      /(((?:\\){1,4}")[A-Za-z0-9_-]{0,40}(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|totp[_-]?secret|totp[_-]?input|vault[_-]?master[_-]?key|master[_-]?key[_-]?base64|webhook[_-]?secret|secret|token)\2\s*:\s*\2)(?!\[Redacted\])(?:(?!\2)[^"\r\n])+(\2)/gi,
       `$1${REDACTED}$3`,
     )
     .replace(
@@ -75,11 +76,11 @@ export function redactSensitiveText(value: string): string {
       `$1${REDACTED}$2`,
     )
     .replace(
-      /((?:"|')?(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|webhook[_-]?secret|secret|token)(?:"|')?\s*:\s*)(?!(?:Bearer|Basic)[ \t]+\[Redacted\])(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,}\]]))(?:\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^"'[\]])*\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}\]]+)/gi,
+      /((?:"|')?(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|totp[_-]?secret|totp[_-]?input|vault[_-]?master[_-]?key|master[_-]?key[_-]?base64|webhook[_-]?secret|secret|token)(?:"|')?\s*:\s*)(?!(?:Bearer|Basic)[ \t]+\[Redacted\])(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,}\]]))(?:\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^"'[\]])*\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}\]]+)/gi,
       `$1"${REDACTED}"`,
     )
     .replace(
-      /((?:\b(?:[A-Za-z][A-Za-z0-9_]{0,40}_)?|_)(?:access[_-]?token|api[_-]?key|auth[_-]?token|bearer[_-]?token|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|webhook[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|secret|token)(?:_(?:hex|b64))?\s*=\s*)(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,;&#]))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&#]+)/gi,
+      /((?:\b(?:[A-Za-z][A-Za-z0-9_]{0,40}_)?|_)(?:access[_-]?token|api[_-]?key|auth[_-]?token|bearer[_-]?token|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|passwd|private[_-]?key|refresh[_-]?token|service[_-]?token|signing[_-]?key|totp[_-]?secret|vault[_-]?master[_-]?key|webhook[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|secret|token)(?:_(?:hex|b64))?\s*=\s*)(?!\[Redacted\])(?!(?:true|false|null)(?=$|[\s,;&#]))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&#]+)/gi,
       `$1${REDACTED}`,
     )
     .replace(

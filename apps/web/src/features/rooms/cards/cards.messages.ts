@@ -277,6 +277,10 @@ export const cardsMessages = defineMessages("cards", {
   noticeAlwaysAllowed: "{who} always allowed “{title}”",
   noticeConnectedChrome: "{who} connected Chrome",
   noticeSkippedChrome: "{who} skipped Chrome and chose the built-in browser",
+  noticeSecureFormFilled:
+    "{who} filled credentials directly into {domain} (hidden from assistant)",
+  noticeSecureFormPageChanged:
+    "{who} submitted a secure form for {domain}, but the page changed before fill",
   noticeAddedComposioKey: "{who} added the Composio API key",
   noticeAddedSearchKey: "{who} added a {backend} key",
   noticeAddedSearchKeyInstead:

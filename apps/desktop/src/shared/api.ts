@@ -16,6 +16,8 @@ import type {
   DesktopDeepLinkApi,
   DesktopLocalVaultsApi,
 } from "./local-vaults-api.js";
+import type { DesktopCredentialVaultApi } from "./credential-vault-api.js";
+export type * from "./credential-vault-api.js";
 import type {
   MobileCompanionCommand,
   MobileCompanionState,
@@ -1009,6 +1011,9 @@ export interface LingerDesktopApi {
   // Native Obsidian Vault & Markdown folder mounting, instant local search,
   // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
   readonly localVaults?: DesktopLocalVaultsApi;
+  // Local Fill-Not-Reveal Credential Vault (Electron safeStorage + local-daemon
+  // AES-256-GCM store & zero-plaintext DOM injection).
+  readonly credentialVault?: DesktopCredentialVaultApi;
   // Dual-scheme (`linger://` + `lingerx://`) deep-link intake with cold/warm
   // buffering and strict anti-injection sanitization.
   readonly deepLink?: DesktopDeepLinkApi;
@@ -1448,4 +1453,11 @@ export const IPC = {
   deepLinkConsumePending: "deep-link.consume-pending",
   deepLinkEvent: "deep-link.event",
   ...OPEN_KITCHEN_IPC,
+  credentialVaultStatus: "credential-vault.status",
+  credentialVaultList: "credential-vault.list",
+  credentialVaultSave: "credential-vault.save",
+  credentialVaultReveal: "credential-vault.reveal",
+  credentialVaultDelete: "credential-vault.delete",
+  credentialVaultClearAll: "credential-vault.clear-all",
+  credentialVaultSubmitSecureForm: "credential-vault.submit-secure-form",
 } as const;

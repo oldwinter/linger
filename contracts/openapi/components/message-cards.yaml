@@ -617,6 +617,7 @@ components:
           search_key,
           external_access_request,
           cli_action_confirmation,
+          secure_form,
         ]
       x-enum-varnames:
         [
@@ -634,6 +635,7 @@ components:
           DecisionKindSearchKey,
           DecisionKindExternalAccessRequest,
           DecisionKindCliActionConfirmation,
+          DecisionKindSecureForm,
         ]
       description: >-
         profile_setup_apps and profile_setup_sources are the AnotherMe setup
@@ -714,6 +716,8 @@ components:
               done,
               granted,
               configured,
+              filled,
+              page_changed_retry,
             ]
           x-enum-varnames:
             [
@@ -725,6 +729,8 @@ components:
               DecisionAnswerDone,
               DecisionAnswerGranted,
               DecisionAnswerConfigured,
+              DecisionAnswerFilled,
+              DecisionAnswerPageChangedRetry,
             ]
           description: >-
             approve or deny for connector_write, agent_change,
@@ -755,6 +761,13 @@ components:
           description: >-
             The web search backend whose key was saved, on a configured
             search_key answer; it may differ from the backend the card showed.
+        saved_vault_ref:
+          type: string
+          pattern: "^vault_[a-z0-9][a-z0-9_-]{1,63}$"
+          description: >-
+            Opaque local credential vault reference returned when the user
+            chose to save a secure_form entry locally. Never contains secret
+            plaintext.
         answers:
           type: object
           additionalProperties:
@@ -897,6 +910,95 @@ components:
           $ref: "#/components/schemas/ExternalAccessRequestDecisionView"
         cli_action_confirmation:
           $ref: "#/components/schemas/CliActionConfirmationDecisionView"
+        secure_form:
+          $ref: "#/components/schemas/SecureFormDecisionView"
+    SecureFormFieldType:
+      type: string
+      enum: [username, password, totp, email, phone, text, secret]
+      x-enum-varnames:
+        [
+          SecureFormFieldTypeUsername,
+          SecureFormFieldTypePassword,
+          SecureFormFieldTypeTOTP,
+          SecureFormFieldTypeEmail,
+          SecureFormFieldTypePhone,
+          SecureFormFieldTypeText,
+          SecureFormFieldTypeSecret,
+        ]
+    SecureFormVaultKind:
+      type: string
+      enum: [login, totp, contact]
+      x-enum-varnames:
+        [
+          SecureFormVaultKindLogin,
+          SecureFormVaultKindTOTP,
+          SecureFormVaultKindContact,
+        ]
+    SecureFormFieldSchema:
+      type: object
+      additionalProperties: false
+      required: [id, label, field_type]
+      description: >-
+        Metadata schema for one field rendered in an inline Secure Form card.
+        Carries no field value.
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        field_type:
+          $ref: "#/components/schemas/SecureFormFieldType"
+        required:
+          type: boolean
+        browser_ref:
+          type: string
+          maxLength: 128
+        vault_field:
+          type: string
+          maxLength: 48
+        placeholder:
+          type: string
+          maxLength: 160
+    SecureFormDecisionView:
+      type: object
+      additionalProperties: false
+      required: [computer_id, target_domain, fields, allow_save_to_vault]
+      description: >-
+        View of a secure_form decision card. Carries only domain binding and
+        field schemas; submitted secret values flow directly from Desktop to
+        local-daemon and never touch TeamHub.
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        agent_id:
+          type: string
+          maxLength: 128
+        target_domain:
+          type: string
+          minLength: 1
+          maxLength: 255
+        target_url_origin:
+          type: string
+          maxLength: 512
+        vault_kind:
+          $ref: "#/components/schemas/SecureFormVaultKind"
+        suggested_vault_title:
+          type: string
+          maxLength: 120
+        allow_save_to_vault:
+          type: boolean
+        fields:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/SecureFormFieldSchema"
     CliActionDiffItem:
       type: object
       additionalProperties: false
@@ -1048,7 +1150,17 @@ components:
           minimum: 1
         decision:
           type: string
-          enum: [approve, deny, submit, connected, skipped, done]
+          enum:
+            [
+              approve,
+              deny,
+              submit,
+              connected,
+              skipped,
+              done,
+              filled,
+              page_changed_retry,
+            ]
           x-enum-varnames:
             [
               DecisionRequestApprove,
@@ -1057,6 +1169,8 @@ components:
               DecisionRequestConnected,
               DecisionRequestSkipped,
               DecisionRequestDone,
+              DecisionRequestFilled,
+              DecisionRequestPageChangedRetry,
             ]
         comment:
           type: string
@@ -1112,3 +1226,9 @@ components:
           description: >-
             Optional Sponsor-edited subject or title for an editable
             connector_write message approval.
+        saved_vault_ref:
+          type: string
+          pattern: "^vault_[a-z0-9][a-z0-9_-]{1,63}$"
+          description: >-
+            Opaque local credential vault reference recorded when settling a
+            secure_form card with decision=filled after saving locally.

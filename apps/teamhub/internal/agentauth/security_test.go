@@ -111,6 +111,7 @@ func TestExternalNonOwnerAndStage1HardeningPolicies(t *testing.T) {
 		"call_herdr_core",
 		"request_computer_permission",
 		"request_browser_connection",
+		"request_secure_form",
 		"add_room_member",
 		"hand_off_to_room",
 		"create_room",

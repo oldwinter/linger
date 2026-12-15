@@ -2992,14 +2992,16 @@ func (e DecideWikiProposalRequestDecision) Valid() bool {
 
 // Defines values for DecisionAnswerDecision.
 const (
-	DecisionAnswerApprove    DecisionAnswerDecision = "approve"
-	DecisionAnswerConfigured DecisionAnswerDecision = "configured"
-	DecisionAnswerConnected  DecisionAnswerDecision = "connected"
-	DecisionAnswerDeny       DecisionAnswerDecision = "deny"
-	DecisionAnswerDone       DecisionAnswerDecision = "done"
-	DecisionAnswerGranted    DecisionAnswerDecision = "granted"
-	DecisionAnswerSkipped    DecisionAnswerDecision = "skipped"
-	DecisionAnswerSubmit     DecisionAnswerDecision = "submit"
+	DecisionAnswerApprove          DecisionAnswerDecision = "approve"
+	DecisionAnswerConfigured       DecisionAnswerDecision = "configured"
+	DecisionAnswerConnected        DecisionAnswerDecision = "connected"
+	DecisionAnswerDeny             DecisionAnswerDecision = "deny"
+	DecisionAnswerDone             DecisionAnswerDecision = "done"
+	DecisionAnswerFilled           DecisionAnswerDecision = "filled"
+	DecisionAnswerGranted          DecisionAnswerDecision = "granted"
+	DecisionAnswerPageChangedRetry DecisionAnswerDecision = "page_changed_retry"
+	DecisionAnswerSkipped          DecisionAnswerDecision = "skipped"
+	DecisionAnswerSubmit           DecisionAnswerDecision = "submit"
 )
 
 // Valid indicates whether the value is a known member of the DecisionAnswerDecision enum.
@@ -3015,7 +3017,11 @@ func (e DecisionAnswerDecision) Valid() bool {
 		return true
 	case DecisionAnswerDone:
 		return true
+	case DecisionAnswerFilled:
+		return true
 	case DecisionAnswerGranted:
+		return true
+	case DecisionAnswerPageChangedRetry:
 		return true
 	case DecisionAnswerSkipped:
 		return true
@@ -3063,6 +3069,7 @@ const (
 	DecisionKindRoomCreation          DecisionKind = "room_creation"
 	DecisionKindRuntimePermission     DecisionKind = "runtime_permission"
 	DecisionKindSearchKey             DecisionKind = "search_key"
+	DecisionKindSecureForm            DecisionKind = "secure_form"
 )
 
 // Valid indicates whether the value is a known member of the DecisionKind enum.
@@ -3096,6 +3103,8 @@ func (e DecisionKind) Valid() bool {
 		return true
 	case DecisionKindSearchKey:
 		return true
+	case DecisionKindSecureForm:
+		return true
 	default:
 		return false
 	}
@@ -3121,12 +3130,14 @@ func (e DecisionQuestionInput) Valid() bool {
 
 // Defines values for DecisionRequestDecision.
 const (
-	DecisionRequestApprove   DecisionRequestDecision = "approve"
-	DecisionRequestConnected DecisionRequestDecision = "connected"
-	DecisionRequestDeny      DecisionRequestDecision = "deny"
-	DecisionRequestDone      DecisionRequestDecision = "done"
-	DecisionRequestSkipped   DecisionRequestDecision = "skipped"
-	DecisionRequestSubmit    DecisionRequestDecision = "submit"
+	DecisionRequestApprove          DecisionRequestDecision = "approve"
+	DecisionRequestConnected        DecisionRequestDecision = "connected"
+	DecisionRequestDeny             DecisionRequestDecision = "deny"
+	DecisionRequestDone             DecisionRequestDecision = "done"
+	DecisionRequestFilled           DecisionRequestDecision = "filled"
+	DecisionRequestPageChangedRetry DecisionRequestDecision = "page_changed_retry"
+	DecisionRequestSkipped          DecisionRequestDecision = "skipped"
+	DecisionRequestSubmit           DecisionRequestDecision = "submit"
 )
 
 // Valid indicates whether the value is a known member of the DecisionRequestDecision enum.
@@ -3139,6 +3150,10 @@ func (e DecisionRequestDecision) Valid() bool {
 	case DecisionRequestDeny:
 		return true
 	case DecisionRequestDone:
+		return true
+	case DecisionRequestFilled:
+		return true
+	case DecisionRequestPageChangedRetry:
 		return true
 	case DecisionRequestSkipped:
 		return true
@@ -11996,6 +12011,60 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 	}
 }
 
+// Defines values for SecureFormFieldType.
+const (
+	SecureFormFieldTypeEmail    SecureFormFieldType = "email"
+	SecureFormFieldTypePassword SecureFormFieldType = "password"
+	SecureFormFieldTypePhone    SecureFormFieldType = "phone"
+	SecureFormFieldTypeSecret   SecureFormFieldType = "secret"
+	SecureFormFieldTypeTOTP     SecureFormFieldType = "totp"
+	SecureFormFieldTypeText     SecureFormFieldType = "text"
+	SecureFormFieldTypeUsername SecureFormFieldType = "username"
+)
+
+// Valid indicates whether the value is a known member of the SecureFormFieldType enum.
+func (e SecureFormFieldType) Valid() bool {
+	switch e {
+	case SecureFormFieldTypeEmail:
+		return true
+	case SecureFormFieldTypePassword:
+		return true
+	case SecureFormFieldTypePhone:
+		return true
+	case SecureFormFieldTypeSecret:
+		return true
+	case SecureFormFieldTypeTOTP:
+		return true
+	case SecureFormFieldTypeText:
+		return true
+	case SecureFormFieldTypeUsername:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SecureFormVaultKind.
+const (
+	SecureFormVaultKindContact SecureFormVaultKind = "contact"
+	SecureFormVaultKindLogin   SecureFormVaultKind = "login"
+	SecureFormVaultKindTOTP    SecureFormVaultKind = "totp"
+)
+
+// Valid indicates whether the value is a known member of the SecureFormVaultKind enum.
+func (e SecureFormVaultKind) Valid() bool {
+	switch e {
+	case SecureFormVaultKindContact:
+		return true
+	case SecureFormVaultKindLogin:
+		return true
+	case SecureFormVaultKindTOTP:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SharedWikiGardenAskHistoryRole.
 const (
 	SharedWikiGardenAskHistoryRoleAssistant SharedWikiGardenAskHistoryRole = "assistant"
@@ -19249,6 +19318,9 @@ type DecisionAnswer struct {
 
 	// Remember Whether a connector_write approval also saved "always_allow" for future non-destructive writes on this connection.
 	Remember *bool `json:"remember,omitempty"`
+
+	// SavedVaultRef Opaque local credential vault reference returned when the user chose to save a secure_form entry locally. Never contains secret plaintext.
+	SavedVaultRef *string `json:"saved_vault_ref,omitempty"`
 }
 
 // DecisionAnswerDecision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny, skipped, or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
@@ -19316,6 +19388,9 @@ type DecisionRequest struct {
 
 	// Remember Save "always_allow" or remember the eligible action category rule; only valid with approve on cards where remembering is permitted and not locked by irreversible boundaries or enterprise policy.
 	Remember *bool `json:"remember,omitempty"`
+
+	// SavedVaultRef Opaque local credential vault reference recorded when settling a secure_form card with decision=filled after saving locally.
+	SavedVaultRef *string `json:"saved_vault_ref,omitempty"`
 }
 
 // DecisionRequestDecision defines model for DecisionRequest.Decision.
@@ -19391,6 +19466,9 @@ type DecisionRequestedMessageCard struct {
 
 	// SearchKey The view of a search_key decision: the web search backend the card shows. origin is requested when the Agent's command named it, and suggested when the command named none and nothing was usable, so TeamHub picked the first backend in its order that still needs a key. reason says why: no key is saved (missing), the provider refused the saved one (rejected), or the keyless You.com searches are used up (free_limit). The Human may add a key for any other backend instead; saving any web search key answers the card configured with that backend.
 	SearchKey *SearchKeyDecisionView `json:"search_key,omitempty"`
+
+	// SecureForm View of a secure_form decision card. Carries only domain binding and field schemas; submitted secret values flow directly from Desktop to local-daemon and never touch TeamHub.
+	SecureForm *SecureFormDecisionView `json:"secure_form,omitempty"`
 
 	// Status For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
 	Status DecisionStatus `json:"status"`
@@ -29904,6 +29982,35 @@ type SearchKeyDecisionViewOrigin string
 
 // SearchKeyDecisionViewReason defines model for SearchKeyDecisionView.Reason.
 type SearchKeyDecisionViewReason string
+
+// SecureFormDecisionView View of a secure_form decision card. Carries only domain binding and field schemas; submitted secret values flow directly from Desktop to local-daemon and never touch TeamHub.
+type SecureFormDecisionView struct {
+	AgentId             *string                 `json:"agent_id,omitempty"`
+	AllowSaveToVault    bool                    `json:"allow_save_to_vault"`
+	ComputerId          string                  `json:"computer_id"`
+	Fields              []SecureFormFieldSchema `json:"fields"`
+	SuggestedVaultTitle *string                 `json:"suggested_vault_title,omitempty"`
+	TargetDomain        string                  `json:"target_domain"`
+	TargetUrlOrigin     *string                 `json:"target_url_origin,omitempty"`
+	VaultKind           *SecureFormVaultKind    `json:"vault_kind,omitempty"`
+}
+
+// SecureFormFieldSchema Metadata schema for one field rendered in an inline Secure Form card. Carries no field value.
+type SecureFormFieldSchema struct {
+	BrowserRef  *string             `json:"browser_ref,omitempty"`
+	FieldType   SecureFormFieldType `json:"field_type"`
+	Id          string              `json:"id"`
+	Label       string              `json:"label"`
+	Placeholder *string             `json:"placeholder,omitempty"`
+	Required    *bool               `json:"required,omitempty"`
+	VaultField  *string             `json:"vault_field,omitempty"`
+}
+
+// SecureFormFieldType defines model for SecureFormFieldType.
+type SecureFormFieldType string
+
+// SecureFormVaultKind defines model for SecureFormVaultKind.
+type SecureFormVaultKind string
 
 // SendMailCanvasRequest defines model for SendMailCanvasRequest.
 type SendMailCanvasRequest struct {

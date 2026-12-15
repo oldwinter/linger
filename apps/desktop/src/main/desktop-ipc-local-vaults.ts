@@ -2,7 +2,12 @@ import { z } from "zod";
 
 import { IPC } from "../shared/api.js";
 import type { AgentPackagesHost } from "./agent-packages.js";
+import type { SafeStorageBackend } from "./companion-vault-keys.js";
 import type { DeepLinkRouter } from "./deep-link.js";
+import {
+  registerCredentialVaultIpcHandlers,
+  type CredentialVaultIpcTarget,
+} from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
@@ -13,6 +18,9 @@ export interface DesktopLocalVaultsIpcHost {
   readonly openKitchen?: OpenKitchenBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
+  readonly createCredentialVault?: (
+    safeStorage?: SafeStorageBackend,
+  ) => CredentialVaultIpcTarget;
 }
 
 const vaultIdSchema = z
@@ -74,9 +82,15 @@ export function registerLocalVaultsIpcHandlers(
   rejectForbiddenKeys: (value: unknown) => unknown,
   host: DesktopLocalVaultsIpcHost | undefined,
   getWebContents?: () => unknown,
+  getSafeStorage?: () => SafeStorageBackend,
 ): () => void {
   if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
+  registerCredentialVaultIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.createCredentialVault?.(getSafeStorage?.()),
+  );
 
   handleMainFrame(IPC.localVaultsList, () => localVaults.list());
   handleMainFrame(IPC.localVaultsPickAndMount, (opts) =>

@@ -4670,6 +4670,60 @@ func (e RoutineWaitEventSource) Valid() bool {
 	}
 }
 
+// Defines values for SecureFormFieldType.
+const (
+	SecureFormFieldTypeEmail    SecureFormFieldType = "email"
+	SecureFormFieldTypePassword SecureFormFieldType = "password"
+	SecureFormFieldTypePhone    SecureFormFieldType = "phone"
+	SecureFormFieldTypeSecret   SecureFormFieldType = "secret"
+	SecureFormFieldTypeTOTP     SecureFormFieldType = "totp"
+	SecureFormFieldTypeText     SecureFormFieldType = "text"
+	SecureFormFieldTypeUsername SecureFormFieldType = "username"
+)
+
+// Valid indicates whether the value is a known member of the SecureFormFieldType enum.
+func (e SecureFormFieldType) Valid() bool {
+	switch e {
+	case SecureFormFieldTypeEmail:
+		return true
+	case SecureFormFieldTypePassword:
+		return true
+	case SecureFormFieldTypePhone:
+		return true
+	case SecureFormFieldTypeSecret:
+		return true
+	case SecureFormFieldTypeTOTP:
+		return true
+	case SecureFormFieldTypeText:
+		return true
+	case SecureFormFieldTypeUsername:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SecureFormVaultKind.
+const (
+	SecureFormVaultKindContact SecureFormVaultKind = "contact"
+	SecureFormVaultKindLogin   SecureFormVaultKind = "login"
+	SecureFormVaultKindTOTP    SecureFormVaultKind = "totp"
+)
+
+// Valid indicates whether the value is a known member of the SecureFormVaultKind enum.
+func (e SecureFormVaultKind) Valid() bool {
+	switch e {
+	case SecureFormVaultKindContact:
+		return true
+	case SecureFormVaultKindLogin:
+		return true
+	case SecureFormVaultKindTOTP:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskSubscriptionDroppedByKind.
 const (
 	TaskSubscriptionDroppedByAnotherMe TaskSubscriptionDroppedByKind = "another_me"
@@ -5663,6 +5717,21 @@ func (e RequestAgentComputerPermissions200JSONResponseBodyStatus) Valid() bool {
 	case PermissionRequested:
 		return true
 	case Ready:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RequestAgentSecureForm200JSONResponseBodyStatus.
+const (
+	SecureFormRequested RequestAgentSecureForm200JSONResponseBodyStatus = "secure_form_requested"
+)
+
+// Valid indicates whether the value is a known member of the RequestAgentSecureForm200JSONResponseBodyStatus enum.
+func (e RequestAgentSecureForm200JSONResponseBodyStatus) Valid() bool {
+	switch e {
+	case SecureFormRequested:
 		return true
 	default:
 		return false
@@ -12368,6 +12437,23 @@ type RoutineRunsInMode string
 // RoutineWaitEventSource defines model for RoutineWaitEventSource.
 type RoutineWaitEventSource string
 
+// SecureFormFieldSchema Metadata schema for one field rendered in an inline Secure Form card. Carries no field value.
+type SecureFormFieldSchema struct {
+	BrowserRef  *string             `json:"browser_ref,omitempty"`
+	FieldType   SecureFormFieldType `json:"field_type"`
+	Id          string              `json:"id"`
+	Label       string              `json:"label"`
+	Placeholder *string             `json:"placeholder,omitempty"`
+	Required    *bool               `json:"required,omitempty"`
+	VaultField  *string             `json:"vault_field,omitempty"`
+}
+
+// SecureFormFieldType defines model for SecureFormFieldType.
+type SecureFormFieldType string
+
+// SecureFormVaultKind defines model for SecureFormVaultKind.
+type SecureFormVaultKind string
+
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
 
@@ -13346,6 +13432,20 @@ type RequestAgentComputerPermissions200JSONResponseBodyStatus string
 // GetAgentComputerPermissionsJSONBody defines parameters for GetAgentComputerPermissions.
 type GetAgentComputerPermissionsJSONBody = map[string]interface{}
 
+// RequestAgentSecureFormJSONBody defines parameters for RequestAgentSecureForm.
+type RequestAgentSecureFormJSONBody struct {
+	AllowSaveToVault    *bool                   `json:"allow_save_to_vault,omitempty"`
+	Fields              []SecureFormFieldSchema `json:"fields"`
+	Prompt              *string                 `json:"prompt,omitempty"`
+	SuggestedVaultTitle *string                 `json:"suggested_vault_title,omitempty"`
+	TargetDomain        string                  `json:"target_domain"`
+	TargetUrlOrigin     *string                 `json:"target_url_origin,omitempty"`
+	VaultKind           *SecureFormVaultKind    `json:"vault_kind,omitempty"`
+}
+
+// RequestAgentSecureForm200JSONResponseBodyStatus defines parameters for RequestAgentSecureForm.
+type RequestAgentSecureForm200JSONResponseBodyStatus string
+
 // PublicListAgentCLIFilesParams defines parameters for PublicListAgentCLIFiles.
 type PublicListAgentCLIFilesParams struct {
 	AfterId *string `form:"after_id,omitempty" json:"after_id,omitempty"`
@@ -13599,6 +13699,9 @@ type RequestAgentComputerPermissionsJSONRequestBody RequestAgentComputerPermissi
 
 // GetAgentComputerPermissionsJSONRequestBody defines body for GetAgentComputerPermissions for application/json ContentType.
 type GetAgentComputerPermissionsJSONRequestBody = GetAgentComputerPermissionsJSONBody
+
+// RequestAgentSecureFormJSONRequestBody defines body for RequestAgentSecureForm for application/json ContentType.
+type RequestAgentSecureFormJSONRequestBody RequestAgentSecureFormJSONBody
 
 // SubmitAgentCreationApprovalRequestJSONRequestBody defines body for SubmitAgentCreationApprovalRequest for application/json ContentType.
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest

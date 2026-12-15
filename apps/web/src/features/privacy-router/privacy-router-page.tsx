@@ -22,6 +22,7 @@ import {
 } from "@/features/enterprise/enterprise-discovery";
 import { enterpriseMessages } from "@/features/enterprise/enterprise.messages";
 import { EnterprisePolicyLockCard } from "@/features/enterprise/enterprise-policy-lock-card";
+import { LocalCredentialVaultSection } from "@/features/credential-vault/local-credential-vault-section";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -76,6 +77,7 @@ export function PrivacyRouterPage({
   const dryRunPendingRef = useRef(false);
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
+  const highlightVault = searchParams.get("section") === "vault";
   const activeComputer = useActiveComputer({
     tenantIdOverride: tenantIdProp,
     computerIdOverride: computerIdProp,
@@ -536,6 +538,8 @@ export function PrivacyRouterPage({
           </div>
         </div>
       )}
+
+      <LocalCredentialVaultSection highlight={highlightVault} />
     </div>
   );
 }

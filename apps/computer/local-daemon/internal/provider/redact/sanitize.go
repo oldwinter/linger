@@ -93,10 +93,10 @@ func hideValue(value any) any {
 func credentialName(name string) bool {
 	name = strings.ToLower(strings.NewReplacer("-", "_", ".", "_").Replace(name))
 	switch name {
-	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key", "caller_key", "callerkey":
+	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key", "caller_key", "callerkey", "totp_secret", "totp_input", "totp_code", "vault_master_key", "master_key_base64":
 		return true
 	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_id_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey"} {
+	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_id_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey", "_totp_secret", "_master_key"} {
 		if strings.HasSuffix("_"+name, suffix) {
 			return true
 		}
@@ -200,6 +200,18 @@ func Text(input string) string {
 			}
 			if separator := strings.LastIndexByte(input[at:end], '@'); separator >= 0 && strings.Contains(input[at:at+separator], ":") {
 				spans = append(spans, removal{at, at + separator, hidden})
+			}
+			// Redact otpauth:// provisioning URI secret parameters completely.
+			if strings.EqualFold(atom, "otpauth") {
+				uriEnd := end
+				for uriEnd < len(input) && !strings.ContainsRune(" \t\r\n\"'<>)}", rune(input[uriEnd])) {
+					uriEnd++
+				}
+				if uriEnd > at {
+					spans = append(spans, removal{start, uriEnd, "[REDACTED TOTP URI]"})
+					i = uriEnd
+					continue
+				}
 			}
 		}
 	}

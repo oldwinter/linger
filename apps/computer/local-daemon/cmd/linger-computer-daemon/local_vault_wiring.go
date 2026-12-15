@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	credvault "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
 	ctrlserver "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	ltools "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	cli "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/lingercli"
@@ -22,8 +23,23 @@ func maybeDispatchLocalCLI() {
 	}
 }
 
-func openLocalVaults(stateDir string) (*vaults.Service, error) {
-	return vaults.NewService(vaults.ServiceOptions{StateDirectory: stateDir})
+func openDaemonVaults(stateDir string) (*vaults.Service, *credvault.Service, func() error, error) {
+	localVaults, err := vaults.NewService(vaults.ServiceOptions{StateDirectory: stateDir})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	credentialVault, err := credvault.NewService(credvault.ServiceOptions{
+		StateDirectory:         stateDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		_ = localVaults.Close()
+		return nil, nil, nil, err
+	}
+	return localVaults, credentialVault, func() error {
+		credentialVault.Close()
+		return localVaults.Close()
+	}, nil
 }
 
 func startDaemonControlServer(
@@ -31,6 +47,7 @@ func startDaemonControlServer(
 	controller ctrlserver.Controller,
 	toolManager *ltools.Manager,
 	localVaults *vaults.Service,
+	credentialVault *credvault.Service,
 ) (func(), error) {
 	server, err := ctrlserver.New(stateDir, controller)
 	if err != nil {
@@ -46,6 +63,9 @@ func startDaemonControlServer(
 	}
 	if localVaults != nil {
 		server.SetVaultHandler(localVaults.HTTPHandler())
+	}
+	if credentialVault != nil {
+		server.SetCredentialVaultHandler(credentialVault.HTTPHandler())
 	}
 	if err := server.Start(); err != nil {
 		return nil, err

@@ -118,13 +118,14 @@ type ServiceStart struct {
 }
 
 type Server struct {
-	socketPath         string
-	controller         Controller
-	browserBridge      http.Handler
-	vaultHandler       http.Handler
-	openKitchenHandler http.Handler
-	server             *http.Server
-	listener           net.Listener
+	socketPath             string
+	controller             Controller
+	browserBridge          http.Handler
+	vaultHandler           http.Handler
+	openKitchenHandler     http.Handler
+	credentialVaultHandler http.Handler
+	server                 *http.Server
+	listener               net.Listener
 }
 
 // SetBrowserBridge mounts the local browser-extension bridge handler under
@@ -144,6 +145,12 @@ func (s *Server) SetVaultHandler(handler http.Handler) {
 // /open-kitchen on the control server.
 func (s *Server) SetOpenKitchenHandler(handler http.Handler) {
 	s.openKitchenHandler = handler
+}
+
+// SetCredentialVaultHandler mounts the owner-only Local Fill-Not-Reveal
+// Credential Vault handler under /credential-vault/ on the local control server.
+func (s *Server) SetCredentialVaultHandler(handler http.Handler) {
+	s.credentialVaultHandler = handler
 }
 
 func New(stateDirectory string, controller Controller) (*Server, error) {
@@ -168,6 +175,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.openKitchenHandler != nil && (request.URL.Path == "/open-kitchen" || strings.HasPrefix(request.URL.Path, "/open-kitchen/")) {
 		s.openKitchenHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.credentialVaultHandler != nil && strings.HasPrefix(request.URL.Path, "/credential-vault/") {
+		s.credentialVaultHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {

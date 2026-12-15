@@ -2,6 +2,10 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 
 import {
+  CredentialVaultBridge,
+  CredentialVaultKeyring,
+} from "./credential-vault.js";
+import {
   DEEP_LINK_SCHEMES,
   DeepLinkRouter,
   extractDeepLinkFromArgv,
@@ -226,5 +230,15 @@ export function createDesktopLocalVaultsHost(options: {
     markDaemonReady: () => {
       deepLinkRouter.markDaemonReady();
     },
+    createCredentialVault: (safeStorage) =>
+      new CredentialVaultBridge({
+        keyring: new CredentialVaultKeyring({
+          storageDir: options.userData,
+          safeStorage,
+          log: options.log,
+        }),
+        requestDaemon,
+        log: options.log,
+      }),
   };
 }

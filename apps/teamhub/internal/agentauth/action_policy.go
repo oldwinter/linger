@@ -482,6 +482,12 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
+	"request_secure_form": {
+		Tier:                    ActionTierLegacy,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 	"read_computer_permissions": {
 		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    true,

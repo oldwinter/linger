@@ -73,6 +73,10 @@ export function decisionCardHeading(
     }
     case "browser_connection":
       return t(m.browserConnection);
+    case "secure_form":
+      if (card.secure_form?.target_domain)
+        return t(m.secureForm, { domain: card.secure_form.target_domain });
+      break;
     case "computer_permission":
       return t(m.computerPermission);
     case "room_creation":

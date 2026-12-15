@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
+	vault "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -51,6 +52,10 @@ type Options struct {
 	// UIFeatures overrides rollout toggles; nil resolves from Environment.
 	UIFeatures  *computerconfig.UIFeatures
 	Environment map[string]string
+	// CredentialVault optionally wires the Local Fill-Not-Reveal Credential
+	// Vault into browser MCP tools (vault_list, vault_fill) and direct DOM
+	// injection for Inline Secure Form cards.
+	CredentialVault *vault.Service
 }
 
 type Manager struct {
@@ -171,6 +176,10 @@ type Manager struct {
 	// outboundBreaker enforces per-domain rate limits and 429/403 circuit
 	// breaking across browser calls (LingerX Track T07).
 	outboundBreaker OutboundBreaker
+	// credentialVault holds the optional Local Fill-Not-Reveal Vault service.
+	credentialVault *vault.Service
+	// secureFormClientFn is a test seam for ExecuteSecureFormFill.
+	secureFormClientFn func(ctx context.Context, agentID, operationID string) (secureFormBrowserClient, func(), error)
 }
 
 func New(options Options) (*Manager, error) {
@@ -181,8 +190,11 @@ func New(options Options) (*Manager, error) {
 	if options.UIFeatures != nil {
 		features = *options.UIFeatures
 	}
-	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux"}
+	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
 	m.openKitchen = newOpenKitchenHub(m)
+	if options.CredentialVault != nil {
+		options.CredentialVault.SetSecureFormFiller(m.ExecuteSecureFormFill)
+	}
 	// In particular, do not inherit NODE_OPTIONS, Playwright MCP overrides,
 	// model keys, Gateway credentials, or ambient browser profiles.
 	m.env = childEnvironment(options.Environment)
@@ -321,6 +333,7 @@ type operation struct {
 	openKitchenGate    *pauseGate
 	openKitchenStopped atomic.Bool
 	outputGuard        *toolOutputGuard
+	secretScrubber     *vault.SecretScrubber
 	unknown            bool
 	// chromeInputs counts the inputs this task sent the Computer's own
 	// Chrome, chromeBlocked names the check it reported there, and
@@ -363,7 +376,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if m.pauseGateEnabled() {
 		gate = newPauseGate(defaultMaxPauseBudget)
 	}
-	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuard(spec, directory)}
+	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuard(spec, directory), secretScrubber: vault.NewSecretScrubber(0, 0)}
 	var err error
 	// The owner's saved connection, read now, applies to this whole task.
 	// Capture the owner's disconnect generation under browserMu so a disconnect
@@ -396,6 +409,9 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	computerTools := catalog.computer
 	// The cached list is shared; the browser mode belongs to this owner.
 	browserTools := describeBrowserMode(slices.Clone(catalog.browser), op.userChrome != nil, op.chromeRequired, m.userChromeSupported())
+	if m.getCredentialVault() != nil {
+		browserTools = append(browserTools, vaultBrowserTools()...)
+	}
 	computerCall, browserCall := op.computerCall, op.browserCall
 	var computerResolveTarget func(context.Context, string, json.RawMessage) *permission.Desktop
 	if runtime.GOOS == "darwin" && !m.localLinux() {
@@ -423,6 +439,8 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 		if err != nil {
 			return errors.Join(err, op.close())
 		}
+		server.scrub = op.scrubSensitiveBytes
+		server.scrubErr = op.scrubSensitiveString
 		op.servers = append(op.servers, server)
 		names := make([]string, 0, len(binding.tools))
 		for _, tool := range binding.tools {
@@ -680,6 +698,9 @@ func (op *operation) computerCall(ctx context.Context, name string, args json.Ra
 }
 
 func (op *operation) browserCall(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	if res, handled, err := op.handleVaultTool(ctx, name, args); handled {
+		return res, err
+	}
 	if err := op.refuseBrowserOnChromeSite(name, args); err != nil {
 		return nil, err
 	}
@@ -945,6 +966,9 @@ func (op *operation) close() error {
 		}
 		if op.outputGuard != nil {
 			op.outputGuard.Close()
+		}
+		if op.secretScrubber != nil {
+			op.secretScrubber.Clear()
 		}
 		op.cancel()
 		for _, server := range op.servers {

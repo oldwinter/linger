@@ -153,6 +153,14 @@ export function cardNoticeLines(
           ? line(cardsMessages.noticeSkippedChrome, { who })
           : line(cardsMessages.noticeConnectedChrome, { who }),
       ];
+    case "secure_form": {
+      const domain = card.secure_form?.target_domain ?? title;
+      return [
+        card.answer?.decision === "page_changed_retry"
+          ? line(cardsMessages.noticeSecureFormPageChanged, { domain, who })
+          : line(cardsMessages.noticeSecureFormFilled, { domain, who }),
+      ];
+    }
     case "provider_key":
       return [line(cardsMessages.noticeAddedComposioKey, { who })];
     case "search_key": {

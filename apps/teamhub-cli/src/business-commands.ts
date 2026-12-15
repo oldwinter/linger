@@ -543,6 +543,197 @@ const browserConnect: CommandDefinition = {
       ? "Chrome is connected. Call the browser tool again."
       : `Browser connection card posted (${singleLineText(result.message_id)}). End your turn now; the card result wakes you when the owner connects Chrome or declines.`,
 };
+const SECURE_FORM_FIELD_TYPES = new Set([
+  "username",
+  "password",
+  "totp",
+  "email",
+  "phone",
+  "text",
+  "secret",
+]);
+const SECURE_FORM_VAULT_KINDS = new Set(["login", "totp", "contact"]);
+const browserSecureForm: CommandDefinition = {
+  command: ["browser", "secure-form"],
+  toolName: "request_secure_form",
+  operationId: false,
+  description:
+    "Post a zero-plaintext inline Secure Form card in chat so the Computer owner can fill missing credentials or one-time sensitive fields directly into a verified site without exposing values to the assistant.",
+  readOnly: true,
+  usage: [
+    "teamhub browser secure-form --domain <host> --field <id:type:label[:ref[:vault_field]]> [--prompt <text>] [--vault-kind login|totp|contact] [--title <text>] [--no-save]",
+  ],
+  options: {
+    "--domain": {
+      description:
+        "Target site hostname (e.g. erp.acme.com) verified before local DOM injection.",
+    },
+    "--origin": {
+      description: "Optional http(s) origin matching --domain.",
+    },
+    "--prompt": {
+      description: "Optional short instruction shown on the Secure Form card.",
+    },
+    "--field": {
+      description:
+        "Repeatable field spec: id:type:label[:browser_ref[:vault_field]] where type is username|password|totp|email|phone|text|secret.",
+      repeatable: true,
+    },
+    "--vault-kind": {
+      description:
+        "Optional suggested Local Vault category: login, totp, or contact.",
+    },
+    "--title": {
+      description:
+        "Optional suggested title if the user chooses to save to Local Vault.",
+    },
+    "--no-save": {
+      description:
+        "Disable the 'Save securely to Local Vault' checkbox for strictly one-time fields.",
+      boolean: true,
+    },
+  },
+  notes: [
+    "Use this when vault_list has no matching credential for the active site or a one-time sensitive value (such as an SMS/TOTP code or security answer) is required. Never ask for passwords or secrets in plain chat messages.",
+    "After posting the card, end your turn. The card settles with only a status (filled, page_changed_retry, or deny) and an optional opaque vault_ref—never raw field values.",
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      target_domain: { type: "string", minLength: 1, maxLength: 255 },
+      target_url_origin: { type: "string", maxLength: 512 },
+      prompt: { type: "string", minLength: 1, maxLength: 500 },
+      vault_kind: { enum: ["login", "totp", "contact"] },
+      suggested_vault_title: { type: "string", maxLength: 120 },
+      allow_save_to_vault: { type: "boolean" },
+      fields: {
+        type: "array",
+        minItems: 1,
+        maxItems: 12,
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", minLength: 1, maxLength: 64 },
+            label: { type: "string", minLength: 1, maxLength: 120 },
+            field_type: {
+              enum: [
+                "username",
+                "password",
+                "totp",
+                "email",
+                "phone",
+                "text",
+                "secret",
+              ],
+            },
+            required: { type: "boolean" },
+            browser_ref: { type: "string", maxLength: 128 },
+            vault_field: { type: "string", maxLength: 48 },
+            placeholder: { type: "string", maxLength: 160 },
+          },
+          required: ["id", "label", "field_type"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["target_domain", "fields"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      status: { enum: ["secure_form_requested"] },
+      room_id: { type: "string" },
+      message_id: { type: "string" },
+      interaction_id: { type: "string" },
+    },
+    required: ["status", "room_id", "message_id", "interaction_id"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 0);
+    const domain = requiredOption(args, "--domain").trim();
+    if (!domain) {
+      throw invalidFlag("--domain", "invalid_format", "--domain is required.");
+    }
+    const rawFields = values(args, "--field");
+    if (rawFields.length === 0 || rawFields.length > 12) {
+      throw invalidFlag(
+        "--field",
+        "invalid_format",
+        "Provide between 1 and 12 --field specs (id:type:label[:browser_ref[:vault_field]]).",
+      );
+    }
+    const fields = rawFields.map((spec) => {
+      const parts = spec.split(":");
+      if (parts.length < 3 || parts.length > 5) {
+        throw invalidFlag(
+          "--field",
+          "invalid_format",
+          `Invalid --field spec "${spec}". Expected id:type:label[:browser_ref[:vault_field]].`,
+        );
+      }
+      const id = parts[0]!.trim();
+      const field_type = parts[1]!.trim().toLowerCase();
+      const label = parts[2]!.trim();
+      const browser_ref = parts[3]?.trim() || undefined;
+      const vault_field = parts[4]?.trim().toLowerCase() || undefined;
+      if (!id || !label || !SECURE_FORM_FIELD_TYPES.has(field_type)) {
+        throw invalidFlag(
+          "--field",
+          "invalid_format",
+          `Invalid --field spec "${spec}": unsupported type or empty id/label.`,
+        );
+      }
+      return {
+        id,
+        label,
+        field_type,
+        required: true,
+        ...(browser_ref ? { browser_ref } : {}),
+        ...(vault_field ? { vault_field } : {}),
+      };
+    });
+    const prompt = option(args, "--prompt")?.trim();
+    const origin = option(args, "--origin")?.trim();
+    const vaultKind = option(args, "--vault-kind")?.trim().toLowerCase();
+    if (vaultKind && !SECURE_FORM_VAULT_KINDS.has(vaultKind)) {
+      throw invalidFlag(
+        "--vault-kind",
+        "invalid_format",
+        "--vault-kind must be login, totp, or contact.",
+      );
+    }
+    const title = option(args, "--title")?.trim();
+    const allowSave = option(args, "--no-save") === undefined;
+    return {
+      input: {
+        target_domain: domain,
+        ...(origin ? { target_url_origin: origin } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(vaultKind ? { vault_kind: vaultKind } : {}),
+        ...(title ? { suggested_vault_title: title } : {}),
+        allow_save_to_vault: allowSave,
+        fields,
+      },
+    };
+  },
+  execute: async (input, context) => {
+    const result = await teamHubData(
+      context.client.api.POST("/api/agent/v1/computer/secure-form", {
+        body: input as never,
+      }),
+    );
+    if (result.status !== "secure_form_requested") {
+      throw new CliError(
+        "invalid_response",
+        "TeamHub did not confirm the secure form request.",
+      );
+    }
+    return result;
+  },
+  render: (result) =>
+    `Secure form card posted (${singleLineText(result.message_id)}). End your turn now; the owner's values are injected locally and you will receive only the fill status.`,
+};
 const autoRemindersItem = {
   type: "object",
   properties: {
@@ -1909,6 +2100,7 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   appsList,
   appsConnect,
   browserConnect,
+  browserSecureForm,
   ...computerPermissionCommandDefinitions,
   ...herdrCommandDefinitions,
   ...herdrCoreCommandDefinitions,

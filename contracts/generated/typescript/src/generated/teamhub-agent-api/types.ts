@@ -1467,6 +1467,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/computer/secure-form": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Request an inline zero-plaintext Secure Form card in chat so the owner can fill sensitive fields directly into a verified site.
+     * @description Posts a secure_form decision card @mentioning the owner of the Agent's Local Computer. The card carries only field schemas and the target domain; submitted field values are injected directly from LingerX Desktop to the local browser DOM and never touch TeamHub, chat history, or the Agent. Settlement returns only a status (filled, page_changed_retry, or deny) and an optional opaque vault_ref if the user chose to save locally.
+     */
+    post: operations["requestAgentSecureForm"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/computer/permissions/status": {
     parameters: {
       query?: never;
@@ -6590,6 +6610,27 @@ export interface components {
       /** @description Number of replayed items whose match status could not be accurately determined; excluded from matched_count and unmatched_count. */
       indeterminate_count: number;
       items: components["schemas"]["AgentWebhookCheckItem"][];
+    };
+    /** @enum {string} */
+    SecureFormVaultKind: "login" | "totp" | "contact";
+    /** @enum {string} */
+    SecureFormFieldType:
+      | "username"
+      | "password"
+      | "totp"
+      | "email"
+      | "phone"
+      | "text"
+      | "secret";
+    /** @description Metadata schema for one field rendered in an inline Secure Form card. Carries no field value. */
+    SecureFormFieldSchema: {
+      id: string;
+      label: string;
+      field_type: components["schemas"]["SecureFormFieldType"];
+      required?: boolean;
+      browser_ref?: string;
+      vault_field?: string;
+      placeholder?: string;
     };
     /**
      * @description The app macOS grants the permission to. linger is the Linger desktop app, which owns shell commands such as screencapture; computer_use is CuaDriver, which owns the computer-use tools.
@@ -12503,6 +12544,50 @@ export interface operations {
           };
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  requestAgentSecureForm: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          prompt?: string;
+          target_domain: string;
+          target_url_origin?: string;
+          vault_kind?: components["schemas"]["SecureFormVaultKind"];
+          suggested_vault_title?: string;
+          allow_save_to_vault?: boolean;
+          fields: components["schemas"]["SecureFormFieldSchema"][];
+        };
+      };
+    };
+    responses: {
+      /** @description The posted inline secure form card reference. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            /** @enum {string} */
+            status: "secure_form_requested";
+            room_id: string;
+            message_id: string;
+            interaction_id: string;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       409: components["responses"]["Conflict"];

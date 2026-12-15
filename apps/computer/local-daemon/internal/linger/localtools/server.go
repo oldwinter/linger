@@ -34,6 +34,8 @@ type toolServer struct {
 	timeout   time.Duration
 	pauseGate *pauseGate
 	guard     *toolOutputGuard
+	scrub     func([]byte) []byte
+	scrubErr  func(string) string
 }
 
 func openToolServer(ctx context.Context, identity mcpproxy.OperationIdentity, tools []tool, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), timeout time.Duration) (*toolServer, error) {
@@ -208,14 +210,26 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 		startedTool = true
 		var rawResult json.RawMessage
 		rawResult, err = s.call(ctx, params.Name, params.Arguments)
+		if err == nil && s.scrub != nil {
+			rawResult = s.scrub(rawResult)
+		}
 		if err == nil && s.guard != nil {
 			rawResult = s.guard.MaskResult(params.Name, rawResult)
+		}
+		if err == nil && s.scrub != nil {
+			rawResult = s.scrub(rawResult)
 		}
 		result = rawResult
 	default:
 		err = errors.New("MCP method is unavailable")
 	}
 	if err != nil {
+		if s.scrubErr != nil {
+			scrubbedMsg := s.scrubErr(err.Error())
+			if scrubbedMsg != err.Error() {
+				err = errors.New(scrubbedMsg)
+			}
+		}
 		result = toolError(err, startedTool)
 	}
 	encoded, encodeErr := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})

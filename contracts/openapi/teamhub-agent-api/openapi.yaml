@@ -1720,6 +1720,8 @@ paths:
     $ref: "../paths/agent-webhooks.yaml#/check"
   /api/agent/v1/computer/browser-connection:
     $ref: "../paths/agent-browser-connection.yaml#/request"
+  /api/agent/v1/computer/secure-form:
+    $ref: "../paths/agent-secure-form.yaml#/request"
   /api/agent/v1/computer/permissions/status:
     $ref: "../paths/agent-computer-permissions.yaml#/status"
   /api/agent/v1/computer/permissions/request:

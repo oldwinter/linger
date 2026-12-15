@@ -116,6 +116,10 @@ const ComputerPermissionDecision = lazy(async () => {
   const module = await import("./decision-computer-permission-view");
   return { default: module.ComputerPermissionDecision };
 });
+const SecureFormDecision = lazy(async () => {
+  const module = await import("./decision-secure-form-view");
+  return { default: module.SecureFormDecision };
+});
 
 type DecisionState =
   | "pending"
@@ -193,6 +197,12 @@ export function DecisionCard(props: DecisionCardProps) {
       return (
         <Suspense fallback={null}>
           <ComputerPermissionDecision {...props} />
+        </Suspense>
+      );
+    case "secure_form":
+      return (
+        <Suspense fallback={null}>
+          <SecureFormDecision {...props} />
         </Suspense>
       );
     default:
