@@ -373,6 +373,13 @@ func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, tracker *Quot
 	return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
 }
 
+func shouldSkipUnchangedMonitorPublish(
+	envChanged, catalogReconciled, antigravityCredChanged, observedConflict bool,
+	published, shaped []RuntimeDiagnostic,
+) bool {
+	return !envChanged && !catalogReconciled && !antigravityCredChanged && !observedConflict && sameRuntimeDiagnostics(published, shaped)
+}
+
 func notifyAntigravityAccountSwitch(
 	previous, next []RuntimeDiagnostic,
 	alreadyNotified bool,

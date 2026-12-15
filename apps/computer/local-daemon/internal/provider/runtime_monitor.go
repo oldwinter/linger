@@ -519,7 +519,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			options.OnCredentialsChanged,
 		)
 		shaped := shape(next)
-		if !envChanged && !catalogReconciled && !antigravityCredChanged && !observedConflict && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
+		if shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
