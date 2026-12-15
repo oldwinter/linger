@@ -2,7 +2,7 @@
 # Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
 # must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
 schema_version: 1
-planned_max_count: 14
+planned_max_count: 0
 exemption_reasons:
   - human_decider_only
   - human_auth_or_credentials
@@ -2559,59 +2559,86 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech
     operation_id: getLocalComputerSpeech
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing asr status
+    mapped_cli:
+      - briefing
+      - asr
+      - status
+    server_action: briefing_asr_status
+    notes: Thin Agent API GET /api/agent/v1/briefing/asr/status (owner-scoped local ASR status snapshot).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech
     operation_id: refreshLocalComputerSpeech
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing asr refresh
+    mapped_cli:
+      - briefing
+      - asr
+      - refresh
+    server_action: briefing_asr_refresh
+    notes: Thin Agent API POST /api/agent/v1/briefing/asr/refresh (online snapshot refresh without model changes).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions
     operation_id: actOnLocalComputerSpeech
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: C
-    planned_cli: briefing asr action
+    mapped_cli:
+      - briefing
+      - asr
+      - action
+    server_action: briefing_asr_action
+    notes: Thin Agent API POST /api/agent/v1/briefing/asr/action behind Tier C cli_action_confirmation card (exit code 6).
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts
     operation_id: getLocalComputerTts
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing tts status
+    mapped_cli:
+      - briefing
+      - tts
+      - status
+    server_action: briefing_tts_status
+    notes: Thin Agent API GET /api/agent/v1/briefing/tts/status (owner-scoped local TTS status snapshot).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts
     operation_id: refreshLocalComputerTts
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing tts refresh
+    mapped_cli:
+      - briefing
+      - tts
+      - refresh
+    server_action: briefing_tts_refresh
+    notes: Thin Agent API POST /api/agent/v1/briefing/tts/refresh (online snapshot refresh without model changes).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/actions
     operation_id: actOnLocalComputerTts
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: C
-    planned_cli: briefing tts action
+    mapped_cli:
+      - briefing
+      - tts
+      - action
+    server_action: briefing_tts_action
+    notes: Thin Agent API POST /api/agent/v1/briefing/tts/action behind Tier C cli_action_confirmation card (exit code 6).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/synthesize
     operation_id: synthesizeLocalComputerTts
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: briefing tts speak
-    notes: Must strip inline audioBase64 and write audio strictly via -o <path>.
+    mapped_cli:
+      - briefing
+      - tts
+      - speak
+    server_action: briefing_tts_speak
+    notes: Thin Agent API POST /api/agent/v1/briefing/tts/speak (strips inline audioBase64; streams binary audio strictly via -o <path>).
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults
     operation_id: listLocalComputerLocalVaults
@@ -3580,18 +3607,24 @@ operations:
     path: /v0/tenants/{tenantId}/voice-companion/barge-in
     operation_id: submitVoiceCompanionBargeIn
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: briefing barge-in
+    mapped_cli:
+      - briefing
+      - barge-in
+    server_action: briefing_barge_in
+    notes: Thin Agent API POST /api/agent/v1/briefing/barge-in (handoff to Another Me or Sponsor-owned Room).
   - method: GET
     path: /v0/tenants/{tenantId}/voice-companion/briefing-context
     operation_id: getVoiceCompanionBriefingContext
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing context
+    mapped_cli:
+      - briefing
+      - context
+    server_action: briefing_context
+    notes: Thin Agent API GET /api/agent/v1/briefing/context (live Sponsor commute briefing context).
   - method: GET
     path: /v0/tenants/{tenantId}/voice-media-policy
     operation_id: getVoiceMediaPolicy
@@ -3998,37 +4031,46 @@ operations:
     path: /v1/voice-companion/audio/transcribe
     operation_id: transcribeVoiceCompanionAudio
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: briefing transcribe
+    mapped_cli:
+      - briefing
+      - transcribe
+    server_action: briefing_transcribe
+    notes: Thin Agent API POST /api/agent/v1/briefing/transcribe (loopback ASR transcription of local WAV clip).
   - method: POST
     path: /v1/voice-companion/briefings/generate
     operation_id: generateVoiceCompanionBriefing
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: briefing generate
-    notes: Must strip inline audioBase64; export audio only via -o <path>.
+    mapped_cli:
+      - briefing
+      - generate
+    server_action: briefing_generate
+    notes: Thin Agent API POST /api/agent/v1/briefing/generate (strips inline audioBase64; optional chapter WAV export via -o <dir>).
   - method: GET
     path: /v1/voice-companion/briefings/latest
     operation_id: getLatestVoiceCompanionBriefing
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing latest
-    notes: Must default includeAudio=false and strip inline audioBase64.
+    mapped_cli:
+      - briefing
+      - latest
+    server_action: briefing_latest
+    notes: Thin Agent API GET /api/agent/v1/briefing/latest (forces includeAudio=false and strips inline audioBase64).
   - method: GET
     path: /v1/voice-companion/briefings/{briefingId}/chapters/{chapterIndex}/audio
     operation_id: getVoiceCompanionBriefingChapterAudio
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: A
-    planned_cli: briefing audio
-    notes: Binary audio download strictly requires -o <path>.
+    mapped_cli:
+      - briefing
+      - audio
+    server_action: briefing_audio
+    notes: Thin Agent API GET /api/agent/v1/briefing/audio (binary WAV download strictly requires -o <path>).
   - method: POST
     path: /v1/voice-companion/briefings/{briefingId}/playback
     operation_id: controlVoiceCompanionBriefingPlayback
@@ -4040,11 +4082,14 @@ operations:
     path: /v1/voice-companion/dj/speak
     operation_id: speakVoiceCompanionDjDrop
     domain: briefing
-    status: planned
-    wave: wave-1b
+    status: mapped
     tier: B
-    planned_cli: briefing dj speak
-    notes: Must strip inline audioBase64; export audio only via -o <path>.
+    mapped_cli:
+      - briefing
+      - dj
+      - speak
+    server_action: briefing_dj_speak
+    notes: Thin Agent API POST /api/agent/v1/briefing/dj/speak (strips inline audioBase64; streams binary WAV strictly via -o <path>).
   - method: POST
     path: /v1/voice-companion/meeting-coach/cards/{cardId}/pin
     operation_id: pinVoiceCompanionMeetingCoachCard

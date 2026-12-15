@@ -11,6 +11,7 @@ const srcRoot = fileURLToPath(new URL("./", import.meta.url));
 // and is reserved exclusively for raw byte-transfer and multipart endpoints.
 const RAW_REQUEST_ALLOWLIST = new Set([
   "agent-package-commands.ts",
+  "briefing-audio-io.ts",
   "connector-local.ts",
   "document-image-commands.ts",
   "file-backend.ts",

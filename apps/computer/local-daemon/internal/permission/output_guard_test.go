@@ -29,6 +29,10 @@ var allTwelveOutputWriteCommands = []outputGuardCommandSpec{
 	{path: []string{"web", "open"}, baseArgs: "https://example.com"},
 	{path: []string{"agent", "package", "export"}, baseArgs: "", shortOutput: true},
 	{path: []string{"wiki", "export-garden"}, baseArgs: "", shortOutput: true},
+	{path: []string{"briefing", "tts", "speak"}, baseArgs: "--text hello", shortOutput: true},
+	{path: []string{"briefing", "generate"}, baseArgs: "--style solo", shortOutput: true},
+	{path: []string{"briefing", "audio"}, baseArgs: "brief_1 0", shortOutput: true},
+	{path: []string{"briefing", "dj", "speak"}, baseArgs: "--event done --summary shipped", shortOutput: true},
 }
 
 func allTwelveOutputCommands(withDeclaredFlags bool) []TeamHubCommand {

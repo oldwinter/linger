@@ -1,0 +1,476 @@
+asrStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentBriefingAsrStatus
+    summary: Read local ASR speech runtime status and catalog on your Sponsor's Computer
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Local speech status snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingAsrStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+asrRefresh:
+  post:
+    tags: [Agent Business API]
+    operationId: refreshAgentBriefingAsr
+    summary: Ask your Sponsor's online Computer to refresh its local ASR snapshot
+    security:
+      - agentBearer: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingRefreshRequest"
+    responses:
+      "202":
+        description: Local ASR refresh accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingRefreshAcceptedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+asrAction:
+  post:
+    tags: [Agent Business API]
+    operationId: actAgentBriefingAsr
+    summary: Request a local ASR model/config action behind Sponsor confirmation (Tier C)
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingAsrActionRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+ttsStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentBriefingTtsStatus
+    summary: Read local TTS runtime status and catalog on your Sponsor's Computer
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Local TTS status snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTtsStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+ttsRefresh:
+  post:
+    tags: [Agent Business API]
+    operationId: refreshAgentBriefingTts
+    summary: Ask your Sponsor's online Computer to refresh its local TTS snapshot
+    security:
+      - agentBearer: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingRefreshRequest"
+    responses:
+      "202":
+        description: Local TTS refresh accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingRefreshAcceptedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+ttsAction:
+  post:
+    tags: [Agent Business API]
+    operationId: actAgentBriefingTts
+    summary: Request a local TTS model/config action behind Sponsor confirmation (Tier C)
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTtsActionRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+ttsSpeak:
+  post:
+    tags: [Agent Business API]
+    operationId: synthesizeAgentBriefingTts
+    summary: Synthesize speech on your Sponsor's local TTS sidecar (strips inline base64; streams binary audio when download=true)
+    security:
+      - agentBearer: []
+    parameters:
+      - name: download
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTtsSpeakRequest"
+    responses:
+      "200":
+        description: Metadata-only JSON summary (download=false) or raw WAV/PCM audio bytes (download=true).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTtsSpeakResponse"
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+context:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentBriefingContext
+    summary: Read live aggregated commute briefing context for your Sponsor
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Aggregated commute briefing context and counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingContextResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+bargeIn:
+  post:
+    tags: [Agent Business API]
+    operationId: submitAgentBriefingBargeIn
+    summary: Hand off a commute briefing barge-in utterance to Another Me or a Sponsor-owned Room
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingBargeInRequest"
+    responses:
+      "200":
+        description: Barge-in handoff committed without inline audio.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingBargeInResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+latest:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentBriefingLatest
+    summary: Read the latest generated offline commute briefing (always strips inline base64 audio)
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Latest briefing session metadata without inline base64 audio.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingLatestResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+generate:
+  post:
+    tags: [Agent Business API]
+    operationId: generateAgentBriefing
+    summary: Generate a local offline commute briefing (auto-hydrates context if omitted; strips inline base64 audio)
+    security:
+      - agentBearer: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingGenerateRequest"
+    responses:
+      "201":
+        description: Generated briefing manifest without inline base64 audio.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingSessionResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+audio:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentBriefingChapterAudio
+    summary: Download raw WAV binary audio for one commute briefing chapter
+    security:
+      - agentBearer: []
+    parameters:
+      - name: briefing_id
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9._-]{1,128}$"
+      - name: chapter_index
+        in: query
+        required: true
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 100
+    responses:
+      "200":
+        description: Binary WAV audio stream for the requested briefing chapter.
+        content:
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+transcribe:
+  post:
+    tags: [Agent Business API]
+    operationId: transcribeAgentBriefingAudio
+    summary: Transcribe a short local WAV clip via loopback ASR
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTranscribeRequest"
+    responses:
+      "200":
+        description: Local transcription result.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingTranscribeResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+djSpeak:
+  post:
+    tags: [Agent Business API]
+    operationId: speakAgentBriefingDjDrop
+    summary: Synthesize a Bot FM negative-persona DJ drop (strips inline base64; streams WAV when download=true)
+    security:
+      - agentBearer: []
+    parameters:
+      - name: download
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingDjSpeakRequest"
+    responses:
+      "200":
+        description: Metadata-only JSON summary (download=false or skipped) or raw WAV audio bytes (download=true).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-briefing.yaml#/components/schemas/AgentBriefingDjSpeakResponse"
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

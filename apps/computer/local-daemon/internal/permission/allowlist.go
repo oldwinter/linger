@@ -165,6 +165,10 @@ var defaultTeamHubOutputFlagCommands = map[string][]string{
 	"web open":             {"--output"},
 	"agent package export": {"-o", "--output"},
 	"wiki export-garden":   {"-o", "--output"},
+	"briefing tts speak":   {"-o", "--output"},
+	"briefing generate":    {"-o", "--output"},
+	"briefing audio":       {"-o", "--output"},
+	"briefing dj speak":    {"-o", "--output"},
 }
 
 // isTeamHubOutputPathFlag reports whether a normalized CLI flag names a local

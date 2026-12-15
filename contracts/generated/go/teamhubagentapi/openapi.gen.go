@@ -494,6 +494,126 @@ func (e AgentAvatarSummaryKind) Valid() bool {
 	}
 }
 
+// Defines values for AgentBriefingDjEventKind.
+const (
+	AgentBriefingDjEventKindBriefingAck  AgentBriefingDjEventKind = "briefing_ack"
+	AgentBriefingDjEventKindDone         AgentBriefingDjEventKind = "done"
+	AgentBriefingDjEventKindError        AgentBriefingDjEventKind = "error"
+	AgentBriefingDjEventKindIdle         AgentBriefingDjEventKind = "idle"
+	AgentBriefingDjEventKindLookAround   AgentBriefingDjEventKind = "look_around"
+	AgentBriefingDjEventKindMilestone    AgentBriefingDjEventKind = "milestone"
+	AgentBriefingDjEventKindNeedsYou     AgentBriefingDjEventKind = "needs_you"
+	AgentBriefingDjEventKindWaitingQuota AgentBriefingDjEventKind = "waiting_quota"
+	AgentBriefingDjEventKindWorking      AgentBriefingDjEventKind = "working"
+)
+
+// Valid indicates whether the value is a known member of the AgentBriefingDjEventKind enum.
+func (e AgentBriefingDjEventKind) Valid() bool {
+	switch e {
+	case AgentBriefingDjEventKindBriefingAck:
+		return true
+	case AgentBriefingDjEventKindDone:
+		return true
+	case AgentBriefingDjEventKindError:
+		return true
+	case AgentBriefingDjEventKindIdle:
+		return true
+	case AgentBriefingDjEventKindLookAround:
+		return true
+	case AgentBriefingDjEventKindMilestone:
+		return true
+	case AgentBriefingDjEventKindNeedsYou:
+		return true
+	case AgentBriefingDjEventKindWaitingQuota:
+		return true
+	case AgentBriefingDjEventKindWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentBriefingLocalSpeechActionKind.
+const (
+	AgentBriefingLocalSpeechActionCancel    AgentBriefingLocalSpeechActionKind = "cancel"
+	AgentBriefingLocalSpeechActionConfigure AgentBriefingLocalSpeechActionKind = "configure"
+	AgentBriefingLocalSpeechActionDownload  AgentBriefingLocalSpeechActionKind = "download"
+	AgentBriefingLocalSpeechActionLoad      AgentBriefingLocalSpeechActionKind = "load"
+	AgentBriefingLocalSpeechActionRemove    AgentBriefingLocalSpeechActionKind = "remove"
+	AgentBriefingLocalSpeechActionUnload    AgentBriefingLocalSpeechActionKind = "unload"
+)
+
+// Valid indicates whether the value is a known member of the AgentBriefingLocalSpeechActionKind enum.
+func (e AgentBriefingLocalSpeechActionKind) Valid() bool {
+	switch e {
+	case AgentBriefingLocalSpeechActionCancel:
+		return true
+	case AgentBriefingLocalSpeechActionConfigure:
+		return true
+	case AgentBriefingLocalSpeechActionDownload:
+		return true
+	case AgentBriefingLocalSpeechActionLoad:
+		return true
+	case AgentBriefingLocalSpeechActionRemove:
+		return true
+	case AgentBriefingLocalSpeechActionUnload:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentBriefingLocalTtsResponseFormat.
+const (
+	AgentBriefingLocalTtsResponseFormatPcm AgentBriefingLocalTtsResponseFormat = "pcm"
+	AgentBriefingLocalTtsResponseFormatWav AgentBriefingLocalTtsResponseFormat = "wav"
+)
+
+// Valid indicates whether the value is a known member of the AgentBriefingLocalTtsResponseFormat enum.
+func (e AgentBriefingLocalTtsResponseFormat) Valid() bool {
+	switch e {
+	case AgentBriefingLocalTtsResponseFormatPcm:
+		return true
+	case AgentBriefingLocalTtsResponseFormatWav:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentBriefingRefreshAcceptedResponseAction.
+const (
+	Refresh AgentBriefingRefreshAcceptedResponseAction = "refresh"
+)
+
+// Valid indicates whether the value is a known member of the AgentBriefingRefreshAcceptedResponseAction enum.
+func (e AgentBriefingRefreshAcceptedResponseAction) Valid() bool {
+	switch e {
+	case Refresh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentBriefingStyle.
+const (
+	AgentBriefingStyleDuo  AgentBriefingStyle = "duo"
+	AgentBriefingStyleSolo AgentBriefingStyle = "solo"
+)
+
+// Valid indicates whether the value is a known member of the AgentBriefingStyle enum.
+func (e AgentBriefingStyle) Valid() bool {
+	switch e {
+	case AgentBriefingStyleDuo:
+		return true
+	case AgentBriefingStyleSolo:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentCLIFileRole.
 const (
 	Editor  AgentCLIFileRole = "editor"
@@ -4634,6 +4754,45 @@ func (e TrackingItemUpdateStatus) Valid() bool {
 	}
 }
 
+// Defines values for VoiceCompanionBriefingFollowUpStatus.
+const (
+	VoiceCompanionBriefingFollowUpStatusBlocked         VoiceCompanionBriefingFollowUpStatus = "blocked"
+	VoiceCompanionBriefingFollowUpStatusOpen            VoiceCompanionBriefingFollowUpStatus = "open"
+	VoiceCompanionBriefingFollowUpStatusPendingDecision VoiceCompanionBriefingFollowUpStatus = "pending_decision"
+)
+
+// Valid indicates whether the value is a known member of the VoiceCompanionBriefingFollowUpStatus enum.
+func (e VoiceCompanionBriefingFollowUpStatus) Valid() bool {
+	switch e {
+	case VoiceCompanionBriefingFollowUpStatusBlocked:
+		return true
+	case VoiceCompanionBriefingFollowUpStatusOpen:
+		return true
+	case VoiceCompanionBriefingFollowUpStatusPendingDecision:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceCompanionBriefingHighlightImportance.
+const (
+	VoiceCompanionBriefingHighlightImportanceHigh   VoiceCompanionBriefingHighlightImportance = "high"
+	VoiceCompanionBriefingHighlightImportanceNormal VoiceCompanionBriefingHighlightImportance = "normal"
+)
+
+// Valid indicates whether the value is a known member of the VoiceCompanionBriefingHighlightImportance enum.
+func (e VoiceCompanionBriefingHighlightImportance) Valid() bool {
+	switch e {
+	case VoiceCompanionBriefingHighlightImportanceHigh:
+		return true
+	case VoiceCompanionBriefingHighlightImportanceNormal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebConnectResponseStatus.
 const (
 	WebConnectResponseStatusConnectionRequested WebConnectResponseStatus = "connection_requested"
@@ -5923,6 +6082,291 @@ type AgentAvatarSummaryAgentType string
 
 // AgentAvatarSummaryKind defines model for AgentAvatarSummary.Kind.
 type AgentAvatarSummaryKind string
+
+// AgentBriefingAsrActionRequest defines model for AgentBriefingAsrActionRequest.
+type AgentBriefingAsrActionRequest struct {
+	Action            AgentBriefingLocalSpeechActionKind `json:"action"`
+	IncludeGpuEngine  *bool                              `json:"include_gpu_engine,omitempty"`
+	KeepLoadedSeconds *int                               `json:"keep_loaded_seconds,omitempty"`
+	Language          *string                            `json:"language,omitempty"`
+	ModelId           *string                            `json:"model_id,omitempty"`
+	OperationId       *string                            `json:"operation_id,omitempty"`
+	Rationale         *string                            `json:"rationale,omitempty"`
+	UseGpu            *bool                              `json:"use_gpu,omitempty"`
+}
+
+// AgentBriefingAsrModelSummary defines model for AgentBriefingAsrModelSummary.
+type AgentBriefingAsrModelSummary struct {
+	Active        bool     `json:"active"`
+	DiskSizeBytes int64    `json:"disk_size_bytes"`
+	Engine        string   `json:"engine"`
+	GpuSupported  bool     `json:"gpu_supported"`
+	Id            string   `json:"id"`
+	Languages     []string `json:"languages"`
+	Name          string   `json:"name"`
+	State         string   `json:"state"`
+}
+
+// AgentBriefingAsrStatusResponse defines model for AgentBriefingAsrStatusResponse.
+type AgentBriefingAsrStatusResponse struct {
+	ActiveModel       *string                        `json:"active_model,omitempty"`
+	Available         bool                           `json:"available"`
+	ComputerId        string                         `json:"computer_id"`
+	EffectiveDevice   *string                        `json:"effective_device,omitempty"`
+	KeepLoadedSeconds *int                           `json:"keep_loaded_seconds,omitempty"`
+	Language          *string                        `json:"language,omitempty"`
+	Models            []AgentBriefingAsrModelSummary `json:"models"`
+
+	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ObservedAt        *Timestamp `json:"observed_at,omitempty"`
+	Online            bool       `json:"online"`
+	RuntimeState      *string    `json:"runtime_state,omitempty"`
+	ToolVersion       *string    `json:"tool_version,omitempty"`
+	UnavailableReason *string    `json:"unavailable_reason,omitempty"`
+	UseGpu            *bool      `json:"use_gpu,omitempty"`
+}
+
+// AgentBriefingBargeInRequest defines model for AgentBriefingBargeInRequest.
+type AgentBriefingBargeInRequest struct {
+	BriefingId    string  `json:"briefing_id"`
+	ChapterTitle  string  `json:"chapter_title"`
+	OperationId   *string `json:"operation_id,omitempty"`
+	TargetActorId *string `json:"target_actor_id,omitempty"`
+	Utterance     string  `json:"utterance"`
+}
+
+// AgentBriefingBargeInResponse defines model for AgentBriefingBargeInResponse.
+type AgentBriefingBargeInResponse struct {
+	AcknowledgementText string  `json:"acknowledgement_text"`
+	MessageId           string  `json:"message_id"`
+	RoomId              string  `json:"room_id"`
+	RunId               *string `json:"run_id,omitempty"`
+}
+
+// AgentBriefingChapterSummary defines model for AgentBriefingChapterSummary.
+type AgentBriefingChapterSummary struct {
+	ChapterId      string  `json:"chapter_id"`
+	ContentType    *string `json:"content_type,omitempty"`
+	DurationMs     int     `json:"duration_ms"`
+	EndMs          int     `json:"end_ms"`
+	HasAudio       bool    `json:"has_audio"`
+	Index          int     `json:"index"`
+	SampleRateHz   *int    `json:"sample_rate_hz,omitempty"`
+	Speaker        string  `json:"speaker"`
+	SpeakerRole    string  `json:"speaker_role"`
+	StartMs        int     `json:"start_ms"`
+	Text           string  `json:"text"`
+	Title          string  `json:"title"`
+	VoiceProfileId *string `json:"voice_profile_id,omitempty"`
+}
+
+// AgentBriefingContextResponse defines model for AgentBriefingContextResponse.
+type AgentBriefingContextResponse struct {
+	AwayRecap        []VoiceCompanionBriefingAwayRecapItem   `json:"away_recap"`
+	CalendarEvents   []VoiceCompanionBriefingCalendarEvent   `json:"calendar_events"`
+	Counts           VoiceCompanionBriefingContextCounts     `json:"counts"`
+	DateLabel        string                                  `json:"date_label"`
+	Highlights       []VoiceCompanionBriefingHighlight       `json:"highlights"`
+	ListenerName     *string                                 `json:"listener_name,omitempty"`
+	MeetingFollowUps []VoiceCompanionBriefingMeetingFollowUp `json:"meeting_follow_ups"`
+	PocketNotes      []VoiceCompanionBriefingPocketNote      `json:"pocket_notes"`
+}
+
+// AgentBriefingDjEventKind defines model for AgentBriefingDjEventKind.
+type AgentBriefingDjEventKind string
+
+// AgentBriefingDjSpeakRequest defines model for AgentBriefingDjSpeakRequest.
+type AgentBriefingDjSpeakRequest struct {
+	ActorName   *string                  `json:"actor_name,omitempty"`
+	EventKind   AgentBriefingDjEventKind `json:"event_kind"`
+	Locale      *string                  `json:"locale,omitempty"`
+	OperationId *string                  `json:"operation_id,omitempty"`
+	RoomName    *string                  `json:"room_name,omitempty"`
+	Summary     string                   `json:"summary"`
+}
+
+// AgentBriefingDjSpeakResponse Metadata-only DJ drop result; inline audio_base64 is always stripped from JSON responses. Pass download=true (CLI -o <path>) to stream binary WAV audio directly to a workspace file.
+type AgentBriefingDjSpeakResponse struct {
+	AudioBytes    int     `json:"audio_bytes"`
+	AudioStripped bool    `json:"audio_stripped"`
+	ContentType   *string `json:"content_type,omitempty"`
+	DurationMs    *int    `json:"duration_ms,omitempty"`
+	SkippedReason *string `json:"skipped_reason,omitempty"`
+	Text          string  `json:"text"`
+}
+
+// AgentBriefingGenerateInput defines model for AgentBriefingGenerateInput.
+type AgentBriefingGenerateInput struct {
+	AwayRecap        *[]VoiceCompanionBriefingAwayRecapItem   `json:"away_recap,omitempty"`
+	CalendarEvents   *[]VoiceCompanionBriefingCalendarEvent   `json:"calendar_events,omitempty"`
+	DateLabel        *string                                  `json:"date_label,omitempty"`
+	Highlights       *[]VoiceCompanionBriefingHighlight       `json:"highlights,omitempty"`
+	ListenerName     *string                                  `json:"listener_name,omitempty"`
+	Locale           *string                                  `json:"locale,omitempty"`
+	MeetingFollowUps *[]VoiceCompanionBriefingMeetingFollowUp `json:"meeting_follow_ups,omitempty"`
+	PocketNotes      *[]VoiceCompanionBriefingPocketNote      `json:"pocket_notes,omitempty"`
+}
+
+// AgentBriefingGenerateRequest defines model for AgentBriefingGenerateRequest.
+type AgentBriefingGenerateRequest struct {
+	Input             *AgentBriefingGenerateInput `json:"input,omitempty"`
+	Locale            *string                     `json:"locale,omitempty"`
+	OperationId       *string                     `json:"operation_id,omitempty"`
+	Style             *AgentBriefingStyle         `json:"style,omitempty"`
+	SynthesizeAudio   *bool                       `json:"synthesize_audio,omitempty"`
+	TargetDurationSec *int                        `json:"target_duration_sec,omitempty"`
+}
+
+// AgentBriefingLatestResponse defines model for AgentBriefingLatestResponse.
+type AgentBriefingLatestResponse struct {
+	AudioStripped bool                          `json:"audio_stripped"`
+	Available     bool                          `json:"available"`
+	Briefing      *AgentBriefingSessionResponse `json:"briefing,omitempty"`
+}
+
+// AgentBriefingLocalSpeechActionKind defines model for AgentBriefingLocalSpeechActionKind.
+type AgentBriefingLocalSpeechActionKind string
+
+// AgentBriefingLocalTtsResponseFormat defines model for AgentBriefingLocalTtsResponseFormat.
+type AgentBriefingLocalTtsResponseFormat string
+
+// AgentBriefingManifestSummary defines model for AgentBriefingManifestSummary.
+type AgentBriefingManifestSummary struct {
+	AudioFormat       string                        `json:"audio_format"`
+	Chapters          []AgentBriefingChapterSummary `json:"chapters"`
+	CreatedAt         string                        `json:"created_at"`
+	GeneratedBy       string                        `json:"generated_by"`
+	Id                string                        `json:"id"`
+	Style             AgentBriefingStyle            `json:"style"`
+	TargetDurationSec int                           `json:"target_duration_sec"`
+	Title             string                        `json:"title"`
+	TotalDurationMs   int                           `json:"total_duration_ms"`
+}
+
+// AgentBriefingPlaybackSummary defines model for AgentBriefingPlaybackSummary.
+type AgentBriefingPlaybackSummary struct {
+	ChapterIndex int     `json:"chapter_index"`
+	Kind         string  `json:"kind"`
+	PlaybackRate float32 `json:"playback_rate"`
+	PositionMs   int     `json:"position_ms"`
+}
+
+// AgentBriefingRefreshAcceptedResponse defines model for AgentBriefingRefreshAcceptedResponse.
+type AgentBriefingRefreshAcceptedResponse struct {
+	Action     AgentBriefingRefreshAcceptedResponseAction `json:"action"`
+	ComputerId string                                     `json:"computer_id"`
+}
+
+// AgentBriefingRefreshAcceptedResponseAction defines model for AgentBriefingRefreshAcceptedResponse.Action.
+type AgentBriefingRefreshAcceptedResponseAction string
+
+// AgentBriefingRefreshRequest defines model for AgentBriefingRefreshRequest.
+type AgentBriefingRefreshRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentBriefingSessionResponse defines model for AgentBriefingSessionResponse.
+type AgentBriefingSessionResponse struct {
+	AudioStripped bool                         `json:"audio_stripped"`
+	Manifest      AgentBriefingManifestSummary `json:"manifest"`
+	Playback      AgentBriefingPlaybackSummary `json:"playback"`
+}
+
+// AgentBriefingStyle defines model for AgentBriefingStyle.
+type AgentBriefingStyle string
+
+// AgentBriefingTranscribeRequest defines model for AgentBriefingTranscribeRequest.
+type AgentBriefingTranscribeRequest struct {
+	AudioWavBase64 string  `json:"audio_wav_base64"`
+	Language       *string `json:"language,omitempty"`
+	MimeType       *string `json:"mime_type,omitempty"`
+	OperationId    *string `json:"operation_id,omitempty"`
+}
+
+// AgentBriefingTranscribeResponse defines model for AgentBriefingTranscribeResponse.
+type AgentBriefingTranscribeResponse struct {
+	DurationMs *int    `json:"duration_ms,omitempty"`
+	Language   *string `json:"language,omitempty"`
+	Transcript string  `json:"transcript"`
+}
+
+// AgentBriefingTtsActionRequest defines model for AgentBriefingTtsActionRequest.
+type AgentBriefingTtsActionRequest struct {
+	Action            AgentBriefingLocalSpeechActionKind   `json:"action"`
+	IncludeGpuEngine  *bool                                `json:"include_gpu_engine,omitempty"`
+	KeepLoadedSeconds *int                                 `json:"keep_loaded_seconds,omitempty"`
+	Language          *string                              `json:"language,omitempty"`
+	ModelId           *string                              `json:"model_id,omitempty"`
+	OperationId       *string                              `json:"operation_id,omitempty"`
+	Rationale         *string                              `json:"rationale,omitempty"`
+	ResponseFormat    *AgentBriefingLocalTtsResponseFormat `json:"response_format,omitempty"`
+	Speed             *float32                             `json:"speed,omitempty"`
+	UseGpu            *bool                                `json:"use_gpu,omitempty"`
+	Voice             *string                              `json:"voice,omitempty"`
+}
+
+// AgentBriefingTtsModelSummary defines model for AgentBriefingTtsModelSummary.
+type AgentBriefingTtsModelSummary struct {
+	Active        bool     `json:"active"`
+	DefaultVoice  *string  `json:"default_voice,omitempty"`
+	DiskSizeBytes int64    `json:"disk_size_bytes"`
+	Engine        string   `json:"engine"`
+	GpuSupported  bool     `json:"gpu_supported"`
+	Id            string   `json:"id"`
+	Languages     []string `json:"languages"`
+	Name          string   `json:"name"`
+	State         string   `json:"state"`
+	VoiceCount    *int     `json:"voice_count,omitempty"`
+}
+
+// AgentBriefingTtsSpeakRequest defines model for AgentBriefingTtsSpeakRequest.
+type AgentBriefingTtsSpeakRequest struct {
+	Input             string                               `json:"input"`
+	Instructions      *string                              `json:"instructions,omitempty"`
+	KeepLoadedSeconds *int                                 `json:"keep_loaded_seconds,omitempty"`
+	ModelId           *string                              `json:"model_id,omitempty"`
+	OperationId       *string                              `json:"operation_id,omitempty"`
+	ResponseFormat    *AgentBriefingLocalTtsResponseFormat `json:"response_format,omitempty"`
+	Speed             *float32                             `json:"speed,omitempty"`
+	UseGpu            *bool                                `json:"use_gpu,omitempty"`
+	Voice             *string                              `json:"voice,omitempty"`
+}
+
+// AgentBriefingTtsSpeakResponse Metadata-only synthesis summary; inline audio_wav_base64 is always stripped from JSON responses. Pass download=true (CLI -o <path>) to stream binary audio bytes directly to a workspace file.
+type AgentBriefingTtsSpeakResponse struct {
+	AudioBytes      int     `json:"audio_bytes"`
+	AudioStripped   bool    `json:"audio_stripped"`
+	ContentType     string  `json:"content_type"`
+	DurationSeconds float32 `json:"duration_seconds"`
+	EffectiveDevice *string `json:"effective_device,omitempty"`
+	FallbackReason  *string `json:"fallback_reason,omitempty"`
+	Model           string  `json:"model"`
+	RequestedDevice string  `json:"requested_device"`
+	SampleRate      int     `json:"sample_rate"`
+	Voice           string  `json:"voice"`
+}
+
+// AgentBriefingTtsStatusResponse defines model for AgentBriefingTtsStatusResponse.
+type AgentBriefingTtsStatusResponse struct {
+	ActiveModel       *string                        `json:"active_model,omitempty"`
+	Available         bool                           `json:"available"`
+	ComputerId        string                         `json:"computer_id"`
+	DefaultVoice      *string                        `json:"default_voice,omitempty"`
+	EffectiveDevice   *string                        `json:"effective_device,omitempty"`
+	KeepLoadedSeconds *int                           `json:"keep_loaded_seconds,omitempty"`
+	Language          *string                        `json:"language,omitempty"`
+	Models            []AgentBriefingTtsModelSummary `json:"models"`
+
+	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ObservedAt        *Timestamp                           `json:"observed_at,omitempty"`
+	Online            bool                                 `json:"online"`
+	ResponseFormat    *AgentBriefingLocalTtsResponseFormat `json:"response_format,omitempty"`
+	RuntimeState      *string                              `json:"runtime_state,omitempty"`
+	Speed             *float32                             `json:"speed,omitempty"`
+	ToolVersion       *string                              `json:"tool_version,omitempty"`
+	UnavailableReason *string                              `json:"unavailable_reason,omitempty"`
+	UseGpu            *bool                                `json:"use_gpu,omitempty"`
+}
 
 // AgentCLIFile A Document the Agent reads. An Agent reads, writes and manages every Document its Human does; shared_with_me marks a Document someone shared with this Agent so it knows to look at it.
 type AgentCLIFile struct {
@@ -11897,6 +12341,63 @@ type TrackingItemVersion struct {
 	Id               string `json:"id"`
 }
 
+// VoiceCompanionBriefingAwayRecapItem defines model for VoiceCompanionBriefingAwayRecapItem.
+type VoiceCompanionBriefingAwayRecapItem struct {
+	HighlightedBy *string `json:"highlighted_by,omitempty"`
+	RoomName      string  `json:"room_name"`
+	Summary       string  `json:"summary"`
+	UnreadCount   *int    `json:"unread_count,omitempty"`
+}
+
+// VoiceCompanionBriefingCalendarEvent defines model for VoiceCompanionBriefingCalendarEvent.
+type VoiceCompanionBriefingCalendarEvent struct {
+	Attendees *[]string `json:"attendees,omitempty"`
+	EndTime   *string   `json:"end_time,omitempty"`
+	Location  *string   `json:"location,omitempty"`
+	Notes     *string   `json:"notes,omitempty"`
+	StartTime string    `json:"start_time"`
+	Title     string    `json:"title"`
+}
+
+// VoiceCompanionBriefingContextCounts defines model for VoiceCompanionBriefingContextCounts.
+type VoiceCompanionBriefingContextCounts struct {
+	AwayRecap        int `json:"away_recap"`
+	CalendarEvents   int `json:"calendar_events"`
+	Highlights       int `json:"highlights"`
+	MeetingFollowUps int `json:"meeting_follow_ups"`
+	PocketNotes      int `json:"pocket_notes"`
+}
+
+// VoiceCompanionBriefingFollowUpStatus defines model for VoiceCompanionBriefingFollowUpStatus.
+type VoiceCompanionBriefingFollowUpStatus string
+
+// VoiceCompanionBriefingHighlight defines model for VoiceCompanionBriefingHighlight.
+type VoiceCompanionBriefingHighlight struct {
+	Importance *VoiceCompanionBriefingHighlightImportance `json:"importance,omitempty"`
+	Source     string                                     `json:"source"`
+	Summary    string                                     `json:"summary"`
+}
+
+// VoiceCompanionBriefingHighlightImportance defines model for VoiceCompanionBriefingHighlightImportance.
+type VoiceCompanionBriefingHighlightImportance string
+
+// VoiceCompanionBriefingMeetingFollowUp defines model for VoiceCompanionBriefingMeetingFollowUp.
+type VoiceCompanionBriefingMeetingFollowUp struct {
+	Action       string                                `json:"action"`
+	DueAt        *string                               `json:"due_at,omitempty"`
+	MeetingTitle string                                `json:"meeting_title"`
+	Owner        *string                               `json:"owner,omitempty"`
+	Status       *VoiceCompanionBriefingFollowUpStatus `json:"status,omitempty"`
+}
+
+// VoiceCompanionBriefingPocketNote defines model for VoiceCompanionBriefingPocketNote.
+type VoiceCompanionBriefingPocketNote struct {
+	Content   string  `json:"content"`
+	CreatedAt *string `json:"created_at,omitempty"`
+	Id        *string `json:"id,omitempty"`
+	Title     *string `json:"title,omitempty"`
+}
+
 // WebBackendsQuery defines model for WebBackendsQuery.
 type WebBackendsQuery struct {
 	// Backend A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
@@ -12605,6 +13106,22 @@ type BindConnectorToolsJSONBody struct {
 	ToolVersion  string   `json:"tool_version"`
 }
 
+// GetAgentBriefingChapterAudioParams defines parameters for GetAgentBriefingChapterAudio.
+type GetAgentBriefingChapterAudioParams struct {
+	BriefingId   string `form:"briefing_id" json:"briefing_id"`
+	ChapterIndex int    `form:"chapter_index" json:"chapter_index"`
+}
+
+// SpeakAgentBriefingDjDropParams defines parameters for SpeakAgentBriefingDjDrop.
+type SpeakAgentBriefingDjDropParams struct {
+	Download *bool `form:"download,omitempty" json:"download,omitempty"`
+}
+
+// SynthesizeAgentBriefingTtsParams defines parameters for SynthesizeAgentBriefingTts.
+type SynthesizeAgentBriefingTtsParams struct {
+	Download *bool `form:"download,omitempty" json:"download,omitempty"`
+}
+
 // RequestAgentBrowserConnectionJSONBody defines parameters for RequestAgentBrowserConnection.
 type RequestAgentBrowserConnectionJSONBody = map[string]interface{}
 
@@ -12850,6 +13367,33 @@ type SearchAgentConnectedAppToolsJSONRequestBody = AgentSearchAppToolsRequest
 
 // ListAvailableAgentsJSONRequestBody defines body for ListAvailableAgents for application/json ContentType.
 type ListAvailableAgentsJSONRequestBody = AgentListAvailableAgentsRequest
+
+// ActAgentBriefingAsrJSONRequestBody defines body for ActAgentBriefingAsr for application/json ContentType.
+type ActAgentBriefingAsrJSONRequestBody = AgentBriefingAsrActionRequest
+
+// RefreshAgentBriefingAsrJSONRequestBody defines body for RefreshAgentBriefingAsr for application/json ContentType.
+type RefreshAgentBriefingAsrJSONRequestBody = AgentBriefingRefreshRequest
+
+// SubmitAgentBriefingBargeInJSONRequestBody defines body for SubmitAgentBriefingBargeIn for application/json ContentType.
+type SubmitAgentBriefingBargeInJSONRequestBody = AgentBriefingBargeInRequest
+
+// SpeakAgentBriefingDjDropJSONRequestBody defines body for SpeakAgentBriefingDjDrop for application/json ContentType.
+type SpeakAgentBriefingDjDropJSONRequestBody = AgentBriefingDjSpeakRequest
+
+// GenerateAgentBriefingJSONRequestBody defines body for GenerateAgentBriefing for application/json ContentType.
+type GenerateAgentBriefingJSONRequestBody = AgentBriefingGenerateRequest
+
+// TranscribeAgentBriefingAudioJSONRequestBody defines body for TranscribeAgentBriefingAudio for application/json ContentType.
+type TranscribeAgentBriefingAudioJSONRequestBody = AgentBriefingTranscribeRequest
+
+// ActAgentBriefingTtsJSONRequestBody defines body for ActAgentBriefingTts for application/json ContentType.
+type ActAgentBriefingTtsJSONRequestBody = AgentBriefingTtsActionRequest
+
+// RefreshAgentBriefingTtsJSONRequestBody defines body for RefreshAgentBriefingTts for application/json ContentType.
+type RefreshAgentBriefingTtsJSONRequestBody = AgentBriefingRefreshRequest
+
+// SynthesizeAgentBriefingTtsJSONRequestBody defines body for SynthesizeAgentBriefingTts for application/json ContentType.
+type SynthesizeAgentBriefingTtsJSONRequestBody = AgentBriefingTtsSpeakRequest
 
 // RequestAgentBrowserConnectionJSONRequestBody defines body for RequestAgentBrowserConnection for application/json ContentType.
 type RequestAgentBrowserConnectionJSONRequestBody = RequestAgentBrowserConnectionJSONBody

@@ -130,6 +130,10 @@ export const explicitCommandJudgeFlags: Readonly<
   "web open": ["--output"],
   "agent package export": ["-o", "--output"],
   "wiki export-garden": ["-o", "--output"],
+  "briefing tts speak": ["-o", "--output"],
+  "briefing generate": ["-o", "--output"],
+  "briefing audio": ["-o", "--output"],
+  "briefing dj speak": ["-o", "--output"],
 };
 
 export function resolveCommandApproval(

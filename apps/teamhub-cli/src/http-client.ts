@@ -307,6 +307,21 @@ export function createTeamHubClient(
       }
       if (operationId && response.status !== 204) {
         try {
+          const mediaType = (response.headers.get("content-type") ?? "")
+            .split(";")[0]!
+            .trim()
+            .toLowerCase();
+          if (
+            mediaType.startsWith("audio/") ||
+            mediaType === "application/octet-stream"
+          ) {
+            const bytes = await readBounded(response, 32 * 1024 * 1024);
+            return new Response(bytes, {
+              status: response.status,
+              statusText: response.statusText,
+              headers: response.headers,
+            });
+          }
           return await jsonResponse(response);
         } catch {
           throw unknownWriteOutcome(operationId);

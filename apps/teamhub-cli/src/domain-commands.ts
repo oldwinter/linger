@@ -50,6 +50,7 @@ import { messagePinCommandDefinitions } from "./message-pin-commands.js";
 import { studioCommandDefinitions } from "./studio-commands.js";
 import { alchemyCommandDefinitions } from "./alchemy-commands.js";
 import { widgetsCommandDefinitions } from "./widgets-commands.js";
+import { briefingCommandDefinitions } from "./briefing-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -94,6 +95,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...studioCommandDefinitions,
   ...alchemyCommandDefinitions,
   ...widgetsCommandDefinitions,
+  ...briefingCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

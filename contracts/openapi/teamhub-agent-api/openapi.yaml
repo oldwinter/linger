@@ -2022,6 +2022,34 @@ paths:
     $ref: "../paths/agent-studio-alchemy-widgets.yaml#/widgetsUpdate"
   /api/agent/v1/widgets/delete:
     $ref: "../paths/agent-studio-alchemy-widgets.yaml#/widgetsDelete"
+  /api/agent/v1/briefing/asr/status:
+    $ref: "../paths/agent-briefing.yaml#/asrStatus"
+  /api/agent/v1/briefing/asr/refresh:
+    $ref: "../paths/agent-briefing.yaml#/asrRefresh"
+  /api/agent/v1/briefing/asr/action:
+    $ref: "../paths/agent-briefing.yaml#/asrAction"
+  /api/agent/v1/briefing/tts/status:
+    $ref: "../paths/agent-briefing.yaml#/ttsStatus"
+  /api/agent/v1/briefing/tts/refresh:
+    $ref: "../paths/agent-briefing.yaml#/ttsRefresh"
+  /api/agent/v1/briefing/tts/action:
+    $ref: "../paths/agent-briefing.yaml#/ttsAction"
+  /api/agent/v1/briefing/tts/speak:
+    $ref: "../paths/agent-briefing.yaml#/ttsSpeak"
+  /api/agent/v1/briefing/context:
+    $ref: "../paths/agent-briefing.yaml#/context"
+  /api/agent/v1/briefing/barge-in:
+    $ref: "../paths/agent-briefing.yaml#/bargeIn"
+  /api/agent/v1/briefing/latest:
+    $ref: "../paths/agent-briefing.yaml#/latest"
+  /api/agent/v1/briefing/generate:
+    $ref: "../paths/agent-briefing.yaml#/generate"
+  /api/agent/v1/briefing/audio:
+    $ref: "../paths/agent-briefing.yaml#/audio"
+  /api/agent/v1/briefing/transcribe:
+    $ref: "../paths/agent-briefing.yaml#/transcribe"
+  /api/agent/v1/briefing/dj/speak:
+    $ref: "../paths/agent-briefing.yaml#/djSpeak"
 components:
   schemas:
     AgentMessageCommitMetadata:
