@@ -75,7 +75,7 @@ func (b *desktopBridge) handleAirgapSetLine(client *desktopBridgeClient, line de
 	}
 	if line.ID != "" {
 		snap := airgap.Snapshot()
-		_ = client.writeJSON(map[string]any{
+		_ = b.writeClientJSON(client, "airgap.ack", map[string]any{
 			"type":          "airgap.ack",
 			"id":            line.ID,
 			"enabled":       snap.Enabled,
@@ -92,7 +92,7 @@ func (b *desktopBridge) handleModuleSetLine(client *desktopBridgeClient, line de
 		ok = cb(line.Module, *line.Enabled) == nil
 	}
 	if line.ID != "" {
-		_ = client.writeJSON(map[string]any{
+		_ = b.writeClientJSON(client, "module.ack", map[string]any{
 			"type": "module.ack",
 			"id":   line.ID,
 			"ok":   ok,

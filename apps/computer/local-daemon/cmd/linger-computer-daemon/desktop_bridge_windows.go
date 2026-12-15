@@ -25,6 +25,10 @@ func desktopBridgeSupported() bool {
 	return true
 }
 
+func configureDesktopBridgeConn(net.Conn) {
+	// Named Pipe OutputBufferSize is already configured to 65536 on winio.ListenPipe.
+}
+
 func isWindowsNamedPipePath(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) <= len(desktopBridgePipePrefix) {

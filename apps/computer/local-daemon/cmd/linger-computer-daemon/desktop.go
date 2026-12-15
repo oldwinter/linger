@@ -346,10 +346,8 @@ func (b *desktopBridge) LingerPermissions(ctx context.Context, op, permission st
 
 	ctx, cancel := context.WithTimeout(ctx, b.permissionTimeout)
 	defer cancel()
-	if err := client.writeJSON(desktopPermissionRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
+	if err := b.writeClientJSON(client, "permission.request", desktopPermissionRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
 		forget()
-		_ = client.conn.Close()
-		b.dropClient(client)
 		return nil, fmt.Errorf("write Desktop permission request: %w", err)
 	}
 	select {

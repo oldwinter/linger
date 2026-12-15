@@ -8,7 +8,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readSync,
   renameSync,
   writeFileSync,
 } from "node:fs";
@@ -50,6 +49,12 @@ import {
   type ParsedDaemonStatus,
   type PrivateSocketValidation,
 } from "./computer-daemon-bridge.js";
+import {
+  GO_CRASH,
+  LOG_RECORD,
+  readDetachedLogReason,
+} from "./computer-daemon-log.js";
+export { readDetachedLogReason } from "./computer-daemon-log.js";
 export {
   ATTACH_CONNECT_TIMEOUT_MS,
   ATTACH_STATUS_TIMEOUT_MS,
@@ -2077,11 +2082,6 @@ export class ComputerDaemonModule implements Module {
 
 // Starts the daemon executable with only the given environment. Its stderr
 // (the daemon log) and any stdout that is not a status line go to logFile.
-// A record of the daemon's log: Go's log package prefix, then the level.
-const LOG_RECORD =
-  /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? (?:DEBUG|INFO|WARN|ERROR)\b/;
-// The first line of a Go runtime crash.
-const GO_CRASH = /^(?:panic|fatal error): /;
 
 export interface SpawnDaemonOptions extends RotatingLogStreamOptions {
   // Maximum time to drain stdio into the log after the daemon emits "exit"
@@ -2130,50 +2130,6 @@ function rotateDetachedLogIfNeeded(
     }
   } catch {
     // Best-effort log rotation before launch.
-  }
-}
-
-function readDetachedLogReason(
-  logFile: string,
-  startOffset: number,
-): string | undefined {
-  let fd: number | undefined;
-  try {
-    if (fsConstants.O_NOFOLLOW === undefined) {
-      const preInfo = lstatSync(logFile);
-      if (preInfo.isSymbolicLink() || !preInfo.isFile()) return undefined;
-    }
-    const flags =
-      fsConstants.O_RDONLY |
-      (fsConstants.O_NOFOLLOW ?? 0) |
-      (fsConstants.O_NONBLOCK ?? 0);
-    fd = openSync(logFile, flags);
-    const info = fstatSync(fd);
-    if (!info.isFile()) return undefined;
-    const size = info.size;
-    if (size <= startOffset) return undefined;
-    const maxRead = 64 * 1024;
-    const readFrom = Math.max(startOffset, size - maxRead);
-    const length = size - readFrom;
-    const buf = Buffer.alloc(length);
-    const bytesRead = readSync(fd, buf, 0, length, readFrom);
-    if (bytesRead <= 0) return undefined;
-    let crashed = false;
-    let reason: string | undefined;
-    for (const rawLine of buf
-      .subarray(0, bytesRead)
-      .toString("utf8")
-      .split(/\r?\n/)) {
-      const text = rawLine.trim();
-      if (!text || crashed || LOG_RECORD.test(text)) continue;
-      crashed = GO_CRASH.test(text);
-      reason = text.slice(0, 500);
-    }
-    return reason;
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
   }
 }
 
