@@ -13,6 +13,9 @@
 // - precheck-command:write-side-lexical-policy-validation (#1539):
 //   * normalizePrecheckCommand (cadence.go) validates read-only lexical policy (rejecting double quotes,
 //     pipes, command substitution, etc.) at routine create/edit time instead of only length & \r\n\x00
+// - event-listener-edit:no-redacted-event-rules-overwrite (#1454):
+//   * routine-dialog-content.tsx never round-trips redacted event_rules in PATCH when editing event_listener
+//   * TeamHub reminder/event_rules.go or service.go rejects literal "[redacted]" sentinel rules at write time
 
 import fs from "node:fs";
 import path from "node:path";
@@ -25,12 +28,15 @@ import {
 import {
   evaluateMonotonicGaps as evalMonotonicG52,
   readBalancedBraces as readBracesG52,
+  stripCStyleComments as stripTsCommentsG52,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
 import { extractSwitchCaseBodies as splitSwitchG52 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import { stripStringLiterals as maskStringsG52 } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
   escapeRegex as escapeRegexG52,
+  findGoIfOpenBrace as findGoIfG52,
   goStringLiteralPattern,
+  isAlwaysFalseExpr as isFalseG52,
   isAlwaysTrueExpr,
   loadGuardBaseline,
   propagateGoAssignedVars,
@@ -53,7 +59,9 @@ function loadGuard52Files(repoRoot, guardId, rels) {
       continue;
     }
     const raw = fs.readFileSync(abs, "utf8");
-    loaded[k] = rel.endsWith(".go") ? stripGoCommentsG52(raw) : raw;
+    if (rel.endsWith(".go")) loaded[k] = stripGoCommentsG52(raw);
+    else if (rel.endsWith(".sql")) loaded[k] = raw;
+    else loaded[k] = stripTsCommentsG52(raw);
   }
   return { missing, loaded };
 }
@@ -235,11 +243,74 @@ function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
   return rejectsDoubleQuotes && rejectsShellMeta;
 }
 
+function eventListenerEditPreservesRedactedRules(
+  routineDialogTsx,
+  eventRulesGo,
+  reminderServiceGo,
+) {
+  // 1. Web RoutineDialogContent must NOT send redacted event_rules in PATCH when editing an event_listener (#1454).
+  const liveDialog = stripDeadFalseBranches(routineDialogTsx);
+  const patchIdx = liveDialog.indexOf('PATCH("/v0/routines/{routineId}"');
+  if (patchIdx < 0) return false;
+  // Inspect the routine-edit block leading into the generic PATCH (not watch_pr).
+  const lastPatchIdx = liveDialog.lastIndexOf(
+    'PATCH("/v0/routines/{routineId}"',
+  );
+  const editSliceStart = Math.max(0, lastPatchIdx - 1400);
+  const editSlice = liveDialog.slice(editSliceStart, lastPatchIdx);
+  const unconditionalCadenceSend =
+    /\bconst\s+nextCadence\s*=\s*cadenceChanged\s*\?\s*cadenceFromDraft\s*\(\s*draft\s*\)\s*:\s*undefined\b/.test(
+      editSlice,
+    ) &&
+    !/!\s*(?:isEditingEventListener|isEventListenerMode)\b[\s\S]{0,80}\bnextCadence\b/.test(
+      editSlice,
+    );
+  const webGuardsEventListenerPatch =
+    !unconditionalCadenceSend &&
+    /(?:!\s*(?:isEditingEventListener|isEventListenerMode)\b[\s\S]{0,120}(?:cadenceFromDraft|nextCadence|cadence\s*:)|\b(?:isEditingEventListener|isEventListenerMode)\s*\?\s*undefined\s*:)/.test(
+      editSlice,
+    );
+  if (!webGuardsEventListenerPatch) return false;
+
+  // 2. TeamHub NormalizeEventRules or reminder Update must reject literal "[redacted]" sentinel values (#1454).
+  const normRulesFn = extractGoBlockG52(eventRulesGo, "NormalizeEventRules");
+  const updateFn = extractGoBlockG52(reminderServiceGo, "Update");
+  const redactedLitRe = new RegExp(goStringLiteralPattern("[redacted]"), "i");
+  const rejectsSentinelInGo = (fnBody) => {
+    if (!fnBody) return false;
+    const live = stripDeadFalseBranches(fnBody);
+    const ifRe = /\bif\b/g;
+    let im;
+    while ((im = ifRe.exec(live)) !== null) {
+      const bIdx = findGoIfG52(live, im.index + 2);
+      if (bIdx < 0) continue;
+      const cond = live.slice(im.index + 2, bIdx);
+      if (isFalseG52(cond)) continue;
+      const body = readBracesG52(live, bIdx);
+      if (!body || !/\breturn\b/.test(body)) continue;
+      if (
+        (redactedLitRe.test(cond) ||
+          /\b(?:containsRedacted|hasRedacted|isRedactedSentinel|redactedSentinel)\w*/i.test(
+            cond,
+          )) &&
+        /\b(?:ErrEventRuleInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+          body,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return rejectsSentinelInGo(normRulesFn) || rejectsSentinelInGo(updateFn);
+}
+
 /**
- * Guard 52 (Monotonic Subset, #1550 + #1551 + #1539):
- * Tracks remaining open P1 TeamHub routine security & fail-fast correctness boundaries:
- * report_routine_source_failure Stage1/authz/idempotency, fail_loud deleted-source &
- * recurring upgrade preservation, and write-side precheck_command lexical policy validation.
+ * Guard 52 (Monotonic Subset, #1550 + #1551 + #1539 + #1454):
+ * Tracks remaining open P1 TeamHub & Web Automation/Routine security and fail-fast
+ * correctness boundaries: report_routine_source_failure Stage1/authz/idempotency,
+ * fail_loud deleted-source & recurring upgrade preservation, write-side precheck_command
+ * lexical policy validation, and event_listener edit redacted-rule overwrite protection.
  */
 export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
   repoRoot = REPO_ROOT_DEFAULT,
@@ -254,6 +325,9 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
     reminderService: "apps/teamhub/internal/reminder/service.go",
     reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
     cadence: "apps/teamhub/internal/reminder/cadence.go",
+    eventRules: "apps/teamhub/internal/reminder/event_rules.go",
+    routineDialog:
+      "apps/web/src/features/rooms/task-sidebar/routine-dialog-content.tsx",
   };
   const { missing, loaded } = loadGuard52Files(repoRoot, guardId, rels);
   if (missing.length > 0) {
@@ -292,6 +366,15 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
   if (!precheckCommandValidatesLexicalPolicyAtWriteTime(loaded.cadence)) {
     observedGaps.push("precheck-command:write-side-lexical-policy-validation");
   }
+  if (
+    !eventListenerEditPreservesRedactedRules(
+      loaded.routineDialog,
+      loaded.eventRules,
+      loaded.reminderService,
+    )
+  ) {
+    observedGaps.push("event-listener-edit:no-redacted-event-rules-overwrite");
+  }
 
   observedGaps.sort();
   const effectiveBaseline = loadGuardBaseline(baseline);
@@ -302,12 +385,13 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
     allowedLegacyGaps:
       effectiveBaseline.routine_source_failure_and_precheck_legacy_gaps,
     violationMessages: {
+      "event-listener-edit:no-redacted-event-rules-overwrite": `[${guardId}] ${rels.routineDialog} must not round-trip redacted event_rules in PATCH when editing event_listener routines, and ${rels.eventRules}/${rels.reminderService} must reject literal "[redacted]" sentinel rules (#1454).`,
       "fail-loud-missing-source:deleted-source-and-recurring-upgrade": `[${guardId}] checkBoundSourceHealthTx (${rels.eventUpgrade}), applyRunNowTx (${rels.reminderService}), and ApplyRoomReminderEventUpgrade (${rels.reminderSql}) must report 0-row deleted sources, run health checks on manual RunNow, and preserve recurring cadence instead of hardcoding once_wait (#1551).`,
       "precheck-command:write-side-lexical-policy-validation": `[${guardId}] normalizePrecheckCommand (${rels.cadence}) must enforce read-only lexical policy validation (rejecting double quotes, pipes, command substitution) at write time (#1539).`,
       "report-source-failure:stage1-authz-guards-and-idempotency": `[${guardId}] report_routine_source_failure (${rels.actionPolicy}, ${rels.eventUpgrade}, ${rels.handler}) must require Stage1SensitiveWrite: true, enforce quota_reset & event_listener ownership guards, and deduplicate by invocation_id/Idempotency-Key (#1550).`,
     },
     ratchetReason: (gap) =>
-      `Routine source-failure / precheck gap "${gap}" is now fixed; tighten routine_source_failure_and_precheck_legacy_gaps in ratchet-baselines.json (#1550/#1551/#1539).`,
+      `Routine source-failure / precheck / event-listener gap "${gap}" is now fixed; tighten routine_source_failure_and_precheck_legacy_gaps in ratchet-baselines.json (#1550/#1551/#1539/#1454).`,
   });
 
   return {

@@ -81,9 +81,7 @@
     "webhookverify:signed-dedupe-key-nul-utf8-length-normalization"
   ],
   "briefing_and_live_panel_legacy_gaps": [],
-  "im_approval_peerrelay_teambot_legacy_gaps": [
-    "im-approval:supervisor-owner-check-and-no-403-wipe"
-  ],
+  "im_approval_peerrelay_teambot_legacy_gaps": [],
   "autoreview_and_outbound_guard_legacy_gaps": [],
   "openkitchen_airgap_and_teachtask_legacy_gaps": [],
   "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [],
@@ -95,6 +93,7 @@
     "protected-routines:quiet-fail-loud-and-event-upgrade-authz"
   ],
   "routine_source_failure_and_precheck_legacy_gaps": [
+    "event-listener-edit:no-redacted-event-rules-overwrite",
     "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
     "precheck-command:write-side-lexical-policy-validation",
     "report-source-failure:stage1-authz-guards-and-idempotency"

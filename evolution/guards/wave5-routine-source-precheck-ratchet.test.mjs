@@ -45,9 +45,13 @@ const GUARD52_FILES = {
   reminderService: "apps/teamhub/internal/reminder/service.go",
   reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
   cadence: "apps/teamhub/internal/reminder/cadence.go",
+  eventRules: "apps/teamhub/internal/reminder/event_rules.go",
+  routineDialog:
+    "apps/web/src/features/rooms/task-sidebar/routine-dialog-content.tsx",
 };
 
 const GUARD52_ALL_GAPS = [
+  "event-listener-edit:no-redacted-event-rules-overwrite",
   "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
   "precheck-command:write-side-lexical-policy-validation",
   "report-source-failure:stage1-authz-guards-and-idempotency",
@@ -120,6 +124,27 @@ func normalizePrecheckCommand(raw *string) (*string, error) {
   return &trimmed, nil
 }
 `,
+    [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if strings.Contains(r.WebhookID, "[redacted]") {
+      return nil, ErrEventRuleInvalid
+    }
+  }
+  return rules, nil
+}
+`,
+    [GUARD52_FILES.routineDialog]: `export function RoutineDialogContent() {
+  if (routine) {
+    const nextCadence = !isEditingEventListener && cadenceChanged
+      ? cadenceFromDraft(draft)
+      : undefined;
+    return client.api.PATCH("/v0/routines/{routineId}", {
+      body: { ...(nextCadence ? { cadence: nextCadence } : {}) },
+    });
+  }
+}
+`,
     ...overrides,
   };
 }
@@ -156,7 +181,7 @@ describe("Guard 52 synthetic remediation & adversarial spoof proofs (#1550/#1551
         routine_source_failure_and_precheck_legacy_gaps: GUARD52_ALL_GAPS,
       });
       assert.equal(legacyRes.ok, true);
-      assert.equal(legacyRes.ratchetDownCandidates.length, 3);
+      assert.equal(legacyRes.ratchetDownCandidates.length, 4);
     });
   });
 
@@ -332,6 +357,53 @@ func normalizePrecheckCommand(raw *string) (*string, error) {
         assert.equal(res.ok, false);
         assert.deepEqual(res.measured.observedGaps, [
           "precheck-command:write-side-lexical-policy-validation",
+        ]);
+      },
+    );
+  });
+
+  test("rejects #1454 spoofs: unconditional event_listener PATCH cadence and uncalled or dead-branch redacted check", () => {
+    // 1. Web sends cadenceFromDraft without guarding isEditingEventListener
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.routineDialog]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.routineDialog],
+          "!isEditingEventListener && cadenceChanged",
+          "cadenceChanged",
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "event-listener-edit:no-redacted-event-rules-overwrite",
+        ]);
+      },
+    );
+
+    // 2. Dead-false redacted sentinel check in NormalizeEventRules
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if !(1 == 1) && strings.Contains(r.WebhookID, "[redacted]") {
+      return nil, ErrEventRuleInvalid
+    }
+  }
+  return rules, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "event-listener-edit:no-redacted-event-rules-overwrite",
         ]);
       },
     );
