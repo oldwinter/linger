@@ -132,7 +132,7 @@ function formatCodeDisplay(code: string): string {
 /**
  * Shared Settings › Channels card for credentials + one-time owner pairing code
  * providers (Telegram, Discord, and Wave 1B/2 bot-token channels).
- * Keeps plaintext credentials out of TanStack Query MutationCache and localStorage.
+ * Keeps plaintext credentials out of TanStack Query MutationCache and browser storage.
  */
 export function TokenPairingChannelCard({
   provider,
