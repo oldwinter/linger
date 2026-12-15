@@ -10,6 +10,10 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubVoiceConnectionCredential } from "@/features/teamhub/teamhub-types";
 
 import {
+  acquireLocalMeetingAudioTrack,
+  getMeetingAudioSourceSnapshot,
+} from "./local-meeting-audio-source";
+import {
   openBoundMicrophone,
   retryOnVoiceMediaAbort,
   voiceMicrophoneConstraints,
@@ -32,17 +36,36 @@ export function openVoiceMicrophone(
   livekit: LiveKit,
   deviceId: string | undefined,
   signal: AbortSignal,
+  options?: { readonly includeMeetingSystemAudio?: boolean },
 ) {
-  const opening = retryOnVoiceMediaAbort(
-    () =>
-      openBoundMicrophone(deviceId, (device) =>
-        livekit.createLocalAudioTrack({
-          ...voiceMicrophoneConstraints,
-          deviceId: device,
-        }),
-      ),
-    signal,
-  );
+  const opening = retryOnVoiceMediaAbort(async () => {
+    const micTrack = await openBoundMicrophone(deviceId, (device) =>
+      livekit.createLocalAudioTrack({
+        ...voiceMicrophoneConstraints,
+        deviceId: device,
+      }),
+    );
+    if (!options?.includeMeetingSystemAudio) return micTrack;
+    const mode = getMeetingAudioSourceSnapshot().sourceMode;
+    if (mode === "mic-only") return micTrack;
+    try {
+      const mixed = await acquireLocalMeetingAudioTrack({
+        mode,
+        micTrack: micTrack.mediaStreamTrack,
+      });
+      const liveTrack = new livekit.LocalAudioTrack(mixed.track);
+      const origStop = liveTrack.stop.bind(liveTrack);
+      liveTrack.stop = () => {
+        origStop();
+        micTrack.stop();
+        void mixed.cleanup();
+      };
+      return liveTrack;
+    } catch {
+      // If user cancels the OS system-audio picker, fall back cleanly to microphone.
+      return micTrack;
+    }
+  }, signal);
   void opening.then(
     (track) => {
       if (signal.aborted) track.stop();

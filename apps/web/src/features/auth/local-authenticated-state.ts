@@ -6,10 +6,12 @@ import { clearAllRecentDocuments } from "@/features/library/recent-documents-sto
 import { clearLastModelsComputer } from "@/features/local-models/last-models-computer";
 import { resetMeetingPlaybackSession } from "@/features/memory/meeting-carry";
 import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-dismissal";
+import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
 import { clearRoomDrafts } from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
 import { clearAllTeachTaskStorage } from "@/features/teach-task/teach-task-storage";
+import { clearAllMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
 import { clearAllRecentWikiPages } from "@/features/wiki/recent-wiki-pages-storage";
 import { clearAllWikiDisplayState } from "@/features/wiki/wiki-display-storage";
 import { clearAllWikiRefreshDismissals } from "@/features/wiki/wiki-refresh-dismissal";
@@ -26,6 +28,8 @@ export function clearLocalAuthenticatedStorage() {
   clearAllRecentWikiPages();
   clearAllWikiDisplayState();
   clearAllChatNoticeDismissals();
+  clearAllVoiceCallSummaries();
+  clearAllMeetingCompanionRecaps();
   clearAllWikiRefreshDismissals();
   clearAllTeachTaskStorage();
   clearAllActionHomeLocalState();

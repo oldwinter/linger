@@ -23,6 +23,26 @@
             delete document.documentElement.dataset.themeVariant;
           }
           document.documentElement.style.colorScheme = r;
+          var aRaw = localStorage.getItem("linger.atmosphere.v1");
+          var aObj = aRaw ? JSON.parse(aRaw) : null;
+          var aOn = p !== "black" && (!aObj || aObj.enabled !== false);
+          var hr = new Date().getHours() + new Date().getMinutes() / 60;
+          var ph =
+            aObj &&
+            (aObj.phaseOverride === "dawn" ||
+              aObj.phaseOverride === "noon" ||
+              aObj.phaseOverride === "dusk" ||
+              aObj.phaseOverride === "night")
+              ? aObj.phaseOverride
+              : hr >= 5.25 && hr < 8.5
+                ? "dawn"
+                : hr >= 8.5 && hr < 16.75
+                  ? "noon"
+                  : hr >= 16.75 && hr < 20
+                    ? "dusk"
+                    : "night";
+          document.documentElement.dataset.atmosphere = aOn ? "on" : "off";
+          document.documentElement.dataset.atmospherePhase = ph;
         } catch (e) {}
       })();
     </script>

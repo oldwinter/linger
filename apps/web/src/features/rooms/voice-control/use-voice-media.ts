@@ -7,6 +7,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { abortVoiceRequest } from "@/features/teamhub/voice-request-scope";
 
+import { releaseActiveMeetingSystemAudio } from "./local-meeting-audio-source";
 import {
   listVoiceMicrophones,
   matchBoundVoiceMicrophone,
@@ -76,6 +77,7 @@ export function useVoiceMedia(
     refs.trackRef.current = undefined;
     track?.stop();
     await Promise.allSettled([
+      releaseActiveMeetingSystemAudio(),
       room && track ? room.localParticipant.unpublishTrack(track) : undefined,
       room?.disconnect(),
     ]);

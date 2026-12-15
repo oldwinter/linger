@@ -171,6 +171,7 @@ interface MessageTimelineProps {
   onForwardMessage?: (message: TeamHubMessage) => void;
   onSaveToHelper?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
+  onQuickFollowUp?: (prompt: string) => void;
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
   onToggleReaction?: (
     message: TeamHubMessage,
@@ -243,6 +244,7 @@ export function MessageTimeline({
   onForwardMessage,
   onSaveToHelper,
   onReply,
+  onQuickFollowUp,
   onReplyWithQuote,
   onToggleReaction,
   onTogglePin,
@@ -576,6 +578,7 @@ export function MessageTimeline({
         onForwardMessage={onForwardMessage}
         onSaveToHelper={onSaveToHelper}
         onReply={onReply}
+        onQuickFollowUp={onQuickFollowUp}
         onReplyWithQuote={onReplyWithQuote}
         onToggleReaction={onToggleReaction}
         onTogglePin={onTogglePin}
@@ -909,6 +912,7 @@ function LinkedSourceMessagePanel({
   onOpenThread,
   onMentionAuthor,
   onReply,
+  onQuickFollowUp,
   onReplyWithQuote,
   presentations,
   selectedContextMessageIds,
@@ -943,6 +947,7 @@ function LinkedSourceMessagePanel({
   onMentionAuthor?: (actor: TeamHubActorRef) => void;
   onForwardMessage?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
+  onQuickFollowUp?: (prompt: string) => void;
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
   presentations: Record<string, TeamHubMessagePresentation>;
   selectedContextMessageIds: ReadonlySet<string>;
@@ -1024,6 +1029,7 @@ function LinkedSourceMessagePanel({
             onOpenThread={onOpenThread}
             onMentionAuthor={onMentionAuthor}
             onReply={onReply}
+            onQuickFollowUp={onQuickFollowUp}
             onReplyWithQuote={onReplyWithQuote}
             presentation={presentations[linkedSource.message.id]}
             selectedAsContext={selectedContextMessageIds.has(

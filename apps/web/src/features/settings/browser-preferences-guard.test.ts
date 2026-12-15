@@ -15,6 +15,8 @@ const srcRoot = fileURLToPath(new URL("../../", import.meta.url));
 const excluded: Readonly<Record<string, string>> = {
   "app/desktop-shell.ts":
     "Desktop shell Chats list collapsed state, per-Tenant layout state.",
+  "app/live-atmosphere.ts":
+    "Offline subtle Live Atmosphere preference (`linger.atmosphere.v1`), owned by Settings -> General, Account menu, and World Radio.",
   "app/theme.ts":
     "Interface appearance preference (`linger.theme`), owned by Settings -> Profile and the account menu.",
   "components/ui/use-sidebar-width.ts":
@@ -53,6 +55,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Per-Tenant collapsed Computer Space group state in the sidebar (`linger:sidebar-collapsed-computers:*`), layout state toggled inline on Computer group headers.",
   "features/rooms/interface-mode/discovery.ts":
     "Device and account interface choice owned by Settings. Clearing it could turn a new user into an upgrade or replay an invitation.",
+  "features/rooms/interface-mode/rhythm-preference.ts":
+    "Account-scoped Simple Mode reply rhythm preference (`linger.interface.rhythm.v1:*`), owned by Simple Mode controls and Settings -> General.",
   "features/rooms/interface-mode/use-interface-preferences.ts":
     "The same account-scoped mode and one-time invitation record, synchronized across tabs.",
   "features/rooms/interface-mode/meeting-routine.tsx":
@@ -69,6 +73,8 @@ const excluded: Readonly<Record<string, string>> = {
     "A one-time intro-seen marker; clearing it would replay onboarding.",
   "features/rooms/chat/voice-mode/voice-mode-mini-window.tsx":
     "The mini window's last screen position, a layout convenience.",
+  "features/rooms/chat/voice-mode/voice-call-summary-store.ts":
+    "Recent post-call voice recap cards (`linger.voice-call-recaps.v1`), dismissible inline and cleared on logout.",
   "features/rooms/members/agent-avatar.ts":
     "Avatar choices cached for display, not a setting this section offers.",
   "features/rooms/pocket-notes/pocket-note-draft.ts":
@@ -85,6 +91,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Per-Account and Tenant Local Teach-a-Task Skill drafts and safe dry-run pass counts (`lingerx.teach-task.drafts.v1:*`), cleared automatically on logout.",
   "features/voice-companion/meeting-coach-toggle.ts":
     "Briefing workspace Live Meeting Coach sidebar toggle (`linger.briefing.meeting_coach`), toggled inline in the Briefing header.",
+  "features/voice-companion/meeting-companion-recap-store.ts":
+    "Structured local meeting minutes and action cards (`linger.meeting-companion-recaps.v1`), dismissible inline and cleared on logout.",
   "features/wiki/wiki-display-state.ts":
     "Per-page wiki display choices, layout state owned by the wiki view.",
   "features/world-radio/world-radio-storage.ts":

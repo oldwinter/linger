@@ -10,6 +10,7 @@ import {
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 
+import { useLiveAtmosphere } from "@/app/live-atmosphere";
 import { Icon } from "@/components/ui/icon";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -67,6 +68,7 @@ function BotFmMiniBarActive({
   const location = useLocation();
   const navigate = useNavigate();
   const botFm = useBotFmState();
+  const atmosphere = useLiveAtmosphere();
   const labs = useExperimentalFeaturesControl();
   const prevTenantIdRef = useRef(tenantId);
 
@@ -188,6 +190,9 @@ function BotFmMiniBarActive({
     <section
       aria-label={t(m.miniBarLabel)}
       className="flex min-h-11 w-full min-w-0 max-w-full shrink-0 items-center gap-1 overflow-hidden border-t border-app-border bg-app-surface px-2 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none sm:gap-1.5 sm:px-2.5"
+      data-atmosphere-phase={
+        atmosphere.effectiveEnabled ? atmosphere.phase : undefined
+      }
       data-bot-fm-status={
         worldRadioActive
           ? "playing"
@@ -196,6 +201,15 @@ function BotFmMiniBarActive({
             : botFm.audioStatus
       }
       data-testid="bot-fm-mini-bar"
+      style={
+        atmosphere.effectiveEnabled
+          ? {
+              borderTopColor: "var(--app-atmosphere-rim)",
+              backgroundImage:
+                "linear-gradient(90deg, var(--app-atmosphere-rim) 0%, transparent 45%)",
+            }
+          : undefined
+      }
     >
       <button
         aria-label={isPlayingAny ? t(m.pauseButton) : t(m.playButton)}

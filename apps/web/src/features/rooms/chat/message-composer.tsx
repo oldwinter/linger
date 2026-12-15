@@ -79,6 +79,7 @@ import {
   useOptionalVoiceModeSession,
   VoiceModeSessionProvider,
 } from "./voice-mode/voice-mode-session";
+import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
 
 const VoiceModeControls = lazy(async () => ({
   default: (await import("./voice-mode/voice-mode-controls")).VoiceModeControls,
@@ -1238,6 +1239,11 @@ function ComposerSendControls({
       voicePolicy.voice_available ??
       (voicePolicy.voice_media_supported || voicePolicy.live_supported === true)
     );
+  const voicePackAvailability = useVoicePackAvailability(
+    Boolean(voiceModeTarget && voiceOff),
+  );
+  const slimVoicePackInstallable =
+    voiceOff && voicePackAvailability.installableOnSlim;
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
@@ -1251,7 +1257,7 @@ function ComposerSendControls({
       submitLabel={submitLabel}
       voiceModeControls={
         voiceModeTarget &&
-        !voiceOff &&
+        (!voiceOff || slimVoicePackInstallable) &&
         ((voiceModeEmpty && !draftHasMentions) ||
           voiceMode.entered ||
           voiceSessionActiveHere) ? (
@@ -1263,6 +1269,7 @@ function ComposerSendControls({
               empty={voiceModeEmpty}
               prefix={voicePrefix}
               policy={voicePolicy}
+              slimVoicePackInstallable={slimVoicePackInstallable}
             />
           </Suspense>
         ) : undefined

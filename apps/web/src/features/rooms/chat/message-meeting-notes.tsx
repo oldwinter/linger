@@ -1,5 +1,6 @@
 import {
   ArrowRight01Icon,
+  Doc02Icon,
   Loading03Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -14,12 +15,18 @@ import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { meetingCompanionMessages } from "@/features/voice-companion/meeting-companion.messages";
+import {
+  buildMeetingCompanionMinutes,
+  buildMeetingMinutesLivePageHtml,
+} from "@/features/voice-companion/meeting-minutes-builder";
 import type {
   TeamHubMemoryEntry,
   TeamHubMessageMeetingNotesSegment,
 } from "@/features/teamhub/teamhub-types";
 
 import { chatMessages } from "./chat.messages";
+import { uploadRecapLivePageDocument } from "./recap-live-page";
 
 /** The recording whose quick notes a completion Message shows. */
 export function captureQuickNotesQueryKey(captureId: string) {
@@ -51,6 +58,8 @@ export function MessageMeetingNotes({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const [shownAt] = useState(() => Date.now());
+  const [creatingLivePage, setCreatingLivePage] = useState(false);
+  const [livePageDocId, setLivePageDocId] = useState<string | null>(null);
   const capture = useQuery({
     queryFn: () =>
       teamHubData(
@@ -82,6 +91,52 @@ export function MessageMeetingNotes({
     );
   }
   const noteSections = Array.isArray(notes?.sections) ? notes.sections : null;
+
+  async function handleCreateQuickNotesLivePage() {
+    if (
+      creatingLivePage ||
+      !notes ||
+      notes.state !== "ready" ||
+      !notes.title ||
+      !noteSections
+    ) {
+      return;
+    }
+    setCreatingLivePage(true);
+    try {
+      const syntheticTranscript = noteSections.flatMap((section, sIdx) =>
+        (Array.isArray(section?.bullets) ? section.bullets : []).map(
+          (bullet, bIdx) => ({
+            id: `qn-${sIdx}-${bIdx}`,
+            speaker: section?.heading || notes.title || "Notes",
+            text: bullet,
+            timestampMs: Date.now(),
+          }),
+        ),
+      );
+      const recap = buildMeetingCompanionMinutes({
+        captureId: segment.capture_id,
+        tenantId,
+        title: notes.title,
+        startedAt: capture.data?.created_at ?? new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        audioSourceMode: "mic-only",
+        transcript: syntheticTranscript,
+        coachCards: [],
+      });
+      const html = buildMeetingMinutesLivePageHtml(recap);
+      const doc = await uploadRecapLivePageDocument(client, tenantId, {
+        fileName: `meeting-notes-${segment.capture_id.slice(0, 8)}.html`,
+        html,
+      });
+      setLivePageDocId(doc.id);
+    } catch {
+      // Non-blocking quick export; full meeting page link remains available below.
+    } finally {
+      setCreatingLivePage(false);
+    }
+  }
+
   return (
     <section
       aria-label={t(chatMessages.meetingSummary)}
@@ -122,6 +177,40 @@ export function MessageMeetingNotes({
               </div>
             );
           })}
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-app-border/70 pt-2.5">
+            {livePageDocId ? (
+              <Link
+                className="inline-flex items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-2.5 py-1 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+                data-testid="quick-notes-open-live-page"
+                to={`/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(livePageDocId)}`}
+              >
+                <Icon icon={Doc02Icon} size={13} />
+                <span>
+                  {t(meetingCompanionMessages.quickNotesLivePageReady)}
+                </span>
+              </Link>
+            ) : (
+              <button
+                className="inline-flex items-center gap-1.5 rounded-lg border border-app-border bg-app-surface px-2.5 py-1 text-xs font-medium text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                data-testid="quick-notes-create-live-page"
+                data-voice-risk="confirm"
+                disabled={creatingLivePage}
+                onClick={() => void handleCreateQuickNotesLivePage()}
+                type="button"
+              >
+                <Icon
+                  className={
+                    creatingLivePage ? "motion-safe:animate-spin" : undefined
+                  }
+                  icon={creatingLivePage ? Loading03Icon : Doc02Icon}
+                  size={13}
+                />
+                <span>
+                  {t(meetingCompanionMessages.quickNotesCreateLivePage)}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="px-4 pt-3 pb-2" role="status">

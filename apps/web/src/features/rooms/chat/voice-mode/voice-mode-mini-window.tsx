@@ -9,7 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { AutoHeight } from "@/components/ui/auto-height";
-import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Icon } from "@/components/ui/icon";
 import {
   memo,
   use,
@@ -74,6 +74,8 @@ import {
 import { FadingText } from "./fading-text";
 import { showVoiceNotice, useVoiceNotice } from "./voice-notice";
 import { voiceWindowMessages as m } from "./voice-window.messages";
+import { VoiceCallAudioPopover } from "./voice-call-audio-popover";
+import { HANG_UP_ICON as hangUpIcon } from "./voice-hang-up-icon";
 import {
   useOptionalVoiceModeSession,
   useVoiceModeLevel,
@@ -86,23 +88,6 @@ const islandWidth = 360;
 const islandHeight = 48;
 /** A floated window's height with its conversation open. */
 const floatedConversationHeight = 480;
-/**
- * The handset laid down, as phones draw hanging up: level and symmetric.
- * The icon set's handsets only lie askew when turned, so this one is drawn
- * here in its format.
- */
-const hangUpIcon: IconSvgElement = [
-  [
-    "path",
-    {
-      d: "M2.9 15.8V11.6C2.9 9.6 7 8 12 8C17 8 21.1 9.6 21.1 11.6V15.8Q21.1 16.6 20.3 16.6H16.2Q15.4 16.6 15.4 15.8V12.9C14.3 12.5 13.2 12.3 12 12.3C10.8 12.3 9.7 12.5 8.6 12.9V15.8Q8.6 16.6 7.8 16.6H3.7Q2.9 16.6 2.9 15.8Z",
-      stroke: "currentColor",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "0",
-    },
-  ],
-];
 /** A status line under the conversation (a notice, pending selections). */
 const statusRowHeight = 29;
 // The height of the conversation below the island: never more than leaves
@@ -782,6 +767,10 @@ function MiniWindow({
                   />
                 </IslandButton>
               )}
+              <VoiceCallAudioPopover
+                buttonClassName="size-9 bg-app-voice-island-control text-app-voice-island-ink hover:bg-app-voice-island-control-hover"
+                tenantId={tenantId}
+              />
               <IslandButton
                 aria-expanded={open}
                 // Closing the conversation is how Voice Mode closes it.

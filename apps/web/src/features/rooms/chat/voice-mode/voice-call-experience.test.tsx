@@ -1,0 +1,230 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { DEFAULT_VOICE_SETTINGS } from "@/features/voice-settings/voice-settings-queries";
+
+import { VoicePackInstallDialog } from "./voice-pack-install-dialog";
+import {
+  buildVoiceCallLivePageHtml,
+  buildVoiceCallSummaryRecord,
+  formatVoiceCallDuration,
+} from "./voice-call-summary";
+import {
+  clearAllVoiceCallSummaries,
+  getRoomVoiceCallSummaries,
+  recordVoiceCallSummary,
+} from "./voice-call-summary-store";
+import { VoiceCallSummaryCard } from "./voice-call-summary-card";
+import { VoiceCallAudioPopover } from "./voice-call-audio-popover";
+
+afterEach(() => {
+  cleanup();
+  clearAllVoiceCallSummaries();
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  vi.restoreAllMocks();
+});
+
+describe("Hands-Free Local Voice Chat experience", () => {
+  it("installs the optional local Voice Pack on demand on Slim builds and triggers onInstalled", async () => {
+    const previewInstall = vi.fn(async () => ({
+      id: "voice" as const,
+      sizeBytes: 94_000_000,
+      sha256: "abc123",
+    }));
+    const install = vi.fn(async () => ({
+      id: "voice" as const,
+      state: "installed" as const,
+      supported: true,
+    }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => ({
+          profile: "slim",
+          packs: [{ id: "voice", state: "not-installed", supported: true }],
+        })),
+        previewInstall,
+        install,
+        cancel: vi.fn(async () => true),
+      },
+    };
+
+    const onClose = vi.fn();
+    const onInstalled = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <VoicePackInstallDialog
+          onClose={onClose}
+          onInstalled={onInstalled}
+          tenantId="tenant-1"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByTestId("voice-pack-install-dialog"),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(previewInstall).toHaveBeenCalledWith("voice");
+    });
+
+    fireEvent.click(screen.getByTestId("voice-pack-install-confirm"));
+    await waitFor(() => {
+      expect(install).toHaveBeenCalledWith("voice", true);
+    });
+
+    const startCallButton = await screen.findByTestId(
+      "voice-pack-start-call-button",
+    );
+    fireEvent.click(startCallButton);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onInstalled).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates speaking speed mid-call from the VoiceCallAudioPopover", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const putSpy = vi.spyOn(runtime.client.api, "PUT").mockResolvedValue({
+      data: { ...DEFAULT_VOICE_SETTINGS, tts_speed: 1.2 },
+      error: undefined,
+      response: new Response(null, { status: 200 }),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <VoiceCallAudioPopover tenantId="tenant-northstar" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("voice-call-audio-settings-trigger"));
+    expect(await screen.findByTestId("voice-call-audio-popover")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("voice-call-speed-1.2"));
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        "/v0/tenants/{tenantId}/voice-settings",
+        expect.objectContaining({
+          body: { tts_speed: 1.2 },
+        }),
+      );
+    });
+  });
+
+  it("builds a structured post-call summary, renders interactive action items, transcript, follow-up, and Live Page export", async () => {
+    const summary = buildVoiceCallSummaryRecord({
+      callId: "call-42",
+      tenantId: "tenant-northstar",
+      roomId: "room-another-me",
+      roomName: "Another Me",
+      assistantName: "Another Me",
+      mode: "live",
+      startedAt: "2026-12-15T09:00:00.000Z",
+      endedAt: "2026-12-15T09:03:25.000Z",
+      transcript: [
+        {
+          id: "t1",
+          speaker: "user",
+          speakerName: "You",
+          text: "Summarize the release checklist for today.",
+          timestampMs: 1_000,
+        },
+        {
+          id: "t2",
+          speaker: "assistant",
+          speakerName: "Another Me",
+          text: "Here are the two steps:\n- [ ] Verify local voice pack checksums\n- [ ] Cut v0.8.0 desktop build",
+          timestampMs: 2_000,
+        },
+      ],
+    });
+
+    expect(summary).not.toBeNull();
+    expect(formatVoiceCallDuration(summary!.durationMs)).toBe("03:25");
+    expect(summary!.actionItems.map((item) => item.text)).toEqual([
+      "Verify local voice pack checksums",
+      "Cut v0.8.0 desktop build",
+    ]);
+
+    const liveHtml = buildVoiceCallLivePageHtml(summary!);
+    expect(liveHtml).toContain("<!doctype html>");
+    expect(liveHtml).toContain("Verify local voice pack checksums");
+    expect(liveHtml).toContain("03:25");
+
+    recordVoiceCallSummary(summary!);
+    expect(
+      getRoomVoiceCallSummaries("tenant-northstar", "room-another-me"),
+    ).toHaveLength(1);
+
+    const runtime = createTestTeamHubRuntime();
+    const uploadSpy = vi
+      .spyOn(runtime.client, "uploadPersonalWikiDocument")
+      .mockResolvedValue({
+        id: "doc-live-call-42",
+      } as Awaited<
+        ReturnType<typeof runtime.client.uploadPersonalWikiDocument>
+      >);
+    const onFollowUp = vi.fn();
+
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter
+          initialEntries={["/t/tenant-northstar/rooms/room-another-me/chat"]}
+        >
+          <Routes>
+            <Route
+              element={
+                <VoiceCallSummaryCard
+                  onFollowUp={onFollowUp}
+                  summary={summary!}
+                />
+              }
+              path="/t/:tenantId/rooms/:roomId/chat"
+            />
+          </Routes>
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>,
+    );
+
+    expect(screen.getByTestId("voice-call-summary-card")).toBeVisible();
+    expect(screen.getByText(/03:25/)).toBeVisible();
+
+    // Per-item follow-up action fills the composer prompt cleanly.
+    fireEvent.click(screen.getByTestId("voice-call-followup-act-1"));
+    expect(onFollowUp).toHaveBeenCalledWith(
+      expect.stringContaining("Verify local voice pack checksums"),
+    );
+
+    // Expand full transcript.
+    fireEvent.click(screen.getByTestId("voice-call-transcript-toggle"));
+    expect(screen.getByTestId("voice-call-transcript-list")).toHaveTextContent(
+      "Summarize the release checklist for today.",
+    );
+
+    // Save as Live Page via TeamHub Personal Wiki upload.
+    fireEvent.click(screen.getByTestId("voice-call-save-live-page"));
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledWith(
+        "tenant-northstar",
+        expect.objectContaining({ representationFormat: "html" }),
+        expect.any(String),
+      );
+    });
+  });
+});

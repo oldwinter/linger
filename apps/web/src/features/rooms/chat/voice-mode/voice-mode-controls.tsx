@@ -8,7 +8,14 @@ import {
   VolumeHighIcon,
   VolumeOffIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Icon } from "@/components/ui/icon";
 import { Button } from "@/components/ui/button";
 import type {
@@ -33,6 +40,11 @@ import { resolveLocalSpeechPolicy } from "@/features/rooms/voice-control/local-s
 import { voiceModeAvailable, voiceModes } from "./voice-mode-modes";
 import { useT } from "@/i18n/use-translation";
 import { voiceModeMessages } from "./voice-mode.messages";
+import { voiceCallMessages } from "./voice-call-experience.messages";
+
+const LazyVoicePackInstallDialog = lazy(async () => ({
+  default: (await import("./voice-pack-install-dialog")).VoicePackInstallDialog,
+}));
 
 export type { VoiceModePresentation } from "./voice-mode-presentation";
 
@@ -60,6 +72,8 @@ export function VoiceModeControls(props: {
   prefix: VoiceTurnPrefix;
   /** The deployment's voice support, read once by the composer. */
   policy: TeamHubVoiceMediaPolicy | undefined;
+  /** True on Slim Desktop builds when optional-voice is installable on demand. */
+  slimVoicePackInstallable?: boolean;
 }) {
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
@@ -117,9 +131,12 @@ export function VoiceModeControls(props: {
   const modes: VoiceModeModes = voiceModes(policy, savedSpeechProvider);
   const supported = modes.dictation || modes.live;
   // A deployment that runs voice offers Voice Mode before any key exists;
-  // the click then asks for a Soniox or xAI key.
-  const offered = supported || policy?.voice_available === true;
+  // the click then asks for a Soniox or xAI key. Slim builds without the
+  // optional Voice Pack still offer the waveform button to install on demand.
+  const slimPackOnly = Boolean(props.slimVoicePackInstallable && !supported);
+  const offered = supported || policy?.voice_available === true || slimPackOnly;
   const [keyDialogOpen, setKeyDialogOpen] = useState(false);
+  const [packInstallOpen, setPackInstallOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [waitingForLocal, setWaitingForLocal] = useState(false);
   // A click waiting for local speech belongs to this Room's empty composer:
@@ -249,6 +266,10 @@ export function VoiceModeControls(props: {
       return;
     }
     if (!next.dictation && !next.live) {
+      if (slimPackOnly) {
+        setPackInstallOpen(true);
+        return;
+      }
       if (offered) resolve(savedSpeechProvider);
       return;
     }
@@ -324,7 +345,9 @@ export function VoiceModeControls(props: {
                       ? voiceModeMessages.liveHint
                       : modes.dictation
                         ? voiceModeMessages.dictationHint
-                        : voiceModeMessages.keyHint,
+                        : slimPackOnly
+                          ? voiceCallMessages.slimWaveformHint
+                          : voiceModeMessages.keyHint,
                   ))
           }
           className="message-composer-send"
@@ -367,6 +390,15 @@ export function VoiceModeControls(props: {
             providers={["xai", "soniox"]}
             tenantId={tenantId}
           />
+        ) : null}
+        {packInstallOpen ? (
+          <Suspense fallback={null}>
+            <LazyVoicePackInstallDialog
+              onClose={() => setPackInstallOpen(false)}
+              onInstalled={() => resolve(savedSpeechProvider)}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : null}
       </>
     );

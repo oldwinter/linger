@@ -147,6 +147,7 @@ import {
   RoomShellHelpersHost,
   useRoomShellHelpers,
 } from "@/features/helpers/room-shell-helpers-host";
+import { VoiceCallCapsuleHost } from "./chat/voice-mode/voice-call-capsule-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const VoiceModeMiniWindow = lazy(
@@ -1257,6 +1258,7 @@ function RoomShellContent({
                   {/* SettingsLayout renders its own SimpleSettingsReturnBar; suppress
                     SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
                   {settingsOpen ? null : <SimpleNonChatBar />}
+                  <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

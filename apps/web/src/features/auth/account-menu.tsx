@@ -17,6 +17,8 @@ import {
   desktopPlatform,
   useDesktopLocalWorkspaceState,
 } from "@/app/desktop-shell";
+import { useLiveAtmosphere } from "@/app/live-atmosphere";
+import { liveAtmosphereMessages } from "@/app/live-atmosphere.messages";
 import { useTheme, type ThemePreference } from "@/app/theme";
 import { themeMessages } from "@/app/theme.messages";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -165,6 +167,7 @@ export function AccountMenu({
   const t = useT();
   const m = accountMenuMessages;
   const { preference, setPreference } = useTheme();
+  const atmosphere = useLiveAtmosphere();
   const workspaceState = useDesktopLocalWorkspaceState();
   const isLocalWorkspace = workspaceState !== "remote";
   const currentActor = identity.actors.find(
@@ -465,6 +468,44 @@ export function AccountMenu({
                   );
                 })}
               </div>
+              <button
+                aria-pressed={atmosphere.preferences.enabled}
+                className="mt-1 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
+                data-testid="account-menu-atmosphere-toggle"
+                data-voice-risk="never"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  atmosphere.setEnabled(!atmosphere.preferences.enabled);
+                }}
+                type="button"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor: atmosphere.effectiveEnabled
+                        ? "var(--app-atmosphere-dot)"
+                        : "hsl(var(--town-muted-foreground) / 0.35)",
+                    }}
+                  />
+                  <span className="truncate">
+                    {atmosphere.preferences.enabled
+                      ? t(liveAtmosphereMessages.menuToggleOn, {
+                          phase: t(
+                            atmosphere.phase === "dawn"
+                              ? liveAtmosphereMessages.phaseDawn
+                              : atmosphere.phase === "noon"
+                                ? liveAtmosphereMessages.phaseNoon
+                                : atmosphere.phase === "dusk"
+                                  ? liveAtmosphereMessages.phaseDusk
+                                  : liveAtmosphereMessages.phaseNight,
+                          ),
+                        })
+                      : t(liveAtmosphereMessages.menuToggleOff)}
+                  </span>
+                </span>
+              </button>
             </div>
           </>
         )}
