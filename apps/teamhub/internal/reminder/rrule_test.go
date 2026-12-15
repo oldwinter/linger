@@ -850,3 +850,154 @@ func TestRRuleRound4Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestRRuleRound5Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("R5-P2-2 Australia/Lord_Howe 2025-07 (+10:30) anchor with BYMINUTE=0,30,45 keeps 15:00Z and 15:15Z on 2026-04-04/05 fallback and counts 01:00 once", func(t *testing.T) {
+		lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Anchor in winter (+10:30): 2025-07-01 00:00:00+10:30 = 2025-06-30T13:30:00Z.
+		anchorWinter := time.Date(2025, time.July, 1, 0, 0, 0, 0, lordHowe).UTC()
+		if anchorWinter.Format(time.RFC3339) != "2025-06-30T13:30:00Z" {
+			t.Fatalf("unexpected winter anchor UTC: %s", anchorWinter.Format(time.RFC3339))
+		}
+
+		multiMin, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0,30,45")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSeq := []string{
+			"2026-04-04T14:00:00Z", // 01:00+11:00
+			"2026-04-04T14:30:00Z", // 01:30+11:00
+			"2026-04-04T14:45:00Z", // 01:45+11:00
+			"2026-04-04T15:00:00Z", // 01:30+10:30 (previously missed!)
+			"2026-04-04T15:15:00Z", // 01:45+10:30 (previously missed!)
+			"2026-04-04T15:30:00Z", // 02:00+10:30
+			"2026-04-04T16:00:00Z", // 02:30+10:30
+			"2026-04-04T16:15:00Z", // 02:45+10:30
+			"2026-04-04T16:30:00Z", // 03:00+10:30
+		}
+		startAfter := time.Date(2026, time.April, 4, 13, 45, 0, 0, time.UTC) // 00:45+11:00
+		cur := startAfter
+		for i, expected := range wantSeq {
+			got, nerr := multiMin.Next(cur, anchorWinter, lordHowe)
+			if nerr != nil {
+				t.Fatalf("step %d Next(%s) failed: %v", i, cur.Format(time.RFC3339), nerr)
+			}
+			if got.Format(time.RFC3339) != expected {
+				t.Fatalf("R5-P2-2 VIOLATION step %d: Next(%s) = %s (%s), want %s",
+					i, cur.Format(time.RFC3339), got.Format(time.RFC3339), got.In(lordHowe).Format(time.RFC3339), expected)
+			}
+			cur = got
+		}
+
+		// Short-span AdvanceThrough across 13:45Z .. 15:30Z must count all 7 occurrences (13:45Z + 6).
+		advShort, err := multiMin.AdvanceThrough(startAfter, time.Date(2026, time.April, 4, 15, 30, 0, 0, time.UTC), anchorWinter, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("short AdvanceThrough failed: %v", err)
+		}
+		if advShort.Consumed != 7 || advShort.Exhausted || advShort.NextRunAt.Format(time.RFC3339) != "2026-04-04T16:00:00Z" {
+			t.Fatalf("R5-P2-2 VIOLATION short AdvanceThrough = %+v, want Consumed=7 NextRunAt=2026-04-04T16:00:00Z", advShort)
+		}
+
+		// Large multi-season span from 2025-07-01 (+10:30) through 2026-05-01 (+10:30),
+		// crossing BOTH the 2025-10-05 spring-forward AND 2026-04-05 fall-back transitions,
+		// must match brute-force step-by-step Next count and NextRunAt exactly.
+		spanEnd := time.Date(2026, time.May, 1, 0, 0, 0, 0, lordHowe).UTC()
+		stepped := 1
+		prev := anchorWinter
+		var wantNextAfterSpan time.Time
+		for {
+			nxt, nerr := multiMin.Next(prev, anchorWinter, lordHowe)
+			if nerr != nil {
+				t.Fatalf("large-span Next failed after %s: %v", prev.Format(time.RFC3339), nerr)
+			}
+			if !nxt.After(prev) {
+				t.Fatalf("non-monotonic Next: prev=%s nxt=%s", prev, nxt)
+			}
+			if nxt.After(spanEnd) {
+				wantNextAfterSpan = nxt
+				break
+			}
+			stepped++
+			prev = nxt
+		}
+		advBig, err := multiMin.AdvanceThrough(anchorWinter, spanEnd, anchorWinter, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("large-span AdvanceThrough failed: %v", err)
+		}
+		if advBig.Consumed != stepped || !advBig.NextRunAt.Equal(wantNextAfterSpan) {
+			t.Fatalf("R5-P2-2 VIOLATION large-span AdvanceThrough: got Consumed=%d Next=%s, want Consumed=%d Next=%s",
+				advBig.Consumed, advBig.NextRunAt.Format(time.RFC3339), stepped, wantNextAfterSpan.Format(time.RFC3339))
+		}
+
+		// With the exact same 2025-07 anchor, BYMINUTE=0 must still count 01:00 strictly once!
+		hourlyTop, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		topAfter := time.Date(2026, time.April, 4, 13, 0, 0, 0, time.UTC) // 00:00+11:00
+		top1, err := hourlyTop.Next(topAfter, anchorWinter, lordHowe)
+		if err != nil || top1.Format(time.RFC3339) != "2026-04-04T14:00:00Z" {
+			t.Fatalf("BYMINUTE=0 step 1 = (%v, %v), want 2026-04-04T14:00:00Z", top1, err)
+		}
+		top2, err := hourlyTop.Next(top1, anchorWinter, lordHowe)
+		if err != nil || top2.Format(time.RFC3339) != "2026-04-04T15:30:00Z" {
+			t.Fatalf("BYMINUTE=0 step 2 = (%v, %v), want 2026-04-04T15:30:00Z (01:00 once)", top2, err)
+		}
+		advTop, err := hourlyTop.AdvanceThrough(topAfter, time.Date(2026, time.April, 4, 16, 30, 0, 0, time.UTC), anchorWinter, lordHowe, 0)
+		if err != nil {
+			t.Fatalf("BYMINUTE=0 AdvanceThrough failed: %v", err)
+		}
+		if advTop.Consumed != 4 || advTop.NextRunAt.Format(time.RFC3339) != "2026-04-04T17:30:00Z" {
+			t.Fatalf("BYMINUTE=0 AdvanceThrough = %+v, want Consumed=4 NextRunAt=2026-04-04T17:30:00Z", advTop)
+		}
+
+		// Summer (+11:00) anchor across 2026-10-04 spring-forward must NOT lose 02:30+11:00 (15:30Z) or 02:45+11:00 (15:45Z).
+		anchorSummer := time.Date(2026, time.January, 1, 0, 0, 0, 0, lordHowe).UTC()
+		springWant := []string{
+			"2026-10-03T14:30:00Z", // 01:00+10:30
+			"2026-10-03T15:00:00Z", // 01:30+10:30
+			"2026-10-03T15:15:00Z", // 01:45+10:30
+			"2026-10-03T15:30:00Z", // 02:30+11:00 (02:00 nonexistent, skipped)
+			"2026-10-03T15:45:00Z", // 02:45+11:00
+			"2026-10-03T16:00:00Z", // 03:00+11:00
+		}
+		curSpring := time.Date(2026, time.October, 3, 14, 15, 0, 0, time.UTC)
+		for i, expected := range springWant {
+			got, nerr := multiMin.Next(curSpring, anchorSummer, lordHowe)
+			if nerr != nil {
+				t.Fatalf("spring step %d Next failed: %v", i, nerr)
+			}
+			if got.Format(time.RFC3339) != expected {
+				t.Fatalf("spring step %d = %s (%s), want %s", i, got.Format(time.RFC3339), got.In(lordHowe).Format(time.RFC3339), expected)
+			}
+			curSpring = got
+		}
+
+		// ViolatesMinInterval consistency with 2025-07 anchor:
+		// - BYMINUTE=0,30,45 has minimum real gap 15m (>= 10m) -> valid.
+		// - BYMINUTE=0,30,55 has 14:55Z -> 15:00Z = 5m (< 10m) -> rejected.
+		// - INTERVAL=2;BYMINUTE=0,55 keeps local hour boundaries (55m/65m gaps) -> valid.
+		if multiMin.ViolatesMinInterval(10, anchorWinter, lordHowe) {
+			t.Fatal("FREQ=HOURLY;BYMINUTE=0,30,45 from 2025-07 anchor has >=15m gaps and must pass 10m min interval")
+		}
+		tightFallback, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0,30,55")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tightFallback.ViolatesMinInterval(10, anchorWinter, lordHowe) {
+			t.Fatal("FREQ=HOURLY;BYMINUTE=0,30,55 across Lord_Howe fallback has 5m gap (14:55Z->15:00Z) and MUST fail 10m min interval")
+		}
+		every2Hours, err := ParseRRule("FREQ=HOURLY;INTERVAL=2;BYMINUTE=0,55")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if every2Hours.ViolatesMinInterval(10, anchorWinter, lordHowe) {
+			t.Fatal("FREQ=HOURLY;INTERVAL=2;BYMINUTE=0,55 from 2025-07 anchor must preserve local hour boundaries and pass 10m min interval")
+		}
+	})
+}

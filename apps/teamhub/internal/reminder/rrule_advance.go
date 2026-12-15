@@ -6,23 +6,100 @@ import (
 	"time"
 )
 
-func hourlyHourSlots(hourUTC time.Time, minutes []int, loc *time.Location) []time.Time {
-	localHour := hourUTC.In(loc)
-	baseMinute := localHour.Minute()
-	slots := make([]time.Time, 0, len(minutes))
-	for _, m := range minutes {
-		cand := hourUTC.Add(time.Duration(m-baseMinute) * time.Minute)
-		candLocal := cand.In(loc)
-		if candLocal.Year() != localHour.Year() ||
-			candLocal.Month() != localHour.Month() ||
-			candLocal.Day() != localHour.Day() ||
-			candLocal.Hour() != localHour.Hour() ||
-			candLocal.Minute() != m {
+// hourlyStepSlots returns all valid occurrence instants in ascending UTC order
+// for one pure-hourly step anchored at hourUTC in loc.
+//
+// For INTERVAL=1, consecutive steps [hourUTC, hourUTC+1h) form a disjoint
+// partition of UTC time; enumerating candidates under every UTC offset observed
+// inside that 1-hour window guarantees that sub-hour DST shifts (such as
+// Australia/Lord_Howe +10:30 <-> +11:00) never miss valid instants regardless of
+// the anchor's seasonal offset and never double-emit non-repeated local slots.
+//
+// For INTERVAL>1, each step selects one local wall-clock hour (Y, M, D, H) and
+// evaluates every offset present around hourUTC so multi-hour spacing preserves
+// local hour boundaries while still covering repeated fall-back sub-slots.
+func hourlyStepSlots(hourUTC time.Time, interval int, minutes []int, loc *time.Location) []time.Time {
+	if interval <= 1 {
+		return hourlyWindowSlots(hourUTC, minutes, loc)
+	}
+	return hourlyLocalHourSlots(hourUTC, minutes, loc)
+}
+
+func hourlyWindowSlots(hourUTC time.Time, minutes []int, loc *time.Location) []time.Time {
+	winStart := hourUTC.UTC().Truncate(time.Minute)
+	winEnd := winStart.Add(time.Hour)
+	offsets := make([]int, 0, 3)
+	for _, probe := range []time.Time{winStart, winStart.Add(30 * time.Minute), winEnd.Add(-time.Minute)} {
+		_, off := probe.In(loc).Zone()
+		if !slices.Contains(offsets, off) {
+			offsets = append(offsets, off)
+		}
+	}
+	slots := make([]time.Time, 0, len(minutes)*len(offsets))
+	for _, off := range offsets {
+		if off%60 != 0 {
+			for d := 0; d < 60; d++ {
+				cand := winStart.Add(time.Duration(d) * time.Minute)
+				if slices.Contains(minutes, cand.In(loc).Minute()) {
+					slots = append(slots, cand)
+				}
+			}
 			continue
 		}
-		slots = append(slots, cand)
+		winStartLocalMin := int(((winStart.Unix()+int64(off))/60%60 + 60) % 60)
+		for _, m := range minutes {
+			deltaMin := (m - winStartLocalMin + 60) % 60
+			cand := winStart.Add(time.Duration(deltaMin) * time.Minute)
+			if cand.In(loc).Minute() == m {
+				slots = append(slots, cand)
+			}
+		}
 	}
-	return slots
+	return sortAndCompactUTCTimes(slots)
+}
+
+func hourlyLocalHourSlots(hourUTC time.Time, minutes []int, loc *time.Location) []time.Time {
+	localHour := hourUTC.In(loc)
+	year, month, day, hour := localHour.Year(), localHour.Month(), localHour.Day(), localHour.Hour()
+	offsets := make([]int, 0, 3)
+	for _, shift := range []time.Duration{-2 * time.Hour, 0, 2 * time.Hour} {
+		_, off := hourUTC.Add(shift).In(loc).Zone()
+		if !slices.Contains(offsets, off) {
+			offsets = append(offsets, off)
+		}
+	}
+	slots := make([]time.Time, 0, len(minutes)*len(offsets))
+	for _, off := range offsets {
+		for _, m := range minutes {
+			cand := time.Date(year, month, day, hour, m, 0, 0, time.UTC).Add(-time.Duration(off) * time.Second)
+			candLocal := cand.In(loc)
+			if candLocal.Year() != year ||
+				candLocal.Month() != month ||
+				candLocal.Day() != day ||
+				candLocal.Hour() != hour ||
+				candLocal.Minute() != m {
+				continue
+			}
+			slots = append(slots, cand)
+		}
+	}
+	return sortAndCompactUTCTimes(slots)
+}
+
+func sortAndCompactUTCTimes(slots []time.Time) []time.Time {
+	slices.SortFunc(slots, func(a, b time.Time) int {
+		switch {
+		case a.Before(b):
+			return -1
+		case a.After(b):
+			return 1
+		default:
+			return 0
+		}
+	})
+	return slices.CompactFunc(slots, func(a, b time.Time) bool {
+		return a.Equal(b)
+	})
 }
 
 // findDSTTransitionDaysBetween scans [start-1d, end+2d] day-by-day in loc and
@@ -106,7 +183,7 @@ func (r RRuleSchedule) countHourlyInRange(
 
 		for k := kStart; k <= kEnd; {
 			hourUTC := baseHour.Add(time.Duration(k) * step)
-			if hourUTC.After(endUTC.Add(time.Hour)) {
+			if hourUTC.After(endUTC.Add(2 * time.Hour)) {
 				break
 			}
 			for trIdx < len(transitions) && transitions[trIdx].Before(hourUTC.Add(-26*time.Hour)) {
@@ -143,7 +220,7 @@ func (r RRuleSchedule) countHourlyInRange(
 					}
 				}
 			}
-			for _, cand := range hourlyHourSlots(hourUTC, minutes, loc) {
+			for _, cand := range hourlyStepSlots(hourUTC, r.Interval, minutes, loc) {
 				if cand.Before(dtstartUTC) || !cand.After(afterUTC) || cand.After(endUTC) {
 					continue
 				}
@@ -390,7 +467,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 		return true
 	}
 	observe := func(cand time.Time) (violated bool, done bool) {
-		if hasPrev && cand.Equal(prev) {
+		if hasPrev && !cand.After(prev) {
 			return false, false
 		}
 		if hasPrev && cand.Sub(prev) < minGap {
@@ -614,7 +691,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 					}
 				}
 			}
-			for _, cand := range hourlyHourSlots(hourUTC, minutes, loc) {
+			for _, cand := range hourlyStepSlots(hourUTC, r.Interval, minutes, loc) {
 				if !eligible(cand) {
 					continue
 				}

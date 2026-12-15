@@ -123,7 +123,18 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 
 	t.Run("fails closed with ErrWebhookListTruncated on page cap, invalid Link, or cycle", func(t *testing.T) {
 		t.Parallel()
-		for _, mode := range []string{"cap_full_page", "cap_link_next", "bad_link_path", "cycle"} {
+		for _, mode := range []string{
+			"cap_full_page",
+			"cap_link_next",
+			"bad_link_path",
+			"cycle",
+			"short_page_missing_angle_rel_next",
+			"short_page_missing_angle_quoted_rel_next",
+			"short_page_unclosed_angle_rel_next",
+			"prev_then_malformed_next",
+			"next_missing_pagination_param",
+			"next_non_numeric_page",
+		} {
 			t.Run(mode, func(t *testing.T) {
 				t.Parallel()
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +158,24 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 						items = items[:1]
 					case "cycle":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="next"`
+						items = items[:1]
+					case "short_page_missing_angle_rel_next":
+						headers["Link"] = `https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel=next`
+						items = items[:1]
+					case "short_page_missing_angle_quoted_rel_next":
+						headers["Link"] = `https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel="next"`
+						items = items[:1]
+					case "short_page_unclosed_angle_rel_next":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel="next"`
+						items = items[:1]
+					case "prev_then_malformed_next":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel=next`
+						items = items[:1]
+					case "next_missing_pagination_param":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?foo=bar>; rel="next"`
+						items = items[:1]
+					case "next_non_numeric_page":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?page=abc>; rel="next"`
 						items = items[:1]
 					}
 					w.Header().Set("Content-Type", "application/json")
@@ -227,42 +256,66 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed with ErrWebhookListTruncated on missing endCursor, cursor cycle, or page cap", func(t *testing.T) {
+	t.Run("fails closed with ErrWebhookListTruncated on missing or malformed pageInfo, missing endCursor, cursor cycle, or page cap", func(t *testing.T) {
 		t.Parallel()
-		for _, mode := range []string{"missing_cursor", "cursor_cycle", "page_cap"} {
+		for _, mode := range []string{
+			"missing_cursor",
+			"cursor_cycle",
+			"page_cap",
+			"missing_page_info",
+			"null_page_info",
+			"missing_has_next_page",
+			"null_has_next_page",
+			"non_bool_has_next_page",
+			"missing_webhooks",
+			"null_nodes",
+		} {
 			t.Run(mode, func(t *testing.T) {
 				t.Parallel()
 				reqNum := 0
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					reqNum++
 					endCursor := fmt.Sprintf("cur_%d", reqNum)
+					webhooksPayload := map[string]any{
+						"nodes": []any{
+							map[string]any{
+								"id":      fmt.Sprintf("lin_wh_%d", reqNum),
+								"label":   "Managed Linear",
+								"url":     "https://hub.example.test/hooks/v1/wh_other",
+								"enabled": true,
+							},
+						},
+						"pageInfo": map[string]any{
+							"hasNextPage": true,
+							"endCursor":   endCursor,
+						},
+					}
+					dataPayload := map[string]any{"webhooks": webhooksPayload}
 					switch mode {
 					case "missing_cursor":
-						endCursor = ""
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": true, "endCursor": ""}
 					case "cursor_cycle":
-						endCursor = "cur_loop"
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": true, "endCursor": "cur_loop"}
+					case "missing_page_info":
+						delete(webhooksPayload, "pageInfo")
+					case "null_page_info":
+						webhooksPayload["pageInfo"] = nil
+					case "missing_has_next_page":
+						webhooksPayload["pageInfo"] = map[string]any{"endCursor": "cur_1"}
+					case "null_has_next_page":
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": nil, "endCursor": nil}
+					case "non_bool_has_next_page":
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": "false", "endCursor": ""}
+					case "missing_webhooks":
+						dataPayload = map[string]any{}
+					case "null_nodes":
+						webhooksPayload["nodes"] = nil
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
 					}
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"status": http.StatusOK,
-						"data": map[string]any{
-							"data": map[string]any{
-								"webhooks": map[string]any{
-									"nodes": []any{
-										map[string]any{
-											"id":      fmt.Sprintf("lin_wh_%d", reqNum),
-											"label":   "Managed Linear",
-											"url":     "https://hub.example.test/hooks/v1/wh_other",
-											"enabled": true,
-										},
-									},
-									"pageInfo": map[string]any{
-										"hasNextPage": true,
-										"endCursor":   endCursor,
-									},
-								},
-							},
-						},
+						"data":   map[string]any{"data": dataPayload},
 					})
 				}))
 				defer server.Close()
@@ -276,6 +329,37 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 					t.Fatalf("mode %s: truncated Linear list must not return partial hooks: %+v", mode, hooks)
 				}
 			})
+		}
+	})
+
+	t.Run("accepts explicit hasNextPage=false with null endCursor on empty last page", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": http.StatusOK,
+				"data": map[string]any{
+					"data": map[string]any{
+						"webhooks": map[string]any{
+							"nodes": []any{},
+							"pageInfo": map[string]any{
+								"hasNextPage": false,
+								"endCursor":   nil,
+							},
+						},
+					},
+				},
+			})
+		}))
+		defer server.Close()
+
+		client := newWebhookListTestClient(t, server, "linear")
+		hooks, err := client.ListLinearWebhooks(context.Background(), "ca_lin_1")
+		if err != nil {
+			t.Fatalf("ListLinearWebhooks empty last page with null endCursor: %v", err)
+		}
+		if len(hooks) != 0 {
+			t.Fatalf("got %d hooks, want 0", len(hooks))
 		}
 	})
 }

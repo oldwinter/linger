@@ -13,15 +13,22 @@ import (
 )
 
 func lockWebhookEndpointAuthorizedForShareTx(ctx context.Context, queries *store.Queries, ep Endpoint) error {
-	authorized, err := queries.LockWebhookEndpointAuthorizedForShare(ctx, store.LockWebhookEndpointAuthorizedForShareParams{
+	row, err := queries.LockWebhookEndpointForDeliveryShare(ctx, store.LockWebhookEndpointForDeliveryShareParams{
 		ID:           ep.ID,
 		TenantID:     ep.TenantID,
 		OwnerActorID: ep.OwnerActorID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !authorized) {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !row.Authorized) {
 		return ErrDisabled
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if !optionalTextMatchesPtr(row.TargetRoomID, ep.TargetRoomID) ||
+		!optionalTextMatchesPtr(row.TargetAgentID, ep.TargetAgentID) {
+		return ErrDisabled
+	}
+	return nil
 }
 
 func optionalTextMatchesPtr(text pgtype.Text, ptr *string) bool {
@@ -49,17 +56,6 @@ func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, delivery
 	// endpoint was concurrently deleted, disabled, disconnected, or retargeted.
 	if err := lockWebhookEndpointAuthorizedForShareTx(ctx, queries, ep); err != nil {
 		return "", err
-	}
-	currentRow, err := queries.GetWebhookEndpointByID(ctx, ep.ID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrDisabled
-	}
-	if err != nil {
-		return "", err
-	}
-	if !optionalTextMatchesPtr(currentRow.TargetRoomID, ep.TargetRoomID) ||
-		!optionalTextMatchesPtr(currentRow.TargetAgentID, ep.TargetAgentID) {
-		return "", ErrDisabled
 	}
 
 	if _, roomErr := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{

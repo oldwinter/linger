@@ -1,6 +1,7 @@
 package composio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -437,8 +438,8 @@ func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID stri
 			vars = map[string]any{"after": afterCursor}
 		}
 		var data struct {
-			Webhooks struct {
-				Nodes []struct {
+			Webhooks *struct {
+				Nodes *[]struct {
 					ID      string `json:"id"`
 					Label   string `json:"label"`
 					URL     string `json:"url"`
@@ -447,16 +448,30 @@ func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID stri
 						ID string `json:"id"`
 					} `json:"team"`
 				} `json:"nodes"`
-				PageInfo struct {
-					HasNextPage bool   `json:"hasNextPage"`
-					EndCursor   string `json:"endCursor"`
-				} `json:"pageInfo"`
+				PageInfo json.RawMessage `json:"pageInfo"`
 			} `json:"webhooks"`
 		}
 		if err := c.linearGraphQL(ctx, connectedAccountID, query, vars, &data, "list Linear webhooks"); err != nil {
 			return nil, err
 		}
-		for _, node := range data.Webhooks.Nodes {
+		if data.Webhooks == nil || data.Webhooks.Nodes == nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing webhooks or nodes", ErrWebhookListTruncated)
+		}
+		rawPageInfo := bytes.TrimSpace(data.Webhooks.PageInfo)
+		if len(rawPageInfo) == 0 || string(rawPageInfo) == "null" {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing pageInfo", ErrWebhookListTruncated)
+		}
+		var pageInfo struct {
+			HasNextPage *bool   `json:"hasNextPage"`
+			EndCursor   *string `json:"endCursor"`
+		}
+		if err := json.Unmarshal(rawPageInfo, &pageInfo); err != nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response had malformed pageInfo", ErrWebhookListTruncated)
+		}
+		if pageInfo.HasNextPage == nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing pageInfo.hasNextPage", ErrWebhookListTruncated)
+		}
+		for _, node := range *data.Webhooks.Nodes {
 			id := strings.TrimSpace(node.ID)
 			if id == "" {
 				continue
@@ -476,10 +491,13 @@ func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID stri
 			}
 			out = append(out, item)
 		}
-		if !data.Webhooks.PageInfo.HasNextPage {
+		if !*pageInfo.HasNextPage {
 			return out, nil
 		}
-		nextCursor := strings.TrimSpace(data.Webhooks.PageInfo.EndCursor)
+		nextCursor := ""
+		if pageInfo.EndCursor != nil {
+			nextCursor = strings.TrimSpace(*pageInfo.EndCursor)
+		}
 		if nextCursor == "" {
 			return nil, fmt.Errorf("%w: Linear webhook pagination reported hasNextPage without endCursor", ErrWebhookListTruncated)
 		}

@@ -323,13 +323,16 @@ func deleteRemoteWebhookWithActiveFallback(
 	deleteWithUpstream := func(targetUpstream string) error {
 		switch strings.ToLower(strings.TrimSpace(provider)) {
 		case "github":
-			if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(targetScope)), "/"); ok && owner != "" && repo != "" {
-				return cleaner.DeleteGitHubRepoWebhook(ctx, targetUpstream, owner, repo, remoteWebhookID)
+			owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(targetScope)), "/")
+			if !ok || owner == "" || repo == "" {
+				return fmt.Errorf("invalid GitHub target scope %q for webhook deletion", targetScope)
 			}
+			return cleaner.DeleteGitHubRepoWebhook(ctx, targetUpstream, owner, repo, remoteWebhookID)
 		case "linear":
 			return cleaner.DeleteLinearWebhook(ctx, targetUpstream, remoteWebhookID)
+		default:
+			return fmt.Errorf("unsupported provider %q for webhook deletion", provider)
 		}
-		return nil
 	}
 	delErr := deleteWithUpstream(primaryUpstream)
 	if delErr != nil && !composio.IsProviderNotFoundError(delErr) && activeUpstream != "" {
@@ -419,6 +422,12 @@ func (s *Service) drainManagedWebhookCleanups(ctx context.Context, _, upstreamID
 			nextStatus = "failed"
 			errCode = "remote_delete_exhausted"
 		}
+		if nextStatus == "failed" && confirmRemoteWebhookAbsentByID(ctx, cleaner, row, activeUpstream) {
+			if merr := queries.MarkManagedOAuthWebhookCleanupCompleted(ctx, row.ID); merr != nil {
+				return merr
+			}
+			continue
+		}
 		if rerr := queries.RecordManagedOAuthWebhookCleanupAttempt(ctx, store.RecordManagedOAuthWebhookCleanupAttemptParams{
 			Status:        nextStatus,
 			LastErrorCode: errCode,
@@ -426,9 +435,63 @@ func (s *Service) drainManagedWebhookCleanups(ctx context.Context, _, upstreamID
 		}); rerr != nil {
 			return rerr
 		}
-		if nextStatus == "pending" {
-			return delErr
-		}
+		// Never allow adapter.Revoke to proceed while any known remote webhook
+		// remains unconfirmed: keep the cleanup error recorded and fail closed.
+		return fmt.Errorf("managed OAuth remote webhook %s cleanup unconfirmed (%s): %w", row.ID, errCode, delErr)
 	}
 	return nil
+}
+
+func confirmRemoteWebhookAbsentByID(
+	ctx context.Context,
+	cleaner RemoteWebhookCleaner,
+	row store.ManagedOauthWebhookCleanup,
+	activeUpstream string,
+) bool {
+	wantID := strings.TrimSpace(row.RemoteWebhookID)
+	if wantID == "" {
+		return false
+	}
+	checkWithUpstream := func(targetUpstream string) (bool, error) {
+		switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+		case "github":
+			owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/")
+			if !ok || owner == "" || repo == "" {
+				return false, fmt.Errorf("invalid GitHub target scope %q for webhook reconciliation", row.TargetScope)
+			}
+			hooks, err := cleaner.ListGitHubRepoWebhooks(ctx, targetUpstream, owner, repo)
+			if err != nil {
+				return false, err
+			}
+			for _, h := range hooks {
+				if strings.TrimSpace(h.ID) == wantID {
+					return false, nil
+				}
+			}
+			return true, nil
+		case "linear":
+			hooks, err := cleaner.ListLinearWebhooks(ctx, targetUpstream)
+			if err != nil {
+				return false, err
+			}
+			for _, h := range hooks {
+				if strings.TrimSpace(h.ID) == wantID {
+					return false, nil
+				}
+			}
+			return true, nil
+		default:
+			return false, fmt.Errorf("unsupported provider %q for webhook reconciliation", row.Provider)
+		}
+	}
+	absent, err := checkWithUpstream(row.UpstreamConnectionID)
+	if err == nil {
+		return absent
+	}
+	if activeUpstream != "" {
+		if fallbackAbsent, fallbackErr := checkWithUpstream(activeUpstream); fallbackErr == nil {
+			return fallbackAbsent
+		}
+	}
+	return false
 }

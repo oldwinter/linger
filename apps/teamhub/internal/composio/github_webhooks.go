@@ -167,18 +167,18 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 
 		linkHeader := strings.TrimSpace(headerValue(headers, "link"))
 		if linkHeader != "" {
-			nextEndpoint, hasNext, valid, hasPaginationRel := parseGitHubWebhookLinkHeader(linkHeader, basePath)
-			if hasNext {
-				if !valid {
-					return nil, fmt.Errorf("%w: invalid GitHub Link next header", ErrWebhookListTruncated)
-				}
+			parsedLink := parseGitHubWebhookLinkHeader(linkHeader, basePath)
+			if parsedLink.malformed {
+				return nil, fmt.Errorf("%w: invalid GitHub Link header", ErrWebhookListTruncated)
+			}
+			if parsedLink.hasNext {
 				if page == maxPages {
 					return nil, fmt.Errorf("%w: GitHub webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
 				}
-				endpoint = nextEndpoint
+				endpoint = parsedLink.nextEndpoint
 				continue
 			}
-			if len(wire) < perPage || hasPaginationRel {
+			if len(wire) < perPage || parsedLink.hasPaginationRel {
 				return out, nil
 			}
 		} else if len(wire) < perPage {
@@ -193,59 +193,251 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 	return nil, fmt.Errorf("%w: GitHub webhook pagination exceeded %d pages", ErrWebhookListTruncated, maxPages)
 }
 
-func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) (nextEndpoint string, hasNext bool, valid bool, hasPaginationRel bool) {
+type githubLinkParseResult struct {
+	nextEndpoint     string
+	hasNext          bool
+	hasPaginationRel bool
+	malformed        bool
+}
+
+func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkParseResult {
+	var res githubLinkParseResult
+	parsedAny := false
 	rest := linkHeader
 	for len(rest) > 0 {
 		rest = strings.TrimLeft(rest, " \t,")
 		if len(rest) == 0 {
 			break
 		}
+		parsedAny = true
 		if rest[0] != '<' {
-			if comma := strings.IndexByte(rest, ','); comma >= 0 {
-				rest = rest[comma+1:]
-				continue
-			}
-			break
+			res.malformed = true
+			return res
 		}
 		closeIdx := strings.IndexByte(rest, '>')
 		if closeIdx < 0 {
-			break
+			res.malformed = true
+			return res
 		}
 		rawTarget := strings.TrimSpace(rest[1:closeIdx])
+		if rawTarget == "" {
+			res.malformed = true
+			return res
+		}
 		rest = rest[closeIdx+1:]
 
-		paramPart := rest
-		if comma := strings.IndexByte(rest, ','); comma >= 0 {
-			paramPart = rest[:comma]
-			rest = rest[comma+1:]
-		} else {
-			rest = ""
+		paramPart, remaining, ok := splitRFC8288LinkParams(rest)
+		if !ok {
+			res.malformed = true
+			return res
 		}
+		rest = remaining
 
-		for _, param := range strings.Split(paramPart, ";") {
-			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-			if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+		params, ok := splitUnquotedSemicolons(paramPart)
+		if !ok {
+			res.malformed = true
+			return res
+		}
+		for _, param := range params {
+			param = strings.TrimSpace(param)
+			if param == "" {
 				continue
 			}
-			relVal := strings.Trim(strings.TrimSpace(v), `"`)
+			k, v, hasEq := strings.Cut(param, "=")
+			key := strings.TrimSpace(k)
+			if !hasEq || key == "" {
+				res.malformed = true
+				return res
+			}
+			if !strings.EqualFold(key, "rel") {
+				continue
+			}
+			relVal, ok := unquoteLinkParamValue(strings.TrimSpace(v))
+			if !ok {
+				res.malformed = true
+				return res
+			}
 			for _, token := range strings.Fields(relVal) {
 				switch strings.ToLower(token) {
 				case "prev", "first", "last":
-					hasPaginationRel = true
+					res.hasPaginationRel = true
 				case "next":
-					parsed, err := url.Parse(rawTarget)
-					if err != nil || parsed.RawQuery == "" {
-						return "", true, false, true
+					res.hasPaginationRel = true
+					nextEndpoint, validTarget := validateGitHubNextLinkTarget(rawTarget, expectedPath)
+					if !validTarget {
+						res.malformed = true
+						return res
 					}
-					if parsed.EscapedPath() != expectedPath && parsed.Path != expectedPath {
-						return "", true, false, true
+					if res.hasNext && res.nextEndpoint != nextEndpoint {
+						res.malformed = true
+						return res
 					}
-					return expectedPath + "?" + parsed.RawQuery, true, true, true
+					res.hasNext = true
+					res.nextEndpoint = nextEndpoint
 				}
 			}
 		}
 	}
-	return "", hasNext, false, hasPaginationRel
+	if !parsedAny {
+		res.malformed = true
+	}
+	return res
+}
+
+func splitRFC8288LinkParams(afterTarget string) (paramPart string, rest string, ok bool) {
+	trimmed := strings.TrimLeft(afterTarget, " \t")
+	if trimmed == "" {
+		return "", "", true
+	}
+	if trimmed[0] == ',' {
+		return "", trimmed[1:], true
+	}
+	if trimmed[0] != ';' {
+		return "", "", false
+	}
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+		} else if ch == ',' {
+			return trimmed[:i], trimmed[i+1:], true
+		}
+	}
+	if inQuote || escaped {
+		return "", "", false
+	}
+	return trimmed, "", true
+}
+
+func splitUnquotedSemicolons(paramPart string) ([]string, bool) {
+	if strings.TrimSpace(paramPart) == "" {
+		return nil, true
+	}
+	var out []string
+	start := 0
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(paramPart); i++ {
+		ch := paramPart[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+		} else if ch == ';' {
+			out = append(out, paramPart[start:i])
+			start = i + 1
+		}
+	}
+	if inQuote || escaped {
+		return nil, false
+	}
+	out = append(out, paramPart[start:])
+	return out, true
+}
+
+func unquoteLinkParamValue(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	if raw[0] != '"' {
+		if strings.ContainsRune(raw, '"') {
+			return "", false
+		}
+		return raw, true
+	}
+	if len(raw) < 2 || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(raw) - 2)
+	escaped := false
+	for i := 1; i < len(raw)-1; i++ {
+		ch := raw[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			return "", false
+		}
+		b.WriteByte(ch)
+	}
+	if escaped {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func validateGitHubNextLinkTarget(rawTarget, expectedPath string) (string, bool) {
+	parsed, err := url.Parse(rawTarget)
+	if err != nil || parsed.RawQuery == "" {
+		return "", false
+	}
+	if parsed.Scheme != "" || parsed.Host != "" {
+		scheme := strings.ToLower(parsed.Scheme)
+		if (scheme != "https" && scheme != "http") || parsed.Host == "" {
+			return "", false
+		}
+	}
+	if parsed.EscapedPath() != expectedPath && parsed.Path != expectedPath {
+		return "", false
+	}
+	q, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(q) == 0 {
+		return "", false
+	}
+	hasPaginationParam := false
+	if pageVals, hasPage := q["page"]; hasPage {
+		if len(pageVals) != 1 {
+			return "", false
+		}
+		n, convErr := strconv.Atoi(strings.TrimSpace(pageVals[0]))
+		if convErr != nil || n <= 0 {
+			return "", false
+		}
+		hasPaginationParam = true
+	}
+	for _, key := range []string{"after", "before", "since", "cursor"} {
+		if vals, ok := q[key]; ok {
+			if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+				return "", false
+			}
+			hasPaginationParam = true
+		}
+	}
+	if !hasPaginationParam {
+		return "", false
+	}
+	return expectedPath + "?" + parsed.RawQuery, true
 }
 
 // DeleteGitHubRepoWebhook removes a managed GitHub repository webhook.

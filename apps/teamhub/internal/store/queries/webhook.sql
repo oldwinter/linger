@@ -129,6 +129,20 @@ DELETE FROM webhook_endpoints
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhook_provisions p
+      WHERE p.webhook_endpoint_id = webhook_endpoints.id
+        AND p.status IN ('in_flight', 'uncertain')
+  )
+  AND (
+      managed = false
+      OR EXISTS (
+          SELECT 1
+          FROM managed_oauth_webhooks m
+          WHERE m.webhook_endpoint_id = webhook_endpoints.id
+      )
+  )
 RETURNING id;
 
 -- name: IsWebhookEndpointAuthorized :one
@@ -178,6 +192,37 @@ SELECT (
         )
     )
 )::boolean
+FROM webhook_endpoints e
+WHERE e.id = sqlc.arg(id)::text
+  AND e.tenant_id = sqlc.arg(tenant_id)::text
+  AND e.owner_actor_id = sqlc.arg(owner_actor_id)::text
+FOR SHARE OF e;
+
+-- name: LockWebhookEndpointForDeliveryShare :one
+-- Verifies endpoint authorization and returns its routing target columns while
+-- holding FOR SHARE on webhook_endpoints so both direct-Room and proactive
+-- delivery paths fail closed if the endpoint was concurrently deleted,
+-- disabled, disconnected, or retargeted after inbound admission.
+SELECT (
+    e.enabled
+    AND (
+        NOT e.managed
+        OR EXISTS (
+            SELECT 1
+            FROM managed_oauth_webhooks m
+            JOIN external_connections c
+              ON c.id = m.external_connection_id
+             AND c.status = 'active'
+             AND c.revision = m.connection_revision
+            WHERE m.webhook_endpoint_id = e.id
+              AND m.tenant_id = e.tenant_id
+              AND m.owner_actor_id = e.owner_actor_id
+              AND m.status = 'active'
+        )
+    )
+)::boolean AS authorized,
+e.target_room_id,
+e.target_agent_id
 FROM webhook_endpoints e
 WHERE e.id = sqlc.arg(id)::text
   AND e.tenant_id = sqlc.arg(tenant_id)::text
@@ -401,9 +446,12 @@ WHERE id = sqlc.arg(id)::text
 FOR UPDATE;
 
 -- name: ListPendingManagedOAuthWebhookCleanupsByConnection :many
+-- Lists all uncompleted (pending or failed) managed OAuth webhook cleanups for
+-- an upstream connection so Disconnect/Reauth cleanup never revokes OAuth
+-- credentials while a known remote hook remains unconfirmed.
 SELECT *
 FROM managed_oauth_webhook_cleanups
-WHERE status = 'pending'
+WHERE status IN ('pending', 'failed')
   AND upstream_connection_id = sqlc.arg(upstream_connection_id)::text
 ORDER BY created_at ASC, id ASC;
 
@@ -447,6 +495,14 @@ SELECT EXISTS (
     WHERE status = 'in_flight'
       AND expires_at > clock_timestamp()
       AND upstream_connection_id = sqlc.arg(upstream_connection_id)::text
+)::boolean;
+
+-- name: HasUnreconciledManagedOAuthWebhookProvisionByEndpoint :one
+SELECT EXISTS (
+    SELECT 1
+    FROM managed_oauth_webhook_provisions
+    WHERE webhook_endpoint_id = sqlc.arg(webhook_endpoint_id)::text
+      AND status IN ('in_flight', 'uncertain')
 )::boolean;
 
 -- name: ListUnreconciledManagedOAuthWebhookProvisionsByUpstream :many
@@ -521,7 +577,13 @@ WHERE id = sqlc.arg(id)::text;
 
 -- name: DeleteWebhookEndpointsByIDs :execrows
 DELETE FROM webhook_endpoints
-WHERE id = ANY(sqlc.arg(ids)::text[]);
+WHERE id = ANY(sqlc.arg(ids)::text[])
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhook_provisions p
+      WHERE p.webhook_endpoint_id = webhook_endpoints.id
+        AND p.status IN ('in_flight', 'uncertain')
+  );
 
 -- name: ListOwnerActiveOAuthConnectionsForProvider :many
 SELECT conn.id,

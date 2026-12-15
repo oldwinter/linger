@@ -503,15 +503,24 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 	if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
 		return err
 	}
-	if _, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
+	current, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
 		ID:           hookID,
 		TenantID:     auth.TenantID,
 		OwnerActorID: auth.OwnerActorID,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
+	}
+
+	hasUnreconciledProvision, provErr := queries.HasUnreconciledManagedOAuthWebhookProvisionByEndpoint(ctx, hookID)
+	if provErr != nil {
+		return provErr
+	}
+	if hasUnreconciledProvision {
+		return ErrManagedWebhookForbidden
 	}
 
 	managedRow, managedErr := queries.GetManagedOAuthWebhookByEndpoint(ctx, store.GetManagedOAuthWebhookByEndpointParams{
@@ -521,6 +530,11 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 	})
 	if managedErr != nil && !errors.Is(managedErr, pgx.ErrNoRows) {
 		return managedErr
+	}
+	// Staged managed endpoints without a committed managed_oauth_webhooks row
+	// belong to OAuth provisioning/reconciliation and must never be deleted by ID.
+	if current.Managed && errors.Is(managedErr, pgx.ErrNoRows) {
+		return ErrManagedWebhookForbidden
 	}
 	var cleanupID string
 	if managedErr == nil && strings.TrimSpace(managedRow.UpstreamConnectionID) != "" && strings.TrimSpace(managedRow.RemoteWebhookID) != "" {
@@ -552,7 +566,7 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 		OwnerActorID: auth.OwnerActorID,
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return ErrManagedWebhookForbidden
 		}
 		return err
 	}

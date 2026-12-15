@@ -546,7 +546,11 @@ func (r RRuleSchedule) effectiveMinutes(dtstartLocal time.Time) []int {
 
 func localHourStart(t time.Time, loc *time.Location) time.Time {
 	lt := t.In(loc)
-	return time.Date(lt.Year(), lt.Month(), lt.Day(), lt.Hour(), 0, 0, 0, loc).UTC()
+	h := time.Date(lt.Year(), lt.Month(), lt.Day(), lt.Hour(), 0, 0, 0, loc).UTC()
+	if h.After(t.UTC()) {
+		h = h.Add(-time.Hour)
+	}
+	return h
 }
 
 func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *time.Location) (time.Time, error) {
@@ -554,10 +558,10 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 	minutes := r.effectiveMinutes(dtstartLocal)
 
 	// Pure hourly recurrence when no calendar day/hour filters are active.
-	// Align to local hour start in loc, and whenever a sub-hour DST transition
-	// (such as Australia/Lord_Howe +10:30 -> +11:00) shifts local minute away
-	// from :00, rebuild the candidate from local wall-clock (Y, M, D, H, m) and
-	// skip non-existent spring-forward local times instead of landing on :30.
+	// Across DST transitions (including 30-minute shifts such as Australia/Lord_Howe
+	// +10:30 <-> +11:00), enumerate candidate slots using both pre- and post-transition
+	// UTC offsets so no valid firing point is missed and no nonexistent wall-clock
+	// time is emitted, regardless of the anchor's seasonal UTC offset.
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
 		step := time.Duration(r.Interval) * time.Hour
 		baseHour := localHourStart(dtstartUTC, loc)
@@ -573,10 +577,10 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 		}
 		for {
 			hourUTC := baseHour.Add(time.Duration(k) * step)
-			if hourUTC.After(horizon.Add(time.Hour)) {
+			if hourUTC.After(horizon.Add(2 * time.Hour)) {
 				break
 			}
-			for _, cand := range hourlyHourSlots(hourUTC, minutes, loc) {
+			for _, cand := range hourlyStepSlots(hourUTC, r.Interval, minutes, loc) {
 				if cand.Before(dtstartUTC) || !cand.After(afterUTC) {
 					continue
 				}

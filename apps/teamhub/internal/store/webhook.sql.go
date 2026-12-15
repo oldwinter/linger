@@ -142,6 +142,20 @@ DELETE FROM webhook_endpoints
 WHERE id = $1::text
   AND tenant_id = $2::text
   AND owner_actor_id = $3::text
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhook_provisions p
+      WHERE p.webhook_endpoint_id = webhook_endpoints.id
+        AND p.status IN ('in_flight', 'uncertain')
+  )
+  AND (
+      managed = false
+      OR EXISTS (
+          SELECT 1
+          FROM managed_oauth_webhooks m
+          WHERE m.webhook_endpoint_id = webhook_endpoints.id
+      )
+  )
 RETURNING id
 `
 
@@ -161,6 +175,12 @@ func (q *Queries) DeleteWebhookEndpoint(ctx context.Context, arg DeleteWebhookEn
 const deleteWebhookEndpointsByIDs = `-- name: DeleteWebhookEndpointsByIDs :execrows
 DELETE FROM webhook_endpoints
 WHERE id = ANY($1::text[])
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhook_provisions p
+      WHERE p.webhook_endpoint_id = webhook_endpoints.id
+        AND p.status IN ('in_flight', 'uncertain')
+  )
 `
 
 func (q *Queries) DeleteWebhookEndpointsByIDs(ctx context.Context, ids []string) (int64, error) {
@@ -576,6 +596,22 @@ type HasRecentWebhookDeliveryByDedupeKeyParams struct {
 
 func (q *Queries) HasRecentWebhookDeliveryByDedupeKey(ctx context.Context, arg HasRecentWebhookDeliveryByDedupeKeyParams) (bool, error) {
 	row := q.db.QueryRow(ctx, hasRecentWebhookDeliveryByDedupeKey, arg.WebhookID, arg.DedupeKey, arg.Since)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const hasUnreconciledManagedOAuthWebhookProvisionByEndpoint = `-- name: HasUnreconciledManagedOAuthWebhookProvisionByEndpoint :one
+SELECT EXISTS (
+    SELECT 1
+    FROM managed_oauth_webhook_provisions
+    WHERE webhook_endpoint_id = $1::text
+      AND status IN ('in_flight', 'uncertain')
+)::boolean
+`
+
+func (q *Queries) HasUnreconciledManagedOAuthWebhookProvisionByEndpoint(ctx context.Context, webhookEndpointID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUnreconciledManagedOAuthWebhookProvisionByEndpoint, webhookEndpointID)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -1004,11 +1040,14 @@ func (q *Queries) ListOwnerActiveOAuthConnectionsForProvider(ctx context.Context
 const listPendingManagedOAuthWebhookCleanupsByConnection = `-- name: ListPendingManagedOAuthWebhookCleanupsByConnection :many
 SELECT id, tenant_id, owner_actor_id, external_connection_id, upstream_connection_id, provider, target_scope, remote_webhook_id, status, attempts, last_error_code, created_at, updated_at
 FROM managed_oauth_webhook_cleanups
-WHERE status = 'pending'
+WHERE status IN ('pending', 'failed')
   AND upstream_connection_id = $1::text
 ORDER BY created_at ASC, id ASC
 `
 
+// Lists all uncompleted (pending or failed) managed OAuth webhook cleanups for
+// an upstream connection so Disconnect/Reauth cleanup never revokes OAuth
+// credentials while a known remote hook remains unconfirmed.
 func (q *Queries) ListPendingManagedOAuthWebhookCleanupsByConnection(ctx context.Context, upstreamConnectionID string) ([]ManagedOauthWebhookCleanup, error) {
 	rows, err := q.db.Query(ctx, listPendingManagedOAuthWebhookCleanupsByConnection, upstreamConnectionID)
 	if err != nil {
@@ -1349,6 +1388,57 @@ func (q *Queries) LockWebhookEndpointAuthorizedForShare(ctx context.Context, arg
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const lockWebhookEndpointForDeliveryShare = `-- name: LockWebhookEndpointForDeliveryShare :one
+SELECT (
+    e.enabled
+    AND (
+        NOT e.managed
+        OR EXISTS (
+            SELECT 1
+            FROM managed_oauth_webhooks m
+            JOIN external_connections c
+              ON c.id = m.external_connection_id
+             AND c.status = 'active'
+             AND c.revision = m.connection_revision
+            WHERE m.webhook_endpoint_id = e.id
+              AND m.tenant_id = e.tenant_id
+              AND m.owner_actor_id = e.owner_actor_id
+              AND m.status = 'active'
+        )
+    )
+)::boolean AS authorized,
+e.target_room_id,
+e.target_agent_id
+FROM webhook_endpoints e
+WHERE e.id = $1::text
+  AND e.tenant_id = $2::text
+  AND e.owner_actor_id = $3::text
+FOR SHARE OF e
+`
+
+type LockWebhookEndpointForDeliveryShareParams struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+type LockWebhookEndpointForDeliveryShareRow struct {
+	Authorized    bool        `json:"authorized"`
+	TargetRoomID  pgtype.Text `json:"target_room_id"`
+	TargetAgentID pgtype.Text `json:"target_agent_id"`
+}
+
+// Verifies endpoint authorization and returns its routing target columns while
+// holding FOR SHARE on webhook_endpoints so both direct-Room and proactive
+// delivery paths fail closed if the endpoint was concurrently deleted,
+// disabled, disconnected, or retargeted after inbound admission.
+func (q *Queries) LockWebhookEndpointForDeliveryShare(ctx context.Context, arg LockWebhookEndpointForDeliveryShareParams) (LockWebhookEndpointForDeliveryShareRow, error) {
+	row := q.db.QueryRow(ctx, lockWebhookEndpointForDeliveryShare, arg.ID, arg.TenantID, arg.OwnerActorID)
+	var i LockWebhookEndpointForDeliveryShareRow
+	err := row.Scan(&i.Authorized, &i.TargetRoomID, &i.TargetAgentID)
+	return i, err
 }
 
 const lockWebhookEndpointForOwner = `-- name: LockWebhookEndpointForOwner :one
