@@ -12,6 +12,9 @@ import (
 // ErrBlobNotFound is returned when an object key does not exist in a BlobStore.
 var ErrBlobNotFound = errors.New("blob not found")
 
+// ErrBlobTooLarge is returned when a fetched blob exceeds the configured size limit.
+var ErrBlobTooLarge = errors.New("blob exceeds maximum size")
+
 // BlobStore abstracts encrypted object and static asset persistence across
 // local disk and S3-compatible object storage backends.
 type BlobStore interface {

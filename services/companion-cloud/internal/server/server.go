@@ -55,7 +55,11 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	case config.BlobBackendLocal:
 		blobs, err = storage.NewLocalBlobStore(filepath.Join(cfg.DataDir, "blobs"))
 	case config.BlobBackendS3:
-		blobs, err = storage.NewS3BlobStore(cfg.S3, nil)
+		s3Cfg := cfg.S3
+		if s3Cfg.MaxBlobBytes <= 0 {
+			s3Cfg.MaxBlobBytes = cfg.MaxBlobBytes
+		}
+		blobs, err = storage.NewS3BlobStore(s3Cfg, nil)
 	default:
 		err = fmt.Errorf("unsupported blob backend %q", cfg.BlobBackend)
 	}

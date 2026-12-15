@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,9 +27,47 @@ const (
 	defaultMaxFailoverAttempts = 3
 	defaultLatencyWeight       = 0.25
 	defaultProxyRequestTimeout = 5 * time.Minute
+	defaultSSEWriteTimeout     = 15 * time.Second
 	maxChatRequestBytes        = 16 << 20
 	maxChatResponseBytes       = 32 << 20
+	maxSSELineBytes            = 4 << 20
+	sseReaderBufferSize        = 32 * 1024
 )
+
+var (
+	// ErrSSELineTooLarge indicates an upstream SSE node emitted a single line
+	// exceeding maxSSELineBytes without a newline delimiter.
+	ErrSSELineTooLarge = errors.New("inferencepool: upstream SSE line exceeds size limit")
+
+	sseReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, sseReaderBufferSize)
+		},
+	}
+)
+
+type clientWriteError struct {
+	err error
+}
+
+func (e *clientWriteError) Error() string {
+	if e == nil || e.err == nil {
+		return "downstream SSE write failed"
+	}
+	return e.err.Error()
+}
+
+func (e *clientWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func isClientWriteError(err error) bool {
+	var cwErr *clientWriteError
+	return errors.As(err, &cwErr)
+}
 
 // CallerContext identifies the member making an inference request.
 type CallerContext struct {
@@ -65,6 +104,7 @@ type Config struct {
 	MaxFailoverAttempts     int
 	LatencyWeight           float64
 	RequestTimeout          time.Duration
+	SSEWriteTimeout         time.Duration
 
 	QuotaPolicies   QuotaPolicies
 	QuotaStore      QuotaStore
@@ -127,6 +167,9 @@ func NewPool(cfg Config) *Pool {
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultProxyRequestTimeout
+	}
+	if cfg.SSEWriteTimeout <= 0 {
+		cfg.SSEWriteTimeout = defaultSSEWriteTimeout
 	}
 	nowFn := cfg.Clock
 	if nowFn == nil {
@@ -237,7 +280,12 @@ func (p *Pool) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := p.ProxyChatCompletions(r.Context(), caller, body, w); err != nil {
+	metrics, err := p.ProxyChatCompletions(r.Context(), caller, body, w)
+	if err != nil {
+		if metrics.StatusCode != 0 {
+			// Response headers/body have already been committed to w (mid-stream failure).
+			return
+		}
 		var poolErr *PoolError
 		if errors.As(err, &poolErr) {
 			WriteJSONError(w, poolErr)
@@ -371,7 +419,17 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 			}
 
 			committed = true
-			p.recordNodeSuccess(lease.nodeID, lease.halfOpen, ttft)
+			switch {
+			case streamErr == nil:
+				p.recordNodeSuccess(lease.nodeID, lease.halfOpen, ttft)
+			case ctx.Err() != nil || isClientWriteError(streamErr):
+				// Downstream client canceled or stalled past SSE write deadline:
+				// do not penalize or falsely promote upstream node health.
+			default:
+				// Upstream stream errored mid-stream (e.g., reset or oversized SSE line):
+				// record node failure rather than falsely recording success.
+				p.recordNodeFailure(lease.nodeID, lease.halfOpen, streamErr)
+			}
 			_ = p.quotaStore.CommitUsage(ctx, reservation, usage)
 
 			metrics := CompletionMetrics{
@@ -392,6 +450,12 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 			lease = nil
 			if p.cfg.UsageCallback != nil {
 				p.cfg.UsageCallback(ctx, metrics)
+			}
+			if streamErr != nil {
+				if ctx.Err() != nil {
+					return metrics, ctx.Err()
+				}
+				return metrics, streamErr
 			}
 			return metrics, nil
 		}
@@ -495,12 +559,45 @@ func (p *Pool) sendUpstreamChatRequest(ctx context.Context, lease *slotLease, bo
 	return p.proxyClient.Do(req)
 }
 
+func readBoundedSSELine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxSSELineBytes
+	}
+	frag, err := reader.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(frag) > maxBytes {
+			return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
+		}
+		return frag, err
+	}
+	if len(frag) > maxBytes {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
+	}
+	buf := make([]byte, 0, min(len(frag)*2, maxBytes))
+	buf = append(buf, frag...)
+	for {
+		frag, err = reader.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
+		}
+		buf = append(buf, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, err
+		}
+	}
+}
+
 func (p *Pool) streamSSEResponse(resp *http.Response, w http.ResponseWriter, nodeID string, dispatchStart time.Time) (TokenUsage, time.Duration, bool, error) {
-	reader := bufio.NewReaderSize(resp.Body, 32*1024)
+	reader := sseReaderPool.Get().(*bufio.Reader)
+	reader.Reset(resp.Body)
+	defer func() {
+		reader.Reset(nil)
+		sseReaderPool.Put(reader)
+	}()
 
 	// Read the first SSE line/chunk before committing response headers so an
-	// upstream crash before the first byte can still trigger clean failover.
-	firstChunk, firstErr := reader.ReadBytes('\n')
+	// upstream crash or oversized line before the first byte can still trigger clean failover.
+	firstChunk, firstErr := readBoundedSSELine(reader, maxSSELineBytes)
 	if len(firstChunk) == 0 && firstErr != nil {
 		return TokenUsage{}, 0, false, firstErr
 	}
@@ -510,12 +607,41 @@ func (p *Pool) streamSSEResponse(resp *http.Response, w http.ResponseWriter, nod
 	if ct == "" {
 		ct = "text/event-stream"
 	}
+
+	rc := http.NewResponseController(w)
+	writeTimeout := p.cfg.SSEWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultSSEWriteTimeout
+	}
+	deadlineSupported := true
+	setWriteDeadline := func() error {
+		if !deadlineSupported {
+			return nil
+		}
+		if err := rc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+			if errors.Is(err, http.ErrNotSupported) {
+				deadlineSupported = false
+				return nil
+			}
+			return &clientWriteError{err: err}
+		}
+		return nil
+	}
+
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("X-Linger-Pool-Node", nodeID)
+	if err := setWriteDeadline(); err != nil {
+		return TokenUsage{}, ttft, false, err
+	}
 	w.WriteHeader(resp.StatusCode)
+	defer func() {
+		if deadlineSupported {
+			_ = rc.SetWriteDeadline(time.Time{})
+		}
+	}()
 
 	flusher, canFlush := w.(http.Flusher)
 	var usage TokenUsage
@@ -527,8 +653,11 @@ func (p *Pool) streamSSEResponse(resp *http.Response, w http.ResponseWriter, nod
 		if parsed, ok := parseSSEUsageLine(chunk); ok {
 			usage = parsed
 		}
-		if _, err := w.Write(chunk); err != nil {
+		if err := setWriteDeadline(); err != nil {
 			return err
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return &clientWriteError{err: err}
 		}
 		if canFlush {
 			flusher.Flush()
@@ -547,7 +676,7 @@ func (p *Pool) streamSSEResponse(resp *http.Response, w http.ResponseWriter, nod
 	}
 
 	for {
-		chunk, err := reader.ReadBytes('\n')
+		chunk, err := readBoundedSSELine(reader, maxSSELineBytes)
 		if len(chunk) > 0 {
 			if writeErr := processChunk(chunk); writeErr != nil {
 				return usage, ttft, true, writeErr
@@ -580,7 +709,7 @@ func (p *Pool) extractCaller(r *http.Request) (CallerContext, error) {
 }
 
 func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody []byte, err error) {
-	var payload map[string]any
+	var payload map[string]json.RawMessage
 	if unmarshalErr := json.Unmarshal(rawBody, &payload); unmarshalErr != nil {
 		return "", false, nil, &PoolError{
 			Code:       ErrCodeInvalidRequest,
@@ -589,8 +718,16 @@ func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody 
 			Err:        ErrInvalidRequest,
 		}
 	}
-	rawModel, ok := payload["model"].(string)
-	if !ok || strings.TrimSpace(rawModel) == "" {
+	if payload == nil {
+		return "", false, nil, &PoolError{
+			Code:       ErrCodeInvalidRequest,
+			Message:    "model field is required",
+			HTTPStatus: http.StatusBadRequest,
+			Err:        ErrInvalidRequest,
+		}
+	}
+	var rawModel string
+	if modelJSON, ok := payload["model"]; !ok || json.Unmarshal(modelJSON, &rawModel) != nil || strings.TrimSpace(rawModel) == "" {
 		return "", false, nil, &PoolError{
 			Code:       ErrCodeInvalidRequest,
 			Message:    "model field is required",
@@ -599,8 +736,9 @@ func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody 
 		}
 	}
 	model = strings.TrimSpace(rawModel)
-	if rawStream, exists := payload["stream"]; exists {
-		if b, isBool := rawStream.(bool); isBool {
+	if rawStreamJSON, exists := payload["stream"]; exists {
+		var b bool
+		if json.Unmarshal(rawStreamJSON, &b) == nil {
 			stream = b
 		}
 	}
@@ -609,15 +747,35 @@ func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody 
 	}
 
 	// Ensure stream_options.include_usage is enabled so upstream servers emit
-	// exact token usage in the final SSE chunk while preserving caller options.
-	streamOpts, ok := payload["stream_options"].(map[string]any)
-	if !ok || streamOpts == nil {
-		streamOpts = make(map[string]any, 1)
+	// exact token usage in the final SSE chunk while preserving caller options
+	// and forwarding heavy nested fields (messages, tools, attachments) as raw JSON.
+	var streamOpts map[string]json.RawMessage
+	if optsJSON, exists := payload["stream_options"]; exists {
+		if json.Unmarshal(optsJSON, &streamOpts) == nil && streamOpts != nil {
+			if incJSON, ok := streamOpts["include_usage"]; ok {
+				var inc bool
+				if json.Unmarshal(incJSON, &inc) == nil && inc {
+					return model, true, rawBody, nil
+				}
+			}
+		}
 	}
-	streamOpts["include_usage"] = true
-	payload["stream_options"] = streamOpts
+	if streamOpts == nil {
+		streamOpts = make(map[string]json.RawMessage, 1)
+	}
+	streamOpts["include_usage"] = json.RawMessage("true")
+	encodedOpts, marshalErr := json.Marshal(streamOpts)
+	if marshalErr != nil {
+		return "", false, nil, &PoolError{
+			Code:       ErrCodeInvalidRequest,
+			Message:    fmt.Sprintf("re-encode streaming request: %v", marshalErr),
+			HTTPStatus: http.StatusBadRequest,
+			Err:        ErrInvalidRequest,
+		}
+	}
+	payload["stream_options"] = json.RawMessage(encodedOpts)
 
-	encoded, marshalErr := json.Marshal(payload)
+	encoded, marshalErr := marshalRawJSONObject(payload)
 	if marshalErr != nil {
 		return "", false, nil, &PoolError{
 			Code:       ErrCodeInvalidRequest,
@@ -627,6 +785,58 @@ func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody 
 		}
 	}
 	return model, true, encoded, nil
+}
+
+// marshalRawJSONObject encodes a map of already-validated json.RawMessage values
+// into a single pre-sized buffer without re-parsing or compacting large nested
+// values such as messages, tools, or base64 attachments.
+func marshalRawJSONObject(payload map[string]json.RawMessage) ([]byte, error) {
+	keys := make([]string, 0, len(payload))
+	total := 2 // '{' and '}'
+	for k, v := range payload {
+		keys = append(keys, k)
+		total += len(k) + len(v) + 4 // '"', '"', ':', ','
+	}
+	slices.Sort(keys)
+
+	buf := make([]byte, 0, total)
+	buf = append(buf, '{')
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		var err error
+		buf, err = appendJSONKey(buf, k)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, ':')
+		buf = append(buf, payload[k]...)
+	}
+	buf = append(buf, '}')
+	return buf, nil
+}
+
+func appendJSONKey(buf []byte, s string) ([]byte, error) {
+	simple := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			simple = false
+			break
+		}
+	}
+	if simple {
+		buf = append(buf, '"')
+		buf = append(buf, s...)
+		buf = append(buf, '"')
+		return buf, nil
+	}
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	return append(buf, encoded...), nil
 }
 
 type usagePayloadJSON struct {

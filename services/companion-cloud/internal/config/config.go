@@ -100,6 +100,7 @@ type S3Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	ForcePathStyle  bool
+	MaxBlobBytes    int64
 }
 
 // BillingConfig holds provider credentials and product-to-plan mappings.
@@ -219,6 +220,9 @@ func LoadFromEnv() Config {
 	if v := envInt64("COMPANION_MAX_BLOB_BYTES"); v > 0 {
 		cfg.MaxBlobBytes = v
 	}
+	if cfg.S3.MaxBlobBytes <= 0 {
+		cfg.S3.MaxBlobBytes = cfg.MaxBlobBytes
+	}
 	if v := envInt64("COMPANION_MAX_GARDEN_BYTES"); v > 0 {
 		cfg.MaxGardenZipBytes = v
 	}
@@ -292,6 +296,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBlobBytes <= 0 {
 		c.MaxBlobBytes = 64 * 1024 * 1024
+	}
+	if c.S3.MaxBlobBytes <= 0 {
+		c.S3.MaxBlobBytes = c.MaxBlobBytes
 	}
 	if c.MaxGardenZipBytes <= 0 {
 		c.MaxGardenZipBytes = 64 * 1024 * 1024
