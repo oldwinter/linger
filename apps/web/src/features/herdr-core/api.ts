@@ -926,20 +926,39 @@ export function createHerdrCoreClient(
         }
         throw new HerdrCoreApiError({
           status: response.status,
-          kind: classifyHttpError(response.status, code, message),
+          kind:
+            response.status === 404 && code?.toUpperCase() === "NOT_FOUND"
+              ? "not_implemented"
+              : classifyHttpError(response.status, code, message),
           code,
           message,
         });
       }
 
-      handlers.onOpen?.();
-
       const body = response.body;
-      if (!body) {
-        return;
+      if (
+        !body ||
+        response.headers
+          .get("content-type")
+          ?.split(";")[0]
+          ?.trim()
+          .toLowerCase() !== "text/event-stream"
+      ) {
+        void body?.cancel().catch(() => undefined);
+        throw new HerdrCoreApiError({
+          status: response.status,
+          kind: "unavailable",
+          message: "Expected a terminal event stream.",
+        });
       }
 
       const reader = body.getReader();
+      let opened = false;
+      const cancel = () => {
+        void reader.cancel().catch(() => undefined);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
       const decoder = new TextDecoder();
       let buffer = "";
       let currentEvent = "message";
@@ -955,7 +974,11 @@ export function createHerdrCoreClient(
         currentEvent = "message";
         dataLines = [];
         const parsed = parseHerdrCoreSseEvent(eventType, rawData);
-        if (parsed) {
+        if (parsed && !signal?.aborted) {
+          if (!opened && parsed.kind === "snapshot") {
+            opened = true;
+            handlers.onOpen?.();
+          }
           handlers.onMessage(parsed);
         }
       };
@@ -998,6 +1021,7 @@ export function createHerdrCoreClient(
         }
         flushEvent();
       } finally {
+        signal?.removeEventListener("abort", cancel);
         reader.releaseLock();
       }
     },
@@ -1008,9 +1032,6 @@ function parseHerdrCoreSseEvent(
   eventType: string,
   rawData: string,
 ): HerdrCoreEventStreamMessage | null {
-  if (eventType === "heartbeat") {
-    return { kind: "heartbeat" };
-  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawData);
@@ -1021,14 +1042,34 @@ function parseHerdrCoreSseEvent(
     return null;
   }
   const obj = parsed as Record<string, unknown>;
+  if (eventType === "heartbeat") return { kind: "heartbeat" };
+  if (
+    typeof obj.seq !== "number" ||
+    !Number.isSafeInteger(obj.seq) ||
+    obj.seq < 0
+  )
+    return null;
+  if (
+    eventType === "snapshot" ||
+    (eventType === "missed" && "terminals" in obj)
+  ) {
+    if (
+      !Array.isArray(obj.terminals) ||
+      !obj.terminals.every(
+        (term) =>
+          typeof term?.address === "string" &&
+          term.address.trim() &&
+          typeof term.state === "string",
+      )
+    )
+      return null;
+  }
   if (eventType === "snapshot") {
     return {
       kind: "snapshot",
       snapshot: {
-        seq: typeof obj.seq === "number" ? obj.seq : 0,
-        terminals: Array.isArray(obj.terminals)
-          ? (obj.terminals as HerdrCoreTerminal[])
-          : [],
+        seq: obj.seq,
+        terminals: obj.terminals as HerdrCoreTerminal[],
       },
     };
   }
@@ -1036,7 +1077,7 @@ function parseHerdrCoreSseEvent(
     return {
       kind: "missed",
       missed: {
-        seq: typeof obj.seq === "number" ? obj.seq : 0,
+        seq: obj.seq,
         ...(Array.isArray(obj.terminals)
           ? { terminals: obj.terminals as HerdrCoreTerminal[] }
           : {}),
@@ -1049,7 +1090,7 @@ function parseHerdrCoreSseEvent(
     return {
       kind: "event",
       event: {
-        seq: typeof obj.seq === "number" ? obj.seq : 0,
+        seq: obj.seq,
         ...(typeof obj.terminal === "string" ? { terminal: obj.terminal } : {}),
         type: obj.type,
         data: obj.data,

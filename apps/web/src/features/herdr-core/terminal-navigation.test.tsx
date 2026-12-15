@@ -82,7 +82,7 @@ it("launches a shell in one click from the zero-jargon launcher without requirin
 
   // Clicking Open Terminal launches immediately (defaults to user home, no cwd required).
   fireEvent.click(openTerminal);
-  expect(client.launchTerminal).toHaveBeenCalledWith({});
+  expect(client.launchTerminal).toHaveBeenCalledWith({ on: "local" });
 
   // Coding assistant cards (Claude Code / Codex / Pi) are directly available.
   expect(screen.getByTestId("launcher-agent-claude")).toBeVisible();

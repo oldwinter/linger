@@ -55,16 +55,22 @@ third_party/licenses/.
      via Fontsource:
      https://github.com/vercel/geist-font,
      https://github.com/notofonts/noto-cjk, and
-     https://github.com/JetBrains/JetBrainsMono (Copyright 2020 JetBrains s.r.o.)
+     https://github.com/JetBrains/JetBrainsMono
+     Copyright 2020 The JetBrains Mono Project Authors
      License text: third_party/licenses/OFL-1.1.txt
    - Symbols Nerd Font Mono subset (MIT License), derived from
      ryanoasis/nerd-fonts v3.5.1 (NerdFontsSymbolsOnly):
      https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1
      Copyright (c) 2014 Ryan L McIntyre.
-     Subsetted to Powerline, Devicons, Seti-UI, Octicons, Font Logos, and core
-     terminal glyphs at:
-     apps/web/src/features/herdr-core/assets/SymbolsNerdFontMono-subset.woff2
-     License text: third_party/licenses/nerd-fonts-MIT.txt
+     Converted to WOFF2 with fonttools subset. Only Powerline Symbols
+     (Copyright 2013 Kim Silkebækken and other contributors) and Powerline
+     Extra Symbols (Copyright 2016 Ryan L McIntyre) are retained.
+     Source and glyph map: https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs
+     https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/glyphnames.json
+     Unicode ranges: E0A0-E0A3, E0B0-E0C8, E0CA, E0CC-E0D2, E0D4, E0D6-E0D7.
+     Output: apps/web/src/features/herdr-core/assets/SymbolsNerdFontMono-subset.woff2
+     License texts: third_party/licenses/nerd-fonts-MIT.txt,
+     third_party/licenses/powerline-symbols.txt and third_party/licenses/powerline-extra.txt
    - libvips via sharp, dynamically linked and not modified (LGPL):
      https://github.com/libvips/libvips and
      https://github.com/lovell/sharp-libvips.

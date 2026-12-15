@@ -146,7 +146,15 @@ export function applyHerdrCoreEvent(
   const index = prev.terminals.findIndex((t) => t.address === address);
 
   if (event.type === "removed") {
-    if (index === -1) return { next: prev };
+    if (index === -1) {
+      if (options.includeFinished) return { next: prev };
+      return {
+        next: {
+          ...prev,
+          hidden_finished: Math.max(0, (prev.hidden_finished ?? 0) - 1),
+        },
+      };
+    }
     return {
       next: {
         ...prev,
@@ -293,10 +301,11 @@ export function applyHerdrCoreEvent(
 export function deriveStatusFromTerminals(
   prev: HerdrCoreStatusResponse | undefined,
   terminals: readonly HerdrCoreTerminal[],
+  hiddenFinished = 0,
 ): HerdrCoreStatusResponse | undefined {
   if (!prev) return prev;
   let liveCount = 0;
-  let finishedCount = 0;
+  let finishedCount = hiddenFinished;
   let blockedCount = 0;
   let workingCount = 0;
   for (const term of terminals) {
@@ -313,7 +322,7 @@ export function deriveStatusFromTerminals(
     prev.live_count === liveCount &&
     prev.blocked_count === blockedCount &&
     prev.working_count === workingCount &&
-    prev.finished_count >= finishedCount
+    prev.finished_count === finishedCount
   ) {
     return prev;
   }
@@ -322,7 +331,7 @@ export function deriveStatusFromTerminals(
     live_count: liveCount,
     blocked_count: blockedCount,
     working_count: workingCount,
-    finished_count: Math.max(prev.finished_count, finishedCount),
+    finished_count: finishedCount,
   };
 }
 
@@ -354,7 +363,13 @@ export function useHerdrCoreEvents({
   // Subscribe to TeamHub's global /v0/events "herdr-core" invalidation hints
   // as an instant wake signal when running through TeamHub relay.
   useEffect(() => {
-    if (!enabled || !teamHubEvents) return;
+    if (
+      !enabled ||
+      !teamHubEvents ||
+      client.transportMode !== "teamhub_relay" ||
+      state === "connected"
+    )
+      return;
     return teamHubEvents.subscribeSignals((signal) => {
       if (
         (signal.type === "resource.invalidated" &&
@@ -363,14 +378,30 @@ export function useHerdrCoreEvents({
         signal.type === "stream.resync"
       ) {
         void queryClient.invalidateQueries({
-          queryKey: ["herdr-core", "terminals", computerId],
+          queryKey: [
+            "herdr-core",
+            "terminals",
+            computerId,
+            client.transportMode,
+            includeFinished,
+          ],
+          exact: true,
         });
         void queryClient.invalidateQueries({
-          queryKey: ["herdr-core", "status", computerId],
+          queryKey: ["herdr-core", "status", computerId, client.transportMode],
+          exact: true,
         });
       }
     });
-  }, [computerId, enabled, queryClient, teamHubEvents]);
+  }, [
+    client.transportMode,
+    computerId,
+    enabled,
+    includeFinished,
+    queryClient,
+    teamHubEvents,
+    state,
+  ]);
 
   // Effect keyed strictly on resource identity (never UI callbacks).
   useEffect(() => {
@@ -397,7 +428,9 @@ export function useHerdrCoreEvents({
     let cancelled = false;
     let unsupported = false;
     let connected = false;
-    let lastSeq = 0;
+    let hasSnapshot = false;
+    let watchdog: number | undefined;
+    let reconciliation: AbortController | undefined;
     let retryAttempt = 0;
     let retryTimer: number | null = null;
     let activeController: AbortController | null = null;
@@ -413,121 +446,205 @@ export function useHerdrCoreEvents({
       if (!next) return;
       queryClient.setQueryData<HerdrCoreStatusResponse>(
         statusQueryKey,
-        (prev) => deriveStatusFromTerminals(prev, next.terminals),
+        (prev) =>
+          deriveStatusFromTerminals(
+            prev,
+            next.terminals,
+            includeFinished ? 0 : next.hidden_finished,
+          ),
       );
+    };
+
+    const stopStream = () => {
+      window.clearTimeout(watchdog);
+      reconciliation?.abort();
+      reconciliation = undefined;
+      const previous = activeController;
+      activeController = null;
+      connected = false;
+      previous?.abort();
+    };
+
+    // A list request started before a patch must never commit after it, even
+    // when a transport ignores abort. Cancelling the Query also stops its retryer.
+    const cancelReads = () => {
+      let pending = false;
+      for (const queryKey of [terminalsQueryKey, statusQueryKey]) {
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+          pending = true;
+          void queryClient.cancelQueries(
+            { queryKey, exact: true },
+            { revert: true },
+          );
+        }
+      }
+      return pending;
+    };
+
+    // hc snapshots contain only live terminals. On recovery refresh metadata and
+    // finished history, leaving live rows under stream ownership throughout.
+    const reconcile = () => {
+      reconciliation?.abort();
+      const controller = new AbortController();
+      reconciliation = controller;
+      const { signal } = controller;
+      void Promise.all([
+        client.getStatus(signal),
+        client.listTerminals({ all: includeFinished }, signal),
+      ])
+        .then(([status, list]) => {
+          if (signal.aborted) return;
+          reconciliation = undefined;
+          const current =
+            queryClient.getQueryData<HerdrCoreTerminalsResponse>(
+              terminalsQueryKey,
+            );
+          if (!current) return;
+          const next = applyHerdrCoreSnapshot(
+            list,
+            {
+              seq: 0,
+              terminals: current.terminals.filter(
+                (term) => term.state === "live",
+              ),
+            },
+            { includeFinished },
+          );
+          queryClient.setQueryData(terminalsQueryKey, next);
+          queryClient.setQueryData(
+            statusQueryKey,
+            deriveStatusFromTerminals(
+              status,
+              next.terminals,
+              includeFinished ? 0 : next.hidden_finished,
+            ),
+          );
+        })
+        .catch(() => {
+          if (!signal.aborted) {
+            stopStream();
+            scheduleReconnect();
+          }
+        });
     };
 
     const openStream = () => {
       if (cancelled || unsupported) return;
       clearRetryTimer();
-      activeController?.abort();
+      stopStream();
       const controller = new AbortController();
       activeController = controller;
+      let lastSeq: number | undefined;
       setState(retryAttempt > 0 ? "reconnecting" : "connecting");
-
+      const disconnected = (error?: unknown) => {
+        if (cancelled || activeController !== controller) return;
+        stopStream();
+        if (
+          error instanceof HerdrCoreApiError &&
+          error.kind === "not_implemented"
+        ) {
+          unsupported = true;
+          setState("unsupported");
+          return;
+        }
+        scheduleReconnect();
+      };
+      const armWatchdog = () => {
+        window.clearTimeout(watchdog);
+        // Allow two missed hc heartbeats plus scheduling jitter.
+        watchdog = window.setTimeout(disconnected, connected ? 35_000 : 20_000);
+      };
+      armWatchdog();
       void subscribeFn(
         {
-          onOpen: () => {
-            if (cancelled || activeController !== controller) return;
-            connected = true;
-            retryAttempt = 0;
-            setState("connected");
-          },
           onMessage: (message) => {
             if (cancelled || activeController !== controller) return;
-            if (message.kind === "heartbeat") return;
-            if (message.kind === "snapshot") {
-              lastSeq = message.snapshot.seq;
+            if (message.kind === "heartbeat") {
+              if (connected) armWatchdog();
+              return;
+            }
+            if (!connected && message.kind !== "snapshot") return;
+            const seq =
+              message.kind === "snapshot"
+                ? message.snapshot.seq
+                : message.kind === "missed"
+                  ? message.missed.seq
+                  : message.event.seq;
+            if (lastSeq !== undefined && seq <= lastSeq) return;
+            lastSeq = seq;
+            const pending = cancelReads();
+            if (message.kind !== "event") {
+              const snapshot =
+                message.kind === "snapshot" ? message.snapshot : message.missed;
+              if (!snapshot.terminals) {
+                disconnected();
+                return;
+              }
+              const refresh =
+                pending || hasSnapshot || message.kind === "missed";
+              hasSnapshot = true;
+              connected = true;
+              retryAttempt = 0;
+              setState("connected");
+              armWatchdog();
+              const terminals = snapshot.terminals;
               const updated =
                 queryClient.setQueryData<HerdrCoreTerminalsResponse>(
                   terminalsQueryKey,
                   (prev) =>
-                    applyHerdrCoreSnapshot(prev, message.snapshot, {
-                      includeFinished,
-                    }),
+                    applyHerdrCoreSnapshot(
+                      prev,
+                      { seq, terminals },
+                      { includeFinished },
+                    ),
                 );
               syncStatusCounts(updated);
+              if (refresh) reconcile();
               return;
             }
-            if (message.kind === "missed") {
-              lastSeq = message.missed.seq;
-              if (message.missed.terminals) {
-                const updated =
-                  queryClient.setQueryData<HerdrCoreTerminalsResponse>(
-                    terminalsQueryKey,
-                    (prev) =>
-                      applyHerdrCoreSnapshot(
-                        prev,
-                        {
-                          seq: message.missed.seq,
-                          terminals: message.missed.terminals!,
-                        },
-                        { includeFinished },
-                      ),
-                  );
-                syncStatusCounts(updated);
-              } else {
-                void queryClient.invalidateQueries({
-                  queryKey: terminalsQueryKey,
-                });
-              }
-              return;
-            }
+            armWatchdog();
             const ev = message.event;
-            if (ev.seq > 0 && ev.seq <= lastSeq) {
-              return;
-            }
-            if (ev.seq > lastSeq) {
-              lastSeq = ev.seq;
-            }
-            let needsRefetch = false;
-            let docChanged: string | undefined;
-            const updated =
-              queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+            const prev =
+              queryClient.getQueryData<HerdrCoreTerminalsResponse>(
                 terminalsQueryKey,
-                (prev) => {
-                  const applied = applyHerdrCoreEvent(prev, ev, {
-                    includeFinished,
-                  });
-                  needsRefetch = Boolean(applied.needsRefetch);
-                  docChanged = applied.docChanged;
-                  return applied.next;
-                },
               );
-            syncStatusCounts(updated);
-            if (needsRefetch) {
+            const applied = applyHerdrCoreEvent(prev, ev, { includeFinished });
+            if (applied.next !== prev) {
+              queryClient.setQueryData(terminalsQueryKey, applied.next);
+              syncStatusCounts(applied.next);
+            } else if (pending) {
+              // Keep counters current even for metadata-only events.
+              syncStatusCounts(prev);
+            }
+            if (applied.needsRefetch) {
               void queryClient.invalidateQueries({
                 queryKey: terminalsQueryKey,
+                exact: true,
               });
             }
-            if (docChanged === "herdr-app") {
+            if (
+              pending ||
+              (reconciliation &&
+                ["created", "removed", "finished"].includes(ev.type)) ||
+              ["restarted", "lost", "machine"].includes(ev.type)
+            )
+              reconcile();
+            if (applied.docChanged === "herdr-app") {
               void queryClient.invalidateQueries({
-                queryKey: ["herdr-core", "doc", "herdr-app", computerId],
+                queryKey: [
+                  "herdr-core",
+                  "doc",
+                  "herdr-app",
+                  computerId,
+                  client.transportMode,
+                ],
+                exact: true,
               });
             }
           },
         },
         controller.signal,
-      )
-        .then(() => {
-          if (cancelled || activeController !== controller) return;
-          connected = false;
-          scheduleReconnect();
-        })
-        .catch((error: unknown) => {
-          if (cancelled || activeController !== controller) return;
-          if (error instanceof Error && error.name === "AbortError") return;
-          connected = false;
-          if (
-            error instanceof HerdrCoreApiError &&
-            error.kind === "not_implemented"
-          ) {
-            unsupported = true;
-            setState("unsupported");
-            return;
-          }
-          scheduleReconnect();
-        });
+      ).then(() => disconnected(), disconnected);
     };
 
     const scheduleReconnect = () => {
@@ -548,12 +665,7 @@ export function useHerdrCoreEvents({
     const triggerImmediateReconnect = (forceRestart = false) => {
       if (cancelled || unsupported) return;
       if (connected && !forceRestart) return;
-      retryAttempt = 0;
-      clearRetryTimer();
       openStream();
-      void queryClient.invalidateQueries({
-        queryKey: terminalsQueryKey,
-      });
     };
 
     const handleOnline = () => {
@@ -587,8 +699,7 @@ export function useHerdrCoreEvents({
       window.clearInterval(wakeInterval);
       window.removeEventListener("online", handleOnline);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      activeController?.abort();
-      activeController = null;
+      stopStream();
     };
   }, [client, computerId, enabled, includeFinished, queryClient]);
 

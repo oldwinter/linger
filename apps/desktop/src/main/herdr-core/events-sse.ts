@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -16,7 +17,6 @@ import type { HerdrCoreTerminal } from "./types.js";
 const MAX_ACTIVE_SSE_STREAMS = 16;
 const MAX_PENDING_EVENT_FRAMES = 512;
 const MAX_SSE_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
-const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 
 interface EventsSubscribeRpcResult {
   readonly channel?: number | null;
@@ -163,16 +163,35 @@ export async function handleHerdrCoreEventsSse({
   let closed = false;
   let lineBuffer = "";
   let framedSession: HerdrCoreFramedSession | null = null;
-  let keepaliveTimer: NodeJS.Timeout | undefined;
+  const decoder = new StringDecoder("utf8");
+  let pendingBytes = 0;
+  let heldCredit = 0;
+  let backpressured = false;
   const preChannelFrames: HerdrCoreFrame[] = [];
 
   const writeSse = (chunk: string): void => {
     if (closed || !headersSent || res.writableEnded || res.destroyed) return;
     try {
-      res.write(chunk);
+      if (
+        res.writableLength + Buffer.byteLength(chunk) >
+        MAX_SSE_LINE_BUFFER_BYTES
+      ) {
+        teardown();
+        return;
+      }
+      if (!res.write(chunk)) backpressured = true;
     } catch {
       teardown();
     }
+  };
+
+  const drain = () => {
+    backpressured = false;
+    if (closed || !framedSession || eventChannel === null || !heldCredit)
+      return;
+    const bytes = heldCredit;
+    heldCredit = 0;
+    framedSession.sendCredit(eventChannel, bytes);
   };
 
   const emitRpcLine = (rawLine: string): void => {
@@ -224,8 +243,7 @@ export async function handleHerdrCoreEventsSse({
     }
     if (frame.kind !== FrameKind.DATA) return;
     if (frame.payload.length > 0) {
-      session.sendCredit(frame.channel, frame.payload.length);
-      lineBuffer += frame.payload.toString("utf8");
+      lineBuffer += decoder.write(frame.payload);
       if (Buffer.byteLength(lineBuffer, "utf8") > MAX_SSE_LINE_BUFFER_BYTES) {
         teardown();
         return;
@@ -235,7 +253,14 @@ export async function handleHerdrCoreEventsSse({
         const line = lineBuffer.slice(0, nl);
         lineBuffer = lineBuffer.slice(nl + 1);
         emitRpcLine(line);
+        if (closed) return;
         nl = lineBuffer.indexOf("\n");
+      }
+      if (backpressured) {
+        heldCredit += frame.payload.length;
+        if (heldCredit > MAX_SSE_LINE_BUFFER_BYTES) teardown();
+      } else {
+        session.sendCredit(frame.channel, frame.payload.length);
       }
     }
   };
@@ -249,10 +274,7 @@ export async function handleHerdrCoreEventsSse({
     closed = true;
     preChannelFrames.length = 0;
     lineBuffer = "";
-    if (keepaliveTimer) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = undefined;
-    }
+    res.off("drain", drain);
     activeSseStreams.delete(sseHandle);
     activeSessions.delete(sseHandle);
     if (framedSession) {
@@ -278,15 +300,30 @@ export async function handleHerdrCoreEventsSse({
   // detect client disconnects via res "close" and req "aborted" instead.
   req.once("aborted", teardown);
   res.once("close", teardown);
+  res.on("drain", drain);
 
   try {
     const connected = await HerdrCoreFramedSession.connect(target, {
       onFrame: (frame) => {
         if (closed) return;
         if (eventChannel === null || !headersSent) {
-          if (preChannelFrames.length < MAX_PENDING_EVENT_FRAMES) {
-            preChannelFrames.push(frame);
+          pendingBytes += frame.payload.length;
+          if (
+            preChannelFrames.length >= MAX_PENDING_EVENT_FRAMES ||
+            pendingBytes > MAX_SSE_LINE_BUFFER_BYTES
+          ) {
+            teardown();
+            if (!res.headersSent && !res.destroyed)
+              writeError(
+                res,
+                502,
+                "HERDR_CORE_ERROR",
+                "Event backlog exceeded limit.",
+                extraHeaders,
+              );
+            return;
           }
+          preChannelFrames.push(frame);
           return;
         }
         if (framedSession) {
@@ -308,14 +345,18 @@ export async function handleHerdrCoreEventsSse({
       params,
     );
     if (closed) return;
-    if (typeof sub.channel !== "number") {
+    if (
+      typeof sub.channel !== "number" ||
+      !Number.isSafeInteger(sub.seq) ||
+      !Array.isArray(sub.terminals)
+    ) {
       teardown();
       if (!res.headersSent) {
         writeError(
           res,
           502,
           "HERDR_CORE_ERROR",
-          "herdr-core events.subscribe returned no channel.",
+          "Invalid herdr-core events.subscribe response.",
           extraHeaders,
         );
       }
@@ -334,27 +375,20 @@ export async function handleHerdrCoreEventsSse({
     res.flushHeaders?.();
     headersSent = true;
 
-    const seq = typeof sub.seq === "number" ? sub.seq : 0;
-    const snapshotPayload = {
-      seq,
-      terminals: sub.terminals ?? [],
-    };
+    const { seq, terminals } = sub;
+    const snapshotPayload = { seq, terminals };
     writeSse(
       `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
     );
 
-    const queued = preChannelFrames.splice(0, preChannelFrames.length);
-    for (const frame of queued) {
-      handleChannelFrame(framedSession, frame);
+    for (const frame of preChannelFrames.splice(0)) {
+      if (closed) return;
+      handleChannelFrame(connected.session, frame);
     }
-
-    keepaliveTimer = setInterval(() => {
-      writeSse(": keepalive\n\n");
-    }, SSE_HEARTBEAT_INTERVAL_MS);
-    keepaliveTimer.unref();
+    // Only hc heartbeats prove liveness. Do not synthesize relay keepalives.
   } catch (error) {
     teardown();
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.destroyed) {
       const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
     }

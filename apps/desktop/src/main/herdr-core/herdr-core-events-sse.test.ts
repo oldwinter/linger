@@ -1,9 +1,18 @@
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Logger } from "../log.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
-import { encodeFrame, FrameDecoder, FrameKind } from "./protocol.js";
+import { handleHerdrCoreEventsSse } from "./events-sse.js";
+import {
+  encodeFrame,
+  FrameDecoder,
+  FrameKind,
+  HerdrCoreFramedSession,
+  type FramedSessionHandlers,
+} from "./protocol.js";
 
 const silentLog: Logger = {
   info: () => {},
@@ -97,6 +106,7 @@ describe("HerdrCoreLocalBridge GET /herdr-core/events SSE", () => {
                 terminal: "t1",
                 type: "status",
                 data: {
+                  title: "\u7ec8\u7aef",
                   reported: true,
                   status: { state: "working", app: "codex" },
                 },
@@ -121,7 +131,13 @@ describe("HerdrCoreLocalBridge GET /herdr-core/events SSE", () => {
             "utf8",
           );
           setTimeout(() => {
-            serverToClient.write(encodeFrame(7, FrameKind.DATA, packed));
+            const split = packed.indexOf(Buffer.from("\u7ec8")) + 1;
+            serverToClient.write(
+              encodeFrame(7, FrameKind.DATA, packed.subarray(0, split)),
+            );
+            serverToClient.write(
+              encodeFrame(7, FrameKind.DATA, packed.subarray(split)),
+            );
           }, 15);
         }
       } else if (frame.channel === 7 && frame.kind === FrameKind.CREDIT) {
@@ -172,6 +188,7 @@ describe("HerdrCoreLocalBridge GET /herdr-core/events SSE", () => {
       controller.abort();
       reader.releaseLock();
 
+      expect(text).toContain("\u7ec8\u7aef");
       expect(text).toContain("event: snapshot");
       expect(text).toContain('"address":"t1"');
       expect(text).toContain("event: event");
@@ -185,4 +202,82 @@ describe("HerdrCoreLocalBridge GET /herdr-core/events SSE", () => {
       await bridge.stop();
     }
   });
+});
+
+describe("events.subscribe lifecycle", () => {
+  it.each(["early close", "queue overflow", "slow reader"])(
+    "releases the session on %s",
+    async (mode) => {
+      const activeSessions = new Set<{ close: () => void }>();
+      const req = Object.assign(new EventEmitter(), { setTimeout: vi.fn() });
+      const res = Object.assign(new EventEmitter(), {
+        setTimeout: vi.fn(),
+        writeHead: vi.fn(),
+        write: vi.fn(() => mode !== "slow reader"),
+        end: vi.fn(),
+        writableLength: 0,
+      });
+      const writeError = vi.fn();
+      const sendCredit = vi.fn(),
+        close = vi.fn();
+      const payload = Buffer.from('{"method":"heartbeat"}\n');
+      let handlers: FramedSessionHandlers = {};
+      const connect = vi
+        .spyOn(HerdrCoreFramedSession, "connect")
+        .mockImplementation(async (_target, h = {}) => {
+          handlers = h;
+          const session = {
+            close,
+            sendCredit,
+            sendCloseChannel: vi.fn(),
+            call: async () => {
+              if (mode === "early close")
+                h.onFrame?.({
+                  channel: 3,
+                  kind: FrameKind.CLOSE,
+                  payload: Buffer.alloc(0),
+                });
+              if (mode === "queue overflow")
+                for (let i = 0; i < 513; i++)
+                  h.onFrame?.({ channel: 3, kind: FrameKind.DATA, payload });
+              return { channel: 3, seq: 1, terminals: [] };
+            },
+          };
+          return {
+            session: session as unknown as HerdrCoreFramedSession,
+            hello: {},
+          };
+        });
+      vi.useFakeTimers();
+      try {
+        await handleHerdrCoreEventsSse({
+          req: req as unknown as IncomingMessage,
+          res: res as unknown as ServerResponse,
+          target: {},
+          query: new URLSearchParams(),
+          extraHeaders: {},
+          activeSessions,
+          writeError,
+          validateIdentifier: () => null,
+        });
+        if (mode === "slow reader") {
+          handlers.onFrame?.({ channel: 3, kind: FrameKind.DATA, payload });
+          expect(sendCredit).not.toHaveBeenCalled();
+          res.emit("drain");
+          expect(sendCredit).toHaveBeenCalledWith(3, payload.length);
+          res.emit("close");
+        }
+        if (mode === "queue overflow")
+          expect(writeError).toHaveBeenCalledOnce();
+        else expect(res.end).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalledOnce();
+        expect(res.listenerCount("drain")).toBe(0);
+        expect(activeSessions.size).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        connect.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 });

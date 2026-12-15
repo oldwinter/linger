@@ -192,6 +192,12 @@ func (s *fakeHerdrCoreServer) serveConn(conn net.Conn) {
 		}
 		return
 	}
+	if req.Method == "events.subscribe" {
+		_ = json.NewEncoder(conn).Encode(rpcOK(req.ID, herdrcore.SubscribeResult{Seq: 7, Terminals: []herdrcore.Terminal{}}))
+		_, _ = io.WriteString(conn, `{"jsonrpc":"2.0","method":"event","params":{"seq":8,"terminal":"t1","type":"status","data":{"status":{"state":"blocked"}}}}`+"\n"+`{"jsonrpc":"2.0","method":"heartbeat","params":{}}`+"\n")
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
 	response := s.handleRPC(conn, req.ID, req.Method, req.Params)
 	if response == nil {
 		return
@@ -2128,4 +2134,67 @@ func TestHerdrCoreAttachStreamDuplicateSessionBadPutAndDrainRace(t *testing.T) {
 			return
 		}
 	}
+}
+
+func TestHerdrCoreRunHomeOnExecutor(t *testing.T) {
+	srv := newFakeHerdrCoreServer(t)
+	d := &Daemon{herdrCore: srv.client()}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ args, addr, cwd string }{
+		{`{"on":"local","line":"codex --no-daemon"}`, "t99", home},
+		{`{"on":"remote"}`, "remote/t99", ""},
+		{`{"on":"local","cwd":"/chosen"}`, "t99", "/chosen"},
+	} {
+		result := d.herdrCoreRun(t.Context(), json.RawMessage(tc.args))
+		srv.mu.Lock()
+		term, ok := srv.terminals[tc.addr]
+		srv.mu.Unlock()
+		if !ok || term.Cwd != tc.cwd {
+			t.Fatalf("run = %#v, cwd = %q", result, term.Cwd)
+		}
+	}
+}
+
+func TestHerdrCoreEventStreamForwardsOnlyNotifications(t *testing.T) {
+	srv := newFakeHerdrCoreServer(t)
+	arrival := make(chan *websocket.Conn, 1)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		arrival <- conn
+	}))
+	defer relay.Close()
+	d := &Daemon{herdrCore: srv.client(), herdrCoreStreamTarget: HerdrCoreStreamTarget{URL: "ws" + strings.TrimPrefix(relay.URL, "http") + "/v1/runner-gateway/ws", BearerToken: "test"}}
+	d.herdrCoreStream.Store(true)
+	args := json.RawMessage(`{"session_id":"events","stream_path":"/v1/runner-gateway/herdr-core-stream","events":true,"observe":true,"cols":1,"rows":1}`)
+	if result, _ := d.callHerdrCore(t.Context(), t.Context(), 1, "agent", "attach", args); result["status"] != "forbidden" {
+		t.Fatal(result)
+	}
+	if result, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "attach", args); result["status"] != "accepted" {
+		t.Fatal(result)
+	}
+	conn := <-arrival
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for _, kind := range []string{"snapshot", "event", "heartbeat"} {
+		var frame struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		}
+		if err := conn.ReadJSON(&frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Type != kind || kind == "event" && !bytes.Contains(frame.Data, []byte("blocked")) {
+			t.Fatalf("frame: %s %s", frame.Type, frame.Data)
+		}
+	}
+	_ = conn.Close()
+	waitCondition(t, func() bool { return d.ActiveHerdrCoreStreamCount() == 0 })
 }

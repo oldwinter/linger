@@ -10,7 +10,11 @@ import {
   useHerdrCoreEvents,
 } from "./herdr-core-events";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
-import { createMockClient, sampleTerminal } from "./terminal-test-fixtures";
+import {
+  createMockClient,
+  deferred,
+  sampleTerminal,
+} from "./terminal-test-fixtures";
 import type {
   HerdrCoreEventsHandlers,
   HerdrCoreStatusResponse,
@@ -20,6 +24,7 @@ import type {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("P1-A: herdr-core SSE incremental state reducers", () => {
@@ -377,6 +382,10 @@ describe("P1-A: useHerdrCoreEvents live patching, polling pause, and rerender st
       (_handlers: HerdrCoreEventsHandlers, signal?: AbortSignal) =>
         new Promise<void>((resolve) => {
           _handlers.onOpen?.();
+          _handlers.onMessage({
+            kind: "snapshot",
+            snapshot: { seq: 1, terminals: [] },
+          });
           signal?.addEventListener("abort", () => resolve());
         }),
     );
@@ -453,5 +462,257 @@ describe("P1-A: useHerdrCoreEvents live patching, polling pause, and rerender st
       expect(screen.getByText("unsupported")).toBeInTheDocument(),
     );
     expect(unsupportedSubscribe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SSE lifetime and ordering", () => {
+  it.each([
+    [404, "NOT_FOUND", "not_implemented"],
+    [404, "LOCAL_COMPUTER_NOT_FOUND", "not_found"],
+    [501, "HERDR_CORE_UNSUPPORTED", "not_implemented"],
+    [503, "HERDR_CORE_UNAVAILABLE", "unavailable"],
+  ] as const)(
+    "classifies %i %s on the relay event route",
+    async (status, code, kind) => {
+      const fetchImpl = vi.fn(async () =>
+        Response.json({ error: { code, message: "failure" } }, { status }),
+      );
+      const client = createHerdrCoreClient({ computerId: "comp-1", fetchImpl });
+      await expect(
+        client.subscribeEvents!({ onMessage: vi.fn() }),
+      ).rejects.toMatchObject({ kind });
+      expect(fetchImpl).toHaveBeenCalledWith(
+        expect.stringMatching(/computers\/comp-1\/herdr-core\/events$/),
+        expect.objectContaining({ credentials: "include" }),
+      );
+    },
+  );
+  it("does not accept HTML, comments or malformed snapshots as opened streams", async () => {
+    for (const [mime, content] of [
+      ["text/html", "<html>"],
+      ["text/event-stream", ": keepalive\n\nevent: snapshot\ndata: {}\n\n"],
+    ] as const) {
+      const onOpen = vi.fn(),
+        onMessage = vi.fn();
+      const client = createHerdrCoreClient({
+        computerId: "comp-1",
+        fetchImpl: async () =>
+          new Response(content, { headers: { "content-type": mime } }),
+      });
+      const result = client.subscribeEvents!({ onOpen, onMessage });
+      if (mime === "text/html")
+        await expect(result).rejects.toMatchObject({ kind: "unavailable" });
+      else await result;
+      expect(onOpen).not.toHaveBeenCalled();
+      expect(onMessage).not.toHaveBeenCalled();
+    }
+  });
+  it("ignores late GETs, stale recovery frames and detached controllers, but accepts a new core's low sequence", async () => {
+    const streams: HerdrCoreEventsHandlers[] = [];
+    const term = sampleTerminal({
+      address: "t1",
+      status: { state: "working" },
+    });
+    const delayed = deferred<HerdrCoreTerminalsResponse>();
+    const client = createMockClient({
+      listTerminals: vi
+        .fn()
+        .mockImplementationOnce(() => delayed.promise)
+        .mockResolvedValue({
+          terminals: [term],
+          machines: [{ name: "remote" }],
+          hidden_finished: 3,
+        }),
+      subscribeEvents: (handlers, signal) =>
+        new Promise<void>((resolve) => {
+          streams.push(handlers);
+          signal?.addEventListener("abort", () => resolve());
+        }),
+    });
+    const q = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const key = [
+      "herdr-core",
+      "terminals",
+      "comp-1",
+      client.transportMode,
+      false,
+    ];
+    const statusKey = ["herdr-core", "status", "comp-1", client.transportMode];
+    const get = () => q.getQueryData<HerdrCoreTerminalsResponse>(key);
+    const view = render(
+      <QueryClientProvider client={q}>
+        <HerdrCoreWorkbench client={client} computerId="comp-1" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(streams).toHaveLength(1));
+    const send = streams[0]!.onMessage;
+    await act(async () => {
+      send({ kind: "snapshot", snapshot: { seq: 10, terminals: [term] } });
+      send({
+        kind: "event",
+        event: {
+          seq: 11,
+          type: "status",
+          terminal: "t1",
+          data: { status: { state: "blocked" } },
+        },
+      });
+      send({
+        kind: "event",
+        event: {
+          seq: 11,
+          type: "status",
+          terminal: "t1",
+          data: { status: { state: "done" } },
+        },
+      });
+      send({ kind: "missed", missed: { seq: 9, terminals: [] } });
+      delayed.resolve({ terminals: [term], machines: [] });
+    });
+    expect(get()?.terminals[0]?.status?.state).toBe("blocked");
+    expect(get()?.machines[0]?.name).toBe("remote");
+    expect(q.getQueryData(statusKey)).toMatchObject({
+      blocked_count: 1,
+      finished_count: 3,
+    });
+    const prior = await client.getStatus();
+    vi.mocked(client.getStatus).mockResolvedValue({
+      ...prior,
+      core_id: "restarted",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      streams[1]!.onMessage({
+        kind: "snapshot",
+        snapshot: { seq: 1, terminals: [term] },
+      });
+      send({ kind: "snapshot", snapshot: { seq: 99, terminals: [] } });
+    });
+    expect(get()?.terminals[0]?.status?.state).toBe("working");
+    expect(q.getQueryData(statusKey)).toMatchObject({
+      core_id: "restarted",
+      working_count: 1,
+    });
+    view.unmount();
+  });
+  it.each(["EOF", "503"] as const)(
+    "backs off after %s before the first snapshot while polling continues",
+    async (failure) => {
+      vi.useFakeTimers();
+      const subscribeEvents = vi.fn(
+        async (handlers: HerdrCoreEventsHandlers) => {
+          if (failure === "503")
+            throw new HerdrCoreApiError({
+              status: 503,
+              kind: "unavailable",
+              message: "offline",
+            });
+          handlers.onOpen?.();
+        },
+      );
+      const client = createMockClient({ subscribeEvents });
+      const q = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+      });
+      const view = render(
+        <QueryClientProvider client={q}>
+          <HerdrCoreWorkbench client={client} computerId="comp-1" />
+        </QueryClientProvider>,
+      );
+      const advance = async (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await advance(10);
+      expect(subscribeEvents).toHaveBeenCalledTimes(1);
+      await advance(1100);
+      expect(subscribeEvents).toHaveBeenCalledTimes(2);
+      await advance(4100);
+      expect(subscribeEvents).toHaveBeenCalledTimes(4);
+      expect(
+        vi.mocked(client.listTerminals).mock.calls.length,
+      ).toBeGreaterThanOrEqual(2);
+      view.unmount();
+      await advance(20_000);
+      expect(subscribeEvents).toHaveBeenCalledTimes(4);
+    },
+  );
+  it("polls until snapshot, times out a silent stream and resumes after heartbeat loss", async () => {
+    vi.useFakeTimers();
+    const streams: HerdrCoreEventsHandlers[] = [];
+    const signals: AbortSignal[] = [];
+    const client = createMockClient({
+      subscribeEvents: (handlers, signal) =>
+        new Promise<void>((resolve) => {
+          streams.push(handlers);
+          signals.push(signal!);
+          handlers.onOpen?.();
+          signal?.addEventListener("abort", () => resolve());
+        }),
+    });
+    const q = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const advance = async (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    const view = render(
+      <QueryClientProvider client={q}>
+        <HerdrCoreWorkbench client={client} computerId="comp-1" />
+      </QueryClientProvider>,
+    );
+    await advance(10);
+    await advance(5_100);
+    expect(
+      vi.mocked(client.listTerminals).mock.calls.length,
+    ).toBeGreaterThanOrEqual(2);
+    await advance(15_600);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(streams).toHaveLength(2);
+    await act(async () =>
+      streams[1]!.onMessage({
+        kind: "snapshot",
+        snapshot: { seq: 1, terminals: [] },
+      }),
+    );
+    const count = vi.mocked(client.listTerminals).mock.calls.length;
+    await advance(20_000);
+    act(() => streams[1]!.onMessage({ kind: "heartbeat" }));
+    await advance(20_000);
+    expect(signals[1]!.aborted).toBe(false);
+    expect(client.listTerminals).toHaveBeenCalledTimes(count);
+    await advance(15_200);
+    expect(signals[1]!.aborted).toBe(true);
+    await advance(5_200);
+    expect(vi.mocked(client.listTerminals).mock.calls.length).toBeGreaterThan(
+      count,
+    );
+    view.unmount();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+  it("reduces the finished count on removal and includes hidden history", async () => {
+    const status = await createMockClient().getStatus();
+    const term = sampleTerminal({ address: "t1", state: "finished" });
+    const before = deriveStatusFromTerminals(status, [term]);
+    const removed = applyHerdrCoreEvent(
+      { terminals: [term], machines: [] },
+      { type: "removed", seq: 1, terminal: "t1" },
+      { includeFinished: true },
+    );
+    expect(
+      deriveStatusFromTerminals(before, removed.next!.terminals)
+        ?.finished_count,
+    ).toBe(0);
+    expect(deriveStatusFromTerminals(before, [], 4)?.finished_count).toBe(4);
+    expect(
+      applyHerdrCoreEvent(
+        { terminals: [], machines: [], hidden_finished: 4 },
+        { type: "removed", seq: 2, terminal: "t2" },
+        { includeFinished: false },
+      ).next?.hidden_finished,
+    ).toBe(3);
   });
 });

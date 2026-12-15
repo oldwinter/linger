@@ -95,7 +95,6 @@ export function ensureTerminalFontsLoaded(): Promise<void> {
             .load('400 13px "Symbols Nerd Font Mono"')
             .catch(() => undefined),
         ]);
-        await fonts.ready.catch(() => undefined);
       }
     }
   })();

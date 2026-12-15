@@ -53,6 +53,7 @@ const (
 
 // HerdrCoreAttachTokenClaims matches Node Services' verified attach token shape.
 type HerdrCoreAttachTokenClaims struct {
+	Events       bool   `json:"events,omitempty"`
 	V            int    `json:"v"`
 	SessionID    string `json:"session_id"`
 	ComputerID   string `json:"computer_id"`
@@ -1022,18 +1023,6 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "WebSocket origin is not permitted")
 		return
 	}
-	if a.cfg.NodeServicesURL == "" || a.cfg.NodeServicesInternalToken == "" {
-		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
-		return
-	}
-	if !a.trackActiveStream() {
-		a.writeError(c, http.StatusServiceUnavailable, "DRAINING", "service is draining")
-		return
-	}
-	defer a.untrackActiveStream()
-	streamCtx, cancelStream := a.streamContext(c.Request.Context())
-	defer cancelStream()
-	principal := currentPrincipal(c)
 	claims := HerdrCoreAttachTokenClaims{
 		V:            1,
 		SessionID:    ids.New("hcs"),
@@ -1048,6 +1037,22 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		Resumed:      resumed,
 		Exp:          time.Now().UTC().Add(herdrCoreAttachTokenTTL).Unix(),
 	}
+	a.serveHerdrCoreStream(c, claims)
+}
+
+func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenClaims) {
+	if a.cfg.NodeServicesURL == "" || a.cfg.NodeServicesInternalToken == "" {
+		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
+		return
+	}
+	if !a.trackActiveStream() {
+		a.writeError(c, http.StatusServiceUnavailable, "DRAINING", "service is draining")
+		return
+	}
+	defer a.untrackActiveStream()
+	streamCtx, cancelStream := a.streamContext(c.Request.Context())
+	defer cancelStream()
+	principal := currentPrincipal(c)
 	token, err := SignHerdrCoreAttachToken(claims, a.cfg.NodeServicesInternalToken)
 	if err != nil {
 		a.internalError(c, "sign herdr-core attach token", err)
@@ -1071,6 +1076,10 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 				a.writeError(c, http.StatusConflict, "HERDR_CORE_ATTACH_UNAVAILABLE", "Computer is offline or does not support herdr-core attach")
 				return
 			case http.StatusUnauthorized, http.StatusForbidden:
+				if claims.Events {
+					a.writeError(c, http.StatusNotImplemented, "HERDR_CORE_UNSUPPORTED", "Relay does not support terminal events")
+					return
+				}
 				a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ATTACH_REJECTED", "Upstream relay rejected attach token")
 				return
 			}
@@ -1080,6 +1089,10 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 	}
 	defer func() { _ = upstreamConn.Close() }()
 
+	if claims.Events {
+		a.forwardHerdrCoreEvents(c, streamCtx, upstreamConn)
+		return
+	}
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  32 * 1024,
 		WriteBufferSize: 32 * 1024,

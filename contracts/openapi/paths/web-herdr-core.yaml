@@ -1,3 +1,46 @@
+events:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: streamHerdrCoreEvents
+    summary: Stream live terminal snapshots, changes, recovery snapshots and heartbeats from an owned Local Computer.
+    responses:
+      "200":
+        description: Ordered snapshot, event, missed and heartbeat server-sent events.
+        content:
+          text/event-stream:
+            schema:
+              type: string
+      "501":
+        description: The connected relay or Computer does not support event streaming.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
 status:
   parameters:
     - name: computerId

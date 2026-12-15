@@ -470,6 +470,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/work-items/:workItemId/timeline", httpapi.ListWorkItemTimelineParams{}, session, a.listWorkItemTimeline),
 		route(http.MethodPost, "/v0/work-items/:workItemId/transitions", httpapi.TransitionWorkItemParams{}, session, a.transitionWorkItem),
 		route(http.MethodPost, "/v0/work-items/:workItemId/unarchive", httpapi.UnarchiveWorkItemParams{}, session, a.unarchiveWorkItem),
+		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/events", nil, session, a.streamHerdrCoreEvents),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/status", nil, session, a.getHerdrCoreStatus),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/terminals", httpapi.ListHerdrCoreTerminalsParams{}, session, a.listHerdrCoreTerminals),
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminals", nil, session, a.createHerdrCoreTerminal),

@@ -2,7 +2,12 @@ import type { RefObject } from "react";
 
 import type { HerdrCoreClient } from "./api";
 import { ensureTerminalFontsLoaded } from "./terminal-fonts";
-import { readPreference, writePreference } from "./terminal-project";
+import {
+  isTerminalControl,
+  readPreference,
+  terminalIdentity,
+  writePreference,
+} from "./terminal-project";
 import type {
   HerdrCoreAttachClientMessage,
   HerdrCoreAttachServerMessage,
@@ -65,6 +70,7 @@ export interface LandedFileNotice {
 
 export interface StartXtermAttachSessionOptions {
   readonly address: string;
+  readonly identity?: string;
   readonly client: HerdrCoreClient;
   readonly history: number;
   readonly initialSizeRef: RefObject<{
@@ -151,6 +157,8 @@ export function startXtermAttachSession(
 
   let disposed = false;
   let terminalClosed = false;
+  let identityCheck: AbortController | undefined;
+  let identityTimer: number | undefined;
   let reconnectTimer: number | null = null;
   let pingWatchdogTimer: number | null = null;
   let wakeInterval: number | null = null;
@@ -322,6 +330,20 @@ export function startXtermAttachSession(
   setPhase("connecting");
   setErrorText(null);
 
+  const scheduleRetry = () => {
+    if (disposed || terminalClosed || reconnectTimer !== null) return;
+    if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+      setPhase("closed");
+      return;
+    }
+    setPhase("reconnecting");
+    const delay = Math.min(10_000, 1_000 * 2 ** attempt++);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      openSocket(true);
+    }, delay);
+  };
+
   const openSocket = (resumed: boolean) => {
     if (disposed || terminalClosed) return;
     clearPingWatchdog();
@@ -329,6 +351,49 @@ export function startXtermAttachSession(
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (resumed && options.identity) {
+      if (identityCheck) return;
+      const controller = new AbortController();
+      identityCheck = controller;
+      identityTimer = window.setTimeout(() => {
+        identityCheck = undefined;
+        controller.abort();
+        scheduleRetry();
+      }, 10_000);
+      void Promise.all([
+        client.getStatus(controller.signal),
+        client.getTerminal(address, controller.signal),
+      ])
+        .then(([status, { terminal }]) => {
+          if (disposed || controller.signal.aborted) return;
+          if (!status.available) {
+            scheduleRetry();
+            return;
+          }
+          if (
+            terminal.state !== "live" ||
+            terminalIdentity(status.core_id, terminal) !== options.identity
+          ) {
+            terminalClosed = true;
+            setPhase("closed");
+            return;
+          }
+          connect(true);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) scheduleRetry();
+        })
+        .finally(() => {
+          if (identityCheck !== controller) return;
+          window.clearTimeout(identityTimer);
+          identityCheck = undefined;
+        });
+      return;
+    }
+    connect(resumed);
+  };
+
+  const connect = (resumed: boolean) => {
     const cols = term?.cols ?? initialSizeRef.current.cols;
     const rows = term?.rows ?? initialSizeRef.current.rows;
     const url = client.buildAttachWsUrl({
@@ -394,7 +459,12 @@ export function startXtermAttachSession(
         if (typeof parsed.observe === "boolean") {
           observeRef.current = parsed.observe;
           setObserve(parsed.observe);
-          if (!parsed.observe && focusRef.current) term?.focus();
+          if (
+            !parsed.observe &&
+            focusRef.current &&
+            !isTerminalControl(document.activeElement)
+          )
+            term?.focus();
         }
         if (
           typeof parsed.cols === "number" &&
@@ -420,14 +490,21 @@ export function startXtermAttachSession(
         setErrorText(parsed.message);
       } else if (parsed.type === "closed") {
         flushPendingOutput(true);
-        terminalClosed = true;
+        terminalClosed =
+          !parsed.reason ||
+          parsed.reason === "terminal_closed" ||
+          parsed.reason === "terminal_finished" ||
+          parsed.reason === "exited";
         clearPingWatchdog();
         if (reconnectTimer !== null) {
           window.clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
         setUploading(false);
-        setPhase("closed");
+        wsRef.current = null;
+        ws.close();
+        if (terminalClosed) setPhase("closed");
+        else scheduleRetry();
       }
     });
 
@@ -440,17 +517,7 @@ export function startXtermAttachSession(
         setPhase("closed");
         return;
       }
-      if (attempt < MAX_RECONNECT_ATTEMPTS) {
-        attempt += 1;
-        setPhase("reconnecting");
-        const delay = Math.min(10_000, 1_000 * 2 ** (attempt - 1));
-        reconnectTimer = window.setTimeout(() => {
-          reconnectTimer = null;
-          openSocket(true);
-        }, delay);
-      } else {
-        setPhase("closed");
-      }
+      scheduleRetry();
     });
 
     ws.addEventListener("error", () => {
@@ -539,6 +606,7 @@ export function startXtermAttachSession(
         import("@xterm/addon-search").catch(() => null),
         import("@xterm/addon-unicode11").catch(() => null),
         import("@xterm/xterm/css/xterm.css"),
+        ensureTerminalFontsLoaded().catch(() => undefined),
       ]);
       if (disposed) return;
 
@@ -776,14 +844,6 @@ export function startXtermAttachSession(
       lastSentCols = instance.cols;
       lastSentRows = instance.rows;
 
-      // P1-C: Lazily load bundled JetBrains Mono + Symbols Nerd Font subsets and
-      // re-measure cell metrics once loaded so Powerline/CJK/emoji stay aligned.
-      void ensureTerminalFontsLoaded().then(() => {
-        if (disposed || !term) return;
-        term.clearTextureAtlas?.();
-        runFitAndSync();
-      });
-
       // Sync xterm.js colors live when Town Light <-> Town Dark changes.
       const applyTheme = () => {
         if (disposed || !term?.options) return;
@@ -917,6 +977,8 @@ export function startXtermAttachSession(
 
   return () => {
     disposed = true;
+    window.clearTimeout(identityTimer);
+    identityCheck?.abort();
     clearPingWatchdog();
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     if (wakeInterval !== null) window.clearInterval(wakeInterval);

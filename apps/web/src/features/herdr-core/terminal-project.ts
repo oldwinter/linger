@@ -20,7 +20,7 @@ export function isPlainLaunch(request: HerdrCoreLaunchRequest) {
     request.line ||
     request.template ||
     request.task ||
-    request.on ||
+    (request.on && request.on !== "local") ||
     request.parent ||
     request.labels?.["herdr.space"]
   );
@@ -68,4 +68,22 @@ export function removePreference(key: string | undefined) {
  */
 export function terminalProjectScope(accountId: string, tenantId: string) {
   return "linger.terminals.v2." + JSON.stringify([accountId, tenantId]);
+}
+
+export function isTerminalControl(target: EventTarget | null) {
+  return (
+    target instanceof Element &&
+    Boolean(
+      target.closest(
+        '[data-pane-toolbar], [role="search"], [role="menu"], input, select, textarea:not(.xterm-helper-textarea), [contenteditable="true"]',
+      ),
+    )
+  );
+}
+
+export function terminalMachine(term: HerdrCoreTerminal) {
+  return (
+    term.machine ||
+    (term.address.includes("/") ? term.address.split("/")[0]! : "local")
+  );
 }

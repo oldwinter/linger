@@ -776,7 +776,7 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
 
     // Inline empty-project launcher loads templates immediately without launchOpen=true.
     const moreOptions = await screen.findByRole("button", {
-      name: /More options/i,
+      name: /Expert options/i,
     });
     await waitFor(() => expect(listTemplates).toHaveBeenCalled());
     fireEvent.click(moreOptions);

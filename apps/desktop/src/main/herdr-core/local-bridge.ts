@@ -5,6 +5,7 @@ import http, {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
 import type { Duplex } from "node:stream";
 
 import type { Logger } from "../log.js";
@@ -1254,6 +1255,7 @@ export class HerdrCoreLocalBridge {
           rpcParams.name = b.name.trim();
         if (typeof b.cwd === "string" && b.cwd.trim())
           rpcParams.cwd = b.cwd.trim();
+        if (b.on === "local" && !rpcParams.cwd) rpcParams.cwd = homedir();
         if (typeof b.on === "string" && b.on.trim() && b.on !== "local") {
           const onMachine = validateIdentifier(b.on);
           if (!onMachine) {

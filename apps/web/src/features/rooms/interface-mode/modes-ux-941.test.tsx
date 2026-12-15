@@ -364,7 +364,12 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     render(
       <QueryClientProvider client={queryClient}>
         <ModalDialog onClose={vi.fn()} title="Terminals">
-          <HerdrCoreWorkbench client={client} computerId="comp-1" directOpen />
+          <HerdrCoreWorkbench
+            client={client}
+            computerId="comp-1"
+            directOpen
+            isDesktopLocalComputer
+          />
         </ModalDialog>
       </QueryClientProvider>,
     );

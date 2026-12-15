@@ -72,6 +72,7 @@ import {
   readPreference,
   removePreference,
   terminalIdentity,
+  isTerminalControl,
   writePreference,
 } from "./terminal-project";
 import { terminalDisplayName } from "./tree";
@@ -173,6 +174,14 @@ export function TerminalWorkspace({
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
   const [paneViews, setPaneViews] = useState<Record<string, PaneViewMode>>({});
+  useEffect(() => {
+    if (isSimpleMode)
+      setPaneViews((prev) =>
+        Object.fromEntries(
+          Object.entries(prev).filter(([, mode]) => mode !== "changes"),
+        ),
+      );
+  }, [isSimpleMode]);
   const [paneWriteGrants, setPaneWriteGrants] = useState<
     Record<string, boolean>
   >({});
@@ -353,10 +362,7 @@ export function TerminalWorkspace({
     if (!dialogOpen || list || launchOpen) return;
     const activeEl =
       typeof document !== "undefined" ? document.activeElement : null;
-    if (
-      activeEl instanceof Element &&
-      activeEl.closest("[data-pane-toolbar]")
-    ) {
+    if (isTerminalControl(activeEl)) {
       return;
     }
     const focusActiveTerminal = () => {
@@ -375,10 +381,7 @@ export function TerminalWorkspace({
         ? window.requestAnimationFrame(() => {
             const currentEl =
               typeof document !== "undefined" ? document.activeElement : null;
-            if (
-              currentEl instanceof Element &&
-              currentEl.closest("[data-pane-toolbar]")
-            ) {
+            if (isTerminalControl(currentEl)) {
               return;
             }
             focusActiveTerminal();
@@ -541,6 +544,14 @@ export function TerminalWorkspace({
       className="flex h-full min-h-0 min-w-0 flex-col"
       data-testid="terminal-workspace"
       onKeyDownCapture={(event) => {
+        if (
+          isTerminalControl(event.target) &&
+          !(
+            event.target instanceof Element &&
+            event.target.closest("[data-pane-toolbar]")
+          )
+        )
+          return;
         if (event.nativeEvent.isComposing || event.repeat || list || launchOpen)
           return;
         if (event.key === "Escape") {
@@ -899,6 +910,13 @@ export function TerminalWorkspace({
                     onSelect: () => setPaneMode("transcript"),
                   });
                 }
+                if (workItem && onOpenWorkItem) {
+                  items.push({
+                    id: "work-item",
+                    label: t(m.workItemBadge, { id: workItem }),
+                    onSelect: () => onOpenWorkItem(workItem),
+                  });
+                }
                 if (controls && paneMode === "terminal") {
                   items.push(
                     {
@@ -1162,6 +1180,7 @@ export function TerminalWorkspace({
                           >
                             <Xterm
                               key={pane.id}
+                              identity={pane.id}
                               address={term.address}
                               client={client}
                               initialCols={term.cols}

@@ -1,4 +1,5 @@
 import react from "@vitejs/plugin-react";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 
@@ -410,6 +411,28 @@ export default defineConfig(({ command, mode }) => {
     },
     plugins: [
       react(),
+      {
+        name: "terminal-font-licenses",
+        apply: "build",
+        generateBundle() {
+          for (const fileName of [
+            "NOTICE",
+            "third_party/licenses/OFL-1.1.txt",
+            "third_party/licenses/nerd-fonts-MIT.txt",
+            "third_party/licenses/powerline-symbols.txt",
+            "third_party/licenses/powerline-extra.txt",
+          ]) {
+            this.emitFile({
+              type: "asset",
+              fileName,
+              source: readFileSync(
+                new URL("../../" + fileName, import.meta.url),
+                "utf8",
+              ),
+            });
+          }
+        },
+      },
       {
         ...hugeiconsPerIconImports(),
         apply: "build",

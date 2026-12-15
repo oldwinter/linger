@@ -60,6 +60,7 @@ import {
   type SearchAddonLike,
   type XtermLike,
 } from "./xterm-attach-session";
+import { isTerminalControl } from "./terminal-project";
 import {
   resolveXtermSearchDecorations,
   resolveXtermTheme,
@@ -85,6 +86,7 @@ export interface LazyXtermPaneControls {
 export interface LazyXtermViewProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
+  readonly identity?: string;
   readonly toolbar?: (
     writable: boolean,
     controls: LazyXtermPaneControls,
@@ -117,6 +119,7 @@ const ZOOM_BADGE_DURATION_MS = 1_200;
 export function LazyXtermView({
   client,
   address,
+  identity,
   compact = false,
   compactHeader = false,
   toolbar,
@@ -158,11 +161,7 @@ export function LazyXtermView({
     focusRef.current = focused;
     const activeEl =
       typeof document !== "undefined" ? document.activeElement : null;
-    if (
-      focused &&
-      !observeRef.current &&
-      !(activeEl instanceof Element && activeEl.closest("[data-pane-toolbar]"))
-    ) {
+    if (focused && !observeRef.current && !isTerminalControl(activeEl)) {
       termRef.current?.focus();
     }
   }, [focused]);
@@ -320,7 +319,31 @@ export function LazyXtermView({
     applyFontSizeToTerminal(next, true);
   }, [applyFontSizeToTerminal]);
 
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const rememberFocus = useCallback(() => {
+    const current = document.activeElement;
+    if (
+      current instanceof HTMLElement &&
+      !current.closest('[role="menu"],[role="search"]')
+    ) {
+      returnFocusRef.current = current;
+    }
+  }, []);
+  const restoreFocus = useCallback(() => {
+    const target = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (!observeRef.current) termRef.current?.focus();
+    else if (
+      target?.isConnected &&
+      target !== document.body &&
+      !target.matches(":disabled")
+    )
+      target.focus();
+    else if (onEscapeFocusRef.current) onEscapeFocusRef.current();
+    else canvasBoxRef.current?.focus();
+  }, []);
   const openSearch = useCallback(() => {
+    rememberFocus();
     const selected = termRef.current?.getSelection?.()?.trim() ?? "";
     if (selected && !selected.includes("\n") && selected.length <= 120) {
       setSearchQuery(selected);
@@ -330,16 +353,14 @@ export function LazyXtermView({
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     });
-  }, []);
+  }, [rememberFocus]);
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchResults({ index: -1, count: 0 });
     searchAddonRef.current?.clearDecorations();
-    if (!observeRef.current) {
-      termRef.current?.focus();
-    }
-  }, []);
+    restoreFocus();
+  }, [restoreFocus]);
 
   const runSearch = useCallback(
     (
@@ -386,6 +407,7 @@ export function LazyXtermView({
     const bar = searchBarRef.current;
     if (!bar) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -428,7 +450,11 @@ export function LazyXtermView({
     if (!wasVisible && visible) {
       const refit = () => {
         refitNow();
-        if (focusRef.current && !observeRef.current) {
+        if (
+          focusRef.current &&
+          !observeRef.current &&
+          !isTerminalControl(document.activeElement)
+        ) {
           termRef.current?.focus();
         }
       };
@@ -520,10 +546,19 @@ export function LazyXtermView({
       setObserveNudge(true);
       return;
     }
+    const socket = wsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
     void navigator.clipboard
       ?.readText()
       .then((text) => {
-        if (!text || observeRef.current) return;
+        if (
+          !text ||
+          observeRef.current ||
+          socket !== wsRef.current ||
+          socket.readyState !== WebSocket.OPEN ||
+          !focusRef.current
+        )
+          return;
         const term = termRef.current;
         if (term?.paste) {
           term.paste(text);
@@ -617,6 +652,7 @@ export function LazyXtermView({
     () =>
       startXtermAttachSession({
         address,
+        identity,
         client,
         history,
         initialSizeRef,
@@ -641,7 +677,7 @@ export function LazyXtermView({
         setSurfaceBg,
         setSearchResults,
       }),
-    [address, client, history, reconnectToken, scrollKey],
+    [address, client, history, identity, reconnectToken, scrollKey],
   );
 
   function handleDragEnter(event: DragEvent<HTMLDivElement>) {
@@ -681,6 +717,7 @@ export function LazyXtermView({
     if (event.shiftKey) return;
     event.preventDefault();
     event.stopPropagation();
+    rememberFocus();
     setContextMenu({
       x: event.clientX,
       y: event.clientY,
@@ -1097,6 +1134,7 @@ export function LazyXtermView({
         )}
         onContextMenu={handleCanvasContextMenu}
         ref={canvasBoxRef}
+        tabIndex={-1}
         style={surfaceBg ? { backgroundColor: surfaceBg } : undefined}
       >
         <div className="h-full w-full overflow-hidden" ref={hostRef} />
@@ -1244,9 +1282,7 @@ export function LazyXtermView({
         label={t(m.paneContextMenuLabel)}
         onClose={() => {
           setContextMenu(null);
-          if (!observeRef.current) {
-            termRef.current?.focus();
-          }
+          restoreFocus();
         }}
         open={contextMenu !== null}
         position={contextMenu}

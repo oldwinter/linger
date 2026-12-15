@@ -58,6 +58,7 @@ export interface HerdrCoreAttachTokenClaims {
   readonly rows: number;
   readonly observe: boolean;
   readonly history: number;
+  readonly events?: boolean;
   readonly resumed?: boolean;
   readonly exp: number;
 }
@@ -509,6 +510,7 @@ class AttachRelaySession {
           session_id: this.claims.session_id,
           stream_path: this.#daemonPath,
           address: this.claims.address,
+          ...(this.claims.events ? { events: true } : {}),
           cols: this.#cols,
           rows: this.#rows,
           observe: this.#observe,
@@ -551,7 +553,7 @@ class AttachRelaySession {
   }
 
   #handleClientMessage(data: RawData, isBinary: boolean): void {
-    if (this.#closed) return;
+    if (this.#closed || this.claims.events) return;
     if (isBinary) {
       if (this.#observe) {
         this.#sendClientControl({
@@ -765,6 +767,7 @@ class AttachRelaySession {
     if (this.#closed || this.#clientWs.readyState !== WebSocket.OPEN) return;
 
     if (isBinary) {
+      if (this.claims.events) return;
       if (!this.#attachedSent) {
         this.#attachedSent = true;
         this.#sendClientControl({
@@ -814,7 +817,16 @@ class AttachRelaySession {
     if (
       !isRecord(parsed) ||
       typeof parsed.type !== "string" ||
-      !DAEMON_CONTROL_TYPES.has(parsed.type)
+      !(this.claims.events
+        ? [
+            "snapshot",
+            "event",
+            "missed",
+            "heartbeat",
+            "closed",
+            "error",
+          ].includes(parsed.type)
+        : DAEMON_CONTROL_TYPES.has(parsed.type))
     ) {
       return;
     }
@@ -974,7 +986,9 @@ function isValidAttachClaims(
     isBoundedString(value.computer_id, 1, 128) &&
     isBoundedString(value.tenant_id, 1, 128) &&
     isBoundedString(value.owner_actor_id, 1, 128) &&
-    isBoundedString(value.address, 1, 256) &&
+    (value.events === true
+      ? value.address === "" && value.observe === true
+      : value.events === undefined && isBoundedString(value.address, 1, 256)) &&
     typeof value.cols === "number" &&
     Number.isInteger(value.cols) &&
     value.cols >= 1 &&

@@ -66,7 +66,6 @@ interface CodingAssistantPreset {
   readonly id: "claude" | "codex" | "pi";
   readonly name: string;
   readonly commandLine: string;
-  readonly templateMatches: readonly string[];
   readonly icon: IconSvgElement;
 }
 
@@ -75,7 +74,6 @@ const CODING_ASSISTANT_PRESETS: readonly CodingAssistantPreset[] = [
     id: "claude",
     name: "Claude Code",
     commandLine: "claude",
-    templateMatches: ["claude", "claude-code"],
     icon: SparklesIcon,
   },
   {
@@ -83,14 +81,12 @@ const CODING_ASSISTANT_PRESETS: readonly CodingAssistantPreset[] = [
     name: "Codex",
     // Keep Codex subprocesses inside the hc PTY for live observation and clean exit.
     commandLine: "codex --no-daemon",
-    templateMatches: ["codex"],
     icon: CodeIcon,
   },
   {
     id: "pi",
     name: "Pi",
     commandLine: "pi",
-    templateMatches: ["pi"],
     icon: CommandLineIcon,
   },
 ];
@@ -108,6 +104,8 @@ interface LaunchTerminalDialogProps {
   /** Optional override for tests; defaults to `!useInterfaceMode().simple`. */
   readonly expertMode?: boolean;
   readonly recentCwds?: readonly string[];
+  readonly machineFolders?: ReadonlyMap<string, readonly string[]>;
+  readonly isDesktopLocalComputer?: boolean;
   readonly teamHubApi?: TeamHubApi;
   readonly tenantId?: string;
   readonly pending?: boolean;
@@ -152,6 +150,8 @@ export function LaunchTerminalDialog({
   inline = false,
   expertMode,
   recentCwds = EMPTY_RECENT_CWDS,
+  machineFolders,
+  isDesktopLocalComputer = false,
   teamHubApi,
   tenantId: explicitTenantId,
   pending = false,
@@ -163,8 +163,7 @@ export function LaunchTerminalDialog({
   const interfaceMode = useHerdrInterfaceMode();
   // Novice-first: in Simple mode (and the inline empty state by default), hide
   // git/worktree/project jargon and present the 1-click launcher.
-  const isExpert =
-    expertMode ?? (interfaceMode ? !interfaceMode.simple : !inline);
+  const isExpert = expertMode ?? !interfaceMode?.simple;
 
   const formRef = useRef<HTMLFormElement>(null);
   const workItemPickerRef = useRef<HTMLDivElement>(null);
@@ -207,7 +206,11 @@ export function LaunchTerminalDialog({
   const [customFolderOpen, setCustomFolderOpen] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
 
-  const desktopWorkspace = getDesktopWorkspaceBridge();
+  const isLocalMachine = machine === "local";
+  const desktopWorkspace =
+    isDesktopLocalComputer && isLocalMachine
+      ? getDesktopWorkspaceBridge()
+      : undefined;
   const canPickFolder = typeof desktopWorkspace?.pick === "function";
 
   // Optional read-only list of granted Desktop workspaces to enrich folder chips.
@@ -222,7 +225,6 @@ export function LaunchTerminalDialog({
     staleTime: 60_000,
   });
 
-  const isLocalMachine = machine === "local";
   const worktreeActive = isExpert && createWorktree && isLocalMachine;
   const windowsPlatform = isWindowsLikePlatform();
   const normalizedCwd = normalizeLaunchCwdInput(cwd);
@@ -239,11 +241,26 @@ export function LaunchTerminalDialog({
       seen.add(key);
       out.push(cleaned);
     };
-    add(defaultCwd);
-    for (const dir of recentCwds) add(dir);
-    for (const grant of desktopWorkspacesQuery.data ?? []) add(grant.path);
+    if (machine === (defaultMachine === "all" ? "local" : defaultMachine))
+      add(defaultCwd);
+    for (const dir of machineFolders?.get(machine) ??
+      (isLocalMachine ? recentCwds : []))
+      add(dir);
+    if (desktopWorkspace) {
+      for (const grant of desktopWorkspacesQuery.data ?? []) add(grant.path);
+    }
     return out.slice(0, 6);
-  }, [defaultCwd, desktopWorkspacesQuery.data, recentCwds, worktreeActive]);
+  }, [
+    defaultCwd,
+    defaultMachine,
+    desktopWorkspace,
+    desktopWorkspacesQuery.data,
+    isLocalMachine,
+    machine,
+    machineFolders,
+    recentCwds,
+    worktreeActive,
+  ]);
 
   // Disambiguate colliding leaf folder names in novice chips (e.g. two "app" folders).
   const friendlyChipLabels = useMemo(() => {
@@ -331,10 +348,10 @@ export function LaunchTerminalDialog({
   const cwdHasBlockingError =
     worktreeCwdMissing || worktreeUncBlocked || cwdFormatInvalid;
 
-  const launchDisabled = pending || cwdValidation !== null;
+  const launchDisabled = pending || pickingFolder || cwdValidation !== null;
 
   async function handleBrowseFolder() {
-    const pick = getDesktopWorkspaceBridge()?.pick;
+    const pick = desktopWorkspace?.pick;
     if (!pick || pickingFolderRef.current || pickingFolder || pending) return;
     pickingFolderRef.current = true;
     setPickingFolder(true);
@@ -380,54 +397,29 @@ export function LaunchTerminalDialog({
     return labels;
   }
 
-  function handleQuickOpenTerminal() {
-    if (cwdFormatInvalid || pending) return;
-    const labels = buildBaseLabels();
-    dispatchLaunch(
-      {
-        ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
-        ...(Object.keys(labels).length > 0 ? { labels } : {}),
-      },
-      { interactive: true },
-    );
-  }
-
-  function handleQuickLaunchAssistant(preset: CodingAssistantPreset) {
-    if (cwdFormatInvalid || pending) return;
-    const matchedTemplate = templates.find((tpl) =>
-      preset.templateMatches.includes(tpl.name.toLowerCase()),
-    );
-    const labels = buildBaseLabels();
-    dispatchLaunch(
-      {
-        ...(matchedTemplate
-          ? { template: matchedTemplate.name }
-          : { line: preset.commandLine, name: preset.name }),
-        ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
-        ...(Object.keys(labels).length > 0 ? { labels } : {}),
-      },
-      { interactive: true },
-    );
-  }
-
-  function submitLaunch() {
+  function submitLaunch(quick?: "shell" | CodingAssistantPreset) {
     if (launchDisabled || submittingRef.current) return;
 
     const labels = buildBaseLabels();
     const resolvedWorkItemId = isExpert ? workItemId.trim() : "";
 
     const request: HerdrCoreLaunchRequest = {
-      ...(selectedTemplate
-        ? {
-            template: selectedTemplate,
-            ...(task.trim() ? { task: task.trim() } : {}),
-          }
-        : commandLine.trim()
-          ? { line: commandLine.trim() }
-          : {}),
-      ...(name.trim() ? { name: name.trim() } : {}),
+      ...(quick
+        ? quick === "shell"
+          ? {}
+          : { line: quick.commandLine }
+        : selectedTemplate
+          ? {
+              template: selectedTemplate,
+              ...(task.trim() ? { task: task.trim() } : {}),
+            }
+          : commandLine.trim()
+            ? { line: commandLine.trim() }
+            : {}),
+      ...(!quick && name.trim() ? { name: name.trim() } : {}),
       ...(normalizedCwd && !worktreeActive ? { cwd: normalizedCwd } : {}),
-      ...(isExpert && machine && machine !== "local" ? { on: machine } : {}),
+      // Explicit local Home lets the executing bridge resolve its own account.
+      ...(!isLocalMachine || !normalizedCwd ? { on: machine } : {}),
       ...(isExpert && keep ? { keep: true } : {}),
       ...(Object.keys(labels).length > 0 ? { labels } : {}),
       ...(worktreeActive
@@ -448,7 +440,7 @@ export function LaunchTerminalDialog({
         : {}),
     };
 
-    dispatchLaunch(request);
+    dispatchLaunch(request, quick ? { interactive: true } : undefined);
   }
 
   useEffect(() => {
@@ -481,7 +473,7 @@ export function LaunchTerminalDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    submitLaunch();
+    submitLaunch(isExpert ? undefined : "shell");
   }
 
   function requestClose() {
@@ -559,9 +551,9 @@ export function LaunchTerminalDialog({
         <Button
           className="shrink-0"
           data-testid="launcher-open-terminal"
-          disabled={pending || cwdFormatInvalid}
+          disabled={launchDisabled}
           loading={pending}
-          onClick={handleQuickOpenTerminal}
+          onClick={() => submitLaunch("shell")}
           tone="primary"
           type="button"
         >
@@ -702,9 +694,9 @@ export function LaunchTerminalDialog({
             <button
               className="group flex flex-col gap-1.5 rounded-xl border border-border bg-app-surface p-3 text-left transition-colors hover:border-foreground/35 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none"
               data-testid={`launcher-agent-${preset.id}`}
-              disabled={pending || cwdFormatInvalid}
+              disabled={launchDisabled}
               key={preset.id}
-              onClick={() => handleQuickLaunchAssistant(preset)}
+              onClick={() => submitLaunch(preset)}
               type="button"
             >
               <div className="flex items-center gap-2">
@@ -891,9 +883,10 @@ export function LaunchTerminalDialog({
           <Select
             aria-label={t(m.launchMachineLabel)}
             className="h-9 w-full rounded-lg border border-input px-2.5 text-sm font-normal hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
-            disabled={pending}
+            disabled={pending || pickingFolder}
             id={machineFieldId}
             onValueChange={(nextMachine) => {
+              if (machine !== nextMachine) setCwd("");
               setMachine(nextMachine);
               if (nextMachine !== "local") {
                 setCreateWorktree(false);
@@ -1192,7 +1185,7 @@ export function LaunchTerminalDialog({
     </>
   );
 
-  const showInlineDisclosure = inline && (isExpert || templates.length > 0);
+  const showInlineDisclosure = inline && isExpert;
 
   const formContent = (
     <form
@@ -1232,25 +1225,12 @@ export function LaunchTerminalDialog({
                 </button>
               </div>
             ) : null}
-            {advancedOpen
-              ? isExpert
-                ? expertSections
-                : templates.length > 0
-                  ? templatePickerSection
-                  : null
-              : null}
+            {advancedOpen && isExpert ? expertSections : null}
           </>
         ) : isExpert ? (
           expertSections
         ) : (
-          <>
-            {quickLauncherSection}
-            {templates.length > 0 ? (
-              <div className="border-t border-border/70 pt-3">
-                {templatePickerSection}
-              </div>
-            ) : null}
-          </>
+          quickLauncherSection
         )}
 
         {error ? (
@@ -1262,7 +1242,7 @@ export function LaunchTerminalDialog({
           </p>
         ) : null}
 
-        {inline && advancedOpen ? (
+        {inline && isExpert && advancedOpen ? (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <span className="hidden text-[11px] text-muted-foreground sm:inline">
               {t(m.launchShortcutHint)}
@@ -1312,7 +1292,7 @@ export function LaunchTerminalDialog({
             >
               {t(m.launchCancel)}
             </Button>
-            {isExpert || selectedTemplate ? (
+            {isExpert ? (
               <Button
                 disabled={launchDisabled}
                 form={resolvedFormId}
