@@ -34,7 +34,7 @@ function loadGuardBaseline(baseline) {
   return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
 }
 
-function readTsFunctionBlock(strippedTs, fnName) {
+export function readTsFunctionBlock(strippedTs, fnName) {
   const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(
     `(?:^|\\n)[ \\t]*(?:export\\s+)?(?:async\\s+)?function\\s+${escaped}\\s*\\(`,
@@ -54,28 +54,74 @@ function readTsFunctionBlock(strippedTs, fnName) {
     const body = readBalancedBraces(strippedTs, openIdx);
     if (body) return strippedTs.slice(m.index, openIdx) + body;
   }
+
+  // Also support `const fnName = (...) => { ... }` or single-expression arrow functions.
+  const arrowRe = new RegExp(
+    `(?:^|\\n)[ \\t]*(?:export\\s+)?(?:const|let|var)\\s+${escaped}\\s*=\\s*(?:async\\s+)?\\(`,
+    "gm",
+  );
+  let am;
+  while ((am = arrowRe.exec(strippedTs)) !== null) {
+    let i = am.index + am[0].length;
+    let parenDepth = 1;
+    while (i < strippedTs.length && parenDepth > 0) {
+      if (strippedTs[i] === "(") parenDepth += 1;
+      else if (strippedTs[i] === ")") parenDepth -= 1;
+      i += 1;
+    }
+    const arrowIdx = strippedTs.indexOf("=>", i);
+    if (arrowIdx < 0) continue;
+    let bodyStart = arrowIdx + 2;
+    while (bodyStart < strippedTs.length && /\s/.test(strippedTs[bodyStart])) {
+      bodyStart += 1;
+    }
+    if (strippedTs[bodyStart] === "{") {
+      const body = readBalancedBraces(strippedTs, bodyStart);
+      if (body) return strippedTs.slice(am.index, bodyStart) + body;
+    } else {
+      const semiIdx = strippedTs.indexOf(";", bodyStart);
+      const nlIdx = strippedTs.indexOf("\n", bodyStart);
+      const endIdx =
+        semiIdx >= 0 && (nlIdx < 0 || semiIdx < nlIdx)
+          ? semiIdx + 1
+          : nlIdx >= 0
+            ? nlIdx
+            : strippedTs.length;
+      return strippedTs.slice(am.index, endIdx);
+    }
+  }
   return readTsMethodBlock(strippedTs, fnName);
 }
 
-function darwinGuardPrecedesProbe(methodBody, fullStrippedTs, depth = 0) {
-  if (!methodBody || depth > 2) return false;
+function tsHelperBodyReachesProbe(
+  methodBody,
+  fullStrippedTs,
+  visited = new Set(),
+) {
+  if (!methodBody) return false;
   const probeRe =
     /#probeSafeStorageUnavailableReason\s*\(|(?:#safeStorage|safeStorage)\s*!?\s*\??\.\s*isEncryptionAvailable\s*\(/;
-  const probeMatch = probeRe.exec(methodBody);
-  if (!probeMatch) {
-    // Check delegation to #passiveUnavailableReason (or similar passive helper).
-    if (/#passiveUnavailableReason\s*\(/.test(methodBody)) {
-      const passiveBody = readTsMethodBlock(
-        fullStrippedTs,
-        "#passiveUnavailableReason",
-      );
-      return darwinGuardPrecedesProbe(passiveBody, fullStrippedTs, depth + 1);
+  if (probeRe.test(methodBody)) return true;
+  const helperCallRe = /\bthis\.(#[A-Za-z_]\w*)\s*\(/g;
+  let m;
+  while ((m = helperCallRe.exec(methodBody)) !== null) {
+    const callee = m[1];
+    if (visited.has(callee)) continue;
+    visited.add(callee);
+    const calleeBody = readTsMethodBlock(fullStrippedTs, callee);
+    if (
+      calleeBody &&
+      tsHelperBodyReachesProbe(calleeBody, fullStrippedTs, visited)
+    ) {
+      return true;
     }
-    return true;
   }
+  return false;
+}
 
-  const beforeProbe = methodBody.slice(0, probeMatch.index);
-  // Pattern A: if (... === "darwin") { ... return ... } strictly before probe.
+function probeCallIsGuardedAgainstDarwin(methodBody, probeIdx) {
+  const beforeProbe = methodBody.slice(0, probeIdx);
+  // Pattern A: Top-level `if (... === "darwin") { ... return ... }` strictly before probeIdx.
   const darwinEqRe =
     /\bif\s*\([^)]*===?\s*["']darwin["'][^)]*\)\s*(\{|return\b)/g;
   let m;
@@ -85,32 +131,92 @@ function darwinGuardPrecedesProbe(methodBody, fullStrippedTs, depth = 0) {
     const branch = readBalancedBraces(beforeProbe, braceIdx);
     if (branch && /\breturn\b/.test(branch)) return true;
   }
-  // Pattern B: probe sits inside an `if (... !== "darwin") { ... }` guard.
+  // Pattern B: probeIdx sits strictly inside an `if (... !== "darwin") { ... }` guard.
   const darwinNeqRe = /\bif\s*\([^)]*!==?\s*["']darwin["'][^)]*\)\s*\{/g;
   while ((m = darwinNeqRe.exec(methodBody)) !== null) {
     const braceIdx = m.index + m[0].length - 1;
     const branch = readBalancedBraces(methodBody, braceIdx);
-    if (
-      branch &&
-      probeMatch.index > braceIdx &&
-      probeMatch.index < braceIdx + branch.length
-    ) {
+    if (branch && probeIdx > braceIdx && probeIdx < braceIdx + branch.length) {
       return true;
     }
   }
   return false;
 }
 
+function darwinGuardPrecedesProbe(methodBody, fullStrippedTs, depth = 0) {
+  if (!methodBody || depth > 2) return false;
+  // Inspect EVERY direct probe call in methodBody (never stop at the first match, #1471).
+  const probeRe =
+    /#probeSafeStorageUnavailableReason\s*\(|(?:#safeStorage|safeStorage)\s*!?\s*\??\.\s*isEncryptionAvailable\s*\(/g;
+  let pm;
+  let sawDirectProbe = false;
+  while ((pm = probeRe.exec(methodBody)) !== null) {
+    sawDirectProbe = true;
+    if (!probeCallIsGuardedAgainstDarwin(methodBody, pm.index)) {
+      return false;
+    }
+  }
+
+  // Also check delegation to passive helpers like #passiveUnavailableReason or #structuralUnavailableReason.
+  const passiveCallRe = /\bthis\.(#[A-Za-z_]\w*)\s*\(/g;
+  let cm;
+  while ((cm = passiveCallRe.exec(methodBody)) !== null) {
+    const callee = cm[1];
+    if (callee === "#probeSafeStorageUnavailableReason") continue;
+    if (probeCallIsGuardedAgainstDarwin(methodBody, cm.index)) continue;
+    const calleeBody = readTsMethodBlock(fullStrippedTs, callee);
+    if (
+      calleeBody &&
+      calleeBody !== methodBody &&
+      !darwinGuardPrecedesProbe(calleeBody, fullStrippedTs, depth + 1)
+    ) {
+      return false;
+    }
+  }
+  return sawDirectProbe || true;
+}
+
+function collectReachableTsBodies(rootBody, strippedTs, maxDepth = 3) {
+  if (!rootBody) return [];
+  const collected = [rootBody];
+  const visited = new Set();
+  const queue = [{ body: rootBody, depth: 0 }];
+  while (queue.length > 0) {
+    const { body, depth } = queue.shift();
+    if (depth >= maxDepth) continue;
+    const callRe = /\b([A-Za-z_]\w*)\s*\(/g;
+    let cm;
+    while ((cm = callRe.exec(body)) !== null) {
+      const callee = cm[1];
+      if (visited.has(callee)) continue;
+      visited.add(callee);
+      const nextBody = readTsFunctionBlock(strippedTs, callee);
+      if (nextBody && nextBody !== body) {
+        collected.push(nextBody);
+        queue.push({ body: nextBody, depth: depth + 1 });
+      }
+    }
+  }
+  return collected;
+}
+
 function tsLiveKitHelperVerified(fnBody, strippedTs, depth = 0) {
   if (!fnBody || depth > 2) return false;
+  // Strip function declaration headers so `function authenticateLiveKitProxyRequest(...)`
+  // never satisfies a verification call pattern on its own definition.
+  const withoutDeclHeaders = fnBody.replace(
+    /(?:^|\n)[ \t]*(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_]\w*\s*\([^)]*\)/g,
+    "",
+  );
   const cryptoOrStoreVerifyRe =
-    /\b(?:createHmac|timingSafeEqual|jwtVerify|verifyJwt|verifyToken|verifyAccessToken|verifyLiveKit\w*|validateLiveKit\w*|authenticateLiveKit\w*|consumeLiveKit\w*|verifySignature|verifySigned\w*)\s*\(|\bdeps\.(?:verify\w*|validate\w*|authenticateLiveKit\w*)\s*\(/i;
-  if (cryptoOrStoreVerifyRe.test(fnBody)) return true;
+    /\b(?:createHmac|timingSafeEqual|jwtVerify|verifyJwt|verifyToken|verifyAccessToken|verifyLiveKit\w*|validateLiveKit\w*|consumeLiveKit\w*|verifySignature|verifySigned\w*)\s*\(|\bdeps\.(?:verify\w*|validate\w*|authenticateLiveKitToken\w*)\s*\(/i;
+  if (cryptoOrStoreVerifyRe.test(withoutDeclHeaders)) return true;
 
   const callRe = /\b([A-Za-z_]\w*)\s*\(/g;
   let m;
-  while ((m = callRe.exec(fnBody)) !== null) {
+  while ((m = callRe.exec(withoutDeclHeaders)) !== null) {
     const callee = m[1];
+    if (callee === "authenticateLiveKitProxyRequest") continue;
     if (!/(?:Auth|Verify|Validate|Token|Sign|LiveKit|Device)/i.test(callee)) {
       continue;
     }
@@ -236,14 +342,17 @@ export function checkDesktopKeychainAndCompanionLiveKitProxyBoundary(
 
   const violations = [];
 
-  // 1. Zero-debt (#1393 / PR #1414): Passive Companion vault status checks must stay lazy on darwin.
+  // 1. Zero-debt (#1393 / PR #1414 / #1471): Passive Companion vault status checks must stay lazy on darwin.
   const structuralBody = readTsMethodBlock(
     loaded.vaultKeys,
     "#structuralUnavailableReason",
   );
-  if (structuralBody && /\bisEncryptionAvailable\s*\(/.test(structuralBody)) {
+  if (
+    structuralBody &&
+    tsHelperBodyReachesProbe(structuralBody, loaded.vaultKeys)
+  ) {
     violations.push(
-      `[${guardId}] #structuralUnavailableReason in ${rels.vaultKeys} must not call safeStorage.isEncryptionAvailable() synchronously (#1393).`,
+      `[${guardId}] #structuralUnavailableReason in ${rels.vaultKeys} must not call safeStorage.isEncryptionAvailable() or #probeSafeStorageUnavailableReason() synchronously (#1393/#1471).`,
     );
   }
   for (const passiveMethod of [
@@ -290,10 +399,14 @@ export function checkDesktopKeychainAndCompanionLiveKitProxyBoundary(
     "handleLiveKitUpgrade",
   );
 
-  const authSurface =
-    authFn ?? [httpProxyFn ?? "", upgradeProxyFn ?? ""].join("\n");
+  const authRoots = authFn
+    ? [authFn]
+    : [httpProxyFn, upgradeProxyFn].filter(Boolean);
+  const authSurface = authRoots
+    .flatMap((root) => collectReachableTsBodies(root, loaded.livekitProxy, 3))
+    .join("\n");
   const usesQueryAccessToken =
-    /params\.get\s*\(\s*["']access_token["']\s*\)|searchParams\.get\s*\(\s*["']access_token["']\s*\)/.test(
+    /(?:\.get\s*\(\s*["']access_token["']\s*\)|\[\s*["']access_token["']\s*\]|["']access_token["'])/.test(
       authSurface,
     );
   const returnsFakeLengthOnlyDevice =
@@ -436,6 +549,30 @@ function goBodyUsesNetaddrValidation(fnBody, pkgCombinedGo, depth = 0) {
   return false;
 }
 
+function checkRedirectFieldBlocksAllRedirects(surface, pkgCombinedGo) {
+  const crRe = /\bCheckRedirect\s*:\s*/g;
+  const errReturnRe =
+    /\breturn\s+(?:http\.ErrUseLastResponse|Err\w+|errors\.New\s*\(|fmt\.Errorf\s*\()/;
+  let m;
+  while ((m = crRe.exec(surface)) !== null) {
+    const after = surface.slice(m.index + m[0].length);
+    let body = null;
+    if (/^func\b/.test(after)) {
+      const openIdx = after.indexOf("{");
+      if (openIdx >= 0) body = readBalancedBraces(after, openIdx);
+    } else {
+      const refMatch = /^(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)/.exec(after);
+      if (refMatch) {
+        body = readGoFnBlock(pkgCombinedGo, refMatch[1]);
+      }
+    }
+    if (body && !/\breturn\s+nil\b/.test(body) && errReturnRe.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function goCloudClientHardened(fnBody, pkgCombinedGo) {
   if (!fnBody) return false;
   const collected = [fnBody];
@@ -458,11 +595,10 @@ function goCloudClientHardened(fnBody, pkgCombinedGo) {
     );
   if (!usesNetaddrDial) return false;
 
-  const hasExplicitNoRedirect =
-    /\bCheckRedirect\s*:/.test(surface) &&
-    /\b(?:http\.ErrUseLastResponse|ErrRedirect|errors\.New|fmt\.Errorf)\b/.test(
-      surface,
-    );
+  const hasExplicitNoRedirect = checkRedirectFieldBlocksAllRedirects(
+    surface,
+    pkgCombinedGo,
+  );
   const constructsFreshHttpClient = /&http\.Client\s*\{/.test(surface);
   const usesNetaddrClientDirectly =
     /\bnetaddr\.NewHTTPClient\s*\(/.test(surface) && !constructsFreshHttpClient;
@@ -477,21 +613,31 @@ function sqlResolveHumanDocAccessIsScoped(sqlBody) {
     /\bCASE\s+WHEN(?:(?!\bCASE\b)[\s\S])*?jsonb_build_array(?:(?!\bCASE\b)[\s\S])*?\bEND\b/gi,
     " ",
   );
-  const hasOwnershipPredicate =
-    /\bowner_actor_id\s*=/.test(withoutProvenanceJson) ||
-    /=\s*[a-z_]+\.owner_actor_id\b/.test(withoutProvenanceJson);
-  const hasCollaborativeScope =
-    /\b(?:active_room_members|room_members|document_shares|document_access_grants|document_share_links|work_item_assignments|work_item_access_grants|tenant_members)\b/i.test(
-      withoutProvenanceJson,
-    ) || /\bbinding_kind\s*=\s*'room'/i.test(withoutProvenanceJson);
-  return hasOwnershipPredicate || hasCollaborativeScope;
+  // Inspect EVERY UNION / UNION ALL branch independently so appending a dead
+  // `UNION ALL SELECT ... FROM room_members WHERE false` cannot mask a blanket branch (#1471).
+  const branches = withoutProvenanceJson.split(/\bUNION(?:\s+ALL)?\b/i);
+  const docActorBranches = branches.filter(
+    (b) => /\bFROM\s+documents\b/i.test(b) || /\bJOIN\s+documents\b/i.test(b),
+  );
+  if (docActorBranches.length === 0) return false;
+
+  return docActorBranches.every((branch) => {
+    const hasOwnershipPredicate =
+      /\bowner_actor_id\s*=/.test(branch) ||
+      /=\s*[a-z_]+\.owner_actor_id\b/.test(branch);
+    const hasCollaborativeScope =
+      /\b(?:active_room_members|room_members|document_shares|document_access_grants|document_share_links|work_item_assignments|work_item_access_grants|tenant_members)\b/i.test(
+        branch,
+      ) || /\bbinding_kind\s*=\s*'room'/i.test(branch);
+    return hasOwnershipPredicate || hasCollaborativeScope;
+  });
 }
 
 function inspectCurrentActorAccessBlankets(fnBody) {
   if (!fnBody) {
     return { hasHumanBlanket: true, hasAgentBlanket: true };
   }
-  const branches = fnBody.split(/\bUNION\s+ALL\b/i);
+  const branches = fnBody.split(/\bUNION(?:\s+ALL)?\b/i);
   let hasHumanBlanket = false;
   let hasAgentBlanket = false;
   const scopeGuardRe =

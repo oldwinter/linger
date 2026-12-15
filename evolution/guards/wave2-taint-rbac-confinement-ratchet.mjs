@@ -22,6 +22,7 @@ import {
   evaluateMonotonicGaps,
   findTsBodyOpenBrace,
   kotlinBlockEnforcesBiometricLock,
+  readAllKotlinFnBlocks,
   readBalancedBraces,
   readKotlinFnBlocks,
   stripCStyleComments,
@@ -44,7 +45,7 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function readGoMapEntryBlock(strippedGo, keyLiteral) {
+export function readGoMapEntryBlock(strippedGo, keyLiteral) {
   const escaped = escapeRegExp(keyLiteral);
   const entryRe = new RegExp(`"${escaped}"\\s*:\\s*\\{`, "m");
   const match = entryRe.exec(strippedGo);
@@ -75,9 +76,39 @@ function readTsFnBody(strippedTs, fnName) {
   return null;
 }
 
-function goHandlerReachesTaintGuard(fnBody, fileGo, taintGuardRe, depth = 0) {
+function goBodyDirectlyEnforcesTaintGuard(fnBody) {
+  if (!fnBody) return false;
+  if (
+    /\b(?:authorizeAgentAction|agentauth\.Authorize|authenticateAndAuthorize)\s*\(/.test(
+      fnBody,
+    )
+  ) {
+    return true;
+  }
+  // Check structural `if` checking ExternalNonOwner / IsExternalNonOwner (non-negated, non-empty rejection body).
+  const invertedRe =
+    /!\s*[A-Za-z0-9_.]*\b(?:ExternalNonOwner|IsExternalNonOwner)\b|\b(?:ExternalNonOwner|IsExternalNonOwner)\b\s*(?:==\s*false|!=\s*true)\b|\b(?:false\s*==|true\s*!=)\s*[A-Za-z0-9_.]*\b(?:ExternalNonOwner|IsExternalNonOwner)\b/;
+  const rejectBodyRe =
+    /\b(?:return|writeError|writeAgentAPIError|Abort|ErrForbidden)\b/;
+  const ifRe = /\bif\b/g;
+  let m;
+  while ((m = ifRe.exec(fnBody)) !== null) {
+    const braceIdx = fnBody.indexOf("{", m.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = fnBody.slice(m.index + 2, braceIdx);
+    if (!/\b(?:ExternalNonOwner|IsExternalNonOwner)\b/.test(cond)) continue;
+    if (invertedRe.test(cond)) continue;
+    const branch = readBalancedBraces(fnBody, braceIdx);
+    if (branch && rejectBodyRe.test(branch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function goHandlerReachesTaintGuard(fnBody, fileGo, depth = 0) {
   if (!fnBody || depth > 2) return false;
-  if (taintGuardRe.test(fnBody)) return true;
+  if (goBodyDirectlyEnforcesTaintGuard(fnBody)) return true;
   const callRe = /\b(?:a\.)?([A-Za-z_]\w*)\s*\(/g;
   let cm;
   while ((cm = callRe.exec(fnBody)) !== null) {
@@ -86,7 +117,7 @@ function goHandlerReachesTaintGuard(fnBody, fileGo, taintGuardRe, depth = 0) {
     if (
       calleeBody &&
       calleeBody !== fnBody &&
-      goHandlerReachesTaintGuard(calleeBody, fileGo, taintGuardRe, depth + 1)
+      goHandlerReachesTaintGuard(calleeBody, fileGo, depth + 1)
     ) {
       return true;
     }
@@ -399,11 +430,33 @@ function legacyHeaderOmissionIsGuarded(legacyRunFn) {
     }
   }
 
-  // Case C: Direct `if ... !ExternalNonOwnerAllowed ... Target.Kind == ""` block inside nonStage1Block.
+  // Case C: Direct `if ... Target.Kind == ""` block inside nonStage1Block, AFTER stripping
+  // any inverted positive `if ... ExternalNonOwnerAllowed { ... }` blocks that skip !ExternalNonOwnerAllowed (#1471).
+  let nonInvertedRegion = nonStage1Block;
+  const posAllowedIfRe = /\bif\b/g;
+  let pm;
+  while ((pm = posAllowedIfRe.exec(nonInvertedRegion)) !== null) {
+    const braceIdx = nonInvertedRegion.indexOf("{", pm.index + 2);
+    if (braceIdx < 0) break;
+    const cond = nonInvertedRegion.slice(pm.index + 2, braceIdx);
+    const isPositiveOnlyAllowed =
+      /(?<!!)\b\w+\.ExternalNonOwnerAllowed\b/.test(cond) &&
+      !/!\s*\w+\.ExternalNonOwnerAllowed\b/.test(cond) &&
+      !/\w+\.ExternalNonOwnerAllowed\s*==\s*false\b/.test(cond);
+    if (!isPositiveOnlyAllowed) continue;
+    const body = readBalancedBraces(nonInvertedRegion, braceIdx);
+    if (!body) break;
+    nonInvertedRegion =
+      nonInvertedRegion.slice(0, pm.index) +
+      " " +
+      nonInvertedRegion.slice(braceIdx + body.length);
+    posAllowedIfRe.lastIndex = 0;
+  }
+
   const directEmptyRe = /\bif\s+([^{]*\w+\.Target\.Kind\s*==\s*""[^{]*)\{/g;
-  while ((im = directEmptyRe.exec(nonStage1Block)) !== null) {
+  while ((im = directEmptyRe.exec(nonInvertedRegion)) !== null) {
     const emptyBody = readBalancedBraces(
-      nonStage1Block,
+      nonInvertedRegion,
       im.index + im[0].length - 1,
     );
     if (emptyBody && failClosedActionRe.test(emptyBody)) {
@@ -459,8 +512,6 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
   }
 
   const observedGaps = [];
-  const taintGuardRe =
-    /\b(?:authorizeAgentAction|agentauth\.Authorize|authenticateAndAuthorize)\s*\(|\bif\b[^\n{]*\b(?:ExternalNonOwner|IsExternalNonOwner)\b/;
 
   // 1. #1369: Live call-graph verification from BOTH searchAgentHistoryMessages and readAgentHistoryMessages.
   const searchMsgFn = readGoFnBlock(
@@ -472,12 +523,8 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
     "readAgentHistoryMessages",
   );
   const messagesProtected =
-    goHandlerReachesTaintGuard(
-      searchMsgFn,
-      loaded.agentMessages,
-      taintGuardRe,
-    ) &&
-    goHandlerReachesTaintGuard(readMsgFn, loaded.agentMessages, taintGuardRe);
+    goHandlerReachesTaintGuard(searchMsgFn, loaded.agentMessages) &&
+    goHandlerReachesTaintGuard(readMsgFn, loaded.agentMessages);
   if (!messagesProtected) {
     observedGaps.push("agent-messages:external-non-owner-guard");
   }
@@ -487,13 +534,7 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
     loaded.skillPublish,
     "publishAgentSkillPackage",
   );
-  if (
-    !goHandlerReachesTaintGuard(
-      publishSkillFn,
-      loaded.skillPublish,
-      taintGuardRe,
-    )
-  ) {
+  if (!goHandlerReachesTaintGuard(publishSkillFn, loaded.skillPublish)) {
     observedGaps.push("agent-skills:publish-external-non-owner-guard");
   }
 
@@ -778,6 +819,7 @@ function saveAssetUsesCanonicalRealpathFlow(saveAssetFn) {
 }
 
 function voicePackReceiverIsAuthenticated(receiverKt) {
+  const allFnBlocks = readAllKotlinFnBlocks(receiverKt);
   const consumeBlocks = readKotlinFnBlocks(receiverKt, "consumeResumeRoomId");
   const buildResumeBlocks = readKotlinFnBlocks(
     receiverKt,
@@ -786,34 +828,35 @@ function voicePackReceiverIsAuthenticated(receiverKt) {
   const nonceRe = /\b(?:hasValidInternalTapNonce|EXTRA_INTERNAL_TAP_NONCE)\b/;
   const trampolineOrAuthRe =
     /\b(?:PushNotificationTrampolineActivity|buildAuthenticatedMainActivityIntent|EXTRA_INTERNAL_TAP_NONCE)\b/;
+  const readsResumeExtraRe =
+    /\b(?:getStringExtra|getExtra|hasExtra|extras)\b[^;\n]*EXTRA_RESUME_VOICE_ROOM_ID/;
 
-  // Fail closed if consumeResumeRoomId was renamed/removed while EXTRA_RESUME_VOICE_ROOM_ID is still read unchecked.
+  // Inspect EVERY function individually (never fall back to file-wide nonceRe.test, #1471).
+  if (allFnBlocks.length === 0) return false;
+  const extraReaders = allFnBlocks.filter((b) => readsResumeExtraRe.test(b));
   const consumeSafe =
-    consumeBlocks.length > 0
-      ? consumeBlocks.every(
-          (b) => !b.includes("EXTRA_RESUME_VOICE_ROOM_ID") || nonceRe.test(b),
-        )
-      : !/\bgetStringExtra\s*\([^)]*EXTRA_RESUME_VOICE_ROOM_ID/.test(
-          receiverKt,
-        ) || nonceRe.test(receiverKt);
+    extraReaders.every((b) => nonceRe.test(b)) &&
+    (consumeBlocks.length === 0 ||
+      consumeBlocks.every(
+        (b) => !b.includes("EXTRA_RESUME_VOICE_ROOM_ID") || nonceRe.test(b),
+      ));
 
-  // Fail closed if buildResumeActivityIntent was renamed/removed while MainActivity is still targeted without nonce/trampoline.
+  const mainActivityTargeters = allFnBlocks.filter((b) =>
+    b.includes("MainActivity::class.java"),
+  );
   const buildSafe =
-    buildResumeBlocks.length > 0
-      ? buildResumeBlocks.every(
-          (b) =>
-            !b.includes("MainActivity::class.java") ||
-            trampolineOrAuthRe.test(b),
-        )
-      : !receiverKt.includes("MainActivity::class.java") ||
-        trampolineOrAuthRe.test(receiverKt);
+    mainActivityTargeters.every((b) => trampolineOrAuthRe.test(b)) &&
+    (buildResumeBlocks.length === 0 ||
+      buildResumeBlocks.every(
+        (b) =>
+          !b.includes("MainActivity::class.java") || trampolineOrAuthRe.test(b),
+      ));
 
-  // If both expected entrypoints vanished completely without any nonce/trampoline reference, fail closed.
+  // If both expected entrypoints vanished completely without any authenticated reader/builder, fail closed.
   if (
     consumeBlocks.length === 0 &&
     buildResumeBlocks.length === 0 &&
-    !nonceRe.test(receiverKt) &&
-    !trampolineOrAuthRe.test(receiverKt)
+    !allFnBlocks.some((b) => nonceRe.test(b) || trampolineOrAuthRe.test(b))
   ) {
     return false;
   }

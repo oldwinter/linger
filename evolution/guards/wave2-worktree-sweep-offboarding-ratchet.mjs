@@ -35,7 +35,11 @@ function loadGuardBaseline(baseline) {
   return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
 }
 
-function collectReachableGoBodies(rootBody, pkgCombinedGo, maxDepth = 2) {
+export function collectReachableGoBodies(
+  rootBody,
+  pkgCombinedGo,
+  maxDepth = 2,
+) {
   if (!rootBody) return [];
   const collected = [rootBody];
   const visited = new Set();
@@ -136,6 +140,33 @@ function herdrWorktreeDispatchConfined(callHerdrFn, daemonCombinedGo) {
   );
 }
 
+function readBalancedParens(source, openParenIdx) {
+  if (openParenIdx < 0 || source[openParenIdx] !== "(") return null;
+  let depth = 0;
+  let inStr = null;
+  for (let i = openParenIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inStr) {
+      if (ch === "\\" && inStr !== "`") {
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return source.slice(openParenIdx, i + 1);
+    }
+  }
+  return null;
+}
+
 function precheckGitConfinesAllPositionalArgs(
   validateGitFn,
   precheckCombinedGo,
@@ -152,8 +183,10 @@ function precheckGitConfinesAllPositionalArgs(
   if (!flagBody) return false;
 
   let positionalTail = validateGitFn.slice(flagOpenIdx + flagBody.length);
+  // Strip any conditional branch gated on `afterDoubleDash` or `looksLikeExternalPath(...)`
+  // regardless of operand order (e.g. `looksLikeExternalPath(arg) || afterDoubleDash`).
   const legacyGateRe =
-    /\bif\s+afterDoubleDash\s*\|\|\s*looksLikeExternalPath\s*\(\s*arg\s*\)\s*\{/g;
+    /\bif\s+[^{]*(?:\blooksLikeExternalPath\s*\(|\bafterDoubleDash\b)[^{]*\{/g;
   let gm;
   while ((gm = legacyGateRe.exec(positionalTail)) !== null) {
     const openIdx = gm.index + gm[0].length - 1;
@@ -189,23 +222,67 @@ function precheckGitConfinesAllPositionalArgs(
 
 function readOnlySweepFailsClosedOnMalformedJson(checkProtectedFn) {
   if (!checkProtectedFn) return false;
-  const unmarshalIdx = checkProtectedFn.indexOf("json.Unmarshal(");
-  if (unmarshalIdx < 0) return false;
-  const afterUnmarshal = checkProtectedFn.slice(unmarshalIdx);
-  const errIfMatch = /\bif\b[^{]*\berr\s*!=\s*nil\s*\{/.exec(
-    checkProtectedFn.slice(Math.max(0, unmarshalIdx - 40)),
-  );
-  if (!errIfMatch) return false;
-  const baseOffset = Math.max(0, unmarshalIdx - 40);
-  const openIdx = baseOffset + errIfMatch.index + errIfMatch[0].length - 1;
-  const errBody = readBalancedBraces(checkProtectedFn, openIdx);
-  if (!errBody) return false;
-  if (/\breturn\s+""\b/.test(errBody)) return false;
-  return (
-    /\breturn\s+"[^"]+"|\breturn\s+fmt\.Sprintf\s*\(|\breturn\s+[A-Za-z_]\w*/.test(
-      errBody,
-    ) && afterUnmarshal.length > 0
-  );
+  const unmarshalRe = /\bjson\.Unmarshal\s*\(/g;
+  let um;
+  while ((um = unmarshalRe.exec(checkProtectedFn)) !== null) {
+    const openParenIdx = um.index + um[0].length - 1;
+    const argsParen = readBalancedParens(checkProtectedFn, openParenIdx);
+    if (!argsParen) continue;
+    const afterCallIdx = openParenIdx + argsParen.length;
+    const stmtStart = Math.max(
+      checkProtectedFn.lastIndexOf("\n", um.index),
+      checkProtectedFn.lastIndexOf(";", um.index),
+      checkProtectedFn.lastIndexOf("{", um.index),
+    );
+    const prefix = checkProtectedFn.slice(stmtStart + 1, um.index);
+    const suffix = checkProtectedFn.slice(afterCallIdx);
+    let errBody = null;
+
+    // Form A: `if err := json.Unmarshal(...); err != nil { ... }`
+    const inlineIf = /\bif\s+([A-Za-z_]\w*)\s*:?=\s*$/.exec(prefix);
+    if (inlineIf && inlineIf[1] !== "_") {
+      const varName = inlineIf[1];
+      const condRe = new RegExp(
+        `^\\s*;\\s*(?:${varName}\\s*!=\\s*nil|nil\\s*!=\\s*${varName})\\s*\\{`,
+      );
+      const cm = condRe.exec(suffix);
+      if (cm) {
+        errBody = readBalancedBraces(
+          checkProtectedFn,
+          afterCallIdx + cm[0].length - 1,
+        );
+      }
+    }
+
+    // Form B: `err := json.Unmarshal(...)\n if err != nil { ... }` (rejects `_ = json.Unmarshal`)
+    if (!errBody) {
+      const assignMatch = /(?:^|[\s;])([A-Za-z_]\w*)\s*:?=\s*$/.exec(prefix);
+      if (assignMatch && assignMatch[1] !== "_") {
+        const varName = assignMatch[1];
+        const nextIfRe = new RegExp(
+          `^\\s*;?\\s*if\\s+(?:${varName}\\s*!=\\s*nil|nil\\s*!=\\s*${varName})\\s*\\{`,
+        );
+        const nm = nextIfRe.exec(suffix);
+        if (nm) {
+          errBody = readBalancedBraces(
+            checkProtectedFn,
+            afterCallIdx + nm[0].length - 1,
+          );
+        }
+      }
+    }
+
+    if (!errBody) continue;
+    if (/\breturn\s+""\b/.test(errBody)) continue;
+    if (
+      /\breturn\s+(?:"[^"]+"|`[^`]+`|fmt\.Sprintf\s*\(|[A-Za-z_]\w*)/.test(
+        errBody,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function readOnlySweepConfinesSymlinksAndWorkspace(
@@ -353,28 +430,110 @@ function acceptInvitationBlocksOffboardedOverwrite(acceptFn) {
   );
   if (upsertIdx < 0) return false;
   const beforeUpsert = acceptFn.slice(0, upsertIdx);
+  const returnErrRe = /\breturn\b[^\n]*(?:Err|fmt\.Errorf|errors\.New)/;
+
+  // Form A: `if` branch explicitly rejecting `offboarded` (or any non-`active`) status before upsert.
   const ifRe = /\bif\b/g;
   let im;
   while ((im = ifRe.exec(beforeUpsert)) !== null) {
     const braceIdx = beforeUpsert.indexOf("{", im.index + 2);
     if (braceIdx < 0) continue;
     const cond = beforeUpsert.slice(im.index + 2, braceIdx);
-    if (
-      /\bStatus\b/.test(cond) &&
-      /\b(?:MemberStatusOffboarded|MemberStatusSuspended)\b|"offboarded"|"suspended"/.test(
+    const blocksOffboarded =
+      /\bStatus\s*==\s*(?:\bMemberStatusOffboarded\b|"offboarded")/.test(
         cond,
-      )
-    ) {
+      ) ||
+      /(?:\bMemberStatusOffboarded\b|"offboarded")\s*==\s*[^&|\n]*\bStatus\b/.test(
+        cond,
+      ) ||
+      /\bStatus\s*!=\s*(?:\bMemberStatusActive\b|"active")/.test(cond) ||
+      /(?:\bMemberStatusActive\b|"active")\s*!=\s*[^&|\n]*\bStatus\b/.test(
+        cond,
+      );
+    if (blocksOffboarded) {
       const body = readBalancedBraces(beforeUpsert, braceIdx);
+      if (body && returnErrRe.test(body)) {
+        return true;
+      }
+    }
+  }
+
+  // Form B: `switch ...Status` with an explicit `MemberStatusOffboarded` / `"offboarded"` case returning an error.
+  const switchRe = /\bswitch\b([^{]*)\{/g;
+  let sw;
+  while ((sw = switchRe.exec(beforeUpsert)) !== null) {
+    if (!/\bStatus\b/.test(sw[1])) continue;
+    const swBody = readBalancedBraces(
+      beforeUpsert,
+      sw.index + sw[0].length - 1,
+    );
+    if (!swBody) continue;
+    for (const clause of extractSwitchCaseBodies(swBody)) {
       if (
-        body &&
-        /\breturn\b[^\n]*(?:Err|fmt\.Errorf|errors\.New)/.test(body)
+        /(?:\bMemberStatusOffboarded\b|"offboarded")/.test(clause.header) &&
+        returnErrRe.test(clause.body)
       ) {
         return true;
       }
     }
   }
+
   return false;
+}
+
+function collectSuspendedGuardedBodies(rootFn, enterpriseCombinedGo) {
+  if (!rootFn) return [];
+  const reachable = collectReachableGoBodies(rootFn, enterpriseCombinedGo, 2);
+  const guarded = [];
+  const positiveSuspendedEqRe =
+    /(?:==\s*(?:\bMemberStatusSuspended\b|"suspended")|(?:\bMemberStatusSuspended\b|"suspended")\s*==)/;
+
+  for (const src of reachable) {
+    const suspendVars = new Set();
+    const boolAssignRe =
+      /\b([A-Za-z_]\w*)\s*:?=\s*[^\n]*(?:==\s*(?:\bMemberStatusSuspended\b|"suspended")|(?:\bMemberStatusSuspended\b|"suspended")\s*==)/g;
+    let bm;
+    while ((bm = boolAssignRe.exec(src)) !== null) {
+      suspendVars.add(bm[1]);
+    }
+
+    const ifRe = /\bif\b/g;
+    let im;
+    while ((im = ifRe.exec(src)) !== null) {
+      const braceIdx = src.indexOf("{", im.index + 2);
+      if (braceIdx < 0) continue;
+      const cond = src.slice(im.index + 2, braceIdx);
+      let isSuspendedGuard = positiveSuspendedEqRe.test(cond);
+      if (!isSuspendedGuard) {
+        for (const varName of suspendVars) {
+          if (new RegExp(`(?<!!)\\b${varName}\\b`).test(cond)) {
+            isSuspendedGuard = true;
+            break;
+          }
+        }
+      }
+      if (!isSuspendedGuard) continue;
+      const body = readBalancedBraces(src, braceIdx);
+      if (!body) continue;
+      guarded.push(...collectReachableGoBodies(body, enterpriseCombinedGo, 2));
+    }
+
+    const switchRe = /\bswitch\b[^{]*\{/g;
+    let sw;
+    while ((sw = switchRe.exec(src)) !== null) {
+      const swBody = readBalancedBraces(src, sw.index + sw[0].length - 1);
+      if (!swBody) continue;
+      for (const clause of extractSwitchCaseBodies(swBody)) {
+        if (/(?:\bMemberStatusSuspended\b|"suspended")/.test(clause.header)) {
+          guarded.push(
+            ...collectReachableGoBodies(clause.body, enterpriseCombinedGo, 2),
+          );
+        }
+      }
+    }
+  }
+
+  return guarded;
 }
 
 function suspensionRevokesSessionsAndSeversSse(
@@ -383,22 +542,157 @@ function suspensionRevokesSessionsAndSeversSse(
   enterpriseCombinedGo,
 ) {
   if (!updateMemberFn || !updateMembershipTxFn) return false;
-  const combinedGraph = [
-    ...collectReachableGoBodies(updateMemberFn, enterpriseCombinedGo, 2),
-    ...collectReachableGoBodies(updateMembershipTxFn, enterpriseCombinedGo, 2),
-  ].join("\n");
+  const txGuarded = collectSuspendedGuardedBodies(
+    updateMembershipTxFn,
+    enterpriseCombinedGo,
+  );
+  const memberGuarded = collectSuspendedGuardedBodies(
+    updateMemberFn,
+    enterpriseCombinedGo,
+  );
+  const allGuardedText = [...txGuarded, ...memberGuarded].join("\n");
+  if (!allGuardedText) return false;
 
-  const handlesSuspendedStatus =
-    /\b(?:MemberStatusSuspended|"suspended")\b/.test(combinedGraph);
-  const revokesAuthSessions =
-    /\bauth_sessions\b|\bRevokeAccountSessions\b|\bRevokeAuthSessions\b|\bRevokeSessions\b/i.test(
-      combinedGraph,
+  const authRevokeRe =
+    /\bauth_sessions\b|\bRevokeAccountSessions\b|\bRevokeAuthSessions\b|\bRevokeSessions\b/i;
+  const sseSeverRe =
+    /\b(?:NotifyAccountSessionsRevoked|NotifySessionTokenRevoked|SeverAccountSessions|OnSessionsRevoked)\b|\b(?:sessionRevoker|revoker)\./;
+
+  const revokesAuthSessions = authRevokeRe.test(allGuardedText);
+  if (!revokesAuthSessions) return false;
+
+  if (sseSeverRe.test(allGuardedText)) {
+    return true;
+  }
+
+  // Also allow post-commit SSE severing in UpdateMember keyed strictly on revoked hashes/flag
+  // produced inside UpdateMembershipTx's suspended branch.
+  const txExportsRevokedHashes =
+    /\b(?:RevokedSessionTokenHashes|RevokedSessions|SessionsRevoked|RETURNING\s+token_hash)\b/i.test(
+      txGuarded.join("\n"),
     );
-  const seversSseStreams =
-    /\b(?:NotifyAccountSessionsRevoked|sessionRevoker|OnSessionsRevoked|SeverAccountSessions)\b/.test(
-      combinedGraph,
-    );
-  return handlesSuspendedStatus && revokesAuthSessions && seversSseStreams;
+  if (!txExportsRevokedHashes) return false;
+  const memberGraph = collectReachableGoBodies(
+    updateMemberFn,
+    enterpriseCombinedGo,
+    2,
+  ).join("\n");
+  const postCommitIfRe = /\bif\b/g;
+  let pm;
+  while ((pm = postCommitIfRe.exec(memberGraph)) !== null) {
+    const braceIdx = memberGraph.indexOf("{", pm.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = memberGraph.slice(pm.index + 2, braceIdx);
+    if (
+      /\b(?:RevokedSessionTokenHashes|RevokedSessions|SessionsRevoked)\b/i.test(
+        cond,
+      )
+    ) {
+      const body = readBalancedBraces(memberGraph, braceIdx);
+      if (body && sseSeverRe.test(body)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const LENGTH_OR_INDEX_EXPR_RE =
+  /^(?:len|cap|(?:utf8\.)?RuneCount(?:InString)?|(?:strings\.)?Count)\s*\(|\b(?:len|length|size|count|limit|max|min|idx|index|pos|offset|depth)\b/i;
+
+function extractOperandBefore(source, opStartIdx) {
+  let i = opStartIdx - 1;
+  while (i >= 0 && /\s/.test(source[i])) i -= 1;
+  const end = i + 1;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  while (i >= 0) {
+    const ch = source[i];
+    if (ch === ")") parenDepth += 1;
+    else if (ch === "(") {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+    } else if (ch === "]") bracketDepth += 1;
+    else if (ch === "[") {
+      if (bracketDepth === 0) break;
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (
+        ch === "\n" ||
+        ch === ";" ||
+        ch === "," ||
+        ch === "{" ||
+        ch === "&" ||
+        ch === "|" ||
+        ch === "!" ||
+        ch === "?" ||
+        ch === ":"
+      ) {
+        break;
+      }
+      if (/\s/.test(ch)) {
+        const tail = source.slice(i + 1, end).trim();
+        if (tail.length > 0) break;
+      }
+    }
+    i -= 1;
+  }
+  return source.slice(i + 1, end).trim();
+}
+
+function extractOperandAfter(source, opEndIdx) {
+  let i = opEndIdx;
+  while (i < source.length && /\s/.test(source[i])) i += 1;
+  const start = i;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+    } else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") {
+      if (bracketDepth === 0) break;
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (
+        ch === "\n" ||
+        ch === ";" ||
+        ch === "," ||
+        ch === "{" ||
+        ch === "}" ||
+        ch === "&" ||
+        ch === "|" ||
+        /\s/.test(ch)
+      ) {
+        break;
+      }
+    }
+    i += 1;
+  }
+  return source.slice(start, i).trim();
+}
+
+function isCharLikeOperand(expr) {
+  if (!expr) return false;
+  if (!/^[A-Za-z_]/.test(expr)) return false;
+  if (/^(?:if|for|case|return|switch|else)$/.test(expr)) return false;
+  return !LENGTH_OR_INDEX_EXPR_RE.test(expr);
+}
+
+function hasCharComparison(source, fwdOpRe, revOpRe) {
+  let m;
+  while ((m = fwdOpRe.exec(source)) !== null) {
+    const lhs = extractOperandBefore(source, m.index);
+    if (isCharLikeOperand(lhs)) return true;
+  }
+  while ((m = revOpRe.exec(source)) !== null) {
+    const rhs = extractOperandAfter(source, m.index + m[0].length);
+    if (isCharLikeOperand(rhs)) return true;
+  }
+  return false;
 }
 
 function sanitizePostLoginPathRejectsControls(
@@ -411,13 +705,21 @@ function sanitizePostLoginPathRejectsControls(
     enterpriseCombinedGo,
     2,
   ).join("\n");
+  if (/\bunicode\.IsControl\s*\(/.test(graph)) {
+    return true;
+  }
   const blocksLowControls =
-    /<\s*(?:0x20|32)\b/.test(graph) ||
-    /\bunicode\.IsControl\s*\(/.test(graph) ||
+    hasCharComparison(
+      graph,
+      /(?:<\s*(?:0x20\b|32\b|' ')|<=\s*(?:0x1f\b|31\b))/gi,
+      /(?:(?:\b(?:0x20|32)|' ')\s*>|\b(?:0x1f|31)\s*>=)/gi,
+    ) ||
     (/\\t/.test(graph) && /\\x00|\\u0000/.test(graph));
-  const blocksDel =
-    /==\s*(?:0x7f|127)\b/.test(graph) ||
-    /\bunicode\.IsControl\s*\(/.test(graph);
+  const blocksDel = hasCharComparison(
+    graph,
+    /(?:==|>=)\s*(?:0x7f\b|127\b|'\\x7f')/gi,
+    /(?:\b(?:0x7f|127)|'\\x7f')\s*(?:==|<=)/gi,
+  );
   return blocksLowControls && blocksDel;
 }
 
