@@ -533,6 +533,7 @@ jobs:
         with:
           path: apps/teamhub/.tools/bin
           key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
+          restore-keys: teamhub-tools-${{ runner.os }}-
       - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/golangci-lint
@@ -786,7 +787,7 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
-          node: false
+          node: true
           install: false
           go: true
       - uses: actions/cache/restore@v6
@@ -811,6 +812,7 @@ jobs:
         with:
           path: apps/teamhub/.tools/bin
           key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
+          restore-keys: teamhub-tools-${{ runner.os }}-
       - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/golangci-lint
