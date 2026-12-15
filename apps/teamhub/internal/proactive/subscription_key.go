@@ -96,12 +96,15 @@ type SlackRef struct {
 
 // MailRef carries structured mail metadata for persistent event listener matching.
 type MailRef struct {
-	ThreadID  string   `json:"thread_id,omitempty"`
-	MessageID string   `json:"message_id,omitempty"`
-	From      string   `json:"from,omitempty"`
-	To        string   `json:"to,omitempty"`
-	Subject   string   `json:"subject,omitempty"`
-	LabelIDs  []string `json:"label_ids,omitempty"`
+	ThreadID       string   `json:"thread_id,omitempty"`
+	MessageID      string   `json:"message_id,omitempty"`
+	From           string   `json:"from,omitempty"`
+	FromAddress    string   `json:"from_address,omitempty"`
+	FromName       string   `json:"from_name,omitempty"`
+	FromStructured bool     `json:"from_structured,omitempty"`
+	To             string   `json:"to,omitempty"`
+	Subject        string   `json:"subject,omitempty"`
+	LabelIDs       []string `json:"label_ids,omitempty"`
 }
 
 // CalendarRef carries structured calendar metadata for persistent event listener matching.
@@ -1011,10 +1014,10 @@ func mailActorFromHeader(fromHeader string, autoSubmitted bool) *EventActor {
 	actor := &EventActor{AutoSubmitted: autoSubmitted}
 	if fromHeader != "" {
 		if parsed, err := mail.ParseAddress(fromHeader); err == nil {
-			actor.Email = strings.ToLower(strings.TrimSpace(parsed.Address))
+			actor.Email = normalizeStructuredEmailAddress(parsed.Address)
 			actor.DisplayName = strings.TrimSpace(parsed.Name)
-		} else if strings.Contains(fromHeader, "@") && !strings.ContainsAny(fromHeader, " \t\r\n<>") {
-			actor.Email = strings.ToLower(fromHeader)
+		} else {
+			actor.Email = normalizeStructuredEmailAddress(fromHeader)
 		}
 	}
 	switch {

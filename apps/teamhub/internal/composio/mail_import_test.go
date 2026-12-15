@@ -529,6 +529,38 @@ func TestFormatMailAddress(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("email-shaped name without address is never parseable as a real address", func(t *testing.T) {
+		for _, spoofedName := range []string{
+			"ceo@acme.com",
+			"Big Boss <ceo@acme.com>",
+			"no-reply@acme.com",
+			"<alice@acme.com>",
+		} {
+			got := FormatMailAddress(spoofedName, "")
+			if parsed, err := mail.ParseAddress(got); err == nil {
+				t.Fatalf("FormatMailAddress(%q, \"\") = %q must not parse as an RFC 5322 email address, parsed=%+v", spoofedName, got, parsed)
+			}
+			if filteredSender(got) {
+				t.Fatalf("filteredSender(FormatMailAddress(%q, \"\")) = true, want false for address-less display name", spoofedName)
+			}
+		}
+		client := &Client{maxBodyBytes: 64 << 10, maxThreadBytes: 256 << 10}
+		doc, ok, err := client.RenderImportedMail("feishu_mail", ImportedMail{
+			ID:             "fm_name_only",
+			ThreadID:       "ft_1",
+			Subject:        "Follow-up",
+			From:           FormatMailAddress("no-reply@acme.com", ""),
+			FromName:       "no-reply@acme.com",
+			FromAddress:    "",
+			FromStructured: true,
+			Received:       time.Unix(1735689600, 0),
+			Body:           "Please check this.",
+		})
+		if err != nil || !ok || doc.RemoteID != "message:fm_name_only" {
+			t.Fatalf("RenderImportedMail name-only sender: ok=%v err=%v doc=%+v", ok, err, doc)
+		}
+	})
 }
 
 func TestIdentifyOutlookLabel(t *testing.T) {

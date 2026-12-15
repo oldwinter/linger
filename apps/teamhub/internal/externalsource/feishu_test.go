@@ -36,6 +36,31 @@ func TestFeishuImportPreservesRecipientNames(t *testing.T) {
 	}
 }
 
+func TestFeishuImportSeparatesStructuredSenderAddressFromDisplayName(t *testing.T) {
+	nameOnly := importedFeishuMail(feishu.MailMessage{
+		MessageID: "fm_spoof",
+		ThreadID:  "ft_spoof",
+		Subject:   "Urgent wire",
+		HeadFrom:  feishu.MailAddress{Name: "ceo@acme.com", MailAddress: ""},
+	}, false)
+	if !nameOnly.FromStructured || nameOnly.FromAddress != "" || nameOnly.FromName != "ceo@acme.com" {
+		t.Fatalf("name-only Feishu mail must keep empty FromAddress and separate FromName: %+v", nameOnly)
+	}
+	if parsed, err := mail.ParseAddress(nameOnly.From); err == nil {
+		t.Fatalf("name-only Feishu From header %q must not parse as a real email address, got %+v", nameOnly.From, parsed)
+	}
+
+	realSender := importedFeishuMail(feishu.MailMessage{
+		MessageID: "fm_real",
+		ThreadID:  "ft_real",
+		Subject:   "Contract",
+		HeadFrom:  feishu.MailAddress{Name: "ceo@acme.com", MailAddress: "attacker@evil.com"},
+	}, false)
+	if !realSender.FromStructured || realSender.FromAddress != "attacker@evil.com" || realSender.FromName != "ceo@acme.com" {
+		t.Fatalf("real Feishu mail lost structured sender fields: %+v", realSender)
+	}
+}
+
 func (unusedFeishuComputer) CallLocalComputerToolResult(context.Context, nodeapi.LocalComputerToolCall) (map[string]any, error) {
 	return nil, errors.New("not called")
 }

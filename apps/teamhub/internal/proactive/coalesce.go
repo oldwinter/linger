@@ -257,8 +257,14 @@ func ExpandCoalescedEvents(event Event) []Event {
 			copied.MessageID = strings.TrimSpace(fu.State)
 			copied.Subject = ""
 			copied.From = ""
+			copied.FromAddress = ""
+			copied.FromName = ""
+			copied.FromStructured = false
 			if fu.Actor != nil {
 				copied.From = firstNonEmpty(fu.Actor.Email, fu.Actor.Handle)
+				copied.FromAddress = normalizeStructuredEmailAddress(fu.Actor.Email)
+				copied.FromName = strings.TrimSpace(fu.Actor.DisplayName)
+				copied.FromStructured = copied.FromAddress != "" || copied.FromName != ""
 			}
 			child.Mail = &copied
 		}

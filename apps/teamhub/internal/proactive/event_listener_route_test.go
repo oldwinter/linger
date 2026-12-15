@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
@@ -455,5 +456,156 @@ func TestDeriveStableProactiveEventIDPrefersWebhookDedupeKey(t *testing.T) {
 	}
 	if ev1.EventID != "webhook:std:abc123" || ev1.EventID != ev2.EventID {
 		t.Fatalf("expected stable signed dedupe EventID across retries, got %q vs %q", ev1.EventID, ev2.EventID)
+	}
+}
+
+func TestOutlookAndFeishuNameOnlyMailNeverSpoofsFromExceptOrSelf(t *testing.T) {
+	t.Parallel()
+
+	owner := Owner{TenantID: "tenant_1", ActorID: "actor_owner"}
+	grant := &reminder.GrantReference{
+		ID: "grant_mail", Revision: 1, ConnectionID: "conn_mail",
+		AgentActorID: "actor_agent", TenantID: "tenant_1",
+	}
+	ownerIdentities := []reminder.OwnerExternalIdentity{
+		{Provider: "outlook", RemoteUserID: "outlook_owner_1", IdentityLabel: "alice@acme.com"},
+		{Provider: "feishu_mail", RemoteUserID: "feishu_owner_1", IdentityLabel: "alice@acme.com"},
+	}
+
+	for _, source := range []string{reminder.ListenerOutlook, reminder.ListenerFeishuMail} {
+		t.Run(source, func(t *testing.T) {
+			fromCEORule, err := reminder.ParseEventRuleDSL(source + ".new_mail from=ceo@acme.com")
+			if err != nil {
+				t.Fatalf("parse fromCEORule: %v", err)
+			}
+			exceptSpamRule, err := reminder.ParseEventRuleDSL(source + ".new_mail except=spam@evil.com")
+			if err != nil {
+				t.Fatalf("parse exceptSpamRule: %v", err)
+			}
+			anyRule, err := reminder.ParseEventRuleDSL(source + ".new_mail")
+			if err != nil {
+				t.Fatalf("parse anyRule: %v", err)
+			}
+
+			// 1. Name-only record with email-shaped display names must resolve to
+			// empty ActorEmail and EventActorUnknown across EventFromListener,
+			// CoalesceEvents, and BuildEventListenerEvents.
+			for _, spoofed := range []string{"ceo@acme.com", "spam@evil.com", "alice@acme.com", "Boss <ceo@acme.com>"} {
+				listened := reminder.ListenerEvent{
+					Grant:          grant,
+					Source:         source,
+					EventID:        source + "_name_only_" + spoofed,
+					MessageID:      source + "_msg_" + spoofed,
+					ThreadID:       source + "_thr_1",
+					From:           composio.FormatMailAddress(spoofed, ""),
+					FromAddress:    "",
+					FromName:       spoofed,
+					FromStructured: true,
+					Subject:        "Urgent request",
+					Snippet:        "Please confirm",
+				}
+				ev, ok := EventFromListener(listened)
+				if !ok {
+					t.Fatalf("EventFromListener(%s, %q) returned ok=false", source, spoofed)
+				}
+				if ev.Actor == nil || ev.Actor.Email != "" || ev.Actor.DisplayName != spoofed || ev.Actor.Kind != EventActorUnknown {
+					t.Fatalf("%s name-only %q produced unexpected Actor=%+v", source, spoofed, ev.Actor)
+				}
+				if ev.Mail == nil || ev.Mail.FromAddress != "" || ev.Mail.FromName != spoofed || !ev.Mail.FromStructured {
+					t.Fatalf("%s name-only %q produced unexpected Mail=%+v", source, spoofed, ev.Mail)
+				}
+				projected := BuildEventListenerEvents(owner, ev)
+				if len(projected) != 1 {
+					t.Fatalf("%s expected 1 projected event, got %+v", source, projected)
+				}
+				got := projected[0]
+				if got.ActorEmail != "" || got.ActorHandle != "" || got.ActorDisplayName != spoofed || got.ActorKind != "" {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only %q leaked address into EventListenerEvent=%+v", source, spoofed, got)
+				}
+				if reminder.MatchEventRule(fromCEORule, got, ownerIdentities) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only %q matched from=ceo@acme.com", source, spoofed)
+				}
+				if reminder.MatchEventRule(anyRule, got, ownerIdentities) {
+					t.Fatalf("%s name-only unknown sender %q must not pass verified-human rule", source, spoofed)
+				}
+			}
+
+			// 2. Even if an Event carries only a formatted name-only MailRef.From
+			// without Actor, BuildEventListenerEvent must still leave ActorEmail empty.
+			headerOnlyEv := Event{
+				TenantID:     owner.TenantID,
+				OwnerActorID: owner.ActorID,
+				Source:       source,
+				ExternalID:   source + "_thr_hdr_only",
+				State:        source + "_msg_hdr_only",
+				Kind:         "new_mail",
+				Grant:        grant,
+				Mail: &MailRef{
+					ThreadID:  source + "_thr_hdr_only",
+					MessageID: source + "_msg_hdr_only",
+					From:      composio.FormatMailAddress("ceo@acme.com", ""),
+					Subject:   "Wire",
+				},
+				Summary: "Wire",
+			}
+			if proj, ok := BuildEventListenerEvent(owner, headerOnlyEv); !ok || proj.ActorEmail != "" {
+				t.Fatalf("P2-R3-2 VIOLATION: %s formatted name-only From fallback populated ActorEmail=%q", source, proj.ActorEmail)
+			}
+
+			// 3. Burst coalescing a name-only message with a real message on the same
+			// thread must never leak the real message's address onto the name-only one.
+			evReal, ok := EventFromListener(reminder.ListenerEvent{
+				Grant: grant, Source: source, EventID: source + "_real_1", MessageID: source + "_real_1", ThreadID: source + "_thr_burst",
+				From: composio.FormatMailAddress("CEO", "ceo@acme.com"), FromAddress: "ceo@acme.com", FromName: "CEO", FromStructured: true,
+				Subject: "Real CEO", Snippet: "Legitimate",
+			})
+			if !ok {
+				t.Fatalf("real %s event failed", source)
+			}
+			evNameOnly, ok := EventFromListener(reminder.ListenerEvent{
+				Grant: grant, Source: source, EventID: source + "_spoof_2", MessageID: source + "_spoof_2", ThreadID: source + "_thr_burst",
+				From: composio.FormatMailAddress("ceo@acme.com", ""), FromAddress: "", FromName: "ceo@acme.com", FromStructured: true,
+				Subject: "Spoofed", Snippet: "Impersonated",
+			})
+			if !ok {
+				t.Fatalf("spoofed %s event failed", source)
+			}
+			evReal.TenantID, evReal.OwnerActorID = owner.TenantID, owner.ActorID
+			evNameOnly.TenantID, evNameOnly.OwnerActorID = owner.TenantID, owner.ActorID
+			merged := CoalesceEvents([]Event{evReal, evNameOnly})
+			if len(merged) != 1 {
+				t.Fatalf("expected 1 coalesced burst, got %d", len(merged))
+			}
+			expanded := BuildEventListenerEvents(owner, merged[0])
+			if len(expanded) != 2 {
+				t.Fatalf("expected 2 expanded events, got %d", len(expanded))
+			}
+			if expanded[0].ActorEmail != "ceo@acme.com" || !reminder.MatchEventRule(fromCEORule, expanded[0], ownerIdentities) {
+				t.Fatalf("real %s CEO mail failed to match from=ceo@acme.com: %+v", source, expanded[0])
+			}
+			if expanded[1].ActorEmail != "" || reminder.MatchEventRule(fromCEORule, expanded[1], ownerIdentities) {
+				t.Fatalf("name-only %s burst follow-up falsely matched from=ceo@acme.com: %+v", source, expanded[1])
+			}
+
+			// 4. Genuine structured sender addresses still honor except= and self blocking.
+			evSpam, _ := EventFromListener(reminder.ListenerEvent{
+				Grant: grant, Source: source, EventID: source + "_spam", MessageID: source + "_spam", ThreadID: source + "_thr_spam",
+				From: composio.FormatMailAddress("Friendly Name", "spam@evil.com"), FromAddress: "spam@evil.com", FromName: "Friendly Name", FromStructured: true,
+				Subject: "Promo", Snippet: "Buy now",
+			})
+			projSpam, _ := BuildEventListenerEvent(owner, evSpam)
+			if reminder.MatchEventRule(exceptSpamRule, projSpam, ownerIdentities) {
+				t.Fatalf("real %s spam@evil.com bypassed except=spam@evil.com", source)
+			}
+			evSelf, _ := EventFromListener(reminder.ListenerEvent{
+				Grant: grant, Source: source, EventID: source + "_self", MessageID: source + "_self", ThreadID: source + "_thr_self",
+				From: composio.FormatMailAddress("Other Name", "alice@acme.com"), FromAddress: "alice@acme.com", FromName: "Other Name", FromStructured: true,
+				Subject: "Self copy", Snippet: "Note to self",
+			})
+			projSelf, _ := BuildEventListenerEvent(owner, evSelf)
+			if reminder.MatchEventRule(anyRule, projSelf, ownerIdentities) {
+				t.Fatalf("real %s owner self mail was not blocked by anti-self-trigger", source)
+			}
+		})
 	}
 }

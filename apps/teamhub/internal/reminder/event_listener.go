@@ -483,7 +483,7 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		return EventListenerTriggerResult{}, false, err
 	}
 	currentMention, _ := resolveFireMention(ctx, queries, record)
-	expectedWakeInstruction := wakeInstruction(record)
+	expectedFiredInstruction := firedRoutineOrigin(record).Instruction
 
 	needsWakeLock := false
 	contextKeySet := make(map[string]struct{})
@@ -555,8 +555,9 @@ func (s *Service) tryFoldIntoRunningRunTx(
 					continue
 				}
 				// Verify the queued wake still matches the current routine
-				// delivery target and instruction before folding into it.
-				if currentMention == nil || wake.AgentActorID != currentMention.ID || wake.FiredRoutineInstruction.String != expectedWakeInstruction {
+				// delivery target and origin instruction before folding into it.
+				if currentMention == nil || wake.AgentActorID != currentMention.ID ||
+					!wake.FiredRoutineInstruction.Valid || wake.FiredRoutineInstruction.String != expectedFiredInstruction {
 					continue
 				}
 				lockedRun, foundLocked, lockErr := lockRoutineRunRowTx(ctx, queries, record, candidate.ID)

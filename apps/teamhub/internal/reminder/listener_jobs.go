@@ -638,7 +638,8 @@ func fetchOutlook(ctx context.Context, provider *composio.Client, ca string, spe
 		}
 		read.events = append(read.events, ListenerEvent{
 			Source: ListenerOutlook, EventID: m.ID, EventKind: "message",
-			From: m.From, To: m.To, Subject: m.Subject, Snippet: body,
+			From: m.From, FromAddress: m.FromAddress, FromName: m.FromName, FromStructured: true,
+			To: m.To, Subject: m.Subject, Snippet: body,
 			MessageID: m.ID, ThreadID: m.ConversationID,
 		})
 	}
@@ -900,6 +901,8 @@ func pollFailureDelay(interval time.Duration, cause error) time.Duration {
 // Body is cleaned and bounded like other listener mail bodies.
 type FeishuInboxMessage struct {
 	ID, ThreadID, From, To, Subject, Body string
+	FromAddress, FromName                 string
+	FromStructured                        bool
 	Received                              time.Time
 }
 
@@ -962,7 +965,9 @@ func fetchFeishuMail(ctx context.Context, feed FeishuMailFeed, ca string, cursor
 		newest = maxTime(newest, m.Received)
 		read.events = append(read.events, ListenerEvent{
 			Source: ListenerFeishuMail, EventID: m.ID, EventKind: "message",
-			From: m.From, To: m.To, Subject: m.Subject, Snippet: m.Body,
+			From: m.From, FromAddress: m.FromAddress, FromName: m.FromName,
+			FromStructured: m.FromStructured || strings.TrimSpace(m.FromAddress) != "" || strings.TrimSpace(m.FromName) != "",
+			To:             m.To, Subject: m.Subject, Snippet: m.Body,
 			MessageID: m.ID, ThreadID: m.ThreadID,
 		})
 	}

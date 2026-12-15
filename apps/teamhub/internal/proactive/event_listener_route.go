@@ -142,8 +142,18 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 		out.Events = []string{"new_mail"}
 		if event.Mail != nil {
 			out.Title = strings.TrimSpace(event.Mail.Subject)
-			if out.ActorEmail == "" && strings.TrimSpace(event.Mail.From) != "" {
-				out.ActorEmail = strings.TrimSpace(event.Mail.From)
+			if out.ActorEmail == "" {
+				switch {
+				case event.Mail.FromStructured || strings.TrimSpace(event.Mail.FromAddress) != "" || strings.TrimSpace(event.Mail.FromName) != "":
+					out.ActorEmail = normalizeStructuredEmailAddress(event.Mail.FromAddress)
+				case event.Actor == nil && strings.TrimSpace(event.Mail.From) != "":
+					if parsed := mailActorFromHeader(event.Mail.From, false); parsed != nil {
+						out.ActorEmail = parsed.Email
+					}
+				}
+			}
+			if out.ActorDisplayName == "" && strings.TrimSpace(event.Mail.FromName) != "" {
+				out.ActorDisplayName = strings.TrimSpace(event.Mail.FromName)
 			}
 			if out.Subject == "" {
 				out.Subject = firstNonEmpty(event.Mail.ThreadID, event.Mail.MessageID)

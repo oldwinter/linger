@@ -871,7 +871,8 @@ func parseCanonicalEmailAddress(raw string) (string, bool) {
 		}
 		return "", false
 	}
-	if strings.Contains(trimmed, "@") && !strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+	if local, domain, ok := strings.Cut(trimmed, "@"); ok && local != "" && domain != "" &&
+		!strings.Contains(domain, "@") && !strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
 		return strings.ToLower(trimmed), true
 	}
 	return "", false

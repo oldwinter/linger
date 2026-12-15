@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/mail"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -221,17 +223,31 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		event.Kind = "new_mail"
 		event.ExternalID = firstNonEmpty(listened.ThreadID, listened.MessageID, listened.EventID)
 		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
-		event.Actor = mailActorFromHeader(listened.From, listened.AutoSubmitted)
+		fromStructured := listened.FromStructured || strings.TrimSpace(listened.FromAddress) != "" || strings.TrimSpace(listened.FromName) != ""
+		var fromDisplay string
+		if fromStructured {
+			event.Actor = mailActorFromStructured(listened.FromAddress, listened.FromName, listened.AutoSubmitted)
+			fromDisplay = strings.TrimSpace(listened.From)
+			if fromDisplay == "" {
+				fromDisplay = composio.FormatMailAddress(listened.FromName, listened.FromAddress)
+			}
+		} else {
+			event.Actor = mailActorFromHeader(listened.From, listened.AutoSubmitted)
+			fromDisplay = strings.TrimSpace(listened.From)
+		}
 		event.Mail = &MailRef{
-			ThreadID:  strings.TrimSpace(listened.ThreadID),
-			MessageID: strings.TrimSpace(listened.MessageID),
-			From:      strings.TrimSpace(listened.From),
-			To:        strings.TrimSpace(listened.To),
-			Subject:   strings.TrimSpace(listened.Subject),
-			LabelIDs:  append([]string(nil), listened.LabelIDs...),
+			ThreadID:       strings.TrimSpace(listened.ThreadID),
+			MessageID:      strings.TrimSpace(listened.MessageID),
+			From:           fromDisplay,
+			FromAddress:    normalizeStructuredEmailAddress(listened.FromAddress),
+			FromName:       strings.TrimSpace(listened.FromName),
+			FromStructured: fromStructured,
+			To:             strings.TrimSpace(listened.To),
+			Subject:        strings.TrimSpace(listened.Subject),
+			LabelIDs:       append([]string(nil), listened.LabelIDs...),
 		}
 		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Thread ID", listened.ThreadID}, {"Labels", strings.Join(listened.LabelIDs, ", ")}},
-			[2]string{"From", listened.From}, [2]string{"To", listened.To}, [2]string{"Subject", listened.Subject}, [2]string{"Body", listened.Snippet})
+			[2]string{"From", fromDisplay}, [2]string{"To", listened.To}, [2]string{"Subject", listened.Subject}, [2]string{"Body", listened.Snippet})
 	case reminder.ListenerGCal, reminder.ListenerOutlookCalendar:
 		eventKind := strings.TrimSpace(listened.EventKind)
 		if eventKind == "" {
@@ -293,6 +309,49 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		return Event{}, false
 	}
 	return event, event.ExternalID != "" && event.Summary != ""
+}
+
+// normalizeStructuredEmailAddress validates a structured provider email-address
+// field (such as Microsoft Graph emailAddress.address or Feishu mail_address).
+// Display names or quoted strings are never promoted to email addresses.
+func normalizeStructuredEmailAddress(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n<>\"',;") {
+		return ""
+	}
+	parsed, err := mail.ParseAddress("<" + trimmed + ">")
+	if err != nil || parsed.Name != "" {
+		return ""
+	}
+	addr := strings.ToLower(strings.TrimSpace(parsed.Address))
+	local, domain, ok := strings.Cut(addr, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return ""
+	}
+	return addr
+}
+
+// mailActorFromStructured builds EventActor metadata from a mail provider's
+// separate address and display-name fields (Outlook Graph, Feishu Mail).
+// Display names are never promoted to Email, even when formatted like an email
+// address; a missing real address defaults conservatively to EventActorUnknown.
+func mailActorFromStructured(fromAddress, fromName string, autoSubmitted bool) *EventActor {
+	actor := &EventActor{
+		Email:         normalizeStructuredEmailAddress(fromAddress),
+		DisplayName:   strings.TrimSpace(fromName),
+		AutoSubmitted: autoSubmitted,
+	}
+	switch {
+	case autoSubmitted:
+		actor.Kind = EventActorAutomated
+	case actor.Email == "":
+		actor.Kind = EventActorUnknown
+	case isAutomatedMailAddress(actor.Email):
+		actor.Kind = EventActorAutomated
+	default:
+		actor.Kind = EventActorHuman
+	}
+	return actor
 }
 
 // calendarTime reads a calendar event start: an RFC3339 instant, or an all-day

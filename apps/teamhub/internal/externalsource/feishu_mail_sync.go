@@ -134,7 +134,9 @@ func importedFeishuMail(message feishu.MailMessage, outbound bool) composio.Impo
 	millis, _ := strconv.ParseInt(message.InternalDate, 10, 64)
 	mail := composio.ImportedMail{
 		ID: message.MessageID, ThreadID: message.ThreadID, Subject: message.Subject,
-		From: headerAddress(message.HeadFrom), To: headerAddresses(message.To), Cc: headerAddresses(message.Cc),
+		From: headerAddress(message.HeadFrom), FromName: strings.TrimSpace(message.HeadFrom.Name),
+		FromAddress: strings.TrimSpace(message.HeadFrom.MailAddress), FromStructured: true,
+		To: headerAddresses(message.To), Cc: headerAddresses(message.Cc),
 		Received: time.UnixMilli(millis), Body: decodedText(message.BodyPlainText), Outbound: outbound,
 	}
 	if html := decodedText(message.BodyHTML); html != "" {
@@ -184,7 +186,9 @@ func (s *Service) FeishuInboxSince(ctx context.Context, upstreamID string, since
 	for _, message := range messages {
 		mail := importedFeishuMail(message, false)
 		found = append(found, reminder.FeishuInboxMessage{
-			ID: message.MessageID, ThreadID: message.ThreadID, From: mail.From, To: mail.To, Subject: mail.Subject,
+			ID: message.MessageID, ThreadID: message.ThreadID,
+			From: mail.From, FromAddress: mail.FromAddress, FromName: mail.FromName, FromStructured: true,
+			To: mail.To, Subject: mail.Subject,
 			Body: composio.PollMailBody(mail.Body, mail.HTML), Received: mail.Received,
 		})
 	}

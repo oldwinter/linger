@@ -698,3 +698,108 @@ func TestMatchEventRuleMailSenderAndSelfRejectDisplayNameSpoofing(t *testing.T) 
 		t.Fatal("Slack display name must not spoof from=alice")
 	}
 }
+
+func TestEventRulesOutlookAndFeishuNameOnlyDisplayNamesNeverMatch(t *testing.T) {
+	t.Parallel()
+
+	ownerIdentities := []OwnerExternalIdentity{
+		{Provider: "outlook", RemoteUserID: "outlook_owner_1", IdentityLabel: "alice@acme.com"},
+		{Provider: "feishu_mail", RemoteUserID: "feishu_owner_1", IdentityLabel: "alice@acme.com"},
+	}
+
+	for _, source := range []string{"outlook", "feishu_mail"} {
+		t.Run(source, func(t *testing.T) {
+			fromCEORule, err := ParseEventRuleDSL(source + ".new_mail from=ceo@acme.com")
+			if err != nil {
+				t.Fatalf("parse fromCEORule: %v", err)
+			}
+			exceptSpamRule, err := ParseEventRuleDSL(source + ".new_mail except=spam@evil.com")
+			if err != nil {
+				t.Fatalf("parse exceptSpamRule: %v", err)
+			}
+			anyRule, err := ParseEventRuleDSL(source + ".new_mail")
+			if err != nil {
+				t.Fatalf("parse anyRule: %v", err)
+			}
+
+			// Name-only records (both empty ActorEmail and quoted display-name-only
+			// header) must NEVER match from=, except=, or owner self identity.
+			for _, rawEmail := range []string{"", `"ceo@acme.com"`} {
+				ev := EventListenerEvent{
+					Source:           source,
+					Event:            "new_mail",
+					ActorKind:        "human",
+					ActorDisplayName: "ceo@acme.com",
+					ActorEmail:       rawEmail,
+				}
+				if eventMatchesActorToken(source, "ceo@acme.com", ev) || MatchEventRule(fromCEORule, ev, ownerIdentities) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only record (ActorEmail=%q) matched from=ceo@acme.com", source, rawEmail)
+				}
+			}
+
+			for _, rawEmail := range []string{"", `"spam@evil.com"`} {
+				ev := EventListenerEvent{
+					Source:           source,
+					Event:            "new_mail",
+					ActorKind:        "human",
+					ActorDisplayName: "spam@evil.com",
+					ActorEmail:       rawEmail,
+				}
+				if eventMatchesActorToken(source, "spam@evil.com", ev) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only record (ActorEmail=%q) matched except=spam@evil.com token", source, rawEmail)
+				}
+				if !MatchEventRule(exceptSpamRule, ev, ownerIdentities) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only record (ActorEmail=%q) was falsely excluded by except=spam@evil.com", source, rawEmail)
+				}
+			}
+
+			for _, rawEmail := range []string{"", `"alice@acme.com"`} {
+				ev := EventListenerEvent{
+					Source:           source,
+					Event:            "new_mail",
+					ActorKind:        "human",
+					ActorDisplayName: "alice@acme.com",
+					ActorEmail:       rawEmail,
+				}
+				if matchesOwnerExternalIdentity(source, ev, ownerIdentities) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only record (ActorEmail=%q) falsely matched owner self identity", source, rawEmail)
+				}
+				if !MatchEventRule(anyRule, ev, ownerIdentities) {
+					t.Fatalf("P2-R3-2 VIOLATION: %s name-only record (ActorEmail=%q) was falsely dropped as self", source, rawEmail)
+				}
+			}
+
+			// Real structured addresses still match from=, exclude except=, and block self.
+			realCEO := EventListenerEvent{
+				Source:           source,
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "Executive",
+				ActorEmail:       "CEO@Acme.COM",
+			}
+			if !MatchEventRule(fromCEORule, realCEO, ownerIdentities) {
+				t.Fatalf("real %s CEO address failed to match from=ceo@acme.com", source)
+			}
+			realSpam := EventListenerEvent{
+				Source:           source,
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "Trusted",
+				ActorEmail:       "spam@evil.com",
+			}
+			if MatchEventRule(exceptSpamRule, realSpam, ownerIdentities) {
+				t.Fatalf("real %s spam@evil.com bypassed except=spam@evil.com", source)
+			}
+			realSelf := EventListenerEvent{
+				Source:           source,
+				Event:            "new_mail",
+				ActorKind:        "human",
+				ActorDisplayName: "Not Alice",
+				ActorEmail:       "alice@acme.com",
+			}
+			if MatchEventRule(anyRule, realSelf, ownerIdentities) {
+				t.Fatalf("real %s owner self mail was not blocked by anti-self-trigger", source)
+			}
+		})
+	}
+}
