@@ -16,6 +16,20 @@ function loadWebgl() {
   return webgl;
 }
 
+let accelerated: boolean | undefined;
+function supportsAcceleration() {
+  if (typeof WebGL2RenderingContext === "undefined") return false;
+  if (accelerated !== undefined) return accelerated;
+  // A software WebGL backend can be much slower than xterm's DOM renderer.
+  // Probe once, on the first visible pane, and return the temporary context.
+  const probe = document.createElement("canvas").getContext("webgl2", {
+    failIfMajorPerformanceCaveat: true,
+  });
+  accelerated = Boolean(probe);
+  probe?.getExtension("WEBGL_lose_context")?.loseContext();
+  return accelerated;
+}
+
 function allocate() {
   for (const start of waiting) {
     if (active >= MAX_RENDERERS) break;
@@ -42,11 +56,16 @@ export function terminalRenderer(
     if (!lease) return;
     const addon = lease.addon;
     // Detaching the canvas alone leaves the browser context alive until GC.
-    const gl =
-      addon &&
-      host
-        .querySelector<HTMLCanvasElement>(".xterm-screen > canvas")
-        ?.getContext("webgl2");
+    // The link layer is a separate 2D canvas and may come first.
+    let gl: WebGL2RenderingContext | null = null;
+    if (addon) {
+      for (const canvas of host.querySelectorAll<HTMLCanvasElement>(
+        ".xterm-screen > canvas",
+      )) {
+        gl = canvas.getContext("webgl2");
+        if (gl) break;
+      }
+    }
     lease = undefined;
     active--;
     addon?.dispose(); // xterm reinstates its DOM renderer.
@@ -87,11 +106,7 @@ export function terminalRenderer(
       window.clearTimeout(retry);
       retry = undefined;
       release();
-    } else if (
-      !lease &&
-      retry === undefined &&
-      typeof WebGL2RenderingContext !== "undefined"
-    ) {
+    } else if (!lease && retry === undefined && supportsAcceleration()) {
       waiting.add(start);
       allocate();
     }

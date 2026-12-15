@@ -23,13 +23,38 @@ it("limits contexts to visible panes, releases slots and recovers a lost rendere
   vi.useFakeTimers();
   vi.stubGlobal("WebGL2RenderingContext", class {});
   vi.stubGlobal("IntersectionObserver", undefined);
+  const loseContext = vi.fn();
+  const getContext = vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue({
+      isContextLost: () => false,
+      getExtension: () => ({ loseContext }),
+    } as unknown as WebGL2RenderingContext);
   const term = { loadAddon: vi.fn() };
+  const host = document.createElement("div");
+  const screen = document.createElement("div");
+  screen.className = "xterm-screen";
+  screen.append(
+    document.createElement("canvas"),
+    document.createElement("canvas"),
+  );
+  host.append(screen);
   const views = Array.from({ length: 6 }, (_, i) =>
-    terminalRenderer(document.createElement("div"), term, i !== 5),
+    terminalRenderer(
+      i === 0 ? host : document.createElement("div"),
+      term,
+      i !== 5,
+    ),
   );
   try {
     await vi.waitFor(() => expect(addons).toHaveLength(4));
+    expect(getContext).toHaveBeenCalledWith("webgl2", {
+      failIfMajorPerformanceCaveat: true,
+    });
+    expect(loseContext).toHaveBeenCalledOnce();
+    getContext.mockReturnValueOnce(null);
     views[0]!.show(false);
+    expect(loseContext).toHaveBeenCalledTimes(2);
     await vi.waitFor(() => expect(addons).toHaveLength(5));
     expect(addons[0]!.dispose).toHaveBeenCalledOnce();
     addons[1]!.lose();
@@ -42,6 +67,7 @@ it("limits contexts to visible panes, releases slots and recovers a lost rendere
     expect(addons).toHaveLength(6);
   } finally {
     views.forEach((v) => v.dispose());
+    getContext.mockRestore();
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }
