@@ -2169,15 +2169,12 @@ export class ContextExecutor<TRuntimeSettings> {
         durationMs,
       });
     } catch (activationError) {
-      const modelFailure =
+      let error = activationError;
+      let failure =
         !signal.aborted && !this.#stopped
-          ? localComputerRunFailure(activationError)
+          ? localComputerRunFailure(error)
           : null;
-      if (!modelFailure) {
-        activationSettled = true;
-      }
-      if (activationError instanceof ContextRuntimeCleanupError)
-        this.#activationCleanupFailure = activationError;
+      if (!failure) activationSettled = true;
       if (activated) {
         if (this.#activatedRuntime === activated) {
           this.#providerReady = false;
@@ -2187,7 +2184,7 @@ export class ContextExecutor<TRuntimeSettings> {
         try {
           await activated.deactivate();
         } catch (cleanupError) {
-          this.#activationCleanupFailure = new ContextRuntimeCleanupError([
+          error = new ContextRuntimeCleanupError([
             activationError,
             cleanupError,
           ]);
@@ -2195,7 +2192,13 @@ export class ContextExecutor<TRuntimeSettings> {
         }
       }
       this.#providerReady = false;
-      const error = this.#activationCleanupFailure ?? activationError;
+      if (error instanceof ContextRuntimeCleanupError) {
+        this.#activationCleanupFailure = error;
+        failure = {
+          code: "cleanup_unconfirmed",
+          detail: "Runtime cleanup could not be confirmed.",
+        };
+      }
       const waitingForComputer = isLocalComputerOfflineError(error);
       // A cancelled activation is expected, not a failure to alert on.
       const quiet = waitingForComputer || signal.aborted;
@@ -2220,13 +2223,6 @@ export class ContextExecutor<TRuntimeSettings> {
       const preOpenedRunId = preOpenedSession
         ? preOpenedStatus.opening?.runId
         : undefined;
-      const failure: RuntimeExecutionFailure | null = this
-        .#activationCleanupFailure
-        ? {
-            code: "cleanup_unconfirmed",
-            detail: "Runtime activation cleanup could not be confirmed.",
-          }
-        : modelFailure;
       if (failure) {
         await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
