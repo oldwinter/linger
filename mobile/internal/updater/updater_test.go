@@ -1291,3 +1291,119 @@ func TestManagerOfflineFullSelectionAndReleaseCacheIsolation(t *testing.T) {
 		t.Fatalf("expected at least 3 release API calls (slim, offline-full cache miss, fallback), got %d", apiCalls.Load())
 	}
 }
+
+func TestFetchLatestReleaseForProfileResolvesCompanionPacksOfflineFullAPK(t *testing.T) {
+	slimBytes := []byte("slim-v090-apk")
+	fullBytes := []byte("offline-full-v090-apk")
+	slimSHA := sha256Hex(slimBytes)
+	fullSHA := sha256Hex(fullBytes)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":   "v0.9.0",
+				"name":       "LingerX 0.9.0",
+				"prerelease": false,
+				"html_url":   "https://github.com/oldwinter/linger/releases/tag/v0.9.0",
+				"assets": []map[string]any{
+					{
+						"name":                 "LingerX-0.9.0-android-arm64.apk",
+						"size":                 len(slimBytes),
+						"browser_download_url": "http://" + r.Host + "/main/slim.apk",
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 128,
+						"browser_download_url": "http://" + r.Host + "/main/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/releases/tags/packs-v0.9.0":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":   "packs-v0.9.0",
+				"name":       "LingerX 0.9.0 Packs & Offline Installers",
+				"prerelease": true,
+				"html_url":   "https://github.com/oldwinter/linger/releases/tag/packs-v0.9.0",
+				"assets": []map[string]any{
+					{
+						"name":                 "LingerX-0.9.0-android-arm64-offline-full.apk",
+						"size":                 len(fullBytes),
+						"browser_download_url": "http://" + r.Host + "/packs/full.apk",
+					},
+					{
+						"name":                 "LingerX-0.9.0-android-arm64-voice-pack.apk",
+						"size":                 1024,
+						"browser_download_url": "http://" + r.Host + "/packs/vp.apk",
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 128,
+						"browser_download_url": "http://" + r.Host + "/packs/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/main/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  LingerX-0.9.0-android-arm64.apk\n", slimSHA)
+		case "/packs/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  LingerX-0.9.0-android-arm64-offline-full.apk\n", fullSHA)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Slim client resolves slim APK from v0.9.0 and verifies against v0.9.0 SHA256SUMS.txt.
+	slimRes, err := FetchLatestReleaseForProfile(
+		context.Background(),
+		srv.Client(),
+		srv.URL+"/releases/latest",
+		"0.8.0",
+		"",
+		nil,
+		[]string{"arm64-v8a"},
+		true,
+		false,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("slim fetch failed: %v", err)
+	}
+	if slimRes.Release == nil || slimRes.Release.APKAsset == nil || slimRes.Release.APKAsset.Name != "LingerX-0.9.0-android-arm64.apk" {
+		t.Fatalf("expected slim APK from main release, got %+v", slimRes.Release)
+	}
+	if slimRes.Release.ExpectedSHA256 != slimSHA {
+		t.Fatalf("expected slim sha %s, got %s", slimSHA, slimRes.Release.ExpectedSHA256)
+	}
+
+	// Offline-full client resolves offline-full APK from companion packs-v0.9.0 without falling back to slim.
+	fullRes, err := FetchLatestReleaseForProfile(
+		context.Background(),
+		srv.Client(),
+		srv.URL+"/releases/latest",
+		"0.8.0",
+		"",
+		nil,
+		[]string{"arm64-v8a"},
+		true,
+		true,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("offline-full fetch failed: %v", err)
+	}
+	if fullRes.Release == nil || fullRes.Release.APKAsset == nil || fullRes.Release.APKAsset.Name != "LingerX-0.9.0-android-arm64-offline-full.apk" {
+		t.Fatalf("expected offline-full APK from companion packs release, got %+v", fullRes.Release)
+	}
+	if fullRes.Release.APKVariant != BuildProfileOfflineFull || fullRes.Release.VariantFallbackToSlim {
+		t.Fatalf("expected offline-full variant without fallback, got %+v", fullRes.Release)
+	}
+	if fullRes.Release.ExpectedSHA256 != fullSHA {
+		t.Fatalf("expected offline-full sha %s, got %s", fullSHA, fullRes.Release.ExpectedSHA256)
+	}
+	if !strings.HasSuffix(fullRes.Release.ChecksumsURL, "/packs/SHA256SUMS.txt") {
+		t.Fatalf("expected companion packs SHA256SUMS.txt, got %q", fullRes.Release.ChecksumsURL)
+	}
+}

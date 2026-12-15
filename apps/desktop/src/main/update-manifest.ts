@@ -97,15 +97,48 @@ const RELATIVE_BUNDLE_PATH = z
       !value.includes("..") && !value.includes("//") && !value.endsWith("/"),
     { message: "Relative bundle path must be normalized and traversal-free" },
   );
+const RELATIVE_RELEASE_DOWNLOAD_PATH = z
+  .string()
+  .regex(
+    /^download\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/,
+    "Relative release download path must be download/<tag>/<file>",
+  )
+  .refine(
+    (value) =>
+      !value.includes("..") && !value.includes("//") && !value.endsWith("/"),
+    {
+      message:
+        "Relative release download path must be normalized and traversal-free",
+    },
+  );
 const ARTIFACT_URL = z.union([HTTPS_URL, RELATIVE_BUNDLE_PATH]);
 
+export function isSafeReleaseDownloadPath(candidate: string): boolean {
+  return RELATIVE_RELEASE_DOWNLOAD_PATH.safeParse(candidate).success;
+}
+
 const updatePackage = z.object({
-  // A bare file name: the package always comes from the manifest's release.
+  // A bare file name; when `url` is omitted, the package comes from the
+  // manifest's own `v<version>` release. When `url` is present, it is a safe
+  // feed-relative `download/<tag>/<file>` path (e.g. `packs-v<version>`).
   file: SAFE_PACKAGE_FILE,
+  url: RELATIVE_RELEASE_DOWNLOAD_PATH.optional(),
   sha256: z.string().regex(SHA256),
   size: z.number().int().positive(),
 });
 export type UpdatePackage = z.infer<typeof updatePackage>;
+
+const updateManifestComponentTarget = z.object({
+  url: z.string().min(1).max(512),
+  sizeBytes: z.number().int().positive(),
+  sha256: z.string().regex(SHA256),
+  format: z.string().optional(),
+});
+
+const updateManifestComponent = z.object({
+  id: z.string().min(1).max(128),
+  targets: z.record(SAFE_RECORD_KEY, updateManifestComponentTarget).optional(),
+});
 
 const updateManifest = z.object({
   schema: z.literal(2),
@@ -113,6 +146,10 @@ const updateManifest = z.object({
   // Keyed by `${platform}-${arch}` (e.g. darwin-arm64) or
   // `${platform}-${arch}-archive` (e.g. win32-x64-archive).
   packages: z.record(SAFE_RECORD_KEY, updatePackage),
+  // Optional Wave 2B/Plan A modular components catalog; `core` may advertise
+  // cross-tag `.tar.zst` archives hosted under `packs-v<version>` while
+  // `packages` stays on `v<version>` for legacy v0.5.0-v0.8.0 auto-updaters.
+  components: z.array(updateManifestComponent).optional(),
   // Optional compatibility metadata for zero-interrupt shell restart gating.
   // When `requiresCleanRestart` is true or protocol/backend floor is unmet,
   // Updater fails closed and waits for active tasks instead of detaching.
@@ -430,6 +467,27 @@ export function packageUrl(feed: string, version: string, file: string): URL {
     `download/${RELEASE_TAG_PREFIX}${version}/${file}`,
     releases(feed),
   );
+}
+
+/**
+ * Resolves a Schema 2 `UpdatePackage` download URL against `feed`.
+ * Uses `pkg.url` (e.g. `download/packs-v0.9.0/...`) when explicitly provided
+ * and validated, otherwise defaults to `download/v<version>/<pkg.file>`.
+ */
+export function resolvePackageUrl(
+  feed: string,
+  version: string,
+  pkg: UpdatePackage,
+): URL {
+  if (pkg.url) {
+    if (!isSafeReleaseDownloadPath(pkg.url)) {
+      throw new ManifestError(
+        "Package URL must be a safe download/<tag>/<file> path",
+      );
+    }
+    return new URL(pkg.url, releases(feed));
+  }
+  return packageUrl(feed, version, pkg.file);
 }
 
 /**

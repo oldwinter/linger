@@ -19,6 +19,11 @@ import { parse as parseYaml } from "yaml";
 
 import { isValidVersion } from "../../apps/desktop/src/main/update-manifest.js";
 import {
+  renderLingerXReleaseNotes,
+  renderPacksReleaseNotes,
+} from "./changelog.mjs";
+import {
+  MAX_MAIN_RELEASE_ASSETS,
   expectedDeliverablesForVersion,
   verifyReleaseAssembly,
 } from "./verify-release-assembly.mjs";
@@ -722,7 +727,7 @@ describe("Release workflow & packaging static gates", () => {
 
     const releaseSteps = releaseJob?.steps ?? [];
     const mutatingRe =
-      /\b(?:github-release|gh\s+release\s+(?:create|edit|upload|delete)|git\s+push)\b/;
+      /\b(?:github-(?:packs-)?release|gh\s+release\s+(?:create|edit|upload|delete)|git\s+push)\b/;
     const mutatingSteps = releaseSteps.filter((step) =>
       mutatingRe.test(step.run ?? ""),
     );
@@ -915,6 +920,102 @@ describe("Release workflow & packaging static gates", () => {
         maxWebInstallerBytes: 5,
       }),
     ).toThrow(/ceiling/);
+
+    // Plan A split-tag assembly contract (<= 10 main assets, 19 packs assets, isolated checksums, notes contract).
+    const splitStaging = path.join(root, "split-staging");
+    const splitMain = path.join(root, "split-main");
+    const splitPacks = path.join(root, "split-packs");
+    createReleaseFixtures(splitStaging, version);
+    writeFileSync(
+      path.join(splitStaging, "changelog.json"),
+      JSON.stringify({
+        schema: 1,
+        generatedAt: "2026-12-15T00:00:00.000Z",
+        releases: [],
+      }),
+    );
+    execFileSync("bash", [scriptCopy, "manifest", splitStaging, version], {
+      env: {
+        ...process.env,
+        DESKTOP_UPDATE_KEY: keyFile,
+        DESKTOP_REQUIRE_UPDATE_KEY: "true",
+        DESKTOP_PACKS_TAG: `packs-v${version}`,
+      },
+      encoding: "utf8",
+    });
+    execFileSync(
+      "bash",
+      [scriptCopy, "partition", splitStaging, splitMain, splitPacks, version],
+      { encoding: "utf8" },
+    );
+    execFileSync("bash", [scriptCopy, "checksums", splitMain, version], {
+      encoding: "utf8",
+    });
+    execFileSync("bash", [scriptCopy, "checksums-packs", splitPacks, version], {
+      encoding: "utf8",
+    });
+    const mainNotesPath = path.join(root, "RELEASE_NOTES.md");
+    const packsNotesPath = path.join(root, "PACKS_RELEASE_NOTES.md");
+    writeFileSync(
+      mainNotesPath,
+      renderLingerXReleaseNotes(null, {
+        version,
+        tag: `v${version}`,
+        packsTag: `packs-v${version}`,
+        prerelease: true,
+      }),
+    );
+    writeFileSync(
+      packsNotesPath,
+      renderPacksReleaseNotes({
+        version,
+        tag: `v${version}`,
+        packsTag: `packs-v${version}`,
+      }),
+    );
+
+    const splitResult = verifyReleaseAssembly({
+      mainDir: splitMain,
+      packsDir: splitPacks,
+      version,
+      tag: `v${version}`,
+      packsTag: `packs-v${version}`,
+      notesFile: mainNotesPath,
+      packsNotesFile: packsNotesPath,
+      dryRun: true,
+      allowUnsignedDryRun: false,
+      publicKeyPem: pubPem,
+    });
+    expect(splitResult.ok).toBe(true);
+    expect(splitResult.layout).toBe("split");
+    expect(splitResult.mainAssetCount).toBeLessThanOrEqual(
+      MAX_MAIN_RELEASE_ASSETS,
+    );
+    expect(splitResult.mainAssetCount).toBe(10);
+    expect(splitResult.packsAssetCount).toBe(19);
+    expect(splitResult.manifestPackageKeys).not.toContain("darwin-arm64-zst");
+    expect(splitResult.manifestPackageKeys).not.toContain("linux-x64-zst");
+
+    // Rejects any auxiliary asset leaking into mainDir.
+    writeFileSync(
+      path.join(
+        splitMain,
+        `LingerX-${version}-optional-voice-linux-x64.tar.zst`,
+      ),
+      "leak",
+    );
+    expect(() =>
+      verifyReleaseAssembly({
+        mainDir: splitMain,
+        packsDir: splitPacks,
+        version,
+        tag: `v${version}`,
+        packsTag: `packs-v${version}`,
+        dryRun: true,
+        allowUnsignedDryRun: false,
+        publicKeyPem: pubPem,
+      }),
+    ).toThrow(/forbidden auxiliary assets/);
   });
 
   it("passes bash -n on every extracted bash run block in release workflows and py_compile on all packaging Python scripts", () => {

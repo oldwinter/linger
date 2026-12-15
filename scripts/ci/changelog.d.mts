@@ -22,8 +22,10 @@ export interface ChangelogHighlight {
 
 export interface ChangelogLocaleBlock {
   readonly headline: string;
+  readonly summary?: string;
   readonly highlights: readonly ChangelogHighlight[];
   readonly fixes?: readonly string[];
+  readonly knownIssues?: readonly string[];
 }
 
 export interface ChangelogReleaseEntry {
@@ -64,6 +66,29 @@ export declare function buildChangelogFeed(
     readonly generatedAt?: string;
   },
 ): ChangelogFeedFile;
+export declare function renderLingerXReleaseNotes(
+  data: ChangelogSourceFile | null,
+  options?: {
+    readonly version: string;
+    readonly tag?: string;
+    readonly packsTag?: string;
+    readonly repo?: string;
+    readonly appName?: string;
+    readonly prerelease?: boolean;
+    readonly allowBaseVersion?: boolean;
+    readonly fallbackSha?: string | null;
+    readonly previousTag?: string | null;
+    readonly prLines?: readonly string[];
+  },
+): string;
+export declare function renderPacksReleaseNotes(options?: {
+  readonly version: string;
+  readonly tag?: string;
+  readonly packsTag?: string;
+  readonly repo?: string;
+  readonly appName?: string;
+  readonly fallbackSha?: string | null;
+}): string;
 export declare function renderReleaseNotes(
   data: ChangelogSourceFile,
   options?: {
@@ -72,5 +97,12 @@ export declare function renderReleaseNotes(
     readonly beta?: boolean;
     readonly allowBaseVersion?: boolean;
     readonly fallbackSha?: string | null;
+    readonly format?: "upstream" | "lingerx";
+    readonly repo?: string;
+    readonly tag?: string;
+    readonly packsTag?: string;
+    readonly appName?: string;
+    readonly previousTag?: string | null;
+    readonly prLines?: readonly string[];
   },
 ): string;

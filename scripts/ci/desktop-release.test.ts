@@ -1077,6 +1077,89 @@ describe("desktop-release.sh github-release", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("owner/name");
   });
+
+  it("uses RELEASE_NOTES_FILE without --generate-notes when provided", () => {
+    const dir = folder();
+    const bin = folder();
+    const log = join(dir, "gh.log");
+    const notesFile = join(folder(), "RELEASE_NOTES.md");
+    writeFileSync(notesFile, "## LingerX 1.0.0\n\nClean release notes.\n");
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/bin/sh\necho "$*" >>"${log}"\n[ "$2" != view ]\n`,
+    );
+    chmodSync(join(bin, "gh"), 0o755);
+    writeFileSync(join(dir, "SHA256SUMS.txt"), "");
+
+    const live = run(["github-release", dir, "v1.0.0", "1.0.0"], {
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+      GITHUB_REPOSITORY: "oldwinter/linger",
+      GH_TOKEN: "token",
+      RELEASE_NOTES_FILE: notesFile,
+    });
+    expect(live.status).toBe(0);
+    const calls = readFileSync(log, "utf8");
+    expect(calls).toContain(`--notes-file ${notesFile}`);
+    expect(calls).toContain("--latest");
+    expect(calls).not.toContain("--generate-notes");
+  });
+});
+
+describe("desktop-release.sh github-packs-release", () => {
+  it("always creates packs-vX.Y.Z as prerelease with --latest=false and refuses RELEASE_DRY_RUN=true", () => {
+    const dir = folder();
+    const bin = folder();
+    const log = join(dir, "gh.log");
+    const notesFile = join(folder(), "PACKS_NOTES.md");
+    writeFileSync(notesFile, "Companion packs archive for v0.9.0.\n");
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/bin/sh\necho "$*" >>"${log}"\n[ "$2" != view ]\n`,
+    );
+    chmodSync(join(bin, "gh"), 0o755);
+    writeFileSync(join(dir, "SHA256SUMS.txt"), "deadbeef  pack.tar.zst\n");
+    writeFileSync(join(dir, "pack.tar.zst"), "pack");
+
+    const blocked = run(
+      ["github-packs-release", dir, "packs-v0.9.0", "0.9.0"],
+      {
+        PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+        GITHUB_REPOSITORY: "oldwinter/linger",
+        GH_TOKEN: "token",
+        RELEASE_DRY_RUN: "true",
+      },
+    );
+    expect(blocked.status).toBe(1);
+    expect(blocked.stderr).toContain("RELEASE_DRY_RUN=true");
+    expect(existsSync(log)).toBe(false);
+
+    const wrongTag = run(["github-packs-release", dir, "v0.9.0", "0.9.0"], {
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+      GITHUB_REPOSITORY: "oldwinter/linger",
+      GH_TOKEN: "token",
+    });
+    expect(wrongTag.status).toBe(1);
+    expect(wrongTag.stderr).toContain("packs-v<version>");
+
+    const created = run(
+      ["github-packs-release", dir, "packs-v0.9.0", "0.9.0"],
+      {
+        PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+        GITHUB_REPOSITORY: "oldwinter/linger",
+        GITHUB_SHA: "abc123",
+        GH_TOKEN: "token",
+        RELEASE_NOTES_FILE: notesFile,
+      },
+    );
+    expect(created.status).toBe(0);
+    const calls = readFileSync(log, "utf8");
+    expect(calls).toContain("release create packs-v0.9.0 ");
+    expect(calls).toContain("--prerelease");
+    expect(calls).toContain("--latest=false");
+    expect(calls).toContain("--target abc123");
+    expect(calls).toContain(`--notes-file ${notesFile}`);
+    expect(calls).not.toContain("--generate-notes");
+  });
 });
 
 describe("desktop-release.sh publish", () => {

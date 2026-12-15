@@ -18,7 +18,7 @@
 
 ## 下载与安装方式
 
-所有正式发布的 LingerX 安装包均托管在 [`oldwinter/linger` GitHub Releases](https://github.com/oldwinter/linger/releases)，并附带 `SHA256SUMS.txt` 校验文件及 Ed25519 签名更新清单。
+所有正式发布的 LingerX 安装包均托管在 [`oldwinter/linger` GitHub Releases](https://github.com/oldwinter/linger/releases)，并采用**主版本精简页（`vX.Y.Z`，仅保留 9–10 个核心安装包与 `manifest.json` / `manifest.json.sig` / `changelog.json` / `SHA256SUMS.txt`）+ 配套扩展预发布页（`packs-vX.Y.Z`，托管在线引导安装器、全量离线包、按需能力包、`.tar.zst` 核心归档及 Android 语音扩展包，并附独立 `SHA256SUMS.txt`）**的双 Tag 结构。客户端自动更新、在线引导安装器、按需扩展下载与 Android 语音包管理器均会自动跨 Tag 校验签名与 SHA-256，无需手动定位。
 
 ### 方式一：在线引导安装器（推荐，10 MB 以内）
 

@@ -32,7 +32,24 @@ Before merging release-pipeline changes or cutting a major/minor release tag, ru
    gh workflow run release.yml -R oldwinter/linger -f dry_run=true
    ```
 
-   Manual `workflow_dispatch` defaults to `dry_run=true` and synthesizes a non-releasing version (`0.0.0-dryrun.<shortsha>`) when `version` is omitted. Inspect the uploaded `release-dry-run-verification-*` artifact (`retention-days: 3`) and job summary to confirm all 24 deliverables, Web Installer `<= 10 MB` checks, Schema 2 `manifest.json` + `components[]` parity, and `SHA256SUMS.txt` verification passed. Tag-triggered `v*` pushes always run the real release (`dry_run=false`).
+   Manual `workflow_dispatch` defaults to `dry_run=true` and synthesizes a non-releasing version (`0.0.0-dryrun.<shortsha>`) when `version` is omitted. Inspect the uploaded `release-dry-run-verification-*` artifact (`retention-days: 3`) and job summary to confirm all 24 deliverables, Plan A asset partitioning (`vX.Y.Z` <= 10 core assets + `packs-vX.Y.Z` 19 companion prerelease assets), Web Installer `<= 10 MB` checks, Schema 2 `manifest.json` cross-tag `components[]` parity (omitting `*-zst` from `packages` so shipped `v0.6.0`–`v0.8.0` updaters never 404), isolated per-tag `SHA256SUMS.txt` verification, `changelog.json`, and Plan A release notes rendering (`RELEASE_NOTES.md` + `PACKS_RELEASE_NOTES.md`) all passed. Tag-triggered `v*` pushes always run the real release (`dry_run=false`), publishing `packs-vX.Y.Z` (`--prerelease --latest=false`) first and `vX.Y.Z` second.
+
+## Plan A Release Asset Split & Release Notes Standard
+
+From `v0.9.0` onward, `release.yml` publishes every release across two tags:
+
+1. **Main Release (`vX.Y.Z`, `Latest` for stable releases) — max 10 assets:**
+   - Core installers & auto-update packages (6): `LingerX-<ver>-macos-arm64.dmg`, `LingerX-<ver>-macos-arm64.app.tar.gz`, `LingerX-<ver>-windows-x64-setup.exe`, `LingerX-<ver>-windows-x64-portable.zip`, `LingerX-<ver>-linux-x64.tar.gz`, `LingerX-<ver>-android-arm64.apk`.
+   - Metadata & checksums (4): `manifest.json`, `manifest.json.sig`, `changelog.json`, `SHA256SUMS.txt` (hashes only the files on `vX.Y.Z`).
+2. **Companion Packs Pre-release (`packs-vX.Y.Z`, `--prerelease --latest=false`) — 19 assets:**
+   - Online Web Installers (3): `LingerX-Installer-<ver>-{macos-arm64.dmg,windows-x64.exe,linux-x64}` (`<= 10 MB` hard gate).
+   - Offline-Full Installers (4): `LingerX-<ver>-{macos-arm64-offline-full.dmg,windows-x64-offline-full-setup.exe,linux-x64-offline-full.tar.zst,android-arm64-offline-full.apk}`.
+   - On-Demand Optional Packs (7): `LingerX-<ver>-optional-{voice,computer-use,windows-shell}-*.tar.zst`.
+   - Solid `.tar.zst` core update/bootstrap archives (2): `LingerX-<ver>-macos-arm64.app.tar.zst`, `LingerX-<ver>-linux-x64.tar.zst`.
+   - Android Voice Pack Split + manifest (2): `LingerX-<ver>-android-arm64-voice-pack.apk`, `voice-pack-manifest-arm64-v8a.json`.
+   - Companion checksums (1): `SHA256SUMS.txt` (hashes only the 18 companion files).
+3. **Standardized Release Notes (`scripts/ci/changelog.mjs render-notes --format lingerx`):**
+   - Renders the hybrid Chinese-first + collapsed-English layout: concise 1-line emoji headline and plain-language intro, compact 4-platform download table pointing to `vX.Y.Z`, collapsed `<details>` for Web Installers and Offline-Full links pointing to `packs-vX.Y.Z`, user-facing highlights/fixes, collapsed English Release Notes, and collapsed PR list. Raw git diff stats, SQL migration filename lists, size-delta tables, and uncollapsed PR walls are forbidden.
 
 ## Section 0.4: Full Cleanup
 

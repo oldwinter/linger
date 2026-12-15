@@ -102,9 +102,9 @@ import {
   desktopFeedUrls,
   isAllowedUpdateFeedUrl,
   isValidVersion,
-  packageUrl,
   releasePageUrl,
   resolveDesktopReleaseChannel,
+  resolvePackageUrl,
   verifyManifest,
   type DesktopReleaseChannel,
   type UpdatePackage,
@@ -2885,7 +2885,7 @@ export class UpdaterModule implements Module {
           trackCheckPath(file);
           trackCheckPath(partFile);
           const pkgDownloadUrl = applyUpdateMirrorUrl(
-            packageUrl(feed, version, selectedPkg.file),
+            resolvePackageUrl(feed, version, selectedPkg),
             mirror,
           );
           const sanitizedPkgUrl = sanitizeDiagnosticUrl(pkgDownloadUrl);

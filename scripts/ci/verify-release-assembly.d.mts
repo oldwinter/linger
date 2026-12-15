@@ -1,5 +1,8 @@
 export const WEB_INSTALLER_MAX_BYTES: number;
+export const MAX_MAIN_RELEASE_ASSETS: number;
 export const REQUIRED_MANIFEST_PACKAGE_KEYS: readonly string[];
+export const REQUIRED_PLAN_A_MANIFEST_PACKAGE_KEYS: readonly string[];
+export const FORBIDDEN_PLAN_A_MANIFEST_PACKAGE_KEYS: readonly string[];
 export const EXPECTED_COMPONENT_TARGETS: Readonly<
   Record<string, readonly string[]>
 >;
@@ -18,9 +21,14 @@ export interface WebInstallerCheck {
 }
 
 export interface VerifyReleaseAssemblyOptions {
-  readonly dir: string;
+  readonly dir?: string;
+  readonly mainDir?: string;
+  readonly packsDir?: string;
   readonly version: string;
   readonly tag?: string;
+  readonly packsTag?: string;
+  readonly notesFile?: string;
+  readonly packsNotesFile?: string;
   readonly dryRun?: boolean;
   readonly allowUnsignedDryRun?: boolean;
   readonly publicKeyPem?: string;
@@ -30,19 +38,28 @@ export interface VerifyReleaseAssemblyOptions {
 
 export interface VerifyReleaseAssemblyResult {
   readonly ok: boolean;
+  readonly layout: "single" | "split";
   readonly version: string;
   readonly tag: string;
+  readonly packsTag?: string;
   readonly dryRun: boolean;
   readonly deliverableCount: number;
+  readonly mainAssetCount?: number;
+  readonly packsAssetCount?: number;
+  readonly mainAssets?: string[];
+  readonly packsAssets?: string[];
   readonly manifestSchema: number;
   readonly manifestPackageKeys: string[];
   readonly componentIds: string[];
   readonly signatureStatus: string;
   readonly sha256SumsEntries: number;
+  readonly packsSha256SumsEntries?: number;
   readonly webInstallers: WebInstallerCheck[];
   readonly deliverables: DeliverableStat[];
 }
 
+export function expectedMainDeliverablesForVersion(version: string): string[];
+export function expectedPacksDeliverablesForVersion(version: string): string[];
 export function expectedDeliverablesForVersion(version: string): string[];
 export function expectedWebInstallersForVersion(version: string): string[];
 export function verifyReleaseAssembly(
@@ -53,8 +70,13 @@ export function formatVerificationMarkdown(
 ): string;
 export function parseCliArgs(argv: readonly string[]): {
   dir: string;
+  mainDir: string;
+  packsDir: string;
   version: string;
   tag: string;
+  packsTag: string;
+  notesFile: string;
+  packsNotesFile: string;
   dryRun: boolean;
   allowUnsignedDryRun: boolean;
   summaryMd: string;

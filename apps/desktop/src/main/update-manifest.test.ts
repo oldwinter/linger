@@ -18,6 +18,7 @@ import {
   releasePageUrl,
   resolveBundleUpdateChannel,
   resolveDesktopReleaseChannel,
+  resolvePackageUrl,
   verifyManifest,
 } from "./update-manifest.js";
 
@@ -314,5 +315,49 @@ describe("update manifest", () => {
     expect(
       applyUpdateMirrorUrl(custom, "https://mirror.example.com").toString(),
     ).toBe(custom.toString());
+  });
+
+  it("resolves cross-tag packs-vX.Y.Z package URLs safely and rejects traversal", () => {
+    const sha = "a".repeat(64);
+    expect(
+      resolvePackageUrl(DEFAULT_FEED_URL, "0.9.0", {
+        file: "LingerX-0.9.0-macos-arm64.app.tar.gz",
+        sha256: sha,
+        size: 100,
+      }).toString(),
+    ).toBe(
+      "https://github.com/oldwinter/linger/releases/download/v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.gz",
+    );
+
+    const packsUrl = resolvePackageUrl(DEFAULT_FEED_URL, "0.9.0", {
+      file: "LingerX-0.9.0-macos-arm64.app.tar.zst",
+      url: "download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+      sha256: sha,
+      size: 80,
+    });
+    expect(packsUrl.toString()).toBe(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+    );
+    expect(
+      applyUpdateMirrorUrl(packsUrl, "https://mirror.example.com").toString(),
+    ).toBe(
+      "https://mirror.example.com/https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+    );
+
+    for (const badUrl of [
+      "../escape/file.tar.zst",
+      "download/../v0.9.0/file.tar.zst",
+      "https://evil.example.com/file.tar.zst",
+      "/download/packs-v0.9.0/file.tar.zst",
+    ]) {
+      expect(() =>
+        resolvePackageUrl(DEFAULT_FEED_URL, "0.9.0", {
+          file: "file.tar.zst",
+          url: badUrl,
+          sha256: sha,
+          size: 80,
+        }),
+      ).toThrow(ManifestError);
+    }
   });
 });

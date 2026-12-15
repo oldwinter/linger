@@ -19,6 +19,7 @@ import {
 } from "../../scripts/build-app-bundles.mjs";
 
 import {
+  coreComponentZstPackageFor,
   extractMacUpdateArchive,
   isZstdTarArchive,
   nativeSourceAvailable,
@@ -27,7 +28,12 @@ import {
 } from "./archive-extract.js";
 import { hasNativePostgres } from "./local-server.js";
 import { tempDirectory } from "./test-support.js";
-import type { UpdateManifest } from "./update-manifest.js";
+import {
+  DEFAULT_FEED_URL,
+  packageFor,
+  resolvePackageUrl,
+  type UpdateManifest,
+} from "./update-manifest.js";
 import { validateTarListing } from "./updater.js";
 
 const SHA_A = "a".repeat(64);
@@ -127,6 +133,122 @@ describe("archive-extract", () => {
       selectUpdatePackage(legacyManifest, "app-bundle", "darwin", "arm64")
         .selectedPkg?.file,
     ).toBe("LingerX-0.5.0-macos-arm64.app.tar.gz");
+  });
+
+  it("selects cross-tag Plan A components[core] .tar.zst on packs-vX.Y.Z while keeping v0.6.0-v0.8.0 clients on vX.Y.Z .tar.gz", () => {
+    const planAManifest: UpdateManifest = {
+      schema: 2,
+      version: "0.9.0",
+      packages: {
+        "darwin-arm64": {
+          file: "LingerX-0.9.0-macos-arm64.app.tar.gz",
+          sha256: SHA_A,
+          size: 375_000_000,
+        },
+        "linux-x64": {
+          file: "LingerX-0.9.0-linux-x64.tar.gz",
+          sha256: SHA_A,
+          size: 323_000_000,
+        },
+        "win32-x64": {
+          file: "LingerX-0.9.0-windows-x64-setup.exe",
+          sha256: SHA_A,
+          size: 290_000_000,
+        },
+        "win32-x64-archive": {
+          file: "LingerX-0.9.0-windows-x64-portable.zip",
+          sha256: SHA_C,
+          size: 330_000_000,
+        },
+      },
+      components: [
+        {
+          id: "core",
+          targets: {
+            "darwin-arm64": {
+              url: "download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+              sizeBytes: 246_000_000,
+              sha256: SHA_B,
+              format: "tar.zst",
+            },
+            "linux-x64": {
+              url: "download/packs-v0.9.0/LingerX-0.9.0-linux-x64.tar.zst",
+              sizeBytes: 235_000_000,
+              sha256: SHA_B,
+              format: "tar.zst",
+            },
+            "win32-x64": {
+              url: "download/v0.9.0/LingerX-0.9.0-windows-x64-portable.zip",
+              sizeBytes: 330_000_000,
+              sha256: SHA_C,
+              format: "zip",
+            },
+          },
+        },
+      ],
+    };
+
+    // Shipped v0.6.0-v0.8.0 clients only inspect `packages` (`zstPackageFor ?? packageFor`).
+    // Because `*-zst` keys are intentionally omitted from `packages`, old clients seamlessly
+    // fall back to `.tar.gz` hosted on `v0.9.0` without ever hitting a 404.
+    expect(zstPackageFor(planAManifest, "darwin", "arm64")).toBeUndefined();
+    expect(zstPackageFor(planAManifest, "linux", "x64")).toBeUndefined();
+    expect(packageFor(planAManifest, "darwin", "arm64")?.file).toBe(
+      "LingerX-0.9.0-macos-arm64.app.tar.gz",
+    );
+    expect(packageFor(planAManifest, "linux", "x64")?.file).toBe(
+      "LingerX-0.9.0-linux-x64.tar.gz",
+    );
+
+    // New v0.9.0+ clients resolve solid `.tar.zst` from `components[core]` on `packs-v0.9.0`.
+    const macCoreZst = coreComponentZstPackageFor(
+      planAManifest,
+      "darwin",
+      "arm64",
+    );
+    expect(macCoreZst).toEqual({
+      file: "LingerX-0.9.0-macos-arm64.app.tar.zst",
+      url: "download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+      sha256: SHA_B,
+      size: 246_000_000,
+    });
+    const macSelected = selectUpdatePackage(
+      planAManifest,
+      "app-bundle",
+      "darwin",
+      "arm64",
+    ).selectedPkg;
+    expect(macSelected).toEqual(macCoreZst);
+    expect(
+      resolvePackageUrl(DEFAULT_FEED_URL, "0.9.0", macSelected!).toString(),
+    ).toBe(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+    );
+
+    const linuxSelected = selectUpdatePackage(
+      planAManifest,
+      "download",
+      "linux",
+      "x64",
+    ).selectedPkg;
+    expect(linuxSelected?.url).toBe(
+      "download/packs-v0.9.0/LingerX-0.9.0-linux-x64.tar.zst",
+    );
+
+    // Windows stays on win32-x64-archive (.zip) hosted on `v0.9.0`.
+    const winSelected = selectUpdatePackage(
+      planAManifest,
+      "windows-setup",
+      "win32",
+      "x64",
+      true,
+    ).selectedPkg;
+    expect(winSelected?.file).toBe("LingerX-0.9.0-windows-x64-portable.zip");
+    expect(
+      resolvePackageUrl(DEFAULT_FEED_URL, "0.9.0", winSelected!).toString(),
+    ).toBe(
+      "https://github.com/oldwinter/linger/releases/download/v0.9.0/LingerX-0.9.0-windows-x64-portable.zip",
+    );
   });
 
   it("extracts both .app.tar.zst (--long=27) and .app.tar.gz while preserving symlinks and enforcing listing validation", async () => {

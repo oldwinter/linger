@@ -222,7 +222,7 @@ func inferFeedBase(parsed *url.URL) string {
 		return cloned.String()
 	}
 	// Strip known release manifest subdirectories to recover the feed root.
-	for _, marker := range []string{"/latest/download", "/download/desktop-channel-", "/download/channel-", "/channels/"} {
+	for _, marker := range []string{"/latest/download", "/download/desktop-channel-", "/download/channel-", "/channels/", "/download/"} {
 		if idx := strings.Index(dir, marker); idx >= 0 {
 			prefix := dir[:idx]
 			if prefix == "" {
