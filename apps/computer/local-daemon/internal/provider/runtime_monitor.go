@@ -503,6 +503,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			}
 			return err
 		}
+		notifyAntigravityAccountSwitch(current.Diagnostics, next.Diagnostics, antigravityCredChanged, options.OnCredentialsChanged)
 		shaped := shape(next)
 		if !envChanged && !catalogReconciled && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
@@ -1131,9 +1132,9 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			diagnostic.AccountEmail = resolveRuntimeAccountEmail(diagnostic.Type, outcome.accountEmail, outcome.accountIdentityKnown, environment)
+			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = resolveRuntimeAccountIdentity(diagnostic.Type, outcome.accountEmail, outcome.accountKeyHash, outcome.accountIdentityKnown, environment)
 		} else {
-			diagnostic.AccountEmail = ""
+			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {

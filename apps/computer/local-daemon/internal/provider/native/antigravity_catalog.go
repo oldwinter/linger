@@ -35,12 +35,14 @@ func wrapAntigravityProbePrepareError(err error) error {
 
 // AntigravityProbe is what one ACP session/new tells about the signed-in
 // account: whether a session opens, which models it offers, and the non-secret
-// active account email when observable from the effective token file.
+// active account email plus local-only effective account key hash when
+// observable from the effective token file.
 type AntigravityProbe struct {
 	AuthenticationRequired bool
 	Models                 ModelList
 	AccountEmail           string
-	AccountIdentityKnown   bool
+	AccountIdentityKnown   bool   `json:"-"`
+	AccountKeyHash         string `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -198,6 +200,7 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		if identity, ok := localworkspace.ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, env); ok {
 			result.AccountIdentityKnown = true
 			result.AccountEmail = strings.TrimSpace(identity.Email)
+			result.AccountKeyHash = strings.TrimSpace(identity.AccountKeyHash)
 		}
 	}
 	return result, err

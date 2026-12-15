@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +75,11 @@ type Options struct {
 	StateDirectory      string
 	RuntimeHomeRoot     string
 	AntigravityHome     string
-	RuntimeObservations []transport.RegistrationObservation
+	// AntigravityAccountKeyHash holds the strictly local-only effective
+	// Antigravity account hash observed at startup discovery (never serialized
+	// on the wire or logged).
+	AntigravityAccountKeyHash string
+	RuntimeObservations       []transport.RegistrationObservation
 	// OnModelUnavailable learns that the Runtime login refused a model, so
 	// the Computer can stop offering it.
 	OnModelUnavailable func(runtimeType, modelID string)
@@ -478,42 +483,43 @@ type Daemon struct {
 	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
-	welcomeBootstrapMu       sync.Mutex
-	welcomeBootstrapCancel   context.CancelFunc
-	welcomeBootstrapGen      uint64
-	welcomeRefreshStagger    time.Duration
-	operationWG              sync.WaitGroup
-	inputWG                  sync.WaitGroup
-	preparationWG            sync.WaitGroup
-	cleanupWG                sync.WaitGroup
-	herdrCoreStreamsMu       sync.Mutex
-	herdrCoreStreams         map[string]*herdrCoreAttachBridge
-	herdrCoreStreamsCloseGen uint64
-	herdrCoreStreamsWG       sync.WaitGroup
-	airlockReconcileMu       sync.Mutex
-	airlockReconcileCancel   context.CancelFunc
-	airlockReconcileWG       sync.WaitGroup
-	heartbeat                connectionHeartbeat
-	heartbeatNotify          chan struct{}
-	draining                 bool
-	closing                  bool
-	selfUpdate               SelfUpdater
-	retryDelay               func(int) time.Duration
-	stableConnection         time.Duration
-	now                      func() time.Time
-	displayName              string
-	runtimes                 []string
-	runtimeDiagnostics       json.RawMessage
-	workspaceGrants          json.RawMessage
-	stateDirectory           string
-	runtimeHomeRoot          string
-	antigravityHome          string
-	runtimeObservations      []transport.RegistrationObservation
-	inventoryMu              sync.RWMutex
-	diagnosticsRevision      uint64
-	connectionMu             sync.Mutex
-	diagnosticsStream        transport.Stream
-	sentDiagnosticsRevision  uint64
+	welcomeBootstrapMu        sync.Mutex
+	welcomeBootstrapCancel    context.CancelFunc
+	welcomeBootstrapGen       uint64
+	welcomeRefreshStagger     time.Duration
+	operationWG               sync.WaitGroup
+	inputWG                   sync.WaitGroup
+	preparationWG             sync.WaitGroup
+	cleanupWG                 sync.WaitGroup
+	herdrCoreStreamsMu        sync.Mutex
+	herdrCoreStreams          map[string]*herdrCoreAttachBridge
+	herdrCoreStreamsCloseGen  uint64
+	herdrCoreStreamsWG        sync.WaitGroup
+	airlockReconcileMu        sync.Mutex
+	airlockReconcileCancel    context.CancelFunc
+	airlockReconcileWG        sync.WaitGroup
+	heartbeat                 connectionHeartbeat
+	heartbeatNotify           chan struct{}
+	draining                  bool
+	closing                   bool
+	selfUpdate                SelfUpdater
+	retryDelay                func(int) time.Duration
+	stableConnection          time.Duration
+	now                       func() time.Time
+	displayName               string
+	runtimes                  []string
+	runtimeDiagnostics        json.RawMessage
+	antigravityAccountKeyHash string
+	workspaceGrants           json.RawMessage
+	stateDirectory            string
+	runtimeHomeRoot           string
+	antigravityHome           string
+	runtimeObservations       []transport.RegistrationObservation
+	inventoryMu               sync.RWMutex
+	diagnosticsRevision       uint64
+	connectionMu              sync.Mutex
+	diagnosticsStream         transport.Stream
+	sentDiagnosticsRevision   uint64
 	// localModelsStream is the live connection when its Agent Service
 	// accepts runner.local_models; nil otherwise.
 	localModelsStream transport.Stream
@@ -597,81 +603,82 @@ func New(options Options) (*Daemon, error) {
 		windowsGitBash = &enabled
 	}
 	d := &Daemon{
-		controlPlane:             options.ControlPlane,
-		identityStore:            options.IdentityStore,
-		executor:                 executor,
-		antigravityInspector:     antigravityInspector,
-		antigravityEnv:           options.AntigravityEnv,
-		googleOAuth:              resolveGoogleOAuthManager(options.GoogleOAuth, options.StateDirectory),
-		protocolVersion:          protocol.Version,
-		computerID:               options.ComputerID,
-		operationResolver:        options.OperationResolver,
-		enabledRuntimes:          append([]string(nil), options.EnabledRuntimes...),
-		activeOperations:         make(map[string]*activeOperation),
-		preparedOperations:       make(map[string]*preparedOperation),
-		providerPrepares:         make(map[string]*providerPrepare),
-		sessionCompacts:          make(map[string]*sessionCompact),
-		takeParkedSession:        takeNativeParkedSession,
-		modelInvoker:             options.ModelInvoker,
-		modelInvokes:             make(map[string]*modelInvoke),
-		localModels:              options.LocalModels,
-		localModelsStateDir:      options.LocalModelsStateDir,
-		basePiAgentDir:           options.BasePiAgentDir,
-		localSpeech:              options.LocalSpeech,
-		localTts:                 options.LocalTts,
-		localMedia:               resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
-		ttsStreams:               make(map[string]*ttsStreamEntry),
-		modelSource:              options.ModelSource,
-		downloadSourceFile:       options.DownloadSourceFile,
-		legacyDownloadSourceFile: options.LegacyDownloadSourceFile,
-		downloadSourceEnv:        options.DownloadSourceEnv,
-		systemTelemetry:          options.SystemTelemetry,
-		localAiControl:           NewLocalAiController(options.ComputerID),
-		telemetryTracker:         options.TelemetryTracker,
-		runtimeSetup:             options.RuntimeSetup,
-		welcomeRefreshStagger:    defaultWelcomeRefreshStagger,
-		contextDispatchLimit:     defaultContextDispatchLimit,
-		retryDelay:               defaultRetryDelay(options.RetryDelay),
-		stableConnection:         stableGatewayConnection,
-		now:                      time.Now,
-		displayName:              options.DisplayName,
-		runtimes:                 append([]string(nil), options.Runtimes...),
-		runtimeDiagnostics:       append(json.RawMessage(nil), options.RuntimeDiagnostics...),
-		workspaceGrants:          append(json.RawMessage(nil), options.WorkspaceGrants...),
-		workspaceGrantRoots:      cloneWorkspaceGrantRoots(options.WorkspaceGrantRoots),
-		stateDirectory:           options.StateDirectory,
-		runtimeHomeRoot:          options.RuntimeHomeRoot,
-		antigravityHome:          options.AntigravityHome,
-		runtimeObservations:      append([]transport.RegistrationObservation(nil), options.RuntimeObservations...),
-		diagnosticsRevision:      nextRevisionAbove(1, options.RuntimeObservations),
-		gatewayState:             "connecting",
-		locallyStopped:           make(map[string]bool),
-		welcomedEpochs:           make(map[uint64]bool),
-		ledger:                   options.Ledger,
-		registrations:            options.Registrations,
-		assignments:              options.Assignments,
-		contextViews:             options.ContextViews,
-		localSkills:              options.LocalSkills,
-		localTools:               options.LocalTools,
-		localVaults:              options.LocalVaults,
-		feishuMail:               localtools.NewFeishuMail(),
-		browserConnections:       options.BrowserConnections,
-		computerPermissions:      options.ComputerPermissions,
-		owners:                   options.Owners,
-		cliCredentials:           options.CLICredentials,
-		windowsGitBash:           windowsGitBash,
-		teamhubCLIBin:            options.TeamHubCLIBin,
-		openMCPProxies:           mcpproxy.Open,
-		onModelUnavailable:       options.OnModelUnavailable,
-		onRuntimeAuthFailure:     options.OnRuntimeAuthFailure,
-		herdrPanes:               options.HerdrPanes,
-		herdrCore:                options.HerdrCore,
-		herdrCoreStreamTarget:    resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
-		gatewayOrigin:            gatewayHTTPOrigin(options.ControlPlane),
-		worktrees:                resolveWorktreeManager(options.Worktrees, options.StateDirectory),
-		herdrCoreStreams:         make(map[string]*herdrCoreAttachBridge),
-		heartbeatNotify:          make(chan struct{}, 1),
-		modelInvokeUnready:       options.ModelInvokeUnready,
+		controlPlane:              options.ControlPlane,
+		identityStore:             options.IdentityStore,
+		executor:                  executor,
+		antigravityInspector:      antigravityInspector,
+		antigravityEnv:            options.AntigravityEnv,
+		googleOAuth:               resolveGoogleOAuthManager(options.GoogleOAuth, options.StateDirectory),
+		protocolVersion:           protocol.Version,
+		computerID:                options.ComputerID,
+		operationResolver:         options.OperationResolver,
+		enabledRuntimes:           append([]string(nil), options.EnabledRuntimes...),
+		activeOperations:          make(map[string]*activeOperation),
+		preparedOperations:        make(map[string]*preparedOperation),
+		providerPrepares:          make(map[string]*providerPrepare),
+		sessionCompacts:           make(map[string]*sessionCompact),
+		takeParkedSession:         takeNativeParkedSession,
+		modelInvoker:              options.ModelInvoker,
+		modelInvokes:              make(map[string]*modelInvoke),
+		localModels:               options.LocalModels,
+		localModelsStateDir:       options.LocalModelsStateDir,
+		basePiAgentDir:            options.BasePiAgentDir,
+		localSpeech:               options.LocalSpeech,
+		localTts:                  options.LocalTts,
+		localMedia:                resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
+		ttsStreams:                make(map[string]*ttsStreamEntry),
+		modelSource:               options.ModelSource,
+		downloadSourceFile:        options.DownloadSourceFile,
+		legacyDownloadSourceFile:  options.LegacyDownloadSourceFile,
+		downloadSourceEnv:         options.DownloadSourceEnv,
+		systemTelemetry:           options.SystemTelemetry,
+		localAiControl:            NewLocalAiController(options.ComputerID),
+		telemetryTracker:          options.TelemetryTracker,
+		runtimeSetup:              options.RuntimeSetup,
+		welcomeRefreshStagger:     defaultWelcomeRefreshStagger,
+		contextDispatchLimit:      defaultContextDispatchLimit,
+		retryDelay:                defaultRetryDelay(options.RetryDelay),
+		stableConnection:          stableGatewayConnection,
+		now:                       time.Now,
+		displayName:               options.DisplayName,
+		runtimes:                  append([]string(nil), options.Runtimes...),
+		runtimeDiagnostics:        append(json.RawMessage(nil), options.RuntimeDiagnostics...),
+		antigravityAccountKeyHash: strings.TrimSpace(options.AntigravityAccountKeyHash),
+		workspaceGrants:           append(json.RawMessage(nil), options.WorkspaceGrants...),
+		workspaceGrantRoots:       cloneWorkspaceGrantRoots(options.WorkspaceGrantRoots),
+		stateDirectory:            options.StateDirectory,
+		runtimeHomeRoot:           options.RuntimeHomeRoot,
+		antigravityHome:           options.AntigravityHome,
+		runtimeObservations:       append([]transport.RegistrationObservation(nil), options.RuntimeObservations...),
+		diagnosticsRevision:       nextRevisionAbove(1, options.RuntimeObservations),
+		gatewayState:              "connecting",
+		locallyStopped:            make(map[string]bool),
+		welcomedEpochs:            make(map[uint64]bool),
+		ledger:                    options.Ledger,
+		registrations:             options.Registrations,
+		assignments:               options.Assignments,
+		contextViews:              options.ContextViews,
+		localSkills:               options.LocalSkills,
+		localTools:                options.LocalTools,
+		localVaults:               options.LocalVaults,
+		feishuMail:                localtools.NewFeishuMail(),
+		browserConnections:        options.BrowserConnections,
+		computerPermissions:       options.ComputerPermissions,
+		owners:                    options.Owners,
+		cliCredentials:            options.CLICredentials,
+		windowsGitBash:            windowsGitBash,
+		teamhubCLIBin:             options.TeamHubCLIBin,
+		openMCPProxies:            mcpproxy.Open,
+		onModelUnavailable:        options.OnModelUnavailable,
+		onRuntimeAuthFailure:      options.OnRuntimeAuthFailure,
+		herdrPanes:                options.HerdrPanes,
+		herdrCore:                 options.HerdrCore,
+		herdrCoreStreamTarget:     resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
+		gatewayOrigin:             gatewayHTTPOrigin(options.ControlPlane),
+		worktrees:                 resolveWorktreeManager(options.Worktrees, options.StateDirectory),
+		herdrCoreStreams:          make(map[string]*herdrCoreAttachBridge),
+		heartbeatNotify:           make(chan struct{}, 1),
+		modelInvokeUnready:        options.ModelInvokeUnready,
 	}
 	if d.cliCredentials != nil && d.gatewayOrigin != "" {
 		d.cliCredentials.SetURLRewriter(d.resolveGatewayLoopbackURL)

@@ -586,13 +586,15 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 		}
 		if includeQuotaMetadata && (result.QuotaLimit != nil || failure.Code == "rate_limited" || failure.Code == "authentication_required") {
 			accountEmail := ""
+			accountIdentityKnown := result.AccountIdentityKnown
 			if result.QuotaLimit != nil {
 				accountEmail = provider.SanitizePublicAccountEmail(result.QuotaLimit.AccountEmail)
+				accountIdentityKnown = accountIdentityKnown || result.QuotaLimit.AccountIdentityKnown
 			}
 			if accountEmail == "" {
 				accountEmail = provider.SanitizePublicAccountEmail(result.AccountEmail)
 			}
-			if accountEmail == "" {
+			if accountEmail == "" && !accountIdentityKnown {
 				accountEmail = provider.SanitizePublicAccountEmail(spec.AccountEmail)
 			}
 			failure.AccountEmail = accountEmail

@@ -64,6 +64,7 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 		Status:               "ready",
 		accountEmail:         probe.AccountEmail,
 		accountIdentityKnown: probe.AccountIdentityKnown,
+		accountKeyHash:       probe.AccountKeyHash,
 		catalog:              &probe.Models,
 	}
 }

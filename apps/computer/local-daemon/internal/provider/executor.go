@@ -56,6 +56,8 @@ type OperationSpec struct {
 	Provider                                string
 	ExecutablePath                          string
 	AccountEmail                            string
+	AccountKeyHash                          string
+	AccountIdentityKnown                    bool
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
@@ -290,6 +292,10 @@ type Result struct {
 	// AccountEmail holds strictly non-secret active account email observed for
 	// the operation when relevant to diagnostics (e.g. Antigravity quota/auth).
 	AccountEmail string
+	// AccountIdentityKnown reports that AccountEmail (even when empty) was
+	// authoritatively resolved for the operation's effective account, so callers
+	// must not backfill from stale discovery or host account metadata.
+	AccountIdentityKnown bool
 	// ExecutableOverride and ExecutableOverrideSource carry sanitized metadata
 	// when the operation ran through an explicit custom executable override.
 	ExecutableOverride       string
@@ -476,15 +482,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if execution := airgapBlockedExecution(spec); execution != nil {
 		return execution, nil
 	}
-	pinned := pinnedOperationIdentity{
-		quotaGeneration: e.QuotaCooldown.Generation(spec.Provider),
-	}
-	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
-		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
-		pinned.hostIdentity, pinned.hasHostIdentity = localworkspace.ReadAntigravityLocalPublicIdentity(spec.Environment)
-	}
+	pinned := pinOperationIdentityStart(e, spec)
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithFingerprint(e.QuotaCooldown, spec, pinned.credFingerprint); cooling {
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, spec, pinned.credFingerprint, pinned.accountKeyHash); cooling {
 			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
 		}
 	}
@@ -819,7 +819,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
-	pinned.accountEmail, pinned.overridePath, pinned.overrideSource = resolveOperationFailureIdentity(spec, runtimeHomePathForProfile, "", environment)
+	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
 	var sandboxCleanupsMu sync.Mutex
 	var sandboxCleanups []func()
 	registerSandboxCleanup := func(fn func()) {
@@ -1038,6 +1038,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				failureCode = "authentication_required"
 				publicDetail = err.Error()
 			}
+			if failureCode == "authentication_required" {
+				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
+				finish(Result{
+					Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail,
+					AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
+					ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
+				})
+				return
+			}
 			finish(Result{Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail})
 			return
 		}
@@ -1242,47 +1251,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     providerResult.Parked,
 		}
-		if result.Status != "completed" {
-			result.AccountEmail, result.ExecutableOverride, result.ExecutableOverrideSource = resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
-		}
-		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			isAntigravity := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity")
-			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
-			credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
-			if result.Status == "completed" {
-				if useSingleAccountCooldown && !credChanged {
-					bucket := quotaCooldownBucketForSpec(spec)
-					e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, bucket), spec.Provider, pinned.quotaGeneration)
-					if isAntigravity && bucket != AntigravityQuotaBucketAll {
-						e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, AntigravityQuotaBucketAll), spec.Provider, pinned.quotaGeneration)
-					}
-				}
-			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
-				bucket := quotaCooldownBucketForFailure(spec, result)
-				event.ModelBucket = bucket
-				event.AccountEmail = result.AccountEmail
-				result.FailureCode = "rate_limited"
-				result.QuotaLimit = &event
-				if strings.TrimSpace(result.PublicDetail) == "" {
-					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
-				}
-				if useSingleAccountCooldown && !credChanged {
-					scopeKey := quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, bucket)
-					if entered, active, applied := e.QuotaCooldown.RecordIfGeneration(scopeKey, event, spec.Provider, pinned.quotaGeneration); applied && entered {
-						logger := e.Logger
-						if logger == nil {
-							logger = slog.Default()
-						}
-						retryAfterSec := cooldownRetryAfterSeconds(active.ResetsAt, e.currentTime())
-						logger.Warn("runner.quota_cooldown.entered", appendOperationIdentityLogAttrs([]any{
-							"provider", spec.Provider, "model_bucket", active.ModelBucket,
-							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
-							"retry_after_seconds", retryAfterSec, "parsed_reset_time", active.ParsedResetTime,
-						}, result.AccountEmail, result.ExecutableOverride)...)
-					}
-				}
-			}
-		}
+		applyCompletedOperationIdentityAndCooldown(e, spec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()

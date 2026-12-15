@@ -9,95 +9,302 @@ import (
 )
 
 type pinnedOperationIdentity struct {
-	credFingerprint string
-	quotaGeneration uint64
-	accountEmail    string
-	overridePath    string
-	overrideSource  string
-	hostIdentity    ws.AntigravityPublicIdentity
-	hasHostIdentity bool
+	credFingerprint       string
+	accountKeyHash        string
+	preRunRuntimeHomeHash string
+	quotaGeneration       uint64
+	accountEmail          string
+	accountIdentityKnown  bool
+	overridePath          string
+	overrideSource        string
+	hostIdentity          ws.AntigravityPublicIdentity
+	hasHostIdentity       bool
 }
 
-func resolveRuntimeAccountEmail(runtimeType, probedEmail string, probedIdentityKnown bool, environment map[string]string) string {
-	accountEmail := SanitizePublicAccountEmail(probedEmail)
-	if accountEmail != "" || probedIdentityKnown {
-		return accountEmail
+func resolveRuntimeAccountIdentity(
+	runtimeType, probedEmail, probedKeyHash string,
+	probedIdentityKnown bool,
+	environment map[string]string,
+) (accountEmail, accountKeyHash string, identityKnown bool) {
+	accountEmail = SanitizePublicAccountEmail(probedEmail)
+	accountKeyHash = strings.TrimSpace(probedKeyHash)
+	if accountEmail != "" || accountKeyHash != "" || probedIdentityKnown {
+		return accountEmail, accountKeyHash, true
 	}
 	if runtimeType == "antigravity" {
 		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(environment); ok {
-			accountEmail = SanitizePublicAccountEmail(identity.Email)
+			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true
 		}
 	}
-	return accountEmail
+	return "", "", false
 }
 
 func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
+	email, _ := resolveEffectiveOperationAccountIdentity(spec, runtimeHomePath, cachedEmail, false)
+	return email
+}
+
+func resolveEffectiveOperationAccountIdentity(
+	spec OperationSpec,
+	runtimeHomePath, cachedEmail string,
+	cachedIdentityKnown bool,
+) (accountEmail string, identityKnown bool) {
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
 		if runtimeHomePath != "" {
 			if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 				if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
-					return email
+					return email, true
 				}
 				if host, hostOK := ws.ReadAntigravityLocalPublicIdentity(spec.Environment); hostOK &&
 					ws.AntigravitySameAccount(isolated, host) {
 					if email := SanitizePublicAccountEmail(host.Email); email != "" {
-						return email
+						return email, true
 					}
 				}
-				return ""
+				return "", true
 			}
 		}
 		if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
-			return email
+			return email, true
+		}
+		if cachedIdentityKnown {
+			return "", true
 		}
 		if email := SanitizePublicAccountEmail(spec.AccountEmail); email != "" {
-			return email
+			return email, true
+		}
+		if spec.AccountIdentityKnown {
+			return "", true
 		}
 		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(spec.Environment); ok {
-			if email := SanitizePublicAccountEmail(identity.Email); email != "" {
-				return email
-			}
+			return SanitizePublicAccountEmail(identity.Email), true
 		}
-		return ""
+		return "", false
 	}
 	if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
-		return email
+		return email, true
 	}
-	return SanitizePublicAccountEmail(spec.AccountEmail)
+	if cachedIdentityKnown {
+		return "", true
+	}
+	if email := SanitizePublicAccountEmail(spec.AccountEmail); email != "" {
+		return email, true
+	}
+	return "", spec.AccountIdentityKnown
 }
 
-func resolveOperationFailureIdentity(spec OperationSpec, runtimeHomePath, cachedEmail string, environment map[string]string) (accountEmail, overridePath, overrideSource string) {
-	accountEmail = resolveEffectiveOperationAccountEmail(spec, runtimeHomePath, cachedEmail)
+func resolveOperationFailureIdentity(
+	spec OperationSpec,
+	runtimeHomePath, cachedEmail string,
+	cachedIdentityKnown bool,
+	environment map[string]string,
+) (accountEmail string, identityKnown bool, overridePath, overrideSource string) {
+	accountEmail, identityKnown = resolveEffectiveOperationAccountIdentity(spec, runtimeHomePath, cachedEmail, cachedIdentityKnown)
 	overridePath = SanitizeExecutableOverride(spec.ExecutableOverride, environment)
 	if overridePath != "" {
 		overrideSource = NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
 	}
-	return accountEmail, overridePath, overrideSource
+	return accountEmail, identityKnown, overridePath, overrideSource
 }
 
-func resolveCompletedOperationFailureIdentity(spec OperationSpec, runtimeHomePath string, pinned pinnedOperationIdentity) (accountEmail, overridePath, overrideSource string) {
-	overridePath = pinned.overridePath
-	overrideSource = pinned.overrideSource
+func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationIdentity {
+	pinned := pinnedOperationIdentity{
+		quotaGeneration: e.QuotaCooldown.Generation(spec.Provider),
+	}
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
+		pinned.accountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
+		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
+	}
+	return pinned
+}
+
+func runtimeHomeIdentityMatchesUntouchedHostSeed(
+	isolated ws.AntigravityPublicIdentity,
+	pinned pinnedOperationIdentity,
+) bool {
+	if pinned.accountKeyHash == "" || !pinned.hasHostIdentity {
+		return false
+	}
+	isolatedHash := strings.TrimSpace(isolated.AccountKeyHash)
+	if isolatedHash == "" || isolatedHash == pinned.accountKeyHash {
+		return false
+	}
+	if pinned.preRunRuntimeHomeHash != "" && isolatedHash != pinned.preRunRuntimeHomeHash {
+		return false
+	}
+	return ws.AntigravitySameAccount(isolated, pinned.hostIdentity)
+}
+
+func pinOperationRuntimeHomeIdentity(
+	pinned *pinnedOperationIdentity,
+	spec OperationSpec,
+	runtimeHomePath string,
+	environment map[string]string,
+) {
+	effectiveHomePath := runtimeHomePath
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
-		if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
-			if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
-				return email, overridePath, overrideSource
+		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
+			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
+			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, *pinned) {
+				effectiveHomePath = ""
 			}
-			if pinned.hasHostIdentity && ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
-				if email := SanitizePublicAccountEmail(pinned.hostIdentity.Email); email != "" {
-					return email, overridePath, overrideSource
-				}
-			}
-			return "", overridePath, overrideSource
 		}
 	}
-	return pinned.accountEmail, overridePath, overrideSource
+	pinned.accountEmail, pinned.accountIdentityKnown, pinned.overridePath, pinned.overrideSource =
+		resolveOperationFailureIdentity(spec, effectiveHomePath, "", false, environment)
+}
+
+func resolveCompletedOperationFailureIdentity(
+	spec OperationSpec,
+	runtimeHomePath string,
+	pinned pinnedOperationIdentity,
+) (accountEmail string, identityKnown bool, overridePath, overrideSource string) {
+	var observed ws.AntigravityPublicIdentity
+	hasObserved := false
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			observed = candidate
+			hasObserved = true
+		}
+	}
+	return resolveCompletedOperationFailureIdentityWithObserved(spec, observed, hasObserved, pinned)
+}
+
+func resolveCompletedOperationFailureIdentityWithObserved(
+	spec OperationSpec,
+	observed ws.AntigravityPublicIdentity,
+	hasObserved bool,
+	pinned pinnedOperationIdentity,
+) (accountEmail string, identityKnown bool, overridePath, overrideSource string) {
+	overridePath = pinned.overridePath
+	overrideSource = pinned.overrideSource
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && hasObserved {
+		if email := SanitizePublicAccountEmail(observed.Email); email != "" {
+			return email, true, overridePath, overrideSource
+		}
+		if pinned.hasHostIdentity && ws.AntigravitySameAccount(observed, pinned.hostIdentity) {
+			if email := SanitizePublicAccountEmail(pinned.hostIdentity.Email); email != "" {
+				return email, true, overridePath, overrideSource
+			}
+		}
+		return "", true, overridePath, overrideSource
+	}
+	return pinned.accountEmail, pinned.accountIdentityKnown, overridePath, overrideSource
+}
+
+func applyCompletedOperationIdentityAndCooldown(
+	e Executor,
+	spec OperationSpec,
+	runtimeHomePath string,
+	pinned pinnedOperationIdentity,
+	result *Result,
+) {
+	isAntigravity := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity")
+	var observed ws.AntigravityPublicIdentity
+	hasObserved := false
+	if isAntigravity && runtimeHomePath != "" {
+		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			observed = candidate
+			hasObserved = true
+		}
+	}
+	if result.Status != "completed" {
+		result.AccountEmail, result.AccountIdentityKnown, result.ExecutableOverride, result.ExecutableOverrideSource =
+			resolveCompletedOperationFailureIdentityWithObserved(spec, observed, hasObserved, pinned)
+	}
+	if spec.OperationKind != "run.start" || !IsSubscriptionRuntime(spec.Provider) {
+		return
+	}
+	useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
+	credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
+	effectiveAccountKeyHash := pinned.accountKeyHash
+	if isAntigravity && hasObserved && pinned.accountKeyHash != "" {
+		if observedHash := strings.TrimSpace(observed.AccountKeyHash); observedHash != "" {
+			effectiveAccountKeyHash = observedHash
+		}
+	}
+	if result.Status == "completed" {
+		if useSingleAccountCooldown && !credChanged {
+			bucket := quotaCooldownBucketForSpec(spec)
+			e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket), spec.Provider, pinned.quotaGeneration)
+			if isAntigravity && bucket != AntigravityQuotaBucketAll {
+				e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, AntigravityQuotaBucketAll), spec.Provider, pinned.quotaGeneration)
+			}
+		}
+		return
+	}
+	event, isQuota := classifyQuotaFailure(spec.Provider, "", *result, e.currentTime())
+	if !isQuota {
+		return
+	}
+	bucket := quotaCooldownBucketForFailure(spec, *result)
+	event.ModelBucket = bucket
+	event.AccountEmail = result.AccountEmail
+	event.AccountIdentityKnown = result.AccountIdentityKnown
+	result.FailureCode = "rate_limited"
+	result.QuotaLimit = &event
+	if strings.TrimSpace(result.PublicDetail) == "" {
+		result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+	}
+	if useSingleAccountCooldown && !credChanged {
+		scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
+		if entered, active, applied := e.QuotaCooldown.RecordIfGeneration(scopeKey, event, spec.Provider, pinned.quotaGeneration); applied && entered {
+			logger := e.Logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			retryAfterSec := cooldownRetryAfterSeconds(active.ResetsAt, e.currentTime())
+			logger.Warn("runner.quota_cooldown.entered", appendOperationIdentityLogAttrs([]any{
+				"provider", spec.Provider, "model_bucket", active.ModelBucket,
+				"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
+				"retry_after_seconds", retryAfterSec, "parsed_reset_time", active.ParsedResetTime,
+			}, result.AccountEmail, result.ExecutableOverride)...)
+		}
+	}
 }
 
 func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
 	return left.AccountEmail == right.AccountEmail &&
+		left.AccountKeyHash == right.AccountKeyHash &&
+		left.AccountIdentityKnown == right.AccountIdentityKnown &&
 		left.ExecutableOverride == right.ExecutableOverride &&
 		left.ExecutableOverrideSource == right.ExecutableOverrideSource
+}
+
+// AntigravityAccountIdentityChanged reports whether the effective Antigravity
+// account changed between two ready observations using either the local-only
+// effective account key hash or the public account email (including transitions
+// to or from an email-less wrapper account).
+func AntigravityAccountIdentityChanged(prevEmail, prevAccountKeyHash, currEmail, currAccountKeyHash string) bool {
+	prevHash := strings.TrimSpace(prevAccountKeyHash)
+	currHash := strings.TrimSpace(currAccountKeyHash)
+	if prevHash != "" || currHash != "" {
+		if prevHash != currHash {
+			return true
+		}
+	}
+	return !strings.EqualFold(strings.TrimSpace(prevEmail), strings.TrimSpace(currEmail))
+}
+
+func antigravityDiagnosticAccountChanged(previous, next []RuntimeDiagnostic) bool {
+	prev := findRuntimeDiagnostic(previous, "antigravity")
+	curr := findRuntimeDiagnostic(next, "antigravity")
+	if prev == nil || curr == nil || prev.Status != "ready" || curr.Status != "ready" {
+		return false
+	}
+	return AntigravityAccountIdentityChanged(prev.AccountEmail, prev.AccountKeyHash, curr.AccountEmail, curr.AccountKeyHash)
+}
+
+func notifyAntigravityAccountSwitch(previous, next []RuntimeDiagnostic, alreadyNotified bool, onCredentialsChanged func(string)) {
+	if alreadyNotified || onCredentialsChanged == nil {
+		return
+	}
+	if antigravityDiagnosticAccountChanged(previous, next) {
+		onCredentialsChanged("antigravity")
+	}
 }
 
 func appendOperationIdentityLogAttrs(attrs []any, accountEmail, overridePath string) []any {
@@ -115,7 +322,7 @@ func cooldownRetryAfterSeconds(resetsAt, now time.Time) int64 {
 }
 
 func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey string, active QuotaCooldown) *Execution {
-	accountEmail, overridePath, overrideSource := resolveOperationFailureIdentity(spec, "", active.AccountEmail, spec.Environment)
+	accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveOperationFailureIdentity(spec, "", active.AccountEmail, active.AccountIdentityKnown, spec.Environment)
 	if blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey); shouldLog {
 		logger := e.Logger
 		if logger == nil {
@@ -133,10 +340,11 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 	execution.markReady()
 	resultCh <- Result{
 		Status: "failed", FailureCode: "rate_limited", Error: reason, PublicDetail: reason, CooldownBlocked: true,
-		AccountEmail: accountEmail, ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
+		AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
+		ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
 		QuotaLimit: &QuotaLimitEvent{
-			Runtime: spec.Provider, AccountEmail: accountEmail, ModelBucket: active.ModelBucket,
-			ResetsAt: active.ResetsAt, ParsedResetTime: active.ParsedResetTime,
+			Runtime: spec.Provider, AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
+			ModelBucket: active.ModelBucket, ResetsAt: active.ResetsAt, ParsedResetTime: active.ParsedResetTime,
 			RawMessage: reason, FallbackAvailable: false,
 		},
 	}

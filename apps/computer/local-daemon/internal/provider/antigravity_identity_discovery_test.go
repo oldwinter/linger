@@ -382,6 +382,16 @@ func TestDiscoverAntigravityDistinctWrapperWithoutEmailPreservesEmptyEmail(t *te
 	if result.Diagnostics[0].AccountEmail != "" {
 		t.Fatalf("distinct wrapper without email borrowed host email %q", result.Diagnostics[0].AccountEmail)
 	}
+	if !result.Diagnostics[0].AccountIdentityKnown || result.Diagnostics[0].AccountKeyHash == "" {
+		t.Fatalf("distinct wrapper without email did not preserve local identity metadata: known=%v hash=%q", result.Diagnostics[0].AccountIdentityKnown, result.Diagnostics[0].AccountKeyHash)
+	}
+	wireJSON, err := DiagnosticsJSON(result.Diagnostics)
+	if err != nil {
+		t.Fatalf("DiagnosticsJSON: %v", err)
+	}
+	if strings.Contains(string(wireJSON), result.Diagnostics[0].AccountKeyHash) || strings.Contains(string(wireJSON), "account_key_hash") || strings.Contains(string(wireJSON), "account_identity_known") {
+		t.Fatalf("DiagnosticsJSON leaked local identity metadata: %s", string(wireJSON))
+	}
 
 	// Verify resolveEffectiveOperationAccountEmail also preserves empty email for distinct wrapper runtimeHome.
 	runtimeHome := t.TempDir()

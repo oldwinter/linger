@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 
 	cfg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -38,4 +39,45 @@ func appendRuntimeIdentityLogAttrs(attributes []any, diagnostic provider.Runtime
 		}
 	}
 	return attributes
+}
+
+// antigravityExecutableTracker detects changes to Antigravity's discovered
+// executable path across refreshes so parked residents are invalidated even
+// when status and version stay identical.
+type antigravityExecutableTracker struct {
+	mu   sync.Mutex
+	path string
+}
+
+func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
+	nextPath := next.Installations["antigravity"].ExecutablePath
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.path == nextPath {
+		return false
+	}
+	t.path = nextPath
+	return true
+}
+
+func antigravityAccountKeyHashFromDiagnostics(diagnostics []provider.RuntimeDiagnostic) string {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == "antigravity" {
+			if diagnostic.Status != "ready" {
+				return ""
+			}
+			return strings.TrimSpace(diagnostic.AccountKeyHash)
+		}
+	}
+	return ""
+}
+
+func (i *runtimeInventory) syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes []string, clonedDiagnostics []provider.RuntimeDiagnostic) {
+	nextKeyHash := antigravityAccountKeyHashFromDiagnostics(clonedDiagnostics)
+	changed := i.publishedAntigravityKeyHash != nextKeyHash
+	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+	i.publishedAntigravityKeyHash = nextKeyHash
+	if changed && i.daemon != nil {
+		i.daemon.SyncAntigravityAccountKeyHash(nextKeyHash)
+	}
 }

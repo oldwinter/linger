@@ -1,0 +1,646 @@
+package provider
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+)
+
+func testAntigravityEmailLessOAuthPayload(t *testing.T, subject, accessToken, refreshToken string) string {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claims, err := json.Marshal(map[string]string{
+		"sub": subject,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idToken := header + "." + base64.RawURLEncoding.EncodeToString(claims) + ".raw-id-token-sig-secret"
+	raw, err := json.Marshal(map[string]string{
+		"access_token":  accessToken,
+		"refresh_token": refreshToken,
+		"id_token":      idToken,
+		"token_type":    "Bearer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestMonitorRuntimeDiagnosticsDetectsWrapperSwitchToEmailLessAccountWithUnchangedHost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	makeResult := func(email, keyHash string) DiscoveryResult {
+		diag := RuntimeDiagnostic{
+			Type:                     "antigravity",
+			Status:                   "ready",
+			Protocol:                 "acp",
+			Version:                  "1.5.26",
+			ExecutablePath:           "/usr/bin/agy-locked",
+			AccountEmail:             email,
+			AccountKeyHash:           keyHash,
+			AccountIdentityKnown:     true,
+			ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+			ExecutableOverrideSource: "env",
+			Models:                   []RuntimeModel{{ID: "gemini-4-neon", Label: "Gemini 4 Neon"}},
+		}
+		return DiscoveryResult{
+			Diagnostics:   []RuntimeDiagnostic{diag},
+			Installations: map[string]RuntimeDiagnostic{"antigravity": diag},
+		}
+	}
+
+	initial := makeResult("account-a@example.com", "hash-wrapper-account-a")
+	var phase atomic.Int32
+	credChangedCh := make(chan string, 8)
+	publishedCh := make(chan RuntimeDiagnostic, 8)
+	done := make(chan error, 1)
+
+	go func() {
+		done <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+			RefreshInterval:       15 * time.Millisecond,
+			FullRefreshEveryTicks: 1,
+			// Host ~/.gemini stays completely unchanged across all wrapper switches.
+			AntigravityCredentialFingerprint: func(map[string]string) string {
+				return "unchanged-host-fingerprint"
+			},
+			OnCredentialsChanged: func(rt string) {
+				select {
+				case credChangedCh <- rt:
+				default:
+				}
+			},
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				switch phase.Load() {
+				case 1:
+					return makeResult("", "hash-wrapper-account-b"), nil
+				case 2:
+					return makeResult("", "hash-wrapper-account-c"), nil
+				default:
+					return initial, nil
+				}
+			},
+			OnChanged: func(result DiscoveryResult) error {
+				if len(result.Diagnostics) > 0 {
+					publishedCh <- result.Diagnostics[0]
+				}
+				return nil
+			},
+		})
+	}()
+
+	// 1. Switch A (email) -> B (email-less) with unchanged host, CLI version, and status=ready.
+	phase.Store(1)
+	select {
+	case rt := <-credChangedCh:
+		if rt != "antigravity" {
+			t.Fatalf("OnCredentialsChanged = %q, want antigravity", rt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnCredentialsChanged on wrapper switch A -> email-less B")
+	}
+	select {
+	case diag := <-publishedCh:
+		if diag.AccountEmail != "" || !diag.AccountIdentityKnown || diag.AccountKeyHash != "hash-wrapper-account-b" {
+			t.Fatalf("published B diag = %+v, want empty email + known + hash-wrapper-account-b", diag)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnChanged on wrapper switch A -> email-less B")
+	}
+
+	// 2. Switch email-less B -> email-less C with unchanged host, CLI version, and status=ready.
+	phase.Store(2)
+	select {
+	case rt := <-credChangedCh:
+		if rt != "antigravity" {
+			t.Fatalf("OnCredentialsChanged = %q, want antigravity", rt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnCredentialsChanged on wrapper switch email-less B -> email-less C")
+	}
+	select {
+	case diag := <-publishedCh:
+		if diag.AccountEmail != "" || !diag.AccountIdentityKnown || diag.AccountKeyHash != "hash-wrapper-account-c" {
+			t.Fatalf("published C diag = %+v, want empty email + known + hash-wrapper-account-c", diag)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnChanged on wrapper switch email-less B -> email-less C")
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics returned %v, want nil or context.Canceled", err)
+	}
+}
+
+func TestExecutorWrapperSwitchToEmailLessAccountIsolatesCooldownsAndPreservesEmptyEmail(t *testing.T) {
+	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	setupHostEnv := func(t *testing.T, root string) map[string]string {
+		t.Helper()
+		home := filepath.Join(root, "home")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+		}
+		hostDir := ws.AntigravityUserAppDataDir(env)
+		if err := os.MkdirAll(hostDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hostPayload := testAntigravityOAuthPayload(t, "host-a@example.com", "ya29.host-a", "1//host-a")
+		if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(hostPayload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+
+	t.Run("account A active cooldown and late 429 do not block email-less B or leak A email", func(t *testing.T) {
+		root := t.TempDir()
+		env := setupHostEnv(t, root)
+		tracker := NewQuotaCooldownTracker(clock)
+
+		startedA := make(chan struct{})
+		releaseA := make(chan struct{})
+		var calls atomic.Int32
+
+		executor := Executor{
+			QuotaCooldown: tracker,
+			Now:           clock,
+			// Host ~/.gemini fingerprint stays constant across wrapper A and email-less B.
+			AntigravityCredentialFingerprint: func(map[string]string) string {
+				return "unchanged-host-fp"
+			},
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, prompt string, _ native.RunSpec) (*native.Run, error) {
+						calls.Add(1)
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						switch prompt {
+						case "op-a-late-429":
+							go func() {
+								close(startedA)
+								<-releaseA
+								outcome <- native.Outcome{
+									Status: "failed",
+									Error:  "Individual quota reached. Resets in 2h.",
+								}
+								close(outcome)
+							}()
+						case "op-b-ok":
+							outcome <- native.Outcome{Status: "completed", Output: "ok-b"}
+							close(outcome)
+						case "op-b-fail":
+							outcome <- native.Outcome{
+								Status: "failed",
+								Error:  "Individual quota reached. Resets in 1h.",
+							}
+							close(outcome)
+						default:
+							outcome <- native.Outcome{Status: "completed", Output: "unexpected"}
+							close(outcome)
+						}
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+
+		specA := OperationSpec{
+			OperationKind:            "run.start",
+			Provider:                 "antigravity",
+			ExecutablePath:           "/usr/bin/agy-locked",
+			ExecutableOverride:       filepath.Join(env["HOME"], ".lingerx", "tools", "agy-locked"),
+			ExecutableOverrideSource: "env",
+			WorkingDirectory:         root,
+			Environment:              env,
+			AccountEmail:             "account-a@example.com",
+			AccountKeyHash:           "hash-wrapper-a",
+			AccountIdentityKnown:     true,
+			Model:                    "claude-opus-4-6",
+			Prompt:                   "op-a-late-429",
+			TaskID:                   "op_a_late_429",
+		}
+		specB := OperationSpec{
+			OperationKind:            "run.start",
+			Provider:                 "antigravity",
+			ExecutablePath:           "/usr/bin/agy-locked",
+			ExecutableOverride:       filepath.Join(env["HOME"], ".lingerx", "tools", "agy-locked"),
+			ExecutableOverrideSource: "env",
+			WorkingDirectory:         root,
+			Environment:              env,
+			AccountEmail:             "",
+			AccountKeyHash:           "hash-wrapper-b",
+			AccountIdentityKnown:     true,
+			Model:                    "claude-opus-4-6",
+			Prompt:                   "op-b-ok",
+			TaskID:                   "op_b_ok",
+		}
+
+		// Pre-seed an active account-wide (all bucket) cooldown for wrapper account A.
+		tracker.Record(quotaCooldownScopeKeyWithIdentity(specA, "unchanged-host-fp", "hash-wrapper-a", AntigravityQuotaBucketAll), QuotaLimitEvent{
+			Runtime:              "antigravity",
+			ModelBucket:          AntigravityQuotaBucketAll,
+			AccountEmail:         "account-a@example.com",
+			AccountIdentityKnown: true,
+			ResetsAt:             now.Add(2 * time.Hour),
+			ParsedResetTime:      true,
+		})
+
+		// Start an in-flight A op on gemini bucket that will finish late with 429.
+		specAGemini := specA
+		specAGemini.Model = "gemini-4-neon"
+		execA, err := executor.Start(context.Background(), specAGemini, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specA): %v", err)
+		}
+		// Note: execA is blocked by A's own all-bucket cooldown; clear A's all-bucket
+		// only to let an in-flight A run begin, then re-seed A's all-bucket cooldown.
+		<-execA.Result
+		tracker.Clear(quotaCooldownScopeKeyWithIdentity(specA, "unchanged-host-fp", "hash-wrapper-a", AntigravityQuotaBucketAll))
+
+		execA, err = executor.Start(context.Background(), specA, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specA in-flight): %v", err)
+		}
+		<-startedA
+
+		tracker.Record(quotaCooldownScopeKeyWithIdentity(specA, "unchanged-host-fp", "hash-wrapper-a", AntigravityQuotaBucketAll), QuotaLimitEvent{
+			Runtime:              "antigravity",
+			ModelBucket:          AntigravityQuotaBucketAll,
+			AccountEmail:         "account-a@example.com",
+			AccountIdentityKnown: true,
+			ResetsAt:             now.Add(2 * time.Hour),
+			ParsedResetTime:      true,
+		})
+
+		// Release A's late 429 (records 3p cooldown for hash-wrapper-a without any generation bump).
+		close(releaseA)
+		resA := <-execA.Result
+		if resA.Status != "failed" || resA.FailureCode != "rate_limited" || resA.AccountEmail != "account-a@example.com" {
+			t.Fatalf("resA = %+v, want rate_limited with account-a@example.com", resA)
+		}
+
+		// Email-less B must NOT be blocked by A's active 3p or all-bucket cooldowns.
+		execB, err := executor.Start(context.Background(), specB, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specB): %v", err)
+		}
+		resB := <-execB.Result
+		if resB.Status != "completed" || resB.Output != "ok-b" || resB.CooldownBlocked {
+			t.Fatalf("resB = %+v, want completed without cooldown block", resB)
+		}
+
+		// When email-less B itself fails with 429, neither A's email nor host email may leak.
+		specBFail := specB
+		specBFail.Prompt = "op-b-fail"
+		specBFail.TaskID = "op_b_fail"
+		execBFail, err := executor.Start(context.Background(), specBFail, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specBFail): %v", err)
+		}
+		resBFail := <-execBFail.Result
+		if resBFail.Status != "failed" || resBFail.FailureCode != "rate_limited" || resBFail.CooldownBlocked {
+			t.Fatalf("resBFail = %+v, want initial 429 failure", resBFail)
+		}
+		if resBFail.AccountEmail != "" || !resBFail.AccountIdentityKnown {
+			t.Fatalf("resBFail identity = (%q, known=%v), want empty authoritative email", resBFail.AccountEmail, resBFail.AccountIdentityKnown)
+		}
+		if resBFail.QuotaLimit == nil || resBFail.QuotaLimit.AccountEmail != "" || !resBFail.QuotaLimit.AccountIdentityKnown {
+			t.Fatalf("resBFail.QuotaLimit = %+v, want empty authoritative email", resBFail.QuotaLimit)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("backend calls = %d, want 3", calls.Load())
+		}
+	})
+
+	t.Run("account A late success does not clear email-less B cooldown in either bucket", func(t *testing.T) {
+		root := t.TempDir()
+		env := setupHostEnv(t, root)
+		tracker := NewQuotaCooldownTracker(clock)
+
+		startedA := make(chan struct{})
+		releaseA := make(chan struct{})
+		var calls atomic.Int32
+
+		executor := Executor{
+			QuotaCooldown: tracker,
+			Now:           clock,
+			AntigravityCredentialFingerprint: func(map[string]string) string {
+				return "unchanged-host-fp"
+			},
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, prompt string, _ native.RunSpec) (*native.Run, error) {
+						calls.Add(1)
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						switch prompt {
+						case "op-a-late-success":
+							go func() {
+								close(startedA)
+								<-releaseA
+								outcome <- native.Outcome{Status: "completed", Output: "ok-a"}
+								close(outcome)
+							}()
+						case "op-b-3p-429", "op-b-all-429":
+							outcome <- native.Outcome{
+								Status: "failed",
+								Error:  "Individual quota reached. Resets in 2h.",
+							}
+							close(outcome)
+						default:
+							outcome <- native.Outcome{Status: "completed", Output: "unexpected"}
+							close(outcome)
+						}
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+
+		specA := OperationSpec{
+			OperationKind:        "run.start",
+			Provider:             "antigravity",
+			ExecutablePath:       "/usr/bin/agy-locked",
+			WorkingDirectory:     root,
+			Environment:          env,
+			AccountEmail:         "account-a@example.com",
+			AccountKeyHash:       "hash-wrapper-a",
+			AccountIdentityKnown: true,
+			Model:                "claude-opus-4-6",
+			Prompt:               "op-a-late-success",
+			TaskID:               "op_a_late_success",
+		}
+		execA, err := executor.Start(context.Background(), specA, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specA): %v", err)
+		}
+		<-startedA
+
+		// Email-less B hits 429 on primary 3p bucket AND catch-all bucket.
+		specB3P := OperationSpec{
+			OperationKind:        "run.start",
+			Provider:             "antigravity",
+			ExecutablePath:       "/usr/bin/agy-locked",
+			WorkingDirectory:     root,
+			Environment:          env,
+			AccountEmail:         "",
+			AccountKeyHash:       "hash-wrapper-b",
+			AccountIdentityKnown: true,
+			Model:                "claude-opus-4-6",
+			Prompt:               "op-b-3p-429",
+			TaskID:               "op_b_3p_429",
+		}
+		execB3P, err := executor.Start(context.Background(), specB3P, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specB3P): %v", err)
+		}
+		resB3P := <-execB3P.Result
+		if resB3P.FailureCode != "rate_limited" || resB3P.CooldownBlocked || resB3P.AccountEmail != "" || !resB3P.AccountIdentityKnown {
+			t.Fatalf("resB3P = %+v, want initial 429 with authoritative empty email", resB3P)
+		}
+
+		specBAll := specB3P
+		specBAll.Model = ""
+		specBAll.DefaultModel = ""
+		specBAll.Prompt = "op-b-all-429"
+		specBAll.TaskID = "op_b_all_429"
+		execBAll, err := executor.Start(context.Background(), specBAll, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specBAll): %v", err)
+		}
+		resBAll := <-execBAll.Result
+		if resBAll.FailureCode != "rate_limited" || resBAll.CooldownBlocked || resBAll.QuotaLimit == nil || resBAll.QuotaLimit.ModelBucket != AntigravityQuotaBucketAll {
+			t.Fatalf("resBAll = %+v, want initial all-bucket 429", resBAll)
+		}
+
+		// Account A now completes successfully -> must NOT clear either of B's buckets!
+		close(releaseA)
+		resA := <-execA.Result
+		if resA.Status != "completed" {
+			t.Fatalf("resA = %+v, want completed", resA)
+		}
+
+		// Verify both B's 3p bucket and all bucket remain active and fast-fail with empty email.
+		keyB3P := quotaCooldownScopeKeyWithIdentity(specB3P, "unchanged-host-fp", "hash-wrapper-b", AntigravityQuotaBucket3P)
+		if cd, active := tracker.Active(keyB3P); !active || cd.AccountEmail != "" || !cd.AccountIdentityKnown {
+			t.Fatalf("B 3p cooldown after A late success = (%+v, active=%v), want active with empty known identity", cd, active)
+		}
+		keyBAll := quotaCooldownScopeKeyWithIdentity(specB3P, "unchanged-host-fp", "hash-wrapper-b", AntigravityQuotaBucketAll)
+		if cd, active := tracker.Active(keyBAll); !active || cd.AccountEmail != "" || !cd.AccountIdentityKnown {
+			t.Fatalf("B all cooldown after A late success = (%+v, active=%v), want active with empty known identity", cd, active)
+		}
+
+		// Second blocked retry on 3p bucket (even with stale spec email!) must fast-fail with empty email.
+		specBRetry3P := specB3P
+		specBRetry3P.Model = "gpt-5.4"
+		specBRetry3P.AccountEmail = "host-a@example.com"
+		specBRetry3P.TaskID = "op_b_retry_3p"
+		execBRetry3P, err := executor.Start(context.Background(), specBRetry3P, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specBRetry3P): %v", err)
+		}
+		resBRetry3P := <-execBRetry3P.Result
+		if !resBRetry3P.CooldownBlocked || resBRetry3P.AccountEmail != "" || !resBRetry3P.AccountIdentityKnown {
+			t.Fatalf("resBRetry3P = %+v, want CooldownBlocked with authoritative empty email", resBRetry3P)
+		}
+		if resBRetry3P.QuotaLimit == nil || resBRetry3P.QuotaLimit.AccountEmail != "" || !resBRetry3P.QuotaLimit.AccountIdentityKnown {
+			t.Fatalf("resBRetry3P.QuotaLimit = %+v, want authoritative empty email", resBRetry3P.QuotaLimit)
+		}
+
+		// Second blocked retry on gemini bucket (blocked via B's all bucket!) must fast-fail with empty email.
+		specBRetryGemini := specB3P
+		specBRetryGemini.Model = "gemini-4-neon"
+		specBRetryGemini.AccountEmail = "account-a@example.com"
+		specBRetryGemini.TaskID = "op_b_retry_gemini"
+		execBRetryGemini, err := executor.Start(context.Background(), specBRetryGemini, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(specBRetryGemini): %v", err)
+		}
+		resBRetryGemini := <-execBRetryGemini.Result
+		if !resBRetryGemini.CooldownBlocked || resBRetryGemini.AccountEmail != "" || !resBRetryGemini.AccountIdentityKnown {
+			t.Fatalf("resBRetryGemini = %+v, want CooldownBlocked via all-bucket with authoritative empty email", resBRetryGemini)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("backend calls = %d, want 3 (both retries must fast-fail)", calls.Load())
+		}
+	})
+
+	t.Run("runtimeHome wrapper email-less B 429 and second blocked retry never refill host A or stale spec email", func(t *testing.T) {
+		root := t.TempDir()
+		runtimeHomeRoot := filepath.Join(root, "runtime-homes")
+		env := setupHostEnv(t, root)
+		wrapperBPayload := testAntigravityEmailLessOAuthPayload(t, "sub-wrapper-b-no-email", "ya29.wrapper-b", "1//wrapper-b")
+		tracker := NewQuotaCooldownTracker(clock)
+		var calls atomic.Int32
+
+		executor := Executor{
+			RuntimeHomeRoot: runtimeHomeRoot,
+			QuotaCooldown:   tracker,
+			Now:             clock,
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, runSpec native.RunSpec) (*native.Run, error) {
+						calls.Add(1)
+						appDataDir := ws.AntigravityAppDataDir(runSpec.RuntimeHome)
+						if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+							return nil, err
+						}
+						if err := os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(wrapperBPayload), 0o600); err != nil {
+							return nil, err
+						}
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						outcome <- native.Outcome{
+							Status: "failed",
+							Error:  "Individual quota reached. Resets in 2h.",
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+
+		// Simulate stale discovery carrying host A's email while wrapper actually runs email-less B.
+		spec := OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "antigravity",
+			ExecutablePath:   "/usr/bin/agy-locked",
+			WorkingDirectory: root,
+			Environment:      env,
+			AccountEmail:     "host-a@example.com",
+			Model:            "claude-opus-4-6",
+			Prompt:           "run-1",
+			TaskID:           "op_b_runtime_home_1",
+			TenantID:         "ten-1",
+			OwnerActorID:     "act-1",
+			AgentID:          "agt-1",
+			ScopeID:          "scope-1",
+		}
+
+		exec1, err := executor.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(run-1): %v", err)
+		}
+		res1 := <-exec1.Result
+		if res1.Status != "failed" || res1.FailureCode != "rate_limited" || res1.CooldownBlocked {
+			t.Fatalf("res1 = %+v, want initial 429 failure", res1)
+		}
+		if res1.AccountEmail != "" || !res1.AccountIdentityKnown {
+			t.Fatalf("res1 identity = (%q, known=%v), want empty authoritative email", res1.AccountEmail, res1.AccountIdentityKnown)
+		}
+		if res1.QuotaLimit == nil || res1.QuotaLimit.AccountEmail != "" || !res1.QuotaLimit.AccountIdentityKnown {
+			t.Fatalf("res1.QuotaLimit = %+v, want empty authoritative email", res1.QuotaLimit)
+		}
+
+		// Second retry hits cooldown fast-fail and must still preserve empty email despite host A and stale spec email.
+		spec.Prompt = "run-2"
+		spec.TaskID = "op_b_runtime_home_2"
+		exec2, err := executor.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(run-2): %v", err)
+		}
+		res2 := <-exec2.Result
+		if !res2.CooldownBlocked || res2.FailureCode != "rate_limited" {
+			t.Fatalf("res2 = %+v, want cooldown fast-fail", res2)
+		}
+		if res2.AccountEmail != "" || !res2.AccountIdentityKnown {
+			t.Fatalf("res2 identity = (%q, known=%v), want empty authoritative email on fast-fail", res2.AccountEmail, res2.AccountIdentityKnown)
+		}
+		if res2.QuotaLimit == nil || res2.QuotaLimit.AccountEmail != "" || !res2.QuotaLimit.AccountIdentityKnown {
+			t.Fatalf("res2.QuotaLimit = %+v, want empty authoritative email on fast-fail", res2.QuotaLimit)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("backend calls = %d, want 1", calls.Load())
+		}
+	})
+}
+
+func TestAntigravityInternalIdentityFieldsNeverSerializeToWireJSON(t *testing.T) {
+	const localHash = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+	diag := RuntimeDiagnostic{
+		Type:                     "antigravity",
+		Status:                   "ready",
+		Protocol:                 "acp",
+		Version:                  "1.5.26",
+		CheckedAt:                time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC),
+		AccountEmail:             "",
+		AccountKeyHash:           localHash,
+		AccountIdentityKnown:     true,
+		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+		ExecutableOverrideSource: "env",
+		Models:                   []RuntimeModel{{ID: "gemini-4-neon", Label: "Gemini 4 Neon"}},
+	}
+
+	rawDiagList, err := DiagnosticsJSON([]RuntimeDiagnostic{diag})
+	if err != nil {
+		t.Fatalf("DiagnosticsJSON: %v", err)
+	}
+	rawDiagSingle, err := json.Marshal(diag)
+	if err != nil {
+		t.Fatalf("json.Marshal(diag): %v", err)
+	}
+	quotaEvent := QuotaLimitEvent{
+		Runtime:              "antigravity",
+		AccountEmail:         "",
+		AccountIdentityKnown: true,
+		ModelBucket:          AntigravityQuotaBucket3P,
+		ResetsAt:             time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC),
+		ParsedResetTime:      true,
+		RawMessage:           "Antigravity subscription quota resets at 2026-12-16T04:00:00Z",
+	}
+	rawQuotaEvent, err := json.Marshal(quotaEvent)
+	if err != nil {
+		t.Fatalf("json.Marshal(quotaEvent): %v", err)
+	}
+	probe := native.AntigravityProbe{
+		AccountEmail:         "",
+		AccountIdentityKnown: true,
+		AccountKeyHash:       localHash,
+	}
+	rawProbe, err := json.Marshal(probe)
+	if err != nil {
+		t.Fatalf("json.Marshal(probe): %v", err)
+	}
+
+	for label, payload := range map[string]string{
+		"DiagnosticsJSON": string(rawDiagList),
+		"RuntimeDiag":     string(rawDiagSingle),
+		"QuotaLimitEvent": string(rawQuotaEvent),
+		"Probe":           string(rawProbe),
+	} {
+		for _, forbidden := range []string{
+			localHash,
+			"AccountKeyHash",
+			"account_key_hash",
+			"AccountIdentityKnown",
+			"account_identity_known",
+		} {
+			if strings.Contains(payload, forbidden) {
+				t.Fatalf("%s leaked internal field %q: %s", label, forbidden, payload)
+			}
+		}
+	}
+}

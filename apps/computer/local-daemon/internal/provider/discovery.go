@@ -38,6 +38,10 @@ type RuntimeDiagnostic struct {
 	ExecutablePath string           `json:"-"`
 	EntryPath      string           `json:"-"`
 	ExecutionPath  string           `json:"-"`
+	// Local-only effective account identity metadata for cooldown scoping and
+	// wrapper switch detection; never serialized on the wire or logged.
+	AccountKeyHash       string `json:"-"`
+	AccountIdentityKnown bool   `json:"-"`
 	// Internal provenance: only an authentication probe failure may be
 	// retried without rerunning version and protocol discovery.
 	authProbeFailed bool
@@ -634,8 +638,15 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status == "ready" {
-		observation.AccountEmail = resolveRuntimeAccountEmail(kind, outcome.accountEmail, outcome.accountIdentityKnown, environment)
+		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = resolveRuntimeAccountIdentity(
+			kind,
+			outcome.accountEmail,
+			outcome.accountKeyHash,
+			outcome.accountIdentityKnown,
+			environment,
+		)
 	} else {
+		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth

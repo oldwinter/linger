@@ -669,11 +669,68 @@ func (d *Daemon) Reconciled() bool {
 }
 
 func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, diagnostics json.RawMessage, observations []transport.RegistrationObservation) error {
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false)
+}
+
+// UpdateRuntimeInventoryWithAntigravityIdentity updates the Daemon's runtime
+// inventory along with the strictly local-only effective Antigravity account
+// key hash (never serialized on the wire or logged) so ready-to-ready wrapper
+// account switches invalidate parked residents and quota cooldowns even when
+// the new account has no email claim and host credentials are unchanged.
+func (d *Daemon) UpdateRuntimeInventoryWithAntigravityIdentity(
+	ctx context.Context,
+	runtimes []string,
+	diagnostics json.RawMessage,
+	observations []transport.RegistrationObservation,
+	antigravityAccountKeyHash string,
+) error {
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true)
+}
+
+// SyncAntigravityAccountKeyHash records a local-only effective Antigravity
+// account key hash change when wire diagnostics stayed identical (for example
+// a wrapper switching between two email-less accounts) and invalidates parked
+// residents and quota cooldowns while Antigravity is ready.
+func (d *Daemon) SyncAntigravityAccountKeyHash(antigravityAccountKeyHash string) {
+	nextHash := strings.TrimSpace(antigravityAccountKeyHash)
+	d.inventoryMu.Lock()
+	prevHash := d.antigravityAccountKeyHash
+	currentDiag := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	d.antigravityAccountKeyHash = nextHash
+	d.inventoryMu.Unlock()
+
+	if prevHash == nextHash {
+		return
+	}
+	if curr, ok := runtimeDiagnosticFor(currentDiag, "antigravity"); ok && curr.Status == "ready" {
+		d.InvalidateAntigravityResidents("credentials_changed")
+	}
+}
+
+func (d *Daemon) updateRuntimeInventory(
+	ctx context.Context,
+	runtimes []string,
+	diagnostics json.RawMessage,
+	observations []transport.RegistrationObservation,
+	antigravityAccountKeyHash string,
+	hasAccountKeyHash bool,
+) error {
 	if err := validateRuntimeInventoryScope(d.enabledRuntimes, runtimes, diagnostics, observations); err != nil {
 		return err
 	}
 	d.inventoryMu.Lock()
 	previousDiagnostics := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	previousAccountKeyHash := d.antigravityAccountKeyHash
+	nextAccountKeyHash := previousAccountKeyHash
+	if hasAccountKeyHash {
+		nextAccountKeyHash = strings.TrimSpace(antigravityAccountKeyHash)
+		d.antigravityAccountKeyHash = nextAccountKeyHash
+	} else if curr, ok := runtimeDiagnosticFor(diagnostics, "antigravity"); !ok || curr.Status != "ready" {
+		nextAccountKeyHash = ""
+		d.antigravityAccountKeyHash = ""
+	} else if prev, prevOK := runtimeDiagnosticFor(previousDiagnostics, "antigravity"); prevOK && !strings.EqualFold(strings.TrimSpace(prev.AccountEmail), strings.TrimSpace(curr.AccountEmail)) {
+		d.antigravityAccountKeyHash = ""
+	}
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
 	if observations != nil {
@@ -684,7 +741,7 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	d.inventoryMu.Unlock()
 
-	if antigravityInventoryChanged(previousDiagnostics, diagnostics) {
+	if antigravityInventoryChangedWithAccountHash(previousDiagnostics, diagnostics, previousAccountKeyHash, nextAccountKeyHash) {
 		d.InvalidateAntigravityResidents("credentials_changed")
 	}
 
@@ -750,6 +807,10 @@ func runtimeDiagnosticFor(raw json.RawMessage, runtimeType string) (runtimeDiagn
 }
 
 func antigravityInventoryChanged(previous, next json.RawMessage) bool {
+	return antigravityInventoryChangedWithAccountHash(previous, next, "", "")
+}
+
+func antigravityInventoryChangedWithAccountHash(previous, next json.RawMessage, prevAccountKeyHash, nextAccountKeyHash string) bool {
 	prev, prevOK := runtimeDiagnosticFor(previous, "antigravity")
 	curr, currOK := runtimeDiagnosticFor(next, "antigravity")
 	if !prevOK && !currOK {
@@ -764,7 +825,7 @@ func antigravityInventoryChanged(previous, next json.RawMessage) bool {
 	if prev.Version != curr.Version {
 		return true
 	}
-	return prev.AccountEmail != "" && curr.AccountEmail != "" && !strings.EqualFold(prev.AccountEmail, curr.AccountEmail)
+	return provider.AntigravityAccountIdentityChanged(prev.AccountEmail, prevAccountKeyHash, curr.AccountEmail, nextAccountKeyHash)
 }
 
 func (d *Daemon) runtimeInventoryWithRevision() ([]string, json.RawMessage, []transport.RegistrationObservation, uint64) {

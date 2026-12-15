@@ -908,12 +908,13 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
-		WorkspaceGrantRoots: workspaceGrants,
-		StateDirectory:      computer.StateDirectory,
-		RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
-		AntigravityHome:     antigravityHome,
-		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
-		OnModelUnavailable:  inventory.reject,
+		WorkspaceGrantRoots:       workspaceGrants,
+		StateDirectory:            computer.StateDirectory,
+		RuntimeHomeRoot:           filepath.Join(computer.StateDirectory, "runtime-homes"),
+		AntigravityHome:           antigravityHome,
+		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
+		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
+		OnModelUnavailable:        inventory.reject,
 		OnRuntimeAuthFailure: func(runtimeType string) {
 			if runtimeType == "" {
 				return
@@ -1657,25 +1658,6 @@ func runtimeRefreshAllowed(gatewayState string) bool {
 	}
 }
 
-// antigravityExecutableTracker detects changes to Antigravity's discovered
-// executable path across refreshes so parked residents are invalidated even
-// when status and version stay identical.
-type antigravityExecutableTracker struct {
-	mu   sync.Mutex
-	path string
-}
-
-func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
-	nextPath := next.Installations["antigravity"].ExecutablePath
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.path == nextPath {
-		return false
-	}
-	t.path = nextPath
-	return true
-}
-
 func applyRuntimeDiscovery(
 	publishCtx context.Context,
 	next provider.DiscoveryResult,
@@ -1700,19 +1682,20 @@ func applyRuntimeDiscovery(
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
 // the models their current login refused.
 type runtimeInventory struct {
-	mu                   sync.Mutex
-	daemon               *daemon.Daemon
-	ctx                  context.Context
-	computer             computerconfig.Config
-	rejected             *provider.RejectedModels
-	onRejected           func(runtimeType string)
-	runtimes             []string
-	diagnostics          []provider.RuntimeDiagnostic
-	revision             uint64
-	hasPublished         bool
-	publishedRuntimes    []string
-	publishedGateway     []byte
-	publishedDiagnostics []provider.RuntimeDiagnostic
+	mu                          sync.Mutex
+	daemon                      *daemon.Daemon
+	ctx                         context.Context
+	computer                    computerconfig.Config
+	rejected                    *provider.RejectedModels
+	onRejected                  func(runtimeType string)
+	runtimes                    []string
+	diagnostics                 []provider.RuntimeDiagnostic
+	revision                    uint64
+	hasPublished                bool
+	publishedRuntimes           []string
+	publishedGateway            []byte
+	publishedDiagnostics        []provider.RuntimeDiagnostic
+	publishedAntigravityKeyHash string
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
@@ -1731,6 +1714,7 @@ func newRuntimeInventory(computer computerconfig.Config, rejected *provider.Reje
 	inventory.publishedRuntimes = slices.Clone(runtimes)
 	inventory.publishedGateway = payload
 	inventory.publishedDiagnostics = slices.Clone(diagnostics)
+	inventory.publishedAntigravityKeyHash = antigravityAccountKeyHashFromDiagnostics(diagnostics)
 	return inventory, nil
 }
 
@@ -1771,7 +1755,7 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
 	if i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
-		i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
 		return nil, false, nil
 	}
 	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
@@ -1809,13 +1793,14 @@ func (i *runtimeInventory) publishLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	nextAntigravityKeyHash := antigravityAccountKeyHashFromDiagnostics(i.diagnostics)
 	if i.daemon != nil {
 		encoded, err := provider.DiagnosticsJSON(visible)
 		if err != nil {
 			return err
 		}
 		i.revision++
-		if err := i.daemon.UpdateRuntimeInventory(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision)); err != nil {
+		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityIdentity(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash); err != nil {
 			return err
 		}
 	}
@@ -1823,6 +1808,7 @@ func (i *runtimeInventory) publishLocked(ctx context.Context) error {
 	i.publishedRuntimes = slices.Clone(i.runtimes)
 	i.publishedGateway = gatewayPayload
 	i.publishedDiagnostics = slices.Clone(i.diagnostics)
+	i.publishedAntigravityKeyHash = nextAntigravityKeyHash
 	return nil
 }
 
@@ -1897,7 +1883,8 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, runtimeType)
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
-			AccountEmail: diagnostic.AccountEmail, ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
+			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
+			ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),

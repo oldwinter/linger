@@ -17,22 +17,24 @@ const quotaCooldownLogThrottle = 1 * time.Minute
 // QuotaCooldown holds the active rate-limit / quota cooldown window for a
 // single-account subscription runtime scope (and model bucket for Antigravity).
 type QuotaCooldown struct {
-	Runtime         string
-	ModelBucket     string
-	AccountEmail    string
-	ResetsAt        time.Time
-	ParsedResetTime bool
-	BlockedCount    int
+	Runtime              string
+	ModelBucket          string
+	AccountEmail         string
+	AccountIdentityKnown bool
+	ResetsAt             time.Time
+	ParsedResetTime      bool
+	BlockedCount         int
 }
 
 type quotaCooldownEntry struct {
-	runtime         string
-	modelBucket     string
-	accountEmail    string
-	resetsAt        time.Time
-	parsedResetTime bool
-	blockedCount    int
-	lastBlockedLog  time.Time
+	runtime              string
+	modelBucket          string
+	accountEmail         string
+	accountIdentityKnown bool
+	resetsAt             time.Time
+	parsedResetTime      bool
+	blockedCount         int
+	lastBlockedLog       time.Time
 }
 
 // QuotaCooldownTracker tracks in-memory account-level quota cooldowns for
@@ -100,12 +102,13 @@ func (t *QuotaCooldownTracker) Active(scopeKey string) (QuotaCooldown, bool) {
 		return QuotaCooldown{}, false
 	}
 	return QuotaCooldown{
-		Runtime:         entry.runtime,
-		ModelBucket:     entry.modelBucket,
-		AccountEmail:    entry.accountEmail,
-		ResetsAt:        entry.resetsAt,
-		ParsedResetTime: entry.parsedResetTime,
-		BlockedCount:    entry.blockedCount,
+		Runtime:              entry.runtime,
+		ModelBucket:          entry.modelBucket,
+		AccountEmail:         entry.accountEmail,
+		AccountIdentityKnown: entry.accountIdentityKnown,
+		ResetsAt:             entry.resetsAt,
+		ParsedResetTime:      entry.parsedResetTime,
+		BlockedCount:         entry.blockedCount,
 	}, true
 }
 
@@ -135,6 +138,7 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	runtime := strings.ToLower(strings.TrimSpace(event.Runtime))
 	modelBucket := strings.ToLower(strings.TrimSpace(event.ModelBucket))
 	accountEmail := SanitizePublicAccountEmail(event.AccountEmail)
+	accountIdentityKnown := event.AccountIdentityKnown || accountEmail != ""
 	expectedTarget := strings.ToLower(strings.TrimSpace(expectedRuntime))
 
 	t.mu.Lock()
@@ -145,19 +149,21 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	existing, exists := t.entries[key]
 	if !exists || !existing.resetsAt.After(now) {
 		entry := &quotaCooldownEntry{
-			runtime:         runtime,
-			modelBucket:     modelBucket,
-			accountEmail:    accountEmail,
-			resetsAt:        resetsAt,
-			parsedResetTime: event.ParsedResetTime,
+			runtime:              runtime,
+			modelBucket:          modelBucket,
+			accountEmail:         accountEmail,
+			accountIdentityKnown: accountIdentityKnown,
+			resetsAt:             resetsAt,
+			parsedResetTime:      event.ParsedResetTime,
 		}
 		t.entries[key] = entry
 		return true, QuotaCooldown{
-			Runtime:         entry.runtime,
-			ModelBucket:     entry.modelBucket,
-			AccountEmail:    entry.accountEmail,
-			ResetsAt:        entry.resetsAt,
-			ParsedResetTime: entry.parsedResetTime,
+			Runtime:              entry.runtime,
+			ModelBucket:          entry.modelBucket,
+			AccountEmail:         entry.accountEmail,
+			AccountIdentityKnown: entry.accountIdentityKnown,
+			ResetsAt:             entry.resetsAt,
+			ParsedResetTime:      entry.parsedResetTime,
 		}, true
 	}
 	if resetsAt.After(existing.resetsAt) {
@@ -170,14 +176,19 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	}
 	if accountEmail != "" {
 		existing.accountEmail = accountEmail
+		existing.accountIdentityKnown = true
+	} else if event.AccountIdentityKnown {
+		existing.accountEmail = ""
+		existing.accountIdentityKnown = true
 	}
 	return entered, QuotaCooldown{
-		Runtime:         existing.runtime,
-		ModelBucket:     existing.modelBucket,
-		AccountEmail:    existing.accountEmail,
-		ResetsAt:        existing.resetsAt,
-		ParsedResetTime: existing.parsedResetTime,
-		BlockedCount:    existing.blockedCount,
+		Runtime:              existing.runtime,
+		ModelBucket:          existing.modelBucket,
+		AccountEmail:         existing.accountEmail,
+		AccountIdentityKnown: existing.accountIdentityKnown,
+		ResetsAt:             existing.resetsAt,
+		ParsedResetTime:      existing.parsedResetTime,
+		BlockedCount:         existing.blockedCount,
 	}, true
 }
 
@@ -338,6 +349,15 @@ func quotaCooldownScopeKeyWithFingerprint(
 	credFingerprint string,
 	bucket string,
 ) string {
+	return quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, spec.AccountKeyHash, bucket)
+}
+
+func quotaCooldownScopeKeyWithIdentity(
+	spec OperationSpec,
+	credFingerprint string,
+	accountKeyHash string,
+	bucket string,
+) string {
 	runtime := strings.ToLower(strings.TrimSpace(spec.Provider))
 	if runtime == "" {
 		return ""
@@ -375,25 +395,30 @@ func quotaCooldownScopeKeyWithFingerprint(
 		sum := sha256.Sum256([]byte(credRev))
 		base += ":auth:" + hex.EncodeToString(sum[:6])
 	}
+	if acctHash := strings.TrimSpace(accountKeyHash); acctHash != "" {
+		sum := sha256.Sum256([]byte(acctHash))
+		base += ":acct:" + hex.EncodeToString(sum[:6])
+	}
 	normBucket := normalizeQuotaBucket(runtime, bucket)
 	return base + ":bucket:" + normBucket
 }
 
-func activeQuotaCooldownForSpecWithFingerprint(
+func activeQuotaCooldownForSpecWithIdentity(
 	tracker *QuotaCooldownTracker,
 	spec OperationSpec,
 	credFingerprint string,
+	accountKeyHash string,
 ) (scopeKey string, active QuotaCooldown, cooling bool) {
 	if tracker == nil {
 		return "", QuotaCooldown{}, false
 	}
 	bucket := quotaCooldownBucketForSpec(spec)
-	primaryKey := quotaCooldownScopeKeyWithFingerprint(spec, credFingerprint, bucket)
+	primaryKey := quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, accountKeyHash, bucket)
 	if cd, ok := tracker.Active(primaryKey); ok {
 		return primaryKey, cd, true
 	}
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && bucket != AntigravityQuotaBucketAll {
-		allKey := quotaCooldownScopeKeyWithFingerprint(spec, credFingerprint, AntigravityQuotaBucketAll)
+		allKey := quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, accountKeyHash, AntigravityQuotaBucketAll)
 		if cd, ok := tracker.Active(allKey); ok {
 			return allKey, cd, true
 		}

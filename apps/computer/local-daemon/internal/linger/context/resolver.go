@@ -27,6 +27,8 @@ type ProviderInstallation struct {
 	ExecutablePath           string
 	EntryPath                string
 	AccountEmail             string
+	AccountKeyHash           string
+	AccountIdentityKnown     bool
 	ExecutableOverride       string
 	ExecutableOverrideSource string
 	Environment              map[string]string
@@ -390,6 +392,8 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		OperationKind: request.Kind, Provider: command.RuntimeType,
 		ExecutablePath:           installation.ExecutablePath,
 		AccountEmail:             installation.AccountEmail,
+		AccountKeyHash:           installation.AccountKeyHash,
+		AccountIdentityKnown:     installation.AccountIdentityKnown,
 		ExecutableOverride:       installation.ExecutableOverride,
 		ExecutableOverrideSource: installation.ExecutableOverrideSource,
 		WorkingDirectory:         workingDirectory,
