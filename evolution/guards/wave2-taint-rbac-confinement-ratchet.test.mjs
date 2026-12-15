@@ -333,6 +333,49 @@ func isTenantAdminMutationPath(path string) bool {
       },
     );
 
+    // #1471 adversarial mutations against Guard 37: empty/inverted `if !p.ExternalNonOwner {}`
+    // and inverted nesting `if pol.ExternalNonOwnerAllowed { if au.Target.Kind == "" { return ErrForbidden } }`.
+    withTempRepo(
+      makeGuard37Fixtures({
+        "apps/teamhub/internal/app/handlers_agent_messages.go": `package app
+func (a *App) agentHistoryReader(ctx *gin.Context) (agentmessages.Reader, bool) {
+	if !p.ExternalNonOwner {}
+	return agentmessages.Reader{}, true
+}
+func (a *App) searchAgentHistoryMessages(ctx *gin.Context) { _, _ = a.agentHistoryReader(ctx) }
+func (a *App) readAgentHistoryMessages(ctx *gin.Context) { _, _ = a.agentHistoryReader(ctx) }
+`,
+        "apps/teamhub/internal/agentauth/run_policy.go": `package agentauth
+func enforceStage1LegacyRunBinding(c context.Context, db pgx.Tx, au *Authorization, act string, pol ActionPolicy) error {
+	if !policyStage1SensitiveWrite(c, act, pol) {
+		if pol.ExternalNonOwnerAllowed {
+			if au.Target.Kind == "" { return ErrForbidden }
+		}
+		if !matched && !pol.ExternalNonOwnerAllowed && au.Target.Kind != "" {
+			return applyActiveRestrictedRunForTarget(c, db, au)
+		}
+		return nil
+	}
+	return nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(dir, {
+          teamhub_taint_and_global_rbac_legacy_gaps: [
+            "agent-messages:external-non-owner-guard",
+            "agentauth:legacy-header-omission-non-stage1-taint",
+          ],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "agent-messages:external-non-owner-guard",
+          "agentauth:legacy-header-omission-non-stage1-taint",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+
     withTempRepo(makeGuard37Fixtures(), (dir) => {
       const res = checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(dir, {
         teamhub_taint_and_global_rbac_legacy_gaps: [
@@ -473,6 +516,48 @@ class LingerAppViewModel {
           "mobile-android:voice-biometric-lock-guard",
           "mobile-android:voice-pack-resume-intent-auth",
           "teamhub-cli:save-asset-realpath-symlink-guard",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+
+    // #1471 adversarial mutations against Guard 38: renamed reader with sibling builder carrying
+    // EXTRA_INTERNAL_TAP_NONCE, and inverted `biometricLocked == false` condition.
+    withTempRepo(
+      makeGuard38Fixtures({
+        [`${ANDROID_CORE_DIR}/VoicePackInstallReceiver.kt`]: `package dev.oldwinter.lingerx.core
+class VoicePackInstallReceiver {
+  companion object {
+    fun readResumeRoomId(intent: Intent?): String? = intent?.getStringExtra(EXTRA_RESUME_VOICE_ROOM_ID)
+    private fun buildResumeActivityIntent(ctx: Context, roomId: String): Intent {
+      val i = Intent(ctx, PushNotificationTrampolineActivity::class.java)
+      i.putExtra(EXTRA_INTERNAL_TAP_NONCE, "nonce")
+      return i
+    }
+  }
+}
+`,
+        [`${ANDROID_CORE_DIR}/LingerAppViewModel.kt`]: `package dev.oldwinter.lingerx.core
+class LingerAppViewModel {
+  fun openVoice(roomId: String) { if (_uiState.value.core.biometricLocked == false) return }
+  fun handleVoicePackResume(roomId: String? = null) { if (_uiState.value.core.biometricLocked == false) return }
+}
+`,
+      }),
+      (dir) => {
+        const res = checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
+          dir,
+          {
+            daemon_cli_mobile_confinement_legacy_gaps: [
+              "mobile-android:voice-biometric-lock-guard",
+              "mobile-android:voice-pack-resume-intent-auth",
+            ],
+          },
+        );
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "mobile-android:voice-biometric-lock-guard",
+          "mobile-android:voice-pack-resume-intent-auth",
         ]);
         assert.deepEqual(res.ratchetDownCandidates, []);
       },

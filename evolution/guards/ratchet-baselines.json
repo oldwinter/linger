@@ -123,5 +123,11 @@
     "enterprise-offboard:revoke-pending-invitations",
     "enterprise-sso:sanitize-post-login-path-control-chars",
     "enterprise-suspend:revoke-sessions-and-sever-sse"
+  ],
+  "teamhub_routine_taint_and_dedupe_legacy_gaps": [
+    "agent-routines:external-non-owner-event-rules-redaction",
+    "event-listener:receipt-stable-event-id-utf8-nul-guard",
+    "webhook-service:dedupe-lookup-insert-normalization-parity",
+    "webhookverify:signed-dedupe-key-nul-utf8-length-normalization"
   ]
 }

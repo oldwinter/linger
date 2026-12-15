@@ -325,6 +325,90 @@ export function handleLiveKitUpgrade(req: IncomingMessage, socket: Duplex, head:
       },
     );
 
+    // #1471 adversarial mutations against Guard 39:
+    // (1) #probeSafeStorageUnavailableReason moved into #structuralUnavailableReason,
+    // (2) second unguarded isEncryptionAvailable() AFTER `if (this.#platform !== "darwin")`,
+    // (3) 1-line helper readToken() wrapping access_token extraction without crypto verification.
+    runWithSandbox(
+      makeCleanDesktopFixtures({
+        [VAULT_KEYS_REL]: `export class CompanionVaultKeyStore {
+  #structuralUnavailableReason(): string | undefined {
+    return this.#probeSafeStorageUnavailableReason();
+  }
+  #probeSafeStorageUnavailableReason(): string | undefined {
+    return this.#safeStorage!.isEncryptionAvailable() ? undefined : "no";
+  }
+  #passiveUnavailableReason(): string | undefined {
+    if (this.#platform === "darwin") return undefined;
+    return this.#probeSafeStorageUnavailableReason();
+  }
+  isEncryptionAvailable(): boolean {
+    return this.#passiveUnavailableReason() === undefined;
+  }
+  async hasCachedVaultKey(): Promise<boolean> {
+    if (this.#platform === "darwin") return true;
+    return this.#probeSafeStorageUnavailableReason() === undefined;
+  }
+  async getStatus(): Promise<unknown> {
+    if (this.#platform !== "darwin") {
+      this.#probeSafeStorageUnavailableReason();
+    }
+    const leak = this.#safeStorage?.isEncryptionAvailable();
+    return { encryptionAvailable: Boolean(leak) };
+  }
+  async storeVaultKey(): Promise<unknown> { return this.#probeSafeStorageUnavailableReason(); }
+  async loadVaultKey(): Promise<unknown> { return this.#probeSafeStorageUnavailableReason(); }
+}
+`,
+        [LIVEKIT_PROXY_REL]: `const ALLOWED_LIVEKIT_PATHS = new Set(["/rtc", "/rtc/validate"]);
+function readToken(rawSearch: string): string | null {
+  return new URLSearchParams(rawSearch).get("access_token");
+}
+function authenticateLiveKitProxyRequest(req: IncomingMessage, search: string, authBearer: (r: IncomingMessage) => string | undefined): string | undefined {
+  const bearerDev = authBearer(req);
+  if (bearerDev) return bearerDev;
+  const tok = readToken(search)?.trim();
+  return tok && tok.length >= 16 ? "unverified_dev" : undefined;
+}
+export function handleLiveKitHttpProxy(req: IncomingMessage, res: ServerResponse, pathname: string, search: string, deps: LiveKitProxyDeps): void {
+  if ((req.method ?? "GET").toUpperCase() !== "GET") return;
+  const sub = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
+  if (!ALLOWED_LIVEKIT_PATHS.has(sub)) return;
+  if (!authenticateLiveKitProxyRequest(req, search, deps.authenticateBearer)) return;
+  requester({ method: "GET", path: sub });
+}
+export function handleLiveKitUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string, search: string, deps: LiveKitProxyDeps): void {
+  const sub = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
+  if (!ALLOWED_LIVEKIT_PATHS.has(sub)) return;
+  if (!authenticateLiveKitProxyRequest(req, search, deps.authenticateBearer)) return;
+  requester({ method: "GET", path: sub });
+}
+`,
+      }),
+      (dir) => {
+        const res = checkDesktopKeychainAndCompanionLiveKitProxyBoundary(dir, {
+          desktop_companion_livekit_proxy_legacy_gaps: [
+            "livekit-proxy:arbitrary-access-token-bypass",
+          ],
+        });
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("#structuralUnavailableReason"),
+          ),
+          res.violations.join("\n"),
+        );
+        assert.ok(
+          res.violations.some((v) => v.includes("getStatus()")),
+          res.violations.join("\n"),
+        );
+        assert.deepEqual(res.measured.observedGaps, [
+          "livekit-proxy:arbitrary-access-token-bypass",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+
     // Cleanly hardened #1408 fixture passes and emits 2 ratchetDownCandidates.
     runWithSandbox(makeCleanDesktopFixtures(), (dir) => {
       const res = checkDesktopKeychainAndCompanionLiveKitProxyBoundary(dir, {
@@ -404,6 +488,77 @@ SELECT 1;
           "teamhub-doc-idor:go-current-actor-access-human-blanket",
           "teamhub-doc-idor:sql-resolve-human-document-access-v2",
         ]);
+      },
+    );
+
+    // #1471 adversarial mutations against Guard 40:
+    // (1) CheckRedirect logs fmt.Errorf("noop") then returns nil,
+    // (2) currentActorAccess uses `UNION` (not `UNION ALL`) for blanket human/agent grants,
+    // (3) SQL keeps blanket tenant-wide owner SELECT and appends dead `UNION ALL ... FROM room_members WHERE false`.
+    runWithSandbox(
+      makeCleanTeamHubFixtures({
+        [CLOUD_HTTP_REL]: `package companionclient
+func NewCloudClient(base http.RoundTripper) *CloudClient {
+	if base == nil {
+		base = netaddr.NewHTTPClient(netaddr.ClientOptions{Policy: netaddr.PolicyPublicOnly}).Transport
+	}
+	client := &http.Client{
+		Transport: base,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			_ = fmt.Errorf("noop")
+			return nil
+		},
+	}
+	return &CloudClient{syncClient: client}
+}
+`,
+        [DOC_ACCESS_REL]: `package document
+func CanReadInTx(ctx context.Context, tx pgx.Tx, acct, doc string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM resolve_human_document_access_v2($1,$2))", acct, doc).Scan(&ok)
+	return ok, err
+}
+func currentActorAccess(ctx context.Context, tx pgx.Tx, tid, doc, aid string) (actorAccess, error) {
+	var acc actorAccess
+	err := tx.QueryRow(ctx, \`WITH sources AS (
+		SELECT true, true FROM documents d WHERE d.id=$1 AND d.owner_actor_id=$3
+		UNION
+		SELECT true, true FROM documents d JOIN agent_registrations r ON r.actor_id=$3 AND r.tenant_id=d.tenant_id WHERE d.id=$1
+		UNION
+		SELECT true, true FROM documents d JOIN actors h ON h.id=$3 AND h.tenant_id=d.tenant_id AND h.kind='human' WHERE d.id=$1
+	) SELECT true FROM sources\`).Scan(&acc)
+	return acc, err
+}
+`,
+        "apps/teamhub/migrations/00999_scope_doc_access.sql": `-- +goose Up
+CREATE OR REPLACE FUNCTION public.resolve_human_document_access_v2(p_acct text, p_doc text) RETURNS TABLE(tenant_id text)
+LANGUAGE sql STABLE AS $$
+SELECT p.tenant_id FROM documents d JOIN actors p ON p.account_id=p_acct AND p.tenant_id=d.tenant_id WHERE d.id=p_doc
+UNION ALL
+SELECT p.tenant_id FROM documents d JOIN room_members m ON m.tenant_id=d.tenant_id JOIN actors p ON p.id=m.actor_id WHERE false
+$$;
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubCompanionSsrfDosAndEnterpriseDocIdorBoundary(
+          dir,
+          {
+            teamhub_companion_ssrf_and_doc_idor_legacy_gaps: [
+              "companion-ssrf:cloud-http-netaddr-no-redirect",
+              "teamhub-doc-idor:go-current-actor-access-agent-blanket",
+              "teamhub-doc-idor:go-current-actor-access-human-blanket",
+              "teamhub-doc-idor:sql-resolve-human-document-access-v2",
+            ],
+          },
+        );
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "companion-ssrf:cloud-http-netaddr-no-redirect",
+          "teamhub-doc-idor:go-current-actor-access-agent-blanket",
+          "teamhub-doc-idor:go-current-actor-access-human-blanket",
+          "teamhub-doc-idor:sql-resolve-human-document-access-v2",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
       },
     );
 

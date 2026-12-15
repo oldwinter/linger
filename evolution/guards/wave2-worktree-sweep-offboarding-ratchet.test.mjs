@@ -342,4 +342,143 @@ func RevalidateInTx(ctx context.Context, tx rowQuerier, p Principal) error { ret
       assert.equal(res.ratchetDownCandidates.length, 6);
     });
   });
+
+  test("Guard 41 (#1471) catches swapped precheck gate order and blanked json.Unmarshal error", () => {
+    runInTempDir(
+      makeCleanDaemonFixtures({
+        [PRECHECK_VAL_REL]: `package precheck
+func validatePrecheckGit(cmd gitInv, rootDir string) error {
+	for _, arg := range cmd.Args {
+		if strings.HasPrefix(arg, "-") { continue }
+		if looksLikeExternalPath(arg) || afterDoubleDash {
+			if _, err := ConfinePath(rootDir, arg); err != nil { return err }
+		}
+		_ = confineGitColonPaths(arg, rootDir)
+	}
+	return nil
+}
+`,
+        [SWEEP_REL]: `package permission
+func checkReadOnlySweepProtectedPaths(tName, bodyStr, workDir string) string {
+	var parsed map[string]any
+	_ = json.Unmarshal([]byte(bodyStr), &parsed)
+	if err != nil { return "unrelated error" }
+	resolved, err := filepath.EvalSymlinks(workDir)
+	if err != nil || !isPathWithinWorkspace(resolved, workDir) { return "outside" }
+	return ""
+}
+`,
+      }),
+      (dir) => {
+        const res = checkDaemonWorktreePrecheckAndSweepConfinementBoundary(
+          dir,
+          { daemon_worktree_precheck_sweep_legacy_gaps: [] },
+        );
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "precheck-git:positional-arg-confine-path",
+          "read-only-sweep:malformed-json-fail-closed",
+        ]);
+      },
+    );
+  });
+
+  test("Guard 42 (#1471) catches suspended-only AcceptInvitationTx, uncoupled UpdateMember, and len(trimmed) < 32", () => {
+    runInTempDir(
+      makeCleanEnterpriseFixtures({
+        [ENT_REPO_REL]: `package service
+func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, req OffboardParams) (OffboardResult, error) {
+	_, _ = tx.Exec(ctx, "UPDATE agent_access_credentials SET expires_at = now() WHERE tenant_id = $1", req.TenantID)
+	_, _ = tx.Exec(ctx, "UPDATE agent_registrations SET status = 'inactive' WHERE tenant_id = $1", req.TenantID)
+	_, _ = tx.Exec(ctx, "UPDATE enterprise_member_invitations SET revoked_at = now() WHERE org_id = $1", req.OrgID)
+	return OffboardResult{}, nil
+}
+func (r *PostgresRepository) AcceptInvitationTx(ctx context.Context, req AcceptParams) (AcceptResult, error) {
+	if existing.Status == MemberStatusSuspended {
+		return AcceptResult{}, ErrMemberSuspended
+	}
+	_, _ = upsertAndLoadMemberTx(ctx, q, req)
+	return AcceptResult{}, nil
+}
+func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, req UpdateParams) (Member, error) {
+	if req.Status == MemberStatusSuspended { _ = 1 }
+	_ = "auth_sessions"
+	return Member{}, nil
+}
+`,
+        [ENT_MEMBERS_REL]: `package service
+func (s *Service) UpdateMember(ctx context.Context, orgTid, memberKey string, upd UpdateMemberInput, by AuditActor) (Member, error) {
+	m, err := s.repo.UpdateMembershipTx(ctx, params)
+	if err == nil && nextStatus == MemberStatusActive && s.sessionRevoker != nil {
+		s.sessionRevoker.NotifyAccountSessionsRevoked(ctx, m.AccountID, nil)
+	}
+	return m, err
+}
+`,
+        [ENT_SSO_REL]: `package service
+func sanitizePostLoginPath(input string) string {
+	trimmed := strings.TrimSpace(input)
+	if len(trimmed) < 32 || len(trimmed) == 127 { return "/" }
+	return trimmed
+}
+`,
+      }),
+      (dir) => {
+        const res =
+          checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary(
+            dir,
+            { teamhub_enterprise_offboarding_sso_legacy_gaps: [] },
+          );
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "enterprise-offboard:accept-invitation-block-offboarded-overwrite",
+          "enterprise-sso:sanitize-post-login-path-control-chars",
+          "enterprise-suspend:revoke-sessions-and-sever-sse",
+        ]);
+      },
+    );
+
+    // Also verify quoted "suspended" string literal works when properly branch-coupled (#1471).
+    runInTempDir(
+      makeCleanEnterpriseFixtures({
+        [ENT_REPO_REL]: `package service
+func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, req OffboardParams) (OffboardResult, error) {
+	_, _ = tx.Exec(ctx, "UPDATE agent_access_credentials SET expires_at = now() WHERE tenant_id = $1", req.TenantID)
+	_, _ = tx.Exec(ctx, "UPDATE agent_registrations SET status = 'inactive' WHERE tenant_id = $1", req.TenantID)
+	_, _ = tx.Exec(ctx, "UPDATE enterprise_member_invitations SET revoked_at = now() WHERE org_id = $1", req.OrgID)
+	return OffboardResult{}, nil
+}
+func (r *PostgresRepository) AcceptInvitationTx(ctx context.Context, req AcceptParams) (AcceptResult, error) {
+	if existing.Status == "offboarded" { return AcceptResult{}, ErrMemberOffboarded }
+	_, _ = upsertAndLoadMemberTx(ctx, q, req)
+	return AcceptResult{}, nil
+}
+func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, req UpdateParams) (Member, error) {
+	if req.Status == "suspended" {
+		_, _ = tx.Exec(ctx, "UPDATE auth_sessions SET revoked_at = now() WHERE account_id = $1", acctID)
+	}
+	return Member{}, nil
+}
+`,
+        [ENT_MEMBERS_REL]: `package service
+func (s *Service) UpdateMember(ctx context.Context, orgTid, memberKey string, upd UpdateMemberInput, by AuditActor) (Member, error) {
+	m, err := s.repo.UpdateMembershipTx(ctx, params)
+	if err == nil && nextStatus == "suspended" && s.revoker != nil {
+		s.revoker.NotifyAccountSessionsRevoked(m.AccountID)
+	}
+	return m, err
+}
+`,
+      }),
+      (dir) => {
+        const res =
+          checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary(
+            dir,
+            { teamhub_enterprise_offboarding_sso_legacy_gaps: [] },
+          );
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, []);
+      },
+    );
+  });
 });

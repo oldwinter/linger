@@ -385,6 +385,50 @@ func (c *Client) resolveRequestURL(p string) (string, error) { return p, nil }
       },
     );
 
+    // #1471 adversarial proofs: inverted `biometricLocked == false` (zero-debt fail) and
+    // single-field `p.RoutineID` / `p.RoomID` omitting sibling `p.RunID` / `p.ActorID` / `p.ShareID`.
+    withTempRepo(
+      makePushAndPathFixtures({
+        "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/LingerAppViewModel.kt": `package dev.oldwinter.lingerx.core
+class LingerAppViewModel {
+  fun notifyPushOpened(raw: String) {
+    if (_uiState.value.core.biometricLocked == false) return
+  }
+}
+`,
+        "mobile/corebridge/work_routine_actions.go": `package corebridge
+func (r *Runtime) handleWorkRoutineCreate() { _ = deeplink.IsValidID(p.RoomID) }
+func (r *Runtime) handleWorkRoutineUpdate() { _ = deeplink.IsValidID(p.RoutineID) }
+func (r *Runtime) handleWorkRoutineRunNow() { _ = deeplink.IsValidID(p.RoutineID) }
+func (r *Runtime) handleWorkRoutineDelete() { _ = deeplink.IsValidID(p.RoutineID) }
+func (r *Runtime) handleWorkRoutineRuns() { _ = deeplink.IsValidID(p.RoutineID) }
+func (r *Runtime) handleWorkRoutineRunCancel() { _ = deeplink.IsValidID(p.RoutineID) }
+`,
+        "mobile/corebridge/room_admin.go": `package corebridge
+func (r *Runtime) handleRoomsRemoveMember() { _ = deeplink.IsValidID(p.RoomID) }
+func (r *Runtime) handleRoomsRevokeShare() { _ = deeplink.IsValidID(p.RoomID) }
+`,
+      }),
+      (dir) => {
+        const res = checkMobilePushIntentAndCoreBridgePathBoundary(dir, {
+          mobile_corebridge_path_traversal_legacy_gaps: [
+            "corebridge:destructive-room-doc-id-validation",
+            "corebridge:work-routine-id-validation",
+          ],
+        });
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes("notifyPushOpened")),
+          res.violations.join("\n"),
+        );
+        assert.deepEqual(res.measured.observedGaps, [
+          "corebridge:destructive-room-doc-id-validation",
+          "corebridge:work-routine-id-validation",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+
     // #1360/#1410 fixed via deeplink.IsValidID + resolveRequestURL central dot/NUL guard emits 4 ratchetDownCandidates.
     withTempRepo(
       makePushAndPathFixtures({

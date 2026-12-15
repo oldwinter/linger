@@ -110,9 +110,7 @@ export function readBalancedBraces(src, openBraceIdx) {
   return null;
 }
 
-export function readKotlinFnBlocks(strippedKt, fnName) {
-  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`\\bfun\\s+${escaped}\\s*\\(`, "g");
+function extractKotlinFnBlocks(strippedKt, re) {
   const blocks = [];
   let m;
   while ((m = re.exec(strippedKt)) !== null) {
@@ -131,10 +129,13 @@ export function readKotlinFnBlocks(strippedKt, fnName) {
       (braceIdx < 0 || eqIdx < braceIdx) &&
       (nlIdx < 0 || eqIdx < nlIdx)
     ) {
-      const end = strippedKt.indexOf("\n\n", eqIdx);
-      blocks.push(
-        strippedKt.slice(m.index, end >= 0 ? end : strippedKt.length),
-      );
+      const tail = strippedKt.slice(eqIdx);
+      const nextFnRel =
+        /\n[ \t]*(?:(?:private|public|internal|protected|override)\s+)*fun\b|\n\s*\n|\n[ \t]*\}/.exec(
+          tail,
+        );
+      const end = nextFnRel ? eqIdx + nextFnRel.index : strippedKt.length;
+      blocks.push(strippedKt.slice(m.index, end));
       continue;
     }
     if (braceIdx >= 0) {
@@ -143,6 +144,18 @@ export function readKotlinFnBlocks(strippedKt, fnName) {
     }
   }
   return blocks;
+}
+
+export function readKotlinFnBlocks(strippedKt, fnName) {
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return extractKotlinFnBlocks(
+    strippedKt,
+    new RegExp(`\\bfun\\s+${escaped}\\s*\\(`, "g"),
+  );
+}
+
+export function readAllKotlinFnBlocks(strippedKt) {
+  return extractKotlinFnBlocks(strippedKt, /\bfun\s+[A-Za-z_]\w*\s*\(/g);
 }
 
 export function findTsBodyOpenBrace(src, afterParenIdx) {
@@ -185,9 +198,11 @@ export function kotlinBlockEnforcesBiometricLock(block) {
   if (!block) return false;
   const ifRe =
     /\bif\s*\(([^)\n]*\bbiometricLocked\b[^)\n]*)\)\s*(\{|return\b)/g;
+  const invertedBiometricRe =
+    /!\s*[A-Za-z0-9_.?()]*\bbiometricLocked\b|\bbiometricLocked\b\s*(?:===?\s*false|!==?\s*true)\b|\b(?:false\s*===?|true\s*!==?)\s*[A-Za-z0-9_.?()]*\bbiometricLocked\b/;
   let m;
   while ((m = ifRe.exec(block)) !== null) {
-    if (/!\s*[A-Za-z0-9_.?]*\bbiometricLocked\b/.test(m[1])) continue;
+    if (invertedBiometricRe.test(m[1])) continue;
     if (m[2] === "return") return true;
     const branch = readBalancedBraces(block, m.index + m[0].length - 1);
     if (branch && /\breturn\b/.test(branch)) return true;
@@ -287,8 +302,12 @@ function collectCallArgs(fnBody, validatorName) {
 function argsCoverRequiredIds(validatedArgs, requiredIds) {
   if (!requiredIds || requiredIds.length === 0) return validatedArgs.length > 0;
   if (validatedArgs.length === 0) return false;
+  // Accept passing the whole payload struct `p` / `&p`, never field accesses like `p.RoomID` (#1471).
+  const passesWholePayloadStruct = validatedArgs.some((argList) =>
+    argList.split(",").some((part) => /^\s*&?\s*p\s*$/.test(part)),
+  );
+  if (passesWholePayloadStruct) return true;
   const joinedArgs = validatedArgs.join(" ");
-  if (/\bp\b/.test(joinedArgs)) return true;
   return requiredIds.every((idName) =>
     new RegExp(`\\b(?:p\\.)?${idName}\\b`, "i").test(joinedArgs),
   );

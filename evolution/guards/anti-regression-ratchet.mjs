@@ -51,6 +51,7 @@ import {
   checkMobilePushIntentAndCoreBridgePathBoundary,
   checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
+import { checkTeamHubRoutineTaintWebhookDedupeAndBriefingIoBoundary } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
   checkChromeExtensionCdpTakeoverBoundary,
   checkDesktopWorkspacePathAndTunFakeIpBoundary,
@@ -991,6 +992,10 @@ export function runAllAntiRegressionRatchets(
     ),
     checkDaemonWorktreePrecheckAndSweepConfinementBoundary(repoRoot, baseline),
     checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary(
+      repoRoot,
+      baseline,
+    ),
+    checkTeamHubRoutineTaintWebhookDedupeAndBriefingIoBoundary(
       repoRoot,
       baseline,
     ),
