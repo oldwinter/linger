@@ -62,7 +62,7 @@ import {
   type AgentSidebarGroupId,
 } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import { createSourceJumpState } from "../source-jump";
-import { openPanelTab } from "../task-sidebar/panel-tab-store";
+import * as panelTabs from "../task-sidebar/panel-tab-store";
 import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
 import type {
   TenantFailedRoomRun,
@@ -557,7 +557,7 @@ export function LiveCenterPanel({
   const handleOpenRoomTerminals = useCallback(
     (roomId: string) => {
       if (!accountId) return;
-      openPanelTab(
+      panelTabs.openPanelTabAndReveal(
         { accountId, roomId, tenantId },
         {
           kind: "terminals",
@@ -572,6 +572,7 @@ export function LiveCenterPanel({
     (failedRun: TenantFailedRoomRun, targetHref?: string) => {
       if (accountId) {
         openFailedRunActivityTab({ accountId, failedRun, tenantId });
+        panelTabs.requestRoomPanelOpen(accountId, tenantId, failedRun.room_id);
       }
       handleExplicitJump();
       if (targetHref) {

@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -526,6 +526,58 @@ describe("GoogleDirectOAuthSection", () => {
 
     await waitFor(() => {
       expect(container).toBeEmptyDOMElement();
+    });
+  });
+
+  it("blocks same-tick double submits on Save Google Direct configuration (#1411)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveSave!: (value: unknown) => void;
+    const putSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/connectors/google-direct",
+      putSpy,
+    );
+
+    renderSection(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Configure Direct OAuth" }),
+    );
+    const clientIdInput = screen.getByLabelText("Google Cloud OAuth Client ID");
+    fireEvent.change(clientIdInput, {
+      target: { value: "123456.apps.googleusercontent.com" },
+    });
+
+    const saveBtn = screen.getByRole("button", { name: "Save credentials" });
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    resolveSave({
+      auth_mode: "direct_oauth",
+      available_scopes: [],
+      client_id: "123456.apps.googleusercontent.com",
+      client_secret_configured: false,
+      configured: true,
+      connected: false,
+      guardrails: {
+        always_allow_permitted: false,
+        calendar_mutation_tier: "confirm_strict",
+        draft_sha256_lock_required: true,
+        drive_share_tier: "confirm_strict",
+        send_email_tier: "confirm_strict",
+      },
+      loopback_redirect_pattern: "http://127.0.0.1:<port>/oauth2/callback",
+      scopes: ["gmail.readonly"],
+      services: [],
+      status: "configured",
+      storage_available: true,
+      tenant_id: runtime.seed.tenant.id,
+      token_healthy: false,
     });
   });
 });

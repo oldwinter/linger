@@ -22,6 +22,7 @@ export const channelsMessages = defineMessages("channels", {
   statusAuthExpired: "Sign-in expired",
   statusDisconnected: "Paused",
   statusError: "Error",
+  statusUnknown: "Unknown status",
   errorCooldown:
     "WeChat paused this session for one hour. It will resume automatically.",
   errorConflict:

@@ -75,4 +75,49 @@ describe("RoomCreateMembers", () => {
     fireEvent(search, normalEnter);
     expect(normalEnter.defaultPrevented).toBe(true);
   });
+
+  it("ignores Escape on the member picker dialog while an IME composition is active (#1444)", () => {
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomCreateMembers
+            disabled={false}
+            onChange={() => {}}
+            selected={[]}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.chooseExisting) }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: translate(m.chooseMembers),
+    });
+    const search = screen.getByLabelText(translate(m.searchMembers));
+
+    const composingEsc = createEvent.keyDown(search, {
+      isComposing: true,
+      key: "Escape",
+    });
+    fireEvent(search, composingEsc);
+    expect(composingEsc.defaultPrevented).toBe(false);
+    expect(dialog).toBeInTheDocument();
+
+    const keyCode229Esc = createEvent.keyDown(search, {
+      key: "Escape",
+      keyCode: 229,
+    });
+    fireEvent(search, keyCode229Esc);
+    expect(keyCode229Esc.defaultPrevented).toBe(false);
+    expect(dialog).toBeInTheDocument();
+
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: translate(m.chooseMembers) }),
+    ).toBeNull();
+  });
 });

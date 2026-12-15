@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import type {
   AirlockAuditEvent,
   PendingAirlockDecision,
@@ -343,5 +344,74 @@ describe("Airlock room feedback & receipts", () => {
     expect(screen.getByText(/Restored 1/i)).toBeInTheDocument();
     expect(screen.getByText(/Paused for confirmation/i)).toBeInTheDocument();
     expect(screen.getByText(/API Keys ×1/i)).toBeInTheDocument();
+  });
+
+  it("deduplicates same-tick double clicks and shows an error toast without unhandled rejection on 500 (#1455)", async () => {
+    clearToasts();
+    let resolveFirst!: () => void;
+    const submitDecision = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const onAutoResume = vi.fn().mockResolvedValue(undefined);
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn(),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision,
+      setReferenceModel: vi.fn(),
+    };
+    const decision: PendingAirlockDecision = {
+      decision_id: "dec_double_1",
+      session_id: "sess_1",
+      endpoint: "/v1/messages",
+      reason: "blocked_category:PRIVATE_KEY",
+      entity_counts: { PRIVATE_KEY: 1 },
+      choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+      in_flight: false,
+      created_at: "2026-12-09T12:01:00Z",
+    };
+
+    render(
+      wrap(
+        <RoomAirlockDecisionBanner
+          client={client}
+          computerId="comp_1"
+          decisions={[decision]}
+          onAutoResume={onAutoResume}
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    const approveBtn = screen.getByRole("button", {
+      name: /Mask & auto-resume/i,
+    });
+    fireEvent.click(approveBtn);
+    fireEvent.click(approveBtn);
+    await waitFor(() => expect(submitDecision).toHaveBeenCalledTimes(1));
+
+    resolveFirst();
+    await waitFor(() => expect(onAutoResume).toHaveBeenCalledTimes(1));
+
+    clearToasts();
+    submitDecision.mockRejectedValueOnce(
+      new Error("Local Airlock daemon unavailable"),
+    );
+    fireEvent.click(approveBtn);
+    await waitFor(() =>
+      expect(getToastsSnapshot()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            message: "Local Airlock daemon unavailable",
+            tone: "danger",
+          }),
+        ]),
+      ),
+    );
+    clearToasts();
   });
 });

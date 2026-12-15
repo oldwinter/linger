@@ -2306,7 +2306,8 @@
     "title": "渠道",
     "unavailable": "当前部署未启用服务端渠道。",
     "useWeChat": "使用微信",
-    "wechatName": "微信"
+    "wechatName": "微信",
+    "statusUnknown": "未知状态"
   },
   "chat": {
     "addDocumentAction": "添加文档",
@@ -3149,7 +3150,13 @@
     "syncVaultNotInitialized": "未初始化",
     "syncVaultStatusLabel": "端到端加密保险库",
     "syncVaultUnlocked": "已解锁",
-    "syncingAction": "正在同步…"
+    "syncingAction": "正在同步…",
+    "syncConflictStatusUnknown": "未知状态",
+    "syncSnapshotKindPreRollback": "回滚前快照",
+    "syncSnapshotKindRollback": "回滚快照",
+    "syncSnapshotKindManual": "手动快照",
+    "syncSnapshotKindSync": "同步检查点",
+    "syncSnapshotKindOther": "快照"
   },
   "composer": {
     "agent": "Agent",
@@ -8053,7 +8060,8 @@
     "verdictProviderCloud": "云端",
     "verdictProviderLocal": "本地",
     "verdictSplit": "分歧",
-    "verdictSupportLabel": "支持"
+    "verdictSupportLabel": "支持",
+    "shieldInlineDecisionSubmitFailed": "无法提交隐私决策，请重试。"
   },
   "localModelCheckup": {
     "applyButton": "一键应用所选方案（自动创建配置快照）",
@@ -11477,7 +11485,8 @@
     "maxRetriesLabel": "单任务最大自动重试次数",
     "retry": "重试",
     "saveFailed": "无法保存重启恢复设置，请重试。",
-    "sectionTitle": "重启恢复"
+    "sectionTitle": "重启恢复",
+    "adminManagedNotice": "由组织管理员统一管理。仅组织所有者、管理员或安全管理员可修改重启恢复设置。"
   },
   "restartResume": {
     "alreadyActive": "已在运行",
@@ -14613,7 +14622,11 @@
     "visibilityGroupsOption": "指定小组 / 部门",
     "visibilityLabel": "共享可见范围",
     "visibilityOrgBadge": "全组织可见",
-    "visibilityOrgOption": "全组织共享"
+    "visibilityOrgOption": "全组织共享",
+    "statusUnknown": "未知状态",
+    "leakAuditActionAllowed": "已放行",
+    "leakAuditActionBlocked": "已拦截",
+    "leakAuditActionRedacted": "已脱敏"
   },
   "teamHubClientErrors": {
     "directoryTooLong": "TeamHub 返回的目录数据超出了可加载的上限。",
@@ -14780,7 +14793,30 @@
     "taskStatusLabel": "状态",
     "taskTitleLabel": "事项标题",
     "taskTitlePlaceholder": "确认酒店预订",
-    "timezoneLabel": "时区"
+    "timezoneLabel": "时区",
+    "peerStatusUnknown": "未知状态",
+    "inviteStatusPending": "待接受",
+    "inviteStatusClaimed": "已领取",
+    "inviteStatusRevoked": "已撤销",
+    "inviteStatusExpired": "已过期",
+    "protocolScheduleShort": "日程空闲",
+    "protocolFileShort": "文件传输",
+    "protocolTaskShort": "任务同步",
+    "protocolUnknown": "未知协议",
+    "directionOutbound": "发出",
+    "directionInbound": "收到",
+    "exchangeStatusPendingApproval": "待你批准",
+    "exchangeStatusApprovedSent": "已批准并发送",
+    "exchangeStatusAccepted": "已接收",
+    "exchangeStatusRejected": "已拒绝",
+    "exchangeStatusExpired": "已过期",
+    "taskStatusTodo": "待办",
+    "taskStatusInProgress": "进行中",
+    "taskStatusWaiting": "等待中",
+    "taskStatusBlocked": "已阻塞",
+    "taskStatusDone": "已完成",
+    "taskStatusCancelled": "已取消",
+    "statusUnknown": "未知状态"
   },
   "uiExtras": {
     "notifications": "通知",

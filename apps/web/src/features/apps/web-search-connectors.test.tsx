@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -335,6 +341,91 @@ describe("Web search connectors", () => {
 
     const section = await screen.findByRole("region", { name: "Web search" });
     expect(within(section).queryAllByRole("article")).toHaveLength(0);
+  });
+
+  it("blocks same-tick double clicks on Save key, Remove key, and Default search toggle (#1411)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    setBackends(runtime, {
+      tavily: saved(),
+    });
+    runtime.seed.webSearch = {
+      ...runtime.seed.webSearch,
+      can_save_keys: true,
+      chosen_default_search: "tavily",
+      default_search: "tavily",
+    };
+
+    let resolvePutKey!: (value: unknown) => void;
+    const putKeySpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePutKey = resolve;
+        }),
+    );
+    let resolveDeleteKey!: (value: unknown) => void;
+    const deleteKeySpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDeleteKey = resolve;
+        }),
+    );
+    let resolveDeleteDefault!: (value: unknown) => void;
+    const deleteDefaultSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDeleteDefault = resolve;
+        }),
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/web-search/backends/{backend}/key",
+      putKeySpy,
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/web-search/backends/{backend}/key",
+      deleteKeySpy,
+    );
+    runtime.server.on("DELETE", "/v0/web-search/default", deleteDefaultSpy);
+
+    renderPage(runtime);
+    const section = await screen.findByRole("region", { name: "Web search" });
+    fireEvent.click(within(section).getByRole("button", { name: "Tavily" }));
+    const dialog = await screen.findByRole("dialog", { name: "Tavily" });
+
+    // 1. Save / Replace key same-tick double submit
+    const keyInput = within(dialog).getByLabelText(/Tavily API key/i);
+    fireEvent.change(keyInput, { target: { value: "tvly-secret-123" } });
+    const saveKeyBtn = within(dialog).getByRole("button", {
+      name: "Replace key",
+    });
+    fireEvent.click(saveKeyBtn);
+    fireEvent.click(saveKeyBtn);
+    await waitFor(() => expect(putKeySpy).toHaveBeenCalledTimes(1));
+    resolvePutKey(backend(runtime, "tavily"));
+
+    // 2. Clear default search same-tick double click
+    const clearDefaultBtn = within(dialog).getByRole("button", {
+      name: "Clear default",
+    });
+    fireEvent.click(clearDefaultBtn);
+    fireEvent.click(clearDefaultBtn);
+    await waitFor(() => expect(deleteDefaultSpy).toHaveBeenCalledTimes(1));
+    resolveDeleteDefault(runtime.seed.webSearch);
+
+    // 3. Remove key confirm same-tick double click
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove key" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Remove Tavily API key?",
+    });
+    const confirmRemoveBtn = within(confirmDialog).getByRole("button", {
+      name: "Remove key",
+    });
+    fireEvent.click(confirmRemoveBtn);
+    fireEvent.click(confirmRemoveBtn);
+    await waitFor(() => expect(deleteKeySpy).toHaveBeenCalledTimes(1));
+    resolveDeleteKey(new Response(null, { status: 204 }));
   });
 });
 

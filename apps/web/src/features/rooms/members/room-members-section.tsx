@@ -180,6 +180,8 @@ export function RoomMembersSection({
   ]);
   const refreshMembers = () =>
     queryClient.invalidateQueries({ queryKey: membersQuery.queryKey });
+  const putMemberInFlightRef = useRef<Set<string>>(new Set());
+  const removeMemberInFlightRef = useRef<Set<string>>(new Set());
   const putMember = useMutation({
     mutationFn: (actorId: string) =>
       teamHubData(
@@ -189,6 +191,9 @@ export function RoomMembersSection({
         }),
       ),
     onSuccess: refreshMembers,
+    onSettled: (_data, _error, actorId) => {
+      putMemberInFlightRef.current.delete(actorId);
+    },
   });
   const removeMember = useMutation({
     mutationFn: (actorId: string) =>
@@ -200,6 +205,9 @@ export function RoomMembersSection({
     onSuccess: async () => {
       await refreshMembers();
       setRemoveTarget(null);
+    },
+    onSettled: (_data, _error, actorId) => {
+      removeMemberInFlightRef.current.delete(actorId);
     },
   });
 
@@ -414,14 +422,16 @@ export function RoomMembersSection({
           error={putMember.error?.message}
           isPending={putMember.isPending}
           lastAddedName={lastAddedName}
-          onAdd={(actor) =>
+          onAdd={(actor) => {
+            if (putMemberInFlightRef.current.has(actor.id)) return;
+            putMemberInFlightRef.current.add(actor.id);
             putMember.mutate(actor.id, {
               onSuccess: () => {
                 setLastAddedName(actorDisplayName(actor, t));
                 setAddedCount((count) => count + 1);
               },
-            })
-          }
+            });
+          }}
           onClose={() => {
             putMember.reset();
             setAddedCount(0);
@@ -440,7 +450,11 @@ export function RoomMembersSection({
             removeMember.reset();
             setRemoveTarget(null);
           }}
-          onRemove={() => removeMember.mutate(removeTarget.id)}
+          onRemove={() => {
+            if (removeMemberInFlightRef.current.has(removeTarget.id)) return;
+            removeMemberInFlightRef.current.add(removeTarget.id);
+            removeMember.mutate(removeTarget.id);
+          }}
         />
       ) : null}
     </>

@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { enterpriseStatusQueryOptions } from "@/features/enterprise/enterprise-discovery";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -88,6 +89,20 @@ export function RestartRecoverySettings({
   const isExpert = Boolean(mode && !mode.simple && !mode.preview);
   const toggleId = useId();
   const [saveError, setSaveError] = useState(false);
+  const inFlightRef = useRef(false);
+
+  const enterpriseStatusQuery = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+  const enterpriseStatus = enterpriseStatusQuery.data;
+  const canEditRestartSettings = !(
+    Boolean(enterpriseStatus?.enterprise_mode) &&
+    enterpriseStatus?.caller_role !== "owner" &&
+    enterpriseStatus?.caller_role !== "admin" &&
+    enterpriseStatus?.caller_role !== "security_admin"
+  );
 
   const queryKey = restartResumeSettingsQueryKey(tenantId);
   const settingsQuery = useQuery({
@@ -142,13 +157,17 @@ export function RestartRecoverySettings({
     onSuccess: (updated) => {
       queryClient.setQueryData(queryKey, updated);
     },
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
 
   const settings = settingsQuery.data;
   const saving = updateMutation.isPending;
 
   const applyPatch = (patch: TeamHubRestartResumeSettingsUpdateRequest) => {
-    if (!settings) return;
+    if (!settings || !canEditRestartSettings || inFlightRef.current) return;
+    inFlightRef.current = true;
     updateMutation.mutate(patch);
   };
 
@@ -223,7 +242,7 @@ export function RestartRecoverySettings({
     MAX_CONCURRENT_OPTIONS,
     maxConcurrentResumes,
   );
-  const expertDisabled = saving || !enabled;
+  const expertDisabled = saving || !enabled || !canEditRestartSettings;
 
   return (
     <SettingsSection
@@ -235,7 +254,15 @@ export function RestartRecoverySettings({
         <SettingRow
           description={t(m.autoResumeCaption)}
           footer={
-            saveError ? (
+            !canEditRestartSettings ? (
+              <p
+                className="mt-2 text-xs text-muted-foreground"
+                data-testid="restart-recovery-admin-managed-notice"
+                role="note"
+              >
+                {t(m.adminManagedNotice)}
+              </p>
+            ) : saveError ? (
               <p
                 className="mt-2 text-xs text-(--app-status-danger-text)"
                 role="alert"
@@ -245,7 +272,12 @@ export function RestartRecoverySettings({
             ) : undefined
           }
           label={
-            <label className="cursor-pointer" htmlFor={toggleId}>
+            <label
+              className={
+                canEditRestartSettings ? "cursor-pointer" : "cursor-default"
+              }
+              htmlFor={toggleId}
+            >
               {t(m.autoResumeLabel)}
             </label>
           }
@@ -255,7 +287,7 @@ export function RestartRecoverySettings({
             checked={enabled}
             className="agent-connector-switch"
             data-testid="restart-recovery-enabled-switch"
-            disabled={saving}
+            disabled={saving || !canEditRestartSettings}
             id={toggleId}
             onChange={(event) => applyPatch({ enabled: event.target.checked })}
             role="switch"

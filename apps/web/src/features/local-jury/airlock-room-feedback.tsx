@@ -4,7 +4,7 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -391,6 +391,7 @@ export function RoomAirlockDecisionBanner({
 }) {
   const t = useT();
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const submittingIdsRef = useRef<Set<string>>(new Set());
 
   const client = useMemo(
     () =>
@@ -419,10 +420,13 @@ export function RoomAirlockDecisionBanner({
     decision: PendingAirlockDecision,
     choice: DecisionChoice,
   ) {
-    setSubmittingId(decision.decision_id);
+    const decisionId = decision.decision_id;
+    if (submittingIdsRef.current.has(decisionId)) return;
+    submittingIdsRef.current.add(decisionId);
+    setSubmittingId(decisionId);
     try {
       await submitDecision.mutateAsync({
-        decisionId: decision.decision_id,
+        decisionId,
         choice,
       });
       if (choice === "pseudonymize_and_send") {
@@ -449,8 +453,18 @@ export function RoomAirlockDecisionBanner({
           tone: "neutral",
         });
       }
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : t(m.shieldInlineDecisionSubmitFailed);
+      showToast({
+        message,
+        tone: "danger",
+      });
     } finally {
-      setSubmittingId(null);
+      submittingIdsRef.current.delete(decisionId);
+      setSubmittingId((current) => (current === decisionId ? null : current));
     }
   }
 

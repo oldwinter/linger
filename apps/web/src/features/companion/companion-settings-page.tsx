@@ -1,5 +1,6 @@
 import { AirplaneModeIcon, Shield01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -47,10 +48,14 @@ export function CompanionSettingsPage() {
     enabled: Boolean(tenantId),
   });
 
+  const airGapInFlightRef = useRef(false);
   const airGapMutation = useMutation({
     mutationFn: (nextAirGapped: boolean) =>
       updateCompanionConfig(client, tenantId, { air_gapped: nextAirGapped }),
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+    onSettled: () => {
+      airGapInFlightRef.current = false;
+    },
   });
 
   const status = statusQuery.data;
@@ -149,9 +154,11 @@ export function CompanionSettingsPage() {
                 checked={status.air_gapped}
                 className="agent-connector-switch"
                 disabled={status.air_gapped_by_env || airGapMutation.isPending}
-                onChange={(event) =>
-                  airGapMutation.mutate(event.target.checked)
-                }
+                onChange={(event) => {
+                  if (airGapInFlightRef.current) return;
+                  airGapInFlightRef.current = true;
+                  airGapMutation.mutate(event.target.checked);
+                }}
                 role="switch"
                 type="checkbox"
               />

@@ -287,3 +287,95 @@ export function movePanelTab(
   write(scope, state);
   return state;
 }
+
+export interface PendingExternalPanelOpen {
+  readonly nonce: number;
+  readonly state: PanelTabState;
+}
+
+type ExternalPanelOpenListener = (pending: PendingExternalPanelOpen) => void;
+
+let nextExternalPanelOpenNonce = 0;
+const pendingExternalPanelOpens = new Map<string, PendingExternalPanelOpen>();
+const externalPanelOpenListeners = new Map<
+  string,
+  Set<ExternalPanelOpenListener>
+>();
+
+/**
+ * Coordinates external panel-tab opens (such as Live Center "View logs" or
+ * terminal jumps) with the target Room's `useRoomPanelSidebar`, whether the
+ * target Room is already mounted or mounts after navigation.
+ */
+export function requestExternalPanelOpen(
+  scope: Pick<PanelTabScope, "accountId" | "roomId" | "tenantId">,
+  state: PanelTabState = readPanelTabState(scope),
+): number {
+  const scopeKey = key(scope);
+  nextExternalPanelOpenNonce += 1;
+  const pending: PendingExternalPanelOpen = {
+    nonce: nextExternalPanelOpenNonce,
+    state: structuredClone(state),
+  };
+  pendingExternalPanelOpens.set(scopeKey, pending);
+  const listeners = externalPanelOpenListeners.get(scopeKey);
+  if (listeners && listeners.size > 0) {
+    for (const listener of listeners) {
+      listener(pending);
+    }
+  }
+  return pending.nonce;
+}
+
+export function openPanelTabAndReveal(
+  scope: PanelTabScope,
+  input: Parameters<typeof openPanelTab>[1],
+) {
+  const state = openPanelTab(scope, input);
+  requestExternalPanelOpen(scope, state);
+  return state;
+}
+
+export function requestRoomPanelOpen(
+  accountId: string,
+  tenantId: string,
+  roomId: string,
+): number {
+  return requestExternalPanelOpen({ accountId, roomId, tenantId });
+}
+
+export function peekPendingExternalPanelOpen(
+  scope: Pick<PanelTabScope, "accountId" | "roomId" | "tenantId">,
+): PendingExternalPanelOpen | undefined {
+  return pendingExternalPanelOpens.get(key(scope));
+}
+
+export function consumePendingExternalPanelOpen(
+  scope: Pick<PanelTabScope, "accountId" | "roomId" | "tenantId">,
+  nonce?: number,
+): void {
+  const scopeKey = key(scope);
+  const current = pendingExternalPanelOpens.get(scopeKey);
+  if (!current) return;
+  if (nonce !== undefined && current.nonce !== nonce) return;
+  pendingExternalPanelOpens.delete(scopeKey);
+}
+
+export function subscribeExternalPanelOpen(
+  scope: Pick<PanelTabScope, "accountId" | "roomId" | "tenantId">,
+  listener: ExternalPanelOpenListener,
+): () => void {
+  const scopeKey = key(scope);
+  let listeners = externalPanelOpenListeners.get(scopeKey);
+  if (!listeners) {
+    listeners = new Set();
+    externalPanelOpenListeners.set(scopeKey, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = externalPanelOpenListeners.get(scopeKey);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) externalPanelOpenListeners.delete(scopeKey);
+  };
+}

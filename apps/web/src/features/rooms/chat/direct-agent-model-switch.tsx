@@ -1,6 +1,6 @@
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -102,6 +102,7 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
     }
   }
 
+  const updateInFlightRef = useRef(false);
   const update = useMutation({
     mutationFn: (input: AgentRuntimeUpdateInput) =>
       teamHubData(
@@ -144,6 +145,9 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
         }),
       ]);
       setOpen(false);
+    },
+    onSettled: () => {
+      updateInFlightRef.current = false;
     },
   });
 
@@ -205,7 +209,11 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
             onClose={() => {
               if (!update.isPending) setOpen(false);
             }}
-            onSave={(input) => update.mutate(input)}
+            onSave={(input) => {
+              if (updateInFlightRef.current) return;
+              updateInFlightRef.current = true;
+              update.mutate(input);
+            }}
           />
         </Suspense>
       ) : null}

@@ -14,6 +14,7 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { TeamBotsSettingsPage } from "./team-bots-page";
 import type {
@@ -339,5 +340,64 @@ describe("TeamBotsSettingsPage", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Anti-Leak Guard" }));
     expect(await screen.findByText(/room_all_hands/)).toBeVisible();
+  });
+
+  it("locks same-tick memory/contribution writes, surfaces 500 errors, and localizes audit action badges (#1493)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedTeamBotsEndpoints(runtime);
+    let resolveSave!: (val: unknown) => void;
+    const saveMemorySpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const deleteMemorySpy = vi.fn(() =>
+      teamHubErrorResponse(500, "INTERNAL", "delete memory boom"),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/team-bots/{botId}/private/memories",
+      saveMemorySpy,
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/team-bots/{botId}/private/memories/{memoryId}",
+      deleteMemorySpy,
+    );
+
+    renderTeamBotsPage(runtime);
+    await screen.findByText("summary_style");
+
+    fireEvent.change(screen.getByPlaceholderText("response_style"), {
+      target: { value: "tone" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        "Prefer concise bullet summaries before 09:00",
+      ),
+      { target: { value: "terse" } },
+    );
+    const saveBtn = screen.getByRole("button", { name: "Save private memory" });
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(saveMemorySpy).toHaveBeenCalledTimes(1));
+    resolveSave({
+      id: "mem_2",
+      team_bot_id: "tbot_legal",
+      memory_key: "tone",
+      content: "terse",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+
+    const removeButtons = screen.getAllByRole("button", { name: "Remove" });
+    fireEvent.click(removeButtons[0]!);
+    fireEvent.click(removeButtons[0]!);
+    await waitFor(() => expect(deleteMemorySpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/delete memory boom/i)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Anti-Leak Guard" }));
+    expect(await screen.findByText("Blocked")).toBeVisible();
   });
 });

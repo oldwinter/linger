@@ -43,6 +43,15 @@ import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
+import { formatWikiCollectionLabel } from "./wiki-display-state";
+import {
+  formatMaskedLocation,
+  lookupMessage,
+  normalizeFindingFileKey,
+  REDACTION_KIND_MESSAGES,
+  SECRET_RULE_MESSAGES,
+  SEVERITY_MESSAGES,
+} from "./wiki-garden-format";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
 import { wikiDocumentPath } from "./wiki-routes";
 
@@ -68,73 +77,6 @@ type PreviewTab = "diff" | "markdown";
 type CopyState = "idle" | "copied" | "failed";
 
 const COPY_FEEDBACK_MS = 1800;
-
-const REDACTION_KIND_MESSAGES = {
-  internal_frontmatter: m.gardenRedactionInternalFrontmatter,
-  teamhub_links: m.gardenRedactionTeamhubLinks,
-  internal_citations: m.gardenRedactionInternalCitations,
-  unpublished_links: m.gardenRedactionUnpublishedLinks,
-  personal_emails: m.gardenRedactionPersonalEmails,
-  phone_numbers: m.gardenRedactionPhoneNumbers,
-  internal_ids: m.gardenRedactionInternalIds,
-  internal_addresses: m.gardenRedactionInternalAddresses,
-  private_contacts: m.gardenRedactionPrivateContacts,
-  private_source_entries: m.gardenRedactionPrivateSourceEntries,
-} as const;
-
-const SEVERITY_MESSAGES = {
-  critical: m.gardenSeverityCritical,
-  high: m.gardenSeverityHigh,
-  medium: m.gardenSeverityMedium,
-  low: m.gardenSeverityLow,
-} as const;
-
-const SECRET_RULE_MESSAGES = {
-  openai_api_key: m.gardenRuleOpenaiApiKey,
-  anthropic_api_key: m.gardenRuleAnthropicApiKey,
-  github_token: m.gardenRuleGithubToken,
-  slack_token: m.gardenRuleSlackToken,
-  aws_access_key: m.gardenRuleAwsAccessKey,
-  pem_private_key: m.gardenRulePrivateKey,
-  private_key_block: m.gardenRulePrivateKey,
-  linger_credential: m.gardenRuleLingerCredential,
-  jwt_token: m.gardenRuleJwtToken,
-  bearer_token: m.gardenRuleBearerToken,
-  url_credentials: m.gardenRuleUrlCredentials,
-  url_secret_query_param: m.gardenRuleUrlSecretParam,
-  env_secret_assignment: m.gardenRuleEnvSecret,
-  high_entropy_secret: m.gardenRuleHighEntropy,
-  encoded_secret: m.gardenRuleEncodedSecret,
-  linger_context_token: m.gardenRuleContextToken,
-  playwright_extension_token: m.gardenRulePlaywrightToken,
-  http_cookie_header: m.gardenRuleCookieHeader,
-  proxy_authorization_header: m.gardenRuleProxyAuthHeader,
-  inline_data_uri_secret_blob: m.gardenRuleInlineSecretBlob,
-} as const;
-
-function lookupMessage<T extends Record<string, unknown>>(
-  table: T,
-  key: string,
-): T[keyof T] | null {
-  const normalized = key.trim().toLowerCase();
-  return Object.hasOwn(table, normalized) ? table[normalized as keyof T] : null;
-}
-
-function formatMaskedLocation(raw: string, t: ReturnType<typeof useT>): string {
-  return raw.replace(/\[redacted (\d+) chars\]/giu, (_, count: string) =>
-    t(m.gardenMaskedChars, { count }),
-  );
-}
-
-function normalizeFindingFileKey(raw: string | undefined): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .trim()
-    .replace(/\\/gu, "/")
-    .replace(/^\/+/u, "")
-    .replace(/\.md$/iu, "")
-    .toLowerCase();
-}
 
 function GardenOptionCheckbox({
   checked,
@@ -563,6 +505,9 @@ export function WikiGardenExportDialog({
 
   const copyTimerRef = useRef<number | undefined>(undefined);
   const snapshotCopyTimerRef = useRef<number | undefined>(undefined);
+  const approvalInFlightRef = useRef<Set<string>>(new Set());
+  const createSnapshotInFlightRef = useRef(false);
+  const revokeSnapshotInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(
     () => () => {
@@ -641,6 +586,9 @@ export function WikiGardenExportDialog({
         queryKey: ["teamhub", tenantId, "wiki-garden-export"],
       });
     },
+    onSettled: (_data, _error, variables) => {
+      approvalInFlightRef.current.delete(variables.pageKey);
+    },
   });
 
   const createSnapshotMutation = useMutation({
@@ -669,6 +617,9 @@ export function WikiGardenExportDialog({
       setSnapshotDescription("");
       void queryClient.invalidateQueries({ queryKey: snapshotsQueryKey });
     },
+    onSettled: () => {
+      createSnapshotInFlightRef.current = false;
+    },
   });
 
   const companionPublish = useCompanionWikiGardenPublish({
@@ -688,7 +639,8 @@ export function WikiGardenExportDialog({
     onError: () => {
       setRevokeError(t(m.gardenSnapshotRevokeFailed));
     },
-    onSettled: () => {
+    onSettled: (_data, _error, snapshotId) => {
+      revokeSnapshotInFlightRef.current.delete(snapshotId);
       setRevokingId(null);
     },
     onSuccess: (_data, snapshotId) => {
@@ -1214,7 +1166,17 @@ export function WikiGardenExportDialog({
                                   }
                                   label={item.title || item.page_key}
                                   onChange={(next) => {
-                                    if (frontmatterOnly) return;
+                                    if (
+                                      frontmatterOnly ||
+                                      approvalInFlightRef.current.has(
+                                        item.page_key,
+                                      )
+                                    ) {
+                                      return;
+                                    }
+                                    approvalInFlightRef.current.add(
+                                      item.page_key,
+                                    );
                                     approvalMutation.mutate({
                                       pageKey: item.page_key,
                                       publishApproved: next,
@@ -1222,7 +1184,10 @@ export function WikiGardenExportDialog({
                                   }}
                                 />
                                 <span className="truncate rounded border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] text-app-muted">
-                                  {item.collection}
+                                  {formatWikiCollectionLabel(
+                                    item.collection,
+                                    t,
+                                  )}
                                 </span>
                               </div>
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -1293,7 +1258,7 @@ export function WikiGardenExportDialog({
                               {item.title || item.page_key}
                             </span>
                             <span className="rounded border border-app-border px-1.5 py-0.5 text-[10px]">
-                              {item.collection}
+                              {formatWikiCollectionLabel(item.collection, t)}
                             </span>
                           </div>
                           <span className="text-[11px]">
@@ -1426,7 +1391,7 @@ export function WikiGardenExportDialog({
                         {item.title || item.page_key}
                       </span>
                       <span className="text-app-muted">
-                        ({item.collection})
+                        ({formatWikiCollectionLabel(item.collection, t)})
                       </span>
                     </li>
                   ))}
@@ -1485,7 +1450,11 @@ export function WikiGardenExportDialog({
                       createSnapshotMutation.isPending ||
                       companionPublish.isPending
                     }
-                    onClick={() => createSnapshotMutation.mutate()}
+                    onClick={() => {
+                      if (createSnapshotInFlightRef.current) return;
+                      createSnapshotInFlightRef.current = true;
+                      createSnapshotMutation.mutate();
+                    }}
                     size="compact"
                     tone="primary"
                   >
@@ -1614,9 +1583,19 @@ export function WikiGardenExportDialog({
                                 className="h-auto min-h-11 sm:min-h-9"
                                 data-voice-risk="confirm"
                                 disabled={revokingId === snap.id}
-                                onClick={() =>
-                                  revokeSnapshotMutation.mutate(snap.id)
-                                }
+                                onClick={() => {
+                                  if (
+                                    revokeSnapshotInFlightRef.current.has(
+                                      snap.id,
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  revokeSnapshotInFlightRef.current.add(
+                                    snap.id,
+                                  );
+                                  revokeSnapshotMutation.mutate(snap.id);
+                                }}
                                 size="compact"
                                 tone="danger"
                               >

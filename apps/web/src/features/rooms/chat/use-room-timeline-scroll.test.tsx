@@ -714,3 +714,78 @@ describe("Live smooth auto-follow", () => {
     expect(timeline.scrollTop).toBe(920);
   });
 });
+
+describe("DecisionAnswerReceiptBubble anchor jumping (#1452)", () => {
+  function ReceiptTimeline({
+    linkedMessageId,
+    receiptGroups,
+  }: {
+    linkedMessageId: string | null;
+    receiptGroups: readonly string[][];
+  }) {
+    const allIds = ["msg-1", ...receiptGroups.flat()];
+    const scroll = useRoomTimelineScroll({
+      firstMessageId: "msg-1",
+      linkedMessageId,
+      linkedMessageReady:
+        linkedMessageId !== null && allIds.includes(linkedMessageId),
+      messageCount: allIds.length,
+      pendingMessageCount: 0,
+    });
+    return (
+      <div
+        aria-label="Room timeline"
+        ref={scroll.timelineRef}
+        onScroll={(event) => scroll.recordTimelineScroll(event.currentTarget)}
+      >
+        <div data-message-id="msg-1">msg-1</div>
+        {receiptGroups.map((ids) => (
+          <div
+            data-receipt-message-ids={ids.join(",")}
+            key={ids.join(",")}
+            role="note"
+          >
+            {ids.join(",")}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  it("scrolls to single and merged receipt bubbles by any contained message ID instead of resetting scrollTop to 0", () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(3000);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(550);
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement) {
+        this.parentElement!.scrollTop = 2400;
+      });
+
+    const view = render(
+      <ReceiptTimeline
+        linkedMessageId="msg-q-single"
+        receiptGroups={[["msg-q-single"], ["msg-q-merged-1", "msg-q-merged-2"]]}
+      />,
+    );
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView.mock.instances[0]).toHaveAttribute(
+      "data-receipt-message-ids",
+      "msg-q-single",
+    );
+    expect(screen.getByLabelText("Room timeline").scrollTop).toBe(2400);
+
+    scrollIntoView.mockClear();
+    view.rerender(
+      <ReceiptTimeline
+        linkedMessageId="msg-q-merged-2"
+        receiptGroups={[["msg-q-single"], ["msg-q-merged-1", "msg-q-merged-2"]]}
+      />,
+    );
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView.mock.instances[0]).toHaveAttribute(
+      "data-receipt-message-ids",
+      "msg-q-merged-1,msg-q-merged-2",
+    );
+    expect(screen.getByLabelText("Room timeline").scrollTop).toBe(2400);
+  });
+});

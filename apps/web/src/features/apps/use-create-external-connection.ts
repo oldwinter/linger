@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -29,6 +29,9 @@ export function useCreateExternalConnection({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [blockedConnectUrl, setBlockedConnectUrl] = useState("");
+  const createInFlightRef = useRef(false);
+  const connectOrResumeInFlightRef = useRef(false);
+  const reauthorizeInFlightRef = useRef(false);
   const createConnection = useMutation({
     mutationFn: (appKey: TeamHubExternalAppKey) =>
       client.createExternalConnection(appKey),
@@ -43,6 +46,9 @@ export function useCreateExternalConnection({
     onError: (error, appKey) => {
       if (isComposioKeyRejected(error)) onKeyRejected?.(appKey);
     },
+    onSettled: () => {
+      createInFlightRef.current = false;
+    },
   });
 
   const reauthorize = useMutation({
@@ -52,10 +58,12 @@ export function useCreateExternalConnection({
       if (!connectUrl) throw new Error(translate(m.reconnectNotStarted));
       resume(connectUrl);
     },
-    onSettled: () =>
-      queryClient.invalidateQueries({
+    onSettled: () => {
+      reauthorizeInFlightRef.current = false;
+      return queryClient.invalidateQueries({
         queryKey: externalConnectionsQueryKey(),
-      }),
+      });
+    },
   });
 
   function resume(connectUrl: string) {
@@ -65,6 +73,8 @@ export function useCreateExternalConnection({
 
   // Connect and reconnect share one error slot, so each clears the other's.
   function connect(appKey: TeamHubExternalAppKey) {
+    if (createInFlightRef.current) return;
+    createInFlightRef.current = true;
     setBlockedConnectUrl("");
     reauthorize.reset();
     createConnection.mutate(appKey);
@@ -74,24 +84,30 @@ export function useCreateExternalConnection({
     appKey: TeamHubExternalAppKey,
     pending?: TeamHubExternalConnection,
   ) {
-    createConnection.reset();
-    reauthorize.reset();
-    if (pending) {
-      try {
-        const connectUrl = usableConnectUrl(
-          pending.connect_url
-            ? pending
-            : await client.getExternalConnection(pending.id),
-        );
-        if (connectUrl) {
-          resume(connectUrl);
-          return;
+    if (connectOrResumeInFlightRef.current || createInFlightRef.current) return;
+    connectOrResumeInFlightRef.current = true;
+    try {
+      createConnection.reset();
+      reauthorize.reset();
+      if (pending) {
+        try {
+          const connectUrl = usableConnectUrl(
+            pending.connect_url
+              ? pending
+              : await client.getExternalConnection(pending.id),
+          );
+          if (connectUrl) {
+            resume(connectUrl);
+            return;
+          }
+        } catch {
+          // Fall through and start a new connection.
         }
-      } catch {
-        // Fall through and start a new connection.
       }
+      connect(appKey);
+    } finally {
+      connectOrResumeInFlightRef.current = false;
     }
-    connect(appKey);
   }
 
   return {
@@ -102,6 +118,8 @@ export function useCreateExternalConnection({
     isPending: createConnection.isPending || reauthorize.isPending,
     /** Reauthorizes an existing connection in place. */
     reconnect(connection: TeamHubExternalConnection) {
+      if (reauthorizeInFlightRef.current) return;
+      reauthorizeInFlightRef.current = true;
       setBlockedConnectUrl("");
       createConnection.reset();
       reauthorize.mutate(connection);

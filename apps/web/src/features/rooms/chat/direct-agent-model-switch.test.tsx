@@ -1246,6 +1246,37 @@ describe("Direct Agent runtime settings", () => {
       fireEvent.focus(piBtn);
     }).not.toThrow();
   });
+
+  it("blocks same-tick double clicks on Save Runtime to avoid stale-revision 409 (#1445)", async () => {
+    let resolvePatch!: (value: unknown) => void;
+    const updateTenantAgent = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+    const agent = localAgent();
+    renderSwitch({ registration: agent, updateTenantAgent });
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "5.4 Sol · Thinking: Medium",
+      }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Runtime settings" }),
+    ).toBeVisible();
+    const saveBtn = await screen.findByRole("button", {
+      name: "Save Runtime",
+    });
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+    resolvePatch({ ...agent, configuration_revision: 5 });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
 });
 
 function renderSwitch({

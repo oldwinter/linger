@@ -573,6 +573,7 @@ function RoomSurfaceContent({
     clearThreadSearchParams,
     closePanel,
     focusMessageId,
+    hasExplicitPanelIntent,
     onActiveMessageChange,
     openPanelTab,
     panelOpen,
@@ -704,7 +705,7 @@ function RoomSurfaceContent({
     const scopeKey = `${identity.account.id}:${tenantId}:${roomId}`;
     if (autoRestoreTaskPanelRef.current === scopeKey) return;
     autoRestoreTaskPanelRef.current = scopeKey;
-    if (searchParams.has("profile") || searchParams.has("thread")) return;
+    if (hasExplicitPanelIntent(scopeKey)) return;
     if (!readAgentTaskSidebarPinned(identity.account.id)) return;
     if (
       typeof window !== "undefined" &&
@@ -721,6 +722,7 @@ function RoomSurfaceContent({
         PANEL_COLLECTION_TAB_TITLES.agentTasks,
     });
   }, [
+    hasExplicitPanelIntent,
     identity.account.id,
     openPanelTab,
     roomId,

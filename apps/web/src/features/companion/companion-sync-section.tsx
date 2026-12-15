@@ -9,7 +9,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -57,10 +57,45 @@ import {
   CompanionSwitchRow,
 } from "./companion-ui";
 
-function conflictStatusMessage(status: CompanionSyncConflict["status"]) {
-  if (status === "open") return m.syncConflictStatusOpen;
-  if (status === "dismissed") return m.syncConflictStatusDismissed;
-  return m.syncConflictStatusResolved;
+function conflictStatusMeta(status: string) {
+  switch (status) {
+    case "open":
+      return { message: m.syncConflictStatusOpen, tone: "warning" as const };
+    case "resolved":
+    case "resolved_local":
+    case "resolved_remote":
+    case "resolved_merged":
+      return {
+        message: m.syncConflictStatusResolved,
+        tone: "success" as const,
+      };
+    case "dismissed":
+      return {
+        message: m.syncConflictStatusDismissed,
+        tone: "neutral" as const,
+      };
+    default:
+      return {
+        message: m.syncConflictStatusUnknown,
+        tone: "neutral" as const,
+      };
+  }
+}
+
+function snapshotKindMessage(kind: string) {
+  switch (kind) {
+    case "pre_rollback":
+      return m.syncSnapshotKindPreRollback;
+    case "rollback":
+      return m.syncSnapshotKindRollback;
+    case "manual":
+      return m.syncSnapshotKindManual;
+    case "sync":
+    case "sync_checkpoint":
+      return m.syncSnapshotKindSync;
+    default:
+      return m.syncSnapshotKindOther;
+  }
 }
 
 export function CompanionSyncSection({
@@ -97,6 +132,12 @@ export function CompanionSyncSection({
   const [desktopKeyMessage, setDesktopKeyMessage] = useState<string | null>(
     null,
   );
+  const toggleSyncInFlightRef = useRef(false);
+  const desktopAutoSyncInFlightRef = useRef(false);
+  const clearDesktopKeyInFlightRef = useRef(false);
+  const authInFlightRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const rollbackInFlightRef = useRef(false);
 
   const desktopSettings = useQuery(
     desktopCompanionSettingsQueryOptions(desktopBridge),
@@ -125,6 +166,9 @@ export function CompanionSyncSection({
       return updated;
     },
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+    onSettled: () => {
+      toggleSyncInFlightRef.current = false;
+    },
   });
 
   const desktopAutoSyncMutation = useMutation({
@@ -141,6 +185,9 @@ export function CompanionSyncSection({
       return updated;
     },
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+    onSettled: () => {
+      desktopAutoSyncInFlightRef.current = false;
+    },
   });
 
   const clearDesktopKeyMutation = useMutation({
@@ -155,6 +202,9 @@ export function CompanionSyncSection({
       }
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      clearDesktopKeyInFlightRef.current = false;
+    },
   });
 
   const authMutation = useMutation({
@@ -167,6 +217,9 @@ export function CompanionSyncSection({
     onSuccess: () => {
       setAuthPassword("");
       void invalidateCompanionQueries(queryClient, tenantId);
+    },
+    onSettled: () => {
+      authInFlightRef.current = false;
     },
   });
 
@@ -193,6 +246,9 @@ export function CompanionSyncSection({
       );
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      syncInFlightRef.current = false;
+    },
   });
 
   const rollbackMutation = useMutation({
@@ -207,6 +263,9 @@ export function CompanionSyncSection({
         }),
       );
       void invalidateCompanionQueries(queryClient, tenantId);
+    },
+    onSettled: () => {
+      rollbackInFlightRef.current = false;
     },
   });
 
@@ -268,7 +327,11 @@ export function CompanionSyncSection({
           }
           icon={<Icon icon={CloudUploadIcon} size={18} />}
           label={t(m.syncToggleLabel)}
-          onChange={(checked) => toggleSyncMutation.mutate(checked)}
+          onChange={(checked) => {
+            if (toggleSyncInFlightRef.current) return;
+            toggleSyncInFlightRef.current = true;
+            toggleSyncMutation.mutate(checked);
+          }}
         />
 
         <CompanionRow
@@ -369,7 +432,11 @@ export function CompanionSyncSection({
           <Button
             disabled={!canRunSync}
             loading={syncMutation.isPending}
-            onClick={() => syncMutation.mutate()}
+            onClick={() => {
+              if (syncInFlightRef.current) return;
+              syncInFlightRef.current = true;
+              syncMutation.mutate();
+            }}
             size="compact"
             tone="primary"
           >
@@ -411,9 +478,11 @@ export function CompanionSyncSection({
                 desktopSettings.data.airGapped ||
                 desktopAutoSyncMutation.isPending
               }
-              onChange={(event) =>
-                desktopAutoSyncMutation.mutate(event.target.checked)
-              }
+              onChange={(event) => {
+                if (desktopAutoSyncInFlightRef.current) return;
+                desktopAutoSyncInFlightRef.current = true;
+                desktopAutoSyncMutation.mutate(event.target.checked);
+              }}
               role="switch"
               type="checkbox"
             />
@@ -430,7 +499,11 @@ export function CompanionSyncSection({
                   </Button>
                   <Button
                     loading={clearDesktopKeyMutation.isPending}
-                    onClick={() => clearDesktopKeyMutation.mutate()}
+                    onClick={() => {
+                      if (clearDesktopKeyInFlightRef.current) return;
+                      clearDesktopKeyInFlightRef.current = true;
+                      clearDesktopKeyMutation.mutate();
+                    }}
                     size="compact"
                     tone="danger"
                   >
@@ -507,7 +580,11 @@ export function CompanionSyncSection({
                   authEmail.trim().length < 3 || authPassword.length < 8
                 }
                 loading={authMutation.isPending}
-                onClick={() => authMutation.mutate()}
+                onClick={() => {
+                  if (authInFlightRef.current) return;
+                  authInFlightRef.current = true;
+                  authMutation.mutate();
+                }}
                 size="compact"
                 tone="primary"
               >
@@ -586,13 +663,14 @@ export function CompanionSyncSection({
                       <span className="truncate font-mono text-xs font-medium text-foreground">
                         {conflict.source_path}
                       </span>
-                      <StatusPill
-                        tone={
-                          conflict.status === "open" ? "warning" : "neutral"
-                        }
-                      >
-                        {t(conflictStatusMessage(conflict.status))}
-                      </StatusPill>
+                      {(() => {
+                        const statusMeta = conflictStatusMeta(conflict.status);
+                        return (
+                          <StatusPill tone={statusMeta.tone}>
+                            {t(statusMeta.message)}
+                          </StatusPill>
+                        );
+                      })()}
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {t(m.syncConflictPathMeta, {
@@ -672,8 +750,8 @@ export function CompanionSyncSection({
                           ? t(m.syncSnapshotSourceCloud)
                           : t(m.syncSnapshotSourceLocal)}
                       </StatusPill>
-                      <span className="rounded-md border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                        {snapshot.kind}
+                      <span className="rounded-md border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        {t(snapshotKindMessage(snapshot.kind))}
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
@@ -743,7 +821,11 @@ export function CompanionSyncSection({
               <Button
                 data-voice-risk="never"
                 loading={rollbackMutation.isPending}
-                onClick={() => rollbackMutation.mutate(rollbackTarget.id)}
+                onClick={() => {
+                  if (rollbackInFlightRef.current) return;
+                  rollbackInFlightRef.current = true;
+                  rollbackMutation.mutate(rollbackTarget.id);
+                }}
                 tone="primary"
               >
                 {t(m.syncSnapshotRollbackConfirm)}

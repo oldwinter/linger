@@ -12,6 +12,7 @@ import type { TeamHubActor } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { eligibleRoomAgents } from "../agent-admission";
 import { AgentHostTag } from "../agent-computer-badge";
@@ -228,6 +229,7 @@ export function RoomCreateMembers({
           aria-label={t(m.chooseMembers)}
           className="app-floating-enter fixed inset-auto z-[100] m-0 flex flex-col overflow-hidden rounded-md bg-popover p-1 text-foreground shadow-md"
           onKeyDown={(event) => {
+            if (isImeComposition(event)) return;
             if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();

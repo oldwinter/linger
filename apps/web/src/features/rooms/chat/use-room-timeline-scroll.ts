@@ -206,10 +206,8 @@ export function useRoomTimelineScroll({
       glidingRef.current = false;
       pendingPrependRef.current = null;
       readingAnchorRef.current = null;
-      const target = timeline.querySelector(
-        `[data-message-id="${CSS.escape(anchorId)}"]`,
-      );
-      if (target instanceof HTMLElement) {
+      const target = findTimelineMessageElement(timeline, anchorId);
+      if (target) {
         target.scrollIntoView({ block: "center", inline: "nearest" });
         linkedPositionRef.current.positioned = true;
         pinnedJumpTargetRef.current = {
@@ -609,8 +607,28 @@ export function useRoomTimelineScroll({
   };
 }
 
+function findTimelineMessageElement(
+  timeline: HTMLElement,
+  messageId: string,
+): HTMLElement | null {
+  const direct = timeline.querySelector(
+    `[data-message-id="${CSS.escape(messageId)}"]`,
+  );
+  if (direct instanceof HTMLElement) return direct;
+  for (const candidate of timeline.querySelectorAll(
+    "[data-receipt-message-ids]",
+  )) {
+    if (!(candidate instanceof HTMLElement)) continue;
+    const ids = candidate.dataset.receiptMessageIds?.split(",");
+    if (ids?.includes(messageId)) return candidate;
+  }
+  return null;
+}
+
 function readingAnchor(timeline: HTMLDivElement): ReadingAnchor | null {
-  const rows = timeline.querySelectorAll("[data-message-id]");
+  const rows = timeline.querySelectorAll(
+    "[data-message-id], [data-receipt-message-ids]",
+  );
   const top = timeline.getBoundingClientRect().top;
   // Rows are in reading order, so the first one still in view is found in
   // a few layout reads even in a long history.

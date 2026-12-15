@@ -62,6 +62,17 @@ export function createRoomCardDecisionController({
         if (!(error instanceof TeamHubError) || error.status !== 409)
           throw error;
         if (error.code === "PAYLOAD_DIGEST_MISMATCH") {
+          try {
+            const latest = await teamHubData(
+              client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
+                params: { path: { roomId, messageId: action.messageId } },
+              }),
+            );
+            assertDecisionIdentity(latest, tenantId, roomId, action);
+            await onResolved(latest);
+          } catch {
+            // Preserve the digest mismatch error even if refreshing fails.
+          }
           throw new Error(translate(cardsMessages.payloadDigestMismatch), {
             cause: error,
           });

@@ -957,4 +957,125 @@ describe("WikiGardenExportDialog", () => {
         .getAttribute("href"),
     ).toBe("/t/tenant_1/settings/companion");
   });
+
+  it("localizes collection names in zh-CN and locks same-tick snapshot publish and revoke (#1446)", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+        () => ({
+          items: [
+            {
+              page_key: "projects/sync-arch.md",
+              document_id: "doc_proj_1",
+              slug: "sync-arch",
+              title: "LingerX Sync Architecture",
+              collection: "projects",
+              eligible: true,
+              publish_approved: true,
+              frontmatter_publish: false,
+              allowlisted: true,
+              updated_at: "2026-12-09T08:00:00Z",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({
+          items: [
+            {
+              id: "gsnap-130",
+              title: "Snapshot 130",
+              description: "",
+              page_count: 1,
+              guide_enabled: false,
+              revoked: false,
+              share_path: "/public/garden/gsnap-130",
+              created_at: "2026-12-10T08:00:00Z",
+            },
+          ],
+        }),
+      );
+      let resolvePublish!: (value: unknown) => void;
+      const publishSpy = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolvePublish = resolve;
+          }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        publishSpy,
+      );
+      let resolveRevoke!: (value: unknown) => void;
+      const revokeSpy = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveRevoke = resolve;
+          }),
+      );
+      runtime.server.on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots/{snapshotId}",
+        revokeSpy,
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiGardenExportDialog
+              initialSection="snapshots"
+              onClose={vi.fn()}
+              tenantId="tenant_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByText("LingerX Sync Architecture"),
+      ).toBeVisible();
+      expect(screen.getByText(`(${zhCN.wiki.projects})`)).toBeVisible();
+      expect(screen.queryByText("(projects)")).toBeNull();
+
+      const publishBtn = screen.getByRole("button", {
+        name: zhCN.wikiLiving.gardenSnapshotPublishAction,
+      });
+      fireEvent.click(publishBtn);
+      fireEvent.click(publishBtn);
+      await waitFor(() => expect(publishSpy).toHaveBeenCalledTimes(1));
+      resolvePublish({
+        id: "gsnap-131",
+        title: "Snapshot 131",
+        description: "",
+        page_count: 1,
+        guide_enabled: false,
+        revoked: false,
+        share_path: "/public/garden/gsnap-131",
+        created_at: "2026-12-15T08:00:00Z",
+      });
+
+      const revokeTrigger = screen.getByRole("button", {
+        name: zhCN.wikiLiving.gardenSnapshotRevokeAction,
+      });
+      fireEvent.click(revokeTrigger);
+      const confirmRevoke = screen.getByRole("button", {
+        name: zhCN.wikiLiving.gardenSnapshotRevokeConfirmAction,
+      });
+      fireEvent.click(confirmRevoke);
+      fireEvent.click(confirmRevoke);
+      await waitFor(() => expect(revokeSpy).toHaveBeenCalledTimes(1));
+      resolveRevoke(new Response(null, { status: 204 }));
+    } finally {
+      resetLanguageForTest();
+    }
+  });
 });

@@ -120,6 +120,8 @@ export const localJuryMessages = defineMessages("localJury", {
   shieldInlineDecisionFallbackToast:
     "Blocked from cloud — switch to a local model to continue privately.",
   shieldInlineDecisionAbortedToast: "Blocked request cancelled.",
+  shieldInlineDecisionSubmitFailed:
+    "Could not submit privacy decision. Please try again.",
 
   // Slash command layered menu
   slashSectionAgentSkills: "Agent skills",

@@ -277,6 +277,8 @@ export function AgentMemoryPanel({
     [previewDiff],
   );
 
+  const memoryWriteInFlightRef = useRef(false);
+
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!serverState) {
@@ -321,6 +323,9 @@ export function AgentMemoryPanel({
         setErrorNotice(t(agentMemoryMessages.saveError));
       }
     },
+    onSettled: () => {
+      memoryWriteInFlightRef.current = false;
+    },
   });
 
   const undoMutation = useMutation({
@@ -363,6 +368,9 @@ export function AgentMemoryPanel({
       } else {
         setErrorNotice(t(agentMemoryMessages.undoError));
       }
+    },
+    onSettled: () => {
+      memoryWriteInFlightRef.current = false;
     },
   });
 
@@ -650,7 +658,11 @@ export function AgentMemoryPanel({
             ) : null}
             <Button
               disabled={!isDirty || saveMutation.isPending}
-              onClick={() => saveMutation.mutate()}
+              onClick={() => {
+                if (memoryWriteInFlightRef.current) return;
+                memoryWriteInFlightRef.current = true;
+                saveMutation.mutate();
+              }}
               size="compact"
               tone="primary"
             >
@@ -748,7 +760,11 @@ export function AgentMemoryPanel({
                           disabled={
                             undoMutation.isPending || serverState.revision < 1
                           }
-                          onClick={() => undoMutation.mutate(rev)}
+                          onClick={() => {
+                            if (memoryWriteInFlightRef.current) return;
+                            memoryWriteInFlightRef.current = true;
+                            undoMutation.mutate(rev);
+                          }}
                           size="compact"
                         >
                           {t(
