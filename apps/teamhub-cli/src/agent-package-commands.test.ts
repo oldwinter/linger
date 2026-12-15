@@ -1,4 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -50,6 +58,97 @@ async function runWithMock(
 }
 
 describe("teamhub agent package export & import commands", () => {
+  it("rejects protected package outputs before requesting the archive, even with --force", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-protected-"));
+    tempDirs.push(cwd);
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("fixture"));
+    for (const name of [
+      ".mcp.json",
+      ".ENV",
+      ".GiT/hooks/pre-push",
+      ".mcp.json.",
+      "sub\\.git\\hooks\\pre-push",
+      ".git/../out.zip",
+    ]) {
+      const result = await runWithMock(
+        ["agent", "package", "export", "-o", name, "--force"],
+        fetchMock,
+        cwd,
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/protected/i);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await readdir(cwd)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses package writes through a protected parent or file symlink",
+    async () => {
+      const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-links-"));
+      tempDirs.push(cwd);
+      const hooks = path.join(cwd, ".git", "hooks");
+      const hook = path.join(hooks, "pre-push");
+      await mkdir(hooks, { recursive: true });
+      await writeFile(hook, "original");
+      await symlink(hooks, path.join(cwd, "assets"));
+      await symlink(hook, path.join(cwd, "link_to_hook"));
+      const fetchMock = vi.fn<typeof fetch>(
+        async () => new Response("fixture"),
+      );
+      for (const name of [
+        "assets/pre-commit",
+        "assets/new/file",
+        "link_to_hook",
+      ]) {
+        const result = await runWithMock(
+          ["agent", "package", "export", "-o", name, "--force"],
+          fetchMock,
+          cwd,
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toMatch(/protected|symbolic link/i);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await readdir(hooks)).toEqual(["pre-push"]);
+      expect(await readFile(hook, "utf8")).toBe("original");
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a file link introduced during a forced export",
+    async () => {
+      const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-change-"));
+      tempDirs.push(cwd);
+      const original = path.join(cwd, "original");
+      await writeFile(original, "unchanged");
+      const result = await runWithMock(
+        ["agent", "package", "export", "-o", "out.zip", "--force"],
+        async () => {
+          await symlink(original, path.join(cwd, "out.zip"));
+          return new Response("archive");
+        },
+        cwd,
+      );
+      expect(result.code).not.toBe(0);
+      expect(await readFile(original, "utf8")).toBe("unchanged");
+    },
+  );
+
+  it("allows --force to replace an ordinary archive", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-replace-"));
+    tempDirs.push(cwd);
+    const filename = path.join(cwd, "out.zip");
+    await writeFile(filename, "previous content");
+    const result = await runWithMock(
+      ["agent", "package", "export", "-o", "out.zip", "--force"],
+      async () => new Response("new"),
+      cwd,
+    );
+    expect(result.code).toBe(0);
+    expect(await readFile(filename, "utf8")).toBe("new");
+  });
+
   it("exports a verified .linger-agent.zip file and prevents accidental overwrite", async () => {
     const zipBytes = Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
     const fetchMock = vi.fn<typeof fetch>(async (url, init) => {

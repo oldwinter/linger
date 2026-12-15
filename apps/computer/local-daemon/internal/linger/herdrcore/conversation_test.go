@@ -136,6 +136,67 @@ func TestConversationCodex(t *testing.T) {
 	}
 }
 
+func TestConversationTailBoundaryAndRecovery(t *testing.T) {
+	home := t.TempDir()
+	cwd := filepath.VolumeName(home) + "/repo"
+	file := filepath.Join(home, ".claude", "projects", claudeProjectUnsafe.ReplaceAllString(cwd, "-"), fixtureSession+".jsonl")
+	term := Terminal{Address: "t4", Cwd: cwd, Argv: []string{"claude", "--session-id", fixtureSession}}
+	first := `{"type":"user","message":{"content":"first"}}` + "\n"
+	second := `{"type":"assistant","message":{"content":"second"}}` + "\n"
+	for _, body := range []string{first, first + second} {
+		data := strings.Repeat(" ", conversationTail+1-len(body)) + body
+		sessionFixture(t, file, data)
+		got := ReadConversation(t.Context(), home, term)
+		if got == nil || len(got.Entries) != strings.Count(body, "\n") || got.Entries[0].ID != "0.0" || got.Entries[0].Text != "first" {
+			t.Fatalf("lost a record at %d bytes: %+v", len(data), got)
+		}
+	}
+	large := strings.Repeat("x", 600<<10)
+	for _, end := range []string{
+		`{"type":"user","message":{"content":[{"type":"image","data":"` + large + `"}]}}` + "\n",
+		`{"type":"assistant","message":{"content":"` + large + `"}}`,
+		`{"type":"assistant","message":{"content":"` + large,
+	} {
+		sessionFixture(t, file, first+second+end)
+		got := ReadConversation(t.Context(), home, term)
+		if got == nil || len(got.Entries) < 2 || got.Entries[0].ID != "0.0" || got.Entries[1].Text != "second" {
+			t.Fatal("oversized last record hid earlier turns")
+		}
+	}
+}
+
+func TestConversationRejectsSymlinkedSessionDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory symlinks may require elevated privileges")
+	}
+	for _, tc := range []struct{ agent, container, project, file, body string }{
+		{"claude", ".claude/projects", "-repo", fixtureSession + ".jsonl", `{"type":"user","message":{"content":"outside"}}`},
+		{"pi", ".pi/agent/sessions", "--repo--", "time_" + fixtureSession + ".jsonl", `{"type":"message","message":{"role":"user","content":"outside"}}`},
+	} {
+		for _, linkContainer := range []bool{false, true} {
+			home := t.TempDir()
+			outside := t.TempDir()
+			link := filepath.Join(home, tc.container, tc.project)
+			file := tc.file
+			if linkContainer {
+				link = filepath.Dir(link)
+				file = filepath.Join(tc.project, file)
+			}
+			sessionFixture(t, filepath.Join(outside, file), tc.body)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, link); err != nil {
+				t.Fatal(err)
+			}
+			term := Terminal{Address: "t4", Cwd: "/repo", Argv: []string{tc.agent, "--session-id", fixtureSession}}
+			if ReadConversation(t.Context(), home, term) != nil {
+				t.Fatalf("followed session directory link %s", link)
+			}
+		}
+	}
+}
+
 func TestConversationBoundedTail(t *testing.T) {
 	home := t.TempDir()
 	cwd := filepath.VolumeName(home) + "/repo"
@@ -156,6 +217,37 @@ func TestConversationBoundedTail(t *testing.T) {
 		}
 		if ReadConversation(t.Context(), home, term) != nil {
 			t.Fatal("followed symlink")
+		}
+	}
+}
+
+func TestConversationRedactsEditAndRawPatchLines(t *testing.T) {
+	fixture := strings.Repeat("Z", 32)
+	for _, line := range []string{
+		"-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----",
+		"sk-ant-" + fixture, "sk-proj-" + fixture, "ghp_" + fixture, "github_pat_" + fixture,
+		"AKIA" + fixture[:16], "AIza" + fixture + "ZZZ", "xoxb-" + fixture,
+		"eyJ" + fixture + "." + fixture + "." + fixture,
+		"Bearer fixture", "Basic fixture", "TOKEN=fixture", "PASSWD=fixture", "COOKIE=fixture",
+		"Authorization: Token fixture", "otpauth://totp/fixture?secret=fixture", "API_KEY=fixture",
+	} {
+		want := RedactSecrets(line)
+		if !strings.Contains(want, "[REDACTED") || strings.Contains(want, "fixture") || strings.Contains(want, "ZZZ") {
+			t.Fatalf("unmasked fixture: %q", want)
+		}
+		diff := "-" + want + "\n+" + want
+		if got := editDiff(transcriptObject{"old_string": line, "new_string": line}); got != diff {
+			t.Errorf("editDiff = %q, want %q", got, diff)
+		}
+		raw := "-" + strings.ReplaceAll(line, "\n", "\n-") + "\n+" + strings.ReplaceAll(line, "\n", "\n+")
+		if got := RedactSecrets(raw); got != diff {
+			t.Errorf("diff redaction = %q, want %q", got, diff)
+		}
+		const header = "*** Begin Patch\n*** Update File: file.txt\n"
+		var timeline timeline
+		timeline.tool("", "apply_patch", transcriptObject{"patch": header + raw + "\n*** End Patch"})
+		if got := timeline.items[1].Text; got != header+diff+"\n*** End Patch" {
+			t.Errorf("apply_patch = %q, want redacted diff %q", got, diff)
 		}
 	}
 }

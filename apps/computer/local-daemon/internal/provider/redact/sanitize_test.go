@@ -7,6 +7,35 @@ import (
 	"testing"
 )
 
+func TestDiagnosticCredentialFormats(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"-----BEGIN PGP PRIVATE KEY BLOCK-----\nfixture\n-----END PGP PRIVATE KEY BLOCK-----\nok", "[REDACTED PRIVATE KEY]\nok"},
+		{"-----begin rsa private key-----\nfixture\n-----END RSA PRIVATE KEY-----\nok", "[REDACTED PRIVATE KEY]\nok"},
+		{`{\"password\":\"fixture with spaces\"}`, `{\"password\":\"[REDACTED]\"}`},
+		{`{\"password\":\"left\\\"right\",\"n\":1}`, `{\"password\":\"[REDACTED]\",\"n\":1}`},
+		{`{\"api_key\": \"fixture\"}`, `{\"api_key\": \"[REDACTED]\"}`},
+		{`\'token\' = \'fixture\'`, `\'token\' = \'[REDACTED]\'`},
+		{"?user[password]=fixture", "?user[password]=[REDACTED]"},
+		{"?auth[token]=fixture", "?auth[token]=[REDACTED]"},
+		{"Proxy-Authorization: Token fixture\nnext", "Proxy-Authorization: [REDACTED]\nnext"},
+		{"GITHUB_TOKEN=fixture", "GITHUB_TOKEN=[REDACTED]"},
+		{"AWS_SESSION_TOKEN=fixture", "AWS_SESSION_TOKEN=[REDACTED]"},
+		{"SLACK_TOKEN=fixture", "SLACK_TOKEN=[REDACTED]"},
+		{"DB_PASS=fixture", "DB_PASS=[REDACTED]"},
+		{"USER_PASSWD=fixture", "USER_PASSWD=[REDACTED]"},
+		{"ASIA" + strings.Repeat("Z", 16), "[REDACTED AWS KEY]"},
+		{"whsec_" + strings.Repeat("Z", 32), "[REDACTED STRIPE KEY]"},
+		{"hf_" + strings.Repeat("Z", 32), "[REDACTED API KEY]"},
+		{"npm_" + strings.Repeat("Z", 32), "[REDACTED API KEY]"},
+		{"https://opaque-fixture@git.test/org/repo.git", "https://[REDACTED]@git.test/org/repo.git"},
+	} {
+		got := Text(tc.input)
+		if got != tc.want || Text(got) != got {
+			t.Errorf("Text(%q) = %q, want stable %q", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestDiagnosticBoundaries(t *testing.T) {
 	for _, tc := range []struct{ input, expected string }{
 		{`{"api-key":"synthetic credential with spaces","line":7}`, `{"api-key":"[REDACTED]","line":7}`},
