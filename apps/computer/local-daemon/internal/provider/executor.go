@@ -477,61 +477,8 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		return execution, nil
 	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
-		if cooling {
-			accountEmail := resolveEffectiveOperationAccountEmail(spec, "", active.AccountEmail)
-			overridePath := SanitizeExecutableOverride(spec.ExecutableOverride, spec.Environment)
-			overrideSource := NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
-			if overridePath == "" {
-				overrideSource = ""
-			}
-			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
-			if shouldLog {
-				logger := e.Logger
-				if logger == nil {
-					logger = slog.Default()
-				}
-				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-				logArgs := []any{
-					"provider", spec.Provider,
-					"model_bucket", active.ModelBucket,
-					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
-					"retry_after_seconds", retryAfterSec,
-					"blocked_count", blockedCount,
-				}
-				if accountEmail != "" {
-					logArgs = append(logArgs, "account_email", accountEmail)
-				}
-				if overridePath != "" {
-					logArgs = append(logArgs, "executable_override", overridePath)
-				}
-				logger.Warn("runner.quota_cooldown.active", logArgs...)
-			}
-			reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
-			resultCh := make(chan Result, 1)
-			execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-			execution.markReady()
-			resultCh <- Result{
-				Status:                   "failed",
-				FailureCode:              "rate_limited",
-				Error:                    reason,
-				PublicDetail:             reason,
-				CooldownBlocked:          true,
-				AccountEmail:             accountEmail,
-				ExecutableOverride:       overridePath,
-				ExecutableOverrideSource: overrideSource,
-				QuotaLimit: &QuotaLimitEvent{
-					Runtime:           spec.Provider,
-					AccountEmail:      accountEmail,
-					ModelBucket:       active.ModelBucket,
-					ResetsAt:          active.ResetsAt,
-					ParsedResetTime:   active.ParsedResetTime,
-					RawMessage:        reason,
-					FallbackAvailable: false,
-				},
-			}
-			close(resultCh)
-			return execution, nil
+		if scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint()); cooling {
+			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
 		}
 	}
 	exec, err := e.startSingle(ctx, spec, emit)
@@ -1288,11 +1235,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			PreparedParked:     providerResult.Parked,
 		}
 		if result.Status != "completed" {
-			result.AccountEmail = resolveEffectiveOperationAccountEmail(spec, runtimeHomePath, "")
-			result.ExecutableOverride = SanitizeExecutableOverride(spec.ExecutableOverride, environment)
-			if result.ExecutableOverride != "" {
-				result.ExecutableOverrideSource = NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
-			}
+			result.AccountEmail, result.ExecutableOverride, result.ExecutableOverrideSource = resolveOperationFailureIdentity(spec, runtimeHomePath, "", environment)
 		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
 			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
@@ -1321,21 +1264,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 						if logger == nil {
 							logger = slog.Default()
 						}
-						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-						logArgs := []any{
-							"provider", spec.Provider,
-							"model_bucket", active.ModelBucket,
+						retryAfterSec := cooldownRetryAfterSeconds(active.ResetsAt, e.currentTime())
+						logger.Warn("runner.quota_cooldown.entered", appendOperationIdentityLogAttrs([]any{
+							"provider", spec.Provider, "model_bucket", active.ModelBucket,
 							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
-							"retry_after_seconds", retryAfterSec,
-							"parsed_reset_time", active.ParsedResetTime,
-						}
-						if result.AccountEmail != "" {
-							logArgs = append(logArgs, "account_email", result.AccountEmail)
-						}
-						if result.ExecutableOverride != "" {
-							logArgs = append(logArgs, "executable_override", result.ExecutableOverride)
-						}
-						logger.Warn("runner.quota_cooldown.entered", logArgs...)
+							"retry_after_seconds", retryAfterSec, "parsed_reset_time", active.ParsedResetTime,
+						}, result.AccountEmail, result.ExecutableOverride)...)
 					}
 				}
 			}
@@ -1707,34 +1641,6 @@ func applyBYORExternalGatewayEnv(providerType string, env map[string]string, gw 
 		// Tier 2 / direct-only runtimes (hermes, cursor) are never mutated.
 		return env
 	}
-}
-
-func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
-	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
-		if runtimeHomePath != "" {
-			if identity, ok := localworkspace.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
-				if email := SanitizePublicAccountEmail(identity.Email); email != "" {
-					return email
-				}
-			}
-		}
-		if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
-			return email
-		}
-		if email := SanitizePublicAccountEmail(spec.AccountEmail); email != "" {
-			return email
-		}
-		if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(spec.Environment); ok {
-			if email := SanitizePublicAccountEmail(identity.Email); email != "" {
-				return email
-			}
-		}
-		return ""
-	}
-	if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
-		return email
-	}
-	return SanitizePublicAccountEmail(spec.AccountEmail)
 }
 
 func pathExists(path string) bool {

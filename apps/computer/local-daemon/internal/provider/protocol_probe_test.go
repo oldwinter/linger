@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	testAgyProtocolHelperEnv     = "LINGER_TEST_AGY_PROTOCOL_HELPER"
-	testAgyProtocolModeEnv       = "LINGER_TEST_AGY_PROTOCOL_MODE"
-	testAgyProtocolTraceEnv      = "LINGER_TEST_AGY_PROTOCOL_TRACE"
-	testAgyPruneBaseEnv          = "LINGER_TEST_AGY_PRUNE_BASE"
+	testAgyProtocolHelperEnv       = "LINGER_TEST_AGY_PROTOCOL_HELPER"
+	testAgyProtocolModeEnv         = "LINGER_TEST_AGY_PROTOCOL_MODE"
+	testAgyProtocolTraceEnv        = "LINGER_TEST_AGY_PROTOCOL_TRACE"
+	testAgyPruneBaseEnv            = "LINGER_TEST_AGY_PRUNE_BASE"
 	testAgyProtocolModeFileEnv     = "LINGER_TEST_AGY_PROTOCOL_MODE_FILE"
 	testAgyProtocolSetConfigFile   = "LINGER_TEST_AGY_SET_CONFIG_FILE"
 	testAgyProtocolRewriteTokenEnv = "LINGER_TEST_AGY_REWRITE_TOKEN"

@@ -45,7 +45,7 @@ type storedRuntimeDiagnostic struct {
 	AccountEmail             string `json:"account_email"`
 	ExecutableOverride       string `json:"executable_override"`
 	ExecutableOverrideSource string `json:"executable_override_source"`
-	Error            *struct {
+	Error                    *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`

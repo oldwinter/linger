@@ -8,28 +8,26 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { AntigravityAccountsCard } from "./antigravity-accounts-card";
+import {
+  AntigravityAccountsCard,
+  type AntigravityRuntimeIdentity,
+} from "./antigravity-accounts-card";
 import type { AntigravityNativeVaultView } from "./antigravity-accounts-queries";
 
 const tenantId = "tenant-northstar";
 const computerId = "comp-studio";
-
-type InventoryRuntime =
-  TeamHubLocalComputerPage["items"][number]["runtimes"][number];
 
 function renderCard(options?: {
   offline?: boolean;
   response?:
     | AntigravityNativeVaultView
     | (() => AntigravityNativeVaultView | Response);
-  runtime?: InventoryRuntime;
+  runtime?: AntigravityRuntimeIdentity;
   simple?: boolean;
 }) {
   const runtime = createTestTeamHubRuntime();
@@ -49,32 +47,16 @@ function renderCard(options?: {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const card = (
-    <AntigravityAccountsCard
-      computerId={computerId}
-      offline={options?.offline ?? false}
-      runtime={options?.runtime}
-      tenantId={tenantId}
-    />
-  );
-  const content = options?.simple ? (
-    <InterfaceContext.Provider
-      value={
-        {
-          mode: "simple",
-          simple: true,
-        } as unknown as Parameters<typeof InterfaceContext.Provider>[0]["value"]
-      }
-    >
-      {card}
-    </InterfaceContext.Provider>
-  ) : (
-    card
-  );
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        {content}
+        <AntigravityAccountsCard
+          computerId={computerId}
+          offline={options?.offline ?? false}
+          runtime={options?.runtime}
+          simpleMode={options?.simple}
+          tenantId={tenantId}
+        />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
@@ -273,14 +255,10 @@ describe("AntigravityAccountsCard", () => {
   });
 
   it("highlights custom CLI override account even when host Orca shows another active account", async () => {
-    const overrideRuntime: InventoryRuntime = {
+    const overrideRuntime: AntigravityRuntimeIdentity = {
       account_email: "oldwinter9@gmail.com",
       executable_override: "~/.lingerx/tools/agy-locked",
       executable_override_source: "env",
-      models: [],
-      status: "ready",
-      type: "antigravity",
-      version: "1.5.16",
     };
     const response: AntigravityNativeVaultView = {
       accounts: [

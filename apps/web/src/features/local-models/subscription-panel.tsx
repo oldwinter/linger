@@ -15,7 +15,7 @@ import {
 } from "@/features/local-computer/computer-readiness";
 import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { useInterfaceMode as useLocalModelsInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
@@ -182,7 +182,7 @@ export function SubscriptionPanel({
   tenantId: string;
 }) {
   const t = useT();
-  const interfaceMode = useInterfaceMode();
+  const interfaceMode = useLocalModelsInterfaceMode();
   const simpleMode = interfaceMode?.simple === true;
   const modelSelectId = useId();
   const busyGroupName = useId();
@@ -1169,6 +1169,7 @@ export function SubscriptionPanel({
           computerId={computer.computer_id}
           offline={offline}
           runtime={antigravityRuntime}
+          simpleMode={simpleMode}
           tenantId={tenantId}
         />
       ) : null}

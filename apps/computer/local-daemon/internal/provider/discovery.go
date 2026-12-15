@@ -21,17 +21,17 @@ import (
 )
 
 type RuntimeDiagnostic struct {
-	Type              string         `json:"type"`
-	Status            string         `json:"status"`
-	Protocol          string         `json:"protocol"`
-	CheckedAt         time.Time      `json:"checked_at"`
+	Type                     string         `json:"type"`
+	Status                   string         `json:"status"`
+	Protocol                 string         `json:"protocol"`
+	CheckedAt                time.Time      `json:"checked_at"`
 	Version                  string         `json:"version,omitempty"`
 	AvailableVersion         string         `json:"available_version,omitempty"`
 	AccountEmail             string         `json:"account_email,omitempty"`
 	ExecutableOverride       string         `json:"executable_override,omitempty"`
 	ExecutableOverrideSource string         `json:"executable_override_source,omitempty"`
 	Models                   []RuntimeModel `json:"models"`
-	ModelCatalogError string         `json:"model_catalog_error,omitempty"`
+	ModelCatalogError        string         `json:"model_catalog_error,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`
 	Error          *DiagnosticError `json:"error,omitempty"`
@@ -634,13 +634,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status == "ready" {
-		accountEmail := SanitizePublicAccountEmail(outcome.accountEmail)
-		if accountEmail == "" && kind == "antigravity" {
-			if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(environment); ok {
-				accountEmail = SanitizePublicAccountEmail(identity.Email)
-			}
-		}
-		observation.AccountEmail = accountEmail
+		observation.AccountEmail = resolveRuntimeAccountEmail(kind, outcome.accountEmail, environment)
 	} else {
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}

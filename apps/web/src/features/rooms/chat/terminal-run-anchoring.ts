@@ -1,3 +1,4 @@
+import { formatDateTime, formatShortTime } from "@/lib/date-format";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 
 export interface TimelineAnchorBlock {
@@ -171,4 +172,32 @@ export function anchorTerminalRunNotices<
   }
 
   return { beforeBlock, beforePending, trailing };
+}
+
+export function formatHistoricalTerminalRunTime(
+  anchorIso: string | undefined,
+  followingMessageMs: number | undefined,
+  locale: string,
+): string | undefined {
+  if (!anchorIso) return undefined;
+  const anchorMs = Date.parse(anchorIso);
+  if (!Number.isFinite(anchorMs)) return undefined;
+  if (
+    followingMessageMs !== undefined &&
+    Number.isFinite(followingMessageMs) &&
+    new Date(anchorMs).toDateString() !==
+      new Date(followingMessageMs).toDateString()
+  ) {
+    return formatDateTime(
+      anchorMs,
+      {
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        month: "short",
+      },
+      locale,
+    );
+  }
+  return formatShortTime(anchorMs, locale);
 }

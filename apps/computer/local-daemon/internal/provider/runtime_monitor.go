@@ -1131,13 +1131,7 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			accountEmail := SanitizePublicAccountEmail(outcome.accountEmail)
-			if accountEmail == "" && diagnostic.Type == "antigravity" {
-				if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(environment); ok {
-					accountEmail = SanitizePublicAccountEmail(identity.Email)
-				}
-			}
-			diagnostic.AccountEmail = accountEmail
+			diagnostic.AccountEmail = resolveRuntimeAccountEmail(diagnostic.Type, outcome.accountEmail, environment)
 		} else {
 			diagnostic.AccountEmail = ""
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}

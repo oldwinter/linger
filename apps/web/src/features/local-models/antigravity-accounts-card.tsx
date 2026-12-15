@@ -4,10 +4,8 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -19,8 +17,11 @@ import {
 import { runtimeOverrideEnvVarNames } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 
-type InventoryRuntime =
-  TeamHubLocalComputerPage["items"][number]["runtimes"][number];
+export interface AntigravityRuntimeIdentity {
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "config" | "env";
+}
 
 function formatResetCountdown(
   resetsAt: string,
@@ -98,16 +99,16 @@ export function AntigravityAccountsCard({
   computerId,
   offline,
   runtime,
+  simpleMode = false,
   tenantId,
 }: {
   computerId?: string;
   offline: boolean;
-  runtime?: InventoryRuntime;
+  runtime?: AntigravityRuntimeIdentity;
+  simpleMode?: boolean;
   tenantId: string;
 }) {
   const t = useT();
-  const interfaceMode = useInterfaceMode();
-  const simpleMode = interfaceMode?.simple === true;
   const { client } = useTeamHubRuntime();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
