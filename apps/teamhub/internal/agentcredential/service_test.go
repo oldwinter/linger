@@ -3,6 +3,7 @@ package agentcredential
 import (
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,16 @@ func TestResolvePrincipalSponsorActorID(t *testing.T) {
 					tc.agentType, tc.represented, tc.artifactOwner, tc.createdBy, got, tc.wantSponsorActor)
 			}
 		})
+	}
+}
+
+func TestActiveEnterpriseMembershipSQLUsesLocalComputerPrimaryKey(t *testing.T) {
+	t.Parallel()
+	sql := activeEnterpriseMembershipSQL("registration")
+	if !strings.Contains(sql, "lc.computer_id=registration.computer_id") {
+		t.Fatalf("activeEnterpriseMembershipSQL must join local_computers via computer_id, got:\n%s", sql)
+	}
+	if strings.Contains(sql, "lc.id=") {
+		t.Fatalf("activeEnterpriseMembershipSQL must not reference non-existent local_computers.id column:\n%s", sql)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -529,5 +531,146 @@ func TestBlindMailboxQuotaAntiStarvationAndErrorMapping(t *testing.T) {
 	}
 	if err := app.PeerRelay.AckEnvelope(context.Background(), alice.User.ID, "penv_bad\x00id"); err != peerrelay.ErrInvalidInput {
 		t.Fatalf("NUL ack envelope_id err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func newTestAppWithDB(t *testing.T, databaseURL string) (*server.App, *httptest.Server) {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeSelfHosted
+	cfg.DatabaseURL = databaseURL
+	cfg.DataDir = t.TempDir()
+
+	app, err := server.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ts := httptest.NewServer(app.Handler())
+	t.Cleanup(ts.Close)
+	return app, ts
+}
+
+func prepareBindPayload(t *testing.T, ts *httptest.Server, token string, priv []byte, hostID, pubB64 string) peerrelay.RegisterHostRequest {
+	t.Helper()
+	chResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts/challenge", token, peerrelay.HostChallengeRequest{
+		HostID:    hostID,
+		PublicKey: pubB64,
+	})
+	defer chResp.Body.Close()
+	if chResp.StatusCode != http.StatusOK {
+		t.Fatalf("host challenge status = %d, want 200", chResp.StatusCode)
+	}
+	var ch peerrelay.HostChallengeResponse
+	if err := json.NewDecoder(chResp.Body).Decode(&ch); err != nil {
+		t.Fatalf("decode challenge: %v", err)
+	}
+	serverPub, err := base64.RawURLEncoding.DecodeString(ch.ServerPublicKey)
+	if err != nil {
+		t.Fatalf("decode server pub: %v", err)
+	}
+	proof, err := peerrelay.ComputeHostBindProof(priv, serverPub, ch.ChallengeID, ch.Nonce, hostID, pubB64)
+	if err != nil {
+		t.Fatalf("ComputeHostBindProof: %v", err)
+	}
+	return peerrelay.RegisterHostRequest{
+		HostID:      hostID,
+		PublicKey:   pubB64,
+		ChallengeID: ch.ChallengeID,
+		ProofB64:    proof,
+	}
+}
+
+func TestBindHostConcurrentFirstBindIdempotentAndConflict(t *testing.T) {
+	dbURL := os.Getenv("COMPANION_CLOUD_TEST_PG_URL")
+	if dbURL == "" {
+		dbURL = "sqlite://" + t.TempDir() + "/companion-concurrent.db"
+	}
+	app, ts := newTestAppWithDB(t, dbURL)
+	runSuffix := time.Now().UTC().Format("20060102150405.000000000")
+	alice := registerUser(t, app, "alice-race-"+runSuffix+"@example.test")
+	bob := registerUser(t, app, "bob-race-"+runSuffix+"@example.test")
+
+	const (
+		rounds      = 10
+		concurrency = 16
+	)
+
+	// 1. Same owner racing first-time binds for the same host_id must all return 200 (never 500).
+	for round := 0; round < rounds; round++ {
+		priv, hostID, pubB64 := testHostIdentity(t)
+		reqs := make([]peerrelay.RegisterHostRequest, concurrency)
+		for i := 0; i < concurrency; i++ {
+			reqs[i] = prepareBindPayload(t, ts, alice.AccessToken, priv, hostID, pubB64)
+		}
+
+		start := make(chan struct{})
+		statuses := make([]int, concurrency)
+		var wg sync.WaitGroup
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				resp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", alice.AccessToken, reqs[idx])
+				statuses[idx] = resp.StatusCode
+				resp.Body.Close()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		for i, code := range statuses {
+			if code != http.StatusOK {
+				t.Fatalf("same-owner round %d goroutine %d status = %d, want 200 (statuses=%v)", round, i, code, statuses)
+			}
+		}
+	}
+
+	// 2. Two distinct owners racing first-time bind for the same host_id must return
+	// strictly 200 for the winning owner and 403 HOST_OWNED_BY_OTHER for the losing owner (never 500).
+	for round := 0; round < 5; round++ {
+		priv, hostID, pubB64 := testHostIdentity(t)
+		reqs := make([]peerrelay.RegisterHostRequest, concurrency)
+		tokens := make([]string, concurrency)
+		for i := 0; i < concurrency; i++ {
+			if i%2 == 0 {
+				tokens[i] = alice.AccessToken
+			} else {
+				tokens[i] = bob.AccessToken
+			}
+			reqs[i] = prepareBindPayload(t, ts, tokens[i], priv, hostID, pubB64)
+		}
+
+		start := make(chan struct{})
+		statuses := make([]int, concurrency)
+		var wg sync.WaitGroup
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				resp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", tokens[idx], reqs[idx])
+				statuses[idx] = resp.StatusCode
+				resp.Body.Close()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		okCount, forbiddenCount := 0, 0
+		for i, code := range statuses {
+			switch code {
+			case http.StatusOK:
+				okCount++
+			case http.StatusForbidden:
+				forbiddenCount++
+			default:
+				t.Fatalf("cross-owner round %d goroutine %d status = %d, want 200 or 403 (statuses=%v)", round, i, code, statuses)
+			}
+		}
+		if okCount != concurrency/2 || forbiddenCount != concurrency/2 {
+			t.Fatalf("cross-owner round %d ok=%d forbidden=%d, want %d/%d", round, okCount, forbiddenCount, concurrency/2, concurrency/2)
+		}
 	}
 }

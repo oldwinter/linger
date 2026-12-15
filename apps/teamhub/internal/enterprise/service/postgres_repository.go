@@ -523,7 +523,7 @@ func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, params Upda
 		sessionRows, sessErr := tx.Query(ctx, `
 			UPDATE auth_sessions
 			SET revoked_at = COALESCE(revoked_at, now()),
-			    revoked_reason = CASE WHEN revoked_at IS NULL THEN 'suspended' ELSE revoked_reason END
+			    revoked_reason = CASE WHEN revoked_at IS NULL THEN 'admin_revoked' ELSE revoked_reason END
 			WHERE account_id = $1 AND revoked_at IS NULL
 			RETURNING token_hash`, current.AccountID)
 		if sessErr != nil {
@@ -555,7 +555,7 @@ func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, params Upda
 				        AND (created_by_actor_id = $2
 				          OR represented_human_actor_id = $2
 				          OR user_artifact_owner_actor_id = $2
-				          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+				          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
 				  )`, params.TenantID, current.ActorID.String); rtErr != nil {
 				return Member{}, mapPGError(rtErr)
 			}
@@ -712,7 +712,7 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 			        AND (created_by_actor_id = $2
 			          OR represented_human_actor_id = $2
 			          OR user_artifact_owner_actor_id = $2
-			          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+			          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
 			  )`,
 			params.TenantID, target.ActorID.String)
 		if err != nil {
@@ -731,7 +731,7 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 			        AND (created_by_actor_id = $2
 			          OR represented_human_actor_id = $2
 			          OR user_artifact_owner_actor_id = $2
-			          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+			          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
 			  )`,
 			params.TenantID, target.ActorID.String); err != nil {
 			return OffboardResult{}, mapPGError(err)
@@ -747,7 +747,7 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 			  AND (created_by_actor_id = $2
 			    OR represented_human_actor_id = $2
 			    OR user_artifact_owner_actor_id = $2
-			    OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))`,
+			    OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))`,
 			params.TenantID, target.ActorID.String)
 		if err != nil {
 			return OffboardResult{}, mapPGError(err)
