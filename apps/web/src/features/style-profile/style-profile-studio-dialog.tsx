@@ -84,9 +84,12 @@ export function StyleProfileStudioDialog({
     enabled: Boolean(tenantId),
     retry: false,
   });
+  const computerItems = Array.isArray(computersQuery.data?.items)
+    ? computersQuery.data.items
+    : [];
   const primaryComputerId =
-    computersQuery.data?.items.find((c) => c.status === "online")
-      ?.computer_id ?? computersQuery.data?.items[0]?.computer_id;
+    computerItems.find((c) => c?.status === "online")?.computer_id ??
+    computerItems[0]?.computer_id;
 
   const vaultsQuery = useQuery({
     queryFn: ({ signal }) =>
@@ -108,8 +111,14 @@ export function StyleProfileStudioDialog({
   });
 
   const activeHelpers = useMemo(() => {
-    const items = (agentsQuery.data?.items ?? []).filter(
-      (agent) => agent.status === "active" && agent.agent_type !== "anotherme",
+    const rawItems = Array.isArray(agentsQuery.data?.items)
+      ? agentsQuery.data.items
+      : [];
+    const items = rawItems.filter(
+      (agent) =>
+        Boolean(agent) &&
+        agent.status === "active" &&
+        agent.agent_type !== "anotherme",
     );
     if (!focusAgentId) return items;
     return [...items].sort((a, b) =>
@@ -134,7 +143,12 @@ export function StyleProfileStudioDialog({
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  const effectiveMarkdown = draftMarkdown ?? styleQuery.data?.markdown ?? "";
+  const effectiveMarkdown =
+    draftMarkdown ??
+    (typeof styleQuery.data?.markdown === "string"
+      ? styleQuery.data.markdown
+      : "");
+  const saveInFlightRef = useRef(false);
 
   async function readLocalFiles(
     fileList: FileList | null,
@@ -239,7 +253,22 @@ export function StyleProfileStudioDialog({
       setDraftMarkdown(saved.markdown);
       setSavedNotice(true);
     },
+    onSettled: () => {
+      saveInFlightRef.current = false;
+    },
   });
+
+  function handleSaveProfile() {
+    if (
+      saveInFlightRef.current ||
+      saveMutation.isPending ||
+      !effectiveMarkdown.trim()
+    ) {
+      return;
+    }
+    saveInFlightRef.current = true;
+    saveMutation.mutate(effectiveMarkdown);
+  }
 
   const saveErrorMessage = saveMutation.error
     ? saveMutation.error instanceof TeamHubError &&
@@ -248,7 +277,9 @@ export function StyleProfileStudioDialog({
       : t(m.saveFailed)
     : null;
 
-  const vaults = vaultsQuery.data?.items ?? [];
+  const vaults = Array.isArray(vaultsQuery.data?.items)
+    ? vaultsQuery.data.items.filter(Boolean)
+    : [];
 
   return (
     <ModalDialog
@@ -274,7 +305,7 @@ export function StyleProfileStudioDialog({
               data-testid="style-profile-save-button"
               disabled={!effectiveMarkdown.trim()}
               loading={saveMutation.isPending}
-              onClick={() => saveMutation.mutate(effectiveMarkdown)}
+              onClick={handleSaveProfile}
               tone="primary"
               type="button"
             >
@@ -351,7 +382,9 @@ export function StyleProfileStudioDialog({
                           {vault.label || vault.vault_name}
                         </span>
                         <span className="text-2xs text-app-muted">
-                          {vault.note_count} notes
+                          {t(m.sourceVaultNotesCount, {
+                            count: vault.note_count,
+                          })}
                         </span>
                       </label>
                       {checked ? (
@@ -600,6 +633,7 @@ function HelperStyleMountRow({
   });
 
   const mountedSource = findMountedStyleProfileSource(sourcesQuery.data ?? []);
+  const toggleInFlightRef = useRef(false);
 
   const toggleMutation = useMutation({
     mutationFn: async () => {
@@ -617,7 +651,22 @@ function HelperStyleMountRow({
         });
       }
     },
+    onSettled: () => {
+      toggleInFlightRef.current = false;
+    },
   });
+
+  function handleToggleMount() {
+    if (
+      toggleInFlightRef.current ||
+      toggleMutation.isPending ||
+      (!mountedSource && !markdown.trim())
+    ) {
+      return;
+    }
+    toggleInFlightRef.current = true;
+    toggleMutation.mutate();
+  }
 
   return (
     <div
@@ -639,7 +688,7 @@ function HelperStyleMountRow({
         data-testid={`style-mount-toggle-${agentId}`}
         disabled={!mountedSource && !markdown.trim()}
         loading={toggleMutation.isPending}
-        onClick={() => toggleMutation.mutate()}
+        onClick={handleToggleMount}
         size="compact"
         tone={mountedSource ? "ghost" : "secondary"}
         type="button"

@@ -471,4 +471,26 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       0,
     );
   });
+
+  it("renders cards with unknown forward source enum and null mute items without crashing (#1520)", async () => {
+    const unknownSourceItem: ActionHomeItem = {
+      can_mute: false,
+      category: "calendar_conflict",
+      created_at: "2026-12-15T09:00:00Z",
+      fact: "Two meetings overlap at 14:00",
+      id: "future:cal_1",
+      priority: "normal",
+      source: "calendar_conflict_v2" as ActionHomeItem["source"],
+      verb_kind: "review",
+    };
+    const harness = createHarness([unknownSourceItem]);
+    harness.renderWithProviders(<SimpleHomeActionDesk tenantId="tenant_1" />);
+
+    expect(
+      await screen.findByTestId("action-home-card-future:cal_1"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Two meetings overlap at 14:00"),
+    ).toBeInTheDocument();
+  });
 });

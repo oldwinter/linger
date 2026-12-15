@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { type ReactNode, useMemo, useState } from "react";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";

@@ -20,6 +20,7 @@ import {
   type AutoReviewEvaluateResponse,
   type AutoReviewOverviewResponse,
   createAutoReviewClient,
+  normalizeAutoReviewOverview,
 } from "./api";
 import { autoreviewMessages as m } from "./autoreview.messages";
 import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
@@ -45,6 +46,8 @@ function boundaryLabel(
       return m.boundaryPaymentSpend;
     case "security_policy_mutation":
       return m.boundarySecurityPolicyMutation;
+    default:
+      return m.boundaryUnknown;
   }
 }
 
@@ -87,7 +90,13 @@ export function AutoreviewConsoleSection({
     retry: false,
   });
 
-  const overview = overviewQuery.data;
+  const overview = useMemo(
+    () =>
+      overviewQuery.data
+        ? normalizeAutoReviewOverview(overviewQuery.data)
+        : undefined,
+    [overviewQuery.data],
+  );
 
   const [rpmDraft, setRpmDraft] = useState("15");
   const [rphDraft, setRphDraft] = useState("80");
@@ -106,13 +115,10 @@ export function AutoreviewConsoleSection({
 
   useEffect(() => {
     if (!overview) return;
-    setRpmDraft(
-      String(overview.config.circuit_breaker.max_requests_per_minute),
-    );
-    setRphDraft(String(overview.config.circuit_breaker.max_requests_per_hour));
-    setConsecDraft(
-      String(overview.config.circuit_breaker.consecutive_error_threshold),
-    );
+    const breaker = overview.config?.circuit_breaker;
+    setRpmDraft(String(breaker?.max_requests_per_minute ?? 15));
+    setRphDraft(String(breaker?.max_requests_per_hour ?? 80));
+    setConsecDraft(String(breaker?.consecutive_error_threshold ?? 3));
   }, [overview]);
 
   const saveConfigMutation = useMutation({
@@ -246,6 +252,18 @@ export function AutoreviewConsoleSection({
 
   const entLock = overview.enterprise_lock;
   const modelStatus = overview.local_model_status;
+  const personalRules = Array.isArray(overview.personal_rules)
+    ? overview.personal_rules
+    : [];
+  const irreversibleBoundaries = Array.isArray(overview.irreversible_boundaries)
+    ? overview.irreversible_boundaries
+    : [];
+  const autonomyCategories = Array.isArray(overview.autonomy_categories)
+    ? overview.autonomy_categories
+    : [];
+  const circuitBreakerAlerts = Array.isArray(overview.circuit_breaker_alerts)
+    ? overview.circuit_breaker_alerts
+    : [];
 
   return (
     <section
@@ -332,7 +350,7 @@ export function AutoreviewConsoleSection({
       ) : null}
 
       <OutboundBreakerAlertBanner
-        alerts={overview.circuit_breaker_alerts}
+        alerts={circuitBreakerAlerts}
         isResetting={resetBreakerMutation.isPending}
         onResetAll={() => resetBreakerMutation.mutate("*")}
         onResetTarget={(target) => resetBreakerMutation.mutate(target)}
@@ -487,13 +505,13 @@ export function AutoreviewConsoleSection({
           </div>
         </div>
 
-        {overview.personal_rules.length === 0 ? (
+        {personalRules.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             {t(m.rulesEmptyState)}
           </p>
         ) : (
           <ul className="flex flex-col gap-2">
-            {overview.personal_rules.map((rule) => (
+            {personalRules.map((rule) => (
               <li
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs"
                 data-testid={`autoreview-rule-${rule.id}`}
@@ -510,7 +528,7 @@ export function AutoreviewConsoleSection({
                   <span className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
                     {rule.instruction}
                   </span>
-                  {rule.domains?.length ? (
+                  {Array.isArray(rule.domains) && rule.domains.length > 0 ? (
                     <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                       {rule.domains.join(", ")}
                     </span>
@@ -564,7 +582,7 @@ export function AutoreviewConsoleSection({
             {t(m.irreversibleBoundariesHeading)}
           </p>
           <div className="flex flex-wrap gap-1.5">
-            {overview.irreversible_boundaries.map((boundary) => (
+            {irreversibleBoundaries.map((boundary) => (
               <span
                 className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground"
                 data-testid={`irreversible-boundary-${boundary}`}
@@ -577,13 +595,13 @@ export function AutoreviewConsoleSection({
           </div>
         </div>
 
-        {overview.autonomy_categories.length === 0 ? (
+        {autonomyCategories.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             {t(m.autonomyEmptyState)}
           </p>
         ) : (
           <ul className="flex flex-col gap-2">
-            {overview.autonomy_categories.map((cat) => (
+            {autonomyCategories.map((cat) => (
               <li
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
                 data-testid={`autonomy-category-${cat.category}`}

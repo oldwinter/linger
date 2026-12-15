@@ -1,3 +1,4 @@
+import "@/app/network-activity.css";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";

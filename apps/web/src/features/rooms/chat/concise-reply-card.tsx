@@ -18,7 +18,6 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { modeMessages } from "../interface-mode/mode.messages";
-import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
   analyzeConciseReply,
   type ConciseVisualCard,
@@ -290,78 +289,5 @@ export function ConciseReplyCard({
         </div>
       ) : null}
     </div>
-  );
-}
-
-/**
- * Renders either the Simple Mode concise rhythm card or standard MessageMarkdown
- * depending on the active workspace interface mode and author kind.
- */
-export function AdaptiveMessageBody({
-  authorKind,
-  body,
-  documentTitles,
-  hasCard,
-  mentions,
-  onOpenActor,
-  onOpenMessageFile,
-  onOpenUrl,
-  onQuickFollowUp,
-  segments,
-}: {
-  readonly authorKind: "agent" | "human";
-  readonly body: string;
-  readonly documentTitles: Readonly<Record<string, string>>;
-  readonly hasCard: boolean;
-  readonly mentions?: TeamHubActorRef[];
-  readonly onOpenActor?: (actorId: string) => void;
-  readonly onOpenMessageFile: (document: TeamHubMessageDocumentSegment) => void;
-  readonly onOpenUrl?: (url: string) => void;
-  readonly onQuickFollowUp?: (prompt: string) => void;
-  readonly segments?: TeamHubMessageSegment[];
-}) {
-  const interfaceMode = useInterfaceMode();
-  const onOpenDocument = (document: TeamHubMessageDocumentSegment) =>
-    onOpenMessageFile({
-      ...document,
-      content:
-        documentTitles[document.document_id] ??
-        (typeof document.content === "string" ? document.content.slice(1) : ""),
-    });
-  if (
-    interfaceMode?.simple &&
-    (interfaceMode.replyRhythm ?? "concise") === "concise" &&
-    authorKind === "agent" &&
-    !hasCard
-  ) {
-    return (
-      <ConciseReplyCard
-        body={body}
-        documentTitles={documentTitles}
-        mentions={mentions}
-        onOpenActor={onOpenActor}
-        onOpenDocument={onOpenDocument}
-        onOpenUrl={onOpenUrl}
-        onQuickFollowUp={onQuickFollowUp}
-        onSwitchToDetailed={
-          interfaceMode.setReplyRhythm
-            ? () => interfaceMode.setReplyRhythm?.("detailed")
-            : undefined
-        }
-        segments={segments}
-      />
-    );
-  }
-  return (
-    <MessageMarkdown
-      authorKind={authorKind}
-      body={body}
-      documentTitles={documentTitles}
-      mentions={mentions}
-      onOpenActor={onOpenActor}
-      onOpenDocument={onOpenDocument}
-      onOpenUrl={onOpenUrl}
-      segments={segments}
-    />
   );
 }

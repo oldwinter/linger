@@ -40,6 +40,10 @@ export const styleProfileMessages = defineMessages("styleProfile", {
   sourceVaultsEmpty:
     "No mounted local vaults yet. You can still pick local Markdown notes or paste sent messages below.",
   sourceVaultSubpathPlaceholder: "Optional folder prefix (e.g. Writing/)",
+  sourceVaultNotesCount: {
+    one: "{count} note",
+    other: "{count} notes",
+  },
   sourceFilesLabel: "Local Markdown or text notes",
   sourceFilesHint:
     "Read directly in your browser without uploading files anywhere.",

@@ -1,7 +1,7 @@
 import type { TeamHubRoom } from "@/features/teamhub/teamhub-types";
 import { meetingsQueryKey } from "@/features/memory/memory-queries";
 import { refreshQueriesInBackground } from "@/features/teamhub/background-query-refresh";
-import { captureQuickNotesQueryKey } from "./message-meeting-notes";
+import { captureQuickNotesQueryKey } from "./capture-quick-notes-query-key";
 import { roomBackgroundTasksQueryKey } from "./use-room-background-tasks";
 import { roomWorkItemsQueryKey } from "./use-room-work-items";
 import type {
@@ -19,7 +19,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-queries";
+import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-query-keys";
 
 import {
   roomDocumentsQueryKey,

@@ -35,6 +35,8 @@ function sourceIcon(source: ActionHomeItem["source"]) {
       return Plug01Icon;
     case "due_followup":
       return Clock01Icon;
+    default:
+      return AlertCircleIcon;
   }
 }
 

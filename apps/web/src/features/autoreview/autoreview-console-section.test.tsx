@@ -122,7 +122,7 @@ function makeClient(
   return {
     deleteRule: vi.fn().mockResolvedValue({
       deleted: true,
-      personal_rules: overview.personal_rules.filter(
+      personal_rules: (overview.personal_rules ?? []).filter(
         (r) => r.id !== "rule_ask_1",
       ),
       rule_id: "rule_ask_1",
@@ -285,5 +285,26 @@ describe("AutoreviewConsoleSection", () => {
     expect(
       screen.queryByTestId("outbound-breaker-alert-banner"),
     ).not.toBeInTheDocument();
+  });
+
+  it("handles Go null fields and unknown forward irreversible_boundaries enum without crashing (#1513)", async () => {
+    const client = makeClient({
+      autonomy_categories: null,
+      circuit_breaker_alerts: null,
+      config: null,
+      enterprise_lock: null,
+      irreversible_boundaries: ["future_credential_export_v2"],
+      local_model_status: null,
+      online: true,
+      personal_rules: null,
+    } as unknown as AutoReviewOverviewResponse);
+    renderConsole(client);
+
+    expect(
+      await screen.findByTestId("autoreview-console-section"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("irreversible-boundary-future_credential_export_v2"),
+    ).toHaveTextContent("Protected irreversible boundary");
   });
 });

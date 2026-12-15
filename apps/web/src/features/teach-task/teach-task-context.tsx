@@ -1,9 +1,7 @@
 import {
-  createContext,
   lazy,
   Suspense,
   useCallback,
-  useContext,
   useMemo,
   useState,
   type ReactNode,
@@ -13,25 +11,20 @@ import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
+import {
+  TeachTaskContext,
+  useOptionalTeachTask,
+  type TeachTaskContextValue,
+} from "./teach-task-context-value";
 import type { TeachTaskOpenRequest } from "./types";
+
+export { useOptionalTeachTask, type TeachTaskContextValue };
 
 const LazyTeachTaskStudioModal = lazy(() =>
   import("./teach-task-studio").then((module) => ({
     default: module.TeachTaskStudioModal,
   })),
 );
-
-export interface TeachTaskContextValue {
-  readonly isOpen: boolean;
-  readonly openStudio: (request: TeachTaskOpenRequest) => void;
-  readonly closeStudio: () => void;
-}
-
-const TeachTaskContext = createContext<TeachTaskContextValue | null>(null);
-
-export function useOptionalTeachTask(): TeachTaskContextValue | null {
-  return useContext(TeachTaskContext);
-}
 
 export function TeachTaskProvider({
   accountId,

@@ -36,7 +36,12 @@ export function presentDirectRoomMessage(
   message: TeamHubMessage,
   peer?: TeamHubActorRef,
 ): TeamHubMessage {
-  if (!peer || message.author.kind !== "human") {
+  if (
+    !peer ||
+    message.author?.kind !== "human" ||
+    !Array.isArray(message.segments) ||
+    message.segments.length === 0
+  ) {
     return message;
   }
   const [mention, ...rest] = message.segments;
@@ -48,7 +53,11 @@ export function presentDirectRoomMessage(
     return message;
   }
   const segments = dropLeadingWhitespace(rest);
-  const raw_message = segments.map((segment) => segment.content).join("");
+  const raw_message = segments
+    .map((segment) =>
+      typeof segment?.content === "string" ? segment.content : "",
+    )
+    .join("");
   if (!segments.length || !raw_message) {
     return message;
   }
@@ -75,10 +84,10 @@ function dropLeadingWhitespace(
   segments: TeamHubMessageSegment[],
 ): TeamHubMessageSegment[] {
   const first = segments[0];
-  if (!first) {
+  if (!first || typeof first !== "object") {
     return segments;
   }
-  if (first.type !== "text") {
+  if (first.type !== "text" || typeof first.content !== "string") {
     return segments;
   }
   const content = first.content.replace(/^\s+/, "");

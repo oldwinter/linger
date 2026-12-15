@@ -11,6 +11,7 @@ import {
   localizeActionHomeMuteLabel,
   mergeActionHomeMuteRules,
   normalizeActionHomeFeed,
+  normalizeActionHomeMuteRules,
   resolveActionHomeDetailPath,
 } from "./action-home-model";
 import type { ActionHomeItem, ActionHomeMuteRule } from "./types";
@@ -218,5 +219,42 @@ describe("action-home model and terminology guards", () => {
         verb_kind: "send_draft",
       }),
     ).toBe("/t/ten_1/rooms/room_1/chat?message=msg_1");
+  });
+
+  it("handles null muted_at, null label, and null entries in mute rules safely (#1520)", () => {
+    const normalized = normalizeActionHomeMuteRules([
+      null,
+      {
+        category: "connector_expired",
+        label: null as unknown as string,
+        muted_at: null as unknown as string,
+        rule_key: "connector_alert.gmail",
+        source: "connector_alert",
+      },
+    ]);
+    expect(normalized).toHaveLength(1);
+    expect(localizeActionHomeMuteLabel(normalized[0]!, translate)).toBeTruthy();
+
+    const merged = mergeActionHomeMuteRules(
+      [
+        {
+          category: "connector_expired",
+          label: null as unknown as string,
+          muted_at: null as unknown as string,
+          rule_key: "connector_alert.gmail",
+          source: "connector_alert",
+        },
+      ],
+      [
+        {
+          category: "code_health",
+          label: "Cleanup",
+          muted_at: "2026-12-15T09:00:00Z",
+          rule_key: "look_around.code_health",
+          source: "look_around",
+        },
+      ],
+    );
+    expect(merged).toHaveLength(2);
   });
 });

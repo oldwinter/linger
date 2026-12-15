@@ -94,6 +94,24 @@ describe("Direct Room Message compatibility", () => {
       },
     ]);
   });
+
+  it("returns the message safely when Go serializes segments as null or omits it (#1434)", () => {
+    const nullSegmentsMessage = {
+      ...directMessage(),
+      segments: null as unknown as TeamHubMessage["segments"],
+    };
+    expect(presentDirectRoomMessage(nullSegmentsMessage, peer)).toBe(
+      nullSegmentsMessage,
+    );
+
+    const missingSegmentsMessage = {
+      ...directMessage(),
+      segments: undefined as unknown as TeamHubMessage["segments"],
+    };
+    expect(presentDirectRoomMessage(missingSegmentsMessage, peer)).toBe(
+      missingSegmentsMessage,
+    );
+  });
 });
 
 function directMessage(): TeamHubMessage {

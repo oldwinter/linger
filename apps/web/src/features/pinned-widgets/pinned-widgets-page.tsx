@@ -446,7 +446,7 @@ export function PinnedWidgetsPage() {
                 variant="full"
                 widget={widget}
               />
-            ) : widget.summary_json.briefing ? (
+            ) : widget.summary_json?.briefing ? (
               <article
                 key={widget.id}
                 className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-5"

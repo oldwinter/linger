@@ -15,6 +15,8 @@ import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { HelperStyleProfileSection } from "./helper-style-profile-section";
+import { PersonalStyleProfileCard } from "./personal-style-profile-card";
 import { StyleProfileStudioDialog } from "./style-profile-studio-dialog";
 
 afterEach(() => {
@@ -191,5 +193,139 @@ describe("StyleProfileStudioDialog (100% local, Air-Gapped safe)", () => {
       source_kind: "note",
       title: "Personal Writing Style Profile",
     });
+  });
+
+  it("survives {exists: true, markdown: null} on entry cards and blocks same-tick double submit on save/mount (#1487)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let putCalls = 0;
+    let attachCalls = 0;
+    const resolvers: { put?: () => void; attach?: () => void } = {};
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/style-profile", () => ({
+      exists: true,
+      markdown: null as unknown as string,
+      mirror_path: "profile/style-profile.md",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      has_more: false,
+      items: [
+        {
+          actor: {
+            created_at: "2026-12-01T00:00:00Z",
+            display_name: "Writer",
+            id: "actor-writer-2",
+            kind: "agent",
+            tenant_id: "t-1",
+          },
+          agent_management_id: "mgmt-2",
+          agent_type: "general",
+          configuration_revision: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          created_by: {
+            created_at: "2026-12-01T00:00:00Z",
+            display_name: "Owner",
+            id: "actor-owner",
+            kind: "human",
+            tenant_id: "t-1",
+          },
+          description: "Draft replies",
+          helper_purpose: "ongoing_help",
+          instructions: "Draft concise emails.",
+          runtime: {
+            agent_id: "actor-writer-2",
+            engine: "claude",
+            model_id: "claude-sonnet-4-5",
+            placement: { computer_id: "comp-1", mode: "local" },
+          },
+          status: "active",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      () => ({ items: [] }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/style-profile",
+      async ({ body }) => {
+        putCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvers.put = resolve;
+        });
+        return {
+          exists: true,
+          markdown: (body as { markdown: string }).markdown,
+          mirror_path: "profile/style-profile.md",
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      async () => {
+        attachCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvers.attach = resolve;
+        });
+        return {
+          created_at: "2026-12-15T00:00:00Z",
+          id: "src-lock-1",
+          source_kind: "note",
+          title: "Personal Writing Style Profile",
+        };
+      },
+    );
+
+    const queryClient = createAppQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider>
+            <MemoryRouter>
+              <PersonalStyleProfileCard tenantId="t-1" />
+              <HelperStyleProfileSection
+                agentActorId="actor-writer-2"
+                canEdit
+                tenantId="t-1"
+              />
+              <StyleProfileStudioDialog onClose={vi.fn()} tenantId="t-1" />
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("personal-style-profile-card"),
+    ).toBeVisible();
+    expect(screen.getByTestId("helper-style-profile-section")).toBeVisible();
+
+    const editor = await screen.findByTestId("style-profile-markdown-editor");
+    fireEvent.change(editor, {
+      target: { value: "# My Style\nShort sentences." },
+    });
+
+    const saveBtn = screen.getByTestId("style-profile-save-button");
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+
+    const mountBtn = await screen.findByTestId(
+      "style-mount-toggle-actor-writer-2",
+    );
+    fireEvent.click(mountBtn);
+    fireEvent.click(mountBtn);
+
+    await waitFor(() => {
+      expect(putCalls).toBe(1);
+      expect(attachCalls).toBe(1);
+    });
+    resolvers.put?.();
+    resolvers.attach?.();
   });
 });

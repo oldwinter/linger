@@ -161,7 +161,9 @@ export function TrustNetworkPage() {
   const [selectedGroupId, setSelectedGroupId] = useState("");
   const [groupMsgBody, setGroupMsgBody] = useState("");
 
-  const groups = groupsQuery.data?.items ?? [];
+  const groups = Array.isArray(groupsQuery.data?.items)
+    ? groupsQuery.data.items.filter(Boolean)
+    : [];
   const effectiveGroupId = selectedGroupId || groups[0]?.id || "";
   const groupMessagesQuery = useQuery({
     ...trustGroupMessagesQueryOptions(client, tenantId, effectiveGroupId),
@@ -220,10 +222,16 @@ export function TrustNetworkPage() {
   }
 
   const status = statusQuery.data;
-  const invites = invitesQuery.data?.items ?? [];
-  const peers = peersQuery.data?.items ?? [];
+  const invites = Array.isArray(invitesQuery.data?.items)
+    ? invitesQuery.data.items.filter(Boolean)
+    : [];
+  const peers = Array.isArray(peersQuery.data?.items)
+    ? peersQuery.data.items.filter(Boolean)
+    : [];
   const activePeers = peers.filter((p) => p.status === "active");
-  const exchanges = exchangesQuery.data?.items ?? [];
+  const exchanges = Array.isArray(exchangesQuery.data?.items)
+    ? exchangesQuery.data.items.filter(Boolean)
+    : [];
   const pendingApprovals = exchanges.filter(
     (ex) => ex.status === "pending_owner_approval",
   );
@@ -416,10 +424,11 @@ export function TrustNetworkPage() {
         <div className="space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
           <p className="font-mono text-xs text-foreground">
-            {status.identity.host_id}
+            {status.identity?.host_id || "—"}
           </p>
           <p className="text-[11px] text-muted-foreground">
-            {t(m.fingerprintLabel)}: {status.identity.safety_fingerprint}
+            {t(m.fingerprintLabel)}:{" "}
+            {status.identity?.safety_fingerprint || "—"}
           </p>
         </div>
         <div className="space-y-0.5">
@@ -1072,7 +1081,10 @@ export function TrustNetworkPage() {
                       </p>
                       <p className="font-mono text-[11px] text-muted-foreground">
                         {ex.direction} · {ex.protocol} ·{" "}
-                        {ex.payload_sha256.slice(0, 16)}…
+                        {typeof ex.payload_sha256 === "string" &&
+                        ex.payload_sha256
+                          ? `${ex.payload_sha256.slice(0, 16)}…`
+                          : "—"}
                       </p>
                     </div>
                     <StatusPill

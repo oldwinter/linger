@@ -1,0 +1,184 @@
+/* Lazy-loaded system monitor network activity flow styles. */
+
+/* Observed transfers. Only a confirmed LAN or Internet peer crosses the rule. */
+.network-graph {
+  container-type: inline-size;
+  position: relative;
+  padding-top: 20px;
+}
+.network-boundary {
+  position: absolute;
+  left: 68%;
+  inset-block: 0;
+  border-left: 1px dashed var(--telemetry-kv);
+}
+.network-boundary span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.network-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 62px;
+  padding-block: 4px;
+  text-align: left;
+  border-radius: 10px;
+}
+.network-row:hover,
+.network-row[aria-pressed="true"] {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.network-row[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.network-source {
+  width: 24%;
+}
+.network-branch {
+  display: block;
+  position: relative;
+  height: 40px;
+  width: 18%;
+}
+.network-branch[data-crossing="true"] {
+  width: 49%;
+}
+.network-end {
+  width: 25%;
+  padding-left: 1%;
+  overflow-wrap: anywhere;
+}
+.network-question,
+.network-halt {
+  display: inline-grid;
+  place-content: center;
+  border: 1px dashed currentColor;
+  border-radius: 100%;
+  width: 15px;
+  height: 15px;
+}
+.network-next {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.network-next::before {
+  content: "";
+  width: 18px;
+  border-bottom: 1px dashed;
+}
+.network-halt {
+  border-style: solid;
+}
+.network-halt::before {
+  content: "";
+  width: 7px;
+  height: 2px;
+  background: currentColor;
+}
+.network-direction {
+  position: absolute;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 16px;
+  top: 0;
+  left: 38%;
+}
+[data-direction="down"] .network-direction {
+  top: 60%;
+  left: 48%;
+}
+.network-pulse {
+  position: absolute;
+  border-radius: 100%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  transform: translate(-50%, -50%);
+  animation: network-transfer 910ms linear forwards;
+}
+[data-direction="down"] .network-pulse {
+  animation-direction: reverse;
+}
+@keyframes network-transfer {
+  from {
+    left: 0;
+    top: 75%;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  25% {
+    left: 25%;
+    top: 69%;
+  }
+  75% {
+    left: 75%;
+    top: 31%;
+  }
+  90% {
+    opacity: 1;
+  }
+  to {
+    left: 100%;
+    top: 25%;
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .network-pulse {
+    display: none;
+    animation: none;
+  }
+}
+.network-scrub {
+  appearance: none;
+  background: transparent;
+}
+.network-scrub::-webkit-slider-runnable-track {
+  height: 1px;
+  background: currentColor;
+}
+.network-scrub::-webkit-slider-thumb {
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 100%;
+  background: currentColor;
+}
+@container (max-width: 650px) {
+  .network-row {
+    min-height: 80px;
+    flex-wrap: wrap;
+  }
+  .network-source {
+    width: 66%;
+    padding: 4px 6px;
+  }
+  .network-branch {
+    width: 22%;
+    margin-left: 4%;
+  }
+  .network-branch[data-crossing="true"] {
+    width: 66%;
+    margin-top: 20px;
+    margin-left: 4%;
+  }
+  .network-end {
+    width: 40%;
+  }
+  .network-branch[data-crossing="true"] + .network-end {
+    width: 30%;
+  }
+  .network-source:has(+ .network-branch[data-crossing="true"]) {
+    margin-bottom: -28px;
+    width: 62%;
+    z-index: 1;
+  }
+  .network-row:has(.network-branch[data-crossing="false"]) .network-source {
+    margin-right: 34%;
+  }
+}

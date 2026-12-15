@@ -92,7 +92,6 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { AgentStatusAvatar } from "../members/agent-status-avatar";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { MessageAuthorHeader } from "./message-author-header";
-import { saveMessageToPocketNote } from "../pocket-notes/save-message-to-pocket-note";
 import { roomMessageUrl } from "../room-routes";
 import { useRoomRenderTiming } from "../room-render-timing";
 import {
@@ -109,9 +108,8 @@ import { OwnMessageReceipts } from "./own-message-receipts";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
-import { MessageMeetingNotes } from "./message-meeting-notes";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
-import { AdaptiveMessageBody } from "./concise-reply-card";
+import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
 import * as pointChat from "./point-chat-context-chip";
 import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
@@ -147,6 +145,10 @@ const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
 
 const MessageMailCanvas = lazy(async () => ({
   default: (await import("./message-mail-canvas")).MessageMailCanvas,
+}));
+
+const LazyMessageMeetingNotes = lazy(async () => ({
+  default: (await import("./message-meeting-notes")).MessageMeetingNotes,
 }));
 
 export interface PendingRoomMessage {
@@ -710,11 +712,15 @@ function ConversationMessageRow({
     }
     if (block.kind === "meeting_notes") {
       return (
-        <MessageMeetingNotes
+        <Suspense
+          fallback={null}
           key={`meeting-notes:${block.segment.capture_id}`}
-          segment={block.segment}
-          tenantId={tenantId}
-        />
+        >
+          <LazyMessageMeetingNotes
+            segment={block.segment}
+            tenantId={tenantId}
+          />
+        </Suspense>
       );
     }
     if (block.kind === "document_card") {
@@ -1181,14 +1187,17 @@ function ConversationMessageActions({
     if (!runtime || pocketSaving.current) return;
     pocketSaving.current = true;
     setPocketSave("saving");
-    void saveMessageToPocketNote({
-      authorName,
-      client: runtime.client,
-      createdAt: message.created_at,
-      message,
-      queryClient,
-      tenantId,
-    })
+    void import("../pocket-notes/save-message-to-pocket-note")
+      .then(({ saveMessageToPocketNote }) =>
+        saveMessageToPocketNote({
+          authorName,
+          client: runtime.client,
+          createdAt: message.created_at,
+          message,
+          queryClient,
+          tenantId,
+        }),
+      )
       .then(
         () => setPocketSave("saved"),
         () => setPocketSave("failed"),

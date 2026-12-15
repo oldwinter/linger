@@ -91,4 +91,20 @@ describe("date-format", () => {
       "7\u5c0f\u65f6\u540e",
     );
   });
+
+  it("returns empty string instead of throwing RangeError on empty or invalid dates (#1433)", () => {
+    expect(formatDateTime("")).toBe("");
+    expect(formatDateTime("not-a-date")).toBe("");
+    expect(formatDateTime(Number.NaN)).toBe("");
+    expect(formatDateTime(null)).toBe("");
+    expect(formatDateTime(undefined)).toBe("");
+    expect(formatDateTime(new Date("invalid"))).toBe("");
+
+    expect(formatShortTime("")).toBe("");
+    expect(formatShortTime("not-a-date")).toBe("");
+    expect(formatShortTime(Number.NaN)).toBe("");
+    expect(formatShortTime(null)).toBe("");
+    expect(formatShortTime(undefined)).toBe("");
+    expect(formatShortTime(new Date("invalid"))).toBe("");
+  });
 });

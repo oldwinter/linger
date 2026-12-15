@@ -1813,6 +1813,7 @@
     "boundaryOutboundSend": "对外发送消息或邮件",
     "boundaryPaymentSpend": "支付或消费",
     "boundarySecurityPolicyMutation": "修改核心安全策略",
+    "boundaryUnknown": "受保护的高风险边界",
     "breakerAlertBody": "为避免触发外部站点频控封号，已暂停对 {target} 的请求直至 {until}（原因：{reason}）。",
     "breakerAlertHeading": "已触发外部站点频控熔断",
     "breakerConfigDescription": "为浏览器与外部连接器设置按域名/服务维度的硬频控窗口，并在连续出现 429/403 时触发指数退避熔断，保护你的外部账号安全。",
@@ -6071,6 +6072,7 @@
     "boundaryOutboundSend": "对外发送消息或邮件",
     "boundaryPaymentSpend": "支付或消费",
     "boundarySecurityPolicyMutation": "修改核心安全策略",
+    "boundaryUnknown": "受保护的高风险边界",
     "denyAction": "拒绝",
     "enterpriseLockedBadge": "企业策略锁",
     "fallbackEngineBadge": "本地规则 + 注入防护",
@@ -13767,6 +13769,9 @@
     "sourceVaultsHint": "仅从你勾选的本机知识库抽取片段进行分析。",
     "sourceVaultsEmpty": "暂未挂载本机知识库。你仍可选择本地 Markdown 笔记或粘贴历史发件样例。",
     "sourceVaultSubpathPlaceholder": "可选子目录前缀（例如 Writing/）",
+    "sourceVaultNotesCount": {
+      "other": "{count} 篇笔记"
+    },
     "sourceFilesLabel": "本地 Markdown 或文本笔记",
     "sourceFilesHint": "直接在本地读取内容，不会上传任何文件。",
     "sourceFilesPickAction": "选择本地笔记（.md / .txt）",

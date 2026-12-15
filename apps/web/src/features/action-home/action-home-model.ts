@@ -90,6 +90,7 @@ export function localizeActionHomeMuteLabel(
   rule: Pick<ActionHomeMuteRule, "category" | "label" | "rule_key" | "source">,
   t: Translate,
 ): string {
+  const safeLabel = typeof rule.label === "string" ? rule.label.trim() : "";
   switch (rule.source) {
     case "needs_you":
       return t(m.muteCategoryWaiting);
@@ -109,8 +110,8 @@ export function localizeActionHomeMuteLabel(
           return t(m.muteCategoryGeneral);
       }
     case "connector_alert":
-      return rule.label.trim()
-        ? t(m.muteCategoryConnector, { app: rule.label.trim() })
+      return safeLabel
+        ? t(m.muteCategoryConnector, { app: safeLabel })
         : t(m.muteCategoryConnectorGeneric);
     case "due_followup":
       switch (rule.category) {
@@ -123,8 +124,32 @@ export function localizeActionHomeMuteLabel(
           return t(m.muteCategoryWrapUp);
       }
     default:
-      return rule.label || t(m.muteCategoryGeneral);
+      return safeLabel || t(m.muteCategoryGeneral);
   }
+}
+
+/**
+ * Defensive normalizer for Action Home mute rule lists guarding against Go
+ * null slices, null items, or null string fields.
+ */
+export function normalizeActionHomeMuteRules(
+  raw: readonly (ActionHomeMuteRule | null | undefined)[] | null | undefined,
+): ActionHomeMuteRule[] {
+  if (!Array.isArray(raw)) return [];
+  const normalized: ActionHomeMuteRule[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rule = entry as Partial<ActionHomeMuteRule>;
+    if (typeof rule.rule_key !== "string" || !rule.rule_key) continue;
+    normalized.push({
+      category: typeof rule.category === "string" ? rule.category : "",
+      label: typeof rule.label === "string" ? rule.label : "",
+      muted_at: typeof rule.muted_at === "string" ? rule.muted_at : "",
+      rule_key: rule.rule_key,
+      source: typeof rule.source === "string" ? rule.source : "needs_you",
+    });
+  }
+  return normalized;
 }
 
 /**
@@ -144,12 +169,7 @@ export function normalizeActionHomeFeed(
           typeof entry.fact === "string",
       )
     : [];
-  const mutedRules = Array.isArray(raw.muted_rules)
-    ? raw.muted_rules.filter(
-        (rule): rule is ActionHomeMuteRule =>
-          Boolean(rule) && typeof rule.rule_key === "string",
-      )
-    : [];
+  const mutedRules = normalizeActionHomeMuteRules(raw.muted_rules);
   return {
     counts: {
       connector_alert: raw.counts?.connector_alert ?? 0,
@@ -171,15 +191,17 @@ export function mergeActionHomeMuteRules(
   localRules: readonly ActionHomeMuteRule[],
 ): readonly ActionHomeMuteRule[] {
   const byKey = new Map<string, ActionHomeMuteRule>();
-  for (const rule of localRules) {
+  for (const rule of normalizeActionHomeMuteRules(localRules)) {
     byKey.set(rule.rule_key, rule);
   }
-  for (const rule of serverRules) {
+  for (const rule of normalizeActionHomeMuteRules(serverRules)) {
     byKey.set(rule.rule_key, rule);
   }
-  return [...byKey.values()].sort((a, b) =>
-    b.muted_at.localeCompare(a.muted_at),
-  );
+  return [...byKey.values()].sort((a, b) => {
+    const bMuted = typeof b.muted_at === "string" ? b.muted_at : "";
+    const aMuted = typeof a.muted_at === "string" ? a.muted_at : "";
+    return bMuted.localeCompare(aMuted);
+  });
 }
 
 /**

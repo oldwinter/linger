@@ -20,10 +20,12 @@ import {
   clearOpenKitchenSiteSession,
   getOpenKitchenBridge,
   listOpenKitchenProfileSites,
+  normalizeOpenKitchenProfileSites,
   refreshOpenKitchenSnapshot,
   useOpenKitchenSnapshot,
 } from "./open-kitchen-store";
 import type {
+  OpenKitchenProfileSite,
   OpenKitchenProfileSitesSnapshot,
   OpenKitchenWindow,
 } from "./open-kitchen-types";
@@ -77,7 +79,14 @@ export function OpenKitchenSessionsSection({
 
   if (!supported) return null;
 
-  const sites = data?.sites ?? [];
+  const sites = Array.isArray(data?.sites)
+    ? data.sites.filter(
+        (entry): entry is OpenKitchenProfileSite =>
+          Boolean(entry) &&
+          typeof entry === "object" &&
+          typeof entry.domain === "string",
+      )
+    : [];
   const packMissing = Boolean(snapshot && !snapshot.packInstalled);
   const airgapEnabled = Boolean(snapshot?.airgapEnabled);
   const optionalPacks =
@@ -95,7 +104,7 @@ export function OpenKitchenSessionsSection({
       return;
     }
     if (res.profileSites) {
-      setData(res.profileSites);
+      setData(normalizeOpenKitchenProfileSites(res.profileSites));
     } else {
       await loadSites();
     }
@@ -112,7 +121,7 @@ export function OpenKitchenSessionsSection({
       return;
     }
     if (res.profileSites) {
-      setData(res.profileSites);
+      setData(normalizeOpenKitchenProfileSites(res.profileSites));
     } else {
       setData({ profileIsolated: true, sites: [] });
     }

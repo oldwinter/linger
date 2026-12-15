@@ -40,29 +40,114 @@ export interface AutoReviewClient {
   ) => Promise<AutoReviewEvaluateResponse>;
 }
 
+const DEFAULT_CIRCUIT_BREAKER = {
+  consecutive_error_threshold: 3,
+  enabled: true,
+  max_requests_per_hour: 80,
+  max_requests_per_minute: 15,
+};
+
+/**
+ * Normalizes Auto-review overview payloads so Go-nil slices or omitted nested
+ * objects never crash Settings -> Privacy & Safety.
+ */
+export function normalizeAutoReviewOverview(
+  raw: AutoReviewOverviewResponse | null | undefined,
+): AutoReviewOverviewResponse {
+  const breaker = raw?.config?.circuit_breaker;
+  return {
+    ...(raw ?? {}),
+    autonomy_categories: Array.isArray(raw?.autonomy_categories)
+      ? raw.autonomy_categories.filter(
+          (
+            cat,
+          ): cat is AutoReviewOverviewResponse["autonomy_categories"][number] =>
+            Boolean(cat) && typeof cat === "object",
+        )
+      : [],
+    circuit_breaker_alerts: Array.isArray(raw?.circuit_breaker_alerts)
+      ? raw.circuit_breaker_alerts.filter(
+          (alert): alert is AutoReviewBreakerAlert =>
+            Boolean(alert) && typeof alert === "object",
+        )
+      : [],
+    config: {
+      ...(raw?.config ?? {}),
+      circuit_breaker: {
+        ...DEFAULT_CIRCUIT_BREAKER,
+        ...(breaker && typeof breaker === "object" ? breaker : {}),
+      },
+      enabled: raw?.config?.enabled ?? true,
+    },
+    enterprise_lock:
+      raw?.enterprise_lock && typeof raw.enterprise_lock === "object"
+        ? raw.enterprise_lock
+        : {
+            disable_graduated_autonomy: false,
+            locked: false,
+          },
+    irreversible_boundaries: Array.isArray(raw?.irreversible_boundaries)
+      ? raw.irreversible_boundaries.filter(
+          (
+            boundary,
+          ): boundary is AutoReviewOverviewResponse["irreversible_boundaries"][number] =>
+            typeof boundary === "string" && boundary.length > 0,
+        )
+      : [],
+    local_model_status:
+      raw?.local_model_status && typeof raw.local_model_status === "object"
+        ? raw.local_model_status
+        : {
+            ready: false,
+          },
+    online: Boolean(raw?.online),
+    personal_rules: Array.isArray(raw?.personal_rules)
+      ? raw.personal_rules
+          .filter(
+            (
+              rule,
+            ): rule is AutoReviewOverviewResponse["personal_rules"][number] =>
+              Boolean(rule) && typeof rule === "object",
+          )
+          .map((rule) => ({
+            ...rule,
+            domains: Array.isArray(rule.domains)
+              ? rule.domains.filter(
+                  (domain): domain is string => typeof domain === "string",
+                )
+              : undefined,
+          }))
+      : [],
+  } as AutoReviewOverviewResponse;
+}
+
 export function createAutoReviewClient(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   computerId: string,
 ): AutoReviewClient {
   return {
-    getOverview: () =>
-      teamHubData(
-        client.api.GET(
-          "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview",
-          {
-            params: { path: { computerId, tenantId } },
-          },
+    getOverview: async () =>
+      normalizeAutoReviewOverview(
+        await teamHubData(
+          client.api.GET(
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview",
+            {
+              params: { path: { computerId, tenantId } },
+            },
+          ),
         ),
       ),
-    updateConfig: (body) =>
-      teamHubData(
-        client.api.PATCH(
-          "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/config",
-          {
-            body,
-            params: { path: { computerId, tenantId } },
-          },
+    updateConfig: async (body) =>
+      normalizeAutoReviewOverview(
+        await teamHubData(
+          client.api.PATCH(
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/config",
+            {
+              body,
+              params: { path: { computerId, tenantId } },
+            },
+          ),
         ),
       ),
     upsertRule: (body) =>

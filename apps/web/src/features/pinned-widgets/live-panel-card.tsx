@@ -96,16 +96,55 @@ function formatFreshnessTime(iso: string, locale: string): string {
   }
 }
 
-function collectTabsAndTags(spec: LivePanelSpec): {
+function normalizeLivePanelSpec(
+  spec: LivePanelSpec | null | undefined,
+  fallbackTemplateKind: LivePanelTemplateKind = "custom",
+): LivePanelSpec {
+  const rawBlocks = Array.isArray(spec?.blocks) ? spec.blocks : [];
+  const blocks: LivePanelBlock[] = rawBlocks
+    .filter(
+      (block): block is LivePanelBlock =>
+        Boolean(block) && typeof block === "object",
+    )
+    .map((block) => ({
+      ...block,
+      filter_tags: Array.isArray(block.filter_tags)
+        ? block.filter_tags
+            .filter((tag): tag is string => typeof tag === "string")
+            .map((tag) => tag.trim())
+            .filter((tag) => tag.length > 0)
+        : undefined,
+    }));
+
+  return {
+    ...(spec && typeof spec === "object"
+      ? spec
+      : {
+          version: 1,
+          template_kind: fallbackTemplateKind,
+        }),
+    version: typeof spec?.version === "number" ? spec.version : 1,
+    template_kind: spec?.template_kind ?? fallbackTemplateKind,
+    blocks,
+  };
+}
+
+function collectTabsAndTags(spec: LivePanelSpec | null | undefined): {
   tabs: string[];
   tags: string[];
 } {
   const tabSet = new Set<string>();
   const tagSet = new Set<string>();
-  for (const block of spec.blocks) {
-    const tab = block.tab_key?.trim();
+  const blocks = Array.isArray(spec?.blocks) ? spec.blocks : [];
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") continue;
+    const tab = typeof block.tab_key === "string" ? block.tab_key.trim() : "";
     if (tab) tabSet.add(tab);
-    for (const tag of block.filter_tags ?? []) {
+    const filterTags = Array.isArray(block.filter_tags)
+      ? block.filter_tags
+      : [];
+    for (const tag of filterTags) {
+      if (typeof tag !== "string") continue;
       const clean = tag.trim();
       if (clean) tagSet.add(clean);
     }
@@ -122,19 +161,25 @@ export function LivePanelSpecView({
   spec,
   compact = false,
 }: {
-  readonly spec: LivePanelSpec;
+  readonly spec: LivePanelSpec | null | undefined;
   readonly compact?: boolean;
 }) {
   const { t } = useTranslation();
-  const { tabs, tags } = useMemo(() => collectTabsAndTags(spec), [spec]);
-  const [activeTab, setActiveTab] = useState<string>(spec.active_tab || "all");
+  const safeSpec = useMemo(() => normalizeLivePanelSpec(spec), [spec]);
+  const { tabs, tags } = useMemo(
+    () => collectTabsAndTags(safeSpec),
+    [safeSpec],
+  );
+  const [activeTab, setActiveTab] = useState<string>(
+    safeSpec.active_tab || "all",
+  );
   const [activeFilter, setActiveFilter] = useState<string>(
-    spec.active_filter || "all",
+    safeSpec.active_filter || "all",
   );
 
   const visibleBlocks = useMemo(
     () =>
-      spec.blocks.filter((block) => {
+      safeSpec.blocks.filter((block) => {
         if (
           tabs.length > 1 &&
           activeTab !== "all" &&
@@ -152,7 +197,7 @@ export function LivePanelSpecView({
         }
         return true;
       }),
-    [activeFilter, activeTab, spec.blocks, tabs.length, tags.length],
+    [activeFilter, activeTab, safeSpec.blocks, tabs.length, tags.length],
   );
 
   return (
@@ -285,11 +330,10 @@ export function LivePanelCard({
 
   const spec: LivePanelSpec = useMemo(
     () =>
-      widget.panel_spec ?? {
-        version: 1,
-        template_kind: widget.template_kind ?? "custom",
-        blocks: [],
-      },
+      normalizeLivePanelSpec(
+        widget.panel_spec,
+        widget.template_kind ?? "custom",
+      ),
     [widget.panel_spec, widget.template_kind],
   );
 

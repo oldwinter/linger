@@ -60,18 +60,57 @@ export const trustNetworkQueryKeys = {
     ["trust-network", tenantId, "groups", groupId, "messages"] as const,
 };
 
+function normalizeItemList<T extends object>(
+  raw:
+    | { readonly items?: readonly (T | null | undefined)[] | null }
+    | null
+    | undefined,
+): T[] {
+  return Array.isArray(raw?.items)
+    ? raw.items.filter(
+        (item): item is T => Boolean(item) && typeof item === "object",
+      )
+    : [];
+}
+
+function normalizeTrustStatus(
+  raw: TrustNetworkStatusResponse | null | undefined,
+): TrustNetworkStatusResponse {
+  const identity =
+    raw?.identity && typeof raw.identity === "object" ? raw.identity : null;
+  return {
+    ...(raw ?? {}),
+    active_group_count: raw?.active_group_count ?? 0,
+    active_peer_count: raw?.active_peer_count ?? 0,
+    air_gapped: Boolean(raw?.air_gapped),
+    identity: {
+      ...(identity ?? {}),
+      host_id: typeof identity?.host_id === "string" ? identity.host_id : "",
+      safety_fingerprint:
+        typeof identity?.safety_fingerprint === "string"
+          ? identity.safety_fingerprint
+          : "",
+    },
+    pending_approval_count: raw?.pending_approval_count ?? 0,
+    pending_consent_count: raw?.pending_consent_count ?? 0,
+    relay_url: typeof raw?.relay_url === "string" ? raw.relay_url : "",
+  } as TrustNetworkStatusResponse;
+}
+
 export function trustStatusQueryOptions(
   client: TeamHubClient,
   tenantId: string,
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.status(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/trust-network/status", {
-          params: { path: { tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeTrustStatus(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/trust-network/status", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        ),
       ),
   });
 }
@@ -82,13 +121,18 @@ export function trustInvitesQueryOptions(
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.invites(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }): Promise<TrustInviteListResponse> => {
+      const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/invites", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return {
+        ...(raw ?? {}),
+        items: normalizeItemList<TrustInviteRecord>(raw),
+      };
+    },
   });
 }
 
@@ -98,13 +142,18 @@ export function trustPeersQueryOptions(
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.peers(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }): Promise<TrustPeerListResponse> => {
+      const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/peers", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return {
+        ...(raw ?? {}),
+        items: normalizeItemList<TrustPeerRecord>(raw),
+      };
+    },
   });
 }
 
@@ -114,13 +163,22 @@ export function trustExchangesQueryOptions(
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.exchanges(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }): Promise<TrustExchangeListResponse> => {
+      const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/exchanges", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return {
+        ...(raw ?? {}),
+        items: normalizeItemList<TrustExchangeRecord>(raw).map((ex) => ({
+          ...ex,
+          payload_sha256:
+            typeof ex.payload_sha256 === "string" ? ex.payload_sha256 : "",
+        })),
+      };
+    },
   });
 }
 
@@ -130,13 +188,18 @@ export function trustGroupsQueryOptions(
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.groups(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }): Promise<TrustGroupListResponse> => {
+      const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/groups", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return {
+        ...(raw ?? {}),
+        items: normalizeItemList<TrustGroupRecord>(raw),
+      };
+    },
   });
 }
 
@@ -147,8 +210,8 @@ export function trustGroupMessagesQueryOptions(
 ) {
   return queryOptions({
     queryKey: trustNetworkQueryKeys.groupMessages(tenantId, groupId),
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }): Promise<TrustGroupMessageListResponse> => {
+      const raw = await teamHubData(
         client.api.GET(
           "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages",
           {
@@ -156,7 +219,12 @@ export function trustGroupMessagesQueryOptions(
             signal,
           },
         ),
-      ),
+      );
+      return {
+        ...(raw ?? {}),
+        items: normalizeItemList<TrustGroupMessageRecord>(raw),
+      };
+    },
   });
 }
 

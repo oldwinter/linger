@@ -32,6 +32,7 @@ import {
   livePanelSharesQueryKey,
   livePanelSharesQueryOptions,
   revokeLivePanelShare,
+  sanitizeSharedLivePanelUrl,
   type CompanionSecretBlockedResponse,
   type LivePanelShare,
 } from "./live-panels-api";
@@ -171,8 +172,16 @@ export function LivePanelShareDialog({
     }
   }
 
-  const shares = sharesQuery.data?.items ?? [];
+  const shares = Array.isArray(sharesQuery.data?.items)
+    ? sharesQuery.data.items.filter(
+        (share): share is LivePanelShare =>
+          Boolean(share) && typeof share === "object",
+      )
+    : [];
   const freshUrl = freshShare ? buildSharedLivePanelUrl(freshShare) : "";
+  const freshCompanionUrl = sanitizeSharedLivePanelUrl(
+    freshShare?.companion_public_url,
+  );
 
   return (
     <ModalDialog
@@ -375,16 +384,16 @@ export function LivePanelShareDialog({
                 {t(m.shareOpenLink)}
               </a>
             </div>
-            {freshShare.companion_public_url ? (
+            {freshCompanionUrl ? (
               <div className="flex items-center gap-2 text-[11px]">
                 <a
                   className="inline-flex items-center gap-1 underline"
-                  href={freshShare.companion_public_url}
+                  href={freshCompanionUrl}
                   rel="noopener noreferrer"
                   target="_blank"
                 >
                   <Icon icon={Globe02Icon} size={12} />
-                  {t(m.shareOpenCompanion)}: {freshShare.companion_public_url}
+                  {t(m.shareOpenCompanion)}: {freshCompanionUrl}
                 </a>
               </div>
             ) : null}

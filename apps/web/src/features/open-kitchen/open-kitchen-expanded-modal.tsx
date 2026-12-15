@@ -29,6 +29,7 @@ import {
 } from "./open-kitchen-shared";
 import {
   resumeOpenKitchenTakeover,
+  sanitizeOpenKitchenFrameDataUrl,
   sendOpenKitchenTakeoverInput,
   setOpenKitchenWatching,
   startOpenKitchenTakeover,
@@ -394,12 +395,12 @@ export function OpenKitchenExpandedModal({
                 onClick={(event) => void handleStageClick(event)}
                 type="button"
               >
-                {session.frameDataUrl ? (
+                {sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl) ? (
                   <img
                     alt={displayTitle}
                     className="size-full object-contain select-none"
                     draggable={false}
-                    src={session.frameDataUrl}
+                    src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
                   />
                 ) : (
                   <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-app-muted">
@@ -408,12 +409,12 @@ export function OpenKitchenExpandedModal({
                   </div>
                 )}
               </button>
-            ) : session.frameDataUrl ? (
+            ) : sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl) ? (
               <img
                 alt={displayTitle}
                 className="size-full object-contain select-none"
                 draggable={false}
-                src={session.frameDataUrl}
+                src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
               />
             ) : (
               <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-app-muted">

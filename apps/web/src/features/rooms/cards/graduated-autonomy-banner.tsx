@@ -28,6 +28,8 @@ function boundaryLabel(
       return m.boundaryPaymentSpend;
     case "security_policy_mutation":
       return m.boundarySecurityPolicyMutation;
+    default:
+      return m.boundaryUnknown;
   }
 }
 
@@ -50,6 +52,7 @@ export function GraduatedAutonomyBanner({
   onUpgradeAutoAllow,
 }: GraduatedAutonomyBannerProps) {
   const t = useT();
+  if (!autonomy || typeof autonomy !== "object") return null;
   const showSuggestion =
     canDecide &&
     autonomy.suggest_auto_allow &&

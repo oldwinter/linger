@@ -41,7 +41,7 @@ export function PersonalStyleProfileCard({
   });
 
   const hasProfile = Boolean(
-    styleQuery.data?.exists && styleQuery.data?.markdown.trim(),
+    styleQuery.data?.exists && (styleQuery.data.markdown ?? "").trim(),
   );
 
   return (

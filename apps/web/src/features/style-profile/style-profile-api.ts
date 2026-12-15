@@ -32,6 +32,19 @@ export interface PersonalStyleProfileRecord {
 export const personalStyleProfileQueryKey = (tenantId: string) =>
   ["teamhub", tenantId, "personal-style-profile"] as const;
 
+export function normalizePersonalStyleProfile(
+  raw: Partial<PersonalStyleProfileRecord> | null | undefined,
+): PersonalStyleProfileRecord {
+  return {
+    exists: Boolean(raw?.exists),
+    markdown: typeof raw?.markdown === "string" ? raw.markdown : "",
+    mirror_path: typeof raw?.mirror_path === "string" ? raw.mirror_path : "",
+    ...(typeof raw?.updated_at === "string"
+      ? { updated_at: raw.updated_at }
+      : {}),
+  };
+}
+
 export function personalStyleProfileQueryOptions(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
@@ -39,10 +52,12 @@ export function personalStyleProfileQueryOptions(
   return queryOptions({
     queryKey: personalStyleProfileQueryKey(tenantId),
     queryFn: async (): Promise<PersonalStyleProfileRecord> =>
-      teamHubApi.teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/style-profile", {
-          params: { path: { tenantId } },
-        }),
+      normalizePersonalStyleProfile(
+        await teamHubApi.teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/style-profile", {
+            params: { path: { tenantId } },
+          }),
+        ),
       ),
     staleTime: 15_000,
   });
@@ -54,11 +69,13 @@ export async function savePersonalStyleProfile(
   tenantId: string,
   markdown: string,
 ): Promise<PersonalStyleProfileRecord> {
-  const saved = await teamHubApi.teamHubData(
-    client.api.PUT("/v0/tenants/{tenantId}/style-profile", {
-      body: { markdown },
-      params: { path: { tenantId } },
-    }),
+  const saved = normalizePersonalStyleProfile(
+    await teamHubApi.teamHubData(
+      client.api.PUT("/v0/tenants/{tenantId}/style-profile", {
+        body: { markdown },
+        params: { path: { tenantId } },
+      }),
+    ),
   );
   queryClient.setQueryData(personalStyleProfileQueryKey(tenantId), saved);
   await queryClient.invalidateQueries({ queryKey: ["vault-mirror", tenantId] });
@@ -68,14 +85,19 @@ export async function savePersonalStyleProfile(
 export function findMountedStyleProfileSource(
   sources: readonly HelperKnowledgeSourceEntry[],
 ): HelperKnowledgeSourceEntry | undefined {
+  if (!Array.isArray(sources)) return undefined;
   return sources.find(
     (source) =>
+      Boolean(source) &&
       source.source_kind === "note" &&
-      ((source as { provenance_label?: string }).provenance_label
-        ?.trim()
-        .toLowerCase() === STYLE_PROFILE_PROVENANCE ||
-        source.title.trim().toLowerCase() ===
-          STYLE_PROFILE_DEFAULT_TITLE.toLowerCase()),
+      ((typeof (source as { provenance_label?: unknown }).provenance_label ===
+        "string" &&
+        (source as { provenance_label: string }).provenance_label
+          .trim()
+          .toLowerCase() === STYLE_PROFILE_PROVENANCE) ||
+        (typeof source.title === "string" &&
+          source.title.trim().toLowerCase() ===
+            STYLE_PROFILE_DEFAULT_TITLE.toLowerCase())),
   );
 }
 

@@ -134,16 +134,9 @@
   "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [
     "openkitchen-daemon:takeover-and-frame-state-machine",
     "openkitchen-daemon:teardown-lock-and-cancellable-watcher",
-    "openkitchen-web:frame-data-url-scheme-validation",
     "teachtask-desktop:dom-hook-shadow-dom-and-pretrim-redaction",
     "teachtask-desktop:recording-status-and-selectedtext-capture-guard",
     "teachtask-privacy:url-hash-query-and-nul-secret-scrub"
   ],
-  "wave4_web_null_and_enum_crash_legacy_gaps": [
-    "actionhome-web:source-icon-fallback-and-null-mute-guards",
-    "autoreview-web:boundary-enum-default-fallback",
-    "autoreview-web:overview-null-slice-and-config-guards",
-    "openkitchen-web:null-sessions-and-sites-normalization",
-    "voice-recap-web:localstorage-array-field-hydration-guard"
-  ]
+  "wave4_web_null_and_enum_crash_legacy_gaps": []
 }

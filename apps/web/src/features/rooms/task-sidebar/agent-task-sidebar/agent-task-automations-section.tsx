@@ -58,6 +58,10 @@ interface AgentTaskAutomationsSectionProps {
 
 const MAX_INLINE_ROUTINES = 8;
 
+function safeTrim(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /**
  * Bottom Automations section in the Room/Agent task sidebar:
  * - Read-only `Tidy memory` row linked to Agent working memory settings
@@ -198,19 +202,19 @@ export function AgentTaskAutomationsSection({
           const scheduled = isScheduled(routine);
           const listener = isListenerRoutine(routine);
           const isEventListener =
-            scheduled && routine.cadence.kind === "event_listener";
+            scheduled && routine.cadence?.kind === "event_listener";
           const firstEventRule = isEventListener
             ? routineEventRules(routine.cadence)[0]
             : undefined;
-          const isWait = scheduled && routine.cadence.kind === "once_wait";
+          const isWait = scheduled && routine.cadence?.kind === "once_wait";
           const isPrWatch = !isEventListener && Boolean(routine.watch_pr);
           const listenerApp = listener
             ? connectedAppDisplayName(routine.listener?.app)
             : "";
           const title =
-            routine.name.trim() ||
-            (listener ? listenerApp : routine.instruction.trim()) ||
-            (scheduled ? routine.cadence.kind : "");
+            safeTrim(routine.name) ||
+            (listener ? listenerApp : safeTrim(routine.instruction)) ||
+            (scheduled ? safeTrim(routine.cadence?.kind) : "");
           const nextLabel = !routine.enabled
             ? t(m.routinePaused)
             : listener || isEventListener
@@ -219,7 +223,7 @@ export function AgentTaskAutomationsSection({
                 ? t(m.routinePrWatchBadge)
                 : routine.next_run_at
                   ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
-                  : isWait && routine.cadence.wait_event_source
+                  : isWait && routine.cadence?.wait_event_source
                     ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
                     : "";
           const editable =

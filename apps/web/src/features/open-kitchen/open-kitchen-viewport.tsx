@@ -23,6 +23,7 @@ import {
 import {
   refreshOpenKitchenSnapshot,
   resumeOpenKitchenTakeover,
+  sanitizeOpenKitchenFrameDataUrl,
   selectOpenKitchenSession,
   startOpenKitchenTakeover,
   stopOpenKitchenSession,
@@ -391,12 +392,12 @@ export function OpenKitchenViewportCard({
             onClick={() => setExpanded(true)}
             type="button"
           >
-            {session.frameDataUrl ? (
+            {sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl) ? (
               <img
                 alt={displayTitle}
                 className="size-full object-cover"
                 draggable={false}
-                src={session.frameDataUrl}
+                src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
               />
             ) : (
               <div className="flex size-full flex-col items-center justify-center gap-1 px-2 text-center text-2xs text-app-muted">

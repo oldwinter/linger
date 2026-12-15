@@ -24,8 +24,17 @@ import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
   recordVoiceCallSummary,
+  reloadVoiceCallSummariesFromStorage,
+  VOICE_CALL_SUMMARY_STORAGE_KEY,
 } from "./voice-call-summary-store";
 import { VoiceCallSummaryCard } from "./voice-call-summary-card";
+import {
+  clearAllMeetingCompanionRecaps,
+  getTenantMeetingCompanionRecaps,
+  MEETING_COMPANION_RECAP_STORAGE_KEY,
+  reloadMeetingCompanionRecapsFromStorage,
+} from "@/features/voice-companion/meeting-companion-recap-store";
+import { MeetingCompanionRecapCard } from "@/features/voice-companion/meeting-companion-recap-card";
 import { VoiceCallAudioPopover } from "./voice-call-audio-popover";
 
 afterEach(() => {
@@ -226,5 +235,91 @@ describe("Hands-Free Local Voice Chat experience", () => {
         expect.any(String),
       );
     });
+  });
+
+  it("hydrates and renders Voice Call & Meeting Companion recaps with null localStorage arrays without crashing (#1521)", () => {
+    localStorage.setItem(
+      VOICE_CALL_SUMMARY_STORAGE_KEY,
+      JSON.stringify([
+        {
+          callId: "call-null-1",
+          tenantId: "tenant-northstar",
+          roomId: "room-another-me",
+          roomName: "Another Me",
+          assistantName: "Another Me",
+          mode: "live",
+          startedAt: "2026-12-15T09:00:00Z",
+          endedAt: "2026-12-15T09:02:00Z",
+          durationMs: 120_000,
+          transcript: [null],
+          actionItems: null,
+        },
+      ]),
+    );
+    reloadVoiceCallSummariesFromStorage();
+    const voiceSummaries = getRoomVoiceCallSummaries(
+      "tenant-northstar",
+      "room-another-me",
+    );
+    expect(voiceSummaries).toHaveLength(1);
+    expect(voiceSummaries[0]!.actionItems).toEqual([]);
+
+    localStorage.setItem(
+      MEETING_COMPANION_RECAP_STORAGE_KEY,
+      JSON.stringify([
+        {
+          recapId: "recap-null-1",
+          captureId: "cap-null-1",
+          tenantId: "tenant-northstar",
+          title: "Weekly Sync",
+          startedAt: "2026-12-15T09:00:00Z",
+          endedAt: "2026-12-15T09:30:00Z",
+          durationMs: 1_800_000,
+          audioSourceMode: "mic-only",
+          participants: null,
+          keyPoints: null,
+          risksAndQuestions: null,
+          actionItems: null,
+          transcript: null,
+          markdown: null,
+        },
+      ]),
+    );
+    reloadMeetingCompanionRecapsFromStorage();
+    const meetingRecaps = getTenantMeetingCompanionRecaps("tenant-northstar");
+    expect(meetingRecaps).toHaveLength(1);
+    expect(meetingRecaps[0]!.participants).toEqual([]);
+    expect(meetingRecaps[0]!.actionItems).toEqual([]);
+
+    render(
+      <MemoryRouter>
+        <VoiceCallSummaryCard
+          summary={{
+            ...voiceSummaries[0]!,
+            actionItems:
+              null as unknown as (typeof voiceSummaries)[number]["actionItems"],
+            transcript:
+              null as unknown as (typeof voiceSummaries)[number]["transcript"],
+          }}
+        />
+        <MeetingCompanionRecapCard
+          recap={{
+            ...meetingRecaps[0]!,
+            participants:
+              null as unknown as (typeof meetingRecaps)[number]["participants"],
+            actionItems:
+              null as unknown as (typeof meetingRecaps)[number]["actionItems"],
+            keyPoints:
+              null as unknown as (typeof meetingRecaps)[number]["keyPoints"],
+            risksAndQuestions:
+              null as unknown as (typeof meetingRecaps)[number]["risksAndQuestions"],
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("voice-call-summary-card")).toBeVisible();
+    expect(screen.getByTestId("meeting-companion-recap-card")).toBeVisible();
+    clearAllMeetingCompanionRecaps();
   });
 });

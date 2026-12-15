@@ -1102,4 +1102,35 @@ describe("AgentTaskSidebarPanel", () => {
       screen.queryByTestId("agent-routine-row-routine-early-matched"),
     ).toBeNull();
   });
+
+  it("renders routines with Go null name and instruction without throwing TypeError (#1353)", async () => {
+    const nullFieldsRoutine: TeamHubRoutine = {
+      cadence: {
+        kind: "daily",
+        hour: 9,
+        minute: 0,
+        timezone: "UTC",
+      },
+      created_at: "2026-12-01T00:00:00Z",
+      created_by_actor_id: AGENT_ID,
+      enabled: true,
+      id: "routine-null-fields",
+      instruction: null as unknown as string,
+      mention_actor_id: AGENT_ID,
+      name: null as unknown as string,
+      revision: 1,
+      room_id: ROOM_ID,
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+    const { runtime } = setupRuntime({
+      decisions: [],
+      items: [],
+      routines: [nullFieldsRoutine],
+    });
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByTestId("agent-routine-row-routine-null-fields"),
+    ).toHaveTextContent("daily");
+  });
 });

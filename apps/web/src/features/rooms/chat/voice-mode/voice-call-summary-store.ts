@@ -1,6 +1,10 @@
 import { useSyncExternalStore } from "react";
 
-import type { VoiceCallSummaryRecord } from "./voice-call-summary";
+import type {
+  VoiceCallActionItem,
+  VoiceCallSummaryRecord,
+  VoiceCallTranscriptEntry,
+} from "./voice-call-summary";
 
 export const VOICE_CALL_SUMMARY_STORAGE_KEY = "linger.voice-call-recaps.v1";
 
@@ -12,24 +16,105 @@ const roomSnapshotCache = new Map<string, readonly VoiceCallSummaryRecord[]>();
 
 let cache: VoiceCallSummaryRecord[] = readFromStorage();
 
+export function normalizeVoiceCallSummaryRecord(
+  item: unknown,
+): VoiceCallSummaryRecord | null {
+  if (!item || typeof item !== "object") return null;
+  const raw = item as Partial<Record<keyof VoiceCallSummaryRecord, unknown>>;
+  if (
+    typeof raw.callId !== "string" ||
+    typeof raw.tenantId !== "string" ||
+    typeof raw.roomId !== "string"
+  ) {
+    return null;
+  }
+
+  const transcript: VoiceCallTranscriptEntry[] = Array.isArray(raw.transcript)
+    ? raw.transcript
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) && typeof entry === "object",
+        )
+        .map((entry, index) => ({
+          id:
+            typeof entry.id === "string" && entry.id
+              ? entry.id
+              : `turn-${index}`,
+          speaker: entry.speaker === "assistant" ? "assistant" : "user",
+          speakerName:
+            typeof entry.speakerName === "string" ? entry.speakerName : "",
+          text: typeof entry.text === "string" ? entry.text : "",
+          timestampMs:
+            typeof entry.timestampMs === "number" &&
+            Number.isFinite(entry.timestampMs)
+              ? entry.timestampMs
+              : 0,
+        }))
+    : [];
+
+  const actionItems: VoiceCallActionItem[] = Array.isArray(raw.actionItems)
+    ? raw.actionItems
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) &&
+            typeof entry === "object" &&
+            typeof (entry as { text?: unknown }).text === "string",
+        )
+        .map((entry, index) => ({
+          id:
+            typeof entry.id === "string" && entry.id
+              ? entry.id
+              : `action-${index}`,
+          text: entry.text as string,
+          checked: Boolean(entry.checked),
+        }))
+    : [];
+
+  return {
+    callId: raw.callId,
+    tenantId: raw.tenantId,
+    roomId: raw.roomId,
+    roomName: typeof raw.roomName === "string" ? raw.roomName : "",
+    assistantName:
+      typeof raw.assistantName === "string" ? raw.assistantName : "",
+    ...(typeof raw.assistantActorId === "string"
+      ? { assistantActorId: raw.assistantActorId }
+      : {}),
+    mode: raw.mode === "live" ? "live" : "dictation",
+    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
+    endedAt: typeof raw.endedAt === "string" ? raw.endedAt : "",
+    durationMs:
+      typeof raw.durationMs === "number" &&
+      Number.isFinite(raw.durationMs) &&
+      raw.durationMs >= 0
+        ? raw.durationMs
+        : 0,
+    transcript,
+    actionItems,
+    ...(typeof raw.livePageDocumentId === "string"
+      ? { livePageDocumentId: raw.livePageDocumentId }
+      : {}),
+  };
+}
+
 function readFromStorage(): VoiceCallSummaryRecord[] {
   try {
     const raw = localStorage.getItem(VOICE_CALL_SUMMARY_STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is VoiceCallSummaryRecord =>
-        Boolean(item) &&
-        typeof item === "object" &&
-        typeof (item as VoiceCallSummaryRecord).callId === "string" &&
-        typeof (item as VoiceCallSummaryRecord).tenantId === "string" &&
-        typeof (item as VoiceCallSummaryRecord).roomId === "string" &&
-        Array.isArray((item as VoiceCallSummaryRecord).transcript),
-    );
+    return parsed
+      .map((entry) => normalizeVoiceCallSummaryRecord(entry))
+      .filter((entry): entry is VoiceCallSummaryRecord => entry !== null);
   } catch {
     return [];
   }
+}
+
+export function reloadVoiceCallSummariesFromStorage(): void {
+  cache = readFromStorage();
+  roomSnapshotCache.clear();
+  for (const listener of listeners) listener();
 }
 
 function commit(next: VoiceCallSummaryRecord[]): void {
@@ -73,8 +158,10 @@ export function getRoomVoiceCallSummaries(
 }
 
 export function recordVoiceCallSummary(record: VoiceCallSummaryRecord): void {
-  const deduped = cache.filter((entry) => entry.callId !== record.callId);
-  commit([record, ...deduped]);
+  const normalized = normalizeVoiceCallSummaryRecord(record);
+  if (!normalized) return;
+  const deduped = cache.filter((entry) => entry.callId !== normalized.callId);
+  commit([normalized, ...deduped]);
 }
 
 export function toggleVoiceCallActionItem(
@@ -84,11 +171,16 @@ export function toggleVoiceCallActionItem(
   let changed = false;
   const next = cache.map((entry) => {
     if (entry.callId !== callId) return entry;
+    const currentItems = Array.isArray(entry.actionItems)
+      ? entry.actionItems
+      : [];
     changed = true;
     return {
       ...entry,
-      actionItems: entry.actionItems.map((item) =>
-        item.id === actionItemId ? { ...item, checked: !item.checked } : item,
+      actionItems: currentItems.map((item) =>
+        item && item.id === actionItemId
+          ? { ...item, checked: !item.checked }
+          : item,
       ),
     };
   });

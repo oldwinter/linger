@@ -26,7 +26,7 @@ import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
 import { type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { RoomOpenKitchenDockSlot } from "@/features/open-kitchen";
+import { LazyRoomOpenKitchenDockSlot } from "./lazy-room-open-kitchen-dock-slot";
 import { useT } from "@/i18n/use-translation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -1261,7 +1261,7 @@ export function RoomExecutionDock({
   const kitchen = { cancelRoomRun, entries, roomId, standalone: empty };
   return (
     <>
-      <RoomOpenKitchenDockSlot dock={kitchen} />
+      <LazyRoomOpenKitchenDockSlot dock={kitchen} />
       {!empty && (
         <RoomExecutionDockBody
           backgroundTaskControls={backgroundTaskControls}

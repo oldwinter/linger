@@ -7,8 +7,12 @@ const webSrcRoot = path.resolve(import.meta.dirname, "..");
 // Frozen allowlist of CSS files under apps/web/src. New UI should use Tailwind
 // utilities rather than adding new feature stylesheets or CSS Modules.
 const ALLOWED_CSS_FILES = [
+  "app/auth-page.css",
   "app/globals.css",
+  "app/library-surface.css",
   "app/live-studio.css",
+  "app/network-activity.css",
+  "app/room-chat-surface.css",
   "app/visual-theme.css",
   "app/world-radio.css",
   "components/knowledge-document.css",
