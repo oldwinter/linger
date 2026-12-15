@@ -224,6 +224,12 @@ export function createAppRoutes(
     {
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
+      path: "/s/panel/:token",
+      lazy: lazySecondaryRoute("shared-live-panel"),
+    },
+    {
+      ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       path: "/remote",
       lazy: lazySecondaryRoute("remote-relay"),
     },

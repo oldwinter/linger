@@ -15,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentmessages"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
@@ -261,6 +262,9 @@ type App struct {
 	agentPackages              agentPackageService
 	vaultMirror                vaultMirrorService
 	pinnedWidgets              pinnedWidgetService
+	livePanelCompleterOverride agentpackage.PreviewCompleter
+	livePanelCompleterOnce     sync.Once
+	livePanelCompleterClient   agentpackage.PreviewCompleter
 	agentPackagePreview        agentPackagePreviewService
 	lifeAlchemy                lifeAlchemyService
 	personalPulse              personalPulseService

@@ -4,6 +4,7 @@ import {
   Delete02Icon,
   PencilEdit01Icon,
   PinIcon,
+  PlusSignIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -26,7 +27,9 @@ import {
 } from "@/features/rooms/chat/html-fragment-host";
 import { HtmlFragmentFrame } from "@/features/rooms/chat/message-html-fragment";
 import { messageLink } from "@/features/rooms/message-link";
+import { tenantRoomsQueryOptions } from "@/features/rooms/bootstrap-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { skillManifestsQueryOptions } from "@/features/skills/skills-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
@@ -37,6 +40,15 @@ import {
   DesktopReplacePicker,
   type ReplaceableFloatingWindow,
 } from "./desktop-replace-picker";
+import type { LivePanelSkillOption } from "./live-panel-blocks";
+import { LivePanelCard, templateIconForKind } from "./live-panel-card";
+import { LivePanelCreatorDialog } from "./live-panel-creator-dialog";
+import {
+  isLivePanel,
+  livePanelRoutinesQueryOptions,
+  type LivePanelTemplateKind,
+} from "./live-panels-api";
+import { livePanelsMessages as lm } from "./live-panels.messages";
 import {
   deletePinnedWidget,
   describePinnedWidgetError,
@@ -147,8 +159,33 @@ export function PinnedWidgetsPage() {
     ...pinnedWidgetsQueryOptions(client, tenantId),
     refetchInterval: 5000,
   });
+  const routinesQuery = useQuery({
+    ...livePanelRoutinesQueryOptions(client, tenantId),
+    retry: false,
+  });
+  const roomsQuery = useQuery({
+    ...tenantRoomsQueryOptions(client, tenantId),
+    retry: false,
+  });
+  const skillsQuery = useQuery({
+    ...skillManifestsQueryOptions(client, tenantId),
+    retry: false,
+  });
+
+  const verifiedSkills = useMemo<LivePanelSkillOption[]>(
+    () =>
+      (skillsQuery.data ?? []).map((item) => ({
+        skillId: item.skill_id,
+        title: item.name || item.skill_id,
+        version: item.manifest_version,
+      })),
+    [skillsQuery.data],
+  );
 
   const [closingAll, setClosingAll] = useState(false);
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [creatorTemplate, setCreatorTemplate] =
+    useState<LivePanelTemplateKind>("daily_todo");
   const [banner, setBanner] = useState<{
     kind: "status" | "error";
     text: string;
@@ -241,6 +278,19 @@ export function PinnedWidgetsPage() {
         </Button>
       ) : null}
       <Button
+        data-testid="pinned-widgets-new-live-panel"
+        onClick={() => {
+          setCreatorTemplate("daily_todo");
+          setCreatorOpen(true);
+        }}
+        size="compact"
+        tone="primary"
+        type="button"
+      >
+        <Icon icon={PlusSignIcon} size={13} />
+        {t(lm.newPanelAction)}
+      </Button>
+      <Button
         disabled={wallQuery.isFetching}
         onClick={() => void wallQuery.refetch()}
         size="compact"
@@ -323,15 +373,59 @@ export function PinnedWidgetsPage() {
           <p className="mt-2 max-w-md text-xs leading-5 text-muted-foreground">
             {t(desktopState.available ? m.emptyHintDesktop : m.emptyHintWeb)}
           </p>
-          <Link
-            className={cn(
-              buttonClassName({ size: "compact", tone: "primary" }),
-              "mt-5",
-            )}
-            to={`/t/${encodeURIComponent(tenantId)}/rooms`}
-          >
-            {t(m.emptyCtaGoToChat)}
-          </Link>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            <Button
+              onClick={() => {
+                setCreatorTemplate("daily_todo");
+                setCreatorOpen(true);
+              }}
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(lm.createFirstPanel)}
+            </Button>
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={`/t/${encodeURIComponent(tenantId)}/rooms`}
+            >
+              {t(m.emptyCtaGoToChat)}
+            </Link>
+          </div>
+          <div className="mt-5 grid w-full max-w-lg grid-cols-2 gap-2 text-left">
+            {(
+              [
+                { kind: "daily_todo", label: lm.templateDailyTodo },
+                { kind: "habit_tracker", label: lm.templateHabitTracker },
+                {
+                  kind: "briefing_dashboard",
+                  label: lm.templateBriefingDashboard,
+                },
+                { kind: "quick_actions", label: lm.templateQuickActions },
+              ] as const
+            ).map((tpl) => (
+              <button
+                className="flex items-center gap-2 rounded-xl border border-border bg-app-surface px-3 py-2 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-app-hover"
+                key={tpl.kind}
+                onClick={() => {
+                  setCreatorTemplate(tpl.kind);
+                  setCreatorOpen(true);
+                }}
+                type="button"
+              >
+                <Icon
+                  className="shrink-0 text-primary"
+                  icon={templateIconForKind(tpl.kind)}
+                  size={14}
+                />
+                <span className="truncate">{t(tpl.label)}</span>
+              </button>
+            ))}
+          </div>
         </section>
       ) : (
         <div
@@ -339,7 +433,20 @@ export function PinnedWidgetsPage() {
           data-testid="pinned-widgets-grid"
         >
           {items.map((widget) =>
-            widget.summary_json.briefing ? (
+            isLivePanel(widget) ? (
+              <LivePanelCard
+                desktopAvailable={desktopState.available}
+                desktopFloating={desktopState.byWidgetId.has(widget.id)}
+                key={widget.id}
+                onNotify={notify}
+                rooms={roomsQuery.data?.items ?? []}
+                routines={routinesQuery.data?.items ?? []}
+                skills={verifiedSkills}
+                tenantId={tenantId}
+                variant="full"
+                widget={widget}
+              />
+            ) : widget.summary_json.briefing ? (
               <article
                 key={widget.id}
                 className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-5"
@@ -379,6 +486,18 @@ export function PinnedWidgetsPage() {
           )}
         </div>
       )}
+
+      {creatorOpen ? (
+        <LivePanelCreatorDialog
+          defaultDockHome
+          defaultDockSidebar
+          defaultTemplate={creatorTemplate}
+          key={creatorTemplate}
+          onClose={() => setCreatorOpen(false)}
+          open={creatorOpen}
+          tenantId={tenantId}
+        />
+      ) : null}
     </LibrarySubpageShell>
   );
 }

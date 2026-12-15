@@ -71,6 +71,90 @@ func (q *Queries) DeletePinnedWidget(ctx context.Context, arg DeletePinnedWidget
 	return result.RowsAffected(), nil
 }
 
+const getActiveLivePanelShareByTokenHash = `-- name: GetActiveLivePanelShareByTokenHash :one
+SELECT
+    s.id,
+    s.tenant_id,
+    s.widget_id,
+    s.owner_actor_id,
+    s.token_hash,
+    s.title,
+    s.description,
+    s.snapshot_spec_json,
+    s.snapshot_html,
+    s.companion_slug,
+    s.companion_public_url,
+    s.allow_team_live_refresh,
+    s.created_at,
+    s.updated_at,
+    s.revoked_at,
+    w.title AS live_title,
+    w.template_kind AS live_template_kind,
+    w.panel_spec_json AS live_panel_spec_json,
+    w.html_fragment AS live_html_fragment,
+    w.last_refreshed_at AS live_last_refreshed_at,
+    w.updated_at AS live_updated_at
+FROM public.live_panel_shares s
+JOIN public.pinned_widgets w
+  ON w.id = s.widget_id
+ AND w.tenant_id = s.tenant_id
+WHERE s.token_hash = $1::bytea
+  AND s.revoked_at IS NULL
+`
+
+type GetActiveLivePanelShareByTokenHashRow struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	WidgetID             string             `json:"widget_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	TokenHash            []byte             `json:"token_hash"`
+	Title                string             `json:"title"`
+	Description          string             `json:"description"`
+	SnapshotSpecJson     []byte             `json:"snapshot_spec_json"`
+	SnapshotHtml         string             `json:"snapshot_html"`
+	CompanionSlug        string             `json:"companion_slug"`
+	CompanionPublicUrl   string             `json:"companion_public_url"`
+	AllowTeamLiveRefresh bool               `json:"allow_team_live_refresh"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt            pgtype.Timestamptz `json:"revoked_at"`
+	LiveTitle            string             `json:"live_title"`
+	LiveTemplateKind     string             `json:"live_template_kind"`
+	LivePanelSpecJson    []byte             `json:"live_panel_spec_json"`
+	LiveHtmlFragment     string             `json:"live_html_fragment"`
+	LiveLastRefreshedAt  pgtype.Timestamptz `json:"live_last_refreshed_at"`
+	LiveUpdatedAt        pgtype.Timestamptz `json:"live_updated_at"`
+}
+
+func (q *Queries) GetActiveLivePanelShareByTokenHash(ctx context.Context, tokenHash []byte) (GetActiveLivePanelShareByTokenHashRow, error) {
+	row := q.db.QueryRow(ctx, getActiveLivePanelShareByTokenHash, tokenHash)
+	var i GetActiveLivePanelShareByTokenHashRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.WidgetID,
+		&i.OwnerActorID,
+		&i.TokenHash,
+		&i.Title,
+		&i.Description,
+		&i.SnapshotSpecJson,
+		&i.SnapshotHtml,
+		&i.CompanionSlug,
+		&i.CompanionPublicUrl,
+		&i.AllowTeamLiveRefresh,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RevokedAt,
+		&i.LiveTitle,
+		&i.LiveTemplateKind,
+		&i.LivePanelSpecJson,
+		&i.LiveHtmlFragment,
+		&i.LiveLastRefreshedAt,
+		&i.LiveUpdatedAt,
+	)
+	return i, err
+}
+
 const getPinnedWidgetByIDForOwner = `-- name: GetPinnedWidgetByIDForOwner :one
 SELECT
     id,
@@ -84,7 +168,16 @@ SELECT
     size_preset,
     desktop_pinned,
     created_at,
-    updated_at
+    updated_at,
+    panel_kind,
+    template_kind,
+    dock_home,
+    dock_sidebar,
+    panel_spec_json,
+    bound_routine_id,
+    last_refreshed_at,
+    refresh_status,
+    refresh_error_code
 FROM public.pinned_widgets
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -113,6 +206,54 @@ func (q *Queries) GetPinnedWidgetByIDForOwner(ctx context.Context, arg GetPinned
 		&i.DesktopPinned,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PanelKind,
+		&i.TemplateKind,
+		&i.DockHome,
+		&i.DockSidebar,
+		&i.PanelSpecJson,
+		&i.BoundRoutineID,
+		&i.LastRefreshedAt,
+		&i.RefreshStatus,
+		&i.RefreshErrorCode,
+	)
+	return i, err
+}
+
+const hasPinnedWidgetRoutineAccess = `-- name: HasPinnedWidgetRoutineAccess :one
+SELECT r.id, r.room_id, r.name, r.enabled
+FROM public.room_reminders r
+JOIN public.rooms room
+  ON room.id = r.room_id
+ AND room.tenant_id = r.tenant_id
+ AND room.deleted_at IS NULL
+JOIN public.active_room_members member
+  ON member.room_id = coalesce(room.parent_room_id, room.id)
+ AND member.actor_id = $1::text
+WHERE r.tenant_id = $2::text
+  AND r.id = $3::text
+`
+
+type HasPinnedWidgetRoutineAccessParams struct {
+	OwnerActorID string `json:"owner_actor_id"`
+	TenantID     string `json:"tenant_id"`
+	RoutineID    string `json:"routine_id"`
+}
+
+type HasPinnedWidgetRoutineAccessRow struct {
+	ID      string `json:"id"`
+	RoomID  string `json:"room_id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+func (q *Queries) HasPinnedWidgetRoutineAccess(ctx context.Context, arg HasPinnedWidgetRoutineAccessParams) (HasPinnedWidgetRoutineAccessRow, error) {
+	row := q.db.QueryRow(ctx, hasPinnedWidgetRoutineAccess, arg.OwnerActorID, arg.TenantID, arg.RoutineID)
+	var i HasPinnedWidgetRoutineAccessRow
+	err := row.Scan(
+		&i.ID,
+		&i.RoomID,
+		&i.Name,
+		&i.Enabled,
 	)
 	return i, err
 }
@@ -154,6 +295,104 @@ func (q *Queries) HasPinnedWidgetSourceAccess(ctx context.Context, arg HasPinned
 	return id, err
 }
 
+const insertLivePanelShare = `-- name: InsertLivePanelShare :one
+INSERT INTO public.live_panel_shares (
+    id,
+    tenant_id,
+    widget_id,
+    owner_actor_id,
+    token_hash,
+    title,
+    description,
+    snapshot_spec_json,
+    snapshot_html,
+    companion_slug,
+    companion_public_url,
+    allow_team_live_refresh
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::bytea,
+    $6::text,
+    $7::text,
+    $8::jsonb,
+    $9::text,
+    $10::text,
+    $11::text,
+    $12::boolean
+)
+RETURNING
+    id,
+    tenant_id,
+    widget_id,
+    owner_actor_id,
+    token_hash,
+    title,
+    description,
+    snapshot_spec_json,
+    snapshot_html,
+    companion_slug,
+    companion_public_url,
+    allow_team_live_refresh,
+    created_at,
+    updated_at,
+    revoked_at
+`
+
+type InsertLivePanelShareParams struct {
+	ID                   string `json:"id"`
+	TenantID             string `json:"tenant_id"`
+	WidgetID             string `json:"widget_id"`
+	OwnerActorID         string `json:"owner_actor_id"`
+	TokenHash            []byte `json:"token_hash"`
+	Title                string `json:"title"`
+	Description          string `json:"description"`
+	SnapshotSpecJson     []byte `json:"snapshot_spec_json"`
+	SnapshotHtml         string `json:"snapshot_html"`
+	CompanionSlug        string `json:"companion_slug"`
+	CompanionPublicUrl   string `json:"companion_public_url"`
+	AllowTeamLiveRefresh bool   `json:"allow_team_live_refresh"`
+}
+
+func (q *Queries) InsertLivePanelShare(ctx context.Context, arg InsertLivePanelShareParams) (LivePanelShare, error) {
+	row := q.db.QueryRow(ctx, insertLivePanelShare,
+		arg.ID,
+		arg.TenantID,
+		arg.WidgetID,
+		arg.OwnerActorID,
+		arg.TokenHash,
+		arg.Title,
+		arg.Description,
+		arg.SnapshotSpecJson,
+		arg.SnapshotHtml,
+		arg.CompanionSlug,
+		arg.CompanionPublicUrl,
+		arg.AllowTeamLiveRefresh,
+	)
+	var i LivePanelShare
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.WidgetID,
+		&i.OwnerActorID,
+		&i.TokenHash,
+		&i.Title,
+		&i.Description,
+		&i.SnapshotSpecJson,
+		&i.SnapshotHtml,
+		&i.CompanionSlug,
+		&i.CompanionPublicUrl,
+		&i.AllowTeamLiveRefresh,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const insertPinnedWidget = `-- name: InsertPinnedWidget :one
 INSERT INTO public.pinned_widgets (
     id,
@@ -165,7 +404,16 @@ INSERT INTO public.pinned_widgets (
     html_fragment,
     summary_json,
     size_preset,
-    desktop_pinned
+    desktop_pinned,
+    panel_kind,
+    template_kind,
+    dock_home,
+    dock_sidebar,
+    panel_spec_json,
+    bound_routine_id,
+    last_refreshed_at,
+    refresh_status,
+    refresh_error_code
 )
 VALUES (
     $1::text,
@@ -177,7 +425,16 @@ VALUES (
     $7::text,
     $8::jsonb,
     $9::text,
-    $10::boolean
+    $10::boolean,
+    $11::text,
+    $12::text,
+    $13::boolean,
+    $14::boolean,
+    $15::jsonb,
+    $16::text,
+    $17::timestamptz,
+    $18::text,
+    $19::text
 )
 RETURNING
     id,
@@ -191,20 +448,38 @@ RETURNING
     size_preset,
     desktop_pinned,
     created_at,
-    updated_at
+    updated_at,
+    panel_kind,
+    template_kind,
+    dock_home,
+    dock_sidebar,
+    panel_spec_json,
+    bound_routine_id,
+    last_refreshed_at,
+    refresh_status,
+    refresh_error_code
 `
 
 type InsertPinnedWidgetParams struct {
-	ID              string `json:"id"`
-	TenantID        string `json:"tenant_id"`
-	OwnerActorID    string `json:"owner_actor_id"`
-	SourceRoomID    string `json:"source_room_id"`
-	SourceMessageID string `json:"source_message_id"`
-	Title           string `json:"title"`
-	HtmlFragment    string `json:"html_fragment"`
-	SummaryJson     []byte `json:"summary_json"`
-	SizePreset      string `json:"size_preset"`
-	DesktopPinned   bool   `json:"desktop_pinned"`
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	SourceRoomID     pgtype.Text        `json:"source_room_id"`
+	SourceMessageID  pgtype.Text        `json:"source_message_id"`
+	Title            string             `json:"title"`
+	HtmlFragment     string             `json:"html_fragment"`
+	SummaryJson      []byte             `json:"summary_json"`
+	SizePreset       string             `json:"size_preset"`
+	DesktopPinned    bool               `json:"desktop_pinned"`
+	PanelKind        string             `json:"panel_kind"`
+	TemplateKind     string             `json:"template_kind"`
+	DockHome         bool               `json:"dock_home"`
+	DockSidebar      bool               `json:"dock_sidebar"`
+	PanelSpecJson    []byte             `json:"panel_spec_json"`
+	BoundRoutineID   pgtype.Text        `json:"bound_routine_id"`
+	LastRefreshedAt  pgtype.Timestamptz `json:"last_refreshed_at"`
+	RefreshStatus    string             `json:"refresh_status"`
+	RefreshErrorCode string             `json:"refresh_error_code"`
 }
 
 func (q *Queries) InsertPinnedWidget(ctx context.Context, arg InsertPinnedWidgetParams) (PinnedWidget, error) {
@@ -219,6 +494,15 @@ func (q *Queries) InsertPinnedWidget(ctx context.Context, arg InsertPinnedWidget
 		arg.SummaryJson,
 		arg.SizePreset,
 		arg.DesktopPinned,
+		arg.PanelKind,
+		arg.TemplateKind,
+		arg.DockHome,
+		arg.DockSidebar,
+		arg.PanelSpecJson,
+		arg.BoundRoutineID,
+		arg.LastRefreshedAt,
+		arg.RefreshStatus,
+		arg.RefreshErrorCode,
 	)
 	var i PinnedWidget
 	err := row.Scan(
@@ -234,6 +518,15 @@ func (q *Queries) InsertPinnedWidget(ctx context.Context, arg InsertPinnedWidget
 		&i.DesktopPinned,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PanelKind,
+		&i.TemplateKind,
+		&i.DockHome,
+		&i.DockSidebar,
+		&i.PanelSpecJson,
+		&i.BoundRoutineID,
+		&i.LastRefreshedAt,
+		&i.RefreshStatus,
+		&i.RefreshErrorCode,
 	)
 	return i, err
 }
@@ -339,6 +632,126 @@ func (q *Queries) ListBriefingRooms(ctx context.Context, arg ListBriefingRoomsPa
 	return items, nil
 }
 
+const listLatestRoutineRunsByRoutineIDs = `-- name: ListLatestRoutineRunsByRoutineIDs :many
+SELECT DISTINCT ON (routine_id)
+    routine_id,
+    status,
+    started_at,
+    finished_at,
+    summary
+FROM public.routine_runs
+WHERE tenant_id = $1::text
+  AND routine_id = ANY($2::text[])
+ORDER BY routine_id, started_at DESC, id DESC
+`
+
+type ListLatestRoutineRunsByRoutineIDsParams struct {
+	TenantID   string   `json:"tenant_id"`
+	RoutineIds []string `json:"routine_ids"`
+}
+
+type ListLatestRoutineRunsByRoutineIDsRow struct {
+	RoutineID  string             `json:"routine_id"`
+	Status     string             `json:"status"`
+	StartedAt  pgtype.Timestamptz `json:"started_at"`
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	Summary    string             `json:"summary"`
+}
+
+func (q *Queries) ListLatestRoutineRunsByRoutineIDs(ctx context.Context, arg ListLatestRoutineRunsByRoutineIDsParams) ([]ListLatestRoutineRunsByRoutineIDsRow, error) {
+	rows, err := q.db.Query(ctx, listLatestRoutineRunsByRoutineIDs, arg.TenantID, arg.RoutineIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLatestRoutineRunsByRoutineIDsRow{}
+	for rows.Next() {
+		var i ListLatestRoutineRunsByRoutineIDsRow
+		if err := rows.Scan(
+			&i.RoutineID,
+			&i.Status,
+			&i.StartedAt,
+			&i.FinishedAt,
+			&i.Summary,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLivePanelSharesByWidget = `-- name: ListLivePanelSharesByWidget :many
+SELECT
+    id,
+    tenant_id,
+    widget_id,
+    owner_actor_id,
+    token_hash,
+    title,
+    description,
+    snapshot_spec_json,
+    snapshot_html,
+    companion_slug,
+    companion_public_url,
+    allow_team_live_refresh,
+    created_at,
+    updated_at,
+    revoked_at
+FROM public.live_panel_shares
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND widget_id = $3::text
+  AND revoked_at IS NULL
+ORDER BY created_at DESC, id DESC
+LIMIT 20
+`
+
+type ListLivePanelSharesByWidgetParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	WidgetID     string `json:"widget_id"`
+}
+
+func (q *Queries) ListLivePanelSharesByWidget(ctx context.Context, arg ListLivePanelSharesByWidgetParams) ([]LivePanelShare, error) {
+	rows, err := q.db.Query(ctx, listLivePanelSharesByWidget, arg.TenantID, arg.OwnerActorID, arg.WidgetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LivePanelShare{}
+	for rows.Next() {
+		var i LivePanelShare
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.WidgetID,
+			&i.OwnerActorID,
+			&i.TokenHash,
+			&i.Title,
+			&i.Description,
+			&i.SnapshotSpecJson,
+			&i.SnapshotHtml,
+			&i.CompanionSlug,
+			&i.CompanionPublicUrl,
+			&i.AllowTeamLiveRefresh,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RevokedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPinnedWidgetsByOwner = `-- name: ListPinnedWidgetsByOwner :many
 SELECT
     id,
@@ -352,7 +765,16 @@ SELECT
     size_preset,
     desktop_pinned,
     created_at,
-    updated_at
+    updated_at,
+    panel_kind,
+    template_kind,
+    dock_home,
+    dock_sidebar,
+    panel_spec_json,
+    bound_routine_id,
+    last_refreshed_at,
+    refresh_status,
+    refresh_error_code
 FROM public.pinned_widgets
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -388,6 +810,15 @@ func (q *Queries) ListPinnedWidgetsByOwner(ctx context.Context, arg ListPinnedWi
 			&i.DesktopPinned,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PanelKind,
+			&i.TemplateKind,
+			&i.DockHome,
+			&i.DockSidebar,
+			&i.PanelSpecJson,
+			&i.BoundRoutineID,
+			&i.LastRefreshedAt,
+			&i.RefreshStatus,
+			&i.RefreshErrorCode,
 		); err != nil {
 			return nil, err
 		}
@@ -415,17 +846,59 @@ func (q *Queries) LockPinnedWidgetsOwner(ctx context.Context, arg LockPinnedWidg
 	return err
 }
 
+const revokeLivePanelShare = `-- name: RevokeLivePanelShare :execrows
+UPDATE public.live_panel_shares
+SET
+    revoked_at = now(),
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND owner_actor_id = $3::text
+  AND widget_id = $4::text
+  AND revoked_at IS NULL
+`
+
+type RevokeLivePanelShareParams struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	WidgetID     string `json:"widget_id"`
+}
+
+func (q *Queries) RevokeLivePanelShare(ctx context.Context, arg RevokeLivePanelShareParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeLivePanelShare,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.WidgetID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updatePinnedWidget = `-- name: UpdatePinnedWidget :one
 UPDATE public.pinned_widgets
 SET
     title = $1::text,
-    size_preset = $2::text,
-    desktop_pinned = $3::boolean,
-    summary_json = $4::jsonb,
+    html_fragment = $2::text,
+    size_preset = $3::text,
+    desktop_pinned = $4::boolean,
+    summary_json = $5::jsonb,
+    panel_kind = $6::text,
+    template_kind = $7::text,
+    dock_home = $8::boolean,
+    dock_sidebar = $9::boolean,
+    panel_spec_json = $10::jsonb,
+    bound_routine_id = $11::text,
+    last_refreshed_at = $12::timestamptz,
+    refresh_status = $13::text,
+    refresh_error_code = $14::text,
     updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE id = $5::text
-  AND tenant_id = $6::text
-  AND owner_actor_id = $7::text
+WHERE id = $15::text
+  AND tenant_id = $16::text
+  AND owner_actor_id = $17::text
 RETURNING
     id,
     tenant_id,
@@ -438,25 +911,54 @@ RETURNING
     size_preset,
     desktop_pinned,
     created_at,
-    updated_at
+    updated_at,
+    panel_kind,
+    template_kind,
+    dock_home,
+    dock_sidebar,
+    panel_spec_json,
+    bound_routine_id,
+    last_refreshed_at,
+    refresh_status,
+    refresh_error_code
 `
 
 type UpdatePinnedWidgetParams struct {
-	Title         string `json:"title"`
-	SizePreset    string `json:"size_preset"`
-	DesktopPinned bool   `json:"desktop_pinned"`
-	SummaryJson   []byte `json:"summary_json"`
-	ID            string `json:"id"`
-	TenantID      string `json:"tenant_id"`
-	OwnerActorID  string `json:"owner_actor_id"`
+	Title            string             `json:"title"`
+	HtmlFragment     string             `json:"html_fragment"`
+	SizePreset       string             `json:"size_preset"`
+	DesktopPinned    bool               `json:"desktop_pinned"`
+	SummaryJson      []byte             `json:"summary_json"`
+	PanelKind        string             `json:"panel_kind"`
+	TemplateKind     string             `json:"template_kind"`
+	DockHome         bool               `json:"dock_home"`
+	DockSidebar      bool               `json:"dock_sidebar"`
+	PanelSpecJson    []byte             `json:"panel_spec_json"`
+	BoundRoutineID   pgtype.Text        `json:"bound_routine_id"`
+	LastRefreshedAt  pgtype.Timestamptz `json:"last_refreshed_at"`
+	RefreshStatus    string             `json:"refresh_status"`
+	RefreshErrorCode string             `json:"refresh_error_code"`
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
 }
 
 func (q *Queries) UpdatePinnedWidget(ctx context.Context, arg UpdatePinnedWidgetParams) (PinnedWidget, error) {
 	row := q.db.QueryRow(ctx, updatePinnedWidget,
 		arg.Title,
+		arg.HtmlFragment,
 		arg.SizePreset,
 		arg.DesktopPinned,
 		arg.SummaryJson,
+		arg.PanelKind,
+		arg.TemplateKind,
+		arg.DockHome,
+		arg.DockSidebar,
+		arg.PanelSpecJson,
+		arg.BoundRoutineID,
+		arg.LastRefreshedAt,
+		arg.RefreshStatus,
+		arg.RefreshErrorCode,
 		arg.ID,
 		arg.TenantID,
 		arg.OwnerActorID,
@@ -475,6 +977,15 @@ func (q *Queries) UpdatePinnedWidget(ctx context.Context, arg UpdatePinnedWidget
 		&i.DesktopPinned,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PanelKind,
+		&i.TemplateKind,
+		&i.DockHome,
+		&i.DockSidebar,
+		&i.PanelSpecJson,
+		&i.BoundRoutineID,
+		&i.LastRefreshedAt,
+		&i.RefreshStatus,
+		&i.RefreshErrorCode,
 	)
 	return i, err
 }

@@ -147,14 +147,9 @@ export async function loadLibraryRoute(
       };
     case "pinned-cards":
       return {
-        Component: createExperimentalRouteComponent(
-          "tear-off-pinned-cards",
-          async () => ({
-            Component: (
-              await import("@/features/pinned-widgets/pinned-widgets-page")
-            ).PinnedWidgetsPage,
-          }),
-        ),
+        Component: (
+          await import("@/features/pinned-widgets/pinned-widgets-page")
+        ).PinnedWidgetsPage,
       };
     case "week":
       return {

@@ -1897,6 +1897,12 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
     .on("GET", "/v0/tenants/{tenantId}/routines", () => page([]))
+    .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      items: [],
+      max_widgets: 20,
+      max_desktop_pinned: 3,
+      desktop_pinned_count: 0,
+    }))
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
       teamHubErrorResponse(
         501,

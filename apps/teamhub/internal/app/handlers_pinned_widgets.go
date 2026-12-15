@@ -11,9 +11,10 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-// Allows JSON escaping overhead around the 128 KiB html_fragment and 8 KiB
-// summary_json payloads without letting callers buffer unbounded bodies.
-const maxPinnedWidgetRequestBytes = 320 * 1024
+// Allows JSON escaping overhead around the 128 KiB html_fragment, 64 KiB
+// panel_spec, and 8 KiB summary_json payloads without letting callers buffer
+// unbounded bodies.
+const maxPinnedWidgetRequestBytes = 384 * 1024
 
 func (a *App) listPinnedWidgets(c *gin.Context) {
 	tenantID, ownerID, ok := a.pinnedWidgetOwner(c)
@@ -58,14 +59,30 @@ func (a *App) createPinnedWidget(c *gin.Context) {
 		v := string(*req.SizePreset)
 		sizePreset = &v
 	}
+	var panelKind *string
+	if req.PanelKind != nil {
+		v := string(*req.PanelKind)
+		panelKind = &v
+	}
+	var templateKind *string
+	if req.TemplateKind != nil {
+		v := string(*req.TemplateKind)
+		templateKind = &v
+	}
 	created, err := a.pinnedWidgets.Create(c.Request.Context(), tenantID, ownerID, pinnedwidget.CreateInput{
-		SourceRoomID:    req.SourceRoomId,
-		SourceMessageID: req.SourceMessageId,
+		SourceRoomID:    derefString(req.SourceRoomId),
+		SourceMessageID: derefString(req.SourceMessageId),
 		Title:           req.Title,
-		HTMLFragment:    req.HtmlFragment,
+		HTMLFragment:    derefString(req.HtmlFragment),
 		Summary:         fromPublicPinnedWidgetSummary(req.SummaryJson),
 		SizePreset:      sizePreset,
 		DesktopPinned:   req.DesktopPinned,
+		PanelKind:       panelKind,
+		TemplateKind:    templateKind,
+		DockHome:        req.DockHome,
+		DockSidebar:     req.DockSidebar,
+		PanelSpec:       fromPublicLivePanelSpec(req.PanelSpec),
+		BoundRoutineID:  req.BoundRoutineId,
 	})
 	if a.writePinnedWidgetError(c, "create pinned widget", err) {
 		return
@@ -80,7 +97,7 @@ func (a *App) updatePinnedWidget(c *gin.Context) {
 		return
 	}
 	var req httpapi.UpdatePinnedWidgetRequest
-	body := http.MaxBytesReader(c.Writer, c.Request.Body, 32*1024)
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, 192*1024)
 	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -101,6 +118,11 @@ func (a *App) updatePinnedWidget(c *gin.Context) {
 		SizePreset:        sizePreset,
 		DesktopPinned:     req.DesktopPinned,
 		Summary:           fromPublicPinnedWidgetSummary(req.SummaryJson),
+		DockHome:          req.DockHome,
+		DockSidebar:       req.DockSidebar,
+		PanelSpec:         fromPublicLivePanelSpec(req.PanelSpec),
+		BoundRoutineID:    req.BoundRoutineId,
+		ClearBoundRoutine: req.ClearBoundRoutine != nil && *req.ClearBoundRoutine,
 	})
 	if a.writePinnedWidgetError(c, "update pinned widget", err) {
 		return
@@ -154,11 +176,21 @@ func (a *App) writePinnedWidgetError(c *gin.Context, action string, err error) b
 	case errors.Is(err, pinnedwidget.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, pinnedwidget.ErrPayloadTooLarge):
-		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "html_fragment exceeds the 128 KiB maximum size")
+		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Payload exceeds the maximum allowed size")
 	case errors.Is(err, pinnedwidget.ErrSensitiveSummary):
-		a.writeError(c, http.StatusUnprocessableEntity, "SENSITIVE_SUMMARY_BLOCKED", "summary_json must not contain credentials or sensitive secrets")
+		a.writeError(c, http.StatusUnprocessableEntity, "SENSITIVE_SUMMARY_BLOCKED", "Pinned widget content must not contain credentials or sensitive secrets")
 	case errors.Is(err, pinnedwidget.ErrSourceNotFound):
 		a.writeError(c, http.StatusNotFound, "SOURCE_MESSAGE_NOT_FOUND", "Source room or message was not found")
+	case errors.Is(err, pinnedwidget.ErrRoutineNotFound):
+		a.writeError(c, http.StatusNotFound, "ROUTINE_NOT_FOUND", "Bound Automation was not found or is not accessible")
+	case errors.Is(err, pinnedwidget.ErrBlockNotFound):
+		a.writeError(c, http.StatusNotFound, "LIVE_PANEL_BLOCK_NOT_FOUND", "Target Live Panel block was not found")
+	case errors.Is(err, pinnedwidget.ErrActionNotFound):
+		a.writeError(c, http.StatusNotFound, "LIVE_PANEL_ACTION_NOT_FOUND", "Target Live Panel action was not found")
+	case errors.Is(err, pinnedwidget.ErrShareNotFound):
+		a.writeError(c, http.StatusNotFound, "LIVE_PANEL_SHARE_NOT_FOUND", "Live Panel share was not found or has been revoked")
+	case errors.Is(err, pinnedwidget.ErrLiveRefreshForbidden):
+		a.writeError(c, http.StatusForbidden, "LIVE_REFRESH_FORBIDDEN", "Live refresh is available only to authorized members of this workspace")
 	case errors.Is(err, pinnedwidget.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "PINNED_WIDGET_NOT_FOUND", "Pinned widget was not found")
 	case errors.Is(err, pinnedwidget.ErrWidgetLimitReached):
@@ -234,7 +266,7 @@ func toPublicPinnedWidget(w pinnedwidget.Widget) httpapi.PinnedWidget {
 		}
 		summary.Metrics = &metrics
 	}
-	return httpapi.PinnedWidget{
+	out := httpapi.PinnedWidget{
 		Id:              w.ID,
 		TenantId:        w.TenantID,
 		OwnerActorId:    w.OwnerActorID,
@@ -248,4 +280,37 @@ func toPublicPinnedWidget(w pinnedwidget.Widget) httpapi.PinnedWidget {
 		CreatedAt:       w.CreatedAt,
 		UpdatedAt:       w.UpdatedAt,
 	}
+	if w.PanelKind != "" {
+		pk := httpapi.LivePanelKind(w.PanelKind)
+		out.PanelKind = &pk
+	}
+	if w.TemplateKind != "" {
+		tk := httpapi.LivePanelTemplateKind(w.TemplateKind)
+		out.TemplateKind = &tk
+	}
+	dockHome := w.DockHome
+	out.DockHome = &dockHome
+	dockSidebar := w.DockSidebar
+	out.DockSidebar = &dockSidebar
+	if w.PanelSpec != nil {
+		spec := toPublicLivePanelSpec(*w.PanelSpec)
+		out.PanelSpec = &spec
+	}
+	if w.BoundRoutineID != "" {
+		rid := w.BoundRoutineID
+		out.BoundRoutineId = &rid
+	}
+	if w.LastRefreshedAt != nil {
+		ts := *w.LastRefreshedAt
+		out.LastRefreshedAt = &ts
+	}
+	if w.RefreshStatus != "" {
+		rs := httpapi.LivePanelRefreshStatus(w.RefreshStatus)
+		out.RefreshStatus = &rs
+	}
+	if w.RefreshErrorCode != "" {
+		ec := w.RefreshErrorCode
+		out.RefreshErrorCode = &ec
+	}
+	return out
 }

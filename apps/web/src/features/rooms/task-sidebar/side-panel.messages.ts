@@ -30,6 +30,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   agentFallbackName: "Agent",
   tasksTab: "Tasks",
   filesTab: "Files",
+  livePanelsTab: "Live Panels",
   roomInfo: "Room info",
   collaboration: "Collaboration",
   terminals: "Terminals",
@@ -47,10 +48,13 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   browseSharedFiles: "Browse files shared in this conversation",
   collaborationHint: "Agent responsibilities and relationships",
   routinesHint: "Scheduled reminders and recurring tasks in this room",
+  livePanelsHint:
+    "Persistent micro-apps, daily checklists, trackers, and live dashboards",
   terminalsHint: "Live local terminals and coding agents",
   // Loading and error states around a panel.
   loadingTask: "Loading task",
   loadingAgentTasks: "Loading tasks",
+  loadingLivePanels: "Loading Live Panels",
   loadingCollaboration: "Loading collaboration",
   loadingTerminals: "Loading terminals",
   loadingFile: "Loading file",

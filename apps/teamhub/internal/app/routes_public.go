@@ -186,6 +186,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/shared-room-history/read", nil, a.readRoomHistoryShare),
 		route(http.MethodPost, "/v0/shared-wiki-garden/read", nil, a.readSharedWikiGarden),
 		route(http.MethodPost, "/v0/shared-wiki-garden/ask", nil, a.askSharedWikiGarden),
+		route(http.MethodPost, "/v0/shared-live-panels/read", nil, a.readSharedLivePanel),
 		route(http.MethodGet, "/v0/tasks/:taskId/execution", nil, session, a.getTaskExecutionProjection),
 		route(http.MethodGet, "/v0/tasks/:taskId/conversation", nil, session, a.getTaskConversation),
 		route(http.MethodGet, "/v0/tasks/:taskId/runtime-presentation-runs", httpapi.ListTaskRuntimePresentationRunsParams{}, session, a.listTaskRuntimePresentationRuns),
@@ -516,12 +517,19 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v1/voice-companion/meeting-coach/state", httpapi.GetVoiceCompanionMeetingCoachStateParams{}, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/meeting-coach/mode", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/meeting-coach/cards/:cardId/pin", nil, session, a.proxyVoiceCompanionRoute),
-		// Personal Pinned Live Cards (#06-A).
+		// Personal Pinned Live Cards (#06-A) and persistent Live Panels (T09).
 		route(http.MethodGet, "/v0/tenants/:tenantId/pinned-widgets", nil, session, a.listPinnedWidgets),
 		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets", nil, session, a.createPinnedWidget),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/generate", nil, session, a.generateLivePanel),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", nil, session, a.updatePinnedWidget),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", httpapi.DeletePinnedWidgetParams{}, session, a.deletePinnedWidget),
 		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/briefing", nil, session, a.renderPinnedBriefing),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/reply", nil, session, a.replyLivePanelBlock),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/refresh", nil, session, a.refreshLivePanel),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/actions/:actionId/execute", nil, session, a.executeLivePanelAction),
+		route(http.MethodGet, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/shares", nil, session, a.listLivePanelShares),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/shares", nil, session, a.createLivePanelShare),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/pinned-widgets/:widgetId/shares/:shareId", nil, session, a.revokeLivePanelShare),
 		// Personal Life Waste Alchemy light edition (#05).
 		route(http.MethodGet, "/v0/tenants/:tenantId/life-alchemy/overview", httpapi.GetLifeAlchemyOverviewParams{}, session, a.getLifeAlchemyOverview),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/tickets/generate", nil, session, a.generateLifeAlchemyTicket),

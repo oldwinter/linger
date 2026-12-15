@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pinnedwidget"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -19,6 +20,7 @@ import (
 type stubPinnedWidgetService struct {
 	outlineFn func(string, string, string, time.Time, *pinnedwidget.Briefing) ([]string, error)
 	listFn    func(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error)
+	getFn     func(ctx context.Context, tenantID, ownerActorID, widgetID string) (pinnedwidget.Widget, error)
 	createFn  func(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error)
 	updateFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error)
 	deleteFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error
@@ -28,8 +30,19 @@ func (s *stubPinnedWidgetService) List(ctx context.Context, tenantID, ownerActor
 	return s.listFn(ctx, tenantID, ownerActorID)
 }
 
+func (s *stubPinnedWidgetService) Get(ctx context.Context, tenantID, ownerActorID, widgetID string) (pinnedwidget.Widget, error) {
+	if s.getFn != nil {
+		return s.getFn(ctx, tenantID, ownerActorID, widgetID)
+	}
+	return pinnedwidget.Widget{}, pinnedwidget.ErrNotFound
+}
+
 func (s *stubPinnedWidgetService) Create(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error) {
 	return s.createFn(ctx, tenantID, ownerActorID, input)
+}
+
+func (s *stubPinnedWidgetService) GenerateLivePanel(context.Context, string, string, pinnedwidget.GenerateInput, agentpackage.PreviewCompleter) (pinnedwidget.Widget, error) {
+	return pinnedwidget.Widget{}, pinnedwidget.ErrNotFound
 }
 
 func (s *stubPinnedWidgetService) Update(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error) {
@@ -38,6 +51,30 @@ func (s *stubPinnedWidgetService) Update(ctx context.Context, tenantID, ownerAct
 
 func (s *stubPinnedWidgetService) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error {
 	return s.deleteFn(ctx, tenantID, ownerActorID, widgetID, expected)
+}
+
+func (s *stubPinnedWidgetService) ReplyBlock(context.Context, string, string, string, pinnedwidget.BlockReplyInput, agentpackage.PreviewCompleter) (pinnedwidget.Widget, pinnedwidget.LivePanelBlockReply, bool, error) {
+	return pinnedwidget.Widget{}, pinnedwidget.LivePanelBlockReply{}, false, pinnedwidget.ErrNotFound
+}
+
+func (s *stubPinnedWidgetService) MarkRefreshed(context.Context, string, string, string, string, string, *pinnedwidget.LivePanelSpec) (pinnedwidget.Widget, error) {
+	return pinnedwidget.Widget{}, pinnedwidget.ErrNotFound
+}
+
+func (s *stubPinnedWidgetService) CreateShare(context.Context, string, string, string, pinnedwidget.CreateShareInput) (pinnedwidget.PanelShare, error) {
+	return pinnedwidget.PanelShare{}, pinnedwidget.ErrNotFound
+}
+
+func (s *stubPinnedWidgetService) ListShares(context.Context, string, string, string) ([]pinnedwidget.PanelShare, error) {
+	return nil, nil
+}
+
+func (s *stubPinnedWidgetService) RevokeShare(context.Context, string, string, string, string) error {
+	return pinnedwidget.ErrShareNotFound
+}
+
+func (s *stubPinnedWidgetService) ReadShareByToken(context.Context, string) (pinnedwidget.SharedPanelRecord, error) {
+	return pinnedwidget.SharedPanelRecord{}, pinnedwidget.ErrShareNotFound
 }
 
 func newPinnedWidgetTestContext(method, path, body, tenantParam, widgetParam, sessionTenant, sessionActor string) (*gin.Context, *httptest.ResponseRecorder) {

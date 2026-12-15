@@ -4223,6 +4223,36 @@ func (e ExternalProviderKeyStatusSource) Valid() bool {
 	}
 }
 
+// Defines values for GenerateLivePanelRequestTemplateKind.
+const (
+	LivePanelGenerateTemplateAuto              GenerateLivePanelRequestTemplateKind = "auto"
+	LivePanelGenerateTemplateBriefingDashboard GenerateLivePanelRequestTemplateKind = "briefing_dashboard"
+	LivePanelGenerateTemplateCustom            GenerateLivePanelRequestTemplateKind = "custom"
+	LivePanelGenerateTemplateDailyTodo         GenerateLivePanelRequestTemplateKind = "daily_todo"
+	LivePanelGenerateTemplateHabitTracker      GenerateLivePanelRequestTemplateKind = "habit_tracker"
+	LivePanelGenerateTemplateQuickActions      GenerateLivePanelRequestTemplateKind = "quick_actions"
+)
+
+// Valid indicates whether the value is a known member of the GenerateLivePanelRequestTemplateKind enum.
+func (e GenerateLivePanelRequestTemplateKind) Valid() bool {
+	switch e {
+	case LivePanelGenerateTemplateAuto:
+		return true
+	case LivePanelGenerateTemplateBriefingDashboard:
+		return true
+	case LivePanelGenerateTemplateCustom:
+		return true
+	case LivePanelGenerateTemplateDailyTodo:
+		return true
+	case LivePanelGenerateTemplateHabitTracker:
+		return true
+	case LivePanelGenerateTemplateQuickActions:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleAuthMode.
 const (
 	GoogleAuthModeComposio    GoogleAuthMode = "composio"
@@ -5165,6 +5195,327 @@ func (e LiveActivityTokenKind) Valid() bool {
 	case LiveActivityTokenKindActivityUpdate:
 		return true
 	case LiveActivityTokenKindPushToStart:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelActionExecuteResponseStatus.
+const (
+	LivePanelActionExecApprovalRequired LivePanelActionExecuteResponseStatus = "approval_required"
+	LivePanelActionExecSucceeded        LivePanelActionExecuteResponseStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelActionExecuteResponseStatus enum.
+func (e LivePanelActionExecuteResponseStatus) Valid() bool {
+	switch e {
+	case LivePanelActionExecApprovalRequired:
+		return true
+	case LivePanelActionExecSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelActionKind.
+const (
+	LivePanelActionInvokeSkill  LivePanelActionKind = "invoke_skill"
+	LivePanelActionRefreshPanel LivePanelActionKind = "refresh_panel"
+	LivePanelActionRunRoutine   LivePanelActionKind = "run_routine"
+	LivePanelActionSendPrompt   LivePanelActionKind = "send_prompt"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelActionKind enum.
+func (e LivePanelActionKind) Valid() bool {
+	switch e {
+	case LivePanelActionInvokeSkill:
+		return true
+	case LivePanelActionRefreshPanel:
+		return true
+	case LivePanelActionRunRoutine:
+		return true
+	case LivePanelActionSendPrompt:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelActionRunStatus.
+const (
+	LivePanelActionRunFailed          LivePanelActionRunStatus = "failed"
+	LivePanelActionRunIdle            LivePanelActionRunStatus = "idle"
+	LivePanelActionRunPendingApproval LivePanelActionRunStatus = "pending_approval"
+	LivePanelActionRunSucceeded       LivePanelActionRunStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelActionRunStatus enum.
+func (e LivePanelActionRunStatus) Valid() bool {
+	switch e {
+	case LivePanelActionRunFailed:
+		return true
+	case LivePanelActionRunIdle:
+		return true
+	case LivePanelActionRunPendingApproval:
+		return true
+	case LivePanelActionRunSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelActionSafetyLevel.
+const (
+	LivePanelActionSafetyReadOnly         LivePanelActionSafetyLevel = "read_only"
+	LivePanelActionSafetyRequiresApproval LivePanelActionSafetyLevel = "requires_approval"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelActionSafetyLevel enum.
+func (e LivePanelActionSafetyLevel) Valid() bool {
+	switch e {
+	case LivePanelActionSafetyReadOnly:
+		return true
+	case LivePanelActionSafetyRequiresApproval:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelBlockKind.
+const (
+	LivePanelBlockActionBar    LivePanelBlockKind = "action_bar"
+	LivePanelBlockChart        LivePanelBlockKind = "chart"
+	LivePanelBlockHabitTracker LivePanelBlockKind = "habit_tracker"
+	LivePanelBlockMarkdownNote LivePanelBlockKind = "markdown_note"
+	LivePanelBlockMetricGrid   LivePanelBlockKind = "metric_grid"
+	LivePanelBlockTodoList     LivePanelBlockKind = "todo_list"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelBlockKind enum.
+func (e LivePanelBlockKind) Valid() bool {
+	switch e {
+	case LivePanelBlockActionBar:
+		return true
+	case LivePanelBlockChart:
+		return true
+	case LivePanelBlockHabitTracker:
+		return true
+	case LivePanelBlockMarkdownNote:
+		return true
+	case LivePanelBlockMetricGrid:
+		return true
+	case LivePanelBlockTodoList:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelBlockReplyAssistantSource.
+const (
+	LivePanelReplySourceLocalModel       LivePanelBlockReplyAssistantSource = "local_model"
+	LivePanelReplySourceStructuredEngine LivePanelBlockReplyAssistantSource = "structured_engine"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelBlockReplyAssistantSource enum.
+func (e LivePanelBlockReplyAssistantSource) Valid() bool {
+	switch e {
+	case LivePanelReplySourceLocalModel:
+		return true
+	case LivePanelReplySourceStructuredEngine:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelBlockReplyMode.
+const (
+	LivePanelBlockReplyModeAnswer LivePanelBlockReplyMode = "answer"
+	LivePanelBlockReplyModeRevise LivePanelBlockReplyMode = "revise"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelBlockReplyMode enum.
+func (e LivePanelBlockReplyMode) Valid() bool {
+	switch e {
+	case LivePanelBlockReplyModeAnswer:
+		return true
+	case LivePanelBlockReplyModeRevise:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelBlockReplyOperationKind.
+const (
+	LivePanelReplyOpAddTodo             LivePanelBlockReplyOperationKind = "add_todo"
+	LivePanelReplyOpAnalyzeData         LivePanelBlockReplyOperationKind = "analyze_data"
+	LivePanelReplyOpAppendNote          LivePanelBlockReplyOperationKind = "append_note"
+	LivePanelReplyOpClearCompletedTodos LivePanelBlockReplyOperationKind = "clear_completed_todos"
+	LivePanelReplyOpSetChartType        LivePanelBlockReplyOperationKind = "set_chart_type"
+	LivePanelReplyOpSetHabitTarget      LivePanelBlockReplyOperationKind = "set_habit_target"
+	LivePanelReplyOpUpdateTitle         LivePanelBlockReplyOperationKind = "update_title"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelBlockReplyOperationKind enum.
+func (e LivePanelBlockReplyOperationKind) Valid() bool {
+	switch e {
+	case LivePanelReplyOpAddTodo:
+		return true
+	case LivePanelReplyOpAnalyzeData:
+		return true
+	case LivePanelReplyOpAppendNote:
+		return true
+	case LivePanelReplyOpClearCompletedTodos:
+		return true
+	case LivePanelReplyOpSetChartType:
+		return true
+	case LivePanelReplyOpSetHabitTarget:
+		return true
+	case LivePanelReplyOpUpdateTitle:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelChartType.
+const (
+	LivePanelChartArea  LivePanelChartType = "area"
+	LivePanelChartBar   LivePanelChartType = "bar"
+	LivePanelChartLine  LivePanelChartType = "line"
+	LivePanelChartTable LivePanelChartType = "table"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelChartType enum.
+func (e LivePanelChartType) Valid() bool {
+	switch e {
+	case LivePanelChartArea:
+		return true
+	case LivePanelChartBar:
+		return true
+	case LivePanelChartLine:
+		return true
+	case LivePanelChartTable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelKind.
+const (
+	LivePanelKindBriefing  LivePanelKind = "briefing"
+	LivePanelKindLivePanel LivePanelKind = "live_panel"
+	LivePanelKindWidget    LivePanelKind = "widget"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelKind enum.
+func (e LivePanelKind) Valid() bool {
+	switch e {
+	case LivePanelKindBriefing:
+		return true
+	case LivePanelKindLivePanel:
+		return true
+	case LivePanelKindWidget:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelRefreshStatus.
+const (
+	LivePanelRefreshFailed     LivePanelRefreshStatus = "failed"
+	LivePanelRefreshIdle       LivePanelRefreshStatus = "idle"
+	LivePanelRefreshRefreshing LivePanelRefreshStatus = "refreshing"
+	LivePanelRefreshSucceeded  LivePanelRefreshStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelRefreshStatus enum.
+func (e LivePanelRefreshStatus) Valid() bool {
+	switch e {
+	case LivePanelRefreshFailed:
+		return true
+	case LivePanelRefreshIdle:
+		return true
+	case LivePanelRefreshRefreshing:
+		return true
+	case LivePanelRefreshSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelReplyRequestMode.
+const (
+	LivePanelReplyReqModeAnswer LivePanelReplyRequestMode = "answer"
+	LivePanelReplyReqModeAuto   LivePanelReplyRequestMode = "auto"
+	LivePanelReplyReqModeRevise LivePanelReplyRequestMode = "revise"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelReplyRequestMode enum.
+func (e LivePanelReplyRequestMode) Valid() bool {
+	switch e {
+	case LivePanelReplyReqModeAnswer:
+		return true
+	case LivePanelReplyReqModeAuto:
+		return true
+	case LivePanelReplyReqModeRevise:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelTemplateKind.
+const (
+	LivePanelTemplateBriefingDashboard LivePanelTemplateKind = "briefing_dashboard"
+	LivePanelTemplateCustom            LivePanelTemplateKind = "custom"
+	LivePanelTemplateDailyTodo         LivePanelTemplateKind = "daily_todo"
+	LivePanelTemplateHabitTracker      LivePanelTemplateKind = "habit_tracker"
+	LivePanelTemplateQuickActions      LivePanelTemplateKind = "quick_actions"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelTemplateKind enum.
+func (e LivePanelTemplateKind) Valid() bool {
+	switch e {
+	case LivePanelTemplateBriefingDashboard:
+		return true
+	case LivePanelTemplateCustom:
+		return true
+	case LivePanelTemplateDailyTodo:
+		return true
+	case LivePanelTemplateHabitTracker:
+		return true
+	case LivePanelTemplateQuickActions:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LivePanelTodoPriority.
+const (
+	LivePanelTodoPriorityHigh   LivePanelTodoPriority = "high"
+	LivePanelTodoPriorityLow    LivePanelTodoPriority = "low"
+	LivePanelTodoPriorityMedium LivePanelTodoPriority = "medium"
+)
+
+// Valid indicates whether the value is a known member of the LivePanelTodoPriority enum.
+func (e LivePanelTodoPriority) Valid() bool {
+	switch e {
+	case LivePanelTodoPriorityHigh:
+		return true
+	case LivePanelTodoPriorityLow:
+		return true
+	case LivePanelTodoPriorityMedium:
 		return true
 	default:
 		return false
@@ -10007,6 +10358,42 @@ func (e QuickAskStatus) Valid() bool {
 	case QuickAskStatusAnswered:
 		return true
 	case QuickAskStatusQueued:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReadSharedLivePanelRequestMode.
+const (
+	SharedLivePanelReqModeLive     ReadSharedLivePanelRequestMode = "live"
+	SharedLivePanelReqModeSnapshot ReadSharedLivePanelRequestMode = "snapshot"
+)
+
+// Valid indicates whether the value is a known member of the ReadSharedLivePanelRequestMode enum.
+func (e ReadSharedLivePanelRequestMode) Valid() bool {
+	switch e {
+	case SharedLivePanelReqModeLive:
+		return true
+	case SharedLivePanelReqModeSnapshot:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReadSharedLivePanelResponseMode.
+const (
+	SharedLivePanelRespModeLive     ReadSharedLivePanelResponseMode = "live"
+	SharedLivePanelRespModeSnapshot ReadSharedLivePanelResponseMode = "snapshot"
+)
+
+// Valid indicates whether the value is a known member of the ReadSharedLivePanelResponseMode enum.
+func (e ReadSharedLivePanelResponseMode) Valid() bool {
+	switch e {
+	case SharedLivePanelRespModeLive:
+		return true
+	case SharedLivePanelRespModeSnapshot:
 		return true
 	default:
 		return false
@@ -17240,6 +17627,22 @@ type CreateExternalConnectionRequest struct {
 	DesktopCallbackUrl *ExternalConnectionDesktopCallbackURL `json:"desktop_callback_url,omitempty"`
 }
 
+// CreateLivePanelShareRequest defines model for CreateLivePanelShareRequest.
+type CreateLivePanelShareRequest struct {
+	AllowTeamLiveRefresh *bool   `json:"allow_team_live_refresh,omitempty"`
+	CompanionSlug        *string `json:"companion_slug,omitempty"`
+	Description          *string `json:"description,omitempty"`
+	LocalOnly            *bool   `json:"local_only,omitempty"`
+	PublishToCompanion   *bool   `json:"publish_to_companion,omitempty"`
+	Title                *string `json:"title,omitempty"`
+}
+
+// CreateLivePanelShareResponse defines model for CreateLivePanelShareResponse.
+type CreateLivePanelShareResponse struct {
+	CompanionFiles *[]CompanionGardenPublishedFile `json:"companion_files,omitempty"`
+	Share          LivePanelShare                  `json:"share"`
+}
+
 // CreateMobileRelayNodeRequest defines model for CreateMobileRelayNodeRequest.
 type CreateMobileRelayNodeRequest struct {
 	Label *string `json:"label,omitempty"`
@@ -17274,21 +17677,27 @@ type CreatePersonalIdeaRequest struct {
 
 // CreatePinnedWidgetRequest defines model for CreatePinnedWidgetRequest.
 type CreatePinnedWidgetRequest struct {
-	DesktopPinned *bool  `json:"desktop_pinned,omitempty"`
-	HtmlFragment  string `json:"html_fragment"`
+	BoundRoutineId *string `json:"bound_routine_id,omitempty"`
+	DesktopPinned  *bool   `json:"desktop_pinned,omitempty"`
+	DockHome       *bool   `json:"dock_home,omitempty"`
+	DockSidebar    *bool   `json:"dock_sidebar,omitempty"`
+	HtmlFragment   *string `json:"html_fragment,omitempty"`
+
+	// PanelKind Discriminator for legacy pinned HTML cards, commute briefings, and declarative Live Panels.
+	PanelKind *LivePanelKind `json:"panel_kind,omitempty"`
+	PanelSpec *LivePanelSpec `json:"panel_spec,omitempty"`
 
 	// SizePreset Floating window and companion card size preset.
-	SizePreset *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
-
-	// SourceMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	SourceMessageId Id `json:"source_message_id"`
-
-	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	SourceRoomId Id `json:"source_room_id"`
+	SizePreset      *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
+	SourceMessageId *string                 `json:"source_message_id,omitempty"`
+	SourceRoomId    *string                 `json:"source_room_id,omitempty"`
 
 	// SummaryJson Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
 	SummaryJson *PinnedWidgetSummary `json:"summary_json,omitempty"`
-	Title       string               `json:"title"`
+
+	// TemplateKind Built-in high-consistency Live Panel template kind.
+	TemplateKind *LivePanelTemplateKind `json:"template_kind,omitempty"`
+	Title        string                 `json:"title"`
 }
 
 // CreateRoomHistoryShare defines model for CreateRoomHistoryShare.
@@ -20119,6 +20528,25 @@ type GenerateLifeTicketRequest struct {
 	Redact *bool `json:"redact,omitempty"`
 }
 
+// GenerateLivePanelRequest defines model for GenerateLivePanelRequest.
+type GenerateLivePanelRequest struct {
+	BoundRoutineId *string `json:"bound_routine_id,omitempty"`
+	DesktopPinned  *bool   `json:"desktop_pinned,omitempty"`
+	DockHome       *bool   `json:"dock_home,omitempty"`
+	DockSidebar    *bool   `json:"dock_sidebar,omitempty"`
+	Prompt         *string `json:"prompt,omitempty"`
+
+	// SizePreset Floating window and companion card size preset.
+	SizePreset      *PinnedWidgetSizePreset               `json:"size_preset,omitempty"`
+	SourceMessageId *string                               `json:"source_message_id,omitempty"`
+	SourceRoomId    *string                               `json:"source_room_id,omitempty"`
+	TemplateKind    *GenerateLivePanelRequestTemplateKind `json:"template_kind,omitempty"`
+	Title           *string                               `json:"title,omitempty"`
+}
+
+// GenerateLivePanelRequestTemplateKind defines model for GenerateLivePanelRequest.TemplateKind.
+type GenerateLivePanelRequestTemplateKind string
+
 // GitHubRepository defines model for GitHubRepository.
 type GitHubRepository struct {
 	DefaultBranch string `json:"default_branch"`
@@ -21683,6 +22111,251 @@ type LiveActivityRiskTier string
 
 // LiveActivityTokenKind defines model for LiveActivityTokenKind.
 type LiveActivityTokenKind string
+
+// LivePanelAction defines model for LivePanelAction.
+type LivePanelAction struct {
+	ActionKind    LivePanelActionKind        `json:"action_kind"`
+	Description   *string                    `json:"description,omitempty"`
+	Id            string                     `json:"id"`
+	Label         string                     `json:"label"`
+	LastRunAt     *time.Time                 `json:"last_run_at,omitempty"`
+	LastRunStatus *LivePanelActionRunStatus  `json:"last_run_status,omitempty"`
+	Prompt        *string                    `json:"prompt,omitempty"`
+	RoomId        *string                    `json:"room_id,omitempty"`
+	RoutineId     *string                    `json:"routine_id,omitempty"`
+	SafetyLevel   LivePanelActionSafetyLevel `json:"safety_level"`
+	SkillId       *string                    `json:"skill_id,omitempty"`
+	SkillVersion  *string                    `json:"skill_version,omitempty"`
+}
+
+// LivePanelActionApprovalPreview defines model for LivePanelActionApprovalPreview.
+type LivePanelActionApprovalPreview struct {
+	ActionKind     LivePanelActionKind        `json:"action_kind"`
+	PayloadPreview *string                    `json:"payload_preview,omitempty"`
+	SafetyLevel    LivePanelActionSafetyLevel `json:"safety_level"`
+	TargetSummary  string                     `json:"target_summary"`
+}
+
+// LivePanelActionExecuteRequest defines model for LivePanelActionExecuteRequest.
+type LivePanelActionExecuteRequest struct {
+	Approved *bool   `json:"approved,omitempty"`
+	RoomId   *string `json:"room_id,omitempty"`
+}
+
+// LivePanelActionExecuteResponse defines model for LivePanelActionExecuteResponse.
+type LivePanelActionExecuteResponse struct {
+	ActionId string                               `json:"action_id"`
+	Message  *string                              `json:"message,omitempty"`
+	Preview  *LivePanelActionApprovalPreview      `json:"preview,omitempty"`
+	Status   LivePanelActionExecuteResponseStatus `json:"status"`
+	Widget   PinnedWidget                         `json:"widget"`
+}
+
+// LivePanelActionExecuteResponseStatus defines model for LivePanelActionExecuteResponse.Status.
+type LivePanelActionExecuteResponseStatus string
+
+// LivePanelActionKind defines model for LivePanelActionKind.
+type LivePanelActionKind string
+
+// LivePanelActionRunStatus defines model for LivePanelActionRunStatus.
+type LivePanelActionRunStatus string
+
+// LivePanelActionSafetyLevel defines model for LivePanelActionSafetyLevel.
+type LivePanelActionSafetyLevel string
+
+// LivePanelBlock defines model for LivePanelBlock.
+type LivePanelBlock struct {
+	Actions *[]LivePanelAction `json:"actions,omitempty"`
+	Body    *string            `json:"body,omitempty"`
+
+	// ChartType Supported chart visualization mode for a chart block.
+	ChartType  *LivePanelChartType   `json:"chart_type,omitempty"`
+	FilterTags *[]string             `json:"filter_tags,omitempty"`
+	Habits     *[]LivePanelHabitItem `json:"habits,omitempty"`
+	Id         string                `json:"id"`
+	Items      *[]LivePanelTodoItem  `json:"items,omitempty"`
+
+	// Kind Declarative, script-free Live Panel block type.
+	Kind          LivePanelBlockKind     `json:"kind"`
+	Metrics       *[]LivePanelMetric     `json:"metrics,omitempty"`
+	Points        *[]LivePanelChartPoint `json:"points,omitempty"`
+	Replies       *[]LivePanelBlockReply `json:"replies,omitempty"`
+	SourceLabel   *string                `json:"source_label,omitempty"`
+	SyncWorkItems *bool                  `json:"sync_work_items,omitempty"`
+	TabKey        *string                `json:"tab_key,omitempty"`
+	Title         string                 `json:"title"`
+	Unit          *string                `json:"unit,omitempty"`
+}
+
+// LivePanelBlockKind Declarative, script-free Live Panel block type.
+type LivePanelBlockKind string
+
+// LivePanelBlockReply defines model for LivePanelBlockReply.
+type LivePanelBlockReply struct {
+	Answer          string                              `json:"answer"`
+	AssistantSource *LivePanelBlockReplyAssistantSource `json:"assistant_source,omitempty"`
+	CreatedAt       time.Time                           `json:"created_at"`
+	Id              string                              `json:"id"`
+	Mode            LivePanelBlockReplyMode             `json:"mode"`
+	Prompt          string                              `json:"prompt"`
+}
+
+// LivePanelBlockReplyAssistantSource defines model for LivePanelBlockReply.AssistantSource.
+type LivePanelBlockReplyAssistantSource string
+
+// LivePanelBlockReplyMode defines model for LivePanelBlockReply.Mode.
+type LivePanelBlockReplyMode string
+
+// LivePanelBlockReplyOperation defines model for LivePanelBlockReplyOperation.
+type LivePanelBlockReplyOperation struct {
+	// ChartType Supported chart visualization mode for a chart block.
+	ChartType    *LivePanelChartType              `json:"chart_type,omitempty"`
+	HabitId      *string                          `json:"habit_id,omitempty"`
+	Kind         LivePanelBlockReplyOperationKind `json:"kind"`
+	NoteAppend   *string                          `json:"note_append,omitempty"`
+	TargetPerDay *float32                         `json:"target_per_day,omitempty"`
+	Title        *string                          `json:"title,omitempty"`
+	TodoPriority *LivePanelTodoPriority           `json:"todo_priority,omitempty"`
+	TodoText     *string                          `json:"todo_text,omitempty"`
+}
+
+// LivePanelBlockReplyOperationKind defines model for LivePanelBlockReplyOperation.Kind.
+type LivePanelBlockReplyOperationKind string
+
+// LivePanelChartPoint defines model for LivePanelChartPoint.
+type LivePanelChartPoint struct {
+	Category *string `json:"category,omitempty"`
+	Label    string  `json:"label"`
+	Note     *string `json:"note,omitempty"`
+	Value    float32 `json:"value"`
+}
+
+// LivePanelChartType Supported chart visualization mode for a chart block.
+type LivePanelChartType string
+
+// LivePanelHabitDay defines model for LivePanelHabitDay.
+type LivePanelHabitDay struct {
+	Completed bool    `json:"completed"`
+	Date      string  `json:"date"`
+	Value     float32 `json:"value"`
+}
+
+// LivePanelHabitItem defines model for LivePanelHabitItem.
+type LivePanelHabitItem struct {
+	BestStreak      int                  `json:"best_streak"`
+	CurrentToday    float32              `json:"current_today"`
+	History         *[]LivePanelHabitDay `json:"history,omitempty"`
+	Id              string               `json:"id"`
+	LastCheckinDate *string              `json:"last_checkin_date,omitempty"`
+	Name            string               `json:"name"`
+	StreakDays      int                  `json:"streak_days"`
+	TargetPerDay    float32              `json:"target_per_day"`
+	Unit            string               `json:"unit"`
+}
+
+// LivePanelKind Discriminator for legacy pinned HTML cards, commute briefings, and declarative Live Panels.
+type LivePanelKind string
+
+// LivePanelMetric defines model for LivePanelMetric.
+type LivePanelMetric struct {
+	Delta       *string `json:"delta,omitempty"`
+	Id          string  `json:"id"`
+	Label       string  `json:"label"`
+	SourceLabel *string `json:"source_label,omitempty"`
+
+	// Tone Semantic tone hint for a structured companion widget metric.
+	Tone  *PinnedWidgetMetricTone `json:"tone,omitempty"`
+	Value string                  `json:"value"`
+}
+
+// LivePanelRefreshRequest defines model for LivePanelRefreshRequest.
+type LivePanelRefreshRequest struct {
+	SyncWorkItems  *bool `json:"sync_work_items,omitempty"`
+	TriggerRoutine *bool `json:"trigger_routine,omitempty"`
+}
+
+// LivePanelRefreshResponse defines model for LivePanelRefreshResponse.
+type LivePanelRefreshResponse struct {
+	TriggeredRoutineRun bool         `json:"triggered_routine_run"`
+	Widget              PinnedWidget `json:"widget"`
+}
+
+// LivePanelRefreshStatus Latest background or manual refresh status for a Live Panel.
+type LivePanelRefreshStatus string
+
+// LivePanelReplyRequest defines model for LivePanelReplyRequest.
+type LivePanelReplyRequest struct {
+	BlockId           string                        `json:"block_id"`
+	ExpectedUpdatedAt time.Time                     `json:"expected_updated_at"`
+	Mode              *LivePanelReplyRequestMode    `json:"mode,omitempty"`
+	Operation         *LivePanelBlockReplyOperation `json:"operation,omitempty"`
+	Prompt            string                        `json:"prompt"`
+}
+
+// LivePanelReplyRequestMode defines model for LivePanelReplyRequest.Mode.
+type LivePanelReplyRequestMode string
+
+// LivePanelReplyResponse defines model for LivePanelReplyResponse.
+type LivePanelReplyResponse struct {
+	Reply   LivePanelBlockReply `json:"reply"`
+	Revised bool                `json:"revised"`
+	Widget  PinnedWidget        `json:"widget"`
+}
+
+// LivePanelShare defines model for LivePanelShare.
+type LivePanelShare struct {
+	AllowTeamLiveRefresh bool      `json:"allow_team_live_refresh"`
+	CompanionPublicUrl   *string   `json:"companion_public_url,omitempty"`
+	CompanionSlug        *string   `json:"companion_slug,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	Description          string    `json:"description"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// ShareToken Returned once on creation so the owner can copy the /s/panel/:token link.
+	ShareToken *string   `json:"share_token,omitempty"`
+	ShareUrl   *string   `json:"share_url,omitempty"`
+	Title      string    `json:"title"`
+	UpdatedAt  time.Time `json:"updated_at"`
+
+	// WidgetId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WidgetId Id `json:"widget_id"`
+}
+
+// LivePanelShareListResponse defines model for LivePanelShareListResponse.
+type LivePanelShareListResponse struct {
+	Items []LivePanelShare `json:"items"`
+}
+
+// LivePanelSpec defines model for LivePanelSpec.
+type LivePanelSpec struct {
+	ActiveFilter *string          `json:"active_filter,omitempty"`
+	ActiveTab    *string          `json:"active_tab,omitempty"`
+	Blocks       []LivePanelBlock `json:"blocks"`
+	SourcePrompt *string          `json:"source_prompt,omitempty"`
+	Subtitle     *string          `json:"subtitle,omitempty"`
+
+	// TemplateKind Built-in high-consistency Live Panel template kind.
+	TemplateKind LivePanelTemplateKind `json:"template_kind"`
+	Version      int                   `json:"version"`
+}
+
+// LivePanelTemplateKind Built-in high-consistency Live Panel template kind.
+type LivePanelTemplateKind string
+
+// LivePanelTodoItem defines model for LivePanelTodoItem.
+type LivePanelTodoItem struct {
+	Done       bool                   `json:"done"`
+	DueLabel   *string                `json:"due_label,omitempty"`
+	Id         string                 `json:"id"`
+	Priority   *LivePanelTodoPriority `json:"priority,omitempty"`
+	Text       string                 `json:"text"`
+	WorkItemId *string                `json:"work_item_id,omitempty"`
+}
+
+// LivePanelTodoPriority defines model for LivePanelTodoPriority.
+type LivePanelTodoPriority string
 
 // LiveStudioAgentEntry defines model for LiveStudioAgentEntry.
 type LiveStudioAgentEntry struct {
@@ -26151,29 +26824,44 @@ type PinnedBriefingResponse struct {
 
 // PinnedWidget defines model for PinnedWidget.
 type PinnedWidget struct {
-	CreatedAt     time.Time `json:"created_at"`
-	DesktopPinned bool      `json:"desktop_pinned"`
+	BoundRoutineId *string   `json:"bound_routine_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	DesktopPinned  bool      `json:"desktop_pinned"`
+	DockHome       *bool     `json:"dock_home,omitempty"`
+	DockSidebar    *bool     `json:"dock_sidebar,omitempty"`
 
 	// HtmlFragment Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes.
 	HtmlFragment string `json:"html_fragment"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id Id `json:"id"`
+	Id              Id         `json:"id"`
+	LastRefreshedAt *time.Time `json:"last_refreshed_at,omitempty"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OwnerActorId Id `json:"owner_actor_id"`
 
+	// PanelKind Discriminator for legacy pinned HTML cards, commute briefings, and declarative Live Panels.
+	PanelKind        *LivePanelKind `json:"panel_kind,omitempty"`
+	PanelSpec        *LivePanelSpec `json:"panel_spec,omitempty"`
+	RefreshErrorCode *string        `json:"refresh_error_code,omitempty"`
+
+	// RefreshStatus Latest background or manual refresh status for a Live Panel.
+	RefreshStatus *LivePanelRefreshStatus `json:"refresh_status,omitempty"`
+
 	// SizePreset Floating window and companion card size preset.
 	SizePreset PinnedWidgetSizePreset `json:"size_preset"`
 
-	// SourceMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	SourceMessageId Id `json:"source_message_id"`
+	// SourceMessageId Source Message ID when torn off from a chat message; empty string for standalone Live Panels.
+	SourceMessageId string `json:"source_message_id"`
 
-	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	SourceRoomId Id `json:"source_room_id"`
+	// SourceRoomId Source Room ID when torn off from a chat message; empty string for standalone Live Panels.
+	SourceRoomId string `json:"source_room_id"`
 
 	// SummaryJson Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
 	SummaryJson PinnedWidgetSummary `json:"summary_json"`
+
+	// TemplateKind Built-in high-consistency Live Panel template kind.
+	TemplateKind *LivePanelTemplateKind `json:"template_kind,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId  Id        `json:"tenant_id"`
@@ -26675,6 +27363,38 @@ type ReadRoomHistoryShare struct {
 	AssetId *string `json:"asset_id,omitempty"`
 	Token   string  `json:"token"`
 }
+
+// ReadSharedLivePanelRequest defines model for ReadSharedLivePanelRequest.
+type ReadSharedLivePanelRequest struct {
+	Mode  *ReadSharedLivePanelRequestMode `json:"mode,omitempty"`
+	Token string                          `json:"token"`
+}
+
+// ReadSharedLivePanelRequestMode defines model for ReadSharedLivePanelRequest.Mode.
+type ReadSharedLivePanelRequestMode string
+
+// ReadSharedLivePanelResponse defines model for ReadSharedLivePanelResponse.
+type ReadSharedLivePanelResponse struct {
+	AllowTeamLiveRefresh bool                            `json:"allow_team_live_refresh"`
+	CanLiveRefresh       bool                            `json:"can_live_refresh"`
+	CompanionPublicUrl   *string                         `json:"companion_public_url,omitempty"`
+	Description          string                          `json:"description"`
+	HtmlSnapshot         string                          `json:"html_snapshot"`
+	LastRefreshedAt      *time.Time                      `json:"last_refreshed_at,omitempty"`
+	Mode                 ReadSharedLivePanelResponseMode `json:"mode"`
+	PublishedAt          time.Time                       `json:"published_at"`
+
+	// ShareId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ShareId Id            `json:"share_id"`
+	Spec    LivePanelSpec `json:"spec"`
+
+	// TemplateKind Built-in high-consistency Live Panel template kind.
+	TemplateKind LivePanelTemplateKind `json:"template_kind"`
+	Title        string                `json:"title"`
+}
+
+// ReadSharedLivePanelResponseMode defines model for ReadSharedLivePanelResponse.Mode.
+type ReadSharedLivePanelResponseMode string
 
 // ReadSharedWikiGardenRequest defines model for ReadSharedWikiGardenRequest.
 type ReadSharedWikiGardenRequest struct {
@@ -30519,10 +31239,15 @@ type UpdatePersonalIdeaRequest struct {
 
 // UpdatePinnedWidgetRequest defines model for UpdatePinnedWidgetRequest.
 type UpdatePinnedWidgetRequest struct {
-	DesktopPinned *bool `json:"desktop_pinned,omitempty"`
+	BoundRoutineId    *string `json:"bound_routine_id,omitempty"`
+	ClearBoundRoutine *bool   `json:"clear_bound_routine,omitempty"`
+	DesktopPinned     *bool   `json:"desktop_pinned,omitempty"`
+	DockHome          *bool   `json:"dock_home,omitempty"`
+	DockSidebar       *bool   `json:"dock_sidebar,omitempty"`
 
-	// ExpectedUpdatedAt Required for every change to a commute briefing card.
-	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+	// ExpectedUpdatedAt Required for commute briefings and optimistic concurrency on Live Panels.
+	ExpectedUpdatedAt *time.Time     `json:"expected_updated_at,omitempty"`
+	PanelSpec         *LivePanelSpec `json:"panel_spec,omitempty"`
 
 	// SizePreset Floating window and companion card size preset.
 	SizePreset *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
@@ -33784,6 +34509,9 @@ type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest
 // UpdateRoutineJSONRequestBody defines body for UpdateRoutine for application/json ContentType.
 type UpdateRoutineJSONRequestBody = RoutineUpdateRequest
 
+// ReadSharedLivePanelJSONRequestBody defines body for ReadSharedLivePanel for application/json ContentType.
+type ReadSharedLivePanelJSONRequestBody = ReadSharedLivePanelRequest
+
 // ReadRoomHistoryShareAssetJSONRequestBody defines body for ReadRoomHistoryShareAsset for application/json ContentType.
 type ReadRoomHistoryShareAssetJSONRequestBody = ReadRoomHistoryShare
 
@@ -34195,11 +34923,26 @@ type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest
 // CreatePinnedWidgetJSONRequestBody defines body for CreatePinnedWidget for application/json ContentType.
 type CreatePinnedWidgetJSONRequestBody = CreatePinnedWidgetRequest
 
+// GenerateLivePanelJSONRequestBody defines body for GenerateLivePanel for application/json ContentType.
+type GenerateLivePanelJSONRequestBody = GenerateLivePanelRequest
+
 // UpdatePinnedWidgetJSONRequestBody defines body for UpdatePinnedWidget for application/json ContentType.
 type UpdatePinnedWidgetJSONRequestBody = UpdatePinnedWidgetRequest
 
+// ExecuteLivePanelActionJSONRequestBody defines body for ExecuteLivePanelAction for application/json ContentType.
+type ExecuteLivePanelActionJSONRequestBody = LivePanelActionExecuteRequest
+
 // RenderPinnedBriefingJSONRequestBody defines body for RenderPinnedBriefing for application/json ContentType.
 type RenderPinnedBriefingJSONRequestBody = PinnedBriefingRequest
+
+// RefreshLivePanelJSONRequestBody defines body for RefreshLivePanel for application/json ContentType.
+type RefreshLivePanelJSONRequestBody = LivePanelRefreshRequest
+
+// ReplyLivePanelBlockJSONRequestBody defines body for ReplyLivePanelBlock for application/json ContentType.
+type ReplyLivePanelBlockJSONRequestBody = LivePanelReplyRequest
+
+// CreateLivePanelShareJSONRequestBody defines body for CreateLivePanelShare for application/json ContentType.
+type CreateLivePanelShareJSONRequestBody = CreateLivePanelShareRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

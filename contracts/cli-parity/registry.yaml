@@ -1596,6 +1596,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
   - method: POST
+    path: /v0/shared-live-panels/read
+    operation_id: readSharedLivePanel
+    domain: widgets
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Public Garden snapshot and authorized team live-refresh viewer for shared Live Panels.
+  - method: POST
     path: /v0/shared-wiki-garden/ask
     operation_id: askSharedWikiGarden
     domain: wiki
@@ -3469,12 +3476,61 @@ operations:
     server_action: widgets_update
     notes: Runs ScanContent on title and summary_json behind Tier C Sponsor confirmation with TOCTOU checks.
   - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/generate
+    operation_id: generateLivePanel
+    domain: widgets
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive Live Panel template and one-sentence creation workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute
+    operation_id: executeLivePanelAction
+    domain: widgets
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human-triggered declarative action button inside a Live Panel with explicit approval guardrail.
+  - method: POST
     path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing
     operation_id: renderPinnedBriefing
     domain: widgets
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Inline outline preview and consent-bound local WAV playback inside an open card. No standalone briefing or file is created.
+  - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/refresh
+    operation_id: refreshLivePanel
+    domain: widgets
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human UI freshness refresh and bound Automation run trigger for a Live Panel.
+  - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/reply
+    operation_id: replyLivePanelBlock
+    domain: widgets
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-block conversational revision and data drilldown inside an open Live Panel.
+  - method: GET
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares
+    operation_id: listLivePanelShares
+    domain: widgets
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human UI listing of active Public Garden shares for a Live Panel.
+  - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares
+    operation_id: createLivePanelShare
+    domain: widgets
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human explicit Public Garden snapshot publication for a Live Panel with secret scanning.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares/{shareId}
+    operation_id: revokeLivePanelShare
+    domain: widgets
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human revocation of a shared Live Panel Public Garden link.
   - method: POST
     path: /v0/tenants/{tenantId}/quick-ask
     operation_id: submitTenantQuickAsk
