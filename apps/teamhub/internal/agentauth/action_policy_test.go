@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 185 {
-		t.Fatalf("expected 185 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization + 10 inbox/room/message-pin parity + 11 personal wiki/memory parity + 11 studio/alchemy/widgets parity + 3 automation P1 runs/memory-tidy + 5 agent CLI file/asset actions + 1 automation P2 event listener) in policy table, got %d", len(all))
+	if len(all) != 199 {
+		t.Fatalf("expected 199 actions (185 prior + 14 Wave 1B briefing/speech/tts parity) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)
@@ -34,9 +34,15 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"room_get", "message_pins_list",
 		"wiki_status", "wiki_related",
 		"studio_snapshot", "studio_timelapse", "alchemy_status", "widgets_list",
+		"briefing_asr_status", "briefing_tts_status", "briefing_context", "briefing_latest", "briefing_audio",
 	} {
 		if policy, ok := LookupActionPolicy(readAction); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier A policy for %q: ok=%v policy=%+v", readAction, ok, policy)
+		}
+	}
+	for _, probeAction := range []string{"briefing_asr_refresh", "briefing_tts_refresh"} {
+		if policy, ok := LookupActionPolicy(probeAction); !ok || policy.Tier != ActionTierA || policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
+			t.Fatalf("unexpected Tier A refresh policy for %q: ok=%v policy=%+v", probeAction, ok, policy)
 		}
 	}
 	for _, anotherMeOnlyRead := range []string{
@@ -69,12 +75,13 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"inbox_needs_you_snooze", "inbox_needs_you_unsnooze", "room_update", "room_archive_update", "message_pin_add", "message_pin_remove",
 		"wiki_refresh", "wiki_annotations_add", "wiki_annotations_update",
 		"alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
+		"briefing_tts_speak", "briefing_barge_in", "briefing_generate", "briefing_transcribe", "briefing_dj_speak",
 	} {
 		if policy, ok := LookupActionPolicy(writeAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
 		}
 	}
-	for _, confirmAction := range []string{"room_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete"} {
+	for _, confirmAction := range []string{"room_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action"} {
 		if policy, ok := LookupActionPolicy(confirmAction); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier C policy for %q: ok=%v policy=%+v", confirmAction, ok, policy)
 		}

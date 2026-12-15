@@ -987,6 +987,335 @@ teamhub automation watch-pr stop https://github.com/oldwinter/linger/pull/42
 {"command":["automation","watch-pr","stop"],"description":"Stop an active composite watch-pr Automation for a GitHub PR.","read_only":false,"input_schema":{"type":"object","required":["pr"],"properties":{"pr":{"type":"string","minLength":1,"maxLength":512},"target_agent_id":{"type":"string","minLength":1,"maxLength":64},"mention_actor_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["stopped","pr_subject"],"properties":{"stopped":{"type":"boolean"},"pr_subject":{"type":"string"},"routine_id":{"type":"string"},"routine":{"type":"object"}},"additionalProperties":false},"cli":{"usage":["teamhub automation watch-pr stop <owner/repo#number|github-pr-url> [--target-agent-id <actor-id>] [--mention-actor-id <id>]"],"arguments":["<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42)."],"options":{"--target-agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor; stops the PR watch in that Agent's Direct Room."},"--mention-actor-id":{"description":"Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "briefing asr action": {
+    "help": "exit 0
+teamhub briefing asr action <download|cancel|remove|load|unload|configure> [--model <model-id>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]
+Request a local ASR model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).
+
+Arguments:
+  <action>  Local ASR action: download, cancel, remove, load, unload, or configure.
+
+Options:
+  --model <value>  Local ASR model ID (required for download, cancel, remove, and load).
+  --language <value>  Preferred ASR language ("auto" or BCP-47 tag such as en, zh, zh-CN).
+  --gpu  Prefer GPU acceleration when loading or configuring ASR.
+  --no-gpu  Force CPU execution when loading or configuring ASR.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400).
+  --include-gpu-engine  Also download optional GPU runtime engine assets when downloading.
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Tier C protected action: posts a Sponsor confirmation card and exits with code 6.
+Examples:
+teamhub briefing asr action load --model whisper-small --language auto --rationale "Prepare offline transcription" --json
+",
+    "schema": "exit 0
+{"command":["briefing","asr","action"],"description":"Request a local ASR model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"enum":["download","cancel","remove","load","unload","configure"]},"model_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$"},"use_gpu":{"type":"boolean"},"keep_loaded_seconds":{"type":"integer","minimum":-1,"maximum":86400},"language":{"type":"string","pattern":"^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$","maxLength":32},"include_gpu_engine":{"type":"boolean"},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<download|cancel|remove|load|unload|configure> [--model <model-id>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]"],"arguments":["<action>  Local ASR action: download, cancel, remove, load, unload, or configure."],"options":{"--model":{"description":"Local ASR model ID (required for download, cancel, remove, and load)."},"--language":{"description":"Preferred ASR language (\\"auto\\" or BCP-47 tag such as en, zh, zh-CN)."},"--gpu":{"description":"Prefer GPU acceleration when loading or configuring ASR.","boolean":true},"--no-gpu":{"description":"Force CPU execution when loading or configuring ASR.","boolean":true},"--keep-loaded-seconds":{"description":"Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400)."},"--include-gpu-engine":{"description":"Also download optional GPU runtime engine assets when downloading.","boolean":true},"--rationale":{"description":"Optional reason shown on the Sponsor confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Tier C protected action: posts a Sponsor confirmation card and exits with code 6."]}}
+",
+  },
+  "briefing asr refresh": {
+    "help": "exit 0
+teamhub briefing asr refresh [flags]
+Ask your Sponsor's online Computer to refresh its local ASR speech runtime snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings.
+Examples:
+teamhub briefing asr refresh --json
+",
+    "schema": "exit 0
+{"command":["briefing","asr","refresh"],"description":"Ask your Sponsor's online Computer to refresh its local ASR speech runtime snapshot.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","action"],"properties":{"computer_id":{"type":"string","minLength":1,"maxLength":128},"action":{"const":"refresh"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings."]}}
+",
+  },
+  "briefing asr status": {
+    "help": "exit 0
+teamhub briefing asr status [flags]
+Read local ASR speech runtime status, active model, language config, and installed catalog on your Sponsor's Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot scoped strictly to your Sponsor's owned Local Computer.
+Examples:
+teamhub briefing asr status --json
+",
+    "schema": "exit 0
+{"command":["briefing","asr","status"],"description":"Read local ASR speech runtime status, active model, language config, and installed catalog on your Sponsor's Computer.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","available","models"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"available":{"type":"boolean"},"unavailable_reason":{"type":"string"},"observed_at":{"type":"string","format":"date-time"},"tool_version":{"type":"string"},"active_model":{"type":"string"},"language":{"type":"string"},"runtime_state":{"type":"string"},"effective_device":{"type":"string"},"use_gpu":{"type":"boolean"},"keep_loaded_seconds":{"type":"integer"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","name","engine","languages","state","active","gpu_supported","disk_size_bytes"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"engine":{"type":"string"},"languages":{"type":"array","items":{"type":"string"}},"state":{"type":"string"},"active":{"type":"boolean"},"gpu_supported":{"type":"boolean"},"disk_size_bytes":{"type":"integer","minimum":0}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only snapshot scoped strictly to your Sponsor's owned Local Computer."]}}
+",
+  },
+  "briefing audio": {
+    "help": "exit 0
+teamhub briefing audio <briefing-id> <chapter-index> (-o <path> | --output <path>) [flags]
+Download raw WAV binary audio for one commute briefing chapter strictly to a local file via -o <path>.
+
+Arguments:
+  <briefing-id>    Briefing manifest ID from briefing latest or briefing generate.
+  <chapter-index>  Zero-based chapter index (0-100).
+
+Options:
+  -o <value>  Required local destination path for the downloaded WAV file (never overwrites).
+  --output <value>  Required local destination path for the downloaded WAV file (never overwrites).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly requires -o / --output and refuses protected paths, symlinks, or overwriting existing files.
+Examples:
+teamhub briefing audio brief_20261215 0 -o ./playground/chapter-00.wav --json
+",
+    "schema": "exit 0
+{"command":["briefing","audio"],"description":"Download raw WAV binary audio for one commute briefing chapter strictly to a local file via -o <path>.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["briefing_id","chapter_index","output"],"properties":{"briefing_id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}$"},"chapter_index":{"type":"integer","minimum":0,"maximum":100},"output":{"type":"string","minLength":1}}},"output_schema":{"type":"object","additionalProperties":false,"required":["briefing_id","chapter_index","output_path","audio_bytes","content_type"],"properties":{"briefing_id":{"type":"string"},"chapter_index":{"type":"integer","minimum":0,"maximum":100},"output_path":{"type":"string","minLength":1},"audio_bytes":{"type":"integer","minimum":0},"content_type":{"type":"string","minLength":1}}},"cli":{"usage":["<briefing-id> <chapter-index> (-o <path> | --output <path>) [flags]"],"arguments":["<briefing-id>    Briefing manifest ID from briefing latest or briefing generate.","<chapter-index>  Zero-based chapter index (0-100)."],"options":{"-o":{"description":"Required local destination path for the downloaded WAV file (never overwrites)."},"--output":{"description":"Required local destination path for the downloaded WAV file (never overwrites)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Strictly requires -o / --output and refuses protected paths, symlinks, or overwriting existing files."]}}
+",
+  },
+  "briefing barge-in": {
+    "help": "exit 0
+teamhub briefing barge-in --briefing-id <id> --chapter <title> (--utterance <text> | --utterance-file <path>) [--target-actor-id <actor-id>] [flags]
+Hand off a commute briefing voice barge-in utterance to Another Me or a Sponsor-owned Agent Room.
+
+Options:
+  --briefing-id <value>  Briefing session ID being listened to.
+  --chapter <value>  Current chapter title (1 to 240 characters).
+  --utterance <value>  Spoken follow-up or command text (1 to 4000 characters).
+  --utterance-file <value>  Read the utterance text from a UTF-8 file or - for stdin.
+  --target-actor-id <value>  Optional Sponsor-owned Agent actor ID to route the handoff to instead of Another Me.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Commits the handoff message into the resolved direct Room with idempotency protection.
+Examples:
+teamhub briefing barge-in --briefing-id brief_20261215 --chapter "Morning Recap" --utterance "Draft a reply to Alice about Friday." --json
+",
+    "schema": "exit 0
+{"command":["briefing","barge-in"],"description":"Hand off a commute briefing voice barge-in utterance to Another Me or a Sponsor-owned Agent Room.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["briefing_id","chapter_title","utterance"],"properties":{"briefing_id":{"type":"string","minLength":1,"maxLength":128},"chapter_title":{"type":"string","minLength":1,"maxLength":240},"utterance":{"type":"string","minLength":1,"maxLength":4000},"target_actor_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room_id","message_id","acknowledgement_text"],"properties":{"room_id":{"type":"string"},"message_id":{"type":"string"},"run_id":{"type":"string"},"acknowledgement_text":{"type":"string"}}},"cli":{"usage":["--briefing-id <id> --chapter <title> (--utterance <text> | --utterance-file <path>) [--target-actor-id <actor-id>] [flags]"],"arguments":[],"options":{"--briefing-id":{"description":"Briefing session ID being listened to."},"--chapter":{"description":"Current chapter title (1 to 240 characters)."},"--utterance":{"description":"Spoken follow-up or command text (1 to 4000 characters)."},"--utterance-file":{"description":"Read the utterance text from a UTF-8 file or - for stdin."},"--target-actor-id":{"description":"Optional Sponsor-owned Agent actor ID to route the handoff to instead of Another Me."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Commits the handoff message into the resolved direct Room with idempotency protection."]}}
+",
+  },
+  "briefing context": {
+    "help": "exit 0
+teamhub briefing context [flags]
+Read your Sponsor's live aggregated commute briefing context (away recap, calendar, meeting follow-ups, pocket notes, and look-around highlights).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot aggregated live from your Sponsor's authorized TeamHub state.
+Examples:
+teamhub briefing context --json
+",
+    "schema": "exit 0
+{"command":["briefing","context"],"description":"Read your Sponsor's live aggregated commute briefing context (away recap, calendar, meeting follow-ups, pocket notes, and look-around highlights).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["date_label","away_recap","calendar_events","meeting_follow_ups","pocket_notes","highlights","counts"],"properties":{"date_label":{"type":"string"},"listener_name":{"type":"string"},"away_recap":{"type":"array","items":{"type":"object"}},"calendar_events":{"type":"array","items":{"type":"object"}},"meeting_follow_ups":{"type":"array","items":{"type":"object"}},"pocket_notes":{"type":"array","items":{"type":"object"}},"highlights":{"type":"array","items":{"type":"object"}},"counts":{"type":"object"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only snapshot aggregated live from your Sponsor's authorized TeamHub state."]}}
+",
+  },
+  "briefing dj speak": {
+    "help": "exit 0
+teamhub briefing dj speak --event <kind> --summary <text> [--actor-name <name>] [--room-name <name>] [--locale <locale>] [-o <path> | --output <path>] [flags]
+Synthesize a Bot FM negative-persona DJ drop; strips inline base64 audio by default or writes WAV strictly to -o <path>.
+
+Options:
+  --event <value>  Event kind: idle, working, look_around, needs_you, error, waiting_quota, done, milestone, or briefing_ack.
+  --summary <value>  Event summary text (1 to 1000 characters).
+  --actor-name <value>  Optional Agent or Actor display name (1-120 characters).
+  --room-name <value>  Optional Room display name (1-240 characters).
+  --locale <value>  Optional locale hint (1-32 characters).
+  -o <value>  Save binary WAV audio to this local path (never overwrites; skipped drops create no file).
+  --output <value>  Save binary WAV audio to this local path (never overwrites; skipped drops create no file).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never returns inline base64 audio in JSON; pass -o <path> to write WAV bytes directly to disk when audio is synthesized.
+Examples:
+teamhub briefing dj speak --event milestone --summary "All 14 briefing CLI endpoints shipped." -o ./playground/dj.wav --json
+teamhub briefing dj speak --event done --summary "Build passed." --json
+",
+    "schema": "exit 0
+{"command":["briefing","dj","speak"],"description":"Synthesize a Bot FM negative-persona DJ drop; strips inline base64 audio by default or writes WAV strictly to -o <path>.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["event_kind","summary"],"properties":{"event_kind":{"enum":["idle","working","look_around","needs_you","error","waiting_quota","done","milestone","briefing_ack"]},"summary":{"type":"string","minLength":1,"maxLength":1000},"actor_name":{"type":"string","minLength":1,"maxLength":120},"room_name":{"type":"string","minLength":1,"maxLength":240},"locale":{"type":"string","minLength":1,"maxLength":32},"output":{"type":"string","minLength":1}}},"output_schema":{"type":"object","additionalProperties":false,"required":["text","audio_bytes","audio_stripped"],"properties":{"output_path":{"type":"string","minLength":1},"text":{"type":"string"},"audio_bytes":{"type":"integer","minimum":0},"audio_stripped":{"type":"boolean"},"content_type":{"type":"string","maxLength":128},"duration_ms":{"type":"integer","minimum":0},"skipped_reason":{"type":"string","maxLength":128}}},"cli":{"usage":["--event <kind> --summary <text> [--actor-name <name>] [--room-name <name>] [--locale <locale>] [-o <path> | --output <path>] [flags]"],"arguments":[],"options":{"--event":{"description":"Event kind: idle, working, look_around, needs_you, error, waiting_quota, done, milestone, or briefing_ack."},"--summary":{"description":"Event summary text (1 to 1000 characters)."},"--actor-name":{"description":"Optional Agent or Actor display name (1-120 characters)."},"--room-name":{"description":"Optional Room display name (1-240 characters)."},"--locale":{"description":"Optional locale hint (1-32 characters)."},"-o":{"description":"Save binary WAV audio to this local path (never overwrites; skipped drops create no file)."},"--output":{"description":"Save binary WAV audio to this local path (never overwrites; skipped drops create no file)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never returns inline base64 audio in JSON; pass -o <path> to write WAV bytes directly to disk when audio is synthesized."]}}
+",
+  },
+  "briefing generate": {
+    "help": "exit 0
+teamhub briefing generate [--style <solo|duo>] [--duration <30-1800>] [--locale <locale>] [--no-audio] [--input-file <json-path>] [-o <dir> | --output <dir>] [flags]
+Generate a local offline commute briefing (auto-hydrates Sponsor context when --input-file is omitted; strips inline base64 audio and optionally exports chapter WAVs to -o <dir>).
+
+Options:
+  --style <value>  Narration style: solo (default) or duo.
+  --duration <value>  Target duration in seconds (30 to 1800).
+  --locale <value>  Optional locale hint (for example en-US or zh-CN).
+  --no-audio  Generate script chapters only without synthesizing WAV audio.
+  --input-file <value>  Optional JSON file (or - for stdin) overriding auto-hydrated briefing context.
+  -o <value>  Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites).
+  --output <value>  Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never returns inline base64 audio in JSON; pass -o <dir> to download chapter WAV files directly to disk.
+Examples:
+teamhub briefing generate --style solo --duration 180 --json
+teamhub briefing generate --style duo -o ./playground/briefing-audio --json
+",
+    "schema": "exit 0
+{"command":["briefing","generate"],"description":"Generate a local offline commute briefing (auto-hydrates Sponsor context when --input-file is omitted; strips inline base64 audio and optionally exports chapter WAVs to -o <dir>).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"style":{"enum":["solo","duo"]},"target_duration_sec":{"type":"integer","minimum":30,"maximum":1800},"locale":{"type":"string","minLength":1,"maxLength":32},"synthesize_audio":{"type":"boolean"},"input":{"type":"object"},"output":{"type":"string","minLength":1}}},"output_schema":{"type":"object","additionalProperties":false,"required":["manifest","playback","audio_stripped"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["id","title","style","generated_by","created_at","total_duration_ms","target_duration_sec","audio_format","chapters"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"style":{"enum":["solo","duo"]},"generated_by":{"type":"string"},"created_at":{"type":"string"},"total_duration_ms":{"type":"integer","minimum":0},"target_duration_sec":{"type":"integer","minimum":0},"audio_format":{"type":"string"},"chapters":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chapter_id","index","title","speaker","speaker_role","text","start_ms","end_ms","duration_ms","has_audio"],"properties":{"chapter_id":{"type":"string"},"index":{"type":"integer","minimum":0},"title":{"type":"string"},"speaker":{"type":"string"},"speaker_role":{"type":"string"},"voice_profile_id":{"type":"string"},"text":{"type":"string"},"start_ms":{"type":"integer","minimum":0},"end_ms":{"type":"integer","minimum":0},"duration_ms":{"type":"integer","minimum":0},"has_audio":{"type":"boolean"},"content_type":{"type":"string"},"sample_rate_hz":{"type":"integer","minimum":0}}}}}},"playback":{"type":"object","additionalProperties":false,"required":["kind","position_ms","chapter_index","playback_rate"],"properties":{"kind":{"type":"string"},"position_ms":{"type":"integer","minimum":0},"chapter_index":{"type":"integer","minimum":0},"playback_rate":{"type":"number","minimum":0.25,"maximum":4}}},"audio_stripped":{"type":"boolean"},"output_dir":{"type":"string","minLength":1},"audio_files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chapter_index","chapter_id","output_path","audio_bytes","content_type"],"properties":{"chapter_index":{"type":"integer","minimum":0},"chapter_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"audio_bytes":{"type":"integer","minimum":0},"content_type":{"type":"string"}}}}}},"cli":{"usage":["[--style <solo|duo>] [--duration <30-1800>] [--locale <locale>] [--no-audio] [--input-file <json-path>] [-o <dir> | --output <dir>] [flags]"],"arguments":[],"options":{"--style":{"description":"Narration style: solo (default) or duo."},"--duration":{"description":"Target duration in seconds (30 to 1800)."},"--locale":{"description":"Optional locale hint (for example en-US or zh-CN)."},"--no-audio":{"description":"Generate script chapters only without synthesizing WAV audio.","boolean":true},"--input-file":{"description":"Optional JSON file (or - for stdin) overriding auto-hydrated briefing context."},"-o":{"description":"Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites)."},"--output":{"description":"Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never returns inline base64 audio in JSON; pass -o <dir> to download chapter WAV files directly to disk."]}}
+",
+  },
+  "briefing latest": {
+    "help": "exit 0
+teamhub briefing latest [flags]
+Read the latest cached commute briefing manifest and chapter metadata (always strips inline base64 audio).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always fetches includeAudio=false and strips inline base64 audio; use teamhub briefing audio <briefing-id> <chapter-index> -o <path> to download a chapter WAV.
+Examples:
+teamhub briefing latest --json
+",
+    "schema": "exit 0
+{"command":["briefing","latest"],"description":"Read the latest cached commute briefing manifest and chapter metadata (always strips inline base64 audio).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["available","audio_stripped"],"properties":{"available":{"type":"boolean"},"audio_stripped":{"type":"boolean"},"briefing":{"type":"object","additionalProperties":false,"required":["manifest","playback","audio_stripped"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["id","title","style","generated_by","created_at","total_duration_ms","target_duration_sec","audio_format","chapters"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"style":{"enum":["solo","duo"]},"generated_by":{"type":"string"},"created_at":{"type":"string"},"total_duration_ms":{"type":"integer","minimum":0},"target_duration_sec":{"type":"integer","minimum":0},"audio_format":{"type":"string"},"chapters":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chapter_id","index","title","speaker","speaker_role","text","start_ms","end_ms","duration_ms","has_audio"],"properties":{"chapter_id":{"type":"string"},"index":{"type":"integer","minimum":0},"title":{"type":"string"},"speaker":{"type":"string"},"speaker_role":{"type":"string"},"voice_profile_id":{"type":"string"},"text":{"type":"string"},"start_ms":{"type":"integer","minimum":0},"end_ms":{"type":"integer","minimum":0},"duration_ms":{"type":"integer","minimum":0},"has_audio":{"type":"boolean"},"content_type":{"type":"string"},"sample_rate_hz":{"type":"integer","minimum":0}}}}}},"playback":{"type":"object","additionalProperties":false,"required":["kind","position_ms","chapter_index","playback_rate"],"properties":{"kind":{"type":"string"},"position_ms":{"type":"integer","minimum":0},"chapter_index":{"type":"integer","minimum":0},"playback_rate":{"type":"number","minimum":0.25,"maximum":4}}},"audio_stripped":{"type":"boolean"}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Always fetches includeAudio=false and strips inline base64 audio; use teamhub briefing audio <briefing-id> <chapter-index> -o <path> to download a chapter WAV."]}}
+",
+  },
+  "briefing transcribe": {
+    "help": "exit 0
+teamhub briefing transcribe <wav-file> [--language <lang>] [--mime-type <mime>] [flags]
+Transcribe a short local WAV audio clip via your Sponsor's loopback local ASR runtime.
+
+Arguments:
+  <wav-file>  Path to a local WAV audio clip (44 bytes to 10 MiB).
+
+Options:
+  --language <value>  Optional language hint (for example auto, en, zh, zh-CN).
+  --mime-type <value>  Optional audio MIME type (defaults to audio/wav).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reads a regular local audio file (non-symlink, up to 10 MiB) and transcribes it through the local ASR runtime.
+Examples:
+teamhub briefing transcribe ./playground/clip.wav --language auto --json
+",
+    "schema": "exit 0
+{"command":["briefing","transcribe"],"description":"Transcribe a short local WAV audio clip via your Sponsor's loopback local ASR runtime.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","minLength":1},"language":{"type":"string","minLength":1,"maxLength":32},"mime_type":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["transcript"],"properties":{"transcript":{"type":"string"},"duration_ms":{"type":"integer","minimum":0},"language":{"type":"string","maxLength":32}}},"cli":{"usage":["<wav-file> [--language <lang>] [--mime-type <mime>] [flags]"],"arguments":["<wav-file>  Path to a local WAV audio clip (44 bytes to 10 MiB)."],"options":{"--language":{"description":"Optional language hint (for example auto, en, zh, zh-CN)."},"--mime-type":{"description":"Optional audio MIME type (defaults to audio/wav)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Reads a regular local audio file (non-symlink, up to 10 MiB) and transcribes it through the local ASR runtime."]}}
+",
+  },
+  "briefing tts action": {
+    "help": "exit 0
+teamhub briefing tts action <download|cancel|remove|load|unload|configure> [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]
+Request a local TTS model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).
+
+Arguments:
+  <action>  Local TTS action: download, cancel, remove, load, unload, or configure.
+
+Options:
+  --model <value>  Local TTS model ID (required for download, cancel, remove, and load).
+  --voice <value>  Default voice ID to configure on the local TTS runtime.
+  --speed <value>  Default playback speed multiplier (0.5 to 2.0).
+  --format <value>  Default audio output format: wav or pcm.
+  --language <value>  Preferred TTS language ("auto" or BCP-47 tag such as en, zh, zh-CN).
+  --gpu  Prefer GPU acceleration when loading or configuring TTS.
+  --no-gpu  Force CPU execution when loading or configuring TTS.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400).
+  --include-gpu-engine  Also download optional GPU runtime engine assets when downloading.
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Tier C protected action: posts a Sponsor confirmation card and exits with code 6.
+Examples:
+teamhub briefing tts action configure --model kokoro-82m --voice af_heart --speed 1.0 --rationale "Set briefing narrator voice" --json
+",
+    "schema": "exit 0
+{"command":["briefing","tts","action"],"description":"Request a local TTS model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"enum":["download","cancel","remove","load","unload","configure"]},"model_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$"},"voice":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"},"speed":{"type":"number","minimum":0.5,"maximum":2},"response_format":{"enum":["wav","pcm"]},"use_gpu":{"type":"boolean"},"keep_loaded_seconds":{"type":"integer","minimum":-1,"maximum":86400},"language":{"type":"string","pattern":"^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$","maxLength":32},"include_gpu_engine":{"type":"boolean"},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<download|cancel|remove|load|unload|configure> [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]"],"arguments":["<action>  Local TTS action: download, cancel, remove, load, unload, or configure."],"options":{"--model":{"description":"Local TTS model ID (required for download, cancel, remove, and load)."},"--voice":{"description":"Default voice ID to configure on the local TTS runtime."},"--speed":{"description":"Default playback speed multiplier (0.5 to 2.0)."},"--format":{"description":"Default audio output format: wav or pcm."},"--language":{"description":"Preferred TTS language (\\"auto\\" or BCP-47 tag such as en, zh, zh-CN)."},"--gpu":{"description":"Prefer GPU acceleration when loading or configuring TTS.","boolean":true},"--no-gpu":{"description":"Force CPU execution when loading or configuring TTS.","boolean":true},"--keep-loaded-seconds":{"description":"Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400)."},"--include-gpu-engine":{"description":"Also download optional GPU runtime engine assets when downloading.","boolean":true},"--rationale":{"description":"Optional reason shown on the Sponsor confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Tier C protected action: posts a Sponsor confirmation card and exits with code 6."]}}
+",
+  },
+  "briefing tts refresh": {
+    "help": "exit 0
+teamhub briefing tts refresh [flags]
+Ask your Sponsor's online Computer to refresh its local TTS runtime snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings.
+Examples:
+teamhub briefing tts refresh --json
+",
+    "schema": "exit 0
+{"command":["briefing","tts","refresh"],"description":"Ask your Sponsor's online Computer to refresh its local TTS runtime snapshot.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","action"],"properties":{"computer_id":{"type":"string","minLength":1,"maxLength":128},"action":{"const":"refresh"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings."]}}
+",
+  },
+  "briefing tts speak": {
+    "help": "exit 0
+teamhub briefing tts speak (--text <text> | --text-file <path>) [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--instructions <text>] [-o <path> | --output <path>] [flags]
+Synthesize speech on your Sponsor's local TTS runtime; returns stripped metadata by default or writes binary audio strictly to -o <path>.
+
+Options:
+  --text <value>  Text to synthesize (1 to 4096 characters).
+  --text-file <value>  Read synthesis text from a UTF-8 file or - for stdin.
+  --model <value>  Optional local TTS model ID override.
+  --voice <value>  Optional voice ID override (for example af_heart).
+  --speed <value>  Optional playback speed multiplier (0.5 to 2.0).
+  --format <value>  Optional output format: wav or pcm.
+  --gpu  Prefer GPU acceleration for synthesis.
+  --no-gpu  Force CPU synthesis.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 to 86400).
+  --instructions <value>  Optional style or delivery instructions (up to 1000 characters).
+  -o <value>  Save binary WAV/PCM audio to this local path (never overwrites existing files).
+  --output <value>  Save binary WAV/PCM audio to this local path (never overwrites existing files).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never prints inline base64 audio to stdout; omit -o for metadata-only synthesis or pass -o <path> to write binary audio directly to disk.
+Examples:
+teamhub briefing tts speak --text "Good morning, CI is green." -o ./playground/hello.wav --json
+teamhub briefing tts speak --text "Metadata dry check" --json
+",
+    "schema": "exit 0
+{"command":["briefing","tts","speak"],"description":"Synthesize speech on your Sponsor's local TTS runtime; returns stripped metadata by default or writes binary audio strictly to -o <path>.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["input"],"properties":{"input":{"type":"string","minLength":1,"maxLength":4096},"model_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$"},"voice":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"},"speed":{"type":"number","minimum":0.5,"maximum":2},"response_format":{"enum":["wav","pcm"]},"use_gpu":{"type":"boolean"},"keep_loaded_seconds":{"type":"integer","minimum":-1,"maximum":86400},"instructions":{"type":"string","maxLength":1000},"output":{"type":"string","minLength":1}}},"output_schema":{"type":"object","additionalProperties":false,"required":["audio_bytes","audio_stripped","content_type","sample_rate","duration_seconds","model","voice","requested_device"],"properties":{"output_path":{"type":"string","minLength":1},"audio_bytes":{"type":"integer","minimum":0},"audio_stripped":{"type":"boolean"},"content_type":{"type":"string","minLength":1,"maxLength":64},"sample_rate":{"type":"integer","minimum":8000,"maximum":192000},"duration_seconds":{"type":"number","minimum":0},"model":{"type":"string","minLength":1,"maxLength":160},"voice":{"type":"string","minLength":1,"maxLength":200},"requested_device":{"type":"string","minLength":1,"maxLength":32},"effective_device":{"type":"string","maxLength":32},"fallback_reason":{"type":"string","maxLength":64}}},"cli":{"usage":["(--text <text> | --text-file <path>) [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--instructions <text>] [-o <path> | --output <path>] [flags]"],"arguments":[],"options":{"--text":{"description":"Text to synthesize (1 to 4096 characters)."},"--text-file":{"description":"Read synthesis text from a UTF-8 file or - for stdin."},"--model":{"description":"Optional local TTS model ID override."},"--voice":{"description":"Optional voice ID override (for example af_heart)."},"--speed":{"description":"Optional playback speed multiplier (0.5 to 2.0)."},"--format":{"description":"Optional output format: wav or pcm."},"--gpu":{"description":"Prefer GPU acceleration for synthesis.","boolean":true},"--no-gpu":{"description":"Force CPU synthesis.","boolean":true},"--keep-loaded-seconds":{"description":"Idle residency timeout in seconds (-1 to 86400)."},"--instructions":{"description":"Optional style or delivery instructions (up to 1000 characters)."},"-o":{"description":"Save binary WAV/PCM audio to this local path (never overwrites existing files)."},"--output":{"description":"Save binary WAV/PCM audio to this local path (never overwrites existing files)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never prints inline base64 audio to stdout; omit -o for metadata-only synthesis or pass -o <path> to write binary audio directly to disk."]}}
+",
+  },
+  "briefing tts status": {
+    "help": "exit 0
+teamhub briefing tts status [flags]
+Read local TTS speech synthesis runtime status, active model, default voice, and catalog on your Sponsor's Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot scoped strictly to your Sponsor's owned Local Computer.
+Examples:
+teamhub briefing tts status --json
+",
+    "schema": "exit 0
+{"command":["briefing","tts","status"],"description":"Read local TTS speech synthesis runtime status, active model, default voice, and catalog on your Sponsor's Computer.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","available","models"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"available":{"type":"boolean"},"unavailable_reason":{"type":"string"},"observed_at":{"type":"string","format":"date-time"},"tool_version":{"type":"string"},"active_model":{"type":"string"},"default_voice":{"type":"string"},"speed":{"type":"number"},"response_format":{"enum":["wav","pcm"]},"language":{"type":"string"},"runtime_state":{"type":"string"},"effective_device":{"type":"string"},"use_gpu":{"type":"boolean"},"keep_loaded_seconds":{"type":"integer"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","name","engine","languages","state","active","gpu_supported","disk_size_bytes"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"engine":{"type":"string"},"languages":{"type":"array","items":{"type":"string"}},"state":{"type":"string"},"active":{"type":"boolean"},"gpu_supported":{"type":"boolean"},"disk_size_bytes":{"type":"integer","minimum":0},"default_voice":{"type":"string"},"voice_count":{"type":"integer","minimum":0}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only snapshot scoped strictly to your Sponsor's owned Local Computer."]}}
+",
+  },
   "browser connect": {
     "help": "exit 0
 teamhub browser connect
@@ -7822,6 +8151,7 @@ Commands:
   alchemy
   apps
   automation
+  briefing
   browser
   capabilities
   channel
@@ -8586,6 +8916,252 @@ Options:
 Examples:
 teamhub automation watch-pr stop oldwinter/linger#42
 teamhub automation watch-pr stop https://github.com/oldwinter/linger/pull/42
+",
+  "briefing": "exit 0
+teamhub briefing asr status [flags]
+Read local ASR speech runtime status, active model, language config, and installed catalog on your Sponsor's Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot scoped strictly to your Sponsor's owned Local Computer.
+Examples:
+teamhub briefing asr status --json
+
+teamhub briefing asr refresh [flags]
+Ask your Sponsor's online Computer to refresh its local ASR speech runtime snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings.
+Examples:
+teamhub briefing asr refresh --json
+
+teamhub briefing asr action <download|cancel|remove|load|unload|configure> [--model <model-id>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]
+Request a local ASR model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).
+
+Arguments:
+  <action>  Local ASR action: download, cancel, remove, load, unload, or configure.
+
+Options:
+  --model <value>  Local ASR model ID (required for download, cancel, remove, and load).
+  --language <value>  Preferred ASR language ("auto" or BCP-47 tag such as en, zh, zh-CN).
+  --gpu  Prefer GPU acceleration when loading or configuring ASR.
+  --no-gpu  Force CPU execution when loading or configuring ASR.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400).
+  --include-gpu-engine  Also download optional GPU runtime engine assets when downloading.
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Tier C protected action: posts a Sponsor confirmation card and exits with code 6.
+Examples:
+teamhub briefing asr action load --model whisper-small --language auto --rationale "Prepare offline transcription" --json
+
+teamhub briefing tts status [flags]
+Read local TTS speech synthesis runtime status, active model, default voice, and catalog on your Sponsor's Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot scoped strictly to your Sponsor's owned Local Computer.
+Examples:
+teamhub briefing tts status --json
+
+teamhub briefing tts refresh [flags]
+Ask your Sponsor's online Computer to refresh its local TTS runtime snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Triggers an online snapshot refresh on your Sponsor's Computer without changing models or settings.
+Examples:
+teamhub briefing tts refresh --json
+
+teamhub briefing tts action <download|cancel|remove|load|unload|configure> [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]
+Request a local TTS model or runtime action (download, cancel, remove, load, unload, configure) behind Sponsor confirmation (Tier C, exits with code 6).
+
+Arguments:
+  <action>  Local TTS action: download, cancel, remove, load, unload, or configure.
+
+Options:
+  --model <value>  Local TTS model ID (required for download, cancel, remove, and load).
+  --voice <value>  Default voice ID to configure on the local TTS runtime.
+  --speed <value>  Default playback speed multiplier (0.5 to 2.0).
+  --format <value>  Default audio output format: wav or pcm.
+  --language <value>  Preferred TTS language ("auto" or BCP-47 tag such as en, zh, zh-CN).
+  --gpu  Prefer GPU acceleration when loading or configuring TTS.
+  --no-gpu  Force CPU execution when loading or configuring TTS.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 keeps loaded until unloaded; 0-86400).
+  --include-gpu-engine  Also download optional GPU runtime engine assets when downloading.
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Tier C protected action: posts a Sponsor confirmation card and exits with code 6.
+Examples:
+teamhub briefing tts action configure --model kokoro-82m --voice af_heart --speed 1.0 --rationale "Set briefing narrator voice" --json
+
+teamhub briefing tts speak (--text <text> | --text-file <path>) [--model <model-id>] [--voice <voice-id>] [--speed <0.5-2.0>] [--format <wav|pcm>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--instructions <text>] [-o <path> | --output <path>] [flags]
+Synthesize speech on your Sponsor's local TTS runtime; returns stripped metadata by default or writes binary audio strictly to -o <path>.
+
+Options:
+  --text <value>  Text to synthesize (1 to 4096 characters).
+  --text-file <value>  Read synthesis text from a UTF-8 file or - for stdin.
+  --model <value>  Optional local TTS model ID override.
+  --voice <value>  Optional voice ID override (for example af_heart).
+  --speed <value>  Optional playback speed multiplier (0.5 to 2.0).
+  --format <value>  Optional output format: wav or pcm.
+  --gpu  Prefer GPU acceleration for synthesis.
+  --no-gpu  Force CPU synthesis.
+  --keep-loaded-seconds <value>  Idle residency timeout in seconds (-1 to 86400).
+  --instructions <value>  Optional style or delivery instructions (up to 1000 characters).
+  -o <value>  Save binary WAV/PCM audio to this local path (never overwrites existing files).
+  --output <value>  Save binary WAV/PCM audio to this local path (never overwrites existing files).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never prints inline base64 audio to stdout; omit -o for metadata-only synthesis or pass -o <path> to write binary audio directly to disk.
+Examples:
+teamhub briefing tts speak --text "Good morning, CI is green." -o ./playground/hello.wav --json
+teamhub briefing tts speak --text "Metadata dry check" --json
+
+teamhub briefing context [flags]
+Read your Sponsor's live aggregated commute briefing context (away recap, calendar, meeting follow-ups, pocket notes, and look-around highlights).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only snapshot aggregated live from your Sponsor's authorized TeamHub state.
+Examples:
+teamhub briefing context --json
+
+teamhub briefing barge-in --briefing-id <id> --chapter <title> (--utterance <text> | --utterance-file <path>) [--target-actor-id <actor-id>] [flags]
+Hand off a commute briefing voice barge-in utterance to Another Me or a Sponsor-owned Agent Room.
+
+Options:
+  --briefing-id <value>  Briefing session ID being listened to.
+  --chapter <value>  Current chapter title (1 to 240 characters).
+  --utterance <value>  Spoken follow-up or command text (1 to 4000 characters).
+  --utterance-file <value>  Read the utterance text from a UTF-8 file or - for stdin.
+  --target-actor-id <value>  Optional Sponsor-owned Agent actor ID to route the handoff to instead of Another Me.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Commits the handoff message into the resolved direct Room with idempotency protection.
+Examples:
+teamhub briefing barge-in --briefing-id brief_20261215 --chapter "Morning Recap" --utterance "Draft a reply to Alice about Friday." --json
+
+teamhub briefing latest [flags]
+Read the latest cached commute briefing manifest and chapter metadata (always strips inline base64 audio).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always fetches includeAudio=false and strips inline base64 audio; use teamhub briefing audio <briefing-id> <chapter-index> -o <path> to download a chapter WAV.
+Examples:
+teamhub briefing latest --json
+
+teamhub briefing generate [--style <solo|duo>] [--duration <30-1800>] [--locale <locale>] [--no-audio] [--input-file <json-path>] [-o <dir> | --output <dir>] [flags]
+Generate a local offline commute briefing (auto-hydrates Sponsor context when --input-file is omitted; strips inline base64 audio and optionally exports chapter WAVs to -o <dir>).
+
+Options:
+  --style <value>  Narration style: solo (default) or duo.
+  --duration <value>  Target duration in seconds (30 to 1800).
+  --locale <value>  Optional locale hint (for example en-US or zh-CN).
+  --no-audio  Generate script chapters only without synthesizing WAV audio.
+  --input-file <value>  Optional JSON file (or - for stdin) overriding auto-hydrated briefing context.
+  -o <value>  Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites).
+  --output <value>  Export synthesized chapter WAV files into this local directory (chapter-00.wav, ...; never overwrites).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never returns inline base64 audio in JSON; pass -o <dir> to download chapter WAV files directly to disk.
+Examples:
+teamhub briefing generate --style solo --duration 180 --json
+teamhub briefing generate --style duo -o ./playground/briefing-audio --json
+
+teamhub briefing audio <briefing-id> <chapter-index> (-o <path> | --output <path>) [flags]
+Download raw WAV binary audio for one commute briefing chapter strictly to a local file via -o <path>.
+
+Arguments:
+  <briefing-id>    Briefing manifest ID from briefing latest or briefing generate.
+  <chapter-index>  Zero-based chapter index (0-100).
+
+Options:
+  -o <value>  Required local destination path for the downloaded WAV file (never overwrites).
+  --output <value>  Required local destination path for the downloaded WAV file (never overwrites).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly requires -o / --output and refuses protected paths, symlinks, or overwriting existing files.
+Examples:
+teamhub briefing audio brief_20261215 0 -o ./playground/chapter-00.wav --json
+
+teamhub briefing transcribe <wav-file> [--language <lang>] [--mime-type <mime>] [flags]
+Transcribe a short local WAV audio clip via your Sponsor's loopback local ASR runtime.
+
+Arguments:
+  <wav-file>  Path to a local WAV audio clip (44 bytes to 10 MiB).
+
+Options:
+  --language <value>  Optional language hint (for example auto, en, zh, zh-CN).
+  --mime-type <value>  Optional audio MIME type (defaults to audio/wav).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reads a regular local audio file (non-symlink, up to 10 MiB) and transcribes it through the local ASR runtime.
+Examples:
+teamhub briefing transcribe ./playground/clip.wav --language auto --json
+
+teamhub briefing dj speak --event <kind> --summary <text> [--actor-name <name>] [--room-name <name>] [--locale <locale>] [-o <path> | --output <path>] [flags]
+Synthesize a Bot FM negative-persona DJ drop; strips inline base64 audio by default or writes WAV strictly to -o <path>.
+
+Options:
+  --event <value>  Event kind: idle, working, look_around, needs_you, error, waiting_quota, done, milestone, or briefing_ack.
+  --summary <value>  Event summary text (1 to 1000 characters).
+  --actor-name <value>  Optional Agent or Actor display name (1-120 characters).
+  --room-name <value>  Optional Room display name (1-240 characters).
+  --locale <value>  Optional locale hint (1-32 characters).
+  -o <value>  Save binary WAV audio to this local path (never overwrites; skipped drops create no file).
+  --output <value>  Save binary WAV audio to this local path (never overwrites; skipped drops create no file).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never returns inline base64 audio in JSON; pass -o <path> to write WAV bytes directly to disk when audio is synthesized.
+Examples:
+teamhub briefing dj speak --event milestone --summary "All 14 briefing CLI endpoints shipped." -o ./playground/dj.wav --json
+teamhub briefing dj speak --event done --summary "Build passed." --json
 ",
   "browser": "exit 0
 teamhub browser connect

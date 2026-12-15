@@ -666,6 +666,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	application.registerRoomCliActionHandlers()
 	application.registerWikiPersonalCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
+	application.registerBriefingCliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }

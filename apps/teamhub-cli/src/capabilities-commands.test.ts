@@ -518,4 +518,60 @@ describe("offline capabilities search", () => {
       }
     }
   });
+
+  it("discovers all 14 Voice Briefing, Local ASR, and Local TTS commands in English and Chinese offline", async () => {
+    const zhAsrStatus = "\u672c\u5730\u8bed\u97f3\u8bc6\u522b\u72b6\u6001";
+    const zhAsrRefresh = "\u5237\u65b0\u672c\u5730ASR";
+    const zhAsrAction = "\u4e0b\u8f7d\u8bed\u97f3\u8bc6\u522b\u6a21\u578b";
+    const zhTtsStatus = "\u672c\u5730\u8bed\u97f3\u5408\u6210\u72b6\u6001";
+    const zhTtsRefresh = "\u5237\u65b0\u672c\u5730TTS";
+    const zhTtsAction = "\u4e0b\u8f7d\u8bed\u97f3\u5408\u6210\u6a21\u578b";
+    const zhTtsSpeak = "\u672c\u5730\u8bed\u97f3\u5408\u6210";
+    const zhContext = "\u901a\u52e4\u7b80\u62a5\u4e0a\u4e0b\u6587";
+    const zhBargeIn = "\u7b80\u62a5\u8bed\u97f3\u63d2\u8bdd";
+    const zhLatest = "\u6700\u65b0\u901a\u52e4\u7b80\u62a5";
+    const zhGenerate = "\u751f\u6210\u901a\u52e4\u7b80\u62a5";
+    const zhAudio = "\u4e0b\u8f7d\u7b80\u62a5\u7ae0\u8282\u97f3\u9891";
+    const zhTranscribe = "\u8bed\u97f3\u8f6c\u6587\u5b57";
+    const zhDjSpeak = "\u7535\u53f0DJ\u64ad\u62a5";
+
+    const cases: ReadonlyArray<readonly [string[], string]> = [
+      [["local asr status", zhAsrStatus], "briefing asr status"],
+      [["refresh local asr", zhAsrRefresh], "briefing asr refresh"],
+      [["download whisper model", zhAsrAction], "briefing asr action"],
+      [["local tts status", zhTtsStatus], "briefing tts status"],
+      [["refresh local tts", zhTtsRefresh], "briefing tts refresh"],
+      [["download kokoro tts", zhTtsAction], "briefing tts action"],
+      [["synthesize speech locally", zhTtsSpeak], "briefing tts speak"],
+      [["commute briefing context", zhContext], "briefing context"],
+      [["submit briefing barge in", zhBargeIn], "briefing barge-in"],
+      [["latest commute briefing", zhLatest], "briefing latest"],
+      [["generate commute briefing", zhGenerate], "briefing generate"],
+      [["download briefing chapter audio", zhAudio], "briefing audio"],
+      [["transcribe wav audio", zhTranscribe], "briefing transcribe"],
+      [["bot fm dj drop", zhDjSpeak], "briefing dj speak"],
+    ];
+
+    for (const [queries, target] of cases) {
+      for (const q of queries) {
+        const out = await runOffline([
+          "capabilities",
+          "search",
+          q,
+          "--domain",
+          "briefing",
+          "--json",
+        ]);
+        expect(out.code, q).toBe(0);
+        expect(out.fetcher).not.toHaveBeenCalled();
+        const body = JSON.parse(out.stdout) as {
+          matches: Array<{ command: string }>;
+        };
+        expect(
+          body.matches.some((entry) => entry.command === target),
+          `missing "${target}" for "${q}", got ${JSON.stringify(body.matches.map((m) => m.command))}`,
+        ).toBe(true);
+      }
+    }
+  });
 });

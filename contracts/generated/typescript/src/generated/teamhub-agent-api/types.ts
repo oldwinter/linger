@@ -3553,6 +3553,244 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/briefing/asr/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read local ASR speech runtime status and catalog on your Sponsor's Computer */
+    get: operations["getAgentBriefingAsrStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/asr/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Ask your Sponsor's online Computer to refresh its local ASR snapshot */
+    post: operations["refreshAgentBriefingAsr"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/asr/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request a local ASR model/config action behind Sponsor confirmation (Tier C) */
+    post: operations["actAgentBriefingAsr"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/tts/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read local TTS runtime status and catalog on your Sponsor's Computer */
+    get: operations["getAgentBriefingTtsStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/tts/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Ask your Sponsor's online Computer to refresh its local TTS snapshot */
+    post: operations["refreshAgentBriefingTts"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/tts/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request a local TTS model/config action behind Sponsor confirmation (Tier C) */
+    post: operations["actAgentBriefingTts"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/tts/speak": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Synthesize speech on your Sponsor's local TTS sidecar (strips inline base64; streams binary audio when download=true) */
+    post: operations["synthesizeAgentBriefingTts"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/context": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read live aggregated commute briefing context for your Sponsor */
+    get: operations["getAgentBriefingContext"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/barge-in": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Hand off a commute briefing barge-in utterance to Another Me or a Sponsor-owned Room */
+    post: operations["submitAgentBriefingBargeIn"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/latest": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the latest generated offline commute briefing (always strips inline base64 audio) */
+    get: operations["getAgentBriefingLatest"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate a local offline commute briefing (auto-hydrates context if omitted; strips inline base64 audio) */
+    post: operations["generateAgentBriefing"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/audio": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Download raw WAV binary audio for one commute briefing chapter */
+    get: operations["getAgentBriefingChapterAudio"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/transcribe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Transcribe a short local WAV clip via loopback ASR */
+    post: operations["transcribeAgentBriefingAudio"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/briefing/dj/speak": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Synthesize a Bot FM negative-persona DJ drop (strips inline base64; streams WAV when download=true) */
+    post: operations["speakAgentBriefingDjDrop"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -9261,6 +9499,298 @@ export interface components {
       widget_id: string;
       rationale?: string;
       operation_id?: string;
+    };
+    AgentBriefingAsrModelSummary: {
+      id: string;
+      name: string;
+      engine: string;
+      languages: string[];
+      state: string;
+      active: boolean;
+      gpu_supported: boolean;
+      /** Format: int64 */
+      disk_size_bytes: number;
+    };
+    AgentBriefingAsrStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      available: boolean;
+      unavailable_reason?: string;
+      observed_at?: components["schemas"]["Timestamp"];
+      tool_version?: string;
+      active_model?: string;
+      language?: string;
+      runtime_state?: string;
+      effective_device?: string;
+      use_gpu?: boolean;
+      keep_loaded_seconds?: number;
+      models: components["schemas"]["AgentBriefingAsrModelSummary"][];
+    };
+    AgentBriefingRefreshRequest: {
+      operation_id?: string;
+    };
+    AgentBriefingRefreshAcceptedResponse: {
+      computer_id: string;
+      /** @enum {string} */
+      action: "refresh";
+    };
+    /** @enum {string} */
+    AgentBriefingLocalSpeechActionKind:
+      | "download"
+      | "cancel"
+      | "remove"
+      | "load"
+      | "unload"
+      | "configure";
+    AgentBriefingAsrActionRequest: {
+      action: components["schemas"]["AgentBriefingLocalSpeechActionKind"];
+      model_id?: string;
+      use_gpu?: boolean;
+      keep_loaded_seconds?: number;
+      language?: string;
+      include_gpu_engine?: boolean;
+      rationale?: string;
+      operation_id?: string;
+    };
+    /** @enum {string} */
+    AgentBriefingLocalTtsResponseFormat: "wav" | "pcm";
+    AgentBriefingTtsModelSummary: {
+      id: string;
+      name: string;
+      engine: string;
+      languages: string[];
+      state: string;
+      active: boolean;
+      gpu_supported: boolean;
+      /** Format: int64 */
+      disk_size_bytes: number;
+      default_voice?: string;
+      voice_count?: number;
+    };
+    AgentBriefingTtsStatusResponse: {
+      computer_id: string;
+      online: boolean;
+      available: boolean;
+      unavailable_reason?: string;
+      observed_at?: components["schemas"]["Timestamp"];
+      tool_version?: string;
+      active_model?: string;
+      default_voice?: string;
+      speed?: number;
+      response_format?: components["schemas"]["AgentBriefingLocalTtsResponseFormat"];
+      language?: string;
+      runtime_state?: string;
+      effective_device?: string;
+      use_gpu?: boolean;
+      keep_loaded_seconds?: number;
+      models: components["schemas"]["AgentBriefingTtsModelSummary"][];
+    };
+    AgentBriefingTtsActionRequest: {
+      action: components["schemas"]["AgentBriefingLocalSpeechActionKind"];
+      model_id?: string;
+      voice?: string;
+      speed?: number;
+      response_format?: components["schemas"]["AgentBriefingLocalTtsResponseFormat"];
+      use_gpu?: boolean;
+      keep_loaded_seconds?: number;
+      language?: string;
+      include_gpu_engine?: boolean;
+      rationale?: string;
+      operation_id?: string;
+    };
+    AgentBriefingTtsSpeakRequest: {
+      input: string;
+      model_id?: string;
+      voice?: string;
+      speed?: number;
+      response_format?: components["schemas"]["AgentBriefingLocalTtsResponseFormat"];
+      use_gpu?: boolean;
+      keep_loaded_seconds?: number;
+      instructions?: string;
+      operation_id?: string;
+    };
+    /** @description Metadata-only synthesis summary; inline audio_wav_base64 is always stripped from JSON responses. Pass download=true (CLI -o <path>) to stream binary audio bytes directly to a workspace file. */
+    AgentBriefingTtsSpeakResponse: {
+      audio_bytes: number;
+      audio_stripped: boolean;
+      content_type: string;
+      sample_rate: number;
+      duration_seconds: number;
+      model: string;
+      voice: string;
+      requested_device: string;
+      effective_device?: string;
+      fallback_reason?: string;
+    };
+    VoiceCompanionBriefingAwayRecapItem: {
+      room_name: string;
+      summary: string;
+      unread_count?: number;
+      highlighted_by?: string;
+    };
+    VoiceCompanionBriefingCalendarEvent: {
+      title: string;
+      start_time: string;
+      end_time?: string;
+      location?: string;
+      attendees?: string[];
+      notes?: string;
+    };
+    /** @enum {string} */
+    VoiceCompanionBriefingFollowUpStatus:
+      | "open"
+      | "blocked"
+      | "pending_decision";
+    VoiceCompanionBriefingMeetingFollowUp: {
+      meeting_title: string;
+      action: string;
+      owner?: string;
+      due_at?: string;
+      status?: components["schemas"]["VoiceCompanionBriefingFollowUpStatus"];
+    };
+    VoiceCompanionBriefingPocketNote: {
+      id?: string;
+      title?: string;
+      content: string;
+      created_at?: string;
+    };
+    /** @enum {string} */
+    VoiceCompanionBriefingHighlightImportance: "high" | "normal";
+    VoiceCompanionBriefingHighlight: {
+      source: string;
+      summary: string;
+      importance?: components["schemas"]["VoiceCompanionBriefingHighlightImportance"];
+    };
+    VoiceCompanionBriefingContextCounts: {
+      away_recap: number;
+      calendar_events: number;
+      meeting_follow_ups: number;
+      pocket_notes: number;
+      highlights: number;
+    };
+    AgentBriefingContextResponse: {
+      date_label: string;
+      listener_name?: string;
+      away_recap: components["schemas"]["VoiceCompanionBriefingAwayRecapItem"][];
+      calendar_events: components["schemas"]["VoiceCompanionBriefingCalendarEvent"][];
+      meeting_follow_ups: components["schemas"]["VoiceCompanionBriefingMeetingFollowUp"][];
+      pocket_notes: components["schemas"]["VoiceCompanionBriefingPocketNote"][];
+      highlights: components["schemas"]["VoiceCompanionBriefingHighlight"][];
+      counts: components["schemas"]["VoiceCompanionBriefingContextCounts"];
+    };
+    AgentBriefingBargeInRequest: {
+      briefing_id: string;
+      chapter_title: string;
+      utterance: string;
+      target_actor_id?: string;
+      operation_id?: string;
+    };
+    AgentBriefingBargeInResponse: {
+      room_id: string;
+      message_id: string;
+      run_id?: string;
+      acknowledgement_text: string;
+    };
+    /** @enum {string} */
+    AgentBriefingStyle: "solo" | "duo";
+    AgentBriefingChapterSummary: {
+      chapter_id: string;
+      index: number;
+      title: string;
+      speaker: string;
+      speaker_role: string;
+      voice_profile_id?: string;
+      text: string;
+      start_ms: number;
+      end_ms: number;
+      duration_ms: number;
+      has_audio: boolean;
+      content_type?: string;
+      sample_rate_hz?: number;
+    };
+    AgentBriefingManifestSummary: {
+      id: string;
+      title: string;
+      style: components["schemas"]["AgentBriefingStyle"];
+      generated_by: string;
+      created_at: string;
+      total_duration_ms: number;
+      target_duration_sec: number;
+      audio_format: string;
+      chapters: components["schemas"]["AgentBriefingChapterSummary"][];
+    };
+    AgentBriefingPlaybackSummary: {
+      kind: string;
+      position_ms: number;
+      chapter_index: number;
+      playback_rate: number;
+    };
+    AgentBriefingSessionResponse: {
+      manifest: components["schemas"]["AgentBriefingManifestSummary"];
+      playback: components["schemas"]["AgentBriefingPlaybackSummary"];
+      audio_stripped: boolean;
+    };
+    AgentBriefingLatestResponse: {
+      available: boolean;
+      audio_stripped: boolean;
+      briefing?: components["schemas"]["AgentBriefingSessionResponse"];
+    };
+    AgentBriefingGenerateInput: {
+      date_label?: string;
+      listener_name?: string;
+      locale?: string;
+      away_recap?: components["schemas"]["VoiceCompanionBriefingAwayRecapItem"][];
+      calendar_events?: components["schemas"]["VoiceCompanionBriefingCalendarEvent"][];
+      meeting_follow_ups?: components["schemas"]["VoiceCompanionBriefingMeetingFollowUp"][];
+      pocket_notes?: components["schemas"]["VoiceCompanionBriefingPocketNote"][];
+      highlights?: components["schemas"]["VoiceCompanionBriefingHighlight"][];
+    };
+    AgentBriefingGenerateRequest: {
+      style?: components["schemas"]["AgentBriefingStyle"];
+      target_duration_sec?: number;
+      locale?: string;
+      synthesize_audio?: boolean;
+      input?: components["schemas"]["AgentBriefingGenerateInput"];
+      operation_id?: string;
+    };
+    AgentBriefingTranscribeRequest: {
+      audio_wav_base64: string;
+      language?: string;
+      mime_type?: string;
+      operation_id?: string;
+    };
+    AgentBriefingTranscribeResponse: {
+      transcript: string;
+      duration_ms?: number;
+      language?: string;
+    };
+    /** @enum {string} */
+    AgentBriefingDjEventKind:
+      | "idle"
+      | "working"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "waiting_quota"
+      | "done"
+      | "milestone"
+      | "briefing_ack";
+    AgentBriefingDjSpeakRequest: {
+      event_kind: components["schemas"]["AgentBriefingDjEventKind"];
+      actor_name?: string;
+      summary: string;
+      locale?: string;
+      room_name?: string;
+      operation_id?: string;
+    };
+    /** @description Metadata-only DJ drop result; inline audio_base64 is always stripped from JSON responses. Pass download=true (CLI -o <path>) to stream binary WAV audio directly to a workspace file. */
+    AgentBriefingDjSpeakResponse: {
+      text: string;
+      audio_bytes: number;
+      audio_stripped: boolean;
+      content_type?: string;
+      duration_ms?: number;
+      skipped_reason?: string;
     };
   };
   responses: {
@@ -15927,6 +16457,418 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentBriefingAsrStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Local speech status snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingAsrStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  refreshAgentBriefingAsr: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Local ASR refresh accepted. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingRefreshAcceptedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  actAgentBriefingAsr: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingAsrActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentBriefingTtsStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Local TTS status snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingTtsStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  refreshAgentBriefingTts: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Local TTS refresh accepted. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingRefreshAcceptedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  actAgentBriefingTts: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingTtsActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  synthesizeAgentBriefingTts: {
+    parameters: {
+      query?: {
+        download?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingTtsSpeakRequest"];
+      };
+    };
+    responses: {
+      /** @description Metadata-only JSON summary (download=false) or raw WAV/PCM audio bytes (download=true). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingTtsSpeakResponse"];
+          "audio/wav": string;
+          "application/octet-stream": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentBriefingContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Aggregated commute briefing context and counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingContextResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  submitAgentBriefingBargeIn: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingBargeInRequest"];
+      };
+    };
+    responses: {
+      /** @description Barge-in handoff committed without inline audio. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingBargeInResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentBriefingLatest: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Latest briefing session metadata without inline base64 audio. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingLatestResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  generateAgentBriefing: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingGenerateRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated briefing manifest without inline base64 audio. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingSessionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentBriefingChapterAudio: {
+    parameters: {
+      query: {
+        briefing_id: string;
+        chapter_index: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Binary WAV audio stream for the requested briefing chapter. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "audio/wav": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  transcribeAgentBriefingAudio: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingTranscribeRequest"];
+      };
+    };
+    responses: {
+      /** @description Local transcription result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingTranscribeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  speakAgentBriefingDjDrop: {
+    parameters: {
+      query?: {
+        download?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBriefingDjSpeakRequest"];
+      };
+    };
+    responses: {
+      /** @description Metadata-only JSON summary (download=false or skipped) or raw WAV audio bytes (download=true). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBriefingDjSpeakResponse"];
+          "audio/wav": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

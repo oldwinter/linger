@@ -335,6 +335,10 @@ describe("command manifest", () => {
         "web open": ["--output"],
         "agent package export": ["-o", "--output"],
         "wiki export-garden": ["-o", "--output"],
+        "briefing tts speak": ["-o", "--output"],
+        "briefing generate": ["-o", "--output"],
+        "briefing audio": ["-o", "--output"],
+        "briefing dj speak": ["-o", "--output"],
       };
 
     // Exhaustive invariant: every non-judge command whose CLI options accept an

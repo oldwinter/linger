@@ -339,6 +339,7 @@ describe("UI-CLI Sidecar Parity Gate", () => {
     }
 
     // Ratchet: planned_max_count may only decrease as Waves 1-3 land.
+    expect(registry.planned_max_count).toBe(0);
     expect(registry.planned_max_count).toBeLessThanOrEqual(
       BASELINE_PLANNED_MAX_COUNT,
     );
@@ -718,6 +719,134 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       tier: "C",
       mapped_cli: ["widgets", "delete"],
       server_action: "widgets_delete",
+    });
+
+    // Voice Briefing, Local ASR, and Local TTS parity (all 14 briefing endpoints mapped; planned_max_count = 0).
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "asr", "status"],
+      server_action: "briefing_asr_status",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "asr", "refresh"],
+      server_action: "briefing_asr_refresh",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["briefing", "asr", "action"],
+      server_action: "briefing_asr_action",
+    });
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "tts", "status"],
+      server_action: "briefing_tts_status",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "tts", "refresh"],
+      server_action: "briefing_tts_refresh",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/actions",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["briefing", "tts", "action"],
+      server_action: "briefing_tts_action",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/synthesize",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["briefing", "tts", "speak"],
+      server_action: "briefing_tts_speak",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/voice-companion/briefing-context"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "context"],
+      server_action: "briefing_context",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/voice-companion/barge-in"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["briefing", "barge-in"],
+      server_action: "briefing_barge_in",
+    });
+    expect(byKey.get("GET /v1/voice-companion/briefings/latest")).toMatchObject(
+      {
+        status: "mapped",
+        tier: "A",
+        mapped_cli: ["briefing", "latest"],
+        server_action: "briefing_latest",
+      },
+    );
+    expect(
+      byKey.get("POST /v1/voice-companion/briefings/generate"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["briefing", "generate"],
+      server_action: "briefing_generate",
+    });
+    expect(
+      byKey.get(
+        "GET /v1/voice-companion/briefings/{briefingId}/chapters/{chapterIndex}/audio",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["briefing", "audio"],
+      server_action: "briefing_audio",
+    });
+    expect(
+      byKey.get("POST /v1/voice-companion/audio/transcribe"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["briefing", "transcribe"],
+      server_action: "briefing_transcribe",
+    });
+    expect(byKey.get("POST /v1/voice-companion/dj/speak")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["briefing", "dj", "speak"],
+      server_action: "briefing_dj_speak",
     });
 
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces

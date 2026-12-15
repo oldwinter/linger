@@ -40,6 +40,7 @@ import {
   openAPIContract,
 } from "./test-support/openapi-requests.js";
 import { mockWikiAgentEndpoint } from "./test-support/wiki-openapi-mocks.js";
+import { briefingWavFixtureBytes } from "./test-support/command-examples-briefing.js";
 import { displayText } from "./display-text.js";
 
 const roots: string[] = [];
@@ -1615,6 +1616,10 @@ async function fixture(
     path.join(cwd, "playground/magi-verdict.json"),
     JSON.stringify(magiVerdictFixture),
     "utf8",
+  );
+  await writeFile(
+    path.join(cwd, "playground/clip.wav"),
+    briefingWavFixtureBytes,
   );
   const operations: string[] = [];
   const requests: Request[] = [];

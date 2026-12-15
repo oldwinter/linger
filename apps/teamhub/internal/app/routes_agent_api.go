@@ -207,6 +207,20 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/widgets", nil, a.createAgentPinnedWidget),
 		route(http.MethodPost, "/api/agent/v1/widgets/update", nil, a.updateAgentPinnedWidget),
 		route(http.MethodPost, "/api/agent/v1/widgets/delete", nil, a.deleteAgentPinnedWidget),
+		route(http.MethodGet, "/api/agent/v1/briefing/asr/status", nil, a.getAgentBriefingAsrStatus),
+		route(http.MethodPost, "/api/agent/v1/briefing/asr/refresh", nil, a.refreshAgentBriefingAsr),
+		route(http.MethodPost, "/api/agent/v1/briefing/asr/action", nil, a.actAgentBriefingAsr),
+		route(http.MethodGet, "/api/agent/v1/briefing/tts/status", nil, a.getAgentBriefingTtsStatus),
+		route(http.MethodPost, "/api/agent/v1/briefing/tts/refresh", nil, a.refreshAgentBriefingTts),
+		route(http.MethodPost, "/api/agent/v1/briefing/tts/action", nil, a.actAgentBriefingTts),
+		route(http.MethodPost, "/api/agent/v1/briefing/tts/speak", teamhubagentapi.SynthesizeAgentBriefingTtsParams{}, a.synthesizeAgentBriefingTts),
+		route(http.MethodGet, "/api/agent/v1/briefing/context", nil, a.getAgentBriefingContext),
+		route(http.MethodPost, "/api/agent/v1/briefing/barge-in", nil, a.submitAgentBriefingBargeIn),
+		route(http.MethodGet, "/api/agent/v1/briefing/latest", nil, a.getAgentBriefingLatest),
+		route(http.MethodPost, "/api/agent/v1/briefing/generate", nil, a.generateAgentBriefing),
+		route(http.MethodGet, "/api/agent/v1/briefing/audio", teamhubagentapi.GetAgentBriefingChapterAudioParams{}, a.getAgentBriefingChapterAudio),
+		route(http.MethodPost, "/api/agent/v1/briefing/transcribe", nil, a.transcribeAgentBriefingAudio),
+		route(http.MethodPost, "/api/agent/v1/briefing/dj/speak", teamhubagentapi.SpeakAgentBriefingDjDropParams{}, a.speakAgentBriefingDjDrop),
 	}
 }
 

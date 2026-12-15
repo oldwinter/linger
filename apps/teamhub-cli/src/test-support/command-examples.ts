@@ -1,4 +1,8 @@
 import { studioAlchemyWidgetsMockResponse } from "./command-examples-studio-alchemy-widgets.js";
+import {
+  briefingCommandExamples,
+  briefingMockResponse,
+} from "./command-examples-briefing.js";
 
 /**
  * Executable examples, deliberately independent of the server request schemas.
@@ -705,6 +709,7 @@ export const commandExamples: Record<string, string[]> = {
     "Pin release metrics",
   ],
   widgets_delete: ["pwid_example_1", "--rationale", "Sprint finished"],
+  ...briefingCommandExamples,
 };
 
 export const fileExamples = [
@@ -1422,5 +1427,7 @@ export async function optionalAgentDomainMockResponse(
       content: "# CLI Parity Sync\nShipped Personal Wiki CLI parity.",
     });
   }
-  return await studioAlchemyWidgetsMockResponse(endpoint, request);
+  const sawMock = await studioAlchemyWidgetsMockResponse(endpoint, request);
+  if (sawMock) return sawMock;
+  return await briefingMockResponse(endpoint, request);
 }
