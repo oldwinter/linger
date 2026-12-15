@@ -1118,47 +1118,39 @@ describe("TaskSidebar", () => {
 
     expect(screen.queryByText("No views open")).not.toBeInTheDocument();
     const launcher = screen.getByTestId("panel-launcher");
-    expect(
-      within(launcher)
-        .getAllByRole("button")
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual([
-      "Tasks",
-      "Files",
-      "Automations",
-      "Live Panels",
-      "Collaboration",
-      "Terminals",
-    ]);
-    expect(screen.queryByRole("button", { name: "Thread" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Room info" })).toBeNull();
+    const entries = [
+      ["Tasks", "agentTasks"],
+      ["Files", "file"],
+      ["Automations", "routines"],
+      ["Live Panels", "livePanels"],
+      ["Collaboration", "collaboration"],
+      ["Terminals", "terminals"],
+    ] as const;
+    const launcherLabels = within(launcher)
+      .getAllByRole("button")
+      .map((b) => b.getAttribute("aria-label"));
+    expect(launcherLabels).toEqual(entries.map(([label]) => label));
+    for (const name of ["Thread", "Room info", "Add panel view"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
     expect(screen.queryByText("Suggestion")).toBeNull();
-
-    const surface = screen.getByTestId("panel-content-surface");
-    expect(surface).toHaveClass("rounded-lg", "rounded-br-2xl", "bg-card");
+    expect(screen.getByTestId("panel-content-surface")).toHaveClass(
+      "rounded-lg",
+      "rounded-br-2xl",
+      "bg-card",
+    );
     expect(
       within(launcher).getByRole("heading", { name: "Conversation details" }),
     ).toBeVisible();
-    const documents = screen.getByRole("button", { name: "Files" });
     expect(
-      within(documents).getByText("Browse files shared in this conversation"),
+      within(screen.getByRole("button", { name: "Files" })).getByText(
+        "Browse files shared in this conversation",
+      ),
     ).toBeVisible();
-
-    fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
-    expect(onCreate).toHaveBeenCalledWith("agentTasks");
-    fireEvent.click(documents);
-    expect(onCreate).toHaveBeenCalledWith("file");
-    fireEvent.click(screen.getByRole("button", { name: "Automations" }));
-    expect(onCreate).toHaveBeenCalledWith("routines");
-    fireEvent.click(screen.getByRole("button", { name: "Live Panels" }));
-    expect(onCreate).toHaveBeenCalledWith("livePanels");
-    fireEvent.click(screen.getByRole("button", { name: "Collaboration" }));
-    expect(onCreate).toHaveBeenCalledWith("collaboration");
-    fireEvent.click(screen.getByRole("button", { name: "Terminals" }));
-    expect(onCreate).toHaveBeenCalledWith("terminals");
-    expect(
-      screen.queryByRole("button", { name: "Add panel view" }),
-    ).not.toBeInTheDocument();
+    for (const [label, kind] of entries) {
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      expect(onCreate).toHaveBeenCalledWith(kind);
+    }
   });
 
   it("renders the room Routines tab and opens it from Room settings", async () => {
