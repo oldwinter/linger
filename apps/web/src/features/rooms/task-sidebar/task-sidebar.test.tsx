@@ -1122,7 +1122,14 @@ describe("TaskSidebar", () => {
       within(launcher)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Tasks", "Files", "Automations", "Collaboration", "Terminals"]);
+    ).toEqual([
+      "Tasks",
+      "Files",
+      "Automations",
+      "Live Panels",
+      "Collaboration",
+      "Terminals",
+    ]);
     expect(screen.queryByRole("button", { name: "Thread" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Room info" })).toBeNull();
     expect(screen.queryByText("Suggestion")).toBeNull();
@@ -1143,6 +1150,8 @@ describe("TaskSidebar", () => {
     expect(onCreate).toHaveBeenCalledWith("file");
     fireEvent.click(screen.getByRole("button", { name: "Automations" }));
     expect(onCreate).toHaveBeenCalledWith("routines");
+    fireEvent.click(screen.getByRole("button", { name: "Live Panels" }));
+    expect(onCreate).toHaveBeenCalledWith("livePanels");
     fireEvent.click(screen.getByRole("button", { name: "Collaboration" }));
     expect(onCreate).toHaveBeenCalledWith("collaboration");
     fireEvent.click(screen.getByRole("button", { name: "Terminals" }));

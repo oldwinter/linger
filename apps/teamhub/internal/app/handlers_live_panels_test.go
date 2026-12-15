@@ -254,7 +254,6 @@ func (q *inMemLivePanelQueries) GetActiveLivePanelShareByTokenHash(_ context.Con
 
 func TestLivePanelsHandlersEndToEndLifecycle(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	fq := newInMemLivePanelQueries()
 	svc := pinnedwidget.NewServiceWithRunner(fq, func(_ context.Context, fn func(pinnedwidget.Queries) error) error {
