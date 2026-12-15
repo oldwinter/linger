@@ -118,7 +118,17 @@ export type CardActionOutcome =
   | "next_question"
   | "stale"
   | "invalid"
-  | "error";
+  | "error"
+  | "deferred";
+
+export interface CardCallbackDeferralProbe {
+  readonly tag: string;
+  readonly kind: "approval" | "question";
+  readonly version: number;
+  readonly stepIndex?: number;
+  readonly messageId?: number;
+  readonly decisionId?: string;
+}
 
 export type SendPreflight =
   | { readonly ok: true }
@@ -172,6 +182,12 @@ export interface AdapterRunContext {
   onClaimPairing?(input: PairingClaimInput): Promise<PairingClaimOutcome>;
   /** Handles a structured interactive card action (such as an inline button click) under CAS without falling through to chat. */
   onCardAction?(action: InboundCardAction): Promise<CardActionOutcome>;
+  /**
+   * Reports whether cold-start outbound replay is still hydrating this card
+   * callback so the adapter defers it without marking stale, clearing the
+   * inline keyboard, or advancing its polling offset.
+   */
+  shouldDeferCardCallback?(probe: CardCallbackDeferralProbe): boolean;
   /**
    * Verifies that the binding is still active and authorized before adapter-initiated
    * physical outbound sends (such as the post-pairing welcome greeting).

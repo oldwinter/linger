@@ -5,6 +5,7 @@ import type { JsonLogger } from "@linger/service-kit/node";
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
 import type {
   CardActionOutcome,
+  CardCallbackDeferralProbe,
   ChannelAdapter,
   ChannelProvider,
   InboundCardAction,
@@ -18,7 +19,6 @@ import {
   MAX_INBOUND_INTENTS,
 } from "./inbound-delivery.js";
 import {
-  applyCommittedRoomTransition,
   deliverChannelEvent,
   verifyRunnerAuthorized,
   type OutboundRunnerState,
@@ -38,18 +38,24 @@ import {
 import {
   applyCommittedWatermarkCleanup,
   applyReconciledBindingRoomUpdate,
+  buildAdapterStatusReport,
+  buildExpectedCardTarget,
   buildRoomSwitchStatusReport,
   buildStaleBindingSnapshotLogFields,
   buildWatermarkAdvanceReport,
+  checkCardActionTargetState,
   detectSupersededCardActionBlock,
   hasConfirmedRoomEpoch,
   hydrateInitialRunnerRoomState,
   isPendingCardSuperseded,
   isRunnerOutboundCardSettled,
+  isTipEventCardPersisted,
   normalizeRoomEpoch,
+  recordCommittedRoomSwitchOnRunner,
   recordConfirmedBindingEpochEntry,
   resetRunnerRoomState,
   resolveTrailingWatermarkCleanup,
+  shouldDeferRunnerCardCallback,
   shouldIgnoreBindingSnapshotForConfirmedEpoch,
   shouldIgnoreReconcileBindingSnapshot,
   type ConfirmedBindingEpoch,
@@ -590,7 +596,8 @@ export class ChannelSupervisor {
       // binding.id BEFORE config fingerprint comparison or runner replacement,
       // so a delayed pre-pairing R1 snapshot can never recreate a runner that
       // already confirmed R2 / epoch >= 1.
-      if (shouldIgnoreReconcileBindingSnapshot(runner, next)) {
+      const confirmedEpoch = this.#confirmedBindingEpochs.get(id);
+      if (shouldIgnoreReconcileBindingSnapshot(runner, next, confirmedEpoch)) {
         this.#logger.log(
           "warn",
           "channels.stale_binding_snapshot_ignored",
@@ -611,7 +618,11 @@ export class ChannelSupervisor {
       }
       const boundOwner = resolveBoundOwnerExternalId(next);
       if (boundOwner) runner.ownerExternalId = boundOwner;
-      const roomUpdate = applyReconciledBindingRoomUpdate(runner, next);
+      const roomUpdate = applyReconciledBindingRoomUpdate(
+        runner,
+        next,
+        confirmedEpoch,
+      );
       if (roomUpdate.observedServerEpoch) {
         runner.strictEpochRequired = true;
         this.#syncRunnerConfirmedEpoch(runner);
@@ -715,6 +726,8 @@ export class ChannelSupervisor {
       inboundIntents: initialInboundIntents,
       persistedInboundIntentIds: new Set(initialInboundIntents.keys()),
       pendingQuestionDelivery: hydrated.pendingQuestionDelivery,
+      initialActiveCardRef: hydrated.initialActiveCardRef,
+      inFlightRoomSwitchTarget: undefined,
       inboundChain: Promise.resolve(),
       drainPromise: undefined,
       drainQueued: false,
@@ -740,6 +753,8 @@ export class ChannelSupervisor {
         onReaction: (reaction) => this.#enqueueReaction(runner, reaction),
         onClaimPairing: (claim) => this.#enqueueClaimPairing(runner, claim),
         onCardAction: (action) => this.#enqueueCardAction(runner, action),
+        shouldDeferCardCallback: (probe) =>
+          this.#shouldDeferCardCallback(runner, probe),
         verifyBindingActive: (signal) =>
           verifyRunnerAuthorized(
             signal && signal !== runner.signal
@@ -756,22 +771,10 @@ export class ChannelSupervisor {
             },
           ),
         onStatus: (update) =>
-          this.#teamHub.reportStatus(runner.bindingId, {
-            runtime_status: update.runtimeStatus,
-            ...(update.errorCode === null
-              ? { clear_error_code: true }
-              : update.errorCode !== undefined
-                ? { runtime_error_code: update.errorCode }
-                : {}),
-            ...(update.cooldownUntil === null
-              ? { clear_cooldown: true }
-              : update.cooldownUntil !== undefined
-                ? { cooldown_until: update.cooldownUntil }
-                : {}),
-            ...(update.adapterStatePatch
-              ? { adapter_state_patch: update.adapterStatePatch }
-              : {}),
-          }),
+          this.#teamHub.reportStatus(
+            runner.bindingId,
+            buildAdapterStatusReport(update),
+          ),
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -860,6 +863,17 @@ export class ChannelSupervisor {
     return run;
   }
 
+  #shouldDeferCardCallback(
+    runner: ActiveRunner,
+    probe: CardCallbackDeferralProbe,
+  ): boolean {
+    if (!shouldDeferRunnerCardCallback(runner, probe)) return false;
+    if (!runner.drainPromise) {
+      void this.#drainOutbound(runner);
+    }
+    return true;
+  }
+
   #enqueueCardAction(
     runner: ActiveRunner,
     action: InboundCardAction,
@@ -936,32 +950,14 @@ export class ChannelSupervisor {
       );
       return "stale";
     }
-    const card = runner.pendingCard;
-    if (!card || card.decisionId !== action.decisionId) {
-      return "stale";
-    }
-    if (
-      action.expectedVersion !== undefined &&
-      card.version !== action.expectedVersion
-    ) {
-      return "stale";
-    }
-    if (
-      action.stepIndex !== undefined &&
-      (card.kind !== "question" || card.currentIndex !== action.stepIndex)
-    ) {
-      return "stale";
+    const mismatchOutcome = checkCardActionTargetState(runner, action);
+    if (mismatchOutcome) {
+      if (mismatchOutcome === "deferred" && !runner.drainPromise) {
+        void this.#drainOutbound(runner);
+      }
+      return mismatchOutcome;
     }
     try {
-      const expectedTarget: ExpectedPendingCardTarget = {
-        decisionId: action.decisionId,
-        ...(action.expectedVersion !== undefined
-          ? { version: action.expectedVersion }
-          : {}),
-        ...(action.stepIndex !== undefined
-          ? { cardKind: "question" as const, stepIndex: action.stepIndex }
-          : {}),
-      };
       const result = await this.#tryHandlePendingCardReply(
         runner,
         action.externalId,
@@ -969,7 +965,7 @@ export class ChannelSupervisor {
         action.answerText,
         action.adapterStatePatch,
         true,
-        expectedTarget,
+        buildExpectedCardTarget(action),
       );
       if (!result.handled) {
         return "stale";
@@ -1206,23 +1202,34 @@ export class ChannelSupervisor {
       nextSeq,
       clearStaleTransition,
     );
-    const ok = await this.#teamHub.reportStatus(runner.bindingId, report);
-    if (!ok || runner.roomId !== targetRoomId) {
-      if (!ok) {
-        this.#reconcileBestEffort();
+    runner.inFlightRoomSwitchTarget = targetRoomId;
+    let ok: boolean;
+    try {
+      ok = await this.#teamHub.reportStatus(runner.bindingId, report);
+    } finally {
+      if (runner.inFlightRoomSwitchTarget === targetRoomId) {
+        runner.inFlightRoomSwitchTarget = undefined;
       }
+    }
+    if (!ok) {
+      this.#reconcileBestEffort();
       return false;
     }
-    if (!applyCommittedRoomTransition(runner, targetRoomId, committedEpoch)) {
-      return false;
-    }
-    if (
-      previousPersistedRoom !== "" &&
-      previousPersistedRoom !== targetRoomId
-    ) {
-      runner.strictEpochRequired = true;
-    }
+    const transitioned = recordCommittedRoomSwitchOnRunner(
+      runner,
+      this.#confirmedBindingEpochs,
+      {
+        targetRoomId,
+        previousPersistedRoom,
+        committedEpoch,
+        isRevoked: this.#revokedBindings.has(runner.bindingId),
+        maxEntries: MAX_REVOKED_BINDINGS,
+      },
+    );
     this.#syncRunnerConfirmedEpoch(runner);
+    if (!transitioned || runner.roomId !== targetRoomId) {
+      return false;
+    }
     runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
     applyCommittedWatermarkCleanup(runner, {
       clearTransition: clearStaleTransition,
@@ -1413,13 +1420,8 @@ export class ChannelSupervisor {
             // durably persisted (only trailing media paused, e.g. 429), the
             // active card state is already caught up with TeamHub.
             if (
-              runner.roomId === eventRoomId &&
               isTipEvent &&
-              !runner.pendingCardTransition &&
-              runner.outboundProgress?.roomId === eventRoomId &&
-              runner.outboundProgress.roomSeq === event.room_seq &&
-              runner.outboundProgress.cardSent &&
-              runner.outboundProgress.cardPersisted
+              isTipEventCardPersisted(runner, eventRoomId, event.room_seq)
             ) {
               blockedAfterTipCardPersisted = true;
             }

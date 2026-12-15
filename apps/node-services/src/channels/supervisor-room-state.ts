@@ -1,6 +1,12 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
+import type {
+  AdapterStatusUpdate,
+  CardCallbackDeferralProbe,
+  InboundCardAction,
+} from "./adapter.js";
 import {
+  applyCommittedRoomTransition,
   extractActiveCardRef,
   parseOutboundEventProgress,
   sameRoomCasFields,
@@ -16,10 +22,16 @@ import {
   readPendingCardOriginMeta,
   resolveInitialBindingRoomState,
   serializePendingQuestionDeliveryProgress,
+  type ExpectedPendingCardTarget,
   type PendingCardTransition,
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
+import {
+  matchesPersistedCardRefProbe,
+  parsePersistedCardRef,
+} from "./providers/telegram/card-state.js";
+import { telegramCardDecisionTag } from "./providers/telegram/formatting.js";
 import type {
   InternalIMChannelBinding,
   InternalIMChannelStatusReport,
@@ -32,6 +44,7 @@ export interface HydratedRunnerRoomState {
   readonly outboundProgress: OutboundEventProgress | undefined;
   readonly pendingCardTransition: PendingCardTransition | undefined;
   readonly pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
+  readonly initialActiveCardRef: Record<string, unknown> | undefined;
 }
 
 /**
@@ -150,6 +163,12 @@ export function hydrateInitialRunnerRoomState(
         : rawQuestionDelivery
       : undefined;
 
+  const hydratedInitialActiveCardRef =
+    !switchedFromPersistedOutbound &&
+    parsePersistedCardRef(binding.adapter_state?.active_card_ref) !== undefined
+      ? (binding.adapter_state?.active_card_ref as Record<string, unknown>)
+      : undefined;
+
   return {
     roomId: initialRoomState.roomId,
     outboundSeq: initialRoomState.outboundSeq,
@@ -160,6 +179,7 @@ export function hydrateInitialRunnerRoomState(
         : undefined,
     pendingCardTransition: hydratedCardTransition,
     pendingQuestionDelivery: hydratedQuestionDelivery,
+    initialActiveCardRef: hydratedInitialActiveCardRef,
   };
 }
 
@@ -496,9 +516,19 @@ export function recordConfirmedBindingEpochEntry(
   if (prev && normalizedEpoch < prev.epoch) {
     return;
   }
-  const nextPersistedRoom =
-    persistedRoomId?.trim() ||
-    (prev && normalizedEpoch === prev.epoch ? prev.persistedRoomId : undefined);
+  const incomingPersistedRoom = persistedRoomId?.trim() || undefined;
+  const sameEpochAlreadyRecorded = Boolean(
+    prev && normalizedEpoch === prev.epoch && prev.persistedRoomId,
+  );
+  if (
+    sameEpochAlreadyRecorded &&
+    (prev!.strictEpochRequired === true || !strictEpochRequired)
+  ) {
+    return;
+  }
+  const nextPersistedRoom = sameEpochAlreadyRecorded
+    ? prev!.persistedRoomId
+    : incomingPersistedRoom;
   const nextStrict = prev?.strictEpochRequired === true || strictEpochRequired;
   store.delete(bindingId);
   store.set(bindingId, {
@@ -622,14 +652,39 @@ export function shouldIgnoreBindingSnapshotForConfirmedEpoch(
 export function shouldIgnoreReconcileBindingSnapshot(
   runner: OutboundRunnerState,
   next: InternalIMChannelBinding,
+  confirmed?: ConfirmedBindingEpoch,
 ): boolean {
+  if (
+    confirmed &&
+    shouldIgnoreBindingSnapshotForConfirmedEpoch(confirmed, next)
+  ) {
+    return true;
+  }
   const incomingEpoch = normalizeRoomEpoch(next.outbound_room_epoch);
   const localEpoch = normalizeRoomEpoch(runner.outboundRoomEpoch);
+  const localPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+  const incomingPersistedRoom = next.outbound_room_id?.trim() ?? "";
+  const nextRoomId = next.another_me_room_id || next.outbound_room_id;
   if (incomingEpoch === undefined) {
     // Once this runner has confirmed an authoritative room epoch (either
-    // observed from TeamHub or committed via a room transition), never allow
-    // an epoch-less legacy/mixed-version snapshot to mutate room/epoch state.
-    return hasConfirmedRoomEpoch(runner);
+    // observed from TeamHub or committed via a room transition), has a
+    // room-switch CAS in flight, or has already moved away from its persisted
+    // room, never allow an epoch-less snapshot to roll back or mutate state.
+    if (hasConfirmedRoomEpoch(runner)) {
+      return true;
+    }
+    if (runner.inFlightRoomSwitchTarget !== undefined) {
+      return true;
+    }
+    if (
+      localPersistedRoom !== "" &&
+      runner.roomId &&
+      runner.roomId !== localPersistedRoom &&
+      nextRoomId === localPersistedRoom
+    ) {
+      return true;
+    }
+    return false;
   }
   if (localEpoch === undefined) {
     return false;
@@ -638,15 +693,12 @@ export function shouldIgnoreReconcileBindingSnapshot(
     return true;
   }
   if (incomingEpoch === localEpoch) {
-    const localPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
-    const incomingPersistedRoom = next.outbound_room_id?.trim() ?? "";
     if (
       localPersistedRoom !== "" &&
       incomingPersistedRoom !== localPersistedRoom
     ) {
       return true;
     }
-    const nextRoomId = next.another_me_room_id || next.outbound_room_id;
     if (
       localPersistedRoom !== "" &&
       runner.roomId &&
@@ -691,6 +743,7 @@ export function resetRunnerRoomState(
   runner.armedCardProgressKey = undefined;
   runner.pendingCardTransition = undefined;
   runner.pendingQuestionDelivery = undefined;
+  runner.initialActiveCardRef = undefined;
   runner.initialOutboundSynced = false;
   runner.pendingCard = undefined;
   runner.adapter.syncPendingCard?.(undefined);
@@ -703,10 +756,14 @@ export function resetRunnerRoomState(
 export function applyReconciledBindingRoomUpdate(
   runner: OutboundRunnerState,
   next: InternalIMChannelBinding,
+  confirmed?: ConfirmedBindingEpoch,
 ): {
   readonly roomSwitched: boolean;
   readonly observedServerEpoch: boolean;
 } {
+  if (shouldIgnoreReconcileBindingSnapshot(runner, next, confirmed)) {
+    return { roomSwitched: false, observedServerEpoch: false };
+  }
   const nextRoomId = next.another_me_room_id || next.outbound_room_id;
   const roomSwitched =
     Boolean(nextRoomId && runner.roomId) && nextRoomId !== runner.roomId;
@@ -755,6 +812,11 @@ export function applyReconciledBindingRoomUpdate(
     runner.pendingQuestionDelivery =
       nextQuestionWal && nextQuestionWal.roomId === nextRoomId
         ? nextQuestionWal
+        : undefined;
+    runner.initialActiveCardRef =
+      hasMatchingPersistedWatermark &&
+      parsePersistedCardRef(next.adapter_state?.active_card_ref) !== undefined
+        ? (next.adapter_state?.active_card_ref as Record<string, unknown>)
         : undefined;
     runner.initialOutboundSynced = false;
     runner.pendingCard = hasMatchingPersistedWatermark
@@ -998,5 +1060,269 @@ export function isRunnerOutboundCardSettled(
       runner.outboundProgress.cardSent &&
       !runner.outboundProgress.cardPersisted
     )
+  );
+}
+
+/**
+ * Reports whether an inbound card callback targeting `probe` MUST be deferred
+ * (never marked stale, never deleting inline buttons, never advancing offset)
+ * because cold-start outbound replay or an unsettled card transition/dispatch
+ * has not finished hydrating yet.
+ */
+export function shouldDeferRunnerCardCallback(
+  runner: OutboundRunnerState,
+  probe: CardCallbackDeferralProbe,
+): boolean {
+  const coldStartPending = runner.initialOutboundSynced !== true;
+  const cardUnsettled = !isRunnerOutboundCardSettled(runner);
+  if (!coldStartPending && !cardUnsettled) {
+    return false;
+  }
+
+  // Never defer a callback targeting a card that is already provably
+  // superseded (e.g. old Card A / C1 superseded by a newer transition, WAL,
+  // or outbound card dispatch) or an older step/version of the active card.
+  const currentCard = runner.pendingCard;
+  let currentCardMatchesProbe = false;
+  if (
+    currentCard &&
+    telegramCardDecisionTag(currentCard.decisionId) === probe.tag
+  ) {
+    if (isPendingCardSuperseded(runner, currentCard)) {
+      return false;
+    }
+    if (
+      probe.version < currentCard.version ||
+      (currentCard.kind === "question" &&
+        probe.kind === "question" &&
+        probe.version === currentCard.version &&
+        probe.stepIndex !== undefined &&
+        probe.stepIndex < currentCard.currentIndex)
+    ) {
+      return false;
+    }
+    currentCardMatchesProbe =
+      currentCard.kind === probe.kind &&
+      currentCard.version === probe.version &&
+      (currentCard.kind !== "question" ||
+        probe.stepIndex === undefined ||
+        currentCard.currentIndex === probe.stepIndex);
+  }
+
+  const progress = runner.outboundProgress;
+  if (progress && progress.cardSent && !progress.cardPersisted) {
+    const progressRef = parsePersistedCardRef(
+      extractActiveCardRef(progress.cardStatePatch),
+    );
+    if (!progressRef || matchesPersistedCardRefProbe(progressRef, probe)) {
+      return true;
+    }
+  }
+
+  const wal = runner.pendingQuestionDelivery;
+  if (
+    wal &&
+    probe.kind === "question" &&
+    telegramCardDecisionTag(wal.decisionId) === probe.tag &&
+    probe.version === wal.version &&
+    (probe.stepIndex === undefined || probe.stepIndex <= wal.stepIndex)
+  ) {
+    const walReceipt = parsePersistedCardRef(
+      extractActiveCardRef(wal.sendPatch),
+    );
+    const walMessageId =
+      walReceipt?.messageId ??
+      (typeof wal.sentMessageId === "number" ? wal.sentMessageId : undefined);
+    const matchesWalMessage =
+      probe.stepIndex !== undefined && probe.stepIndex < wal.stepIndex
+        ? true
+        : walMessageId === undefined ||
+          probe.messageId === undefined ||
+          walMessageId === probe.messageId;
+    if (matchesWalMessage) {
+      return true;
+    }
+  }
+
+  const transition = runner.pendingCardTransition;
+  if (
+    transition &&
+    telegramCardDecisionTag(transition.decisionId) === probe.tag &&
+    transition.cardKind === probe.kind &&
+    transition.version === probe.version &&
+    (transition.cardKind !== "question" ||
+      transition.stepIndex === undefined ||
+      probe.stepIndex === undefined ||
+      probe.stepIndex >= transition.stepIndex)
+  ) {
+    return true;
+  }
+
+  const initialRef = parsePersistedCardRef(runner.initialActiveCardRef);
+  if (
+    coldStartPending &&
+    !currentCardMatchesProbe &&
+    initialRef &&
+    matchesPersistedCardRefProbe(initialRef, probe)
+  ) {
+    const progressRef =
+      progress && progress.cardSent
+        ? parsePersistedCardRef(extractActiveCardRef(progress.cardStatePatch))
+        : undefined;
+    const superseded = Boolean(
+      (transition && transition.decisionId !== initialRef.decisionId) ||
+      (wal && wal.decisionId !== initialRef.decisionId) ||
+      (progressRef && progressRef.decisionId !== initialRef.decisionId),
+    );
+    if (!superseded) {
+      return true;
+    }
+  }
+
+  if (
+    coldStartPending &&
+    !currentCard &&
+    !transition &&
+    !wal &&
+    Boolean(runner.roomId)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Validates that an inbound card action matches `runner.pendingCard`, returning
+ * `"deferred"` when cold-start outbound replay is still hydrating the target
+ * card, `"stale"` when genuinely mismatched, or `undefined` when ready to run.
+ */
+export function checkCardActionTargetState(
+  runner: OutboundRunnerState,
+  action: Pick<
+    InboundCardAction,
+    "decisionId" | "expectedVersion" | "stepIndex"
+  >,
+): "stale" | "deferred" | undefined {
+  const card = runner.pendingCard;
+  const matched =
+    card !== undefined &&
+    card.decisionId === action.decisionId &&
+    (action.expectedVersion === undefined ||
+      card.version === action.expectedVersion) &&
+    (action.stepIndex === undefined ||
+      (card.kind === "question" && card.currentIndex === action.stepIndex));
+  if (matched) {
+    return undefined;
+  }
+  const inferredKind: "approval" | "question" =
+    action.stepIndex !== undefined
+      ? "question"
+      : runner.pendingCardTransition?.decisionId === action.decisionId
+        ? runner.pendingCardTransition.cardKind
+        : runner.pendingQuestionDelivery?.decisionId === action.decisionId
+          ? "question"
+          : "approval";
+  const probe: CardCallbackDeferralProbe = {
+    tag: telegramCardDecisionTag(action.decisionId),
+    decisionId: action.decisionId,
+    kind: inferredKind,
+    version: action.expectedVersion ?? 1,
+    ...(action.stepIndex !== undefined ? { stepIndex: action.stepIndex } : {}),
+  };
+  return shouldDeferRunnerCardCallback(runner, probe) ? "deferred" : "stale";
+}
+
+/**
+ * Monotonically records a server-committed room switch `(targetRoomId,
+ * committedEpoch)` into both the runner and the global confirmed-epoch cache
+ * BEFORE checking whether `runner.roomId` still matches `targetRoomId`.
+ */
+export function recordCommittedRoomSwitchOnRunner(
+  runner: OutboundRunnerState & { strictEpochRequired: boolean },
+  confirmedStore: Map<string, ConfirmedBindingEpoch>,
+  params: {
+    readonly targetRoomId: string;
+    readonly previousPersistedRoom: string;
+    readonly committedEpoch: number;
+    readonly isRevoked: boolean;
+    readonly maxEntries: number;
+  },
+): boolean {
+  const transitioned = applyCommittedRoomTransition(
+    runner,
+    params.targetRoomId,
+    params.committedEpoch,
+  );
+  const strictRequired =
+    runner.strictEpochRequired ||
+    (params.previousPersistedRoom !== "" &&
+      params.previousPersistedRoom !== params.targetRoomId);
+  if (transitioned && strictRequired) {
+    runner.strictEpochRequired = true;
+  }
+  if (!params.isRevoked) {
+    recordConfirmedBindingEpochEntry(
+      confirmedStore,
+      runner.bindingId,
+      params.committedEpoch,
+      params.targetRoomId,
+      params.maxEntries,
+      strictRequired,
+    );
+  }
+  return transitioned;
+}
+
+export function buildAdapterStatusReport(
+  update: AdapterStatusUpdate,
+): InternalIMChannelStatusReport {
+  return {
+    runtime_status: update.runtimeStatus,
+    ...(update.errorCode === null
+      ? { clear_error_code: true }
+      : update.errorCode !== undefined
+        ? { runtime_error_code: update.errorCode }
+        : {}),
+    ...(update.cooldownUntil === null
+      ? { clear_cooldown: true }
+      : update.cooldownUntil !== undefined
+        ? { cooldown_until: update.cooldownUntil }
+        : {}),
+    ...(update.adapterStatePatch
+      ? { adapter_state_patch: update.adapterStatePatch }
+      : {}),
+  };
+}
+
+export function buildExpectedCardTarget(
+  action: Pick<
+    InboundCardAction,
+    "decisionId" | "expectedVersion" | "stepIndex"
+  >,
+): ExpectedPendingCardTarget {
+  return {
+    decisionId: action.decisionId,
+    ...(action.expectedVersion !== undefined
+      ? { version: action.expectedVersion }
+      : {}),
+    ...(action.stepIndex !== undefined
+      ? { cardKind: "question" as const, stepIndex: action.stepIndex }
+      : {}),
+  };
+}
+
+export function isTipEventCardPersisted(
+  runner: OutboundRunnerState,
+  eventRoomId: string,
+  eventRoomSeq: number,
+): boolean {
+  return Boolean(
+    runner.roomId === eventRoomId &&
+    !runner.pendingCardTransition &&
+    runner.outboundProgress?.roomId === eventRoomId &&
+    runner.outboundProgress.roomSeq === eventRoomSeq &&
+    runner.outboundProgress.cardSent &&
+    runner.outboundProgress.cardPersisted,
   );
 }

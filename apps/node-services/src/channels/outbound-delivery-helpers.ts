@@ -102,6 +102,8 @@ export interface OutboundRunnerState {
   armedCardProgressKey?: string | undefined;
   pendingCardTransition?: PendingCardTransition | undefined;
   pendingQuestionDelivery?: PendingQuestionDeliveryProgress | undefined;
+  initialActiveCardRef?: Record<string, unknown> | undefined;
+  inFlightRoomSwitchTarget?: string | undefined;
   initialOutboundSynced?: boolean | undefined;
 }
 
@@ -141,6 +143,16 @@ export function applyCommittedRoomTransition(
     committedEpoch !== undefined &&
     runner.outboundRoomEpoch !== undefined &&
     committedEpoch < runner.outboundRoomEpoch
+  ) {
+    return false;
+  }
+  if (
+    committedEpoch !== undefined &&
+    runner.outboundRoomEpoch !== undefined &&
+    committedEpoch === runner.outboundRoomEpoch &&
+    runner.outboundRoomEpochConfirmed === true &&
+    runner.persistedOutboundRoomId &&
+    runner.persistedOutboundRoomId !== targetRoomId
   ) {
     return false;
   }

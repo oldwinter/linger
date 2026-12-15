@@ -17,9 +17,20 @@ import type {
   SendPreflight,
 } from "../../adapter.js";
 import {
+  buildCallbackDeferralProbe,
+  isSamePendingCardTarget,
+  matchesHandledCardRef,
+  matchesHandledTrackedCard,
+  matchesPendingReplayCardHint,
+  matchesPersistedCardState,
+  parseColdStartReplayCardHints,
   parseOutboundProgressCardRef,
   parsePersistedCardRef,
   parseQuestionDeliveryReceiptRef,
+  persistedCardRefStepKey,
+  resolveActiveCallbackCardMatch,
+  resolveCallbackSubmissionPayload,
+  type PendingReplayCardHint,
   type PersistedCardRef,
 } from "./card-state.js";
 import {
@@ -34,6 +45,7 @@ import {
   splitTelegramPlainText,
   splitTelegramText,
   telegramCardDecisionTag,
+  type ParsedTelegramCallback,
 } from "./formatting.js";
 import {
   downloadTelegramInboundAttachments,
@@ -131,6 +143,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
   readonly #sentCardRefsByKey = new Map<string, PersistedCardRef>();
   readonly #sentCardChunkProgress = new Map<string, number>();
   readonly #handledCardSteps = new Set<string>();
+  readonly #initialReplayHints: readonly PendingReplayCardHint[];
   #persistedCardRef: PersistedCardRef | undefined;
 
   constructor(options: TelegramAdapterOptions) {
@@ -193,6 +206,13 @@ export class TelegramBotAdapter implements ChannelAdapter {
     this.#persistedCardRef = parsePersistedCardRef(
       options.initialState?.active_card_ref,
     );
+    const persistedStepKey = persistedCardRefStepKey(this.#persistedCardRef);
+    if (persistedStepKey && this.#persistedCardRef?.messageId !== undefined) {
+      this.#rememberSentCardRef(persistedStepKey, this.#persistedCardRef);
+    }
+    this.#initialReplayHints = parseColdStartReplayCardHints(
+      options.initialState,
+    );
 
     const hydratedProgressCard = parseOutboundProgressCardRef(
       options.initialState?.outbound_progress,
@@ -225,15 +245,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
     const tag = telegramCardDecisionTag(card.decisionId);
     const existing = this.#activeCards.get(tag);
     const stepIndex = card.kind === "question" ? card.currentIndex : undefined;
-    if (
-      existing &&
-      existing.state.decisionId === card.decisionId &&
-      existing.state.kind === card.kind &&
-      existing.state.version === card.version &&
-      (card.kind !== "question" ||
-        (existing.state.kind === "question" &&
-          existing.state.currentIndex === card.currentIndex))
-    ) {
+    if (existing && isSamePendingCardTarget(existing.state, card)) {
       this.#activeCards.set(tag, {
         state: card,
         messageId: existing.messageId,
@@ -244,16 +256,11 @@ export class TelegramBotAdapter implements ChannelAdapter {
 
     const stepKey = this.#cardStepKey(card);
     const cachedSentRef = this.#sentCardRefsByKey.get(stepKey);
-    const refMatches =
-      this.#persistedCardRef &&
-      this.#persistedCardRef.decisionId === card.decisionId &&
-      (this.#persistedCardRef.kind === undefined ||
-        this.#persistedCardRef.kind === card.kind) &&
-      (this.#persistedCardRef.version === undefined ||
-        this.#persistedCardRef.version === card.version) &&
-      (card.kind !== "question" ||
-        this.#persistedCardRef.stepIndex === undefined ||
-        this.#persistedCardRef.stepIndex === card.currentIndex);
+    const refMatches = matchesPersistedCardState(
+      this.#persistedCardRef,
+      card,
+      false,
+    );
 
     const maxOptions =
       card.kind === "question"
@@ -298,15 +305,11 @@ export class TelegramBotAdapter implements ChannelAdapter {
     const stepIndex = card.kind === "question" ? card.currentIndex : undefined;
     const stepKey = this.#cardStepKey(card);
     const cachedSentRef = this.#sentCardRefsByKey.get(stepKey);
-    const refMatches =
-      this.#persistedCardRef &&
-      this.#persistedCardRef.decisionId === card.decisionId &&
-      (this.#persistedCardRef.kind === undefined ||
-        this.#persistedCardRef.kind === card.kind) &&
-      (this.#persistedCardRef.version === undefined ||
-        this.#persistedCardRef.version === card.version) &&
-      (card.kind !== "question" ||
-        this.#persistedCardRef.stepIndex === stepIndex);
+    const refMatches = matchesPersistedCardState(
+      this.#persistedCardRef,
+      card,
+      true,
+    );
     const messageId =
       (refMatches ? this.#persistedCardRef?.messageId : undefined) ??
       cachedSentRef?.messageId;
@@ -385,6 +388,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
 
   async start(ctx: AdapterRunContext): Promise<void> {
     let consecutiveFailures = 0;
+    let deferredAttempts = 0;
     let markedConnected = false;
     let lastReportedErrorCode: string | undefined;
     this.#runSignal = ctx.signal;
@@ -455,6 +459,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
           }
 
           const list = Array.isArray(updates) ? updates : [];
+          let deferredUpdate = false;
           for (const update of list) {
             if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
             const nextOffset =
@@ -462,8 +467,9 @@ export class TelegramBotAdapter implements ChannelAdapter {
               Number.isSafeInteger(update.update_id)
                 ? update.update_id + 1
                 : this.#updateOffset;
+            let processed = true;
             try {
-              await this.#handleUpdate(update, nextOffset, ctx);
+              processed = await this.#handleUpdate(update, nextOffset, ctx);
             } catch (updateErr) {
               // Persist any earlier updates from this batch that already
               // succeeded while leaving the failing update unacknowledged.
@@ -479,6 +485,10 @@ export class TelegramBotAdapter implements ChannelAdapter {
                 }
               }
               throw updateErr;
+            }
+            if (!processed) {
+              deferredUpdate = true;
+              break;
             }
             if (nextOffset > this.#updateOffset) {
               this.#updateOffset = nextOffset;
@@ -497,6 +507,16 @@ export class TelegramBotAdapter implements ChannelAdapter {
               markedConnected = true;
               lastReportedErrorCode = undefined;
             }
+          }
+          if (deferredUpdate) {
+            deferredAttempts += 1;
+            const delayMs = Math.min(
+              50 * 2 ** Math.min(deferredAttempts - 1, 4),
+              500,
+            );
+            await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
+          } else {
+            deferredAttempts = 0;
           }
         } catch (err) {
           if (ctx.signal.aborted || err instanceof AirgapBlockedError) return;
@@ -963,14 +983,14 @@ export class TelegramBotAdapter implements ChannelAdapter {
     update: TelegramUpdate,
     nextOffset: number,
     ctx: AdapterRunContext,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (update.callback_query) {
-      await this.#handleCallbackQuery(update.callback_query, nextOffset, ctx);
-      return;
+      return this.#handleCallbackQuery(update.callback_query, nextOffset, ctx);
     }
     if (update.message) {
       await this.#handleMessage(update.message, nextOffset, ctx);
     }
+    return true;
   }
 
   async #handleMessage(
@@ -1095,11 +1115,26 @@ export class TelegramBotAdapter implements ChannelAdapter {
     }
   }
 
+  #shouldDeferCallback(
+    parsed: ParsedTelegramCallback,
+    cbqMessageId: number | undefined,
+    ctx: AdapterRunContext,
+  ): boolean {
+    if (cbqMessageId === undefined) return false;
+    const probe = buildCallbackDeferralProbe(parsed, cbqMessageId);
+    if (ctx.shouldDeferCardCallback) {
+      return ctx.shouldDeferCardCallback(probe);
+    }
+    return this.#initialReplayHints.some((hint) =>
+      matchesPendingReplayCardHint(hint, probe),
+    );
+  }
+
   async #handleCallbackQuery(
     cbq: TelegramCallbackQuery,
     nextOffset: number,
     ctx: AdapterRunContext,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const senderId = String(cbq.from?.id ?? "");
     const chat = cbq.message?.chat;
     // Reject unauthorized or non-private callback queries silently (answer with empty payload to avoid spinner).
@@ -1109,7 +1144,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
       chat?.type !== "private"
     ) {
       await this.#answerCallbackQueryBestEffort(cbq.id, undefined, ctx.signal);
-      return;
+      return true;
     }
     const chatId = String(chat.id);
     this.#chatId = chatId;
@@ -1118,7 +1153,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
     const parsed = parseTelegramCallbackData(cbq.data);
     if (!parsed) {
       await this.#answerCallbackQueryBestEffort(cbq.id, undefined, ctx.signal);
-      return;
+      return true;
     }
 
     const tracked = this.#activeCards.get(parsed.tag);
@@ -1126,35 +1161,19 @@ export class TelegramBotAdapter implements ChannelAdapter {
       this.#persistedCardRef?.tag === parsed.tag
         ? this.#persistedCardRef
         : undefined;
-    const decisionId = tracked?.state.decisionId ?? ref?.decisionId;
-
     // Verify the callback belongs to the exact currently active Telegram card
     // message, card kind, version, and question step so an older button sharing
     // the same decisionId tag never mutates or deletes a newer question step.
-    const expectedMessageId = tracked?.messageId ?? ref?.messageId;
-    const activeKind = tracked?.state.kind ?? ref?.kind;
-    const activeVersion = tracked?.state.version ?? ref?.version;
-    const activeStepIndex =
-      tracked?.state.kind === "question"
-        ? tracked.state.currentIndex
-        : ref?.stepIndex;
-
-    const messageMatches =
-      expectedMessageId !== undefined &&
-      cbqMessageId !== undefined &&
-      cbqMessageId === expectedMessageId;
-    const targetMatches =
-      parsed.kind === "approval"
-        ? activeKind === "approval" &&
-          activeVersion !== undefined &&
-          activeVersion === parsed.version
-        : activeKind === "question" &&
-          activeVersion !== undefined &&
-          activeVersion === parsed.version &&
-          activeStepIndex !== undefined &&
-          activeStepIndex === parsed.stepIndex;
-
-    if (!decisionId || !messageMatches || !targetMatches) {
+    const match = resolveActiveCallbackCardMatch(
+      tracked,
+      ref,
+      parsed,
+      cbqMessageId,
+    );
+    if (!match.matched) {
+      if (this.#shouldDeferCallback(parsed, cbqMessageId, ctx)) {
+        return false;
+      }
       await this.#answerCallbackQueryBestEffort(
         cbq.id,
         "This prompt is no longer active.",
@@ -1168,8 +1187,9 @@ export class TelegramBotAdapter implements ChannelAdapter {
           ctx.signal,
         );
       }
-      return;
+      return true;
     }
+    const { decisionId, messageId: matchedMessageId } = match;
 
     if (parsed.kind === "checkbox_toggle") {
       if (
@@ -1178,12 +1198,15 @@ export class TelegramBotAdapter implements ChannelAdapter {
         tracked.state.version !== parsed.version ||
         tracked.state.currentIndex !== parsed.stepIndex
       ) {
+        if (this.#shouldDeferCallback(parsed, cbqMessageId, ctx)) {
+          return false;
+        }
         await this.#answerCallbackQueryBestEffort(
           cbq.id,
           "This prompt is no longer active.",
           ctx.signal,
         );
-        return;
+        return true;
       }
       const currentQuestion = tracked.state.questions[parsed.stepIndex];
       if (
@@ -1195,7 +1218,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
           undefined,
           ctx.signal,
         );
-        return;
+        return true;
       }
       const nextSelections = new Set(tracked.selectedCheckboxes);
       if (nextSelections.has(parsed.optionIndex)) {
@@ -1210,7 +1233,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
         kind: "question",
         version: tracked.state.version,
         stepIndex: parsed.stepIndex,
-        messageId: cbqMessageId,
+        messageId: matchedMessageId,
         selectedCheckboxes: sortedSelections,
       };
       // Persist checkbox selection and offset BEFORE mutating local state or
@@ -1244,44 +1267,37 @@ export class TelegramBotAdapter implements ChannelAdapter {
       if (updatedMarkup) {
         await this.#editReplyMarkupBestEffort(
           chatId,
-          cbqMessageId,
+          matchedMessageId,
           updatedMarkup,
           ctx.signal,
         );
       }
-      return;
+      return true;
     }
 
     if (!ctx.onCardAction) {
       await this.#answerCallbackQueryBestEffort(cbq.id, undefined, ctx.signal);
-      return;
+      return true;
+    }
+    if (!tracked && this.#shouldDeferCallback(parsed, cbqMessageId, ctx)) {
+      return false;
     }
 
-    let answerText: string;
-    let casKey: string;
-    if (parsed.kind === "approval") {
-      answerText = parsed.approve ? "1" : "2";
-      casKey = `ap:${decisionId}:${String(parsed.version)}`;
-    } else if (parsed.kind === "radio") {
-      answerText = String(parsed.optionIndex + 1);
-      casKey = `q:${decisionId}:${String(parsed.version)}:${String(parsed.stepIndex)}`;
-    } else {
-      const selected = tracked
-        ? [...tracked.selectedCheckboxes].sort((a, b) => a - b)
-        : ref?.selectedCheckboxes
-          ? [...ref.selectedCheckboxes].sort((a, b) => a - b)
-          : [];
-      if (selected.length === 0) {
-        await this.#answerCallbackQueryBestEffort(
-          cbq.id,
-          "Select at least one option first.",
-          ctx.signal,
-        );
-        return;
-      }
-      answerText = selected.map((idx) => String(idx + 1)).join(",");
-      casKey = `q:${decisionId}:${String(parsed.version)}:${String(parsed.stepIndex)}`;
+    const submission = resolveCallbackSubmissionPayload(
+      parsed,
+      decisionId,
+      tracked?.selectedCheckboxes,
+      ref?.selectedCheckboxes,
+    );
+    if (!submission.ok) {
+      await this.#answerCallbackQueryBestEffort(
+        cbq.id,
+        submission.emptySelectionNotice,
+        ctx.signal,
+      );
+      return true;
     }
+    const { answerText, casKey } = submission;
 
     // Local CAS prevents double-tap race before TeamHub responds.
     if (this.#handledCardSteps.has(casKey)) {
@@ -1290,7 +1306,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
         "Already submitted.",
         ctx.signal,
       );
-      return;
+      return true;
     }
     this.#rememberHandledCardStep(casKey);
 
@@ -1310,6 +1326,10 @@ export class TelegramBotAdapter implements ChannelAdapter {
       },
     });
 
+    if (outcome === "deferred") {
+      this.#handledCardSteps.delete(casKey);
+      return false;
+    }
     if (outcome === "error") {
       this.#handledCardSteps.delete(casKey);
       throw new TelegramTransientError(
@@ -1328,7 +1348,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
     ) {
       await this.#editReplyMarkupBestEffort(
         chatId,
-        cbqMessageId,
+        matchedMessageId,
         { inline_keyboard: [] },
         ctx.signal,
       );
@@ -1338,37 +1358,28 @@ export class TelegramBotAdapter implements ChannelAdapter {
       outcome === "stale" ||
       outcome === "invalid"
     ) {
-      // Only clear local card tracking if the current active card still matches
-      // the exact decision, step/version, and messageId that just completed.
-      const currentTracked = this.#activeCards.get(parsed.tag);
-      const trackedMatchesHandled =
-        currentTracked &&
-        currentTracked.state.decisionId === decisionId &&
-        currentTracked.messageId === cbqMessageId &&
-        currentTracked.state.version === parsed.version &&
-        (parsed.kind === "approval"
-          ? currentTracked.state.kind === "approval"
-          : currentTracked.state.kind === "question" &&
-            currentTracked.state.currentIndex === parsed.stepIndex);
-      if (trackedMatchesHandled) {
+      if (
+        matchesHandledTrackedCard(
+          this.#activeCards.get(parsed.tag),
+          decisionId,
+          parsed,
+          cbqMessageId,
+        )
+      ) {
         this.#activeCards.delete(parsed.tag);
       }
-
-      const currentRef = this.#persistedCardRef;
-      const refMatchesHandled =
-        currentRef &&
-        currentRef.tag === parsed.tag &&
-        currentRef.decisionId === decisionId &&
-        currentRef.messageId === cbqMessageId &&
-        currentRef.version === parsed.version &&
-        (parsed.kind === "approval"
-          ? currentRef.kind === "approval"
-          : currentRef.kind === "question" &&
-            currentRef.stepIndex === parsed.stepIndex);
-      if (refMatchesHandled) {
+      if (
+        matchesHandledCardRef(
+          this.#persistedCardRef,
+          decisionId,
+          parsed,
+          cbqMessageId,
+        )
+      ) {
         this.#persistedCardRef = undefined;
       }
     }
+    return true;
   }
 
   async #answerCallbackQueryBestEffort(
