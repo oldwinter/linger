@@ -220,6 +220,7 @@ func loadOwnerExternalIdentities(
 			PrincipalKey:  row.PrincipalKey,
 			BotID:         row.BotID,
 			BotHandle:     row.BotHandle,
+			AntiSelfOnly:  row.AntiSelfOnly,
 		})
 	}
 	return out, nil
@@ -418,6 +419,7 @@ func (s *Service) fireOrFoldEventListener(
 		Summary:               fireDetail,
 		TriggerPayloadSummary: payloadSummary,
 		FoldKey:               foldKey,
+		WebhookEndpointID:     event.WebhookEndpointID,
 	})
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
@@ -592,11 +594,12 @@ func (s *Service) tryFoldIntoRunningRunTx(
 				}
 				fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 				updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-					Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
-					ID:              lockedRun.ID,
-					RoutineID:       record.ID,
-					TenantID:        record.TenantID,
-					RoutineRevision: record.Revision,
+					Summary:           truncateRunText(fireDetail, maxRunSummaryRunes),
+					WebhookEndpointID: optionalNonEmptyText(event.WebhookEndpointID),
+					ID:                lockedRun.ID,
+					RoutineID:         record.ID,
+					TenantID:          record.TenantID,
+					RoutineRevision:   record.Revision,
 				})
 				if errors.Is(incErr, pgx.ErrNoRows) {
 					reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)
@@ -718,11 +721,12 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		nextCount := int(lockedRun.FoldedEventCount) + 1
 		fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 		updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-			Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
-			ID:              lockedRun.ID,
-			RoutineID:       record.ID,
-			TenantID:        record.TenantID,
-			RoutineRevision: record.Revision,
+			Summary:           truncateRunText(fireDetail, maxRunSummaryRunes),
+			WebhookEndpointID: optionalNonEmptyText(event.WebhookEndpointID),
+			ID:                lockedRun.ID,
+			RoutineID:         record.ID,
+			TenantID:          record.TenantID,
+			RoutineRevision:   record.Revision,
 		})
 		if errors.Is(incErr, pgx.ErrNoRows) {
 			reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)

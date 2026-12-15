@@ -224,13 +224,15 @@ func (c *Client) GetSlackMessageReactions(ctx context.Context, connectedAccountI
 	var wire struct {
 		slackResponse
 		Message struct {
-			Ts        string `json:"ts"`
-			ThreadTs  string `json:"thread_ts"`
-			User      string `json:"user"`
-			BotID     string `json:"bot_id"`
-			Text      string `json:"text"`
-			Subtype   string `json:"subtype"`
-			Reactions []struct {
+			Ts          string `json:"ts"`
+			ThreadTs    string `json:"thread_ts"`
+			ReplyCount  int    `json:"reply_count"`
+			LatestReply string `json:"latest_reply"`
+			User        string `json:"user"`
+			BotID       string `json:"bot_id"`
+			Text        string `json:"text"`
+			Subtype     string `json:"subtype"`
+			Reactions   []struct {
 				Name  string   `json:"name"`
 				Users []string `json:"users"`
 				Count int      `json:"count"`
@@ -260,13 +262,15 @@ func (c *Client) GetSlackMessageReactions(ctx context.Context, connectedAccountI
 		ts = timestamp
 	}
 	return SlackMessage{
-		User:      m.User,
-		BotID:     m.BotID,
-		Subtype:   m.Subtype,
-		Text:      m.Text,
-		Ts:        ts,
-		ThreadTs:  m.ThreadTs,
-		Reactions: reactions,
+		User:        m.User,
+		BotID:       m.BotID,
+		Subtype:     m.Subtype,
+		Text:        m.Text,
+		Ts:          ts,
+		ThreadTs:    m.ThreadTs,
+		ReplyCount:  m.ReplyCount,
+		LatestReply: m.LatestReply,
+		Reactions:   reactions,
 	}, nil
 }
 

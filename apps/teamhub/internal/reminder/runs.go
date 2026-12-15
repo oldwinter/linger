@@ -46,6 +46,7 @@ type routineRunInsert struct {
 	RunSessionID          string
 	MessageID             string
 	FoldKey               string
+	WebhookEndpointID     string
 }
 
 func validateWorkItemForAuthorityTx(
@@ -142,6 +143,7 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 		ResultsToTarget:          resultsToTarget,
 		ResultsToOwnerActorID:    resultsToOwner,
 		ResultsToBindingSnapshot: resultsToBindingSnapshot,
+		WebhookEndpointID:        optionalNonEmptyText(in.WebhookEndpointID),
 	})
 }
 

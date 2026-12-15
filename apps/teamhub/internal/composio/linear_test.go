@@ -80,4 +80,108 @@ func TestLinearGraphQLErrorStructuredClassificationAndRedaction(t *testing.T) {
 			t.Fatalf("Linear error leaked raw provider message prose: %q", err.Error())
 		}
 	})
+
+	t.Run("R2-P2-9 unknown Linear extension code downgrades to linear_provider_error without echoing provider text", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 200,
+				"data": map[string]any{
+					"errors": []any{
+						map[string]any{
+							"message": "arbitrary provider prose",
+							"extensions": map[string]any{
+								"code": "CUSTOM_SECRET_TENANT_CODE_987654",
+								"type": "CUSTOM_FREE_TEXT_TYPE_ABCDEF",
+							},
+						},
+					},
+				},
+			})
+		}))
+		defer server.Close()
+
+		client, err := New(Config{BaseURL: server.URL, APIKey: "synthetic", EnvironmentKey: "test", HTTPClient: server.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.SetConnectionAuthority(func(context.Context, string) (ConnectionBinding, error) {
+			return ConnectionBinding{UserID: client.UserIDForAccount("acct_1"), ToolkitSlug: "linear", AuthConfigID: "ac_lin"}, nil
+		})
+
+		_, err = client.IdentifyLinear(context.Background(), "ca_lin_1")
+		if err == nil {
+			t.Fatal("expected GraphQL error")
+		}
+		if strings.Contains(err.Error(), "CUSTOM_SECRET_TENANT_CODE") || strings.Contains(err.Error(), "CUSTOM_FREE_TEXT_TYPE") {
+			t.Fatalf("Linear error leaked arbitrary extension code: %q", err.Error())
+		}
+		var gqlErr *LinearGraphQLError
+		if !errors.As(err, &gqlErr) {
+			t.Fatalf("expected LinearGraphQLError, got %T", err)
+		}
+		if got := SafeLinearErrorCode(gqlErr.Code, gqlErr.Type); got != "linear_provider_error" {
+			t.Fatalf("SafeLinearErrorCode = %q, want linear_provider_error", got)
+		}
+		if got := SafeLinearErrorCode("ARBITRARY_SECRET_12345", ""); got != "linear_provider_error" {
+			t.Fatalf("SafeLinearErrorCode(direct unknown) = %q, want linear_provider_error", got)
+		}
+		if got := SafeLinearErrorCode("INVALID_INPUT", ""); got != "linear_invalid_input" {
+			t.Fatalf("SafeLinearErrorCode(INVALID_INPUT) = %q, want linear_invalid_input", got)
+		}
+	})
+
+	t.Run("R2-P2-1 DeleteLinearWebhook treats success=false as retryable error and NotFound as idempotent success", func(t *testing.T) {
+		var mode string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode {
+			case "false":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": 200,
+					"data":   map[string]any{"data": map[string]any{"webhookDelete": map[string]any{"success": false}}},
+				})
+			case "true":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": 200,
+					"data":   map[string]any{"data": map[string]any{"webhookDelete": map[string]any{"success": true}}},
+				})
+			case "not_found":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": 200,
+					"data": map[string]any{
+						"errors": []any{map[string]any{"extensions": map[string]any{"code": "ENTITY_NOT_FOUND"}}},
+					},
+				})
+			}
+		}))
+		defer server.Close()
+
+		client, err := New(Config{BaseURL: server.URL, APIKey: "synthetic", EnvironmentKey: "test", HTTPClient: server.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.SetConnectionAuthority(func(context.Context, string) (ConnectionBinding, error) {
+			return ConnectionBinding{UserID: client.UserIDForAccount("acct_1"), ToolkitSlug: "linear", AuthConfigID: "ac_lin"}, nil
+		})
+
+		mode = "false"
+		err = client.DeleteLinearWebhook(context.Background(), "ca_lin_1", "wh_lin_1")
+		if !errors.Is(err, ErrLinearWebhookDeleteFailed) {
+			t.Fatalf("DeleteLinearWebhook(success=false) = %v, want ErrLinearWebhookDeleteFailed", err)
+		}
+		if IsLinearPermissionError(err) || IsLinearNotFoundError(err) {
+			t.Fatalf("DeleteLinearWebhook(success=false) must be retryable, not permission/not-found: %v", err)
+		}
+
+		mode = "true"
+		if err := client.DeleteLinearWebhook(context.Background(), "ca_lin_1", "wh_lin_1"); err != nil {
+			t.Fatalf("DeleteLinearWebhook(success=true) = %v, want nil", err)
+		}
+
+		mode = "not_found"
+		if err := client.DeleteLinearWebhook(context.Background(), "ca_lin_1", "wh_lin_1"); err != nil {
+			t.Fatalf("DeleteLinearWebhook(ENTITY_NOT_FOUND) = %v, want nil", err)
+		}
+	})
 }

@@ -126,6 +126,10 @@ type OwnerExternalIdentity struct {
 	PrincipalKey  string
 	BotID         string
 	BotHandle     string
+	// AntiSelfOnly marks bot bindings present only because another owner's
+	// Agent shares a Room with an active event_listener. They participate in
+	// anti-bot-loop suppression but NEVER satisfy owner-self or `on=mine`.
+	AntiSelfOnly bool
 }
 
 // EventListenerEventOption describes one canonical event under a source.
@@ -891,19 +895,22 @@ func matchesTargetAuthorOwnerOrBot(source string, ev EventListenerEvent, identit
 		evConnID = strings.TrimSpace(ev.Grant.ConnectionID)
 	}
 	for _, ident := range identities {
+		if ident.AntiSelfOnly {
+			continue
+		}
 		if !identityProviderMatchesSource(ident.Provider, source) {
 			continue
 		}
 		if evConnID != "" && strings.TrimSpace(ident.ConnectionID) != "" && strings.TrimSpace(ident.ConnectionID) != evConnID {
 			continue
 		}
-		if evWorkspace != "" {
-			if strings.TrimSpace(ident.WorkspaceID) == "" || !strings.EqualFold(strings.TrimSpace(ident.WorkspaceID), evWorkspace) {
-				continue
-			}
+		identWorkspace := strings.TrimSpace(ident.WorkspaceID)
+		if evWorkspace == "" || identWorkspace == "" || !strings.EqualFold(identWorkspace, evWorkspace) {
+			continue
 		}
-		// Match ONLY verified provider user IDs and bot IDs — never display labels
-		// or unverified handles, and never across workspaces.
+		// Match ONLY verified owner/owned-bot provider IDs in the exact same
+		// workspace — never display labels, unverified handles, or co-room bots
+		// owned by other users.
 		for _, verifiedID := range []string{ident.RemoteUserID, ident.BotID} {
 			norm := strings.ToLower(strings.TrimSpace(verifiedID))
 			if norm == "" {
@@ -1086,6 +1093,9 @@ func principalKeySubjectToken(principalKey string) string {
 
 func matchesOwnerExternalIdentity(source string, ev EventListenerEvent, identities []OwnerExternalIdentity) bool {
 	for _, ident := range identities {
+		if ident.AntiSelfOnly {
+			continue
+		}
 		if !identityProviderMatchesSource(ident.Provider, source) {
 			continue
 		}

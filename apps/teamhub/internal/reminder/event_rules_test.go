@@ -214,8 +214,8 @@ func TestSlackAndLinearNativeEventRulesMatching(t *testing.T) {
 	t.Parallel()
 
 	ownerIdentities := []OwnerExternalIdentity{
-		{Provider: "slack", RemoteUserID: "U_OWNER", BotID: "B_BOT", BotHandle: "linger-bot"},
-		{Provider: "linear", RemoteUserID: "lin_owner_1", IdentityLabel: "owner@example.com"},
+		{Provider: "slack", WorkspaceID: "T_ACME", RemoteUserID: "U_OWNER", BotID: "B_BOT", BotHandle: "linger-bot"},
+		{Provider: "linear", WorkspaceID: "org_acme", RemoteUserID: "lin_owner_1", IdentityLabel: "owner@example.com"},
 	}
 
 	t.Run("slack.message matches channel, thread subject, contains, and blocks self and bot", func(t *testing.T) {
@@ -276,7 +276,7 @@ func TestSlackAndLinearNativeEventRulesMatching(t *testing.T) {
 
 		mineEv := EventListenerEvent{
 			Source: "slack", Event: "reaction", Events: []string{"reaction"},
-			Scope: "ops", Reaction: "eyes", IsOnMine: true, TargetAuthorID: "U_OWNER",
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes", IsOnMine: true, TargetAuthorID: "U_OWNER",
 			ActorKind: "human", ActorID: "U_BOB", ActorHandle: "U_BOB",
 		}
 		if !MatchEventRule(rule, mineEv, ownerIdentities) {
@@ -339,6 +339,38 @@ func TestSlackAndLinearNativeEventRulesMatching(t *testing.T) {
 		handleSpoofEv.TargetAuthorID = "linger-bot"
 		if MatchEventRule(rule, handleSpoofEv, scopedIdentities) {
 			t.Fatalf("expected bot handle display label NOT to satisfy on=mine")
+		}
+
+		// R2-P2-6: Co-room bot owned by another user (AntiSelfOnly=true) MUST
+		// suppress self/bot loops yet NEVER satisfy on=mine; missing workspace ID
+		// must also fail closed for on=mine.
+		mixedIdentities := []OwnerExternalIdentity{
+			{Provider: "slack", WorkspaceID: "T_ACME", RemoteUserID: "U_OWNER", BotID: "B_OWNER_BOT", AntiSelfOnly: false},
+			{Provider: "slack", WorkspaceID: "T_ACME", BotID: "B_PEER_BOT", BotHandle: "peer-bot", AntiSelfOnly: true},
+		}
+		peerBotTargetEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetBotID: "B_PEER_BOT",
+			ActorKind:   "human", ActorID: "U_CHARLIE", ActorHandle: "U_CHARLIE",
+		}
+		if MatchEventRule(rule, peerBotTargetEv, mixedIdentities) {
+			t.Fatal("R2-P2-6 VIOLATION: co-room third-party bot (AntiSelfOnly=true) matched on=mine")
+		}
+		peerBotActorEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetBotID: "B_OWNER_BOT",
+			ActorKind:   "human", ActorID: "B_PEER_BOT", ActorHandle: "B_PEER_BOT",
+		}
+		if MatchEventRule(rule, peerBotActorEv, mixedIdentities) {
+			t.Fatal("co-room bot acting as event actor must still be suppressed by anti-bot-loop")
+		}
+		missingWorkspaceEv := peerBotTargetEv
+		missingWorkspaceEv.WorkspaceID = ""
+		missingWorkspaceEv.TargetBotID = "B_OWNER_BOT"
+		if MatchEventRule(rule, missingWorkspaceEv, mixedIdentities) {
+			t.Fatal("R2-P2-6 VIOLATION: missing workspace ID must NOT satisfy on=mine")
 		}
 	})
 

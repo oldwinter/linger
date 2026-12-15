@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
@@ -15,6 +16,15 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+const (
+	externalDeliveryPersistTimeout = 10 * time.Second
+	// DefaultStrandedExternalDeliveryStaleAfter exceeds River's attempt timeout
+	// plus retry backoff so stranded dispatching rows are reconciled without
+	// colliding with active workers.
+	DefaultStrandedExternalDeliveryStaleAfter = 5 * time.Minute
+	maxStrandedExternalDeliveriesPerSweep     = 100
 )
 
 // DeliverExternalResult executes a single terminal attempt of Stage-2
@@ -44,6 +54,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	}
 
 	recordOutcomeInTx := func(
+		txCtx context.Context,
 		txQueries *store.Queries,
 		delivery store.RoutineExternalDelivery,
 		provider, workspaceID, channelID, extMsgID, botActorID, status, detail string,
@@ -52,7 +63,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		if provider == "" {
 			provider = delivery.Provider
 		}
-		if _, uerr := txQueries.UpdateRoutineExternalDeliveryOutcome(ctx, store.UpdateRoutineExternalDeliveryOutcomeParams{
+		if _, uerr := txQueries.UpdateRoutineExternalDeliveryOutcome(txCtx, store.UpdateRoutineExternalDeliveryOutcomeParams{
 			ID:                delivery.ID,
 			TenantID:          tenantID,
 			Provider:          provider,
@@ -65,7 +76,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		}); uerr != nil {
 			return uerr
 		}
-		return txQueries.UpdateRoutineRunExternalDeliveryStatus(ctx, store.UpdateRoutineRunExternalDeliveryStatusParams{
+		return txQueries.UpdateRoutineRunExternalDeliveryStatus(txCtx, store.UpdateRoutineRunExternalDeliveryStatusParams{
 			ID:                     routineRunID,
 			TenantID:               tenantID,
 			ExternalDeliveryStatus: status,
@@ -77,13 +88,15 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		delivery store.RoutineExternalDelivery,
 		provider, workspaceID, channelID, extMsgID, botActorID, status, detail string,
 	) error {
-		tx, err := s.pool.Begin(ctx)
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), externalDeliveryPersistTimeout)
+		defer cancelPersist()
+		tx, err := s.pool.Begin(persistCtx)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = tx.Rollback(ctx) }()
+		defer func() { _ = tx.Rollback(persistCtx) }()
 		txQueries := store.New(tx)
-		locked, err := txQueries.LockRoutineExternalDeliveryByRunID(ctx, store.LockRoutineExternalDeliveryByRunIDParams{
+		locked, err := txQueries.LockRoutineExternalDeliveryByRunID(persistCtx, store.LockRoutineExternalDeliveryByRunIDParams{
 			RoutineRunID: routineRunID,
 			TenantID:     tenantID,
 		})
@@ -93,10 +106,10 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		if err != nil {
 			return err
 		}
-		if err := recordOutcomeInTx(txQueries, locked, provider, workspaceID, channelID, extMsgID, botActorID, status, detail); err != nil {
+		if err := recordOutcomeInTx(persistCtx, txQueries, locked, provider, workspaceID, channelID, extMsgID, botActorID, status, detail); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		return tx.Commit(persistCtx)
 	}
 
 	dispatcher, ledger := s.getExternalDeliveryDeps()
@@ -143,7 +156,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		TenantID: tenantID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		if rerr := recordOutcomeInTx(txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run no longer exists"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run no longer exists"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
@@ -153,18 +166,18 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	}
 
 	// Verify Run-level snapshot integrity.
-	if run.ResultsToMode != delivery.DeliveryMode ||
+	if !run.ResultsToMode.Valid || run.ResultsToMode.String != delivery.DeliveryMode ||
 		!run.ResultsToTarget.Valid || run.ResultsToTarget.String != delivery.TargetRef ||
 		!run.ResultsToOwnerActorID.Valid || run.ResultsToOwnerActorID.String != delivery.OwnerActorID ||
 		!sameJSONObjectBytes(run.ResultsToBindingSnapshot, delivery.BindingSnapshot) {
-		if rerr := recordOutcomeInTx(txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run external delivery snapshot mismatch"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run external delivery snapshot mismatch"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
 	}
 	snap, snapErr := parseBindingSnapshot(delivery.BindingSnapshot)
 	if snapErr != nil {
-		if rerr := recordOutcomeInTx(txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run binding snapshot is invalid"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run binding snapshot is invalid"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
@@ -177,7 +190,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		TenantID: tenantID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		if rerr := recordOutcomeInTx(txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine no longer exists"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine no longer exists"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
@@ -185,21 +198,21 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	if err != nil {
 		return err
 	}
-	if routine.ResultsToMode != run.ResultsToMode ||
+	if routine.ResultsToMode != run.ResultsToMode.String ||
 		!routine.ResultsToTarget.Valid || routine.ResultsToTarget.String != run.ResultsToTarget.String ||
 		!routine.ResultsToOwnerActorID.Valid || routine.ResultsToOwnerActorID.String != run.ResultsToOwnerActorID.String ||
 		!sameJSONObjectBytes(routine.ResultsToBindingSnapshot, run.ResultsToBindingSnapshot) {
-		if rerr := recordOutcomeInTx(txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine external delivery target, owner, or binding changed before dispatch"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine external delivery target, owner, or binding changed before dispatch"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
 	}
 
-	// Stage-2 exact binding + workspace + grant + revision re-verification.
+	// Stage-2 exact binding + workspace + grant + revision + target uniqueness re-verification.
 	route, verifyErr := VerifyBoundExternalDeliveryRouteTx(ctx, txQueries, tenantID, delivery.OwnerActorID, delivery.DeliveryMode, delivery.TargetRef, snap)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, ErrExternalDeliveryForbidden) || errors.Is(verifyErr, ErrExternalDeliveryInvalid) || errors.Is(verifyErr, ErrOrchestrationModeInvalid) {
-			if rerr := recordOutcomeInTx(txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner"); rerr != nil {
+			if rerr := recordOutcomeInTx(ctx, txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner"); rerr != nil {
 				return rerr
 			}
 			return tx.Commit(ctx)
@@ -213,7 +226,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	extractedBody, provErr := verifyAndExtractExternalDeliveryBodyTx(ctx, txQueries, tenantID, routine.Name, run)
 	if provErr != nil {
 		if errors.Is(provErr, ErrExternalDeliveryForbidden) {
-			if rerr := recordOutcomeInTx(txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "external delivery blocked: local run output provenance is not exclusively owned by this routine run"); rerr != nil {
+			if rerr := recordOutcomeInTx(ctx, txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "external delivery blocked: local run output provenance is not exclusively owned by this routine run"); rerr != nil {
 				return rerr
 			}
 			return tx.Commit(ctx)
@@ -234,7 +247,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 			targetHost = "api.linear.app"
 		}
 		airgap.RecordBlocked(ledger, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, networkactivity.SourceSync, "routine_external_delivery", targetHost)
-		if rerr := recordOutcomeInTx(txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode"); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
@@ -255,14 +268,14 @@ func (s *Service) DeliverExternalResultWithAttempt(
 			return &classifiedDeliveryError{code: code, permanent: permanent}
 		}
 		safeTarget := SanitizeExternalDeliveryTarget(delivery.TargetRef)
-		if rerr := recordOutcomeInTx(txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, msgID, routine.CreatedByActorID, ExternalDeliveryDelivered, "delivered to "+safeTarget); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, msgID, routine.CreatedByActorID, ExternalDeliveryDelivered, "delivered to "+safeTarget); rerr != nil {
 			return rerr
 		}
 		return tx.Commit(ctx)
 	}
 
 	if dispatcher == nil {
-		if rerr := recordOutcomeInTx(txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryFailed, "external delivery failed (dispatcher_unavailable)"); rerr != nil {
+		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryFailed, "external delivery failed (dispatcher_unavailable)"); rerr != nil {
 			return rerr
 		}
 		if cerr := tx.Commit(ctx); cerr != nil {
@@ -300,14 +313,27 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		readyForHTTP = true
 	}
 
+	buildOutboundCallCtx := func(base context.Context) context.Context {
+		callCtx := base
+		if ledger != nil {
+			callCtx = ledger.WithScope(callCtx, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, nil)
+		}
+		return composio.WithRequestAuthorization(callCtx, func(reqCtx context.Context) error {
+			return s.verifyLiveExternalDeliveryAuthorization(reqCtx, tenantID, routineID, delivery, snap)
+		})
+	}
+
 	if needsReconcile {
 		reconciler, canReconcile := dispatcher.(ExternalDeliveryReconciler)
 		if canReconcile {
-			callCtx := ctx
-			if ledger != nil {
-				callCtx = ledger.WithScope(ctx, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, nil)
-			}
+			callCtx := buildOutboundCallCtx(ctx)
 			receipt, found, confirmedNotSent, recErr := reconciler.ReconcileExternalDelivery(callCtx, tenantID, strings.TrimSpace(ownerAccountID), route, delivery.IdempotencyKey)
+			if errors.Is(recErr, airgap.ErrBlocked) {
+				return recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode")
+			}
+			if errors.Is(recErr, ErrExternalDeliveryForbidden) {
+				return recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner")
+			}
 			if recErr == nil && found {
 				botID := strings.TrimSpace(receipt.BotActorID)
 				if botID == "" {
@@ -377,11 +403,10 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		return nil
 	}
 
-	// Phase B: Outbound HTTP send (outside DB transaction).
-	callCtx := ctx
-	if ledger != nil {
-		callCtx = ledger.WithScope(ctx, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, nil)
-	}
+	// Phase B: Outbound HTTP send (outside DB transaction). Every outbound HTTP
+	// call (including Linear issue lookup + comment creation) re-verifies live
+	// grant/binding/target authorization via composio.WithRequestAuthorization.
+	callCtx := buildOutboundCallCtx(ctx)
 	var (
 		receipt ExternalDeliveryReceipt
 		sendErr error
@@ -400,6 +425,9 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		if errors.Is(sendErr, airgap.ErrBlocked) {
 			return recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode")
 		}
+		if errors.Is(sendErr, ErrExternalDeliveryForbidden) {
+			return recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant was revoked before outbound write")
+		}
 		code, safeDetail, permanent, definiteNotSent := classifyExternalDeliveryError(sendErr)
 		if permanent || attempt >= maxAttempts {
 			if rerr := recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryFailed, safeDetail); rerr != nil {
@@ -410,15 +438,17 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		if definiteNotSent {
 			// Definite provider rejection before send (e.g. HTTP 429 rate-limit):
 			// safe to reset back to pending for a clean River retry.
-			rtx, rerr := s.pool.Begin(ctx)
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), externalDeliveryPersistTimeout)
+			defer cancelPersist()
+			rtx, rerr := s.pool.Begin(persistCtx)
 			if rerr == nil {
 				rq := store.New(rtx)
-				_, _ = rq.ResetRoutineExternalDeliveryPending(ctx, store.ResetRoutineExternalDeliveryPendingParams{
+				_, _ = rq.ResetRoutineExternalDeliveryPending(persistCtx, store.ResetRoutineExternalDeliveryPendingParams{
 					ID:          delivery.ID,
 					TenantID:    tenantID,
 					ErrorDetail: truncateExternalDetail(safeDetail),
 				})
-				_ = rtx.Commit(ctx)
+				_ = rtx.Commit(persistCtx)
 			}
 		}
 		// For uncertain errors (timeout/network/5xx), keep status='dispatching'
@@ -432,6 +462,225 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	}
 	safeTarget := SanitizeExternalDeliveryTarget(delivery.TargetRef)
 	return recordOutcomeAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, strings.TrimSpace(receipt.ExternalMessageID), botID, ExternalDeliveryDelivered, "delivered to "+safeTarget)
+}
+
+func (s *Service) verifyLiveExternalDeliveryAuthorization(
+	ctx context.Context,
+	tenantID, routineID string,
+	delivery store.RoutineExternalDelivery,
+	snap ExternalDeliveryBindingSnapshot,
+) error {
+	if airgap.Enabled() {
+		return airgap.ErrBlocked
+	}
+	if s == nil || s.pool == nil {
+		return ErrExternalDeliveryForbidden
+	}
+	queries := store.New(s.pool)
+	routine, err := queries.GetRoomReminderByID(ctx, store.GetRoomReminderByIDParams{
+		ID:       routineID,
+		TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrExternalDeliveryForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if routine.ResultsToMode != delivery.DeliveryMode ||
+		!routine.ResultsToTarget.Valid || routine.ResultsToTarget.String != delivery.TargetRef ||
+		!routine.ResultsToOwnerActorID.Valid || routine.ResultsToOwnerActorID.String != delivery.OwnerActorID ||
+		!sameJSONObjectBytes(routine.ResultsToBindingSnapshot, delivery.BindingSnapshot) {
+		return ErrExternalDeliveryForbidden
+	}
+	_, err = VerifyBoundExternalDeliveryRouteTx(ctx, queries, tenantID, delivery.OwnerActorID, delivery.DeliveryMode, delivery.TargetRef, snap)
+	if errors.Is(err, ErrExternalDeliveryInvalid) || errors.Is(err, ErrOrchestrationModeInvalid) {
+		return ErrExternalDeliveryForbidden
+	}
+	return err
+}
+
+// SweepStrandedExternalDeliveries scans routine_external_deliveries rows stuck
+// in "dispatching" older than staleAfter (for example after a crash or canceled
+// attempt context) and settles each row by reconciling via ExternalDeliveryReconciler
+// when available, or failing closed as "ambiguous_dispatch_outcome". It NEVER
+// blindly re-sends outbound messages.
+func (s *Service) SweepStrandedExternalDeliveries(ctx context.Context, staleAfter time.Duration) (int, error) {
+	if s == nil || s.pool == nil {
+		return 0, nil
+	}
+	if staleAfter < 0 {
+		staleAfter = DefaultStrandedExternalDeliveryStaleAfter
+	}
+	cutoff := s.currentTime().UTC().Add(-staleAfter)
+	rows, err := store.New(s.pool).ListStrandedDispatchingExternalDeliveries(ctx, store.ListStrandedDispatchingExternalDeliveriesParams{
+		Cutoff:    requiredTimestamptz(cutoff),
+		ListLimit: maxStrandedExternalDeliveriesPerSweep,
+	})
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	settled := 0
+	var errs []error
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		ok, serr := s.settleStrandedExternalDelivery(ctx, row.TenantID, row.RoutineID, row.RoutineRunID, cutoff)
+		if serr != nil {
+			errs = append(errs, serr)
+			continue
+		}
+		if ok {
+			settled++
+		}
+	}
+	return settled, errors.Join(errs...)
+}
+
+func (s *Service) settleStrandedExternalDelivery(
+	ctx context.Context,
+	tenantID, routineID, routineRunID string,
+	cutoff time.Time,
+) (bool, error) {
+	dispatcher, ledger := s.getExternalDeliveryDeps()
+
+	recordAtomic := func(delivery store.RoutineExternalDelivery, provider, workspaceID, channelID, extMsgID, botActorID, status, detail string) (bool, error) {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), externalDeliveryPersistTimeout)
+		defer cancelPersist()
+		tx, err := s.pool.Begin(persistCtx)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = tx.Rollback(persistCtx) }()
+		q := store.New(tx)
+		locked, err := q.LockRoutineExternalDeliveryByRunID(persistCtx, store.LockRoutineExternalDeliveryByRunIDParams{
+			RoutineRunID: routineRunID,
+			TenantID:     tenantID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if locked.Status != ExternalDeliveryDispatching {
+			return false, nil
+		}
+		if provider == "" {
+			provider = locked.Provider
+		}
+		safeDetail := truncateExternalDetail(redactRunTextSecrets(detail))
+		if _, err := q.UpdateRoutineExternalDeliveryOutcome(persistCtx, store.UpdateRoutineExternalDeliveryOutcomeParams{
+			ID:                locked.ID,
+			TenantID:          tenantID,
+			Provider:          provider,
+			WorkspaceID:       workspaceID,
+			ExternalChannelID: channelID,
+			ExternalMessageID: extMsgID,
+			BotActorID:        botActorID,
+			Status:            status,
+			ErrorDetail:       safeDetail,
+		}); err != nil {
+			return false, err
+		}
+		if err := q.UpdateRoutineRunExternalDeliveryStatus(persistCtx, store.UpdateRoutineRunExternalDeliveryStatusParams{
+			ID:                     routineRunID,
+			TenantID:               tenantID,
+			ExternalDeliveryStatus: status,
+			ExternalDeliveryDetail: safeDetail,
+		}); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(persistCtx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	delivery, err := q.LockRoutineExternalDeliveryByRunID(ctx, store.LockRoutineExternalDeliveryByRunIDParams{
+		RoutineRunID: routineRunID,
+		TenantID:     tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if delivery.Status != ExternalDeliveryDispatching {
+		return false, nil
+	}
+	dispatchedAt := delivery.UpdatedAt.Time
+	if delivery.DispatchedAt.Valid {
+		dispatchedAt = delivery.DispatchedAt.Time
+	}
+	if dispatchedAt.After(cutoff) {
+		return false, nil
+	}
+	snap, snapErr := parseBindingSnapshot(delivery.BindingSnapshot)
+	if snapErr != nil {
+		_ = tx.Rollback(ctx)
+		return recordAtomic(delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", delivery.BotActorID, ExternalDeliveryBlockedForbidden, "routine run binding snapshot is invalid")
+	}
+	ownerAccountID, _ := q.GetOwnerAccountIDByActor(ctx, store.GetOwnerAccountIDByActorParams{
+		ActorID:  delivery.OwnerActorID,
+		TenantID: tenantID,
+	})
+	route, verifyErr := VerifyBoundExternalDeliveryRouteTx(ctx, q, tenantID, delivery.OwnerActorID, delivery.DeliveryMode, delivery.TargetRef, snap)
+	_ = tx.Rollback(ctx)
+
+	if verifyErr != nil {
+		if errors.Is(verifyErr, ErrExternalDeliveryForbidden) || errors.Is(verifyErr, ErrExternalDeliveryInvalid) || errors.Is(verifyErr, ErrOrchestrationModeInvalid) {
+			return recordAtomic(delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", snap.BotActorID, ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner")
+		}
+		return false, verifyErr
+	}
+	route.IdempotencyKey = delivery.IdempotencyKey
+
+	if reconciler, canReconcile := dispatcher.(ExternalDeliveryReconciler); canReconcile {
+		if airgap.Enabled() {
+			targetHost := "slack.com"
+			if route.Provider == "linear" {
+				targetHost = "api.linear.app"
+			}
+			airgap.RecordBlocked(ledger, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, networkactivity.SourceSync, "routine_external_delivery", targetHost)
+			return recordAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode")
+		}
+		callCtx := ctx
+		if ledger != nil {
+			callCtx = ledger.WithScope(callCtx, networkactivity.Scope{Owner: strings.TrimSpace(ownerAccountID)}, nil)
+		}
+		callCtx = composio.WithRequestAuthorization(callCtx, func(reqCtx context.Context) error {
+			return s.verifyLiveExternalDeliveryAuthorization(reqCtx, tenantID, routineID, delivery, snap)
+		})
+		receipt, found, _, recErr := reconciler.ReconcileExternalDelivery(callCtx, tenantID, strings.TrimSpace(ownerAccountID), route, delivery.IdempotencyKey)
+		if errors.Is(recErr, airgap.ErrBlocked) {
+			return recordAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedAirgap, "outbound external delivery blocked by Air-Gapped Mode")
+		}
+		if errors.Is(recErr, ErrExternalDeliveryForbidden) {
+			return recordAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner")
+		}
+		if recErr == nil && found {
+			botID := strings.TrimSpace(receipt.BotActorID)
+			if botID == "" {
+				botID = route.BotActorID
+			}
+			safeTarget := SanitizeExternalDeliveryTarget(delivery.TargetRef)
+			return recordAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, strings.TrimSpace(receipt.ExternalMessageID), botID, ExternalDeliveryDelivered, "delivered to "+safeTarget)
+		}
+	}
+
+	// Never blindly re-send a stranded dispatching delivery: settle cleanly as
+	// failed (ambiguous_dispatch_outcome).
+	return recordAtomic(delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryFailed, "external delivery failed (ambiguous_dispatch_outcome): previous attempt outcome uncertain; duplicate resend prevented")
 }
 
 func classifyExternalDeliveryError(err error) (code string, safeDetail string, permanent bool, definiteNotSent bool) {
@@ -475,14 +724,11 @@ func classifyExternalDeliveryError(err error) (code string, safeDetail string, p
 	}
 	var gqlErr *composio.LinearGraphQLError
 	if errors.As(err, &gqlErr) {
-		if strings.EqualFold(gqlErr.Code, "RATELIMITED") {
+		safeCode := composio.SafeLinearErrorCode(gqlErr.Code, gqlErr.Type)
+		if safeCode == "provider_rate_limited" {
 			return "provider_rate_limited", "external delivery failed (provider_rate_limited)", false, true
 		}
-		code = "linear_graphql_error"
-		if gqlErr.Code != "" {
-			code = "linear_" + strings.ToLower(strings.ReplaceAll(gqlErr.Code, " ", "_"))
-		}
-		return code, "external delivery failed (" + code + ")", false, false
+		return safeCode, "external delivery failed (" + safeCode + ")", false, false
 	}
 	var metaErr outboundErrorMetaProvider
 	if errors.As(err, &metaErr) {
@@ -497,14 +743,15 @@ func classifyExternalDeliveryError(err error) (code string, safeDetail string, p
 			return "provider_target_not_found", "external delivery failed (provider_target_not_found)", true, true
 		}
 		if mPerm {
-			code = "provider_rejected"
-			if mCode != "" {
-				code = "provider_" + strings.ToLower(mCode)
-			}
+			code = safeOutboundPermanentCode(mCode)
 			return code, "external delivery failed (" + code + ")", true, true
 		}
 		if httpStatus >= 500 {
 			return "provider_unavailable", "external delivery failed (provider_unavailable)", false, false
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mCode)), "linear_") {
+			code = composio.SafeLinearErrorCode(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(mCode)), "linear_"), "")
+			return code, "external delivery failed (" + code + ")", false, false
 		}
 		return "provider_delivery_failed", "external delivery failed (provider_delivery_failed)", false, false
 	}
@@ -539,6 +786,23 @@ func isContextTerminationErr(err error) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func safeOutboundPermanentCode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "provider_permission_denied", "invalid_auth", "account_inactive", "token_revoked", "missing_scope":
+		return "provider_permission_denied"
+	case "provider_target_not_found", "channel_not_found", "not_in_channel", "is_archived":
+		return "provider_target_not_found"
+	case "msg_too_long":
+		return "provider_msg_too_long"
+	case "linear_invalid_input":
+		return "linear_invalid_input"
+	case "linear_provider_error":
+		return "linear_provider_error"
+	default:
+		return "provider_rejected"
 	}
 }
 

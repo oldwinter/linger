@@ -234,8 +234,11 @@ func (s *Service) ApplyEventUpgrade(
 		if len(current.Trigger) > 0 {
 			return Result{}, ErrAppListener
 		}
-		ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID)
-		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, ownerActorID)
+		eventOwnerActorID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
+		if ownerErr != nil {
+			return Result{}, ownerErr
+		}
+		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, eventOwnerActorID)
 		if err != nil {
 			return Result{}, err
 		}
@@ -258,16 +261,17 @@ func (s *Service) ApplyEventUpgrade(
 			return Result{}, err
 		}
 		record, err := queries.ApplyRoomReminderEventUpgrade(ctx, store.ApplyRoomReminderEventUpgradeParams{
-			RunAt:            requiredTimestamptz(compiled.Deadline),
-			WaitEventSource:  compiled.WaitEventSource,
-			WaitEventKey:     compiled.WaitEventKey,
-			WaitEventKinds:   compiled.WaitEventKinds,
-			NextRunAt:        requiredTimestamptz(compiled.Deadline),
-			RollbackCadence:  rollbackJSON,
-			ID:               current.ID,
-			TenantID:         authority.TenantID,
-			RoomID:           authority.RoomID,
-			ExpectedRevision: current.Revision,
+			RunAt:             requiredTimestamptz(compiled.Deadline),
+			WaitEventSource:   compiled.WaitEventSource,
+			WaitEventKey:      compiled.WaitEventKey,
+			WaitEventKinds:    compiled.WaitEventKinds,
+			EventOwnerActorID: eventOwnerActorID,
+			NextRunAt:         requiredTimestamptz(compiled.Deadline),
+			RollbackCadence:   rollbackJSON,
+			ID:                current.ID,
+			TenantID:          authority.TenantID,
+			RoomID:            authority.RoomID,
+			ExpectedRevision:  current.Revision,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Result{}, ErrConflict

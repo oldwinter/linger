@@ -273,26 +273,42 @@ ALTER TABLE public.room_reminders
     ) NOT VALID;
 
 ALTER TABLE public.routine_runs
-    ADD COLUMN IF NOT EXISTS results_to_mode text NOT NULL DEFAULT 'room',
+    ADD COLUMN IF NOT EXISTS results_to_mode text NULL,
     ADD COLUMN IF NOT EXISTS results_to_target text NULL,
     ADD COLUMN IF NOT EXISTS results_to_owner_actor_id text NULL,
     ADD COLUMN IF NOT EXISTS results_to_binding_snapshot jsonb NULL,
     ADD COLUMN IF NOT EXISTS external_delivery_status text NULL,
-    ADD COLUMN IF NOT EXISTS external_delivery_detail text NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS external_delivery_detail text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS webhook_endpoint_id text NULL;
+
+UPDATE public.routine_runs rr
+SET results_to_mode = CASE
+    WHEN rem.results_to_mode IN ('room', 'thread', 'none') THEN rem.results_to_mode
+    ELSE 'room'
+END
+FROM public.room_reminders rem
+WHERE rr.results_to_mode IS NULL
+  AND rem.id = rr.routine_id
+  AND rem.tenant_id = rr.tenant_id;
+
+UPDATE public.routine_runs
+SET results_to_mode = 'room'
+WHERE results_to_mode IS NULL;
 
 ALTER TABLE public.routine_runs
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_owner_actor_fk,
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_mode_check,
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_shape,
     DROP CONSTRAINT IF EXISTS routine_runs_external_delivery_status_check,
-    DROP CONSTRAINT IF EXISTS routine_runs_external_delivery_detail_check;
+    DROP CONSTRAINT IF EXISTS routine_runs_external_delivery_detail_check,
+    DROP CONSTRAINT IF EXISTS routine_runs_webhook_endpoint_fk;
 
 ALTER TABLE public.routine_runs
     ADD CONSTRAINT routine_runs_results_to_owner_actor_fk
         FOREIGN KEY (results_to_owner_actor_id, tenant_id)
         REFERENCES public.actors (id, tenant_id) NOT VALID,
     ADD CONSTRAINT routine_runs_results_to_mode_check CHECK (
-        results_to_mode IN (
+        results_to_mode IS NULL OR results_to_mode IN (
             'room',
             'thread',
             'none',
@@ -302,7 +318,7 @@ ALTER TABLE public.routine_runs
     ) NOT VALID,
     ADD CONSTRAINT routine_runs_results_to_shape CHECK (
         (
-            results_to_mode IN ('room', 'thread', 'none')
+            (results_to_mode IS NULL OR results_to_mode IN ('room', 'thread', 'none'))
             AND results_to_target IS NULL
             AND results_to_owner_actor_id IS NULL
             AND results_to_binding_snapshot IS NULL
@@ -327,7 +343,23 @@ ALTER TABLE public.routine_runs
     ) NOT VALID,
     ADD CONSTRAINT routine_runs_external_delivery_detail_check CHECK (
         char_length(external_delivery_detail) <= 500
-    ) NOT VALID;
+    ) NOT VALID,
+    ADD CONSTRAINT routine_runs_webhook_endpoint_fk
+        FOREIGN KEY (webhook_endpoint_id)
+        REFERENCES public.webhook_endpoints (id) ON DELETE SET NULL NOT VALID;
+
+CREATE INDEX IF NOT EXISTS idx_routine_runs_running_webhook_endpoint
+    ON public.routine_runs (webhook_endpoint_id)
+    WHERE webhook_endpoint_id IS NOT NULL AND status = 'running';
+
+ALTER TABLE public.external_channel_bindings
+    ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
+
+ALTER TABLE public.external_channel_bindings
+    DROP CONSTRAINT IF EXISTS external_channel_bindings_revision_check;
+
+ALTER TABLE public.external_channel_bindings
+    ADD CONSTRAINT external_channel_bindings_revision_check CHECK (revision >= 1) NOT VALID;
 
 ALTER TABLE public.webhook_endpoints
     ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT false;
@@ -375,6 +407,27 @@ CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_cleanups (
 CREATE INDEX IF NOT EXISTS idx_managed_oauth_webhook_cleanups_pending
     ON public.managed_oauth_webhook_cleanups (external_connection_id, upstream_connection_id)
     WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_provisions (
+    id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    owner_actor_id text NOT NULL,
+    external_connection_id text NOT NULL REFERENCES public.external_connections(id) ON DELETE CASCADE,
+    connection_revision bigint NOT NULL CHECK (connection_revision >= 1),
+    upstream_connection_id text NOT NULL CHECK (char_length(upstream_connection_id) BETWEEN 1 AND 256),
+    webhook_endpoint_id text NOT NULL REFERENCES public.webhook_endpoints(id) ON DELETE CASCADE,
+    provider text NOT NULL CHECK (provider IN ('github', 'linear')),
+    target_scope text NOT NULL CHECK (char_length(target_scope) BETWEEN 1 AND 256),
+    status text NOT NULL DEFAULT 'in_flight' CHECK (status IN ('in_flight', 'completed', 'aborted')),
+    created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+    expires_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (owner_actor_id, tenant_id) REFERENCES public.actors(id, tenant_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_managed_oauth_webhook_provisions_inflight
+    ON public.managed_oauth_webhook_provisions (upstream_connection_id, external_connection_id)
+    WHERE status = 'in_flight';
 
 CREATE TABLE IF NOT EXISTS public.routine_external_deliveries (
     id text PRIMARY KEY,
@@ -750,6 +803,7 @@ BEGIN
                public.routine_external_deliveries,
                public.managed_oauth_webhooks,
                public.managed_oauth_webhook_cleanups,
+               public.managed_oauth_webhook_provisions,
                public.webhook_endpoints,
                public.proactive_pending_wakes
         IN ACCESS EXCLUSIVE MODE;
@@ -798,6 +852,17 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM public.managed_oauth_webhook_cleanups WHERE status <> 'completed') THEN
         RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while pending or failed managed_oauth_webhook_cleanups exist';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.managed_oauth_webhook_provisions WHERE status = 'in_flight') THEN
+        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while in_flight managed_oauth_webhook_provisions exist';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM public.routine_runs rr
+        JOIN public.webhook_endpoints ep ON ep.id = rr.webhook_endpoint_id
+        WHERE rr.status = 'running' AND ep.managed = true
+    ) THEN
+        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while running routine_runs for managed webhooks exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -1086,6 +1151,9 @@ $$;
 DROP INDEX IF EXISTS public.idx_routine_external_deliveries_receipt;
 DROP TABLE IF EXISTS public.routine_external_deliveries;
 
+DROP INDEX IF EXISTS public.idx_managed_oauth_webhook_provisions_inflight;
+DROP TABLE IF EXISTS public.managed_oauth_webhook_provisions;
+
 DROP INDEX IF EXISTS public.idx_managed_oauth_webhook_cleanups_pending;
 DROP TABLE IF EXISTS public.managed_oauth_webhook_cleanups;
 
@@ -1096,12 +1164,20 @@ DROP TABLE IF EXISTS public.managed_oauth_webhooks;
 ALTER TABLE public.webhook_endpoints
     DROP COLUMN IF EXISTS managed;
 
+ALTER TABLE public.external_channel_bindings
+    DROP CONSTRAINT IF EXISTS external_channel_bindings_revision_check,
+    DROP COLUMN IF EXISTS revision;
+
+DROP INDEX IF EXISTS public.idx_routine_runs_running_webhook_endpoint;
+
 ALTER TABLE public.routine_runs
+    DROP CONSTRAINT IF EXISTS routine_runs_webhook_endpoint_fk,
     DROP CONSTRAINT IF EXISTS routine_runs_external_delivery_detail_check,
     DROP CONSTRAINT IF EXISTS routine_runs_external_delivery_status_check,
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_shape,
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_mode_check,
     DROP CONSTRAINT IF EXISTS routine_runs_results_to_owner_actor_fk,
+    DROP COLUMN IF EXISTS webhook_endpoint_id,
     DROP COLUMN IF EXISTS external_delivery_detail,
     DROP COLUMN IF EXISTS external_delivery_status,
     DROP COLUMN IF EXISTS results_to_binding_snapshot,

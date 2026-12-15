@@ -247,11 +247,18 @@ func WithRequestAuthorization(ctx context.Context, authorize func(context.Contex
 	return context.WithValue(ctx, requestAuthorizationKey{}, authorize)
 }
 
-func reserveProviderAttempt(ctx context.Context) error {
+// CheckRequestAuthorization invokes any per-request authorization callback
+// attached to ctx via WithRequestAuthorization before an outbound HTTP call.
+func CheckRequestAuthorization(ctx context.Context) error {
 	if authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error); ok {
-		if err := authorize(ctx); err != nil {
-			return err
-		}
+		return authorize(ctx)
+	}
+	return nil
+}
+
+func reserveProviderAttempt(ctx context.Context) error {
+	if err := CheckRequestAuthorization(ctx); err != nil {
+		return err
 	}
 	if reserve := providerAttemptReservationFromContext(ctx); reserve != nil {
 		return reserve(ctx)

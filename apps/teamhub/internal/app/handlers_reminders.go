@@ -777,13 +777,16 @@ func (a *App) finishPublicRoutineMutation(c *gin.Context, result reminder.Result
 	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), accountID, result.Value.TenantID)
 	var provisioning []webhook.ProvisioningSummary
 	if shouldProvision {
-		provisioning = a.provisionWebhooksForRoutine(
-			c.Request.Context(),
-			result.Value.TenantID,
-			effectiveEventListenerOwnerID(result.Value),
-			accountID,
-			result.Value.Cadence,
-		)
+		explicitOwner := strings.TrimSpace(result.Value.EventOwnerActorID)
+		if explicitOwner != "" && explicitOwner == strings.TrimSpace(viewerActorID) {
+			provisioning = a.provisionWebhooksForRoutine(
+				c.Request.Context(),
+				result.Value.TenantID,
+				explicitOwner,
+				accountID,
+				result.Value.Cadence,
+			)
+		}
 	}
 	if syncVault {
 		a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), accountID, result.Value.TenantID)

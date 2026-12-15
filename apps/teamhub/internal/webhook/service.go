@@ -996,13 +996,15 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		linearIssueChannel := ""
 		if strings.TrimSpace(parsed.Event.Linear.TeamKey) != "" && parsed.Event.Linear.Number > 0 {
 			linearIssueChannel = fmt.Sprintf("%s-%d", strings.ToUpper(strings.TrimSpace(parsed.Event.Linear.TeamKey)), parsed.Event.Linear.Number)
+		} else if ident := strings.ToUpper(strings.TrimSpace(stringAt(doc, "data.issue.identifier"))); ident != "" {
+			linearIssueChannel = ident
 		}
-		linearOrgID, _ := doc["organizationId"].(string)
+		linearOrgID := strings.TrimSpace(stringAt(doc, "organizationId"))
 		ownDelivery, rerr := admitQueries.HasRoutineExternalDeliveryReceipt(ctx, store.HasRoutineExternalDeliveryReceiptParams{
 			TenantID:          ep.TenantID,
 			OwnerActorID:      ep.OwnerActorID,
 			Provider:          "linear",
-			WorkspaceID:       strings.TrimSpace(linearOrgID),
+			WorkspaceID:       linearOrgID,
 			ExternalChannelID: linearIssueChannel,
 			ExternalMessageID: strings.TrimSpace(parsed.Event.Linear.CommentID),
 		})

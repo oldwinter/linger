@@ -449,8 +449,12 @@ WITH target_runs AS (
      AND rem.tenant_id = rr_run.tenant_id
     WHERE rr_run.tenant_id = $1::text
       AND rr_run.status = 'running'
-      AND rr_run.results_to_mode NOT IN ('external_channel', 'linear_issue')
-      AND (rem.quiet_when_unchanged = true OR rr_run.results_to_mode = 'none')
+      AND coalesce(rr_run.results_to_mode, '') NOT IN ('external_channel', 'linear_issue')
+      AND (
+          rem.quiet_when_unchanged = true
+          OR rr_run.results_to_mode = 'none'
+          OR (rr_run.results_to_mode IS NULL AND rem.results_to_mode = 'none')
+      )
       AND (
         ($2::text <> '' AND rr_run.run_session_id = $2::text)
         OR (
@@ -487,9 +491,18 @@ settled_runs AS (
 updated_reminders AS (
     UPDATE room_reminders rem
     SET last_quiet_run_at = sr.finished_at,
-        last_fire_status = 'skipped_quiet',
-        last_fire_at = sr.finished_at,
-        last_fire_detail = sr.summary,
+        last_fire_status = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_status
+            ELSE 'skipped_quiet'
+        END,
+        last_fire_at = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_at
+            ELSE sr.finished_at
+        END,
+        last_fire_detail = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_detail
+            ELSE sr.summary
+        END,
         updated_at = clock_timestamp()
     FROM settled_runs sr
     WHERE rem.id = sr.routine_id
@@ -3512,7 +3525,14 @@ SELECT m.id AS message_id,
        coalesce(rr.model_override, '')::text AS model_override,
        coalesce(rr.reasoning_effort_override, '')::text AS reasoning_effort_override,
        coalesce(rr.runs_in_mode, 'room')::text AS runs_in_mode,
-       coalesce(run_snap.results_to_mode, rr.results_to_mode, 'room')::text AS results_to_mode
+       coalesce(
+           run_snap.results_to_mode,
+           CASE
+               WHEN rr.results_to_mode IN ('room', 'thread', 'none') THEN rr.results_to_mode
+               ELSE 'room'
+           END,
+           'room'
+       )::text AS results_to_mode
 FROM messages m
 LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
@@ -4027,7 +4047,7 @@ func (q *Queries) ListRoomChannelsByIDs(ctx context.Context, roomIds []string) (
 const listRoutineRunsRequiringExternalDelivery = `-- name: ListRoutineRunsRequiringExternalDelivery :many
 SELECT run.routine_id,
        run.id AS routine_run_id,
-       run.results_to_mode,
+       coalesce(run.results_to_mode, '')::text AS results_to_mode,
        coalesce(run.results_to_target, '')::text AS results_to_target,
        coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
 FROM routine_runs run
@@ -4367,7 +4387,7 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 const listSucceededExternalDeliveryRunsForLocalRun = `-- name: ListSucceededExternalDeliveryRunsForLocalRun :many
 SELECT run.routine_id,
        run.id AS routine_run_id,
-       run.results_to_mode,
+       coalesce(run.results_to_mode, '')::text AS results_to_mode,
        coalesce(run.results_to_target, '')::text AS results_to_target,
        coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
 FROM routine_runs run

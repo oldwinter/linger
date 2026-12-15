@@ -347,6 +347,47 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		}, created.Endpoint.ID)
 	}
 
+	// Step 2b: Atomically lock external_connections (FOR UPDATE) -> scope lock,
+	// verify the connection is still active at expected revision, re-check
+	// idempotent reuse, and durably register an in-flight provisioning ledger
+	// entry BEFORE issuing any remote GitHub/Linear HTTP create request.
+	// Concurrent Disconnect/Reauth cleanup jobs wait until all in-flight rows
+	// for this upstream settle (and land any created remote webhook IDs in
+	// managed_oauth_webhook_cleanups) before revoking the OAuth token.
+	provisionID, reusedBeforeHTTP, connStaleBeforeHTTP, regErr := s.registerInflightManagedWebhookProvision(
+		ctx,
+		req.TenantID,
+		req.OwnerActorID,
+		conn.AccountID,
+		conn.ID,
+		conn.Revision,
+		conn.UpstreamConnectionID,
+		created.Endpoint.ID,
+		provider,
+		targetScope,
+	)
+	if regErr != nil {
+		cleanupLocal()
+		return makeSummary(ProvisionStatusManualRequired, "Could not register in-flight managed OAuth webhook setup; configure the webhook manually.")
+	}
+	if connStaleBeforeHTTP {
+		cleanupLocal()
+		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Connected %s OAuth account changed or disconnected during webhook setup; reconnect %s or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
+	}
+	if reusedBeforeHTTP {
+		cleanupLocal()
+		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), safeTarget))
+	}
+
+	abortInflight := func() {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = store.New(s.pool).UpdateManagedOAuthWebhookProvisionStatus(abortCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+			Status: "aborted",
+			ID:     provisionID,
+		})
+	}
+
 	callbackURL := callbackOrigin + "/hooks/v1/" + created.Endpoint.ID
 
 	// Attach network activity owner scope for transparent outbound logging.
@@ -363,6 +404,7 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		owner, repo, _ := splitGitHubRepoScope(targetScope)
 		hook, provErr := oauthClient.CreateGitHubRepoWebhook(callCtx, conn.UpstreamConnectionID, owner, repo, callbackURL, created.Secret, composio.DefaultGitHubManagedWebhookEvents)
 		if provErr != nil {
+			abortInflight()
 			cleanupLocal()
 			if errors.Is(provErr, airgap.ErrBlocked) {
 				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound GitHub webhook registration.")
@@ -378,6 +420,7 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		if targetScope != "*" {
 			team, teamErr := oauthClient.ResolveLinearTeam(callCtx, conn.UpstreamConnectionID, targetScope)
 			if teamErr != nil {
+				abortInflight()
 				cleanupLocal()
 				if errors.Is(teamErr, airgap.ErrBlocked) {
 					return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound Linear webhook registration.")
@@ -391,6 +434,7 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		}
 		hook, provErr := oauthClient.CreateLinearWebhook(callCtx, conn.UpstreamConnectionID, callbackURL, created.Secret, managedWebhookDisplayName("linear", safeTarget), linearTeamID, composio.DefaultLinearManagedWebhookResources)
 		if provErr != nil {
+			abortInflight()
 			cleanupLocal()
 			if errors.Is(provErr, airgap.ErrBlocked) {
 				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound Linear webhook registration.")
@@ -404,10 +448,14 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 	}
 
 	// Step 3: atomically lock external_connections (FOR UPDATE) -> scope lock,
-	// re-verify the connection is still active at expected revision, enable the
-	// staged local managed endpoint, and persist managed_oauth_webhooks.
-	reusedByRace, connStale, saveErr := s.activateManagedWebhook(
+	// re-verify the connection is still active at expected revision, and either
+	// enable the staged local managed endpoint + mark provision 'completed' OR
+	// atomically hand off remoteWebhookID to managed_oauth_webhook_cleanups and
+	// mark provision 'aborted' in the EXACT same transaction so disconnect cleanup
+	// never observes a gap before revoking the upstream OAuth token.
+	reusedByRace, connStale, cleanupID, saveErr := s.activateManagedWebhook(
 		ctx,
+		provisionID,
 		req.TenantID,
 		req.OwnerActorID,
 		conn.AccountID,
@@ -420,19 +468,27 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		remoteWebhookID,
 	)
 	if saveErr != nil {
+		s.enqueueAndAttemptRemoteCleanup(ctx, provisionID, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
 		cleanupLocal()
-		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
 		return makeSummary(ProvisionStatusManualRequired, "Could not persist managed OAuth webhook metadata; configure the webhook manually.")
 	}
 	if connStale {
+		if cleanupID != "" {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = s.ProcessManagedWebhookCleanup(cleanupCtx, cleanupID)
+			cancel()
+		}
 		cleanupLocal()
-		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
 		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Connected %s OAuth account changed or disconnected during webhook setup; reconnect %s or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
 	}
 	if reusedByRace {
 		// Another concurrent request registered the webhook first: clean up our extra copy.
+		if cleanupID != "" {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = s.ProcessManagedWebhookCleanup(cleanupCtx, cleanupID)
+			cancel()
+		}
 		cleanupLocal()
-		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
 		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), safeTarget))
 	}
 
@@ -470,39 +526,38 @@ func (s *Service) hasActiveManagedWebhook(ctx context.Context, tenantID, ownerAc
 	return true, nil
 }
 
-func (s *Service) activateManagedWebhook(
+const inflightManagedWebhookProvisionTTL = 2 * time.Minute
+
+func (s *Service) registerInflightManagedWebhookProvision(
 	ctx context.Context,
 	tenantID, ownerActorID, expectedAccountID, connID string,
 	expectedRevision int64,
-	expectedUpstream, endpointID, provider, targetScope, remoteWebhookID string,
-) (reusedByRace bool, connStale bool, err error) {
+	expectedUpstream, endpointID, provider, targetScope string,
+) (provisionID string, reused bool, connStale bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, false, err
+		return "", false, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := store.New(tx)
 
-	// Canonical lock order: lock external_connections FOR UPDATE BEFORE
-	// LockManagedOAuthWebhookScope so concurrent Disconnect cannot deadlock
-	// or commit an active managed webhook onto an inactive connection.
 	lockedConn, lockErr := q.LockExternalConnectionForOAuthProvision(ctx, store.LockExternalConnectionForOAuthProvisionParams{
 		OwnerActorID: ownerActorID,
 		TenantID:     tenantID,
 		ConnectionID: connID,
 	})
 	if errors.Is(lockErr, pgx.ErrNoRows) {
-		return false, true, nil
+		return "", false, true, nil
 	}
 	if lockErr != nil {
-		return false, false, lockErr
+		return "", false, false, lockErr
 	}
 	if lockedConn.Status != "active" ||
 		lockedConn.Revision != expectedRevision ||
 		lockedConn.UpstreamConnectionID != expectedUpstream ||
 		lockedConn.AccountID != expectedAccountID ||
 		!strings.EqualFold(lockedConn.Provider, provider) {
-		return false, true, nil
+		return "", false, true, nil
 	}
 
 	if err := q.LockManagedOAuthWebhookScope(ctx, store.LockManagedOAuthWebhookScopeParams{
@@ -511,7 +566,7 @@ func (s *Service) activateManagedWebhook(
 		Provider:     provider,
 		TargetScope:  targetScope,
 	}); err != nil {
-		return false, false, err
+		return "", false, false, err
 	}
 	if _, err := q.GetActiveManagedOAuthWebhook(ctx, store.GetActiveManagedOAuthWebhookParams{
 		TenantID:             tenantID,
@@ -520,18 +575,175 @@ func (s *Service) activateManagedWebhook(
 		Provider:             provider,
 		TargetScope:          targetScope,
 	}); err == nil {
-		return true, false, nil
+		return "", true, false, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return false, false, err
+		return "", false, false, err
 	}
-	if _, err := q.EnableManagedWebhookEndpoint(ctx, store.EnableManagedWebhookEndpointParams{
+
+	id := ids.New("mwhp")
+	if _, err := q.InsertManagedOAuthWebhookProvision(ctx, store.InsertManagedOAuthWebhookProvisionParams{
+		ID:                   id,
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		ConnectionRevision:   expectedRevision,
+		UpstreamConnectionID: expectedUpstream,
+		WebhookEndpointID:    endpointID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+		ExpiresAt:            pgtype.Timestamptz{Time: time.Now().UTC().Add(inflightManagedWebhookProvisionTTL), Valid: true},
+	}); err != nil {
+		return "", false, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", false, false, err
+	}
+	return id, false, false, nil
+}
+
+func (s *Service) activateManagedWebhook(
+	ctx context.Context,
+	provisionID, tenantID, ownerActorID, expectedAccountID, connID string,
+	expectedRevision int64,
+	expectedUpstream, endpointID, provider, targetScope, remoteWebhookID string,
+) (reusedByRace bool, connStale bool, cleanupID string, err error) {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	tx, err := s.pool.Begin(persistCtx)
+	if err != nil {
+		return false, false, "", err
+	}
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	q := store.New(tx)
+
+	enqueueCleanupAndAbortInTx := func() (string, error) {
+		var cid string
+		if strings.TrimSpace(expectedUpstream) != "" && strings.TrimSpace(remoteWebhookID) != "" {
+			row, cerr := q.InsertManagedOAuthWebhookCleanup(persistCtx, store.InsertManagedOAuthWebhookCleanupParams{
+				ID:                   ids.New("mwhc"),
+				TenantID:             tenantID,
+				OwnerActorID:         ownerActorID,
+				ExternalConnectionID: pgtype.Text{String: connID, Valid: strings.TrimSpace(connID) != ""},
+				UpstreamConnectionID: expectedUpstream,
+				Provider:             provider,
+				TargetScope:          targetScope,
+				RemoteWebhookID:      remoteWebhookID,
+			})
+			if cerr != nil {
+				return "", cerr
+			}
+			if jerr := jobs.InsertTx(persistCtx, tx, RemoteWebhookCleanupArgs{CleanupID: row.ID}, nil); jerr != nil {
+				return "", jerr
+			}
+			cid = row.ID
+		}
+		if strings.TrimSpace(provisionID) != "" {
+			if uerr := q.UpdateManagedOAuthWebhookProvisionStatus(persistCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+				Status: "aborted",
+				ID:     provisionID,
+			}); uerr != nil {
+				return "", uerr
+			}
+		}
+		if cerr := tx.Commit(persistCtx); cerr != nil {
+			return "", cerr
+		}
+		return cid, nil
+	}
+
+	// Canonical lock order: lock external_connections FOR UPDATE BEFORE
+	// LockManagedOAuthWebhookScope so concurrent Disconnect cannot deadlock
+	// or commit an active managed webhook onto an inactive connection.
+	lockedConn, lockErr := q.LockExternalConnectionForOAuthProvision(persistCtx, store.LockExternalConnectionForOAuthProvisionParams{
+		OwnerActorID: ownerActorID,
+		TenantID:     tenantID,
+		ConnectionID: connID,
+	})
+	if errors.Is(lockErr, pgx.ErrNoRows) {
+		cid, cerr := enqueueCleanupAndAbortInTx()
+		return false, true, cid, cerr
+	}
+	if lockErr != nil {
+		return false, false, "", lockErr
+	}
+	if lockedConn.Status != "active" ||
+		lockedConn.Revision != expectedRevision ||
+		lockedConn.UpstreamConnectionID != expectedUpstream ||
+		lockedConn.AccountID != expectedAccountID ||
+		!strings.EqualFold(lockedConn.Provider, provider) {
+		cid, cerr := enqueueCleanupAndAbortInTx()
+		return false, true, cid, cerr
+	}
+
+	if err := q.LockManagedOAuthWebhookScope(persistCtx, store.LockManagedOAuthWebhookScopeParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		Provider:     provider,
+		TargetScope:  targetScope,
+	}); err != nil {
+		return false, false, "", err
+	}
+	if _, err := q.GetActiveManagedOAuthWebhook(persistCtx, store.GetActiveManagedOAuthWebhookParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+	}); err == nil {
+		cid, cerr := enqueueCleanupAndAbortInTx()
+		return true, false, cid, cerr
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return false, false, "", err
+	}
+
+	// Defense-in-depth: if a stale managed_oauth_webhooks row for an older
+	// revision still exists for this scope, enqueue cleanup for its old remote
+	// webhook ID and settle/delete its old local endpoint before replacing it.
+	if existing, existErr := q.GetManagedOAuthWebhookByScope(persistCtx, store.GetManagedOAuthWebhookByScopeParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+	}); existErr == nil {
+		if strings.TrimSpace(existing.RemoteWebhookID) != "" && existing.RemoteWebhookID != remoteWebhookID {
+			oldCleanup, cerr := q.InsertManagedOAuthWebhookCleanup(persistCtx, store.InsertManagedOAuthWebhookCleanupParams{
+				ID:                   ids.New("mwhc"),
+				TenantID:             existing.TenantID,
+				OwnerActorID:         existing.OwnerActorID,
+				ExternalConnectionID: pgtype.Text{String: connID, Valid: true},
+				UpstreamConnectionID: expectedUpstream,
+				Provider:             existing.Provider,
+				TargetScope:          existing.TargetScope,
+				RemoteWebhookID:      existing.RemoteWebhookID,
+			})
+			if cerr != nil {
+				return false, false, "", cerr
+			}
+			if jerr := jobs.InsertTx(persistCtx, tx, RemoteWebhookCleanupArgs{CleanupID: oldCleanup.ID}, nil); jerr != nil {
+				return false, false, "", jerr
+			}
+		}
+		if existing.WebhookEndpointID != "" && existing.WebhookEndpointID != endpointID {
+			if serr := SettleEndpointsTx(persistCtx, tx, q, []string{existing.WebhookEndpointID}, true, "canceled: managed OAuth webhook replaced", "managed OAuth webhook replaced"); serr != nil {
+				return false, false, "", serr
+			}
+			if _, derr := q.DeleteWebhookEndpointsByIDs(persistCtx, []string{existing.WebhookEndpointID}); derr != nil {
+				return false, false, "", derr
+			}
+		}
+	} else if !errors.Is(existErr, pgx.ErrNoRows) {
+		return false, false, "", existErr
+	}
+
+	if _, err := q.EnableManagedWebhookEndpoint(persistCtx, store.EnableManagedWebhookEndpointParams{
 		ID:           endpointID,
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 	}); err != nil {
-		return false, false, err
+		return false, false, "", err
 	}
-	if _, err := q.UpsertManagedOAuthWebhook(ctx, store.UpsertManagedOAuthWebhookParams{
+	if _, err := q.UpsertManagedOAuthWebhook(persistCtx, store.UpsertManagedOAuthWebhookParams{
 		ID:                   ids.New("mwh"),
 		TenantID:             tenantID,
 		OwnerActorID:         ownerActorID,
@@ -542,9 +754,17 @@ func (s *Service) activateManagedWebhook(
 		TargetScope:          targetScope,
 		RemoteWebhookID:      remoteWebhookID,
 	}); err != nil {
-		return false, false, err
+		return false, false, "", err
 	}
-	return false, false, tx.Commit(ctx)
+	if strings.TrimSpace(provisionID) != "" {
+		if err := q.UpdateManagedOAuthWebhookProvisionStatus(persistCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+			Status: "completed",
+			ID:     provisionID,
+		}); err != nil {
+			return false, false, "", err
+		}
+	}
+	return false, false, "", tx.Commit(persistCtx)
 }
 
 const (
@@ -603,7 +823,7 @@ func AddJobWorkers(workers *river.Workers, service *Service, logger *slog.Logger
 
 func (s *Service) enqueueAndAttemptRemoteCleanup(
 	ctx context.Context,
-	tenantID, ownerActorID, connID, upstreamConnectionID, provider, targetScope, remoteWebhookID string,
+	provisionID, tenantID, ownerActorID, connID, upstreamConnectionID, provider, targetScope, remoteWebhookID string,
 ) {
 	if s == nil || s.pool == nil || strings.TrimSpace(upstreamConnectionID) == "" || strings.TrimSpace(remoteWebhookID) == "" {
 		return
@@ -631,6 +851,14 @@ func (s *Service) enqueueAndAttemptRemoteCleanup(
 	}
 	if err := jobs.InsertTx(cleanupCtx, tx, RemoteWebhookCleanupArgs{CleanupID: row.ID}, nil); err != nil {
 		return
+	}
+	if strings.TrimSpace(provisionID) != "" {
+		if err := q.UpdateManagedOAuthWebhookProvisionStatus(cleanupCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+			Status: "aborted",
+			ID:     provisionID,
+		}); err != nil {
+			return
+		}
 	}
 	if err := tx.Commit(cleanupCtx); err != nil {
 		return
@@ -672,14 +900,30 @@ func (s *Service) ProcessManagedWebhookCleanup(ctx context.Context, cleanupID st
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 
-	var delErr error
-	switch strings.ToLower(strings.TrimSpace(row.Provider)) {
-	case "github":
-		if owner, repo, ok := splitGitHubRepoScope(row.TargetScope); ok {
-			delErr = oauthClient.DeleteGitHubRepoWebhook(callCtx, row.UpstreamConnectionID, owner, repo, row.RemoteWebhookID)
+	deleteWithUpstream := func(upstreamID string) error {
+		switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+		case "github":
+			if owner, repo, ok := splitGitHubRepoScope(row.TargetScope); ok {
+				return oauthClient.DeleteGitHubRepoWebhook(callCtx, upstreamID, owner, repo, row.RemoteWebhookID)
+			}
+		case "linear":
+			return oauthClient.DeleteLinearWebhook(callCtx, upstreamID, row.RemoteWebhookID)
 		}
-	case "linear":
-		delErr = oauthClient.DeleteLinearWebhook(callCtx, row.UpstreamConnectionID, row.RemoteWebhookID)
+		return nil
+	}
+	delErr := deleteWithUpstream(row.UpstreamConnectionID)
+	if delErr != nil && row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
+		if activeUpstream, uerr := store.New(s.pool).GetActiveConnectionUpstreamByID(callCtx, row.ExternalConnectionID.String); uerr == nil &&
+			strings.TrimSpace(activeUpstream) != "" &&
+			activeUpstream != row.UpstreamConnectionID {
+			if fallbackErr := deleteWithUpstream(activeUpstream); fallbackErr == nil {
+				delErr = nil
+			} else if status, ok := composio.ErrorStatus(fallbackErr); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+				delErr = nil
+			} else if composio.IsLinearNotFoundError(fallbackErr) {
+				delErr = nil
+			}
+		}
 	}
 	if delErr != nil {
 		if status, ok := composio.ErrorStatus(delErr); ok && (status == http.StatusNotFound || status == http.StatusGone) {

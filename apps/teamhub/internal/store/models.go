@@ -1484,6 +1484,7 @@ type ExternalChannelBinding struct {
 	CreatedByActorID       string             `json:"created_by_actor_id"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	Revision               int64              `json:"revision"`
 }
 
 type ExternalChannelInboundDedupe struct {
@@ -1977,6 +1978,22 @@ type ManagedOauthWebhookCleanup struct {
 	Attempts             int32              `json:"attempts"`
 	LastErrorCode        string             `json:"last_error_code"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ManagedOauthWebhookProvision struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	ExternalConnectionID string             `json:"external_connection_id"`
+	ConnectionRevision   int64              `json:"connection_revision"`
+	UpstreamConnectionID string             `json:"upstream_connection_id"`
+	WebhookEndpointID    string             `json:"webhook_endpoint_id"`
+	Provider             string             `json:"provider"`
+	TargetScope          string             `json:"target_scope"`
+	Status               string             `json:"status"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt            pgtype.Timestamptz `json:"expires_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
@@ -3019,12 +3036,13 @@ type RoutineRun struct {
 	FoldedEventCount         int32              `json:"folded_event_count"`
 	FoldKey                  pgtype.Text        `json:"fold_key"`
 	RoutineRevision          pgtype.Int8        `json:"routine_revision"`
-	ResultsToMode            string             `json:"results_to_mode"`
+	ResultsToMode            pgtype.Text        `json:"results_to_mode"`
 	ResultsToTarget          pgtype.Text        `json:"results_to_target"`
 	ResultsToOwnerActorID    pgtype.Text        `json:"results_to_owner_actor_id"`
 	ResultsToBindingSnapshot []byte             `json:"results_to_binding_snapshot"`
 	ExternalDeliveryStatus   pgtype.Text        `json:"external_delivery_status"`
 	ExternalDeliveryDetail   string             `json:"external_delivery_detail"`
+	WebhookEndpointID        pgtype.Text        `json:"webhook_endpoint_id"`
 }
 
 type RoutineRunMessage struct {

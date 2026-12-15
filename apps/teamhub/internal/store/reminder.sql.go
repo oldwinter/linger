@@ -185,31 +185,32 @@ SET cadence_kind = 'once_wait',
     wait_event_key = $3::text,
     wait_event_kinds = $4::text[],
     event_rules = NULL,
-    event_owner_actor_id = NULL,
-    next_run_at = $5::timestamptz,
-    event_upgrade_rollback_cadence = $6::jsonb,
+    event_owner_actor_id = $5::text,
+    next_run_at = $6::timestamptz,
+    event_upgrade_rollback_cadence = $7::jsonb,
     event_upgrade_dismissed_at = NULL,
     enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
-WHERE id = $7::text
-  AND tenant_id = $8::text
-  AND room_id = $9::text
-  AND revision = $10::bigint
+WHERE id = $8::text
+  AND tenant_id = $9::text
+  AND room_id = $10::text
+  AND revision = $11::bigint
 RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence, rrule, rrule_dtstart, rrule_fire_count, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
 `
 
 type ApplyRoomReminderEventUpgradeParams struct {
-	RunAt            pgtype.Timestamptz `json:"run_at"`
-	WaitEventSource  string             `json:"wait_event_source"`
-	WaitEventKey     string             `json:"wait_event_key"`
-	WaitEventKinds   []string           `json:"wait_event_kinds"`
-	NextRunAt        pgtype.Timestamptz `json:"next_run_at"`
-	RollbackCadence  []byte             `json:"rollback_cadence"`
-	ID               string             `json:"id"`
-	TenantID         string             `json:"tenant_id"`
-	RoomID           string             `json:"room_id"`
-	ExpectedRevision int64              `json:"expected_revision"`
+	RunAt             pgtype.Timestamptz `json:"run_at"`
+	WaitEventSource   string             `json:"wait_event_source"`
+	WaitEventKey      string             `json:"wait_event_key"`
+	WaitEventKinds    []string           `json:"wait_event_kinds"`
+	EventOwnerActorID string             `json:"event_owner_actor_id"`
+	NextRunAt         pgtype.Timestamptz `json:"next_run_at"`
+	RollbackCadence   []byte             `json:"rollback_cadence"`
+	ID                string             `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	RoomID            string             `json:"room_id"`
+	ExpectedRevision  int64              `json:"expected_revision"`
 }
 
 func (q *Queries) ApplyRoomReminderEventUpgrade(ctx context.Context, arg ApplyRoomReminderEventUpgradeParams) (RoomReminder, error) {
@@ -218,6 +219,7 @@ func (q *Queries) ApplyRoomReminderEventUpgrade(ctx context.Context, arg ApplyRo
 		arg.WaitEventSource,
 		arg.WaitEventKey,
 		arg.WaitEventKinds,
+		arg.EventOwnerActorID,
 		arg.NextRunAt,
 		arg.RollbackCadence,
 		arg.ID,
@@ -381,6 +383,37 @@ type CancelRoutineQueuedRunInputsParams struct {
 
 func (q *Queries) CancelRoutineQueuedRunInputs(ctx context.Context, arg CancelRoutineQueuedRunInputsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, cancelRoutineQueuedRunInputs, arg.ContextKey, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const cancelRoutineRunMessagesForRoomAgents = `-- name: CancelRoutineRunMessagesForRoomAgents :execrows
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+SELECT message.tenant_id, message.room_id, membership.actor_id, message.id
+FROM routine_run_messages rrm
+JOIN messages message
+  ON message.id = rrm.message_id
+ AND message.tenant_id = rrm.tenant_id
+JOIN active_room_members membership
+  ON membership.room_id = coalesce((SELECT parent_room_id FROM rooms WHERE id = message.room_id), message.room_id)
+JOIN actors agent
+  ON agent.id = membership.actor_id
+ AND agent.tenant_id = message.tenant_id
+ AND agent.kind = 'agent'
+WHERE rrm.routine_run_id = $1::text
+  AND rrm.tenant_id = $2::text
+ON CONFLICT DO NOTHING
+`
+
+type CancelRoutineRunMessagesForRoomAgentsParams struct {
+	RoutineRunID string `json:"routine_run_id"`
+	TenantID     string `json:"tenant_id"`
+}
+
+func (q *Queries) CancelRoutineRunMessagesForRoomAgents(ctx context.Context, arg CancelRoutineRunMessagesForRoomAgentsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelRoutineRunMessagesForRoomAgents, arg.RoutineRunID, arg.TenantID)
 	if err != nil {
 		return 0, err
 	}
@@ -974,7 +1007,7 @@ SET status = $1::text,
 WHERE id = $5::text
   AND tenant_id = $6::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 `
 
 type FinalizeRoutineRunDeliveryParams struct {
@@ -1022,6 +1055,7 @@ func (q *Queries) FinalizeRoutineRunDelivery(ctx context.Context, arg FinalizeRo
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -1074,6 +1108,7 @@ WHERE id = $4::text
   AND enabled
   AND lower(wait_event_source) = $6::text
   AND lower(wait_event_key) = $7::text
+  AND room_reminders.event_owner_actor_id = $8::text
   AND EXISTS (
       SELECT 1
       FROM rooms room
@@ -1594,7 +1629,7 @@ func (q *Queries) GetLatestActiveHumanMessageAuthorID(ctx context.Context, arg G
 }
 
 const getLatestRunningRoutineRun = `-- name: GetLatestRunningRoutineRun :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
@@ -1640,6 +1675,7 @@ func (q *Queries) GetLatestRunningRoutineRun(ctx context.Context, arg GetLatestR
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -1763,7 +1799,8 @@ func (q *Queries) GetOwnerActiveGrantedExternalConnectionByID(ctx context.Contex
 
 const getOwnerActiveIMChannelBindingByID = `-- name: GetOwnerActiveIMChannelBindingByID :one
 SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
-       coalesce(outbound_room_id, '')::text AS outbound_room_id
+       coalesce(outbound_room_id, '')::text AS outbound_room_id,
+       encode(sha256(sealed_credentials), 'hex')::text AS credential_digest
 FROM im_channel_bindings
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -1778,13 +1815,14 @@ type GetOwnerActiveIMChannelBindingByIDParams struct {
 }
 
 type GetOwnerActiveIMChannelBindingByIDRow struct {
-	ID             string `json:"id"`
-	TenantID       string `json:"tenant_id"`
-	AccountID      string `json:"account_id"`
-	HumanActorID   string `json:"human_actor_id"`
-	Provider       string `json:"provider"`
-	Enabled        bool   `json:"enabled"`
-	OutboundRoomID string `json:"outbound_room_id"`
+	ID               string `json:"id"`
+	TenantID         string `json:"tenant_id"`
+	AccountID        string `json:"account_id"`
+	HumanActorID     string `json:"human_actor_id"`
+	Provider         string `json:"provider"`
+	Enabled          bool   `json:"enabled"`
+	OutboundRoomID   string `json:"outbound_room_id"`
+	CredentialDigest string `json:"credential_digest"`
 }
 
 func (q *Queries) GetOwnerActiveIMChannelBindingByID(ctx context.Context, arg GetOwnerActiveIMChannelBindingByIDParams) (GetOwnerActiveIMChannelBindingByIDRow, error) {
@@ -1798,6 +1836,7 @@ func (q *Queries) GetOwnerActiveIMChannelBindingByID(ctx context.Context, arg Ge
 		&i.Provider,
 		&i.Enabled,
 		&i.OutboundRoomID,
+		&i.CredentialDigest,
 	)
 	return i, err
 }
@@ -1813,7 +1852,10 @@ SELECT binding.id,
        binding.owner_external_user_id,
        binding.default_room_id,
        binding.credential_metadata_json,
-       binding.created_by_actor_id
+       binding.created_by_actor_id,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest
 FROM external_channel_bindings binding
 JOIN agent_registrations reg
   ON reg.actor_id = binding.agent_actor_id
@@ -1836,17 +1878,20 @@ type GetOwnerExternalChannelBindingByIDParams struct {
 }
 
 type GetOwnerExternalChannelBindingByIDRow struct {
-	ID                     string      `json:"id"`
-	AgentActorID           string      `json:"agent_actor_id"`
-	Provider               string      `json:"provider"`
-	WorkspaceID            string      `json:"workspace_id"`
-	WorkspaceName          string      `json:"workspace_name"`
-	ExternalBotID          string      `json:"external_bot_id"`
-	ExternalBotHandle      string      `json:"external_bot_handle"`
-	OwnerExternalUserID    string      `json:"owner_external_user_id"`
-	DefaultRoomID          pgtype.Text `json:"default_room_id"`
-	CredentialMetadataJson []byte      `json:"credential_metadata_json"`
-	CreatedByActorID       string      `json:"created_by_actor_id"`
+	ID                     string             `json:"id"`
+	AgentActorID           string             `json:"agent_actor_id"`
+	Provider               string             `json:"provider"`
+	WorkspaceID            string             `json:"workspace_id"`
+	WorkspaceName          string             `json:"workspace_name"`
+	ExternalBotID          string             `json:"external_bot_id"`
+	ExternalBotHandle      string             `json:"external_bot_handle"`
+	OwnerExternalUserID    string             `json:"owner_external_user_id"`
+	DefaultRoomID          pgtype.Text        `json:"default_room_id"`
+	CredentialMetadataJson []byte             `json:"credential_metadata_json"`
+	CreatedByActorID       string             `json:"created_by_actor_id"`
+	BindingRevision        int64              `json:"binding_revision"`
+	BindingUpdatedAt       pgtype.Timestamptz `json:"binding_updated_at"`
+	CredentialDigest       string             `json:"credential_digest"`
 }
 
 func (q *Queries) GetOwnerExternalChannelBindingByID(ctx context.Context, arg GetOwnerExternalChannelBindingByIDParams) (GetOwnerExternalChannelBindingByIDRow, error) {
@@ -1864,6 +1909,9 @@ func (q *Queries) GetOwnerExternalChannelBindingByID(ctx context.Context, arg Ge
 		&i.DefaultRoomID,
 		&i.CredentialMetadataJson,
 		&i.CreatedByActorID,
+		&i.BindingRevision,
+		&i.BindingUpdatedAt,
+		&i.CredentialDigest,
 	)
 	return i, err
 }
@@ -2253,7 +2301,7 @@ func (q *Queries) GetRoutineLatestOccurrenceState(ctx context.Context, arg GetRo
 }
 
 const getRoutineRun = `-- name: GetRoutineRun :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
@@ -2302,6 +2350,7 @@ func (q *Queries) GetRoutineRun(ctx context.Context, arg GetRoutineRunParams) (R
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -2454,7 +2503,7 @@ func (q *Queries) GetRoutineRunActiveLocalRun(ctx context.Context, arg GetRoutin
 }
 
 const getRoutineRunByID = `-- name: GetRoutineRunByID :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -2494,6 +2543,7 @@ func (q *Queries) GetRoutineRunByID(ctx context.Context, arg GetRoutineRunByIDPa
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -2636,16 +2686,10 @@ SELECT EXISTS (
     WHERE tenant_id = $1::text
       AND owner_actor_id = $2::text
       AND provider = $3::text
-      AND external_message_id = $4::text
+      AND workspace_id = $4::text
+      AND external_channel_id = $5::text
+      AND external_message_id = $6::text
       AND status = 'delivered'
-      AND (
-          (provider = 'slack'
-           AND workspace_id = $5::text
-           AND external_channel_id = $6::text)
-          OR (provider <> 'slack'
-              AND ($5::text = '' OR workspace_id = '' OR workspace_id = $5::text)
-              AND ($6::text = '' OR external_channel_id = $6::text))
-      )
 )::boolean
 `
 
@@ -2653,23 +2697,23 @@ type HasRoutineExternalDeliveryReceiptParams struct {
 	TenantID          string `json:"tenant_id"`
 	OwnerActorID      string `json:"owner_actor_id"`
 	Provider          string `json:"provider"`
-	ExternalMessageID string `json:"external_message_id"`
 	WorkspaceID       string `json:"workspace_id"`
 	ExternalChannelID string `json:"external_channel_id"`
+	ExternalMessageID string `json:"external_message_id"`
 }
 
 // Anti-loop check: reports whether an inbound Slack message ts or Linear
-// comment ID was written by LingerX external results_to delivery, strictly
-// scoped by owner, workspace, and channel so receipts never suppress unrelated
-// Slack channels or workspaces.
+// comment ID was written by LingerX external results_to delivery, matching the
+// exact 6-tuple (tenant, owner, provider, workspace, channel, message) without
+// wildcarding missing workspace or channel values.
 func (q *Queries) HasRoutineExternalDeliveryReceipt(ctx context.Context, arg HasRoutineExternalDeliveryReceiptParams) (bool, error) {
 	row := q.db.QueryRow(ctx, hasRoutineExternalDeliveryReceipt,
 		arg.TenantID,
 		arg.OwnerActorID,
 		arg.Provider,
-		arg.ExternalMessageID,
 		arg.WorkspaceID,
 		arg.ExternalChannelID,
+		arg.ExternalMessageID,
 	)
 	var column_1 bool
 	err := row.Scan(&column_1)
@@ -2680,23 +2724,25 @@ const incrementRoutineRunFoldedEventCount = `-- name: IncrementRoutineRunFoldedE
 UPDATE routine_runs
 SET folded_event_count = folded_event_count + 1,
     summary = CASE WHEN $1::text <> '' THEN $1::text ELSE summary END,
+    webhook_endpoint_id = COALESCE(webhook_endpoint_id, $2::text),
     updated_at = clock_timestamp()
-WHERE id = $2::text
-  AND routine_id = $3::text
-  AND tenant_id = $4::text
-  AND routine_revision = $5::bigint
+WHERE id = $3::text
+  AND routine_id = $4::text
+  AND tenant_id = $5::text
+  AND routine_revision = $6::bigint
   AND status = 'running'
   AND cancellation_requested_at IS NULL
   AND folded_event_count < 20
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 `
 
 type IncrementRoutineRunFoldedEventCountParams struct {
-	Summary         string `json:"summary"`
-	ID              string `json:"id"`
-	RoutineID       string `json:"routine_id"`
-	TenantID        string `json:"tenant_id"`
-	RoutineRevision int64  `json:"routine_revision"`
+	Summary           string      `json:"summary"`
+	WebhookEndpointID pgtype.Text `json:"webhook_endpoint_id"`
+	ID                string      `json:"id"`
+	RoutineID         string      `json:"routine_id"`
+	TenantID          string      `json:"tenant_id"`
+	RoutineRevision   int64       `json:"routine_revision"`
 }
 
 // Atomically increments folded_event_count on an active, non-canceling running
@@ -2705,6 +2751,7 @@ type IncrementRoutineRunFoldedEventCountParams struct {
 func (q *Queries) IncrementRoutineRunFoldedEventCount(ctx context.Context, arg IncrementRoutineRunFoldedEventCountParams) (RoutineRun, error) {
 	row := q.db.QueryRow(ctx, incrementRoutineRunFoldedEventCount,
 		arg.Summary,
+		arg.WebhookEndpointID,
 		arg.ID,
 		arg.RoutineID,
 		arg.TenantID,
@@ -2737,6 +2784,7 @@ func (q *Queries) IncrementRoutineRunFoldedEventCount(ctx context.Context, arg I
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -2858,7 +2906,8 @@ INSERT INTO routine_runs (
     id, tenant_id, room_id, routine_id, trigger_kind, status,
     started_at, finished_at, summary, error_message,
     trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision,
-    results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
+    results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot,
+    webhook_endpoint_id
 ) VALUES (
     $1::text,
     $2::text,
@@ -2878,9 +2927,10 @@ INSERT INTO routine_runs (
     coalesce(nullif($16::text, ''), 'room'),
     $17::text,
     $18::text,
-    $19::jsonb
+    $19::jsonb,
+    $20::text
 )
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 `
 
 type InsertRoutineRunParams struct {
@@ -2903,6 +2953,7 @@ type InsertRoutineRunParams struct {
 	ResultsToTarget          pgtype.Text        `json:"results_to_target"`
 	ResultsToOwnerActorID    pgtype.Text        `json:"results_to_owner_actor_id"`
 	ResultsToBindingSnapshot []byte             `json:"results_to_binding_snapshot"`
+	WebhookEndpointID        pgtype.Text        `json:"webhook_endpoint_id"`
 }
 
 func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunParams) (RoutineRun, error) {
@@ -2926,6 +2977,7 @@ func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunPara
 		arg.ResultsToTarget,
 		arg.ResultsToOwnerActorID,
 		arg.ResultsToBindingSnapshot,
+		arg.WebhookEndpointID,
 	)
 	var i RoutineRun
 	err := row.Scan(
@@ -2954,6 +3006,7 @@ func (q *Queries) InsertRoutineRun(ctx context.Context, arg InsertRoutineRunPara
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -3726,6 +3779,7 @@ WHERE reminder.tenant_id = $1::text
   AND reminder.enabled
   AND reminder.wait_event_source = $2::text
   AND reminder.wait_event_key = $3::text
+  AND reminder.event_owner_actor_id = $4::text
   AND EXISTS (
       SELECT 1
       FROM active_room_members member
@@ -4011,7 +4065,10 @@ SELECT binding.id,
        binding.default_room_id,
        binding.credentials_ciphertext,
        binding.credential_metadata_json,
-       binding.created_by_actor_id
+       binding.created_by_actor_id,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest
 FROM external_channel_bindings binding
 JOIN agent_registrations reg
   ON reg.actor_id = binding.agent_actor_id
@@ -4033,18 +4090,21 @@ type ListOwnerActiveExternalChannelBindingsParams struct {
 }
 
 type ListOwnerActiveExternalChannelBindingsRow struct {
-	ID                     string      `json:"id"`
-	AgentActorID           string      `json:"agent_actor_id"`
-	Provider               string      `json:"provider"`
-	WorkspaceID            string      `json:"workspace_id"`
-	WorkspaceName          string      `json:"workspace_name"`
-	ExternalBotID          string      `json:"external_bot_id"`
-	ExternalBotHandle      string      `json:"external_bot_handle"`
-	OwnerExternalUserID    string      `json:"owner_external_user_id"`
-	DefaultRoomID          pgtype.Text `json:"default_room_id"`
-	CredentialsCiphertext  []byte      `json:"credentials_ciphertext"`
-	CredentialMetadataJson []byte      `json:"credential_metadata_json"`
-	CreatedByActorID       string      `json:"created_by_actor_id"`
+	ID                     string             `json:"id"`
+	AgentActorID           string             `json:"agent_actor_id"`
+	Provider               string             `json:"provider"`
+	WorkspaceID            string             `json:"workspace_id"`
+	WorkspaceName          string             `json:"workspace_name"`
+	ExternalBotID          string             `json:"external_bot_id"`
+	ExternalBotHandle      string             `json:"external_bot_handle"`
+	OwnerExternalUserID    string             `json:"owner_external_user_id"`
+	DefaultRoomID          pgtype.Text        `json:"default_room_id"`
+	CredentialsCiphertext  []byte             `json:"credentials_ciphertext"`
+	CredentialMetadataJson []byte             `json:"credential_metadata_json"`
+	CreatedByActorID       string             `json:"created_by_actor_id"`
+	BindingRevision        int64              `json:"binding_revision"`
+	BindingUpdatedAt       pgtype.Timestamptz `json:"binding_updated_at"`
+	CredentialDigest       string             `json:"credential_digest"`
 }
 
 // Active external_channel_bindings strictly owned or sponsored by owner_actor_id
@@ -4071,6 +4131,9 @@ func (q *Queries) ListOwnerActiveExternalChannelBindings(ctx context.Context, ar
 			&i.CredentialsCiphertext,
 			&i.CredentialMetadataJson,
 			&i.CreatedByActorID,
+			&i.BindingRevision,
+			&i.BindingUpdatedAt,
+			&i.CredentialDigest,
 		); err != nil {
 			return nil, err
 		}
@@ -4179,7 +4242,11 @@ SELECT DISTINCT
        binding.provider,
        binding.workspace_id,
        binding.external_bot_id,
+       binding.external_bot_handle,
        binding.credential_metadata_json,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest,
        link.channel_id
 FROM external_conversation_links link
 JOIN external_channel_bindings binding
@@ -4209,13 +4276,17 @@ type ListOwnerExternalChannelLinksForChannelParams struct {
 }
 
 type ListOwnerExternalChannelLinksForChannelRow struct {
-	BindingID              string `json:"binding_id"`
-	AgentActorID           string `json:"agent_actor_id"`
-	Provider               string `json:"provider"`
-	WorkspaceID            string `json:"workspace_id"`
-	ExternalBotID          string `json:"external_bot_id"`
-	CredentialMetadataJson []byte `json:"credential_metadata_json"`
-	ChannelID              string `json:"channel_id"`
+	BindingID              string             `json:"binding_id"`
+	AgentActorID           string             `json:"agent_actor_id"`
+	Provider               string             `json:"provider"`
+	WorkspaceID            string             `json:"workspace_id"`
+	ExternalBotID          string             `json:"external_bot_id"`
+	ExternalBotHandle      string             `json:"external_bot_handle"`
+	CredentialMetadataJson []byte             `json:"credential_metadata_json"`
+	BindingRevision        int64              `json:"binding_revision"`
+	BindingUpdatedAt       pgtype.Timestamptz `json:"binding_updated_at"`
+	CredentialDigest       string             `json:"credential_digest"`
+	ChannelID              string             `json:"channel_id"`
 }
 
 // Lists every active, unmuted external_conversation_links binding matching
@@ -4235,7 +4306,11 @@ func (q *Queries) ListOwnerExternalChannelLinksForChannel(ctx context.Context, a
 			&i.Provider,
 			&i.WorkspaceID,
 			&i.ExternalBotID,
+			&i.ExternalBotHandle,
 			&i.CredentialMetadataJson,
+			&i.BindingRevision,
+			&i.BindingUpdatedAt,
+			&i.CredentialDigest,
 			&i.ChannelID,
 		); err != nil {
 			return nil, err
@@ -4317,7 +4392,8 @@ SELECT 'connection'::text AS origin,
        coalesce(conn.identity_label, '')::text AS identity_label,
        coalesce(conn.remote_principal_key, '')::text AS principal_key,
        ''::text AS bot_id,
-       ''::text AS bot_handle
+       ''::text AS bot_handle,
+       false::boolean AS anti_self_only
 FROM actors owner_actor
 JOIN external_connections conn
   ON conn.account_id = owner_actor.account_id
@@ -4341,7 +4417,12 @@ SELECT 'channel_binding'::text AS origin,
        ''::text AS identity_label,
        ''::text AS principal_key,
        coalesce(binding.external_bot_id, '')::text AS bot_id,
-       coalesce(binding.external_bot_handle, '')::text AS bot_handle
+       coalesce(binding.external_bot_handle, '')::text AS bot_handle,
+       (NOT (
+           binding.created_by_actor_id = $1::text
+           OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = $1::text)
+           OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = $1::text)
+       ))::boolean AS anti_self_only
 FROM external_channel_bindings binding
 JOIN agent_registrations reg
   ON reg.actor_id = binding.agent_actor_id
@@ -4385,6 +4466,7 @@ type ListOwnerExternalIdentitiesForSourceRow struct {
 	PrincipalKey   string `json:"principal_key"`
 	BotID          string `json:"bot_id"`
 	BotHandle      string `json:"bot_handle"`
+	AntiSelfOnly   bool   `json:"anti_self_only"`
 }
 
 // Read-only lookup of verified Owner and Bot external identities for one
@@ -4410,6 +4492,7 @@ func (q *Queries) ListOwnerExternalIdentitiesForSource(ctx context.Context, arg 
 			&i.PrincipalKey,
 			&i.BotID,
 			&i.BotHandle,
+			&i.AntiSelfOnly,
 		); err != nil {
 			return nil, err
 		}
@@ -4863,7 +4946,7 @@ func (q *Queries) ListRoutineRunMessageIDs(ctx context.Context, arg ListRoutineR
 }
 
 const listRoutineRuns = `-- name: ListRoutineRuns :many
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
@@ -4927,6 +5010,7 @@ func (q *Queries) ListRoutineRuns(ctx context.Context, arg ListRoutineRunsParams
 			&i.ResultsToBindingSnapshot,
 			&i.ExternalDeliveryStatus,
 			&i.ExternalDeliveryDetail,
+			&i.WebhookEndpointID,
 		); err != nil {
 			return nil, err
 		}
@@ -4939,7 +5023,7 @@ func (q *Queries) ListRoutineRuns(ctx context.Context, arg ListRoutineRunsParams
 }
 
 const listRunningRoutineRunsByFoldKey = `-- name: ListRunningRoutineRunsByFoldKey :many
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE routine_id = $1::text
   AND tenant_id = $2::text
@@ -5001,6 +5085,62 @@ func (q *Queries) ListRunningRoutineRunsByFoldKey(ctx context.Context, arg ListR
 			&i.ResultsToBindingSnapshot,
 			&i.ExternalDeliveryStatus,
 			&i.ExternalDeliveryDetail,
+			&i.WebhookEndpointID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStrandedDispatchingExternalDeliveries = `-- name: ListStrandedDispatchingExternalDeliveries :many
+SELECT id, tenant_id, routine_id, routine_run_id, owner_actor_id, delivery_mode, target_ref, provider, workspace_id, external_channel_id, external_message_id, bot_actor_id, binding_snapshot, idempotency_key, dispatch_attempts, dispatched_at, status, error_detail, created_at, updated_at
+FROM routine_external_deliveries
+WHERE status = 'dispatching'
+  AND coalesce(dispatched_at, updated_at) <= $1::timestamptz
+ORDER BY coalesce(dispatched_at, updated_at) ASC, id ASC
+LIMIT $2::int
+`
+
+type ListStrandedDispatchingExternalDeliveriesParams struct {
+	Cutoff    pgtype.Timestamptz `json:"cutoff"`
+	ListLimit int32              `json:"list_limit"`
+}
+
+func (q *Queries) ListStrandedDispatchingExternalDeliveries(ctx context.Context, arg ListStrandedDispatchingExternalDeliveriesParams) ([]RoutineExternalDelivery, error) {
+	rows, err := q.db.Query(ctx, listStrandedDispatchingExternalDeliveries, arg.Cutoff, arg.ListLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RoutineExternalDelivery{}
+	for rows.Next() {
+		var i RoutineExternalDelivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoutineID,
+			&i.RoutineRunID,
+			&i.OwnerActorID,
+			&i.DeliveryMode,
+			&i.TargetRef,
+			&i.Provider,
+			&i.WorkspaceID,
+			&i.ExternalChannelID,
+			&i.ExternalMessageID,
+			&i.BotActorID,
+			&i.BindingSnapshot,
+			&i.IdempotencyKey,
+			&i.DispatchAttempts,
+			&i.DispatchedAt,
+			&i.Status,
+			&i.ErrorDetail,
+			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -5787,7 +5927,7 @@ func (q *Queries) LockRoutineLocalRunForUpdate(ctx context.Context, arg LockRout
 }
 
 const lockRoutineRunForUpdate = `-- name: LockRoutineRunForUpdate :one
-SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+SELECT id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 FROM routine_runs
 WHERE id = $1::text
   AND routine_id = $2::text
@@ -5837,6 +5977,7 @@ func (q *Queries) LockRoutineRunForUpdate(ctx context.Context, arg LockRoutineRu
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -5985,7 +6126,7 @@ WHERE id = $3::text
   AND routine_id = $4::text
   AND tenant_id = $5::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 `
 
 type MarkRoutineRunCancellationRequestedParams struct {
@@ -6031,6 +6172,7 @@ func (q *Queries) MarkRoutineRunCancellationRequested(ctx context.Context, arg M
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -6143,9 +6285,18 @@ func (q *Queries) RecordRoomReminderFireOutcome(ctx context.Context, arg RecordR
 const recordRoomReminderQuietRunOutcome = `-- name: RecordRoomReminderQuietRunOutcome :exec
 UPDATE room_reminders
 SET last_quiet_run_at = $1::timestamptz,
-    last_fire_status = 'skipped_quiet',
-    last_fire_at = $1::timestamptz,
-    last_fire_detail = $2::text,
+    last_fire_status = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_status
+        ELSE 'skipped_quiet'
+    END,
+    last_fire_at = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_at
+        ELSE $1::timestamptz
+    END,
+    last_fire_detail = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_detail
+        ELSE $2::text
+    END,
     updated_at = clock_timestamp()
 WHERE id = $3::text
   AND tenant_id = $4::text
@@ -7174,7 +7325,7 @@ WHERE id = $5::text
   AND routine_id = $6::text
   AND tenant_id = $7::text
   AND status = 'running'
-RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail
+RETURNING id, tenant_id, room_id, routine_id, trigger_kind, status, started_at, finished_at, cancellation_requested_at, summary, error_message, trigger_payload_summary, run_session_id, message_id, created_at, updated_at, folded_event_count, fold_key, routine_revision, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot, external_delivery_status, external_delivery_detail, webhook_endpoint_id
 `
 
 type UpdateRoutineRunTerminalParams struct {
@@ -7224,6 +7375,7 @@ func (q *Queries) UpdateRoutineRunTerminal(ctx context.Context, arg UpdateRoutin
 		&i.ResultsToBindingSnapshot,
 		&i.ExternalDeliveryStatus,
 		&i.ExternalDeliveryDetail,
+		&i.WebhookEndpointID,
 	)
 	return i, err
 }
@@ -7276,6 +7428,7 @@ WHERE id = $6::text
             AND reg.status <> 'active'
       )
   )
+  AND room_reminders.event_owner_actor_id = $9::text
   AND EXISTS (
       SELECT 1
       FROM active_room_members member

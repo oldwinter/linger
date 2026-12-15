@@ -323,22 +323,32 @@ describe("automation create/update --on CLI & rendering", () => {
       results_to_target: "ENG-88",
     });
 
-    for (const badTarget of [
-      "linear:TEAM_BAD-1",
-      "linear:ABCDEFGHIJKLMNOPQ-1",
-      "linear:ENG-0",
-      "channel:xoxb-1234567890-secret",
-      "channel:foo/bar",
-    ]) {
-      await expect(
-        normalize([
+    for (const [badTarget, secretFragment] of [
+      ["linear:TEAM_BAD-1", "TEAM_BAD-1"],
+      ["linear:ABCDEFGHIJKLMNOPQ-1", "ABCDEFGHIJKLMNOPQ-1"],
+      ["linear:ENG-0", "ENG-0"],
+      ["channel:xoxb-1234567890-secret", "xoxb-1234567890"],
+      ["channel:foo/bar", "foo/bar"],
+      ["linear:lin_api_secret_token_987654", "lin_api_secret"],
+      ["linear:ws1:lin_api_secret_token_987654", "lin_api_secret"],
+      ["https://hooks.slack.com/services/T1/B2/SECRETTOKEN", "hooks.slack.com"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        await normalize([
           "automation",
           "update",
           "routine_1",
           "--results-to",
           badTarget,
-        ]),
-      ).rejects.toThrow();
+        ]);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const rendered = JSON.stringify(caught);
+      expect(rendered).toContain("[redacted]");
+      expect(rendered).not.toContain(secretFragment);
     }
   });
 

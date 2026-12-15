@@ -186,6 +186,20 @@ func (q *Queries) EnableManagedWebhookEndpoint(ctx context.Context, arg EnableMa
 	return i, err
 }
 
+const getActiveConnectionUpstreamByID = `-- name: GetActiveConnectionUpstreamByID :one
+SELECT upstream_connection_id
+FROM external_connections
+WHERE id = $1::text
+  AND status = 'active'
+`
+
+func (q *Queries) GetActiveConnectionUpstreamByID(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, getActiveConnectionUpstreamByID, id)
+	var upstream_connection_id string
+	err := row.Scan(&upstream_connection_id)
+	return upstream_connection_id, err
+}
+
 const getActiveManagedOAuthWebhook = `-- name: GetActiveManagedOAuthWebhook :one
 SELECT m.id,
        m.tenant_id,
@@ -314,6 +328,71 @@ func (q *Queries) GetManagedOAuthWebhookByEndpoint(ctx context.Context, arg GetM
 	return i, err
 }
 
+const getManagedOAuthWebhookByScope = `-- name: GetManagedOAuthWebhookByScope :one
+SELECT m.id,
+       m.tenant_id,
+       m.owner_actor_id,
+       m.external_connection_id,
+       m.connection_revision,
+       m.webhook_endpoint_id,
+       m.provider,
+       m.target_scope,
+       m.remote_webhook_id,
+       m.status
+FROM managed_oauth_webhooks m
+WHERE m.tenant_id = $1::text
+  AND m.owner_actor_id = $2::text
+  AND m.external_connection_id = $3::text
+  AND m.provider = lower($4::text)
+  AND lower(m.target_scope) = lower($5::text)
+LIMIT 1
+`
+
+type GetManagedOAuthWebhookByScopeParams struct {
+	TenantID             string `json:"tenant_id"`
+	OwnerActorID         string `json:"owner_actor_id"`
+	ExternalConnectionID string `json:"external_connection_id"`
+	Provider             string `json:"provider"`
+	TargetScope          string `json:"target_scope"`
+}
+
+type GetManagedOAuthWebhookByScopeRow struct {
+	ID                   string `json:"id"`
+	TenantID             string `json:"tenant_id"`
+	OwnerActorID         string `json:"owner_actor_id"`
+	ExternalConnectionID string `json:"external_connection_id"`
+	ConnectionRevision   int64  `json:"connection_revision"`
+	WebhookEndpointID    string `json:"webhook_endpoint_id"`
+	Provider             string `json:"provider"`
+	TargetScope          string `json:"target_scope"`
+	RemoteWebhookID      string `json:"remote_webhook_id"`
+	Status               string `json:"status"`
+}
+
+func (q *Queries) GetManagedOAuthWebhookByScope(ctx context.Context, arg GetManagedOAuthWebhookByScopeParams) (GetManagedOAuthWebhookByScopeRow, error) {
+	row := q.db.QueryRow(ctx, getManagedOAuthWebhookByScope,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.ExternalConnectionID,
+		arg.Provider,
+		arg.TargetScope,
+	)
+	var i GetManagedOAuthWebhookByScopeRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.ExternalConnectionID,
+		&i.ConnectionRevision,
+		&i.WebhookEndpointID,
+		&i.Provider,
+		&i.TargetScope,
+		&i.RemoteWebhookID,
+		&i.Status,
+	)
+	return i, err
+}
+
 const getManagedOAuthWebhookCleanupForUpdate = `-- name: GetManagedOAuthWebhookCleanupForUpdate :one
 SELECT id, tenant_id, owner_actor_id, external_connection_id, upstream_connection_id, provider, target_scope, remote_webhook_id, status, attempts, last_error_code, created_at, updated_at
 FROM managed_oauth_webhook_cleanups
@@ -408,6 +487,23 @@ func (q *Queries) GetWebhookEndpointForOwner(ctx context.Context, arg GetWebhook
 		&i.Managed,
 	)
 	return i, err
+}
+
+const hasInflightManagedOAuthWebhookProvision = `-- name: HasInflightManagedOAuthWebhookProvision :one
+SELECT EXISTS (
+    SELECT 1
+    FROM managed_oauth_webhook_provisions
+    WHERE status = 'in_flight'
+      AND expires_at > clock_timestamp()
+      AND upstream_connection_id = $1::text
+)::boolean
+`
+
+func (q *Queries) HasInflightManagedOAuthWebhookProvision(ctx context.Context, upstreamConnectionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasInflightManagedOAuthWebhookProvision, upstreamConnectionID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const hasOwnerActiveWebhookEndpointForAdapter = `-- name: HasOwnerActiveWebhookEndpointForAdapter :one
@@ -513,6 +609,72 @@ func (q *Queries) InsertManagedOAuthWebhookCleanup(ctx context.Context, arg Inse
 		&i.Attempts,
 		&i.LastErrorCode,
 		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const insertManagedOAuthWebhookProvision = `-- name: InsertManagedOAuthWebhookProvision :one
+INSERT INTO managed_oauth_webhook_provisions (
+    id, tenant_id, owner_actor_id, external_connection_id, connection_revision,
+    upstream_connection_id, webhook_endpoint_id, provider, target_scope,
+    status, expires_at
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::bigint,
+    $6::text,
+    $7::text,
+    lower($8::text),
+    lower($9::text),
+    'in_flight',
+    $10::timestamptz
+)
+RETURNING id, tenant_id, owner_actor_id, external_connection_id, connection_revision, upstream_connection_id, webhook_endpoint_id, provider, target_scope, status, created_at, expires_at, updated_at
+`
+
+type InsertManagedOAuthWebhookProvisionParams struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	ExternalConnectionID string             `json:"external_connection_id"`
+	ConnectionRevision   int64              `json:"connection_revision"`
+	UpstreamConnectionID string             `json:"upstream_connection_id"`
+	WebhookEndpointID    string             `json:"webhook_endpoint_id"`
+	Provider             string             `json:"provider"`
+	TargetScope          string             `json:"target_scope"`
+	ExpiresAt            pgtype.Timestamptz `json:"expires_at"`
+}
+
+func (q *Queries) InsertManagedOAuthWebhookProvision(ctx context.Context, arg InsertManagedOAuthWebhookProvisionParams) (ManagedOauthWebhookProvision, error) {
+	row := q.db.QueryRow(ctx, insertManagedOAuthWebhookProvision,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.ExternalConnectionID,
+		arg.ConnectionRevision,
+		arg.UpstreamConnectionID,
+		arg.WebhookEndpointID,
+		arg.Provider,
+		arg.TargetScope,
+		arg.ExpiresAt,
+	)
+	var i ManagedOauthWebhookProvision
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.ExternalConnectionID,
+		&i.ConnectionRevision,
+		&i.UpstreamConnectionID,
+		&i.WebhookEndpointID,
+		&i.Provider,
+		&i.TargetScope,
+		&i.Status,
+		&i.CreatedAt,
+		&i.ExpiresAt,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -813,20 +975,12 @@ const listPendingManagedOAuthWebhookCleanupsByConnection = `-- name: ListPending
 SELECT id, tenant_id, owner_actor_id, external_connection_id, upstream_connection_id, provider, target_scope, remote_webhook_id, status, attempts, last_error_code, created_at, updated_at
 FROM managed_oauth_webhook_cleanups
 WHERE status = 'pending'
-  AND (
-      external_connection_id = $1::text
-      OR upstream_connection_id = $2::text
-  )
+  AND upstream_connection_id = $1::text
 ORDER BY created_at ASC, id ASC
 `
 
-type ListPendingManagedOAuthWebhookCleanupsByConnectionParams struct {
-	ExternalConnectionID string `json:"external_connection_id"`
-	UpstreamConnectionID string `json:"upstream_connection_id"`
-}
-
-func (q *Queries) ListPendingManagedOAuthWebhookCleanupsByConnection(ctx context.Context, arg ListPendingManagedOAuthWebhookCleanupsByConnectionParams) ([]ManagedOauthWebhookCleanup, error) {
-	rows, err := q.db.Query(ctx, listPendingManagedOAuthWebhookCleanupsByConnection, arg.ExternalConnectionID, arg.UpstreamConnectionID)
+func (q *Queries) ListPendingManagedOAuthWebhookCleanupsByConnection(ctx context.Context, upstreamConnectionID string) ([]ManagedOauthWebhookCleanup, error) {
+	rows, err := q.db.Query(ctx, listPendingManagedOAuthWebhookCleanupsByConnection, upstreamConnectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1199,6 +1353,23 @@ func (q *Queries) RotateWebhookEndpointSecret(ctx context.Context, arg RotateWeb
 		&i.Managed,
 	)
 	return i, err
+}
+
+const updateManagedOAuthWebhookProvisionStatus = `-- name: UpdateManagedOAuthWebhookProvisionStatus :exec
+UPDATE managed_oauth_webhook_provisions
+SET status = $1::text,
+    updated_at = clock_timestamp()
+WHERE id = $2::text
+`
+
+type UpdateManagedOAuthWebhookProvisionStatusParams struct {
+	Status string `json:"status"`
+	ID     string `json:"id"`
+}
+
+func (q *Queries) UpdateManagedOAuthWebhookProvisionStatus(ctx context.Context, arg UpdateManagedOAuthWebhookProvisionStatusParams) error {
+	_, err := q.db.Exec(ctx, updateManagedOAuthWebhookProvisionStatus, arg.Status, arg.ID)
+	return err
 }
 
 const updateWebhookDeliveryOutcome = `-- name: UpdateWebhookDeliveryOutcome :exec

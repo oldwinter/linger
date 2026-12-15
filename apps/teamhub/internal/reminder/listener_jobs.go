@@ -695,15 +695,19 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 const (
 	slackAuxRecentHistoryLimit = 25
 	slackAuxThreadRepliesLimit = 25
-	slackAuxMaxTrackedPerChan  = 16
+	slackAuxMaxTrackedPerChan  = 48
 	slackAuxMaxThreadsPerChan  = 64
 	slackAuxMaxSeenReactions   = 500
+	slackAuxMaxThreadPages     = 4
 )
 
 // fetchSlackReactionsAndThreads executes an independent pull pass for Slack
 // reactions added to historical (pre-checkpoint) messages and normal
 // (non-broadcast) thread replies using independent per-thread cursors and
-// persistent EventIDs. Caller cursor is never mutated.
+// persistent EventIDs. Previously tracked messages and active threads outside
+// the recent history window are polled BEFORE merging new messages and pruning
+// so scrolled-off messages (position 26+) never lose delayed reactions or
+// normal thread replies. Caller cursor is never mutated.
 func fetchSlackReactionsAndThreads(
 	ctx context.Context,
 	provider *composio.Client,
@@ -728,16 +732,6 @@ func fetchSlackReactionsAndThreads(
 		aux.TrackedMessages = map[string][]string{}
 	}
 
-	// Record any messages/reactions already seen in the incremental fetch pass.
-	for _, ev := range incrementalEvents {
-		if ev.EventKind == "reaction" && ev.EventID != "" {
-			aux.SeenReactions[ev.EventID] = true
-		}
-		if ev.EventKind == "message" && ev.ChannelID != "" && ev.MessageID != "" {
-			aux.TrackedMessages[ev.ChannelID] = appendTrackedSlackMessage(aux.TrackedMessages[ev.ChannelID], ev.MessageID)
-		}
-	}
-
 	identity, err := provider.IdentifySlack(ctx, ca)
 	if err != nil {
 		return nil, aux, err
@@ -758,6 +752,24 @@ func fetchSlackReactionsAndThreads(
 	nextChannel := channels[(index+1)%len(channels)].ID
 	bootstrapped := aux.BootstrappedChannels[channel.ID]
 
+	// Snapshot previously tracked messages and stored active thread roots for
+	// this channel BEFORE merging incremental or recent messages so pruning
+	// never evicts older timestamps before they are polled.
+	previouslyTracked := slices.Clone(aux.TrackedMessages[channel.ID])
+	var incrementalChanTs []string
+	for _, ev := range incrementalEvents {
+		if ev.EventKind == "reaction" && ev.EventID != "" {
+			aux.SeenReactions[ev.EventID] = true
+		}
+		if ev.EventKind == "message" && ev.ChannelID != "" && ev.MessageID != "" {
+			if ev.ChannelID == channel.ID {
+				incrementalChanTs = append(incrementalChanTs, ev.MessageID)
+			} else {
+				aux.TrackedMessages[ev.ChannelID] = appendTrackedSlackMessage(aux.TrackedMessages[ev.ChannelID], ev.MessageID)
+			}
+		}
+	}
+
 	recentPage, err := provider.ListSlackChannelRecentMessages(ctx, ca, channel.ID, slackAuxRecentHistoryLimit)
 	if err != nil {
 		return nil, aux, err
@@ -766,9 +778,19 @@ func fetchSlackReactionsAndThreads(
 		aux.ThreadCursors[channel.ID] = map[string]string{}
 	}
 	threadMap := aux.ThreadCursors[channel.ID]
+	existingThreadRoots := make([]string, 0, len(threadMap))
+	for rootTs := range threadMap {
+		existingThreadRoots = append(existingThreadRoots, rootTs)
+	}
+	sort.Strings(existingThreadRoots)
 
 	var events []ListenerEvent
 	seenRecentTs := make(map[string]struct{}, len(recentPage.Messages))
+	for _, m := range recentPage.Messages {
+		if m.Ts != "" {
+			seenRecentTs[m.Ts] = struct{}{}
+		}
+	}
 
 	collectReactions := func(msg composio.SlackMessage) {
 		isOwnerMsg := (identity.UserID != "" && strings.EqualFold(strings.TrimSpace(msg.User), strings.TrimSpace(identity.UserID))) ||
@@ -814,88 +836,95 @@ func fetchSlackReactionsAndThreads(
 		}
 	}
 
-	for _, m := range recentPage.Messages {
-		if m.Ts == "" {
-			continue
-		}
-		seenRecentTs[m.Ts] = struct{}{}
-		aux.TrackedMessages[channel.ID] = appendTrackedSlackMessage(aux.TrackedMessages[channel.ID], m.Ts)
-		collectReactions(m)
-
-		// Detect normal (non-broadcast) thread replies via independent thread cursor.
-		if m.ReplyCount <= 0 && m.LatestReply == "" {
-			continue
-		}
-		prevReplyTs := threadMap[m.Ts]
+	pollThreadReplies := func(rootTs, latestHint string) error {
+		prevReplyTs := threadMap[rootTs]
 		if !bootstrapped {
-			baseline := m.LatestReply
+			baseline := latestHint
 			if baseline == "" {
-				baseline = m.Ts
+				baseline = rootTs
 			}
-			threadMap[m.Ts] = max(prevReplyTs, baseline)
-			continue
+			threadMap[rootTs] = max(prevReplyTs, baseline)
+			return nil
 		}
-		if prevReplyTs != "" && m.LatestReply != "" && m.LatestReply <= prevReplyTs {
-			continue
-		}
-		repliesPage, rerr := provider.ListSlackThreadRepliesPage(ctx, ca, channel.ID, m.Ts, prevReplyTs, "", slackAuxThreadRepliesLimit)
-		if rerr != nil {
-			var accessErr *composio.SlackAccessError
-			if errors.As(rerr, &accessErr) {
-				continue
-			}
-			return nil, aux, rerr
+		if prevReplyTs != "" && latestHint != "" && latestHint <= prevReplyTs {
+			return nil
 		}
 		newestReply := prevReplyTs
-		for _, rep := range repliesPage.Messages {
-			if rep.Ts == "" {
-				continue
+		pageCursor := ""
+		for pageNum := 0; pageNum < slackAuxMaxThreadPages; pageNum++ {
+			repliesPage, rerr := provider.ListSlackThreadRepliesPage(ctx, ca, channel.ID, rootTs, prevReplyTs, pageCursor, slackAuxThreadRepliesLimit)
+			if rerr != nil {
+				var accessErr *composio.SlackAccessError
+				var apiErr *composio.SlackAPIError
+				if errors.As(rerr, &accessErr) {
+					return nil
+				}
+				if errors.As(rerr, &apiErr) && (apiErr.Code == "thread_not_found" || apiErr.Code == "message_not_found") {
+					delete(threadMap, rootTs)
+					return nil
+				}
+				return rerr
 			}
-			collectReactions(rep)
-			if rep.Ts == m.Ts {
-				continue // skip root message itself
+			for _, rep := range repliesPage.Messages {
+				if rep.Ts == "" {
+					continue
+				}
+				collectReactions(rep)
+				if rep.Ts == rootTs {
+					continue // skip root message itself
+				}
+				if prevReplyTs != "" && rep.Ts <= prevReplyTs {
+					continue
+				}
+				if rep.Ts > newestReply {
+					newestReply = rep.Ts
+				}
+				isBotRep := rep.Subtype == "bot_message" || strings.TrimSpace(rep.BotID) != ""
+				isOwnerRep := identity.UserID != "" && strings.EqualFold(strings.TrimSpace(rep.User), strings.TrimSpace(identity.UserID))
+				threadID := rep.ThreadTs
+				if threadID == "" {
+					threadID = rootTs
+				}
+				events = append(events, ListenerEvent{
+					Source:      ListenerSlack,
+					EventID:     channel.ID + ":thread:" + rootTs + ":" + rep.Ts,
+					EventKind:   "message",
+					Channel:     channel.Name,
+					ChannelID:   channel.ID,
+					WorkspaceID: identity.TeamID,
+					Sender:      rep.User,
+					Text:        rep.Text,
+					IsMention:   strings.Contains(rep.Text, "<@"+identity.UserID+">"),
+					IsSelfActor: isOwnerRep,
+					IsBot:       isBotRep,
+					BotID:       strings.TrimSpace(rep.BotID),
+					MessageID:   rep.Ts,
+					ThreadID:    threadID,
+				})
 			}
-			if prevReplyTs != "" && rep.Ts <= prevReplyTs {
-				continue
+			if repliesPage.NextCursor == "" {
+				break
 			}
-			if rep.Ts > newestReply {
-				newestReply = rep.Ts
-			}
-			isBotRep := rep.Subtype == "bot_message" || strings.TrimSpace(rep.BotID) != ""
-			isOwnerRep := identity.UserID != "" && strings.EqualFold(strings.TrimSpace(rep.User), strings.TrimSpace(identity.UserID))
-			threadID := rep.ThreadTs
-			if threadID == "" {
-				threadID = m.Ts
-			}
-			events = append(events, ListenerEvent{
-				Source:      ListenerSlack,
-				EventID:     channel.ID + ":thread:" + m.Ts + ":" + rep.Ts,
-				EventKind:   "message",
-				Channel:     channel.Name,
-				ChannelID:   channel.ID,
-				WorkspaceID: identity.TeamID,
-				Sender:      rep.User,
-				Text:        rep.Text,
-				IsMention:   strings.Contains(rep.Text, "<@"+identity.UserID+">"),
-				IsSelfActor: isOwnerRep,
-				IsBot:       isBotRep,
-				BotID:       strings.TrimSpace(rep.BotID),
-				MessageID:   rep.Ts,
-				ThreadID:    threadID,
-			})
+			pageCursor = repliesPage.NextCursor
 		}
-		if newestReply == "" && m.LatestReply != "" {
-			newestReply = m.LatestReply
+		if newestReply == "" && latestHint != "" {
+			newestReply = latestHint
 		}
 		if newestReply != "" {
-			threadMap[m.Ts] = max(prevReplyTs, newestReply)
+			threadMap[rootTs] = max(prevReplyTs, newestReply)
 		}
+		return nil
 	}
 
-	// Check delayed reactions on tracked historical messages that scrolled past
-	// the recent history window.
+	deletedTracked := map[string]struct{}{}
+	polledHistoricalThreads := map[string]struct{}{}
+
+	// Step 1: Independently poll delayed reactions on previously tracked (and
+	// older incremental) messages that already scrolled past recentPage.Messages
+	// BEFORE merging or pruning TrackedMessages.
 	if bootstrapped {
-		for _, trackedTs := range aux.TrackedMessages[channel.ID] {
+		historicalCandidates := mergeUniqueSortedStrings(previouslyTracked, incrementalChanTs)
+		for _, trackedTs := range historicalCandidates {
 			if _, inRecent := seenRecentTs[trackedTs]; inRecent {
 				continue
 			}
@@ -903,20 +932,95 @@ func fetchSlackReactionsAndThreads(
 			if rerr != nil {
 				var accessErr *composio.SlackAccessError
 				var apiErr *composio.SlackAPIError
-				if errors.As(rerr, &accessErr) || (errors.As(rerr, &apiErr) && apiErr.Code == "message_not_found") {
+				if errors.As(rerr, &accessErr) {
+					continue
+				}
+				if errors.As(rerr, &apiErr) && apiErr.Code == "message_not_found" {
+					deletedTracked[trackedTs] = struct{}{}
 					continue
 				}
 				return nil, aux, rerr
 			}
 			collectReactions(msg)
+			if msg.ReplyCount > 0 || msg.LatestReply != "" {
+				polledHistoricalThreads[trackedTs] = struct{}{}
+				if err := pollThreadReplies(trackedTs, msg.LatestReply); err != nil {
+					return nil, aux, err
+				}
+			}
+		}
+
+		// Step 2: Independently poll stored active thread roots that already
+		// scrolled past recentPage.Messages so normal (non-broadcast) replies
+		// on older threads are never dropped.
+		for _, rootTs := range existingThreadRoots {
+			if _, inRecent := seenRecentTs[rootTs]; inRecent {
+				continue
+			}
+			if _, already := polledHistoricalThreads[rootTs]; already {
+				continue
+			}
+			if err := pollThreadReplies(rootTs, ""); err != nil {
+				return nil, aux, err
+			}
 		}
 	}
+
+	// Step 3: Process the current recent history page (reactions + active threads).
+	recentTracked := make([]string, 0, len(recentPage.Messages))
+	for _, m := range recentPage.Messages {
+		if m.Ts == "" {
+			continue
+		}
+		recentTracked = append(recentTracked, m.Ts)
+		collectReactions(m)
+		if m.ReplyCount <= 0 && m.LatestReply == "" {
+			continue
+		}
+		if err := pollThreadReplies(m.Ts, m.LatestReply); err != nil {
+			return nil, aux, err
+		}
+	}
+
+	// Step 4: Merge new timestamps and apply controlled pruning AFTER polling.
+	merged := mergeUniqueSortedStrings(previouslyTracked, incrementalChanTs, recentTracked)
+	filtered := merged[:0]
+	for _, ts := range merged {
+		if _, removed := deletedTracked[ts]; removed {
+			continue
+		}
+		filtered = append(filtered, ts)
+	}
+	if len(filtered) > slackAuxMaxTrackedPerChan {
+		filtered = filtered[len(filtered)-slackAuxMaxTrackedPerChan:]
+	}
+	aux.TrackedMessages[channel.ID] = filtered
 
 	aux.BootstrappedChannels[channel.ID] = true
 	aux.ChannelID = nextChannel
 	pruneSlackThreadCursors(threadMap, slackAuxMaxThreadsPerChan)
 	pruneSlackSeenReactions(aux.SeenReactions, slackAuxMaxSeenReactions)
 	return events, aux, nil
+}
+
+func mergeUniqueSortedStrings(slicesList ...[]string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, group := range slicesList {
+		for _, raw := range group {
+			ts := strings.TrimSpace(raw)
+			if ts == "" {
+				continue
+			}
+			if _, exists := seen[ts]; exists {
+				continue
+			}
+			seen[ts] = struct{}{}
+			out = append(out, ts)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func appendTrackedSlackMessage(existing []string, ts string) []string {
@@ -943,7 +1047,14 @@ func pruneSlackThreadCursors(threads map[string]string, maxEntries int) {
 	for k := range threads {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		actI := max(keys[i], threads[keys[i]])
+		actJ := max(keys[j], threads[keys[j]])
+		if actI != actJ {
+			return actI < actJ
+		}
+		return keys[i] < keys[j]
+	})
 	for _, k := range keys[:len(keys)-maxEntries] {
 		delete(threads, k)
 	}

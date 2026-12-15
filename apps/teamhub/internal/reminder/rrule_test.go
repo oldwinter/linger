@@ -434,3 +434,138 @@ func TestRRuleAdvanceThroughMultipleMissedWindowsCountsAccurately(t *testing.T) 
 		t.Fatalf("COUNT=5 across 2 missed days: %+v, want Consumed=2 Exhausted=false NextRunAt=2026-06-04T09:00:00Z", adv5)
 	}
 }
+
+func TestRRuleRound2Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("R2-P2-2 AdvanceThrough counts multiple skipped windows for UNTIL and unbounded RRULEs", func(t *testing.T) {
+		dtstart := time.Date(2026, time.June, 1, 9, 0, 0, 0, time.UTC)
+
+		// Unbounded hourly rule: dueAt=09:00, now=12:30 -> skipped 10:00, 11:00, 12:00 (4 consumed total, next=13:00).
+		unbounded, err := ParseRRule("FREQ=HOURLY;BYMINUTE=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		adv, err := unbounded.AdvanceThrough(dtstart, time.Date(2026, time.June, 1, 12, 30, 0, 0, time.UTC), dtstart, time.UTC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if adv.Consumed != 4 || adv.Exhausted || adv.NextRunAt.Format(time.RFC3339) != "2026-06-01T13:00:00Z" {
+			t.Fatalf("unbounded multi-skip = %+v, want Consumed=4 Exhausted=false Next=13:00Z", adv)
+		}
+
+		// UNTIL rule with 3 occurrences (09:00, 10:00, 11:00) and now=15:00 -> Consumed=3, Exhausted=true.
+		untilRule, err := ParseRRule("FREQ=HOURLY;BYMINUTE=0;UNTIL=20260601T110000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		advUntil, err := untilRule.AdvanceThrough(dtstart, time.Date(2026, time.June, 1, 15, 0, 0, 0, time.UTC), dtstart, time.UTC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if advUntil.Consumed != 3 || !advUntil.Exhausted || advUntil.ExhaustedByCount {
+			t.Fatalf("UNTIL multi-skip = %+v, want Consumed=3 Exhausted=true ExhaustedByCount=false", advUntil)
+		}
+	})
+
+	t.Run("R2-P2-4 ViolatesMinInterval honors COUNT and UNTIL lifetime bounds across NY DST", func(t *testing.T) {
+		ny, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Fatal(err)
+		}
+		janMidnightNY := time.Date(2026, time.January, 1, 0, 0, 0, 0, ny).UTC()
+
+		// Finite COUNT=2 finishes on Jan 1 (01:00 EST and 01:55 EST, 55m apart) well before March DST jump.
+		finiteCount, err := ParseRRule("FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;COUNT=2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finiteCount.ViolatesMinInterval(10, janMidnightNY, ny) {
+			t.Fatal("R2-P2-4 VIOLATION: COUNT=2 starting Jan 1 NY has 55m spacing and must NOT be rejected for March DST")
+		}
+		if _, err := validateCadence(Cadence{
+			Kind:         "rrule",
+			RRule:        "FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;COUNT=2",
+			RRuleDTStart: &janMidnightNY,
+			Timezone:     "America/New_York",
+		}); err != nil {
+			t.Fatalf("validateCadence(COUNT=2 Jan 1 NY) = %v, want nil", err)
+		}
+		if _, err := ParseSchedule(Schedule{
+			Kind:     "rrule",
+			RRule:    "FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;UNTIL=20260201T000000Z",
+			Timezone: "America/New_York",
+		}); err != nil {
+			t.Fatalf("ParseSchedule(UNTIL before DST) = %v, want nil", err)
+		}
+
+		// Finite COUNT=300 reaches March 8 spring-forward (01:55 EST -> 03:00 EDT = 5m < 10m) and MUST be rejected.
+		spanningCount, err := ParseRRule("FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;COUNT=300")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !spanningCount.ViolatesMinInterval(10, janMidnightNY, ny) {
+			t.Fatal("expected COUNT=300 spanning NY spring-forward day to be rejected")
+		}
+
+		// Finite UNTIL ending Feb 1 before DST jump MUST pass; UNTIL ending Mar 15 MUST be rejected.
+		untilBeforeDST, err := ParseRRule("FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;UNTIL=20260201T000000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if untilBeforeDST.ViolatesMinInterval(10, janMidnightNY, ny) {
+			t.Fatal("UNTIL ending before DST jump must NOT be rejected")
+		}
+		untilAcrossDST, err := ParseRRule("FREQ=DAILY;BYHOUR=1,3;BYMINUTE=0,55;UNTIL=20260315T000000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !untilAcrossDST.ViolatesMinInterval(10, janMidnightNY, ny) {
+			t.Fatal("UNTIL spanning NY spring-forward day MUST be rejected")
+		}
+	})
+
+	t.Run("R2-P2-5 Australia/Lord_Howe 30-minute spring DST jump keeps BYMINUTE=0 at :00 and skips nonexistent 02:00", func(t *testing.T) {
+		lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 2026-10-04 02:00 +10:30 springs forward 30m to 02:30 +11:00 in Australia/Lord_Howe.
+		dtstart := time.Date(2026, time.October, 4, 1, 0, 0, 0, lordHowe).UTC()
+		got1, err := parsed.Next(dtstart, dtstart, lordHowe)
+		if err != nil {
+			t.Fatalf("first next across Lord_Howe DST: %v", err)
+		}
+		local1 := got1.In(lordHowe)
+		if local1.Hour() != 3 || local1.Minute() != 0 {
+			t.Fatalf("R2-P2-5 VIOLATION: Lord_Howe spring jump landed at %s (UTC %s), want 03:00+11:00", local1.Format(time.RFC3339), got1.Format(time.RFC3339))
+		}
+		got2, err := parsed.Next(got1, dtstart, lordHowe)
+		if err != nil {
+			t.Fatalf("second next across Lord_Howe DST: %v", err)
+		}
+		local2 := got2.In(lordHowe)
+		if local2.Hour() != 4 || local2.Minute() != 0 {
+			t.Fatalf("R2-P2-5 VIOLATION: subsequent Lord_Howe hour landed at %s, want 04:00+11:00", local2.Format(time.RFC3339))
+		}
+
+		// Also verify BYMINUTE=30 hits 02:30+11:00 cleanly without skipping existing 02:30.
+		halfHourRule, err := ParseRRule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=30")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dtstart30 := time.Date(2026, time.October, 4, 1, 30, 0, 0, lordHowe).UTC()
+		got30, err := halfHourRule.Next(dtstart30, dtstart30, lordHowe)
+		if err != nil {
+			t.Fatalf("BYMINUTE=30 across Lord_Howe DST: %v", err)
+		}
+		local30 := got30.In(lordHowe)
+		if local30.Hour() != 2 || local30.Minute() != 30 {
+			t.Fatalf("Lord_Howe BYMINUTE=30 landed at %s, want 02:30+11:00", local30.Format(time.RFC3339))
+		}
+	})
+}

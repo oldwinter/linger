@@ -18,12 +18,8 @@ import {
   isScheduled,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
-<<<<<<< HEAD
   routineEventRules,
-||||||| parent of a0376f8cb (feat(automation): add Slack/Linear native triggers, OAuth webhooks, external results_to, and RRULE scheduling)
-=======
   sanitizeExternalTargetDisplay,
->>>>>>> a0376f8cb (feat(automation): add Slack/Linear native triggers, OAuth webhooks, external results_to, and RRULE scheduling)
   validateCronExpressionClient,
   validateOrchestrationModes,
   waitEventSourceLabel,

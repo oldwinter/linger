@@ -223,9 +223,10 @@ func (r RRuleSchedule) unboundedCopy() RRuleSchedule {
 }
 
 // ViolatesMinInterval reports whether any two consecutive firing times of r
-// occur fewer than minMinutes apart in the target IANA timezone loc, including
-// across real DST transitions (spring-forward / fall-back), month-end, and
-// leap-year boundaries.
+// within r's real validity window (honoring COUNT and UNTIL boundaries) occur
+// fewer than minMinutes apart in the target IANA timezone loc, including across
+// real DST transitions (spring-forward / fall-back), month-end, and leap-year
+// boundaries.
 func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, loc *time.Location) bool {
 	if minMinutes <= 1 {
 		return false
@@ -236,7 +237,75 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 	if loc == nil {
 		loc = time.UTC
 	}
-	// Fast analytical check within a single hour.
+	if dtstart.IsZero() {
+		dtstart = time.Date(2024, time.January, 1, 0, 0, 0, 0, loc).UTC()
+	} else {
+		dtstart = dtstart.UTC().Truncate(time.Second)
+	}
+
+	minGap := time.Duration(minMinutes) * time.Minute
+
+	const maxExactFiniteCheck = 5000
+
+	// For finite COUNT rules, enumerate real localized occurrences up to *r.Count
+	// so rules that naturally exhaust before a DST transition (e.g. Jan COUNT=2
+	// before March spring-forward) are never falsely rejected.
+	if r.Count != nil {
+		prev, err := r.Next(dtstart.Add(-time.Second), dtstart, loc)
+		if err != nil {
+			return false
+		}
+		limit := min(*r.Count, maxExactFiniteCheck)
+		count := 1
+		for count < limit {
+			next, err := r.Next(prev, dtstart, loc)
+			if err != nil {
+				return false
+			}
+			if next.Sub(prev) < minGap {
+				return true
+			}
+			prev = next
+			count++
+		}
+		if count >= *r.Count {
+			return false
+		}
+		// Large COUNT (> 5000): fall through to analytical + bounded DST/calendar probes
+		// starting from the last checked occurrence.
+		if len(r.ByMinute) >= 2 {
+			for i := 1; i < len(r.ByMinute); i++ {
+				if r.ByMinute[i]-r.ByMinute[i-1] < minMinutes {
+					return true
+				}
+			}
+		}
+		probeSched := r.unboundedCopy()
+		return probeSched.violatesMinIntervalProbes(minGap, minMinutes, dtstart, prev, time.Time{}, loc)
+	}
+
+	// For UNTIL rules, honor r's exact UNTIL boundary directly (never strip UNTIL).
+	if r.HasUntil {
+		untilUTC := r.resolveUntilUTC(loc)
+		prev, err := r.Next(dtstart.Add(-time.Second), dtstart, loc)
+		if err != nil {
+			return false
+		}
+		for i := 0; i < maxExactFiniteCheck; i++ {
+			next, err := r.Next(prev, dtstart, loc)
+			if err != nil {
+				return false // exhausted before UNTIL with zero violations
+			}
+			if next.Sub(prev) < minGap {
+				return true
+			}
+			prev = next
+		}
+		return r.violatesMinIntervalProbes(minGap, minMinutes, dtstart, prev, untilUTC, loc)
+	}
+
+	// Unbounded rule: fast analytical check within a single hour, followed by
+	// real-time probes from dtstart and across DST / month-end / leap-year transitions.
 	if len(r.ByMinute) >= 2 {
 		for i := 1; i < len(r.ByMinute); i++ {
 			if r.ByMinute[i]-r.ByMinute[i-1] < minMinutes {
@@ -244,48 +313,42 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 			}
 		}
 	}
-
-	minGap := time.Duration(minMinutes) * time.Minute
-	unbounded := r.unboundedCopy()
-
-	checkWindow := func(afterStart, anchor time.Time, zone *time.Location, limit int) bool {
-		prev, err := unbounded.Next(afterStart, anchor, zone)
-		if err != nil {
-			return false
-		}
-		for i := 0; i < limit; i++ {
-			next, err := unbounded.Next(prev, anchor, zone)
-			if err != nil {
-				break
-			}
-			if next.Sub(prev) < minGap {
-				return true
-			}
-			prev = next
-		}
-		return false
-	}
-
-	if dtstart.IsZero() {
-		dtstart = time.Date(2024, time.January, 1, 0, 0, 0, 0, loc).UTC()
-	} else {
-		dtstart = dtstart.UTC().Truncate(time.Second)
-	}
-
-	// Probe from the real dtstart in target loc.
-	if checkWindow(dtstart.Add(-time.Second), dtstart, loc, rruleMinCheckEvents) {
+	if r.violatesMinIntervalWindow(minGap, dtstart.Add(-time.Second), dtstart, loc, rruleMinCheckEvents) {
 		return true
 	}
+	return r.violatesMinIntervalProbes(minGap, minMinutes, dtstart, dtstart, time.Time{}, loc)
+}
 
-	// Probe every real DST transition in loc over the next 4 years while
-	// preserving dtstart's phase so spring-forward gaps (e.g. 01:55 EST ->
-	// 03:00 EDT = 5 minutes in America/New_York) are always caught.
-	for _, transition := range findDSTTransitionDays(dtstart, loc, rruleSearchYears) {
+func (r RRuleSchedule) violatesMinIntervalWindow(minGap time.Duration, afterStart, anchor time.Time, zone *time.Location, limit int) bool {
+	prev, err := r.Next(afterStart, anchor, zone)
+	if err != nil {
+		return false
+	}
+	for i := 0; i < limit; i++ {
+		next, err := r.Next(prev, anchor, zone)
+		if err != nil {
+			break
+		}
+		if next.Sub(prev) < minGap {
+			return true
+		}
+		prev = next
+	}
+	return false
+}
+
+func (r RRuleSchedule) violatesMinIntervalProbes(minGap time.Duration, minMinutes int, dtstart, probeStart, maxEnd time.Time, loc *time.Location) bool {
+	// Probe every real DST transition in loc within [probeStart, min(probeStart+rruleSearchYears, maxEnd)]
+	// preserving dtstart's phase so spring-forward gaps are always caught.
+	for _, transition := range findDSTTransitionDays(probeStart, loc, rruleSearchYears) {
 		afterStart := transition.Add(-24 * time.Hour)
+		if !maxEnd.IsZero() && afterStart.After(maxEnd) {
+			break
+		}
 		if afterStart.Before(dtstart.Add(-time.Second)) {
 			afterStart = dtstart.Add(-time.Second)
 		}
-		if checkWindow(afterStart, dtstart, loc, 96) {
+		if r.violatesMinIntervalWindow(minGap, afterStart, dtstart, loc, 96) {
 			return true
 		}
 	}
@@ -294,7 +357,7 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 	// than minMinutes (e.g. BYMINUTE=0,55), also probe month-end / leap-year
 	// boundaries in loc preserving dtstart's phase.
 	if len(r.ByMinute) >= 2 && (60-r.ByMinute[len(r.ByMinute)-1])+r.ByMinute[0] < minMinutes {
-		baseYear := dtstart.In(loc).Year()
+		baseYear := probeStart.In(loc).Year()
 		leapYear := baseYear
 		for !(leapYear%4 == 0 && (leapYear%100 != 0 || leapYear%400 == 0)) {
 			leapYear++
@@ -305,11 +368,14 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 			time.Date(baseYear, time.December, 29, 0, 0, 0, 0, loc).UTC(),
 		}
 		for _, probe := range probes {
+			if !maxEnd.IsZero() && probe.After(maxEnd) {
+				continue
+			}
 			afterStart := probe
 			if afterStart.Before(dtstart.Add(-time.Second)) {
 				afterStart = dtstart.Add(-time.Second)
 			}
-			if checkWindow(afterStart, dtstart, loc, 96) {
+			if r.violatesMinIntervalWindow(minGap, afterStart, dtstart, loc, 96) {
 				return true
 			}
 		}
@@ -406,39 +472,38 @@ func (r RRuleSchedule) AdvanceThrough(
 		return RRuleAdvanceResult{Consumed: consumed, NextRunAt: next}, nil
 	}
 
-	if r.Count != nil {
-		cursor := dueAt
-		for {
-			cand, err := r.Next(cursor, dtstart, loc)
-			if errors.Is(err, ErrRRuleExhausted) {
+	cursor := dueAt
+	for {
+		cand, err := r.Next(cursor, dtstart, loc)
+		if errors.Is(err, ErrRRuleExhausted) {
+			return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
+		}
+		if err != nil {
+			return RRuleAdvanceResult{}, err
+		}
+		if cand.After(now) {
+			return RRuleAdvanceResult{Consumed: consumed, NextRunAt: cand}, nil
+		}
+		consumed++
+		if r.Count != nil && currentFireCount+consumed >= *r.Count {
+			return RRuleAdvanceResult{
+				Consumed:         consumed,
+				Exhausted:        true,
+				ExhaustedByCount: true,
+			}, nil
+		}
+		cursor = cand
+		if r.Count == nil && consumed >= maxRRuleCount {
+			next, nextErr := r.Next(now, dtstart, loc)
+			if errors.Is(nextErr, ErrRRuleExhausted) {
 				return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
 			}
-			if err != nil {
-				return RRuleAdvanceResult{}, err
+			if nextErr != nil {
+				return RRuleAdvanceResult{}, nextErr
 			}
-			if cand.After(now) {
-				return RRuleAdvanceResult{Consumed: consumed, NextRunAt: cand}, nil
-			}
-			consumed++
-			if currentFireCount+consumed >= *r.Count {
-				return RRuleAdvanceResult{
-					Consumed:         consumed,
-					Exhausted:        true,
-					ExhaustedByCount: true,
-				}, nil
-			}
-			cursor = cand
+			return RRuleAdvanceResult{Consumed: consumed, NextRunAt: next}, nil
 		}
 	}
-
-	next, err := r.Next(now, dtstart, loc)
-	if errors.Is(err, ErrRRuleExhausted) {
-		return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
-	}
-	if err != nil {
-		return RRuleAdvanceResult{}, err
-	}
-	return RRuleAdvanceResult{Consumed: consumed, NextRunAt: next}, nil
 }
 
 // Next returns the first occurrence strictly after after (and on or after
@@ -528,10 +593,11 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 	dtstartLocal := dtstartUTC.In(loc)
 	minutes := r.effectiveMinutes(dtstartLocal)
 
-	// Pure elapsed-hour recurrence when no calendar day/hour filters are active.
-	// Align to local hour start in loc so half-hour/quarter-hour offset zones
-	// (such as Asia/Kolkata +05:30) align BYMINUTE=0 to :00 local time instead
-	// of shifting to :30 via UTC truncation.
+	// Pure hourly recurrence when no calendar day/hour filters are active.
+	// Align to local hour start in loc, and whenever a sub-hour DST transition
+	// (such as Australia/Lord_Howe +10:30 -> +11:00) shifts local minute away
+	// from :00, rebuild the candidate from local wall-clock (Y, M, D, H, m) and
+	// skip non-existent spring-forward local times instead of landing on :30.
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
 		step := time.Duration(r.Interval) * time.Hour
 		baseHour := localHourStart(dtstartUTC, loc)
@@ -539,17 +605,43 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 		if afterUTC.After(baseHour) {
 			elapsed := afterUTC.Sub(baseHour)
 			k = int64(elapsed / step)
-			if k > 0 {
-				k--
+			if k >= 2 {
+				k -= 2
+			} else {
+				k = 0
 			}
 		}
 		for {
 			hourUTC := baseHour.Add(time.Duration(k) * step)
-			if hourUTC.After(horizon) {
+			if hourUTC.After(horizon.Add(time.Hour)) {
 				break
 			}
+			localHour := hourUTC.In(loc)
 			for _, m := range minutes {
-				cand := hourUTC.Add(time.Duration(m) * time.Minute)
+				var cand time.Time
+				if localHour.Minute() == 0 {
+					cand = hourUTC.Add(time.Duration(m) * time.Minute)
+					candLocal := cand.In(loc)
+					if candLocal.Year() != localHour.Year() ||
+						candLocal.Month() != localHour.Month() ||
+						candLocal.Day() != localHour.Day() ||
+						candLocal.Hour() != localHour.Hour() ||
+						candLocal.Minute() != m {
+						continue
+					}
+				} else if localHour.Minute() == m {
+					cand = hourUTC
+				} else {
+					candLocal := time.Date(localHour.Year(), localHour.Month(), localHour.Day(), localHour.Hour(), m, 0, 0, loc)
+					if candLocal.Year() != localHour.Year() ||
+						candLocal.Month() != localHour.Month() ||
+						candLocal.Day() != localHour.Day() ||
+						candLocal.Hour() != localHour.Hour() ||
+						candLocal.Minute() != m {
+						continue
+					}
+					cand = candLocal.UTC()
+				}
 				if cand.Before(dtstartUTC) || !cand.After(afterUTC) {
 					continue
 				}
@@ -577,9 +669,9 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 			hours[h] = h
 		}
 	}
-	anchorBaseHour := localHourStart(dtstartUTC, loc)
-	startDay := calendarDateOf(afterUTC.In(loc)).AddDate(0, 0, -1)
 	dtstartDay := calendarDateOf(dtstartLocal)
+	anchorHour := dtstartLocal.Hour()
+	startDay := calendarDateOf(afterUTC.In(loc)).AddDate(0, 0, -1)
 	if startDay.Before(dtstartDay) {
 		startDay = dtstartDay
 	}
@@ -595,8 +687,9 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 				continue
 			}
 			if r.Interval > 1 {
-				elapsedHours := int64(localHourStart(cand, loc).Sub(anchorBaseHour) / time.Hour)
-				if elapsedHours < 0 || elapsedHours%int64(r.Interval) != 0 {
+				candLocal := cand.In(loc)
+				civilHours := int64(calendarDaysBetween(dtstartDay, day)*24 + (candLocal.Hour() - anchorHour))
+				if civilHours < 0 || civilHours%int64(r.Interval) != 0 {
 					continue
 				}
 			}

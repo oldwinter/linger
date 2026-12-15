@@ -346,7 +346,11 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 				return Result{}, ownerErr
 			}
 		} else if normalized.cadence.Kind == "once_wait" && !strings.EqualFold(normalized.cadence.WaitEventSource, "quota_reset") {
-			eventOwnerActorID = resolveOptionalEventOwnerTx(ctx, queries, authority)
+			var ownerErr error
+			eventOwnerActorID, ownerErr = resolveRequiredEventOwnerTx(ctx, queries, authority)
+			if ownerErr != nil {
+				return Result{}, ownerErr
+			}
 		}
 		if err := requireTemplateAgentActive(ctx, queries, store.RoomReminder{
 			TenantID:       authority.TenantID,
@@ -513,17 +517,24 @@ func (s *Service) applyUpdateTx(
 	if input.Cadence != nil {
 		updatedCadence := normalized.cadence
 		if updatedCadence.Kind == "rrule" {
-			// Preserve dtstart and fire count when the canonical rule and timezone are unchanged.
-			if current.CadenceKind.String == "rrule" &&
+			// Preserve dtstart and fire count when the canonical rule, timezone,
+			// and (if explicitly provided) dtstart are unchanged; otherwise keep
+			// the validated normalized dtstart (explicit or DefaultDTStart) and
+			// reset only rrule_fire_count.
+			sameRuleAndTZ := current.CadenceKind.String == "rrule" &&
 				current.Rrule.Valid && current.Rrule.String == updatedCadence.RRule &&
 				current.Timezone == updatedCadence.Timezone &&
-				current.RruleDtstart.Valid {
+				current.RruleDtstart.Valid
+			explicitDTStart := input.Cadence.RRuleDTStart != nil
+			if sameRuleAndTZ && (!explicitDTStart || (updatedCadence.RRuleDTStart != nil && current.RruleDtstart.Time.UTC().Equal(updatedCadence.RRuleDTStart.UTC()))) {
 				dt := current.RruleDtstart.Time.UTC()
 				updatedCadence.RRuleDTStart = &dt
 				updatedCadence.RRuleFireCount = int(current.RruleFireCount)
 			} else {
-				dt := s.currentTime().UTC().Truncate(time.Second)
-				updatedCadence.RRuleDTStart = &dt
+				if updatedCadence.RRuleDTStart == nil {
+					dt := resolveDefaultRRuleDTStart(updatedCadence.RRule, updatedCadence.Timezone, s.currentTime())
+					updatedCadence.RRuleDTStart = &dt
+				}
 				updatedCadence.RRuleFireCount = 0
 			}
 		} else {
@@ -678,10 +689,17 @@ func (s *Service) applyUpdateTx(
 			}
 		}
 	} else if !listener && value.Cadence.Kind == "once_wait" && !strings.EqualFold(value.Cadence.WaitEventSource, "quota_reset") {
+		callerOwnerID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
+		if ownerErr != nil {
+			return Result{}, ownerErr
+		}
 		if current.CadenceKind.String == "once_wait" && current.EventOwnerActorID.Valid && strings.TrimSpace(current.EventOwnerActorID.String) != "" {
+			if strings.TrimSpace(current.EventOwnerActorID.String) != callerOwnerID {
+				return Result{}, fmt.Errorf("%w: only the routine owner or their sponsored Agent can manage this once_wait routine", ErrForbidden)
+			}
 			eventOwnerActorID = current.EventOwnerActorID.String
 		} else {
-			eventOwnerActorID = resolveOptionalEventOwnerTx(ctx, queries, authority)
+			eventOwnerActorID = callerOwnerID
 		}
 	}
 	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{

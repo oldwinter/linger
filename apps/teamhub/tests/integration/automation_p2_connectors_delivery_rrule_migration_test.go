@@ -154,3 +154,89 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards(t *testing.T) {
 		t.Fatal("expected managed_oauth_webhooks to exist after reapply UpTo 1014")
 	}
 }
+
+// TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode verifies R2-P1-1
+// against real PostgreSQL 17: upgrading from 01012 to 01014 preserves every
+// pre-existing routine_runs row's true non-external results_to_mode ('none',
+// 'thread', 'room') from its parent room_reminders row instead of coercing
+// quiet ('none') runs into 'room'.
+func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
+	ctx := context.Background()
+	databaseURL := newEmptyDatabase(t, "auto_p2_rrule_backfill_r2p11")
+	db := openMigrationTestDatabase(t, databaseURL)
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(teamHubMigrationDirectory(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(ctx, 1012); err != nil {
+		t.Fatalf("goose UpTo 1012: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.accounts (id, password_hash, email)
+		VALUES ('acc_bf1', 'hash', 'bf1@example.com');
+		INSERT INTO public.actors (id, tenant_id, kind, display_name, account_id, handle)
+		VALUES
+		  ('act_bf1', 'ten_bf1', 'human', 'BF Human', 'acc_bf1', NULL),
+		  ('act_bf_agent', 'ten_bf1', 'agent', 'BF Agent', NULL, 'bf-agent');
+		INSERT INTO public.rooms (id, tenant_id, name, created_by_actor_id)
+		VALUES ('room_bf1', 'ten_bf1', 'BF Room', 'act_bf1');
+		INSERT INTO public.room_reminders (
+			id, tenant_id, room_id, name, instruction, cadence_kind, timezone,
+			hour, minute, enabled, next_run_at, created_by_actor_id, mention_actor_id, runs_in_mode, results_to_mode
+		) VALUES
+		  ('rem_bf_none',   'ten_bf1', 'room_bf1', 'Quiet None',  'Stay silent', 'daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'room',       'none'),
+		  ('rem_bf_thread', 'ten_bf1', 'room_bf1', 'Thread Mode', 'Reply thread','daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'new_thread', 'thread'),
+		  ('rem_bf_room',   'ten_bf1', 'room_bf1', 'Room Mode',   'Post room',   'daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'room',       'room');
+		INSERT INTO public.routine_runs (
+			id, tenant_id, room_id, routine_id, trigger_kind, status
+		) VALUES
+		  ('rrun_bf_none',   'ten_bf1', 'room_bf1', 'rem_bf_none',   'scheduled', 'running'),
+		  ('rrun_bf_thread', 'ten_bf1', 'room_bf1', 'rem_bf_thread', 'scheduled', 'running'),
+		  ('rrun_bf_room',   'ten_bf1', 'room_bf1', 'rem_bf_room',   'scheduled', 'running');
+	`); err != nil {
+		t.Fatalf("seed pre-01013 routines and runs: %v", err)
+	}
+
+	if _, err := provider.UpTo(ctx, 1014); err != nil {
+		t.Fatalf("goose UpTo 1014: %v", err)
+	}
+
+	wantModes := map[string]string{
+		"rrun_bf_none":   "none",
+		"rrun_bf_thread": "thread",
+		"rrun_bf_room":   "room",
+	}
+	for runID, want := range wantModes {
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT coalesce(results_to_mode, '') FROM public.routine_runs WHERE id = $1`, runID).Scan(&got); err != nil {
+			t.Fatalf("query backfilled results_to_mode for %s: %v", runID, err)
+		}
+		if got != want {
+			t.Fatalf("R2-P1-1 VIOLATION: run %s backfilled results_to_mode = %q, want %q", runID, got, want)
+		}
+	}
+
+	// Verify old rolling writer compatibility: inserting a routine_runs row
+	// without specifying results_to_mode leaves results_to_mode NULL (not 'room')
+	// so runtime queries inherit parent room_reminders.results_to_mode ('none').
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.routine_runs (id, tenant_id, room_id, routine_id, trigger_kind, status)
+		VALUES ('rrun_bf_oldwriter', 'ten_bf1', 'room_bf1', 'rem_bf_none', 'scheduled', 'running')
+	`); err != nil {
+		t.Fatalf("insert old-writer routine_run: %v", err)
+	}
+	var rawMode *string
+	if err := pool.QueryRow(ctx, `SELECT results_to_mode FROM public.routine_runs WHERE id = 'rrun_bf_oldwriter'`).Scan(&rawMode); err != nil {
+		t.Fatalf("query old-writer results_to_mode: %v", err)
+	}
+	if rawMode != nil {
+		t.Fatalf("R2-P1-1 VIOLATION: old-writer routine_runs defaulted results_to_mode = %q, want NULL so reader inherits parent 'none'", *rawMode)
+	}
+}

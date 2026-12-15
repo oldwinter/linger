@@ -1145,10 +1145,11 @@ func (a *App) provisionWebhooksForAgentRoutine(ctx context.Context, authority ag
 	if sponsorActorID == "" {
 		return nil
 	}
-	if explicitOwner := strings.TrimSpace(routine.EventOwnerActorID); explicitOwner != "" && explicitOwner != sponsorActorID {
+	explicitOwner := strings.TrimSpace(routine.EventOwnerActorID)
+	if explicitOwner == "" || explicitOwner != sponsorActorID {
 		return nil
 	}
-	return a.webhooks.ProvisionForCadence(ctx, routine.TenantID, sponsorActorID, "", routine.Cadence)
+	return a.webhooks.ProvisionForCadence(ctx, routine.TenantID, explicitOwner, "", routine.Cadence)
 }
 
 func agentWebhookProvisioningModels(items []webhook.ProvisioningSummary) []teamhubagentapi.RoutineWebhookProvisioningSummary {

@@ -17,7 +17,11 @@ ALTER TABLE public.routine_runs
     VALIDATE CONSTRAINT routine_runs_results_to_mode_check,
     VALIDATE CONSTRAINT routine_runs_results_to_shape,
     VALIDATE CONSTRAINT routine_runs_external_delivery_status_check,
-    VALIDATE CONSTRAINT routine_runs_external_delivery_detail_check;
+    VALIDATE CONSTRAINT routine_runs_external_delivery_detail_check,
+    VALIDATE CONSTRAINT routine_runs_webhook_endpoint_fk;
+
+ALTER TABLE public.external_channel_bindings
+    VALIDATE CONSTRAINT external_channel_bindings_revision_check;
 
 -- +goose Down
 -- Constraint validation is a non-destructive metadata transition; rolling back

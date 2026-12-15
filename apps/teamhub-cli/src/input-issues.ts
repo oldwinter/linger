@@ -87,12 +87,18 @@ function secret(path: readonly Segment[]): boolean {
   );
 }
 
-/** A value as the caller wrote it: one line, at most 40 characters. */
+const secretValuePattern =
+  /(?:^|[\s:=/,"'])(?:xox[baprs]-|sk_[a-z0-9]+_|gh[pousr]_|lin_api_|whsec_|hooks\.slack\.com|bearer[_\s])/iu;
+
+/** A value as the caller wrote it: one line, at most 40 characters (redacted if secret-shaped). */
 export function echo(value: unknown): string {
   const text =
     typeof value === "string"
       ? value
       : (JSON.stringify(value) ?? String(value));
+  if (secretValuePattern.test(text)) {
+    return "[redacted]";
+  }
   const characters = [...text.replace(/\p{Cc}+/gu, " ")];
   const shown =
     characters.length > echoLimit

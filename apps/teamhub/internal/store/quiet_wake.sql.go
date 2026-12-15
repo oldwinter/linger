@@ -582,12 +582,18 @@ SELECT DISTINCT
        rr.routine_id,
        rr.run_session_id,
        rr.message_id
-FROM proactive_pending_wakes wake
-JOIN routine_runs rr
-  ON rr.id = wake.routine_run_id
- AND rr.tenant_id = wake.tenant_id
-WHERE wake.webhook_endpoint_id = ANY($1::text[])
-  AND rr.status = 'running'
+FROM routine_runs rr
+WHERE rr.status = 'running'
+  AND (
+      rr.webhook_endpoint_id = ANY($1::text[])
+      OR EXISTS (
+          SELECT 1
+          FROM proactive_pending_wakes wake
+          WHERE wake.routine_run_id = rr.id
+            AND wake.tenant_id = rr.tenant_id
+            AND wake.webhook_endpoint_id = ANY($1::text[])
+      )
+  )
 ORDER BY rr.id ASC
 `
 

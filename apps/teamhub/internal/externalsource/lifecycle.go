@@ -133,43 +133,60 @@ func stopConnectionAccessTx(ctx context.Context, tx pgx.Tx, connectionID string)
 	if _, err := tx.Exec(ctx, `DELETE FROM external_mail_import_documents WHERE connection_id=$1`, connectionID); err != nil {
 		return err
 	}
-	queries := store.New(tx)
-	managedWebhooks, err := queries.ListManagedOAuthWebhooksByConnection(ctx, connectionID)
-	if err != nil {
+	if err := retireManagedOAuthWebhooksTx(ctx, tx, connectionID, "", "canceled: external OAuth connection disconnected", "external OAuth connection disconnected"); err != nil {
 		return err
 	}
-	if len(managedWebhooks) > 0 {
-		hookSet := make(map[string]struct{}, len(managedWebhooks))
-		hookIDs := make([]string, 0, len(managedWebhooks))
-		for _, mw := range managedWebhooks {
-			if strings.TrimSpace(mw.UpstreamConnectionID) != "" && strings.TrimSpace(mw.RemoteWebhookID) != "" {
-				if _, cerr := queries.InsertManagedOAuthWebhookCleanup(ctx, store.InsertManagedOAuthWebhookCleanupParams{
-					ID:                   idgen.New("mwhc"),
-					TenantID:             mw.TenantID,
-					OwnerActorID:         mw.OwnerActorID,
-					ExternalConnectionID: pgtype.Text{String: connectionID, Valid: true},
-					UpstreamConnectionID: mw.UpstreamConnectionID,
-					Provider:             mw.Provider,
-					TargetScope:          mw.TargetScope,
-					RemoteWebhookID:      mw.RemoteWebhookID,
-				}); cerr != nil {
-					return cerr
-				}
-			}
-			if _, exists := hookSet[mw.WebhookEndpointID]; !exists {
-				hookSet[mw.WebhookEndpointID] = struct{}{}
-				hookIDs = append(hookIDs, mw.WebhookEndpointID)
+	_, err := tx.Exec(ctx, `UPDATE external_connection_agent_grants SET status='revoked',write_policy='auto',revision=revision+1,revoked_at=now(),updated_at=now() WHERE connection_id=$1 AND status='active'`, connectionID)
+	return err
+}
+
+// retireManagedOAuthWebhooksTx durably enqueues remote GitHub/Linear webhook
+// cleanups, settles undelivered pending wakes and linked running routine_runs
+// in canonical lock order, and deletes local managed webhook_endpoints rows
+// belonging to connectionID. When overrideUpstreamID is non-empty (e.g. during
+// reauthorization), cleanups are bound to overrideUpstreamID so the outgoing
+// upstream token drains them before revocation.
+func retireManagedOAuthWebhooksTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	connectionID, overrideUpstreamID, summary, cancelReason string,
+) error {
+	queries := store.New(tx)
+	managedWebhooks, err := queries.ListManagedOAuthWebhooksByConnection(ctx, connectionID)
+	if err != nil || len(managedWebhooks) == 0 {
+		return err
+	}
+	hookSet := make(map[string]struct{}, len(managedWebhooks))
+	hookIDs := make([]string, 0, len(managedWebhooks))
+	for _, mw := range managedWebhooks {
+		cleanupUpstream := strings.TrimSpace(overrideUpstreamID)
+		if cleanupUpstream == "" {
+			cleanupUpstream = strings.TrimSpace(mw.UpstreamConnectionID)
+		}
+		if cleanupUpstream != "" && strings.TrimSpace(mw.RemoteWebhookID) != "" {
+			if _, cerr := queries.InsertManagedOAuthWebhookCleanup(ctx, store.InsertManagedOAuthWebhookCleanupParams{
+				ID:                   idgen.New("mwhc"),
+				TenantID:             mw.TenantID,
+				OwnerActorID:         mw.OwnerActorID,
+				ExternalConnectionID: pgtype.Text{String: connectionID, Valid: true},
+				UpstreamConnectionID: cleanupUpstream,
+				Provider:             mw.Provider,
+				TargetScope:          mw.TargetScope,
+				RemoteWebhookID:      mw.RemoteWebhookID,
+			}); cerr != nil {
+				return cerr
 			}
 		}
-		sort.Strings(hookIDs)
-		if err := webhook.SettleEndpointsTx(ctx, tx, queries, hookIDs, true, "canceled: external OAuth connection disconnected", "external OAuth connection disconnected"); err != nil {
-			return err
-		}
-		if _, err := queries.DeleteWebhookEndpointsByIDs(ctx, hookIDs); err != nil {
-			return err
+		if _, exists := hookSet[mw.WebhookEndpointID]; !exists {
+			hookSet[mw.WebhookEndpointID] = struct{}{}
+			hookIDs = append(hookIDs, mw.WebhookEndpointID)
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE external_connection_agent_grants SET status='revoked',write_policy='auto',revision=revision+1,revoked_at=now(),updated_at=now() WHERE connection_id=$1 AND status='active'`, connectionID)
+	sort.Strings(hookIDs)
+	if err := webhook.SettleEndpointsTx(ctx, tx, queries, hookIDs, true, summary, cancelReason); err != nil {
+		return err
+	}
+	_, err = queries.DeleteWebhookEndpointsByIDs(ctx, hookIDs)
 	return err
 }
 

@@ -95,6 +95,12 @@ func SettleEndpointsTx(
 				return cerr
 			}
 		}
+		if _, cerr := queries.CancelRoutineRunMessagesForRoomAgents(ctx, store.CancelRoutineRunMessagesForRoomAgentsParams{
+			RoutineRunID: run.ID,
+			TenantID:     run.TenantID,
+		}); cerr != nil {
+			return cerr
+		}
 		localRun, lerr := queries.GetRoutineRunActiveLocalRun(ctx, store.GetRoutineRunActiveLocalRunParams{
 			TenantID:     run.TenantID,
 			RunSessionID: run.RunSessionID,

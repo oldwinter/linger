@@ -31,9 +31,12 @@ const (
 	cleanupKind = "external.connection_cleanup"
 	// cleanupMaxAttempts bounds database errors. A revoke failure snoozes, which
 	// spends no attempt, so a revoke keeps retrying until it succeeds.
-	cleanupMaxAttempts = 25
-	cleanupRetryDelay  = 5 * time.Minute
+	cleanupMaxAttempts        = 25
+	cleanupRetryDelay         = 5 * time.Minute
+	inflightCleanupRetryDelay = 2 * time.Second
 )
+
+var errInflightManagedWebhookProvision = errors.New("managed OAuth webhook provisioning still in flight for upstream")
 
 func (CleanupArgs) Kind() string { return cleanupKind }
 
@@ -133,23 +136,36 @@ func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
 	} else if err != nil {
 		return err
 	}
-	retry := func(code string, cause error) error {
+	retryWithDelay := func(code string, cause error, delay time.Duration) error {
 		// A snooze never reaches River's error handler, so the cause is logged here.
 		s.logger.Warn("retry External Connection cleanup", "connection_id", connectionID, "upstream_id", upstreamID, "code", code, "error", cause)
 		if connectionFound {
 			err := s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
-				result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status_error_code=$3,next_status_check_at=now()+$4::interval,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status='disconnecting' AND status_error_code IS DISTINCT FROM $3`, connectionID, upstreamID, code, durationInterval(cleanupRetryDelay))
+				result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status_error_code=$3,next_status_check_at=now()+$4::interval,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status='disconnecting' AND status_error_code IS DISTINCT FROM $3`, connectionID, upstreamID, code, durationInterval(delay))
 				return updateErr == nil && result.RowsAffected() == 1, updateErr
 			})
 			if err != nil {
 				return err
 			}
 		}
-		return river.JobSnooze(cleanupRetryDelay)
+		return river.JobSnooze(delay)
+	}
+	retry := func(code string, cause error) error {
+		return retryWithDelay(code, cause, cleanupRetryDelay)
 	}
 	adapter, adapterErr := s.connectionAdapter(provider)
 	if adapterErr != nil {
 		return retry("provider_revoke_unavailable", adapterErr)
+	}
+	// Wait for any in-flight managed OAuth webhook provisioning on this upstream
+	// to commit its handoff into managed_oauth_webhook_cleanups BEFORE draining
+	// cleanups and revoking the upstream OAuth token.
+	hasInflight, inflightErr := s.hasInflightManagedWebhookProvisions(ctx, upstreamID)
+	if inflightErr != nil {
+		return retry("remote_webhook_cleanup_failed", inflightErr)
+	}
+	if hasInflight {
+		return retryWithDelay("remote_webhook_provision_inflight", errInflightManagedWebhookProvision, inflightCleanupRetryDelay)
 	}
 	// Drain any pending managed OAuth remote GitHub/Linear webhooks BEFORE
 	// revoking the upstream OAuth token so remote hooks are deleted cleanly
@@ -172,15 +188,19 @@ func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
 
 const maxDisconnectRemoteWebhookCleanupAttempts = 5
 
-func (s *Service) drainManagedWebhookCleanups(ctx context.Context, connectionID, upstreamID string) error {
-	if s == nil || s.pool == nil {
+func (s *Service) hasInflightManagedWebhookProvisions(ctx context.Context, upstreamID string) (bool, error) {
+	if s == nil || s.pool == nil || strings.TrimSpace(upstreamID) == "" {
+		return false, nil
+	}
+	return store.New(s.pool).HasInflightManagedOAuthWebhookProvision(ctx, upstreamID)
+}
+
+func (s *Service) drainManagedWebhookCleanups(ctx context.Context, _, upstreamID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(upstreamID) == "" {
 		return nil
 	}
 	queries := store.New(s.pool)
-	pending, err := queries.ListPendingManagedOAuthWebhookCleanupsByConnection(ctx, store.ListPendingManagedOAuthWebhookCleanupsByConnectionParams{
-		ExternalConnectionID: connectionID,
-		UpstreamConnectionID: upstreamID,
-	})
+	pending, err := queries.ListPendingManagedOAuthWebhookCleanupsByConnection(ctx, upstreamID)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
@@ -192,14 +212,34 @@ func (s *Service) drainManagedWebhookCleanups(ctx context.Context, connectionID,
 		return errors.New("remote webhook cleaner unavailable")
 	}
 	for _, row := range pending {
-		var delErr error
-		switch strings.ToLower(strings.TrimSpace(row.Provider)) {
-		case "github":
-			if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/"); ok && owner != "" && repo != "" {
-				delErr = cleaner.DeleteGitHubRepoWebhook(ctx, row.UpstreamConnectionID, owner, repo, row.RemoteWebhookID)
+		deleteWithUpstream := func(targetUpstream string) error {
+			switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+			case "github":
+				if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/"); ok && owner != "" && repo != "" {
+					return cleaner.DeleteGitHubRepoWebhook(ctx, targetUpstream, owner, repo, row.RemoteWebhookID)
+				}
+			case "linear":
+				return cleaner.DeleteLinearWebhook(ctx, targetUpstream, row.RemoteWebhookID)
 			}
-		case "linear":
-			delErr = cleaner.DeleteLinearWebhook(ctx, row.UpstreamConnectionID, row.RemoteWebhookID)
+			return nil
+		}
+		delErr := deleteWithUpstream(row.UpstreamConnectionID)
+		if delErr != nil && !composio.IsLinearNotFoundError(delErr) &&
+			row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
+			// During reauthorization the outgoing upstream may already be expired or
+			// deleted in Composio while the remote webhook still exists; fall back to
+			// the Connection's active reauthorized upstream for the same principal so
+			// the old remote webhook is still deleted cleanly.
+			if activeUpstream, uerr := queries.GetActiveConnectionUpstreamByID(ctx, row.ExternalConnectionID.String); uerr == nil &&
+				strings.TrimSpace(activeUpstream) != "" &&
+				activeUpstream != row.UpstreamConnectionID {
+				fallbackErr := deleteWithUpstream(activeUpstream)
+				if fallbackErr == nil || upstreamGone(fallbackErr) || composio.IsLinearNotFoundError(fallbackErr) {
+					delErr = nil
+				} else {
+					delErr = fallbackErr
+				}
+			}
 		}
 		if delErr != nil {
 			if upstreamGone(delErr) || composio.IsLinearNotFoundError(delErr) {

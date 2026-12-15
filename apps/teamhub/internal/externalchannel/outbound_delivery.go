@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -173,6 +174,9 @@ func (s *Service) postSlackBotChannelMessageToURL(
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if err := composio.CheckRequestAuthorization(ctx); err != nil {
+		return OutboundMessageReceipt{}, err
+	}
 
 	resp, err := s.outboundHTTPClient().Do(req)
 	if err != nil {
@@ -280,6 +284,9 @@ func (s *Service) postLinearBotIssueCommentToURL(
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if err := composio.CheckRequestAuthorization(ctx); err != nil {
+			return err
+		}
 		resp, derr := s.outboundHTTPClient().Do(req)
 		if derr != nil {
 			return derr
@@ -310,20 +317,17 @@ func (s *Service) postLinearBotIssueCommentToURL(
 			return &OutboundDeliveryError{Provider: "linear", Code: "invalid_response"}
 		}
 		if len(env.Errors) > 0 {
-			code := "graphql_error"
-			permanent := false
+			var rawCode, rawType string
 			if ext := env.Errors[0].Extensions; ext != nil {
-				if rawCode, ok := ext["code"].(string); ok && sanitizeOutboundCode(rawCode) != "" {
-					code = sanitizeOutboundCode(rawCode)
-				}
-				switch strings.ToUpper(code) {
-				case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "INSUFFICIENT_PERMISSIONS", "PERMISSION_DENIED", "NOT_FOUND", "ENTITY_NOT_FOUND":
-					permanent = true
-				case "RATELIMITED":
-					return &OutboundDeliveryError{Provider: "linear", Code: code, RateLimit: true}
-				}
+				rawCode, _ = ext["code"].(string)
+				rawType, _ = ext["type"].(string)
 			}
-			return &OutboundDeliveryError{Provider: "linear", Code: code, Permanent: permanent}
+			safeCode := composio.SafeLinearErrorCode(rawCode, rawType)
+			if safeCode == "provider_rate_limited" {
+				return &OutboundDeliveryError{Provider: "linear", Code: "ratelimited", RateLimit: true}
+			}
+			permanent := safeCode == "provider_permission_denied" || safeCode == "provider_target_not_found"
+			return &OutboundDeliveryError{Provider: "linear", Code: safeCode, Permanent: permanent}
 		}
 		return json.Unmarshal(env.Data, dest)
 	}

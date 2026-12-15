@@ -162,7 +162,7 @@ function parseResultsToFlag(
       throw invalidFlag(
         "--results-to",
         "invalid_value",
-        `expected channel:<external-channel-id> or channel:<workspace>:<channel-id>; got ${echo(raw)}.`,
+        "expected channel:<external-channel-id> or channel:<workspace>:<channel-id>; got [redacted].",
       );
     }
     return { mode: "external_channel", target };
@@ -179,7 +179,7 @@ function parseResultsToFlag(
         throw invalidFlag(
           "--results-to",
           "invalid_value",
-          `expected linear:<TEAM-123>; got ${echo(raw)}.`,
+          "expected linear:<TEAM-123>; got [redacted].",
         );
       }
       return { mode: "linear_issue", target: rest.toUpperCase() };
@@ -199,13 +199,13 @@ function parseResultsToFlag(
     throw invalidFlag(
       "--results-to",
       "invalid_value",
-      `expected linear:<TEAM-123> or linear:<workspace>:<TEAM-123>; got ${echo(raw)}.`,
+      "expected linear:<TEAM-123> or linear:<workspace>:<TEAM-123>; got [redacted].",
     );
   }
   throw invalidFlag(
     "--results-to",
     "invalid_value",
-    `expected one of room, thread, none, channel:<id>, or linear:<ISSUE-123>; got ${echo(raw)}.`,
+    "expected one of room, thread, none, channel:<id>, or linear:<ISSUE-123>; got [redacted].",
   );
 }
 

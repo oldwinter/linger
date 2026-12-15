@@ -137,5 +137,10 @@ func TestParseResultsToShorthandAndNormalize(t *testing.T) {
 		if code != "provider_rate_limited" || permanent || !definiteNotSent {
 			t.Fatalf("rate limit classification = (%q,%q,perm=%v,notSent=%v)", code, detail, permanent, definiteNotSent)
 		}
+		// R2-P2-9: Unknown Linear GraphQL extension codes must downgrade to linear_provider_error.
+		code, detail, permanent, definiteNotSent = classifyExternalDeliveryError(&composio.LinearGraphQLError{Code: "CUSTOM_CUSTOMER_SECRET_999"})
+		if code != "linear_provider_error" || permanent || definiteNotSent || strings.Contains(detail, "CUSTOM_CUSTOMER_SECRET_999") {
+			t.Fatalf("unknown Linear extension code leaked or misclassified: (%q,%q,perm=%v,notSent=%v)", code, detail, permanent, definiteNotSent)
+		}
 	})
 }

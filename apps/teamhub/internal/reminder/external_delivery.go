@@ -50,8 +50,12 @@ type ExternalDeliveryBindingSnapshot struct {
 	Provider             string `json:"provider"`
 	WorkspaceID          string `json:"workspace_id,omitempty"`
 	ExternalChannelID    string `json:"external_channel_id"`
+	MentionActorID       string `json:"mention_actor_id,omitempty"`
 	BindingID            string `json:"binding_id,omitempty"`
 	BindingAgentActorID  string `json:"binding_agent_actor_id,omitempty"`
+	BindingRevision      int64  `json:"binding_revision,omitempty"`
+	BindingUpdatedAt     string `json:"binding_updated_at,omitempty"`
+	CredentialDigest     string `json:"credential_digest,omitempty"`
 	ConnectionID         string `json:"connection_id,omitempty"`
 	ConnectionRevision   int64  `json:"connection_revision,omitempty"`
 	UpstreamConnectionID string `json:"upstream_connection_id,omitempty"`
@@ -60,6 +64,7 @@ type ExternalDeliveryBindingSnapshot struct {
 	GrantAgentActorID    string `json:"grant_agent_actor_id,omitempty"`
 	OutboundRoomID       string `json:"outbound_room_id,omitempty"`
 	BotActorID           string `json:"bot_actor_id,omitempty"`
+	BotHandle            string `json:"bot_handle,omitempty"`
 	UseBindingBotToken   bool   `json:"use_binding_bot_token,omitempty"`
 }
 
@@ -70,8 +75,12 @@ type ExternalDeliveryRoute struct {
 	Provider             string // "slack", "linear", "im_channel"
 	WorkspaceID          string // Slack team/workspace ID or Linear organization ID
 	ExternalChannelID    string // Slack channel ID, IM channel binding ID, or Linear issue identifier
+	MentionActorID       string // Routine mention_actor_id used for Stage-1/Stage-2 target resolution
 	BindingID            string // external_channel_bindings.id or im_channel_bindings.id
 	BindingAgentActorID  string // external_channel_bindings.agent_actor_id
+	BindingRevision      int64  // external_channel_bindings.revision
+	BindingUpdatedAt     string // RFC3339Nano UTC timestamp of external_channel_bindings.updated_at
+	CredentialDigest     string // SHA-256 hex digest of sealed credentials_ciphertext / sealed_credentials
 	ConnectionID         string // external_connections.id
 	ConnectionRevision   int64  // external_connections.revision
 	UpstreamConnectionID string // external_connections.upstream_connection_id
@@ -79,7 +88,8 @@ type ExternalDeliveryRoute struct {
 	GrantRevision        int64  // external_connection_agent_grants.revision
 	GrantAgentActorID    string // external_connection_agent_grants.agent_actor_id
 	OutboundRoomID       string // im_channel_bindings.outbound_room_id
-	BotActorID           string // external bot/user ID for anti-loop receipt
+	BotActorID           string // external bot/user ID for anti-loop receipt and identity pinning
+	BotHandle            string // external bot handle pinned on external_channel_bindings
 	UseBindingBotToken   bool
 	IdempotencyKey       string // Run-level idempotency key ("rdel:<routine_run_id>")
 }
@@ -91,8 +101,12 @@ func (r ExternalDeliveryRoute) toSnapshot() ExternalDeliveryBindingSnapshot {
 		Provider:             r.Provider,
 		WorkspaceID:          r.WorkspaceID,
 		ExternalChannelID:    r.ExternalChannelID,
+		MentionActorID:       r.MentionActorID,
 		BindingID:            r.BindingID,
 		BindingAgentActorID:  r.BindingAgentActorID,
+		BindingRevision:      r.BindingRevision,
+		BindingUpdatedAt:     r.BindingUpdatedAt,
+		CredentialDigest:     r.CredentialDigest,
 		ConnectionID:         r.ConnectionID,
 		ConnectionRevision:   r.ConnectionRevision,
 		UpstreamConnectionID: r.UpstreamConnectionID,
@@ -101,8 +115,38 @@ func (r ExternalDeliveryRoute) toSnapshot() ExternalDeliveryBindingSnapshot {
 		GrantAgentActorID:    r.GrantAgentActorID,
 		OutboundRoomID:       r.OutboundRoomID,
 		BotActorID:           r.BotActorID,
+		BotHandle:            r.BotHandle,
 		UseBindingBotToken:   r.UseBindingBotToken,
 	}
+}
+
+func (r ExternalDeliveryRoute) matchesPinnedSnapshot(snap ExternalDeliveryBindingSnapshot) bool {
+	return r.RouteKind == snap.RouteKind &&
+		strings.EqualFold(r.Provider, snap.Provider) &&
+		strings.TrimSpace(r.WorkspaceID) == strings.TrimSpace(snap.WorkspaceID) &&
+		strings.TrimSpace(r.ExternalChannelID) == strings.TrimSpace(snap.ExternalChannelID) &&
+		r.BindingID == snap.BindingID &&
+		r.BindingAgentActorID == snap.BindingAgentActorID &&
+		r.BindingRevision == snap.BindingRevision &&
+		r.BindingUpdatedAt == snap.BindingUpdatedAt &&
+		r.CredentialDigest == snap.CredentialDigest &&
+		r.ConnectionID == snap.ConnectionID &&
+		r.ConnectionRevision == snap.ConnectionRevision &&
+		r.UpstreamConnectionID == snap.UpstreamConnectionID &&
+		r.GrantID == snap.GrantID &&
+		r.GrantRevision == snap.GrantRevision &&
+		r.GrantAgentActorID == snap.GrantAgentActorID &&
+		strings.TrimSpace(r.OutboundRoomID) == strings.TrimSpace(snap.OutboundRoomID) &&
+		strings.TrimSpace(r.BotActorID) == strings.TrimSpace(snap.BotActorID) &&
+		strings.TrimSpace(r.BotHandle) == strings.TrimSpace(snap.BotHandle) &&
+		r.UseBindingBotToken == snap.UseBindingBotToken
+}
+
+func formatBindingUpdatedAt(ts time.Time, valid bool) string {
+	if !valid || ts.IsZero() {
+		return ""
+	}
+	return ts.UTC().Format(time.RFC3339Nano)
 }
 
 func marshalBindingSnapshot(snap ExternalDeliveryBindingSnapshot) ([]byte, error) {
@@ -480,9 +524,14 @@ func ResolveExternalDeliveryRouteTx(
 					Provider:            "slack",
 					WorkspaceID:         strings.TrimSpace(binding.WorkspaceID),
 					ExternalChannelID:   chanPart,
+					MentionActorID:      agentActorID,
 					BindingID:           binding.ID,
 					BindingAgentActorID: binding.AgentActorID,
+					BindingRevision:     binding.BindingRevision,
+					BindingUpdatedAt:    formatBindingUpdatedAt(binding.BindingUpdatedAt.Time, binding.BindingUpdatedAt.Valid),
+					CredentialDigest:    binding.CredentialDigest,
 					BotActorID:          strings.TrimSpace(binding.ExternalBotID),
+					BotHandle:           strings.TrimSpace(binding.ExternalBotHandle),
 					UseBindingBotToken:  true,
 				}, nil
 			} else if !errors.Is(bErr, pgx.ErrNoRows) {
@@ -505,7 +554,7 @@ func ResolveExternalDeliveryRouteTx(
 			if len(matches) != 1 {
 				return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 			}
-			return oauthRouteFromGrantRow("slack", chanPart, matches[0]), nil
+			return oauthRouteFromGrantRow("slack", chanPart, agentActorID, matches[0]), nil
 		}
 
 		// Form 2: Direct IM channel binding ID owned by ownerActorID.
@@ -521,7 +570,9 @@ func ResolveExternalDeliveryRouteTx(
 				RouteKind:         externalRouteKindIMChannel,
 				Provider:          "im_channel",
 				ExternalChannelID: imRow.ID,
+				MentionActorID:    agentActorID,
 				BindingID:         imRow.ID,
+				CredentialDigest:  imRow.CredentialDigest,
 				OutboundRoomID:    strings.TrimSpace(imRow.OutboundRoomID),
 			}, nil
 		} else if !errors.Is(imErr, pgx.ErrNoRows) {
@@ -549,14 +600,35 @@ func ResolveExternalDeliveryRouteTx(
 		}
 		if len(slackLinks) == 1 {
 			link := slackLinks[0]
+			if agentActorID != "" {
+				slackConns, connErr := queries.ListOwnerActiveGrantedExternalConnectionsByProvider(ctx, store.ListOwnerActiveGrantedExternalConnectionsByProviderParams{
+					TenantID:     tenantID,
+					OwnerActorID: ownerActorID,
+					AgentActorID: agentActorID,
+					Provider:     "slack",
+				})
+				if connErr != nil {
+					return ExternalDeliveryRoute{}, connErr
+				}
+				for _, conn := range slackConns {
+					if !strings.EqualFold(strings.TrimSpace(conn.WorkspaceID), strings.TrimSpace(link.WorkspaceID)) {
+						return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
+					}
+				}
+			}
 			return ExternalDeliveryRoute{
 				RouteKind:           externalRouteKindChannelBinding,
 				Provider:            "slack",
 				WorkspaceID:         strings.TrimSpace(link.WorkspaceID),
 				ExternalChannelID:   rawID,
+				MentionActorID:      agentActorID,
 				BindingID:           link.BindingID,
 				BindingAgentActorID: link.AgentActorID,
+				BindingRevision:     link.BindingRevision,
+				BindingUpdatedAt:    formatBindingUpdatedAt(link.BindingUpdatedAt.Time, link.BindingUpdatedAt.Valid),
+				CredentialDigest:    link.CredentialDigest,
 				BotActorID:          strings.TrimSpace(link.ExternalBotID),
+				BotHandle:           strings.TrimSpace(link.ExternalBotHandle),
 				UseBindingBotToken:  true,
 			}, nil
 		}
@@ -577,7 +649,7 @@ func ResolveExternalDeliveryRouteTx(
 			return ExternalDeliveryRoute{}, err
 		}
 		if len(slackConns) == 1 {
-			return oauthRouteFromGrantRow("slack", rawID, slackConns[0]), nil
+			return oauthRouteFromGrantRow("slack", rawID, agentActorID, slackConns[0]), nil
 		}
 		return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 
@@ -627,7 +699,7 @@ func ResolveExternalDeliveryRouteTx(
 				return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 			}
 			if len(connMatches) == 1 {
-				return oauthRouteFromGrantRow("linear", issueIdent, connMatches[0]), nil
+				return oauthRouteFromGrantRow("linear", issueIdent, agentActorID, connMatches[0]), nil
 			}
 			b := bindingMatches[0]
 			return ExternalDeliveryRoute{
@@ -635,9 +707,14 @@ func ResolveExternalDeliveryRouteTx(
 				Provider:            "linear",
 				WorkspaceID:         strings.TrimSpace(b.WorkspaceID),
 				ExternalChannelID:   issueIdent,
+				MentionActorID:      agentActorID,
 				BindingID:           b.ID,
 				BindingAgentActorID: b.AgentActorID,
+				BindingRevision:     b.BindingRevision,
+				BindingUpdatedAt:    formatBindingUpdatedAt(b.BindingUpdatedAt.Time, b.BindingUpdatedAt.Valid),
+				CredentialDigest:    b.CredentialDigest,
 				BotActorID:          strings.TrimSpace(b.ExternalBotID),
+				BotHandle:           strings.TrimSpace(b.ExternalBotHandle),
 				UseBindingBotToken:  true,
 			}, nil
 		}
@@ -648,7 +725,7 @@ func ResolveExternalDeliveryRouteTx(
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
 		if len(linearConns) == 1 {
-			return oauthRouteFromGrantRow("linear", issueIdent, linearConns[0]), nil
+			return oauthRouteFromGrantRow("linear", issueIdent, agentActorID, linearConns[0]), nil
 		}
 		b := linearBindings[0]
 		return ExternalDeliveryRoute{
@@ -656,9 +733,14 @@ func ResolveExternalDeliveryRouteTx(
 			Provider:            "linear",
 			WorkspaceID:         strings.TrimSpace(b.WorkspaceID),
 			ExternalChannelID:   issueIdent,
+			MentionActorID:      agentActorID,
 			BindingID:           b.ID,
 			BindingAgentActorID: b.AgentActorID,
+			BindingRevision:     b.BindingRevision,
+			BindingUpdatedAt:    formatBindingUpdatedAt(b.BindingUpdatedAt.Time, b.BindingUpdatedAt.Valid),
+			CredentialDigest:    b.CredentialDigest,
 			BotActorID:          strings.TrimSpace(b.ExternalBotID),
+			BotHandle:           strings.TrimSpace(b.ExternalBotHandle),
 			UseBindingBotToken:  true,
 		}, nil
 
@@ -685,7 +767,7 @@ func filterGrantedConnectionsByScope(
 }
 
 func oauthRouteFromGrantRow(
-	provider, channelOrIssue string,
+	provider, channelOrIssue, mentionActorID string,
 	row store.ListOwnerActiveGrantedExternalConnectionsByProviderRow,
 ) ExternalDeliveryRoute {
 	return ExternalDeliveryRoute{
@@ -693,6 +775,7 @@ func oauthRouteFromGrantRow(
 		Provider:             provider,
 		WorkspaceID:          strings.TrimSpace(row.WorkspaceID),
 		ExternalChannelID:    channelOrIssue,
+		MentionActorID:       mentionActorID,
 		ConnectionID:         row.ID,
 		ConnectionRevision:   row.ConnectionRevision,
 		UpstreamConnectionID: row.UpstreamConnectionID,
@@ -704,10 +787,11 @@ func oauthRouteFromGrantRow(
 }
 
 // VerifyBoundExternalDeliveryRouteTx runs strict Stage-2 re-verification against
-// the exact pinned ExternalDeliveryBindingSnapshot stored on the Routine Run.
-// If the pinned binding, channel link, workspace, OAuth connection, or agent
-// grant was revoked, disabled, or rebound (revision/workspace changed), it fails
-// closed with ErrExternalDeliveryForbidden and NEVER switches workspaces.
+// the exact pinned ExternalDeliveryBindingSnapshot stored on the Routine Run AND
+// re-validates target uniqueness via ResolveExternalDeliveryRouteTx. If the
+// pinned binding, bot identity, credentials/revision, channel link, workspace,
+// OAuth connection, agent grant, or target uniqueness drifted, it fails closed
+// with ErrExternalDeliveryForbidden and NEVER switches workspaces or bots.
 func VerifyBoundExternalDeliveryRouteTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -720,10 +804,19 @@ func VerifyBoundExternalDeliveryRouteTx(
 	if !IsExternalResultsToMode(mode) {
 		return ExternalDeliveryRoute{}, ErrOrchestrationModeInvalid
 	}
+	normMode, normTarget, normErr := NormalizeResultsToSpec(mode, &target)
+	if normErr != nil || normTarget == nil {
+		return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
+	}
 
+	var verified ExternalDeliveryRoute
 	switch snap.RouteKind {
 	case externalRouteKindChannelBinding:
-		if strings.TrimSpace(snap.BindingID) == "" || !snap.UseBindingBotToken {
+		if strings.TrimSpace(snap.BindingID) == "" ||
+			!snap.UseBindingBotToken ||
+			snap.BindingRevision < 1 ||
+			strings.TrimSpace(snap.BindingUpdatedAt) == "" ||
+			strings.TrimSpace(snap.CredentialDigest) == "" {
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
 		binding, err := queries.GetOwnerExternalChannelBindingByID(ctx, store.GetOwnerExternalChannelBindingByIDParams{
@@ -737,9 +830,15 @@ func VerifyBoundExternalDeliveryRouteTx(
 		if err != nil {
 			return ExternalDeliveryRoute{}, err
 		}
+		bindingUpdatedAt := formatBindingUpdatedAt(binding.BindingUpdatedAt.Time, binding.BindingUpdatedAt.Valid)
 		if !strings.EqualFold(binding.Provider, snap.Provider) ||
 			strings.TrimSpace(binding.WorkspaceID) != strings.TrimSpace(snap.WorkspaceID) ||
 			binding.AgentActorID != snap.BindingAgentActorID ||
+			strings.TrimSpace(binding.ExternalBotID) != strings.TrimSpace(snap.BotActorID) ||
+			strings.TrimSpace(binding.ExternalBotHandle) != strings.TrimSpace(snap.BotHandle) ||
+			binding.BindingRevision != snap.BindingRevision ||
+			bindingUpdatedAt != snap.BindingUpdatedAt ||
+			binding.CredentialDigest != snap.CredentialDigest ||
 			!hasBotTokenInMeta(binding.CredentialMetadataJson) {
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
@@ -757,19 +856,27 @@ func VerifyBoundExternalDeliveryRouteTx(
 				return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 			}
 		}
-		return ExternalDeliveryRoute{
+		verified = ExternalDeliveryRoute{
 			RouteKind:           externalRouteKindChannelBinding,
 			Provider:            strings.ToLower(strings.TrimSpace(binding.Provider)),
 			WorkspaceID:         strings.TrimSpace(binding.WorkspaceID),
 			ExternalChannelID:   snap.ExternalChannelID,
+			MentionActorID:      snap.MentionActorID,
 			BindingID:           binding.ID,
 			BindingAgentActorID: binding.AgentActorID,
+			BindingRevision:     binding.BindingRevision,
+			BindingUpdatedAt:    bindingUpdatedAt,
+			CredentialDigest:    binding.CredentialDigest,
 			BotActorID:          strings.TrimSpace(binding.ExternalBotID),
+			BotHandle:           strings.TrimSpace(binding.ExternalBotHandle),
 			UseBindingBotToken:  true,
-		}, nil
+		}
 
 	case externalRouteKindIMChannel:
-		if mode != ResultsToExternalChannel || strings.TrimSpace(snap.BindingID) == "" || strings.TrimSpace(snap.OutboundRoomID) == "" {
+		if mode != ResultsToExternalChannel ||
+			strings.TrimSpace(snap.BindingID) == "" ||
+			strings.TrimSpace(snap.OutboundRoomID) == "" ||
+			strings.TrimSpace(snap.CredentialDigest) == "" {
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
 		imRow, err := queries.GetOwnerActiveIMChannelBindingByID(ctx, store.GetOwnerActiveIMChannelBindingByIDParams{
@@ -783,16 +890,20 @@ func VerifyBoundExternalDeliveryRouteTx(
 		if err != nil {
 			return ExternalDeliveryRoute{}, err
 		}
-		if strings.TrimSpace(imRow.OutboundRoomID) == "" || strings.TrimSpace(imRow.OutboundRoomID) != strings.TrimSpace(snap.OutboundRoomID) {
+		if strings.TrimSpace(imRow.OutboundRoomID) == "" ||
+			strings.TrimSpace(imRow.OutboundRoomID) != strings.TrimSpace(snap.OutboundRoomID) ||
+			imRow.CredentialDigest != snap.CredentialDigest {
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
-		return ExternalDeliveryRoute{
+		verified = ExternalDeliveryRoute{
 			RouteKind:         externalRouteKindIMChannel,
 			Provider:          "im_channel",
 			ExternalChannelID: imRow.ID,
+			MentionActorID:    snap.MentionActorID,
 			BindingID:         imRow.ID,
+			CredentialDigest:  imRow.CredentialDigest,
 			OutboundRoomID:    strings.TrimSpace(imRow.OutboundRoomID),
-		}, nil
+		}
 
 	case externalRouteKindOAuthConnection:
 		if strings.TrimSpace(snap.ConnectionID) == "" ||
@@ -820,15 +931,16 @@ func VerifyBoundExternalDeliveryRouteTx(
 		if row.ConnectionRevision != snap.ConnectionRevision ||
 			row.GrantRevision != snap.GrantRevision ||
 			row.UpstreamConnectionID != snap.UpstreamConnectionID ||
-			strings.TrimSpace(row.WorkspaceID) != strings.TrimSpace(snap.WorkspaceID) {
+			strings.TrimSpace(row.WorkspaceID) != strings.TrimSpace(snap.WorkspaceID) ||
+			strings.TrimSpace(row.RemoteUserID) != strings.TrimSpace(snap.BotActorID) {
 			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 		}
-		_ = target
-		return ExternalDeliveryRoute{
+		verified = ExternalDeliveryRoute{
 			RouteKind:            externalRouteKindOAuthConnection,
 			Provider:             strings.ToLower(strings.TrimSpace(snap.Provider)),
 			WorkspaceID:          strings.TrimSpace(row.WorkspaceID),
 			ExternalChannelID:    snap.ExternalChannelID,
+			MentionActorID:       snap.MentionActorID,
 			ConnectionID:         row.ID,
 			ConnectionRevision:   row.ConnectionRevision,
 			UpstreamConnectionID: row.UpstreamConnectionID,
@@ -836,11 +948,30 @@ func VerifyBoundExternalDeliveryRouteTx(
 			GrantRevision:        row.GrantRevision,
 			GrantAgentActorID:    row.GrantAgentActorID,
 			BotActorID:           strings.TrimSpace(row.RemoteUserID),
-		}, nil
+		}
 
 	default:
 		return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
 	}
+
+	resolveAgentID := strings.TrimSpace(snap.MentionActorID)
+	if resolveAgentID == "" {
+		resolveAgentID = strings.TrimSpace(snap.GrantAgentActorID)
+	}
+	if resolveAgentID == "" {
+		resolveAgentID = strings.TrimSpace(snap.BindingAgentActorID)
+	}
+	resolved, resolveErr := ResolveExternalDeliveryRouteTx(ctx, queries, tenantID, ownerActorID, resolveAgentID, normMode, *normTarget)
+	if resolveErr != nil {
+		if errors.Is(resolveErr, ErrExternalDeliveryForbidden) || errors.Is(resolveErr, ErrExternalDeliveryInvalid) || errors.Is(resolveErr, ErrOrchestrationModeInvalid) {
+			return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
+		}
+		return ExternalDeliveryRoute{}, resolveErr
+	}
+	if !resolved.matchesPinnedSnapshot(snap) {
+		return ExternalDeliveryRoute{}, ErrExternalDeliveryForbidden
+	}
+	return verified, nil
 }
 
 func hasBotTokenInMeta(raw []byte) bool {
@@ -898,7 +1029,7 @@ func (s *Service) EnqueueExternalDeliveryTx(ctx context.Context, tx pgx.Tx, tena
 	if run.RoutineID != routineID {
 		return nil
 	}
-	if !IsExternalResultsToMode(run.ResultsToMode) || !run.ResultsToTarget.Valid || !run.ResultsToOwnerActorID.Valid {
+	if !run.ResultsToMode.Valid || !IsExternalResultsToMode(run.ResultsToMode.String) || !run.ResultsToTarget.Valid || !run.ResultsToOwnerActorID.Valid {
 		return nil
 	}
 	snap, snapErr := parseBindingSnapshot(run.ResultsToBindingSnapshot)
@@ -917,7 +1048,7 @@ func (s *Service) EnqueueExternalDeliveryTx(ctx context.Context, tx pgx.Tx, tena
 		RoutineID:         routineID,
 		RoutineRunID:      routineRunID,
 		OwnerActorID:      run.ResultsToOwnerActorID.String,
-		DeliveryMode:      run.ResultsToMode,
+		DeliveryMode:      run.ResultsToMode.String,
 		TargetRef:         run.ResultsToTarget.String,
 		Provider:          snap.Provider,
 		WorkspaceID:       snap.WorkspaceID,

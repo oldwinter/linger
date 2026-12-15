@@ -368,11 +368,68 @@ FOR UPDATE;
 SELECT *
 FROM managed_oauth_webhook_cleanups
 WHERE status = 'pending'
-  AND (
-      external_connection_id = sqlc.arg(external_connection_id)::text
-      OR upstream_connection_id = sqlc.arg(upstream_connection_id)::text
-  )
+  AND upstream_connection_id = sqlc.arg(upstream_connection_id)::text
 ORDER BY created_at ASC, id ASC;
+
+-- name: InsertManagedOAuthWebhookProvision :one
+INSERT INTO managed_oauth_webhook_provisions (
+    id, tenant_id, owner_actor_id, external_connection_id, connection_revision,
+    upstream_connection_id, webhook_endpoint_id, provider, target_scope,
+    status, expires_at
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(external_connection_id)::text,
+    sqlc.arg(connection_revision)::bigint,
+    sqlc.arg(upstream_connection_id)::text,
+    sqlc.arg(webhook_endpoint_id)::text,
+    lower(sqlc.arg(provider)::text),
+    lower(sqlc.arg(target_scope)::text),
+    'in_flight',
+    sqlc.arg(expires_at)::timestamptz
+)
+RETURNING *;
+
+-- name: UpdateManagedOAuthWebhookProvisionStatus :exec
+UPDATE managed_oauth_webhook_provisions
+SET status = sqlc.arg(status)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text;
+
+-- name: HasInflightManagedOAuthWebhookProvision :one
+SELECT EXISTS (
+    SELECT 1
+    FROM managed_oauth_webhook_provisions
+    WHERE status = 'in_flight'
+      AND expires_at > clock_timestamp()
+      AND upstream_connection_id = sqlc.arg(upstream_connection_id)::text
+)::boolean;
+
+-- name: GetManagedOAuthWebhookByScope :one
+SELECT m.id,
+       m.tenant_id,
+       m.owner_actor_id,
+       m.external_connection_id,
+       m.connection_revision,
+       m.webhook_endpoint_id,
+       m.provider,
+       m.target_scope,
+       m.remote_webhook_id,
+       m.status
+FROM managed_oauth_webhooks m
+WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+  AND m.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND m.external_connection_id = sqlc.arg(external_connection_id)::text
+  AND m.provider = lower(sqlc.arg(provider)::text)
+  AND lower(m.target_scope) = lower(sqlc.arg(target_scope)::text)
+LIMIT 1;
+
+-- name: GetActiveConnectionUpstreamByID :one
+SELECT upstream_connection_id
+FROM external_connections
+WHERE id = sqlc.arg(id)::text
+  AND status = 'active';
 
 -- name: MarkManagedOAuthWebhookCleanupCompleted :exec
 UPDATE managed_oauth_webhook_cleanups

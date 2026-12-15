@@ -52,8 +52,13 @@ type LinearWebhook struct {
 	Enabled bool
 }
 
+// ErrLinearWebhookDeleteFailed reports that Linear webhookDelete returned
+// success=false without a structured not-found error.
+var ErrLinearWebhookDeleteFailed = errors.New("Linear webhookDelete did not succeed")
+
 // LinearGraphQLError reports one or more structured GraphQL errors returned by
-// Linear without exposing raw provider prose in error strings or logs.
+// Linear without exposing raw provider prose or arbitrary extension strings in
+// error strings or logs.
 type LinearGraphQLError struct {
 	Code       string
 	Type       string
@@ -61,34 +66,87 @@ type LinearGraphQLError struct {
 }
 
 func (e *LinearGraphQLError) Error() string {
-	if code := sanitizeProviderErrorCode(e.Code); code != "" {
+	if code, ok := canonicalLinearErrorCode(e.Code); ok {
 		return "Linear GraphQL error (" + code + ")"
 	}
-	if typ := sanitizeProviderErrorCode(e.Type); typ != "" {
+	if typ, ok := canonicalLinearErrorCode(e.Type); ok {
 		return "Linear GraphQL error (" + typ + ")"
 	}
 	if e.StatusCode > 0 {
 		return fmt.Sprintf("Linear GraphQL error (HTTP %d)", e.StatusCode)
 	}
-	return "Linear GraphQL error"
+	return "Linear GraphQL error (linear_provider_error)"
 }
 
-func sanitizeProviderErrorCode(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
+func canonicalLinearErrorCode(raw string) (string, bool) {
+	norm := strings.ToUpper(strings.TrimSpace(raw))
+	norm = strings.ReplaceAll(norm, " ", "_")
+	norm = strings.ReplaceAll(norm, "-", "_")
+	switch norm {
+	case "FORBIDDEN":
+		return "FORBIDDEN", true
+	case "UNAUTHORIZED":
+		return "UNAUTHORIZED", true
+	case "UNAUTHENTICATED":
+		return "UNAUTHENTICATED", true
+	case "AUTHENTICATION_ERROR":
+		return "AUTHENTICATION_ERROR", true
+	case "INSUFFICIENT_PERMISSIONS":
+		return "INSUFFICIENT_PERMISSIONS", true
+	case "PERMISSION_DENIED":
+		return "PERMISSION_DENIED", true
+	case "NOT_FOUND":
+		return "NOT_FOUND", true
+	case "ENTITY_NOT_FOUND":
+		return "ENTITY_NOT_FOUND", true
+	case "RATELIMITED", "RATE_LIMITED":
+		return "RATELIMITED", true
+	case "INVALID_INPUT", "BAD_USER_INPUT", "VALIDATION_ERROR", "GRAPHQL_VALIDATION_FAILED":
+		return "INVALID_INPUT", true
+	case "INTERNAL_SERVER_ERROR":
+		return "INTERNAL_SERVER_ERROR", true
+	case "SERVICE_UNAVAILABLE":
+		return "SERVICE_UNAVAILABLE", true
+	case "TIMEOUT", "LOCK_TIMEOUT":
+		return "TIMEOUT", true
+	case "CONFLICT":
+		return "CONFLICT", true
+	default:
+		return "", false
 	}
-	var b strings.Builder
-	b.Grow(min(len(trimmed), 64))
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == ' ' {
-			b.WriteRune(r)
-			if b.Len() >= 64 {
-				break
-			}
-		}
+}
+
+// SafeLinearErrorCode maps a Linear GraphQL extensions.code or extensions.type
+// to a closed, fixed error code enum. Any unrecognized provider string maps to
+// "linear_provider_error" so arbitrary external text never leaks to logs or jobs.
+func SafeLinearErrorCode(code, typ string) string {
+	canon, ok := canonicalLinearErrorCode(code)
+	if !ok {
+		canon, ok = canonicalLinearErrorCode(typ)
 	}
-	return strings.TrimSpace(b.String())
+	if !ok {
+		return "linear_provider_error"
+	}
+	switch canon {
+	case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "INSUFFICIENT_PERMISSIONS", "PERMISSION_DENIED":
+		return "provider_permission_denied"
+	case "NOT_FOUND", "ENTITY_NOT_FOUND":
+		return "provider_target_not_found"
+	case "RATELIMITED":
+		return "provider_rate_limited"
+	case "INVALID_INPUT":
+		return "linear_invalid_input"
+	case "INTERNAL_SERVER_ERROR":
+		return "linear_internal_error"
+	case "SERVICE_UNAVAILABLE":
+		return "linear_service_unavailable"
+	case "TIMEOUT":
+		return "linear_timeout"
+	case "CONFLICT":
+		return "linear_conflict"
+	default:
+		return "linear_provider_error"
+	}
 }
 
 // IsLinearPermissionError reports whether err is a structured Linear OAuth
@@ -143,10 +201,14 @@ func extractLinearGraphQLError(extensions map[string]any) *LinearGraphQLError {
 		return gqlErr
 	}
 	if code, ok := extensions["code"].(string); ok {
-		gqlErr.Code = sanitizeProviderErrorCode(code)
+		if canon, known := canonicalLinearErrorCode(code); known {
+			gqlErr.Code = canon
+		}
 	}
 	if typ, ok := extensions["type"].(string); ok {
-		gqlErr.Type = sanitizeProviderErrorCode(typ)
+		if canon, known := canonicalLinearErrorCode(typ); known {
+			gqlErr.Type = canon
+		}
 	}
 	for _, key := range []string{"statusCode", "status"} {
 		if raw, ok := extensions[key]; ok {
@@ -342,7 +404,13 @@ func (c *Client) DeleteLinearWebhook(ctx context.Context, connectedAccountID, re
 	if IsLinearNotFoundError(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if !data.WebhookDelete.Success {
+		return ErrLinearWebhookDeleteFailed
+	}
+	return nil
 }
 
 // CreateLinearIssueComment resolves issueIdentifier (e.g. "ENG-123" or UUID)

@@ -11,15 +11,27 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-func resolveOptionalEventOwnerTx(ctx context.Context, queries *store.Queries, authority Authority) string {
+func resolveRequiredEventOwnerTx(ctx context.Context, queries *store.Queries, authority Authority) (string, error) {
 	if authority.ExternalNonOwner {
-		return ""
+		return "", fmt.Errorf("%w: event-driven routines require a verified owner or sponsored Agent", ErrForbidden)
+	}
+	if authority.Principal != nil && authority.RoomID != "" {
+		linked, err := hasActiveNonOwnerExternalLinkTx(ctx, queries, authority.TenantID, authority.ActorID, "", authority.RoomID)
+		if err != nil {
+			return "", err
+		}
+		if linked {
+			return "", fmt.Errorf("%w: event-driven routines are forbidden in external non-Owner contexts", ErrForbidden)
+		}
 	}
 	ownerID, err := resolveEventListenerOwnerTx(ctx, queries, authority)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return ownerID
+	if strings.TrimSpace(ownerID) == "" {
+		return "", ErrForbidden
+	}
+	return ownerID, nil
 }
 
 type normalizedCreateInput struct {

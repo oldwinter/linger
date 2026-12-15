@@ -320,6 +320,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	}
 	if strings.ToLower(strings.TrimSpace(record.WaitEventSource.String)) != source ||
 		strings.ToLower(strings.TrimSpace(record.WaitEventKey.String)) != key ||
+		!record.EventOwnerActorID.Valid || record.EventOwnerActorID.String != event.OwnerActorID ||
 		!matchesOnceWaitCandidate(record.WaitEventKinds, record.Instruction, event) {
 		return OnceWaitTriggerResult{}, false, nil
 	}
@@ -374,6 +375,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 			FinishedAt:            &now,
 			Summary:               "bound agent is inactive",
 			TriggerPayloadSummary: payloadSummary,
+			WebhookEndpointID:     event.WebhookEndpointID,
 		}); err != nil {
 			return OnceWaitTriggerResult{}, false, err
 		}
@@ -389,6 +391,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		StartedAt:             now,
 		Summary:               fireDetail,
 		TriggerPayloadSummary: payloadSummary,
+		WebhookEndpointID:     event.WebhookEndpointID,
 	})
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, err

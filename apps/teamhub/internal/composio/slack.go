@@ -54,10 +54,28 @@ type SlackAPIError struct {
 }
 
 func (e *SlackAPIError) Error() string {
-	if code := sanitizeProviderErrorCode(e.Code); code != "" {
+	if code := sanitizeSlackErrorCode(e.Code); code != "" {
 		return "Slack " + e.Operation + " failed (" + code + ")"
 	}
 	return "Slack " + e.Operation + " failed"
+}
+
+func sanitizeSlackErrorCode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), 64))
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+			if b.Len() >= 64 {
+				break
+			}
+		}
+	}
+	return b.String()
 }
 
 type CoverageLimitError struct{ Operation string }
@@ -218,7 +236,7 @@ func (c *Client) PostSlackChannelMessageWithMetadata(ctx context.Context, connec
 		case "channel_not_found", "not_in_channel", "is_archived", "missing_scope", "invalid_auth", "account_inactive", "token_revoked":
 			return SlackPostedMessage{}, &SlackAccessError{Operation: "chat.postMessage"}
 		}
-		return SlackPostedMessage{}, &SlackAPIError{Operation: "chat.postMessage", Code: sanitizeProviderErrorCode(wire.Error)}
+		return SlackPostedMessage{}, &SlackAPIError{Operation: "chat.postMessage", Code: sanitizeSlackErrorCode(wire.Error)}
 	}
 	return SlackPostedMessage{Channel: strings.TrimSpace(wire.Channel), Ts: strings.TrimSpace(wire.Ts)}, nil
 }
