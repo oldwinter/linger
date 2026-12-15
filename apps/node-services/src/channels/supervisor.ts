@@ -1180,7 +1180,10 @@ export class ChannelSupervisor {
     try {
       return await handlePendingCardReply(
         runner,
-        this.#pendingCardReplyContext(runner),
+        {
+          ...this.#pendingCardReplyContext(runner),
+          enforceOwnerMatch: true,
+        },
         externalId,
         senderExternalId,
         trimmedText,

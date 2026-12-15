@@ -78,8 +78,27 @@ export async function handlePendingCardReply(
 ): Promise<PendingCardReplyResult> {
   const effectiveSignal = resolveEffectiveSignal(runner.signal, callSignal);
   let card: PendingCardState | undefined = runner.pendingCard;
+  if (!card) {
+    return expectedTarget
+      ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
+      : { handled: false, patchPersisted: false };
+  }
+  const shouldVerifyOwner =
+    ctx.enforceOwnerMatch === true || runner.ownerExternalId !== undefined;
+  if (shouldVerifyOwner) {
+    const ownerId = runner.ownerExternalId?.trim() ?? "";
+    const senderId = senderExternalId.trim();
+    if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+      ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
+        binding_id: runner.bindingId,
+        provider: runner.adapter.provider,
+        external_id: externalId,
+      });
+      return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+    }
+  }
   if (
-    card?.kind === "question" &&
+    card.kind === "question" &&
     runner.pendingQuestionDelivery?.phase === "sent_question" &&
     runner.pendingQuestionDelivery.cardSent &&
     runner.pendingQuestionDelivery.nextState &&
@@ -113,20 +132,6 @@ export async function handlePendingCardReply(
     return expectedTarget
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
-  }
-  const shouldVerifyOwner =
-    ctx.enforceOwnerMatch === true || runner.ownerExternalId !== undefined;
-  if (shouldVerifyOwner) {
-    const ownerId = runner.ownerExternalId?.trim() ?? "";
-    const senderId = senderExternalId.trim();
-    if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
-      ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
-        binding_id: runner.bindingId,
-        provider: runner.adapter.provider,
-        external_id: externalId,
-      });
-      return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
-    }
   }
   const cardOrigin = readPendingCardOriginMeta(card);
   const cardRoomId =
