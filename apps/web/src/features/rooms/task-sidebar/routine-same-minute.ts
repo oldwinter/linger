@@ -29,6 +29,7 @@ function cadenceMergeSignature(cadence: TeamHubRoutineCadence): string | null {
       return `every_n_hours:${cadence.timezone}:${cadence.interval_hours ?? ""}`;
     case "every_n_minutes":
     case "cron":
+    case "rrule":
     case "once_wait":
     case "event_listener":
       return null;

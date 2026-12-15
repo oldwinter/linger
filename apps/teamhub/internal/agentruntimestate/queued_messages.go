@@ -371,7 +371,7 @@ func cancelEmptyQueuedRuns(
 			if capturedMsgIDsByRun != nil {
 				captured = capturedMsgIDsByRun[runID]
 			}
-			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, runID, "canceled", terminal, captured...); err != nil {
+			if _, err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, runID, "canceled", terminal, captured...); err != nil {
 				return err
 			}
 		}

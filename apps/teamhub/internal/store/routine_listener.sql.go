@@ -51,7 +51,7 @@ func (q *Queries) DelayRoutineListenerPoll(ctx context.Context, arg DelayRoutine
 const deleteRoomRemindersByID = `-- name: DeleteRoomRemindersByID :many
 DELETE FROM room_reminders
 WHERE id=ANY($1::text[])
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence, rrule, rrule_dtstart, rrule_fire_count, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
 `
 
 func (q *Queries) DeleteRoomRemindersByID(ctx context.Context, ids []string) ([]RoomReminder, error) {
@@ -109,6 +109,12 @@ func (q *Queries) DeleteRoomRemindersByID(ctx context.Context, ids []string) ([]
 			&i.LastQuietRunAt,
 			&i.EventUpgradeDismissedAt,
 			&i.EventUpgradeRollbackCadence,
+			&i.Rrule,
+			&i.RruleDtstart,
+			&i.RruleFireCount,
+			&i.ResultsToTarget,
+			&i.ResultsToOwnerActorID,
+			&i.ResultsToBindingSnapshot,
 		); err != nil {
 			return nil, err
 		}

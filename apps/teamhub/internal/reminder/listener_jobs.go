@@ -48,13 +48,14 @@ const (
 )
 
 type pollCursor struct {
-	Grant     *GrantReference   `json:"grant,omitempty"`
-	V         string            `json:"v,omitempty"`
-	PageToken string            `json:"page_token,omitempty"`
-	Newest    string            `json:"newest,omitempty"`
-	Slack     *slackPollCursor  `json:"slack,omitempty"`
-	Channels  map[string]string `json:"channels,omitempty"`
-	Pending   []ListenerEvent   `json:"pending,omitempty"`
+	Grant     *GrantReference     `json:"grant,omitempty"`
+	V         string              `json:"v,omitempty"`
+	PageToken string              `json:"page_token,omitempty"`
+	Newest    string              `json:"newest,omitempty"`
+	Slack     *slackPollCursor    `json:"slack,omitempty"`
+	SlackAux  *slackAuxPollCursor `json:"slack_aux,omitempty"`
+	Channels  map[string]string   `json:"channels,omitempty"`
+	Pending   []ListenerEvent     `json:"pending,omitempty"`
 }
 
 // Slack commits one channel page per poll so a later rate limit cannot discard
@@ -63,6 +64,42 @@ type slackPollCursor struct {
 	ChannelID string `json:"channel_id"`
 	PageToken string `json:"page_token,omitempty"`
 	Newest    string `json:"newest,omitempty"`
+}
+
+// slackAuxPollCursor maintains independent pull cursors for Slack reactions
+// added to historical messages and normal (non-broadcast) thread replies so
+// advancing cursor.Channels never causes delayed reactions or thread replies
+// to be missed or replayed.
+type slackAuxPollCursor struct {
+	ChannelID            string                       `json:"channel_id,omitempty"`
+	BootstrappedChannels map[string]bool              `json:"bootstrapped_channels,omitempty"`
+	ThreadCursors        map[string]map[string]string `json:"thread_cursors,omitempty"`
+	SeenReactions        map[string]bool              `json:"seen_reactions,omitempty"`
+	TrackedMessages      map[string][]string          `json:"tracked_messages,omitempty"`
+}
+
+func cloneSlackAuxCursor(src *slackAuxPollCursor) *slackAuxPollCursor {
+	if src == nil {
+		return nil
+	}
+	dst := &slackAuxPollCursor{
+		ChannelID:            src.ChannelID,
+		BootstrappedChannels: maps.Clone(src.BootstrappedChannels),
+		SeenReactions:        maps.Clone(src.SeenReactions),
+	}
+	if src.ThreadCursors != nil {
+		dst.ThreadCursors = make(map[string]map[string]string, len(src.ThreadCursors))
+		for ch, threads := range src.ThreadCursors {
+			dst.ThreadCursors[ch] = maps.Clone(threads)
+		}
+	}
+	if src.TrackedMessages != nil {
+		dst.TrackedMessages = make(map[string][]string, len(src.TrackedMessages))
+		for ch, msgs := range src.TrackedMessages {
+			dst.TrackedMessages[ch] = slices.Clone(msgs)
+		}
+	}
+	return dst
 }
 
 func decodePollCursor(raw pgtype.Text) pollCursor {
@@ -232,9 +269,89 @@ func (s *Service) pollBinding(ctx context.Context, provider *composio.Client, ro
 	if !read.cursor.bootstrapped() {
 		read.cursor = cursor // defensive: fetchers must bootstrap, never lose the old cursor
 	}
+	if target.spec.Type == ListenerSlack && read.cursor.bootstrapped() && len(cursor.Pending) == 0 {
+		auxEvents, updatedAux, auxErr := fetchSlackReactionsAndThreads(callCtx, provider, target.connection.UpstreamConnectionID, read.cursor, read.events)
+		if auxErr != nil {
+			if derr := s.delayPoll(ctx, bindingID, pollFailureDelay(interval, auxErr)); derr != nil {
+				return derr
+			}
+			return &listenerPollFailed{cause: auxErr}
+		}
+		read.cursor.SlackAux = updatedAux
+		if len(auxEvents) > 0 {
+			seenEventIDs := make(map[string]struct{}, len(read.events)+len(auxEvents))
+			for _, ev := range read.events {
+				seenEventIDs[ev.EventID] = struct{}{}
+			}
+			for _, ev := range auxEvents {
+				if _, dup := seenEventIDs[ev.EventID]; dup {
+					continue
+				}
+				seenEventIDs[ev.EventID] = struct{}{}
+				read.events = append(read.events, ev)
+			}
+		}
+	}
+	admitAllSlackEvents := false
+	var slackOwnerActorID string
+	if target.spec.Type == ListenerSlack && target.record.MentionActorID.Valid {
+		queries := store.New(s.pool)
+		ownerID, ownerErr := queries.GetAnotherMeHuman(ctx, store.GetAnotherMeHumanParams{
+			AgentActorID: target.record.MentionActorID.String,
+			TenantID:     target.binding.TenantID,
+		})
+		if ownerErr != nil && !errors.Is(ownerErr, pgx.ErrNoRows) {
+			if derr := s.delayPoll(ctx, bindingID, pollFailureDelay(interval, ownerErr)); derr != nil {
+				return derr
+			}
+			return &listenerPollFailed{cause: ownerErr}
+		}
+		slackOwnerActorID = strings.TrimSpace(ownerID)
+		if slackOwnerActorID != "" {
+			hasListener, checkErr := queries.HasActiveEventListenerForSource(ctx, store.HasActiveEventListenerForSourceParams{
+				TenantID:     target.binding.TenantID,
+				OwnerActorID: slackOwnerActorID,
+				Source:       ListenerSlack,
+			})
+			if checkErr != nil {
+				if derr := s.delayPoll(ctx, bindingID, pollFailureDelay(interval, checkErr)); derr != nil {
+					return derr
+				}
+				return &listenerPollFailed{cause: checkErr}
+			}
+			admitAllSlackEvents = hasListener
+		}
+	}
 	matched := slices.Clone(read.cursor.Pending)
+	queries := store.New(s.pool)
 	for _, event := range read.events {
+		if target.spec.Type == ListenerSlack && event.EventKind == "message" && strings.TrimSpace(event.MessageID) != "" && slackOwnerActorID != "" {
+			ownDelivery, rerr := queries.HasRoutineExternalDeliveryReceipt(ctx, store.HasRoutineExternalDeliveryReceiptParams{
+				TenantID:          target.binding.TenantID,
+				OwnerActorID:      slackOwnerActorID,
+				Provider:          "slack",
+				WorkspaceID:       strings.TrimSpace(event.WorkspaceID),
+				ExternalChannelID: strings.TrimSpace(event.ChannelID),
+				ExternalMessageID: event.MessageID,
+			})
+			if rerr != nil {
+				if derr := s.delayPoll(ctx, bindingID, pollFailureDelay(interval, rerr)); derr != nil {
+					return derr
+				}
+				return &listenerPollFailed{cause: rerr}
+			}
+			if ownDelivery {
+				event.IsSelfActor = true
+				event.IsBot = true
+			}
+		}
 		if MatchEvent(target.spec, event) {
+			matched = append(matched, event)
+			continue
+		}
+		if admitAllSlackEvents && target.spec.Type == ListenerSlack &&
+			(event.EventKind == "message" || event.EventKind == "reaction") &&
+			!event.IsSelfActor && !event.IsBot {
 			matched = append(matched, event)
 		}
 	}
@@ -470,6 +587,7 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 		copied := *cursor.Slack
 		cursor.Slack = &copied
 	}
+	cursor.SlackAux = cloneSlackAuxCursor(cursor.SlackAux)
 	if len(channels) == 0 {
 		return pollRead{cursor: cursor}, nil
 	}
@@ -509,14 +627,51 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 	}
 	read := pollRead{cursor: cursor}
 	for _, m := range page.Messages {
+		isBot := m.Subtype == "bot_message" || strings.TrimSpace(m.BotID) != ""
+		isOwnerMsg := (identity.UserID != "" && strings.EqualFold(strings.TrimSpace(m.User), strings.TrimSpace(identity.UserID))) ||
+			(identity.BotID != "" && strings.EqualFold(strings.TrimSpace(m.BotID), strings.TrimSpace(identity.BotID)))
+		targetAuthor := strings.TrimSpace(m.User)
+		targetBotID := strings.TrimSpace(m.BotID)
+		if targetAuthor == "" {
+			targetAuthor = targetBotID
+		}
 		event := ListenerEvent{
 			Source: ListenerSlack, EventID: channel.ID + ":" + m.Ts, EventKind: "message",
-			Channel: channel.Name, ChannelID: channel.ID, Sender: m.User, Text: m.Text,
+			Channel: channel.Name, ChannelID: channel.ID, WorkspaceID: identity.TeamID,
+			Sender: m.User, Text: m.Text,
 			IsMention:   strings.Contains(m.Text, "<@"+identity.UserID+">"),
-			IsSelfActor: identity.UserID != "" && strings.EqualFold(strings.TrimSpace(m.User), strings.TrimSpace(identity.UserID)),
+			IsSelfActor: isOwnerMsg,
+			IsBot:       isBot,
+			BotID:       targetBotID,
 			MessageID:   m.Ts, ThreadID: m.ThreadTs,
 		}
 		read.events = append(read.events, event)
+		for _, rx := range m.Reactions {
+			for _, reactor := range rx.Users {
+				reactorID := strings.TrimSpace(reactor)
+				if reactorID == "" {
+					continue
+				}
+				rxSelf := identity.UserID != "" && strings.EqualFold(reactorID, strings.TrimSpace(identity.UserID))
+				read.events = append(read.events, ListenerEvent{
+					Source:         ListenerSlack,
+					EventID:        channel.ID + ":" + m.Ts + ":rx:" + rx.Name + ":" + reactorID,
+					EventKind:      "reaction",
+					Channel:        channel.Name,
+					ChannelID:      channel.ID,
+					WorkspaceID:    identity.TeamID,
+					Sender:         reactorID,
+					Text:           m.Text,
+					Reaction:       rx.Name,
+					IsOnMine:       isOwnerMsg,
+					TargetAuthorID: targetAuthor,
+					TargetBotID:    targetBotID,
+					IsSelfActor:    rxSelf,
+					MessageID:      m.Ts,
+					ThreadID:       m.ThreadTs,
+				})
+			}
+		}
 	}
 	cursor.Slack.Newest = max(cursor.Slack.Newest, page.Newest)
 	if page.NextCursor != "" {
@@ -535,6 +690,277 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 	}
 	read.cursor = cursor
 	return read, nil
+}
+
+const (
+	slackAuxRecentHistoryLimit = 25
+	slackAuxThreadRepliesLimit = 25
+	slackAuxMaxTrackedPerChan  = 16
+	slackAuxMaxThreadsPerChan  = 64
+	slackAuxMaxSeenReactions   = 500
+)
+
+// fetchSlackReactionsAndThreads executes an independent pull pass for Slack
+// reactions added to historical (pre-checkpoint) messages and normal
+// (non-broadcast) thread replies using independent per-thread cursors and
+// persistent EventIDs. Caller cursor is never mutated.
+func fetchSlackReactionsAndThreads(
+	ctx context.Context,
+	provider *composio.Client,
+	ca string,
+	cursor pollCursor,
+	incrementalEvents []ListenerEvent,
+) ([]ListenerEvent, *slackAuxPollCursor, error) {
+	aux := cloneSlackAuxCursor(cursor.SlackAux)
+	if aux == nil {
+		aux = &slackAuxPollCursor{}
+	}
+	if aux.BootstrappedChannels == nil {
+		aux.BootstrappedChannels = map[string]bool{}
+	}
+	if aux.ThreadCursors == nil {
+		aux.ThreadCursors = map[string]map[string]string{}
+	}
+	if aux.SeenReactions == nil {
+		aux.SeenReactions = map[string]bool{}
+	}
+	if aux.TrackedMessages == nil {
+		aux.TrackedMessages = map[string][]string{}
+	}
+
+	// Record any messages/reactions already seen in the incremental fetch pass.
+	for _, ev := range incrementalEvents {
+		if ev.EventKind == "reaction" && ev.EventID != "" {
+			aux.SeenReactions[ev.EventID] = true
+		}
+		if ev.EventKind == "message" && ev.ChannelID != "" && ev.MessageID != "" {
+			aux.TrackedMessages[ev.ChannelID] = appendTrackedSlackMessage(aux.TrackedMessages[ev.ChannelID], ev.MessageID)
+		}
+	}
+
+	identity, err := provider.IdentifySlack(ctx, ca)
+	if err != nil {
+		return nil, aux, err
+	}
+	channels, err := provider.ListSlackChannels(ctx, ca)
+	if err != nil {
+		return nil, aux, err
+	}
+	if len(channels) == 0 {
+		return nil, aux, nil
+	}
+	sort.Slice(channels, func(i, j int) bool { return channels[i].ID < channels[j].ID })
+	index := 0
+	for index < len(channels)-1 && channels[index].ID < aux.ChannelID {
+		index++
+	}
+	channel := channels[index]
+	nextChannel := channels[(index+1)%len(channels)].ID
+	bootstrapped := aux.BootstrappedChannels[channel.ID]
+
+	recentPage, err := provider.ListSlackChannelRecentMessages(ctx, ca, channel.ID, slackAuxRecentHistoryLimit)
+	if err != nil {
+		return nil, aux, err
+	}
+	if aux.ThreadCursors[channel.ID] == nil {
+		aux.ThreadCursors[channel.ID] = map[string]string{}
+	}
+	threadMap := aux.ThreadCursors[channel.ID]
+
+	var events []ListenerEvent
+	seenRecentTs := make(map[string]struct{}, len(recentPage.Messages))
+
+	collectReactions := func(msg composio.SlackMessage) {
+		isOwnerMsg := (identity.UserID != "" && strings.EqualFold(strings.TrimSpace(msg.User), strings.TrimSpace(identity.UserID))) ||
+			(identity.BotID != "" && strings.EqualFold(strings.TrimSpace(msg.BotID), strings.TrimSpace(identity.BotID)))
+		targetAuthor := strings.TrimSpace(msg.User)
+		targetBotID := strings.TrimSpace(msg.BotID)
+		if targetAuthor == "" {
+			targetAuthor = targetBotID
+		}
+		for _, rx := range msg.Reactions {
+			for _, reactor := range rx.Users {
+				reactorID := strings.TrimSpace(reactor)
+				if reactorID == "" {
+					continue
+				}
+				eventID := channel.ID + ":" + msg.Ts + ":rx:" + rx.Name + ":" + reactorID
+				if aux.SeenReactions[eventID] {
+					continue
+				}
+				aux.SeenReactions[eventID] = true
+				if !bootstrapped {
+					continue
+				}
+				rxSelf := identity.UserID != "" && strings.EqualFold(reactorID, strings.TrimSpace(identity.UserID))
+				events = append(events, ListenerEvent{
+					Source:         ListenerSlack,
+					EventID:        eventID,
+					EventKind:      "reaction",
+					Channel:        channel.Name,
+					ChannelID:      channel.ID,
+					WorkspaceID:    identity.TeamID,
+					Sender:         reactorID,
+					Text:           msg.Text,
+					Reaction:       rx.Name,
+					IsOnMine:       isOwnerMsg,
+					TargetAuthorID: targetAuthor,
+					TargetBotID:    targetBotID,
+					IsSelfActor:    rxSelf,
+					MessageID:      msg.Ts,
+					ThreadID:       msg.ThreadTs,
+				})
+			}
+		}
+	}
+
+	for _, m := range recentPage.Messages {
+		if m.Ts == "" {
+			continue
+		}
+		seenRecentTs[m.Ts] = struct{}{}
+		aux.TrackedMessages[channel.ID] = appendTrackedSlackMessage(aux.TrackedMessages[channel.ID], m.Ts)
+		collectReactions(m)
+
+		// Detect normal (non-broadcast) thread replies via independent thread cursor.
+		if m.ReplyCount <= 0 && m.LatestReply == "" {
+			continue
+		}
+		prevReplyTs := threadMap[m.Ts]
+		if !bootstrapped {
+			baseline := m.LatestReply
+			if baseline == "" {
+				baseline = m.Ts
+			}
+			threadMap[m.Ts] = max(prevReplyTs, baseline)
+			continue
+		}
+		if prevReplyTs != "" && m.LatestReply != "" && m.LatestReply <= prevReplyTs {
+			continue
+		}
+		repliesPage, rerr := provider.ListSlackThreadRepliesPage(ctx, ca, channel.ID, m.Ts, prevReplyTs, "", slackAuxThreadRepliesLimit)
+		if rerr != nil {
+			var accessErr *composio.SlackAccessError
+			if errors.As(rerr, &accessErr) {
+				continue
+			}
+			return nil, aux, rerr
+		}
+		newestReply := prevReplyTs
+		for _, rep := range repliesPage.Messages {
+			if rep.Ts == "" {
+				continue
+			}
+			collectReactions(rep)
+			if rep.Ts == m.Ts {
+				continue // skip root message itself
+			}
+			if prevReplyTs != "" && rep.Ts <= prevReplyTs {
+				continue
+			}
+			if rep.Ts > newestReply {
+				newestReply = rep.Ts
+			}
+			isBotRep := rep.Subtype == "bot_message" || strings.TrimSpace(rep.BotID) != ""
+			isOwnerRep := identity.UserID != "" && strings.EqualFold(strings.TrimSpace(rep.User), strings.TrimSpace(identity.UserID))
+			threadID := rep.ThreadTs
+			if threadID == "" {
+				threadID = m.Ts
+			}
+			events = append(events, ListenerEvent{
+				Source:      ListenerSlack,
+				EventID:     channel.ID + ":thread:" + m.Ts + ":" + rep.Ts,
+				EventKind:   "message",
+				Channel:     channel.Name,
+				ChannelID:   channel.ID,
+				WorkspaceID: identity.TeamID,
+				Sender:      rep.User,
+				Text:        rep.Text,
+				IsMention:   strings.Contains(rep.Text, "<@"+identity.UserID+">"),
+				IsSelfActor: isOwnerRep,
+				IsBot:       isBotRep,
+				BotID:       strings.TrimSpace(rep.BotID),
+				MessageID:   rep.Ts,
+				ThreadID:    threadID,
+			})
+		}
+		if newestReply == "" && m.LatestReply != "" {
+			newestReply = m.LatestReply
+		}
+		if newestReply != "" {
+			threadMap[m.Ts] = max(prevReplyTs, newestReply)
+		}
+	}
+
+	// Check delayed reactions on tracked historical messages that scrolled past
+	// the recent history window.
+	if bootstrapped {
+		for _, trackedTs := range aux.TrackedMessages[channel.ID] {
+			if _, inRecent := seenRecentTs[trackedTs]; inRecent {
+				continue
+			}
+			msg, rerr := provider.GetSlackMessageReactions(ctx, ca, channel.ID, trackedTs)
+			if rerr != nil {
+				var accessErr *composio.SlackAccessError
+				var apiErr *composio.SlackAPIError
+				if errors.As(rerr, &accessErr) || (errors.As(rerr, &apiErr) && apiErr.Code == "message_not_found") {
+					continue
+				}
+				return nil, aux, rerr
+			}
+			collectReactions(msg)
+		}
+	}
+
+	aux.BootstrappedChannels[channel.ID] = true
+	aux.ChannelID = nextChannel
+	pruneSlackThreadCursors(threadMap, slackAuxMaxThreadsPerChan)
+	pruneSlackSeenReactions(aux.SeenReactions, slackAuxMaxSeenReactions)
+	return events, aux, nil
+}
+
+func appendTrackedSlackMessage(existing []string, ts string) []string {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return existing
+	}
+	if slices.Contains(existing, ts) {
+		return existing
+	}
+	out := append(slices.Clone(existing), ts)
+	sort.Strings(out)
+	if len(out) > slackAuxMaxTrackedPerChan {
+		out = out[len(out)-slackAuxMaxTrackedPerChan:]
+	}
+	return out
+}
+
+func pruneSlackThreadCursors(threads map[string]string, maxEntries int) {
+	if len(threads) <= maxEntries {
+		return
+	}
+	keys := make([]string, 0, len(threads))
+	for k := range threads {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys[:len(keys)-maxEntries] {
+		delete(threads, k)
+	}
+}
+
+func pruneSlackSeenReactions(seen map[string]bool, maxEntries int) {
+	if len(seen) <= maxEntries {
+		return
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys[:len(keys)-maxEntries] {
+		delete(seen, k)
+	}
 }
 
 // Gmail: users.history(messageAdded) from startHistoryId, hydrating each new

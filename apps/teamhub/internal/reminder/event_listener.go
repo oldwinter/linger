@@ -213,6 +213,8 @@ func loadOwnerExternalIdentities(
 	for _, row := range rows {
 		out = append(out, OwnerExternalIdentity{
 			Provider:      row.Provider,
+			ConnectionID:  row.ConnectionID,
+			WorkspaceID:   row.WorkspaceID,
 			RemoteUserID:  row.ExternalUserID,
 			IdentityLabel: row.IdentityLabel,
 			PrincipalKey:  row.PrincipalKey,

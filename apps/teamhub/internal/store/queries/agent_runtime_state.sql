@@ -2171,11 +2171,28 @@ SELECT m.id AS message_id,
        coalesce(rr.model_override, '')::text AS model_override,
        coalesce(rr.reasoning_effort_override, '')::text AS reasoning_effort_override,
        coalesce(rr.runs_in_mode, 'room')::text AS runs_in_mode,
-       coalesce(rr.results_to_mode, 'room')::text AS results_to_mode
+       coalesce(run_snap.results_to_mode, rr.results_to_mode, 'room')::text AS results_to_mode
 FROM messages m
 LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
  AND rr.tenant_id = m.tenant_id
+LEFT JOIN LATERAL (
+  SELECT rrun.results_to_mode
+  FROM routine_runs rrun
+  WHERE rrun.tenant_id = m.tenant_id
+    AND (
+      rrun.message_id = m.id
+      OR EXISTS (
+        SELECT 1
+        FROM routine_run_messages rrm
+        WHERE rrm.routine_run_id = rrun.id
+          AND rrm.tenant_id = rrun.tenant_id
+          AND rrm.message_id = m.id
+      )
+    )
+  ORDER BY rrun.started_at DESC, rrun.id DESC
+  LIMIT 1
+) run_snap ON true
 WHERE m.tenant_id = sqlc.arg(tenant_id)::text
   AND m.id = ANY(sqlc.arg(message_ids)::text[]);
 
@@ -2199,8 +2216,9 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 
 -- name: CompleteQuietRoutineRunsForLocalRun :many
 -- Settles running routine_runs linked to a quiet succeeded Local Run where the
--- Agent intentionally posted no visible Room reply. Atomically updates each
--- parent room_reminders row with last_quiet_run_at and last_fire_status.
+-- Agent intentionally posted no visible Room reply. External-delivery runs
+-- (results_to_mode IN ('external_channel', 'linear_issue')) are excluded because
+-- their terminal output is delivered externally rather than via a Room reply.
 WITH target_runs AS (
     SELECT rr_run.id AS run_id,
            rr_run.routine_id,
@@ -2211,12 +2229,22 @@ WITH target_runs AS (
      AND rem.tenant_id = rr_run.tenant_id
     WHERE rr_run.tenant_id = sqlc.arg(tenant_id)::text
       AND rr_run.status = 'running'
-      AND (rem.quiet_when_unchanged = true OR rem.results_to_mode = 'none')
+      AND rr_run.results_to_mode NOT IN ('external_channel', 'linear_issue')
+      AND (rem.quiet_when_unchanged = true OR rr_run.results_to_mode = 'none')
       AND (
         (sqlc.arg(run_session_id)::text <> '' AND rr_run.run_session_id = sqlc.arg(run_session_id)::text)
         OR (
           cardinality(sqlc.arg(message_ids)::text[]) > 0
-          AND rr_run.message_id = ANY(sqlc.arg(message_ids)::text[])
+          AND (
+            rr_run.message_id = ANY(sqlc.arg(message_ids)::text[])
+            OR EXISTS (
+              SELECT 1
+              FROM routine_run_messages rrm
+              WHERE rrm.routine_run_id = rr_run.id
+                AND rrm.tenant_id = rr_run.tenant_id
+                AND rrm.message_id = ANY(sqlc.arg(message_ids)::text[])
+            )
+          )
         )
       )
 ),
@@ -2252,7 +2280,7 @@ SELECT sr.id, sr.routine_id, sr.room_id
 FROM settled_runs sr
 LEFT JOIN updated_reminders ur ON ur.id = sr.routine_id;
 
--- name: CompleteRoutineRunsForLocalRun :exec
+-- name: CompleteRoutineRunsForLocalRun :many
 UPDATE routine_runs
 SET status = sqlc.arg(status)::text,
     finished_at = clock_timestamp(),
@@ -2276,7 +2304,112 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
         )
       )
     )
+  )
+RETURNING id, routine_id, tenant_id, status;
+
+-- name: ListRoutineRunsRequiringExternalDelivery :many
+SELECT run.routine_id,
+       run.id AS routine_run_id,
+       run.results_to_mode,
+       coalesce(run.results_to_target, '')::text AS results_to_target,
+       coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
+FROM routine_runs run
+WHERE run.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.id = ANY(sqlc.arg(routine_run_ids)::text[])
+  AND run.status = 'succeeded'
+  AND run.results_to_mode IN ('external_channel', 'linear_issue')
+  AND run.results_to_target IS NOT NULL
+  AND run.results_to_owner_actor_id IS NOT NULL
+  AND run.results_to_binding_snapshot IS NOT NULL;
+
+-- name: ListSucceededExternalDeliveryRunsForLocalRun :many
+SELECT run.routine_id,
+       run.id AS routine_run_id,
+       run.results_to_mode,
+       coalesce(run.results_to_target, '')::text AS results_to_target,
+       coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
+FROM routine_runs run
+WHERE run.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.status = 'succeeded'
+  AND run.results_to_mode IN ('external_channel', 'linear_issue')
+  AND run.results_to_target IS NOT NULL
+  AND run.results_to_owner_actor_id IS NOT NULL
+  AND run.results_to_binding_snapshot IS NOT NULL
+  AND (
+    run.run_session_id = sqlc.arg(run_session_id)::text
+    OR (
+      cardinality(sqlc.arg(message_ids)::text[]) > 0
+      AND (
+        run.message_id = ANY(sqlc.arg(message_ids)::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM routine_run_messages rrm
+          WHERE rrm.routine_run_id = run.id
+            AND rrm.tenant_id = run.tenant_id
+            AND rrm.message_id = ANY(sqlc.arg(message_ids)::text[])
+        )
+      )
+    )
   );
+
+-- name: IsLocalRunServingExternalDeliveryRoutine :one
+SELECT EXISTS (
+    SELECT 1
+    FROM routine_runs rr
+    WHERE rr.tenant_id = sqlc.arg(tenant_id)::text
+      AND rr.results_to_mode IN ('external_channel', 'linear_issue')
+      AND (
+        rr.run_session_id = sqlc.arg(run_id)::text
+        OR EXISTS (
+          SELECT 1
+          FROM agent_local_run_inputs rel
+          JOIN agent_runtime_inputs inp
+            ON inp.context_key = rel.context_key
+           AND inp.input_id = rel.input_id
+          WHERE rel.run_id = sqlc.arg(run_id)::text
+            AND (
+              rr.message_id = inp.source_message_id
+              OR (
+                jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                AND rr.message_id IS NOT NULL
+                AND (inp.payload->'invocationMessageIds') ? rr.message_id
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM routine_run_messages rrm
+                WHERE rrm.routine_run_id = rr.id
+                  AND rrm.tenant_id = rr.tenant_id
+                  AND (
+                    rrm.message_id = inp.source_message_id
+                    OR (
+                      jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                      AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+                    )
+                  )
+              )
+            )
+        )
+      )
+)::boolean;
+
+-- name: ListExternalDeliveryRoutineRunsForMessages :many
+SELECT DISTINCT
+       rr.id AS routine_run_id,
+       msg_id.val::text AS message_id
+FROM unnest(sqlc.arg(message_ids)::text[]) AS msg_id(val)
+JOIN routine_runs rr
+  ON rr.tenant_id = sqlc.arg(tenant_id)::text
+ AND rr.results_to_mode IN ('external_channel', 'linear_issue')
+ AND (
+   rr.message_id = msg_id.val
+   OR EXISTS (
+     SELECT 1
+     FROM routine_run_messages rrm
+     WHERE rrm.routine_run_id = rr.id
+       AND rrm.tenant_id = rr.tenant_id
+       AND rrm.message_id = msg_id.val
+   )
+ );
 
 -- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs :many
 -- Latest usage.updated presentation event payload per Run ID so context

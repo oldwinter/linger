@@ -150,6 +150,10 @@ export const triggerOptionsOutputSchema = {
             },
           },
           filter_keys: { type: "array", items: { type: "string" } },
+          webhook_provisioning_status: {
+            enum: ["active", "reused", "manual_required", "air_gapped_blocked"],
+          },
+          webhook_provisioning_hint: { type: "string" },
         },
       },
     },
@@ -264,6 +268,19 @@ export function renderTriggerOptions(
             if (evs.length) {
               sub.push(
                 `    events: ${evs.map((e) => singleLineText(e.kind)).join(", ")}`,
+              );
+            }
+            if (
+              typeof s.webhook_provisioning_status === "string" &&
+              s.webhook_provisioning_status
+            ) {
+              const provHint =
+                typeof s.webhook_provisioning_hint === "string" &&
+                s.webhook_provisioning_hint
+                  ? ` — ${singleLineText(s.webhook_provisioning_hint)}`
+                  : "";
+              sub.push(
+                `    auto-webhook: ${singleLineText(s.webhook_provisioning_status)}${provHint}`,
               );
             }
             if (

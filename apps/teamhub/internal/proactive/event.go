@@ -388,6 +388,23 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if skippedEventListeners > 0 {
 		return Outcome{Candidate: candidate, Skipped: "event_listener_skipped_overlap", RoutedTasks: routed.outcomes}, nil
 	}
+	// Non-mention Slack messages and reactions are admitted solely for
+	// persistent `--on` event_listener rules; evaluate EVERY expanded item in a
+	// coalesced thread burst so a preceding non-mention never suppresses a
+	// subsequent mention wake.
+	if strings.EqualFold(strings.TrimSpace(event.Source), reminder.ListenerSlack) {
+		filtered, hasMention := filterSlackMentionFallback(event)
+		if !hasMention {
+			return Outcome{Candidate: candidate, Skipped: "slack_listener_only", CoalescedCount: 1 + len(event.FollowUps)}, nil
+		}
+		if filtered.State != event.State || filtered.Kind != event.Kind || len(filtered.FollowUps) != len(event.FollowUps) {
+			event = filtered
+			candidate = Candidate{
+				Source: "event", Kind: event.Kind, Content: strings.TrimSpace(event.Summary), DueAt: event.OccursAt,
+				SourceKey: SourceKey("event", eventMatter(event.Source, event.ExternalID, event.State), Day(now)),
+			}
+		}
+	}
 	// Deterministic 0-token external thread mute swallow: if the thread was
 	// muted via --leave-thread and this is not an explicit human @mention,
 	// swallow before waking Stage-1 triage or AnotherMe.

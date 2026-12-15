@@ -1,0 +1,830 @@
+package webhook
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/riverqueue/river"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+// Redacted public status constants returned when LingerX automatically
+// provisions or reuses a managed GitHub/Linear OAuth webhook.
+const (
+	ProvisionStatusActive           = "active"
+	ProvisionStatusReused           = "reused"
+	ProvisionStatusManualRequired   = "manual_required"
+	ProvisionStatusAirGappedBlocked = "air_gapped_blocked"
+)
+
+// OAuthWebhookProvider encapsulates the outbound OAuth API operations used to
+// create and delete managed GitHub and Linear webhooks.
+type OAuthWebhookProvider interface {
+	composio.RemoteWebhookDeleter
+	CreateGitHubRepoWebhook(ctx context.Context, connectedAccountID, owner, repo, callbackURL, secret string, events []string) (composio.GitHubRepoWebhook, error)
+	ResolveLinearTeam(ctx context.Context, connectedAccountID, teamRef string) (composio.LinearTeam, error)
+	CreateLinearWebhook(ctx context.Context, connectedAccountID, callbackURL, secret, label, teamID string, resourceTypes []string) (composio.LinearWebhook, error)
+}
+
+// ProvisionRequest describes one automatic OAuth webhook provisioning attempt
+// scoped strictly to one (Tenant, Owner, Provider, TargetScope).
+type ProvisionRequest struct {
+	TenantID       string
+	OwnerActorID   string
+	OwnerAccountID string
+	Provider       string // "github" or "linear"
+	TargetScope    string // GitHub "owner/repo" or Linear team key / "*"
+}
+
+// ProvisioningSummary is the strictly redacted status returned to callers and
+// Agents. It NEVER exposes webhook IDs (wh_...), ingest paths, secrets, secret
+// hashes, or external webhook tokens.
+type ProvisioningSummary struct {
+	Provider string `json:"provider"`
+	Target   string `json:"target"`
+	Status   string `json:"status"`
+	Hint     string `json:"hint"`
+}
+
+// SetOAuthProvisioning configures the upstream OAuth provider client, public
+// callback origin, and network activity ledger used for automatic webhook
+// provisioning and air-gap enforcement.
+func (s *Service) SetOAuthProvisioning(provider OAuthWebhookProvider, publicWebURL string, ledger *networkactivity.Ledger) {
+	if s == nil {
+		return
+	}
+	s.oauthMu.Lock()
+	s.oauthProvider = provider
+	s.publicWebURL = strings.TrimSpace(publicWebURL)
+	s.activityLedger = ledger
+	s.oauthMu.Unlock()
+}
+
+func (s *Service) oauthConfig() (OAuthWebhookProvider, string, *networkactivity.Ledger, bool) {
+	s.oauthMu.RLock()
+	defer s.oauthMu.RUnlock()
+	return s.oauthProvider, s.publicWebURL, s.activityLedger, s.allowLoopbackCallbackForTst
+}
+
+// ProvisionForCadence idempotently ensures managed OAuth webhooks for every
+// GitHub or Linear target referenced by an event_listener or once_wait Routine.
+// It always returns strictly redacted summaries and never fails Routine writes
+// when permissions or public callback origins are unavailable.
+func (s *Service) ProvisionForCadence(ctx context.Context, tenantID, ownerActorID, ownerAccountID string, cadence reminder.Cadence) []ProvisioningSummary {
+	if s == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" {
+		return nil
+	}
+	targets := extractProvisionTargetsFromCadence(cadence)
+	if len(targets) == 0 {
+		return nil
+	}
+	results := make([]ProvisioningSummary, 0, len(targets))
+	for _, target := range targets {
+		results = append(results, s.EnsureManagedOAuthWebhook(ctx, ProvisionRequest{
+			TenantID:       tenantID,
+			OwnerActorID:   ownerActorID,
+			OwnerAccountID: ownerAccountID,
+			Provider:       target.provider,
+			TargetScope:    target.scope,
+		}))
+	}
+	return results
+}
+
+type provisionTarget struct {
+	provider string
+	scope    string
+}
+
+func extractProvisionTargetsFromCadence(cadence reminder.Cadence) []provisionTarget {
+	var out []provisionTarget
+	add := func(provider, scope string) {
+		p := strings.ToLower(strings.TrimSpace(provider))
+		sc := strings.ToLower(strings.TrimSpace(scope))
+		if (p != "github" && p != "linear") || sc == "" {
+			return
+		}
+		item := provisionTarget{provider: p, scope: sc}
+		if !slices.Contains(out, item) {
+			out = append(out, item)
+		}
+	}
+
+	switch cadence.Kind {
+	case "event_listener":
+		for _, rule := range cadence.EventRules {
+			switch strings.ToLower(strings.TrimSpace(rule.Source)) {
+			case "github":
+				addedScope := false
+				for _, repo := range rule.In {
+					if owner, name, ok := splitGitHubRepoScope(repo); ok {
+						add("github", owner+"/"+name)
+						addedScope = true
+					}
+				}
+				if !addedScope && rule.Subject != "" {
+					if repoPart, _, ok := strings.Cut(rule.Subject, "#"); ok {
+						if owner, name, ok := splitGitHubRepoScope(repoPart); ok {
+							add("github", owner+"/"+name)
+						}
+					}
+				}
+			case "linear":
+				if len(rule.In) > 0 {
+					for _, team := range rule.In {
+						add("linear", team)
+					}
+				} else if rule.Subject != "" {
+					if team, _, ok := strings.Cut(rule.Subject, "-"); ok && strings.TrimSpace(team) != "" {
+						add("linear", team)
+					} else {
+						add("linear", "*")
+					}
+				} else {
+					add("linear", "*")
+				}
+			}
+		}
+	case "once_wait":
+		switch strings.ToLower(strings.TrimSpace(cadence.WaitEventSource)) {
+		case "github":
+			if repoPart, _, ok := strings.Cut(cadence.WaitEventKey, "#"); ok {
+				if owner, name, ok := splitGitHubRepoScope(repoPart); ok {
+					add("github", owner+"/"+name)
+				}
+			}
+		case "linear":
+			if team, _, ok := strings.Cut(cadence.WaitEventKey, "-"); ok && strings.TrimSpace(team) != "" {
+				add("linear", team)
+			}
+		}
+	}
+	return out
+}
+
+var (
+	githubRepoSegmentPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,99})$`)
+	linearTeamScopePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+)
+
+func splitGitHubRepoScope(raw string) (string, string, bool) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	owner, repo, ok := strings.Cut(cleaned, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return "", "", false
+	}
+	if !githubRepoSegmentPattern.MatchString(owner) || !githubRepoSegmentPattern.MatchString(repo) {
+		return "", "", false
+	}
+	if RedactAgentText(cleaned, "") != cleaned {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func isValidLinearTargetScope(raw string) bool {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "*" {
+		return true
+	}
+	if !linearTeamScopePattern.MatchString(cleaned) {
+		return false
+	}
+	return RedactAgentText(cleaned, "") == cleaned
+}
+
+func sanitizeProvisioningTarget(provider, targetScope string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(targetScope))
+	if cleaned == "" {
+		return ""
+	}
+	switch provider {
+	case "github":
+		if owner, repo, ok := splitGitHubRepoScope(cleaned); ok {
+			return owner + "/" + repo
+		}
+		return "[redacted]"
+	case "linear":
+		if isValidLinearTargetScope(cleaned) {
+			return cleaned
+		}
+		return "[redacted]"
+	default:
+		return RedactAgentText(cleaned, "")
+	}
+}
+
+// EnsureManagedOAuthWebhook idempotently checks and creates or reuses a
+// managed GitHub or Linear webhook for (tenant, owner, connection, provider,
+// targetScope). It enforces Air-Gapped Mode, public HTTPS callback validation,
+// strict redaction, staged disabled activation fenced by connection revision,
+// and durable orphan-free cleanup on any failure or concurrent disconnect.
+func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRequest) ProvisioningSummary {
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	targetScope := strings.ToLower(strings.TrimSpace(req.TargetScope))
+	if provider == "linear" && targetScope == "" {
+		targetScope = "*"
+	}
+	safeTarget := sanitizeProvisioningTarget(provider, targetScope)
+	makeSummary := func(status, hint string) ProvisioningSummary {
+		return ProvisioningSummary{
+			Provider: provider,
+			Target:   safeTarget,
+			Status:   status,
+			Hint:     RedactAgentText(hint, ""),
+		}
+	}
+
+	if provider != "github" && provider != "linear" {
+		return makeSummary(ProvisionStatusManualRequired, "Automatic OAuth webhook provisioning is only supported for GitHub and Linear.")
+	}
+	if provider == "github" {
+		if _, _, ok := splitGitHubRepoScope(targetScope); !ok {
+			return makeSummary(ProvisionStatusManualRequired, "Specify a valid GitHub repository scope (in=owner/repo) to auto-provision a managed webhook, or configure one manually.")
+		}
+	}
+	if provider == "linear" && !isValidLinearTargetScope(targetScope) {
+		return makeSummary(ProvisionStatusManualRequired, "Specify a valid Linear team scope (or *) to auto-provision a managed webhook, or configure one manually.")
+	}
+
+	oauthClient, publicWebURL, ledger, allowLoopback := s.oauthConfig()
+
+	ownerScope := strings.TrimSpace(req.OwnerAccountID)
+	if ownerScope == "" && s != nil && s.pool != nil && strings.TrimSpace(req.TenantID) != "" && strings.TrimSpace(req.OwnerActorID) != "" {
+		if acctID, err := store.New(s.pool).GetOwnerAccountIDByActor(ctx, store.GetOwnerAccountIDByActorParams{
+			ActorID:  strings.TrimSpace(req.OwnerActorID),
+			TenantID: strings.TrimSpace(req.TenantID),
+		}); err == nil && strings.TrimSpace(acctID) != "" {
+			ownerScope = strings.TrimSpace(acctID)
+		}
+	}
+	if ownerScope == "" {
+		ownerScope = strings.TrimSpace(req.OwnerActorID)
+	}
+
+	// Hard Air-Gapped Mode block: never dial outbound OAuth webhook APIs.
+	if airgap.Enabled() {
+		airgap.RecordBlocked(ledger, networkactivity.Scope{Owner: ownerScope}, networkactivity.SourceSync, "oauth_webhook_provision", oauthProviderHost(provider))
+		return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode is active: outbound OAuth webhook registration is blocked. Disable Air-Gapped Mode or configure the webhook manually.")
+	}
+
+	callbackOrigin, originErr := validatePublicWebhookOrigin(publicWebURL, allowLoopback)
+	if originErr != nil {
+		return makeSummary(ProvisionStatusManualRequired, "A public HTTPS callback URL (LINGER_PUBLIC_WEB_URL) is required for automatic OAuth webhook provisioning; configure the webhook manually or expose a public HTTPS URL.")
+	}
+
+	if s == nil || s.pool == nil || s.box == nil || oauthClient == nil {
+		return makeSummary(ProvisionStatusManualRequired, "OAuth webhook auto-provisioning is unavailable in this environment; configure the webhook manually in Settings.")
+	}
+
+	queries := store.New(s.pool)
+	connections, err := queries.ListOwnerActiveOAuthConnectionsForProvider(ctx, store.ListOwnerActiveOAuthConnectionsForProviderParams{
+		TenantID:     req.TenantID,
+		OwnerActorID: req.OwnerActorID,
+		Provider:     provider,
+	})
+	if err != nil {
+		return makeSummary(ProvisionStatusManualRequired, "Could not inspect connected OAuth accounts; configure the webhook manually.")
+	}
+	if len(connections) == 0 {
+		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("No active %s OAuth connection found for your account. Connect %s in Apps or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
+	}
+	conn := connections[0]
+
+	// Step 1: fast idempotent reuse check under scope advisory lock.
+	if reused, checkErr := s.hasActiveManagedWebhook(ctx, req.TenantID, req.OwnerActorID, conn.ID, provider, targetScope); checkErr == nil && reused {
+		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), targetScope))
+	}
+
+	// Step 2: stage a dedicated local managed webhook_endpoints row DISABLED
+	// (managed=true, enabled=false) with a fresh random signing secret sealed in
+	// secretbox. It will only be enabled inside activateManagedWebhook after
+	// locking the external_connections row and verifying status='active' at the
+	// exact expected revision.
+	adapter := AdapterGitHub
+	if provider == "linear" {
+		adapter = AdapterLinear
+	}
+	createdByActorID := strings.TrimSpace(req.OwnerActorID)
+	enabledFlag := false
+	created, err := s.createEndpoint(ctx, Authority{
+		TenantID:         req.TenantID,
+		OwnerActorID:     req.OwnerActorID,
+		CreatedByActorID: createdByActorID,
+	}, CreateInput{
+		Name:    managedWebhookDisplayName(provider, safeTarget),
+		Adapter: adapter,
+		Enabled: &enabledFlag,
+	}, true)
+	if err != nil {
+		return makeSummary(ProvisionStatusManualRequired, "Could not create a local managed webhook endpoint; configure the webhook manually.")
+	}
+
+	cleanupLocal := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Delete(cleanupCtx, Authority{
+			TenantID:         req.TenantID,
+			OwnerActorID:     req.OwnerActorID,
+			CreatedByActorID: createdByActorID,
+		}, created.Endpoint.ID)
+	}
+
+	callbackURL := callbackOrigin + "/hooks/v1/" + created.Endpoint.ID
+
+	// Attach network activity owner scope for transparent outbound logging.
+	callCtx := ctx
+	if ledger != nil {
+		callCtx = ledger.WithScope(ctx, networkactivity.Scope{Owner: ownerScope}, nil)
+	}
+	callCtx, cancel := context.WithTimeout(callCtx, 20*time.Second)
+	defer cancel()
+
+	var remoteWebhookID string
+	switch provider {
+	case "github":
+		owner, repo, _ := splitGitHubRepoScope(targetScope)
+		hook, provErr := oauthClient.CreateGitHubRepoWebhook(callCtx, conn.UpstreamConnectionID, owner, repo, callbackURL, created.Secret, composio.DefaultGitHubManagedWebhookEvents)
+		if provErr != nil {
+			cleanupLocal()
+			if errors.Is(provErr, airgap.ErrBlocked) {
+				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound GitHub webhook registration.")
+			}
+			if composio.IsWebhookPermissionError(provErr) {
+				return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("GitHub OAuth lacks admin:repo_hook permission on %s; re-authorize GitHub with webhook access or configure the webhook manually.", safeTarget))
+			}
+			return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Automatic GitHub webhook provisioning failed for %s; configure the webhook manually.", safeTarget))
+		}
+		remoteWebhookID = hook.ID
+	case "linear":
+		var linearTeamID string
+		if targetScope != "*" {
+			team, teamErr := oauthClient.ResolveLinearTeam(callCtx, conn.UpstreamConnectionID, targetScope)
+			if teamErr != nil {
+				cleanupLocal()
+				if errors.Is(teamErr, airgap.ErrBlocked) {
+					return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound Linear webhook registration.")
+				}
+				if composio.IsLinearPermissionError(teamErr) {
+					return makeSummary(ProvisionStatusManualRequired, "Linear OAuth lacks webhook or team read permission; re-authorize Linear or configure the webhook manually.")
+				}
+				return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Could not resolve Linear team %s for automatic webhook provisioning; configure the webhook manually.", safeTarget))
+			}
+			linearTeamID = team.ID
+		}
+		hook, provErr := oauthClient.CreateLinearWebhook(callCtx, conn.UpstreamConnectionID, callbackURL, created.Secret, managedWebhookDisplayName("linear", safeTarget), linearTeamID, composio.DefaultLinearManagedWebhookResources)
+		if provErr != nil {
+			cleanupLocal()
+			if errors.Is(provErr, airgap.ErrBlocked) {
+				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound Linear webhook registration.")
+			}
+			if composio.IsLinearPermissionError(provErr) {
+				return makeSummary(ProvisionStatusManualRequired, "Linear OAuth lacks admin/webhook permission; re-authorize Linear with webhook permissions or configure the webhook manually.")
+			}
+			return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Automatic Linear webhook provisioning failed for %s; configure the webhook manually.", safeTarget))
+		}
+		remoteWebhookID = hook.ID
+	}
+
+	// Step 3: atomically lock external_connections (FOR UPDATE) -> scope lock,
+	// re-verify the connection is still active at expected revision, enable the
+	// staged local managed endpoint, and persist managed_oauth_webhooks.
+	reusedByRace, connStale, saveErr := s.activateManagedWebhook(
+		ctx,
+		req.TenantID,
+		req.OwnerActorID,
+		conn.AccountID,
+		conn.ID,
+		conn.Revision,
+		conn.UpstreamConnectionID,
+		created.Endpoint.ID,
+		provider,
+		targetScope,
+		remoteWebhookID,
+	)
+	if saveErr != nil {
+		cleanupLocal()
+		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
+		return makeSummary(ProvisionStatusManualRequired, "Could not persist managed OAuth webhook metadata; configure the webhook manually.")
+	}
+	if connStale {
+		cleanupLocal()
+		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
+		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Connected %s OAuth account changed or disconnected during webhook setup; reconnect %s or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
+	}
+	if reusedByRace {
+		// Another concurrent request registered the webhook first: clean up our extra copy.
+		cleanupLocal()
+		s.enqueueAndAttemptRemoteCleanup(ctx, req.TenantID, req.OwnerActorID, conn.ID, conn.UpstreamConnectionID, provider, targetScope, remoteWebhookID)
+		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), safeTarget))
+	}
+
+	return makeSummary(ProvisionStatusActive, fmt.Sprintf("Managed %s OAuth webhook automatically provisioned for %s.", providerDisplayName(provider), safeTarget))
+}
+
+func (s *Service) hasActiveManagedWebhook(ctx context.Context, tenantID, ownerActorID, connID, provider, targetScope string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	if err := q.LockManagedOAuthWebhookScope(ctx, store.LockManagedOAuthWebhookScopeParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		Provider:     provider,
+		TargetScope:  targetScope,
+	}); err != nil {
+		return false, err
+	}
+	_, err = q.GetActiveManagedOAuthWebhook(ctx, store.GetActiveManagedOAuthWebhookParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Service) activateManagedWebhook(
+	ctx context.Context,
+	tenantID, ownerActorID, expectedAccountID, connID string,
+	expectedRevision int64,
+	expectedUpstream, endpointID, provider, targetScope, remoteWebhookID string,
+) (reusedByRace bool, connStale bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+
+	// Canonical lock order: lock external_connections FOR UPDATE BEFORE
+	// LockManagedOAuthWebhookScope so concurrent Disconnect cannot deadlock
+	// or commit an active managed webhook onto an inactive connection.
+	lockedConn, lockErr := q.LockExternalConnectionForOAuthProvision(ctx, store.LockExternalConnectionForOAuthProvisionParams{
+		OwnerActorID: ownerActorID,
+		TenantID:     tenantID,
+		ConnectionID: connID,
+	})
+	if errors.Is(lockErr, pgx.ErrNoRows) {
+		return false, true, nil
+	}
+	if lockErr != nil {
+		return false, false, lockErr
+	}
+	if lockedConn.Status != "active" ||
+		lockedConn.Revision != expectedRevision ||
+		lockedConn.UpstreamConnectionID != expectedUpstream ||
+		lockedConn.AccountID != expectedAccountID ||
+		!strings.EqualFold(lockedConn.Provider, provider) {
+		return false, true, nil
+	}
+
+	if err := q.LockManagedOAuthWebhookScope(ctx, store.LockManagedOAuthWebhookScopeParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		Provider:     provider,
+		TargetScope:  targetScope,
+	}); err != nil {
+		return false, false, err
+	}
+	if _, err := q.GetActiveManagedOAuthWebhook(ctx, store.GetActiveManagedOAuthWebhookParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+	}); err == nil {
+		return true, false, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return false, false, err
+	}
+	if _, err := q.EnableManagedWebhookEndpoint(ctx, store.EnableManagedWebhookEndpointParams{
+		ID:           endpointID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	}); err != nil {
+		return false, false, err
+	}
+	if _, err := q.UpsertManagedOAuthWebhook(ctx, store.UpsertManagedOAuthWebhookParams{
+		ID:                   ids.New("mwh"),
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: connID,
+		ConnectionRevision:   expectedRevision,
+		WebhookEndpointID:    endpointID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+		RemoteWebhookID:      remoteWebhookID,
+	}); err != nil {
+		return false, false, err
+	}
+	return false, false, tx.Commit(ctx)
+}
+
+const (
+	remoteWebhookCleanupKind        = "webhook.remote_oauth_cleanup"
+	remoteWebhookCleanupMaxAttempts = 5
+)
+
+// RemoteWebhookCleanupArgs is the durable River job payload that removes a
+// remote GitHub or Linear managed OAuth webhook after local deletion or race
+// rollback so transient errors or crashes never leave orphaned remote hooks.
+type RemoteWebhookCleanupArgs struct {
+	CleanupID string `json:"cleanup_id"`
+}
+
+// Kind returns the River job kind for remote managed webhook cleanup.
+func (RemoteWebhookCleanupArgs) Kind() string { return remoteWebhookCleanupKind }
+
+// InsertOpts configures queue, retry budget, and uniqueness for remote webhook cleanup jobs.
+func (RemoteWebhookCleanupArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		Queue:       jobs.QueueExternal,
+		MaxAttempts: remoteWebhookCleanupMaxAttempts,
+		UniqueOpts:  jobs.UniqueUnfinished,
+	}
+}
+
+type remoteWebhookCleanupWorker struct {
+	river.WorkerDefaults[RemoteWebhookCleanupArgs]
+	service *Service
+	logger  *slog.Logger
+}
+
+func (*remoteWebhookCleanupWorker) Timeout(*river.Job[RemoteWebhookCleanupArgs]) time.Duration {
+	return 30 * time.Second
+}
+
+func (w *remoteWebhookCleanupWorker) Work(ctx context.Context, job *river.Job[RemoteWebhookCleanupArgs]) error {
+	if w.service == nil {
+		return nil
+	}
+	err := w.service.ProcessManagedWebhookCleanup(ctx, job.Args.CleanupID)
+	if err != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "managed OAuth remote webhook cleanup retry",
+			"cleanup_id", job.Args.CleanupID, "attempt", job.Attempt)
+	}
+	return err
+}
+
+// AddJobWorkers registers background River workers owned by the webhook gateway.
+func AddJobWorkers(workers *river.Workers, service *Service, logger *slog.Logger) {
+	if workers == nil || service == nil {
+		return
+	}
+	river.AddWorker(workers, &remoteWebhookCleanupWorker{service: service, logger: logger})
+}
+
+func (s *Service) enqueueAndAttemptRemoteCleanup(
+	ctx context.Context,
+	tenantID, ownerActorID, connID, upstreamConnectionID, provider, targetScope, remoteWebhookID string,
+) {
+	if s == nil || s.pool == nil || strings.TrimSpace(upstreamConnectionID) == "" || strings.TrimSpace(remoteWebhookID) == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	tx, err := s.pool.Begin(cleanupCtx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback(cleanupCtx) }()
+	q := store.New(tx)
+	row, err := q.InsertManagedOAuthWebhookCleanup(cleanupCtx, store.InsertManagedOAuthWebhookCleanupParams{
+		ID:                   ids.New("mwhc"),
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		ExternalConnectionID: pgtype.Text{String: connID, Valid: strings.TrimSpace(connID) != ""},
+		UpstreamConnectionID: upstreamConnectionID,
+		Provider:             provider,
+		TargetScope:          targetScope,
+		RemoteWebhookID:      remoteWebhookID,
+	})
+	if err != nil {
+		return
+	}
+	if err := jobs.InsertTx(cleanupCtx, tx, RemoteWebhookCleanupArgs{CleanupID: row.ID}, nil); err != nil {
+		return
+	}
+	if err := tx.Commit(cleanupCtx); err != nil {
+		return
+	}
+	_ = s.ProcessManagedWebhookCleanup(cleanupCtx, row.ID)
+}
+
+// ProcessManagedWebhookCleanup executes one idempotent remote cleanup row from
+// managed_oauth_webhook_cleanups.
+func (s *Service) ProcessManagedWebhookCleanup(ctx context.Context, cleanupID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(cleanupID) == "" {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	row, err := q.GetManagedOAuthWebhookCleanupForUpdate(ctx, cleanupID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if row.Status != "pending" {
+		return nil
+	}
+	_ = tx.Rollback(ctx)
+
+	if airgap.Enabled() {
+		return airgap.ErrBlocked
+	}
+	oauthClient, _, _, _ := s.oauthConfig()
+	if oauthClient == nil {
+		return errors.New("oauth webhook client unavailable")
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+
+	var delErr error
+	switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+	case "github":
+		if owner, repo, ok := splitGitHubRepoScope(row.TargetScope); ok {
+			delErr = oauthClient.DeleteGitHubRepoWebhook(callCtx, row.UpstreamConnectionID, owner, repo, row.RemoteWebhookID)
+		}
+	case "linear":
+		delErr = oauthClient.DeleteLinearWebhook(callCtx, row.UpstreamConnectionID, row.RemoteWebhookID)
+	}
+	if delErr != nil {
+		if status, ok := composio.ErrorStatus(delErr); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+			delErr = nil
+		} else if composio.IsLinearNotFoundError(delErr) {
+			delErr = nil
+		}
+	}
+	if delErr == nil {
+		return store.New(s.pool).MarkManagedOAuthWebhookCleanupCompleted(ctx, cleanupID)
+	}
+	nextStatus := "pending"
+	errCode := "remote_delete_failed"
+	if composio.IsRemoteWebhookPermissionError(delErr) {
+		nextStatus = "failed"
+		errCode = "provider_permission_denied"
+	} else if row.Attempts+1 >= remoteWebhookCleanupMaxAttempts {
+		nextStatus = "failed"
+		errCode = "remote_delete_exhausted"
+	}
+	_ = store.New(s.pool).RecordManagedOAuthWebhookCleanupAttempt(ctx, store.RecordManagedOAuthWebhookCleanupAttemptParams{
+		Status:        nextStatus,
+		LastErrorCode: errCode,
+		ID:            cleanupID,
+	})
+	if nextStatus == "failed" {
+		return river.JobCancel(errors.New(errCode))
+	}
+	return errors.New(errCode)
+}
+
+// DescribeOwnerWebhookProvisioningCapability reports redacted auto-provisioning
+// readiness for trigger-options without exposing any webhook IDs or secrets.
+func (s *Service) DescribeOwnerWebhookProvisioningCapability(ctx context.Context, tenantID, ownerActorID, provider string) (status, hint string) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if airgap.Enabled() {
+		return ProvisionStatusAirGappedBlocked, "Air-Gapped Mode is active; automatic OAuth webhook provisioning is blocked."
+	}
+	oauthClient, publicWebURL, _, allowLoopback := s.oauthConfig()
+	if _, err := validatePublicWebhookOrigin(publicWebURL, allowLoopback); err != nil {
+		return ProvisionStatusManualRequired, "Public HTTPS callback URL required for automatic OAuth webhook provisioning; manual webhook setup is available."
+	}
+	if s == nil || s.pool == nil || s.box == nil || oauthClient == nil {
+		return ProvisionStatusManualRequired, "Configure an inbound webhook manually in Settings."
+	}
+	queries := store.New(s.pool)
+	conns, err := queries.ListOwnerActiveOAuthConnectionsForProvider(ctx, store.ListOwnerActiveOAuthConnectionsForProviderParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		Provider:     provider,
+	})
+	if err != nil || len(conns) == 0 {
+		if hasHook, herr := queries.HasOwnerActiveWebhookEndpointForAdapter(ctx, store.HasOwnerActiveWebhookEndpointForAdapterParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			Adapter:      provider,
+		}); herr == nil && hasHook {
+			return ProvisionStatusReused, fmt.Sprintf("An active manual %s webhook endpoint is configured.", providerDisplayName(provider))
+		}
+		return ProvisionStatusManualRequired, fmt.Sprintf("Connect %s OAuth for automatic webhook provisioning or configure a webhook manually.", providerDisplayName(provider))
+	}
+	if scopes, serr := queries.ListOwnerActiveManagedOAuthWebhookScopes(ctx, store.ListOwnerActiveManagedOAuthWebhookScopesParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	}); serr == nil {
+		for _, sc := range scopes {
+			if strings.EqualFold(sc.Provider, provider) {
+				return ProvisionStatusActive, fmt.Sprintf("Managed %s OAuth webhook auto-provisioning is active.", providerDisplayName(provider))
+			}
+		}
+	}
+	return ProvisionStatusActive, fmt.Sprintf("Connected %s OAuth is ready for automatic managed webhook provisioning.", providerDisplayName(provider))
+}
+
+func validatePublicWebhookOrigin(raw string, allowLoopbackForTest bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("public web URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return "", errors.New("invalid public web URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", errors.New("missing public web URL host")
+	}
+	if allowLoopbackForTest && (scheme == "http" || scheme == "https") {
+		return strings.TrimRight(scheme+"://"+parsed.Host, "/"), nil
+	}
+	if scheme != "https" {
+		return "", errors.New("public webhook callback URL must use https")
+	}
+	if isLoopbackOrLocalHostname(host) {
+		return "", errors.New("loopback or local host cannot receive external webhooks")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return "", errors.New("non-public IP address cannot receive external webhooks")
+		}
+	}
+	return strings.TrimRight("https://"+parsed.Host, "/"), nil
+}
+
+func isLoopbackOrLocalHostname(host string) bool {
+	switch {
+	case host == "localhost":
+		return true
+	case strings.HasSuffix(host, ".localhost"):
+		return true
+	case strings.HasSuffix(host, ".local"):
+		return true
+	default:
+		return false
+	}
+}
+
+func managedWebhookDisplayName(provider, targetScope string) string {
+	name := fmt.Sprintf("Managed %s (%s)", providerDisplayName(provider), targetScope)
+	runes := []rune(name)
+	if len(runes) > MaxNameRunes {
+		return string(runes[:MaxNameRunes])
+	}
+	return name
+}
+
+func providerDisplayName(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "github":
+		return "GitHub"
+	case "linear":
+		return "Linear"
+	default:
+		return provider
+	}
+}
+
+func oauthProviderHost(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "github":
+		return "api.github.com"
+	case "linear":
+		return "api.linear.app"
+	default:
+		return "backend.composio.dev"
+	}
+}

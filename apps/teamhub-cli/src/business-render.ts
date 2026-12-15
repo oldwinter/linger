@@ -12,6 +12,10 @@ const singleLine = (value: unknown): string =>
       ? `\\u${code.toString(16).padStart(4, "0")}`
       : character;
   }).join("");
+const EXTERNAL_DISPLAY_SECRET_RE =
+  /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|https?:\/\/hooks\.slack\.com\/\S+/giu;
+const redactExternalDisplayText = (value: unknown): string =>
+  singleLine(value).replace(EXTERNAL_DISPLAY_SECRET_RE, "[redacted]");
 const rows = (items: Json[], columns: readonly [string, string][]): string =>
   [
     columns.map(([label]) => label).join("  "),
@@ -49,6 +53,8 @@ function schedule(routine: Json): string {
   if (item.kind === "once") return `once at ${String(item.run_at)}`;
   if (item.kind === "cron")
     return `cron ${displayText(item.cron_expression)}${item.timezone ? ` (${displayText(item.timezone)})` : ""}`;
+  if (item.kind === "rrule")
+    return `rrule ${displayText(item.rrule)}${item.timezone ? ` (${displayText(item.timezone)})` : ""}`;
   if (item.kind === "once_wait")
     return `once_wait ${displayText(item.wait_event_source)} ${displayText(item.wait_event_key)} by ${displayText(item.run_at)}`;
   if (item.kind === "event_listener") {
@@ -518,6 +524,12 @@ export function renderBusinessResult(command: string, result: Json): string {
             ...optionalLine("Timezone", sched.timezone),
           ]
         : []),
+      ...(sched?.kind === "rrule"
+        ? [
+            ...optionalLine("RRULE", sched.rrule),
+            ...optionalLine("Timezone", sched.timezone),
+          ]
+        : []),
       ...(sched?.kind === "event_listener" && Array.isArray(sched.event_rules)
         ? (sched.event_rules as Json[]).map(
             (r) => `Event rule: ${formatEventRuleDsl(r)}`,
@@ -544,7 +556,18 @@ export function renderBusinessResult(command: string, result: Json): string {
         routine.missed_run_grace_minutes,
       ),
       ...optionalLine("Runs in", routine.runs_in_mode),
-      ...optionalLine("Results to", routine.results_to_mode),
+      ...(routine.results_to_mode !== undefined
+        ? [
+            `Results to: ${displayText(routine.results_to_mode)}${typeof routine.results_to_target === "string" && routine.results_to_target ? ` (${redactExternalDisplayText(routine.results_to_target)})` : ""}`,
+          ]
+        : []),
+      ...(Array.isArray(routine.webhook_provisioning) &&
+      routine.webhook_provisioning.length > 0
+        ? (routine.webhook_provisioning as Json[]).map(
+            (item) =>
+              `Webhook provisioning: ${singleLine(item.provider)} ${redactExternalDisplayText(item.target)} -> ${singleLine(item.status)}${typeof item.hint === "string" && item.hint ? ` (${redactExternalDisplayText(item.hint)})` : ""}`,
+          )
+        : []),
       ...optionalLine("Precheck command", routine.precheck_command),
       ...(typeof routine.quiet_when_unchanged === "boolean"
         ? [`Quiet when unchanged: ${String(routine.quiet_when_unchanged)}`]

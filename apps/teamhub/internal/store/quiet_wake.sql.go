@@ -59,6 +59,34 @@ func (q *Queries) CancelUndeliveredWakesForWebhookEndpoint(ctx context.Context, 
 	return err
 }
 
+const cancelUndeliveredWakesForWebhookEndpoints = `-- name: CancelUndeliveredWakesForWebhookEndpoints :exec
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE webhook_endpoint_id = ANY($2::text[])
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status = 'canceled',
+    finished_at = clock_timestamp(),
+    summary = $1::text,
+    updated_at = clock_timestamp()
+FROM deleted
+WHERE routine_runs.id = deleted.routine_run_id
+  AND routine_runs.tenant_id = deleted.tenant_id
+  AND routine_runs.status = 'running'
+`
+
+type CancelUndeliveredWakesForWebhookEndpointsParams struct {
+	Summary            string   `json:"summary"`
+	WebhookEndpointIds []string `json:"webhook_endpoint_ids"`
+}
+
+func (q *Queries) CancelUndeliveredWakesForWebhookEndpoints(ctx context.Context, arg CancelUndeliveredWakesForWebhookEndpointsParams) error {
+	_, err := q.db.Exec(ctx, cancelUndeliveredWakesForWebhookEndpoints, arg.Summary, arg.WebhookEndpointIds)
+	return err
+}
+
 const countRoomConversationMessages = `-- name: CountRoomConversationMessages :one
 SELECT count(*)::bigint FROM messages
 WHERE room_id=$1::text AND message_kind='conversation'
@@ -546,6 +574,59 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 	return items, nil
 }
 
+const listRunningRoutineRunsForWebhookEndpoints = `-- name: ListRunningRoutineRunsForWebhookEndpoints :many
+SELECT DISTINCT
+       rr.id,
+       rr.tenant_id,
+       rr.room_id,
+       rr.routine_id,
+       rr.run_session_id,
+       rr.message_id
+FROM proactive_pending_wakes wake
+JOIN routine_runs rr
+  ON rr.id = wake.routine_run_id
+ AND rr.tenant_id = wake.tenant_id
+WHERE wake.webhook_endpoint_id = ANY($1::text[])
+  AND rr.status = 'running'
+ORDER BY rr.id ASC
+`
+
+type ListRunningRoutineRunsForWebhookEndpointsRow struct {
+	ID           string      `json:"id"`
+	TenantID     string      `json:"tenant_id"`
+	RoomID       string      `json:"room_id"`
+	RoutineID    string      `json:"routine_id"`
+	RunSessionID pgtype.Text `json:"run_session_id"`
+	MessageID    pgtype.Text `json:"message_id"`
+}
+
+func (q *Queries) ListRunningRoutineRunsForWebhookEndpoints(ctx context.Context, webhookEndpointIds []string) ([]ListRunningRoutineRunsForWebhookEndpointsRow, error) {
+	rows, err := q.db.Query(ctx, listRunningRoutineRunsForWebhookEndpoints, webhookEndpointIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunningRoutineRunsForWebhookEndpointsRow{}
+	for rows.Next() {
+		var i ListRunningRoutineRunsForWebhookEndpointsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.RoutineID,
+			&i.RunSessionID,
+			&i.MessageID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUndeliveredWakeRoomIDsForRoutines = `-- name: ListUndeliveredWakeRoomIDsForRoutines :many
 SELECT DISTINCT room_id
 FROM proactive_pending_wakes
@@ -590,6 +671,34 @@ type ListUndeliveredWakeRoomIDsForWebhookEndpointParams struct {
 
 func (q *Queries) ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx context.Context, arg ListUndeliveredWakeRoomIDsForWebhookEndpointParams) ([]string, error) {
 	rows, err := q.db.Query(ctx, listUndeliveredWakeRoomIDsForWebhookEndpoint, arg.WebhookEndpointID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var room_id string
+		if err := rows.Scan(&room_id); err != nil {
+			return nil, err
+		}
+		items = append(items, room_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUndeliveredWakeRoomIDsForWebhookEndpoints = `-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoints :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE webhook_endpoint_id = ANY($1::text[])
+  AND delivered_at IS NULL
+ORDER BY room_id ASC
+`
+
+func (q *Queries) ListUndeliveredWakeRoomIDsForWebhookEndpoints(ctx context.Context, webhookEndpointIds []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listUndeliveredWakeRoomIDsForWebhookEndpoints, webhookEndpointIds)
 	if err != nil {
 		return nil, err
 	}

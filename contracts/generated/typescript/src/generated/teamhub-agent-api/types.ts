@@ -5382,7 +5382,7 @@ export interface components {
     /** @description Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions. */
     RoutineEventRule: {
       source: components["schemas"]["RoutineEventRuleSource"];
-      /** @description Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated). */
+      /** @description Canonical event name within source (for example pr_opened, ci_failed, assigned, mentioned, issue_created, issue_moved, call, mention, message, reaction, new_mail, updated). */
       event: string;
       /** @description Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams). */
       in?: string[];
@@ -5394,10 +5394,15 @@ export interface components {
       from?: string[];
       /** @description Optional actor denylist (for example bots or service accounts). */
       except?: string[];
-      /** @description Optional case-insensitive label filter for github.labeled. */
+      /** @description Optional case-insensitive label filter for github.labeled and linear.* rules. */
       label?: string;
-      /** @description Optional Linear project name or identifier filter. */
+      /** @description Optional Linear project name, slug, or identifier filter. */
       project?: string;
+      /**
+       * @description Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+       * @enum {string}
+       */
+      on?: "mine";
       /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
       webhook_id?: string;
     };
@@ -5411,6 +5416,7 @@ export interface components {
         | "every_n_hours"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
@@ -5430,6 +5436,8 @@ export interface components {
       run_at?: string;
       /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
       cron_expression?: string;
+      /** @description RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing). */
+      rrule?: string;
       /**
        * @description External event source family watched by a once_wait Routine.
        * @enum {string}
@@ -5447,7 +5455,12 @@ export interface components {
     /** @enum {string} */
     RoutineRunsInMode: "room" | "new_thread" | "fresh_session";
     /** @enum {string} */
-    RoutineResultsToMode: "room" | "thread" | "none";
+    RoutineResultsToMode:
+      | "room"
+      | "thread"
+      | "none"
+      | "external_channel"
+      | "linear_issue";
     AgentCreateRoutineRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       name: string;
@@ -5466,6 +5479,8 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123). */
+      results_to_target?: string;
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @description Defaults to true when omitted. */
@@ -5486,6 +5501,7 @@ export interface components {
         | "every_n_hours"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
@@ -5505,6 +5521,8 @@ export interface components {
       run_at?: string;
       /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
       cron_expression?: string;
+      /** @description RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing). */
+      rrule?: string;
       /**
        * @description Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
        * @enum {string}
@@ -5588,6 +5606,21 @@ export interface components {
       work_item_id?: components["schemas"]["Id"];
       task_id?: components["schemas"]["Id"];
     };
+    /** @enum {string} */
+    RoutineWebhookProvisioningProvider: "github" | "linear";
+    /** @enum {string} */
+    RoutineWebhookProvisioningStatus:
+      | "active"
+      | "reused"
+      | "manual_required"
+      | "air_gapped_blocked";
+    /** @description Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning. Never exposes raw webhook IDs, ingest paths, secrets, or tokens. */
+    RoutineWebhookProvisioningSummary: {
+      provider: components["schemas"]["RoutineWebhookProvisioningProvider"];
+      target: string;
+      status: components["schemas"]["RoutineWebhookProvisioningStatus"];
+      hint: string;
+    };
     /** @description A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app. */
     AgentRoutine: {
       id: components["schemas"]["Id"];
@@ -5610,6 +5643,8 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123). */
+      results_to_target?: string;
       /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @description When true (default), unchanged runs stay quiet without posting chat messages and are recorded as skipped_quiet. */
@@ -5632,7 +5667,8 @@ export interface components {
         | "skipped_quiet"
         | "failed_missing_source"
         | "event_triggered"
-        | "deadline_triggered";
+        | "deadline_triggered"
+        | "rrule_completed";
       last_fire_at?: components["schemas"]["Timestamp"];
       last_fire_detail?: string;
       enabled: boolean;
@@ -5640,6 +5676,8 @@ export interface components {
       /** @description Tracking Item this Routine serves, when it serves one. */
       tracking_item_id?: string;
       watch_pr?: components["schemas"]["AgentWatchPrState"];
+      /** @description Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create, update, or watch-pr. */
+      webhook_provisioning?: components["schemas"]["RoutineWebhookProvisioningSummary"][];
       /**
        * Format: int64
        * @description Monotonic revision, sent back as expected_revision to update.
@@ -5677,6 +5715,8 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode. */
+      results_to_target?: string | null;
       /** @description Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules. */
       precheck_command?: string | null;
       /** @description Omit to keep, or set whether unchanged runs stay quiet. */
@@ -5728,6 +5768,13 @@ export interface components {
       | "skipped_quiet"
       | "failed_missing_source"
       | "canceled";
+    /** @enum {string} */
+    RoutineExternalDeliveryStatus:
+      | "pending"
+      | "delivered"
+      | "failed"
+      | "blocked_airgap"
+      | "blocked_forbidden";
     RoutineRun: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -5746,6 +5793,9 @@ export interface components {
       message_id?: components["schemas"]["Id"];
       /** @description Number of subsequent matching events folded into this running execution (0 when no events were folded). */
       folded_event_count?: number;
+      external_delivery_status?: components["schemas"]["RoutineExternalDeliveryStatus"];
+      /** @description Optional sanitized outcome note for cross-channel external results delivery. */
+      external_delivery_detail?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -5836,6 +5886,7 @@ export interface components {
         | "weekly"
         | "every_n_minutes"
         | "cron"
+        | "rrule"
         | "once"
         | "once_wait"
         | "watch_pr"
@@ -5897,6 +5948,9 @@ export interface components {
       events: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
       /** @description Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id). */
       filter_keys: string[];
+      webhook_provisioning_status?: components["schemas"]["RoutineWebhookProvisioningStatus"];
+      /** @description Redacted summary of automatic OAuth webhook provisioning readiness for GitHub and Linear sources. */
+      webhook_provisioning_hint?: string;
     };
     /**
      * @description Signature verification and payload adapter for an inbound webhook endpoint.
@@ -8244,6 +8298,7 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       enabled: boolean;
@@ -8257,7 +8312,8 @@ export interface components {
         | "skipped_missed_grace"
         | "skipped_closed"
         | "event_triggered"
-        | "deadline_triggered";
+        | "deadline_triggered"
+        | "rrule_completed";
     };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];

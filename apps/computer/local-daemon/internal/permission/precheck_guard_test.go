@@ -84,6 +84,11 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		`teamhub automation update routine_1 --on "github.comment in=oldwinter/linger contains='help me'"`,
 		`teamhub routine create --name "Webhook Listener" --on 'webhook.call webhook_id=wh_opaque_1234' --content "Handle"`,
 		`teamhub automation create --name "Deploy wait" --content "Check" --work-item wi_1 --effort high --missed-run-grace 30 --runs-in fresh_session --results-to none --wait-run https://github.com/oldwinter/linger/actions/runs/123 --wait-conclusion failure`,
+		`teamhub automation create --name "Monthly" --rrule "FREQ=DAILY" --timezone UTC --results-to room --content "Summarize"`,
+		`teamhub automation create --name "Slack Watch" --on 'slack.reaction in=ops on=mine' --results-to=thread --content "Check reaction"`,
+		`teamhub automation update routine_1 --results-to none`,
+		`teamhub routine update routine_1 --results-to=room`,
+		`teamhub automation create --name "Discuss" --in 10m --content "remember to review --results-to channel:C123 policy"`,
 		`teamhub routine create --name "Standup" --in 30m --content "Ping team"`,
 		`teamhub automation update routine_1 --name "New" --no-precheck --no-work-item --no-effort`,
 		`teamhub routine update routine_1 --in 2h --no-precheck`,
@@ -109,6 +114,10 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		if decision, _ := ShellPowerShell(cmd, "/ws", "/ws", commands); decision != ShellAllow {
 			t.Errorf("PowerShell(%q) = %v, want ShellAllow", cmd, decision)
 		}
+	}
+	// Semicolon-delimited RRULE expressions stay allowed in POSIX quoted arguments (PowerShell conservatively reviews cmd.exe metacharacters).
+	if decision, _ := Shell(`teamhub automation create --name "Monthly" --rrule "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0" --timezone UTC --results-to room --content "Summarize"`, "/ws", "/ws", commands); decision != ShellAllow {
+		t.Errorf("POSIX Shell RRULE with semicolons = %v, want ShellAllow", decision)
 	}
 
 	judgedCases := []string{
@@ -144,6 +153,27 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		`teamhub agent look-around set --on --precheck=sample`,
 		`teamhub webhook create --name "Release" --adapter github --where "headers.x-github-event eq release" --contains v1`,
 		`teamhub webhook update wh_0123456789abcdef0123456789abcdef --contains v2`,
+		// External cross-channel --results-to MUST escalate to ShellReview ("judge") across all forms, quotes, aliases, and positions.
+		`teamhub automation create --name "Report" --daily 09:00 --timezone UTC --content "Go" --results-to channel:ext_chan_1`,
+		`teamhub automation create --results-to channel:ext_chan_1 --name "Report" --in 10m --content "Go"`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to=channel:ext_chan_1`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to="channel:ext_chan_1"`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" '--results-to' "channel:ext_chan_1"`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" "--results-to=channel:ext_chan_1"`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to linear:ENG-42`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to=linear:ENG-42`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --RESULTS-TO=LINEAR:ENG-42`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" -- --results-to channel:ext_chan_1`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to room --results-to channel:ext_chan_1`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to=""`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to`,
+		`teamhub routine create --name "Report" --rrule "FREQ=DAILY;BYHOUR=9;BYMINUTE=0" --timezone UTC --content "Go" --results-to channel:ext_chan_1`,
+		`teamhub routine create --results-to=linear:ENG-42 --name "Report" --in 10m --content "Go"`,
+		`teamhub automation update routine_1 --results-to channel:ext_chan_1`,
+		`teamhub automation update routine_1 --results-to=linear:ENG-42`,
+		`teamhub routine update routine_1 --results-to "channel:ext_chan_1"`,
+		`teamhub routine update --results-to="linear:ENG-42" routine_1`,
+		`teamhub automation create --name "Report" --in 10m --content "Go" --results-to-target ext_chan_1`,
 	}
 	for _, cmd := range judgedCases {
 		if decision, _ := Shell(cmd, "/ws", "/ws", commands); decision != ShellReview {
@@ -158,6 +188,11 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 	hereStringCmd := "@'\nCheck PRs\n'@ | teamhub automation create --name 'Check' --in 10m --file - --precheck 'whoami'"
 	if decision, _ := ShellPowerShell(hereStringCmd, "/ws", "/ws", commands); decision != ShellReview {
 		t.Errorf("PowerShell here-string with --precheck = %v, want ShellReview", decision)
+	}
+	// PowerShell here-string piped into automation create with external --results-to must also be judged.
+	hereStringExternal := "@'\nPost digest\n'@ | teamhub automation create --name 'Digest' --in 10m --file - --results-to 'channel:ext_chan_1'"
+	if decision, _ := ShellPowerShell(hereStringExternal, "/ws", "/ws", commands); decision != ShellReview {
+		t.Errorf("PowerShell here-string with external --results-to = %v, want ShellReview", decision)
 	}
 }
 
@@ -275,6 +310,29 @@ func TestReviewerLocallyAllowsSafeAutomationCreateAndJudgesPrecheck(t *testing.T
 	if precheck.Decision != Deny || requester.calls != 1 {
 		t.Fatalf("precheck automation create: decision=%v calls=%d, want Deny/1 (routed to judge)", precheck.Decision, requester.calls)
 	}
+
+	for idx, tc := range []struct {
+		runtime string
+		command string
+	}{
+		{runtime: "claude", command: `teamhub automation create --name "Digest" --in 30m --content "Post" --results-to channel:ext_chan_1`},
+		{runtime: "codex", command: `teamhub automation create --name "Digest" --in 30m --content "Post" --results-to=linear:ENG-42`},
+		{runtime: "claude", command: `teamhub routine update routine_1 --results-to="channel:ext_chan_1"`},
+		{runtime: "codex", command: `teamhub routine update routine_1 --results-to linear:ENG-42`},
+	} {
+		decision := reviewer.Review(context.Background(), Request{
+			Action: Action{
+				Runtime: tc.runtime,
+				Surface: "connected_app",
+				Tool:    "Bash",
+				Command: tc.command,
+			},
+		})
+		wantCalls := 2 + idx
+		if decision.Decision != Deny || requester.calls != wantCalls {
+			t.Fatalf("external results-to (%s %q): decision=%v calls=%d, want Deny/%d (routed to judge)", tc.runtime, tc.command, decision.Decision, requester.calls, wantCalls)
+		}
+	}
 }
 
 func TestBuiltTeamHubManifestPrecheckParity(t *testing.T) {
@@ -314,6 +372,11 @@ func TestBuiltTeamHubManifestPrecheckParity(t *testing.T) {
 	for _, judgedCmd := range []string{
 		`teamhub automation create --name "Check" --in 30m --content "Go" --precheck "git status"`,
 		`teamhub automation create --name "Check" --work-item wi_1 --effort high --in 30m --content "Go" --precheck="git status"`,
+		`teamhub automation create --name "Digest" --in 30m --content "Go" --results-to channel:ext_chan_1`,
+		`teamhub automation create --name "Digest" --in 30m --content "Go" --results-to=linear:ENG-42`,
+		`teamhub automation update routine_1 --results-to channel:ext_chan_1`,
+		`teamhub routine create --name "Digest" --in 30m --content "Go" --results-to linear:ENG-42`,
+		`teamhub routine update routine_1 --results-to="channel:ext_chan_1"`,
 		`teamhub automation update routine_1 --precheck="git status"`,
 		`teamhub routine create --name "Check" --in 30m --content "Go" --precheck "id"`,
 		`teamhub routine update routine_1 --precheck="id"`,

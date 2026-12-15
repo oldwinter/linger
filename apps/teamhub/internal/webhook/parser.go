@@ -291,20 +291,29 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	if teamKey != "" && number > 0 {
 		untrustedLines = append(untrustedLines, "Issue: "+sanitizeLine(strings.ToUpper(teamKey)+"-"+strconv.FormatInt(number, 10), 120))
 	}
-	if title := firstNonEmptyString(stringAt(doc, "data.title"), stringAt(doc, "data.issue.title")); title != "" {
+	title := firstNonEmptyString(stringAt(doc, "data.title"), stringAt(doc, "data.issue.title"))
+	if title != "" {
 		untrustedLines = append(untrustedLines, "Title: "+sanitizeLine(title, 300))
 	}
-	if stateName := stringAt(doc, "data.state.name"); stateName != "" {
+	stateName := firstNonEmptyString(stringAt(doc, "data.state.name"), stringAt(doc, "data.issue.state.name"))
+	if stateName != "" {
 		untrustedLines = append(untrustedLines, "State: "+sanitizeLine(stateName, 120))
 	}
-	if issueURL := firstNonEmptyString(stringAt(doc, "url"), stringAt(doc, "data.url")); issueURL != "" {
-		untrustedLines = append(untrustedLines, "URL: "+sanitizeLine(issueURL, 500))
+	previousStateName := firstNonEmptyString(stringAt(doc, "updatedFrom.state.name"), stringAt(doc, "updatedFrom.stateId"))
+	stateChanged := detectLinearStateChanged(linearType, action, doc, stateName)
+	if stateChanged && previousStateName != "" {
+		untrustedLines = append(untrustedLines, "Previous State: "+sanitizeLine(previousStateName, 120))
 	}
-	if body := firstNonEmptyString(stringAt(doc, "data.body"), stringAt(doc, "data.description")); body != "" {
-		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
-	}
-	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
-
+	teamID := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.team.id"),
+		stringAt(doc, "data.teamId"),
+		stringAt(doc, "data.issue.team.id"),
+		stringAt(doc, "data.issue.teamId"),
+	), maxMetadataRunes)
+	teamName := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.team.name"),
+		stringAt(doc, "data.issue.team.name"),
+	), maxMetadataRunes)
 	projectName := sanitizeLine(firstNonEmptyString(
 		stringAt(doc, "data.project.name"),
 		stringAt(doc, "data.issue.project.name"),
@@ -315,6 +324,44 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 		stringAt(doc, "data.issue.project.id"),
 		stringAt(doc, "data.issue.projectId"),
 	), maxMetadataRunes)
+	projectSlug := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.project.slugId"),
+		stringAt(doc, "data.issue.project.slugId"),
+	), maxMetadataRunes)
+	if projectName != "" {
+		untrustedLines = append(untrustedLines, "Project: "+projectName)
+	}
+	labels := extractLinearLabels(doc)
+	if len(labels) > 0 {
+		untrustedLines = append(untrustedLines, "Labels: "+sanitizeLine(strings.Join(labels, ", "), 256))
+	}
+	assigneeID := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.assignee.id"),
+		stringAt(doc, "data.assigneeId"),
+		stringAt(doc, "data.issue.assignee.id"),
+		stringAt(doc, "data.issue.assigneeId"),
+	), maxMetadataRunes)
+	assigneeName := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.assignee.name"),
+		stringAt(doc, "data.issue.assignee.name"),
+	), maxMetadataRunes)
+	assigneeEmail := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.assignee.email"),
+		stringAt(doc, "data.issue.assignee.email"),
+	), maxMetadataRunes)
+	assigneeChanged := detectLinearAssigneeChanged(linearType, action, doc, assigneeID, assigneeName, assigneeEmail)
+	if assigneeDisplay := firstNonEmptyString(assigneeName, assigneeEmail, assigneeID); assigneeDisplay != "" {
+		untrustedLines = append(untrustedLines, "Assignee: "+assigneeDisplay)
+	}
+	if issueURL := firstNonEmptyString(stringAt(doc, "url"), stringAt(doc, "data.url")); issueURL != "" {
+		untrustedLines = append(untrustedLines, "URL: "+sanitizeLine(issueURL, 500))
+	}
+	body := firstNonEmptyString(stringAt(doc, "data.body"), stringAt(doc, "data.description"))
+	if body != "" {
+		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
+	}
+	hasMention := detectLinearMention(linearType, action, doc, body)
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
@@ -322,11 +369,25 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 			TenantID:          endpoint.TenantID,
 			OwnerActorID:      endpoint.OwnerActorID,
 			TeamKey:           teamKey,
+			TeamID:            teamID,
+			TeamName:          teamName,
 			Number:            number,
 			EventType:         eventType,
 			CommentID:         commentID,
 			ProjectName:       projectName,
 			ProjectID:         projectID,
+			ProjectSlug:       projectSlug,
+			Labels:            labels,
+			StateName:         stateName,
+			PreviousStateName: previousStateName,
+			StateChanged:      stateChanged,
+			AssigneeID:        assigneeID,
+			AssigneeName:      assigneeName,
+			AssigneeEmail:     assigneeEmail,
+			AssigneeChanged:   assigneeChanged,
+			HasMention:        hasMention,
+			Title:             sanitizeLine(title, 300),
+			Body:              sanitizeLine(body, maxExcerptRunes),
 			State:             state,
 			Summary:           fenced,
 			Actor:             actor,
@@ -597,14 +658,36 @@ func extractLinearIssue(doc map[string]any) (string, int64) {
 }
 
 func classifyLinearWebhookActor(doc map[string]any) *proactive.EventActor {
-	actorType := strings.ToLower(stringAt(doc, "actor.type"))
-	actorID := sanitizeLine(firstNonEmptyString(stringAt(doc, "actor.id"), stringAt(doc, "data.user.id")), maxMetadataRunes)
-	name := sanitizeLine(firstNonEmptyString(stringAt(doc, "actor.name"), stringAt(doc, "data.user.name")), maxMetadataRunes)
-	email := sanitizeLine(firstNonEmptyString(stringAt(doc, "actor.email"), stringAt(doc, "data.user.email")), maxMetadataRunes)
+	actorType := strings.ToLower(firstNonEmptyString(
+		stringAt(doc, "actor.type"),
+		stringAt(doc, "data.actor.type"),
+	))
+	actorID := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "actor.id"),
+		stringAt(doc, "data.actor.id"),
+		stringAt(doc, "data.user.id"),
+		stringAt(doc, "data.creator.id"),
+	), maxMetadataRunes)
+	name := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "actor.name"),
+		stringAt(doc, "data.actor.name"),
+		stringAt(doc, "data.user.name"),
+		stringAt(doc, "data.creator.name"),
+	), maxMetadataRunes)
+	email := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "actor.email"),
+		stringAt(doc, "data.actor.email"),
+		stringAt(doc, "data.user.email"),
+		stringAt(doc, "data.creator.email"),
+	), maxMetadataRunes)
 	actor := &proactive.EventActor{
 		ID:          actorID,
 		DisplayName: name,
 		Email:       email,
+	}
+	if boolAt(doc, "actor.isBot") || boolAt(doc, "data.actor.isBot") || boolAt(doc, "data.user.isBot") || boolAt(doc, "data.creator.isBot") {
+		actor.Kind = proactive.EventActorBot
+		return actor
 	}
 	switch actorType {
 	case "integration", "application", "oauthclient", "bot":
@@ -768,6 +851,174 @@ func detectGitHubMention(ghEvent, action, body string) bool {
 		switch strings.ToLower(strings.TrimSpace(action)) {
 		case "", "created", "submitted", "opened", "edited":
 			return githubMentionTokenPattern.MatchString(body)
+		}
+	}
+	return false
+}
+
+func extractLinearLabels(doc map[string]any) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		cleaned := sanitizeLine(raw, 128)
+		if cleaned == "" {
+			return
+		}
+		key := strings.ToLower(cleaned)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, cleaned)
+	}
+	for _, path := range []string{"data.labels", "data.issue.labels"} {
+		rawVal, ok := LookupPath(doc, path)
+		if !ok || rawVal == nil {
+			continue
+		}
+		arr, ok := rawVal.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range arr {
+			switch v := item.(type) {
+			case string:
+				add(v)
+			case map[string]any:
+				if name, ok := v["name"].(string); ok {
+					add(name)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func detectLinearStateChanged(linearType, action string, doc map[string]any, currentStateName string) bool {
+	if !strings.EqualFold(linearType, "Issue") || !strings.EqualFold(action, "update") {
+		return false
+	}
+	updatedFrom, ok := doc["updatedFrom"].(map[string]any)
+	if !ok || len(updatedFrom) == 0 {
+		return false
+	}
+	prevStateID, hasStateID := updatedFrom["stateId"]
+	prevStateObj, hasState := updatedFrom["state"]
+	if !hasStateID && !hasState {
+		return false
+	}
+	if hasStateID {
+		curID := firstNonEmptyString(stringAt(doc, "data.stateId"), stringAt(doc, "data.state.id"))
+		prevID := strings.TrimSpace(scalarToString(prevStateID))
+		if curID != "" && prevID != "" && curID == prevID {
+			return false
+		}
+	}
+	if prevMap, ok := prevStateObj.(map[string]any); ok {
+		if prevName, ok := prevMap["name"].(string); ok && strings.TrimSpace(prevName) != "" &&
+			currentStateName != "" && strings.EqualFold(strings.TrimSpace(prevName), currentStateName) {
+			return false
+		}
+	}
+	return true
+}
+
+func detectLinearAssigneeChanged(linearType, action string, doc map[string]any, assigneeID, assigneeName, assigneeEmail string) bool {
+	if strings.EqualFold(linearType, "AppUserNotification") {
+		notifType := strings.ToLower(stringAt(doc, "data.type"))
+		return strings.Contains(notifType, "assigned")
+	}
+	if !strings.EqualFold(linearType, "Issue") {
+		return false
+	}
+	hasAssignee := assigneeID != "" || assigneeName != "" || assigneeEmail != ""
+	if !hasAssignee {
+		return false
+	}
+	if strings.EqualFold(action, "create") {
+		return true
+	}
+	if !strings.EqualFold(action, "update") {
+		return false
+	}
+	updatedFrom, ok := doc["updatedFrom"].(map[string]any)
+	if !ok || len(updatedFrom) == 0 {
+		return false
+	}
+	prevAssigneeID, hasAssigneeID := updatedFrom["assigneeId"]
+	_, hasAssigneeObj := updatedFrom["assignee"]
+	if !hasAssigneeID && !hasAssigneeObj {
+		return false
+	}
+	if hasAssigneeID && assigneeID != "" {
+		prevID := strings.TrimSpace(scalarToString(prevAssigneeID))
+		if prevID == assigneeID {
+			return false
+		}
+	}
+	return true
+}
+
+var linearProfileMentionPattern = regexp.MustCompile(`(?i)https?://(?:www\.)?linear\.app/[a-z0-9._-]+/profiles/[a-z0-9._-]+`)
+
+func extractLinearMentionTokens(text string) map[string]struct{} {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	tokens := map[string]struct{}{}
+	for _, m := range githubMentionTokenPattern.FindAllString(text, -1) {
+		if norm := strings.ToLower(strings.TrimSpace(m)); norm != "" {
+			tokens[norm] = struct{}{}
+		}
+	}
+	for _, m := range linearProfileMentionPattern.FindAllString(text, -1) {
+		if norm := strings.ToLower(strings.TrimSpace(m)); norm != "" {
+			tokens[norm] = struct{}{}
+		}
+	}
+	return tokens
+}
+
+func detectLinearMention(linearType, action string, doc map[string]any, body string) bool {
+	if strings.EqualFold(linearType, "AppUserNotification") {
+		notifType := strings.ToLower(stringAt(doc, "data.type"))
+		if strings.Contains(notifType, "mention") {
+			return true
+		}
+	}
+	curTokens := extractLinearMentionTokens(body)
+	if len(curTokens) == 0 {
+		return false
+	}
+	kindLower := strings.ToLower(strings.TrimSpace(linearType))
+	actionLower := strings.ToLower(strings.TrimSpace(action))
+	switch kindLower {
+	case "comment", "issue":
+		switch actionLower {
+		case "", "create":
+			return true
+		case "update":
+			updatedFrom, ok := doc["updatedFrom"].(map[string]any)
+			if !ok || len(updatedFrom) == 0 {
+				return false
+			}
+			fieldKey := "body"
+			if kindLower == "issue" {
+				fieldKey = "description"
+			}
+			prevRaw, fieldChanged := updatedFrom[fieldKey]
+			if !fieldChanged {
+				// Status, label, assignee, or other non-text edits must not
+				// re-emit linear.mentioned for mentions already in the description.
+				return false
+			}
+			prevTokens := extractLinearMentionTokens(scalarToString(prevRaw))
+			for tok := range curTokens {
+				if _, existed := prevTokens[tok]; !existed {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	return false

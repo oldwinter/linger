@@ -537,6 +537,8 @@ func (a *App) writePublicWebhookError(c *gin.Context, action string, err error) 
 		a.writeError(c, http.StatusUnauthorized, "WEBHOOK_SIGNATURE_INVALID", "Webhook signature verification failed")
 	case errors.Is(err, webhook.ErrDisabled):
 		a.writeError(c, http.StatusForbidden, "WEBHOOK_DISABLED", "Webhook endpoint is disabled")
+	case errors.Is(err, webhook.ErrManagedWebhookForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Managed OAuth webhooks cannot be inspected or mutated manually")
 	case errors.Is(err, webhook.ErrForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Webhook operation is not allowed")
 	case errors.Is(err, webhook.ErrNotFound):
@@ -564,6 +566,8 @@ func (a *App) writeAgentWebhookError(c *gin.Context, action string, err error) b
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook input is invalid")
 	case errors.Is(err, webhook.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubapi.AgentApiErrorCodeNotFound, "Webhook endpoint was not found")
+	case errors.Is(err, webhook.ErrManagedWebhookForbidden):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubapi.AgentApiErrorCodeOperationForbidden, "Managed OAuth webhooks cannot be inspected or mutated manually")
 	case errors.Is(err, webhook.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubapi.AgentApiErrorCodeOperationForbidden, "Webhook operation is not allowed")
 	case errors.Is(err, webhook.ErrSecretStorageUnavailable):

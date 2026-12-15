@@ -398,6 +398,23 @@ func verifySteerAssignmentBoundary(
 		}
 	}
 
+	if rejectErr := rejectExternalLocalRunTx(ctx, queries, contextRow.TenantID, run.RunID); rejectErr != nil {
+		return rejectErr
+	}
+	steerMsgIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		steerMsgIDs = append(steerMsgIDs, extractRuntimeInputMessageIDs(row.SourceMessageID.String, row.Payload)...)
+	}
+	if len(steerMsgIDs) > 0 {
+		extRows, err := listExternalDeliveryRunsForMessagesTx(ctx, queries, contextRow.TenantID, steerMsgIDs)
+		if err != nil {
+			return err
+		}
+		if len(extRows) > 0 {
+			return ErrConflict
+		}
+	}
+
 	for _, row := range rows {
 		if !steerPayloadAllowed(row.Payload) {
 			return ErrConflict

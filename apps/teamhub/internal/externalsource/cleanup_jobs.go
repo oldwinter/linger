@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // CleanupArgs names one upstream account to revoke and the Connection it
@@ -148,6 +151,12 @@ func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
 	if adapterErr != nil {
 		return retry("provider_revoke_unavailable", adapterErr)
 	}
+	// Drain any pending managed OAuth remote GitHub/Linear webhooks BEFORE
+	// revoking the upstream OAuth token so remote hooks are deleted cleanly
+	// while credentials are still valid.
+	if err = s.drainManagedWebhookCleanups(ctx, connectionID, upstreamID); err != nil {
+		return retry("remote_webhook_cleanup_failed", err)
+	}
 	// An account Composio no longer has is as good as revoked.
 	if err = adapter.Revoke(ctx, upstreamID); err != nil && !upstreamGone(err) {
 		return retry("provider_revoke_failed", err)
@@ -159,4 +168,69 @@ func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
 		result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status='revoked',status_error_code=NULL,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status IN ('disconnecting','revoke_pending')`, connectionID, upstreamID)
 		return updateErr == nil && result.RowsAffected() == 1, updateErr
 	})
+}
+
+const maxDisconnectRemoteWebhookCleanupAttempts = 5
+
+func (s *Service) drainManagedWebhookCleanups(ctx context.Context, connectionID, upstreamID string) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	queries := store.New(s.pool)
+	pending, err := queries.ListPendingManagedOAuthWebhookCleanupsByConnection(ctx, store.ListPendingManagedOAuthWebhookCleanupsByConnectionParams{
+		ExternalConnectionID: connectionID,
+		UpstreamConnectionID: upstreamID,
+	})
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if airgap.Enabled() {
+		return airgap.ErrBlocked
+	}
+	cleaner := s.effectiveRemoteWebhookCleaner()
+	if cleaner == nil {
+		return errors.New("remote webhook cleaner unavailable")
+	}
+	for _, row := range pending {
+		var delErr error
+		switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+		case "github":
+			if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/"); ok && owner != "" && repo != "" {
+				delErr = cleaner.DeleteGitHubRepoWebhook(ctx, row.UpstreamConnectionID, owner, repo, row.RemoteWebhookID)
+			}
+		case "linear":
+			delErr = cleaner.DeleteLinearWebhook(ctx, row.UpstreamConnectionID, row.RemoteWebhookID)
+		}
+		if delErr != nil {
+			if upstreamGone(delErr) || composio.IsLinearNotFoundError(delErr) {
+				delErr = nil
+			}
+		}
+		if delErr == nil {
+			if merr := queries.MarkManagedOAuthWebhookCleanupCompleted(ctx, row.ID); merr != nil {
+				return merr
+			}
+			continue
+		}
+		nextStatus := "pending"
+		errCode := "remote_delete_failed"
+		if composio.IsRemoteWebhookPermissionError(delErr) {
+			nextStatus = "failed"
+			errCode = "provider_permission_denied"
+		} else if row.Attempts+1 >= maxDisconnectRemoteWebhookCleanupAttempts {
+			nextStatus = "failed"
+			errCode = "remote_delete_exhausted"
+		}
+		if rerr := queries.RecordManagedOAuthWebhookCleanupAttempt(ctx, store.RecordManagedOAuthWebhookCleanupAttemptParams{
+			Status:        nextStatus,
+			LastErrorCode: errCode,
+			ID:            row.ID,
+		}); rerr != nil {
+			return rerr
+		}
+		if nextStatus == "pending" {
+			return delErr
+		}
+	}
+	return nil
 }

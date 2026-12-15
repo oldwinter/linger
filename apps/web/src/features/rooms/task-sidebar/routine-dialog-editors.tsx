@@ -1,4 +1,5 @@
 import { Select, SelectItem } from "@/components/ui/select";
+import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -10,6 +11,7 @@ import {
   localDateTime,
   normalizeGitHubWorkflowRunKey,
   type RoutineDraft,
+  sanitizeExternalTargetDisplay,
   type WaitDeadlinePreset,
   type WatchPrDurationPreset,
   WEEKDAYS,
@@ -896,6 +898,87 @@ export function WatchPrEditor({
           ))}
         </div>
       </div>
+    </div>
+  );
+}
+
+export function formatExternalResultsToOptionLabel(
+  mode: string,
+  target: string | null | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  if (mode === "external_channel") {
+    const safe = sanitizeExternalTargetDisplay(target, "external_channel");
+    return safe
+      ? t(m.resultsToExternalChannelTarget, { target: safe })
+      : t(m.resultsToExternalChannel);
+  }
+  if (mode === "linear_issue") {
+    const safe = sanitizeExternalTargetDisplay(target, "linear_issue");
+    return safe
+      ? t(m.resultsToLinearIssueTarget, { target: safe })
+      : t(m.resultsToLinearIssue);
+  }
+  return mode;
+}
+
+export function RoutineWorkItemSelector({
+  busy,
+  noneOption,
+  onSearchChange,
+  onSelectWorkItem,
+  tenantId,
+  workItemId,
+  workItemSearch,
+  workItems,
+}: {
+  busy: boolean;
+  noneOption: string;
+  onSearchChange: (value: string) => void;
+  onSelectWorkItem: (workItemId: string) => void;
+  tenantId?: string;
+  workItemId: string;
+  workItemSearch: string;
+  workItems: readonly TeamHubWorkItem[];
+}) {
+  const t = useT();
+  if (!tenantId && !workItemId) {
+    return null;
+  }
+  return (
+    <div className="flex flex-col gap-1.5 text-xs">
+      <span className="font-medium text-foreground">{t(m.workItemLabel)}</span>
+      {tenantId ? (
+        <input
+          aria-label={t(m.workItemSearchPlaceholder)}
+          className={`${DIALOG_SMALL_FIELD_CLASS} h-8 w-full`}
+          onChange={(event) => onSearchChange(event.target.value)}
+          placeholder={t(m.workItemSearchPlaceholder)}
+          type="search"
+          value={workItemSearch}
+        />
+      ) : null}
+      <Select
+        aria-label={t(m.workItemLabel)}
+        className="h-8 w-full text-xs font-normal"
+        disabled={busy}
+        onValueChange={(value) =>
+          onSelectWorkItem(value === noneOption ? "" : value)
+        }
+        value={workItemId || noneOption}
+      >
+        <SelectItem value={noneOption}>{t(m.workItemNone)}</SelectItem>
+        {workItems.map((item) => (
+          <SelectItem key={item.id} value={item.id}>
+            #{item.number} {item.title}
+          </SelectItem>
+        ))}
+        {workItemId && !workItems.some((item) => item.id === workItemId) ? (
+          <SelectItem value={workItemId}>
+            {t(m.workItemCurrentFallback, { id: workItemId })}
+          </SelectItem>
+        ) : null}
+      </Select>
     </div>
   );
 }

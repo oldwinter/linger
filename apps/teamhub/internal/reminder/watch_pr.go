@@ -251,6 +251,7 @@ func (s *Service) upsertWatchPRTx(
 	if err != nil {
 		return Result{}, err
 	}
+	eventOwnerActorID := resolveOptionalEventOwnerTx(ctx, queries, authority)
 	matching := matchingActiveWatchPRs(active, normalized.mentionID, true)
 	if len(matching) > 0 {
 		primary := matching[0]
@@ -265,6 +266,7 @@ func (s *Service) upsertWatchPRTx(
 			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
 			WorkItemID:              optionalText(normalized.workItemID),
 			WaitEventKinds:          normalized.cadence.WaitEventKinds,
+			EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
 			QuietWhenUnchanged:      normalized.quietWhenUnchanged,
 			FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 			ID:                      primary.ID,
@@ -309,6 +311,7 @@ func (s *Service) upsertWatchPRTx(
 		WaitEventSource:         optionalNonEmptyText(normalized.cadence.WaitEventSource),
 		WaitEventKey:            optionalNonEmptyText(normalized.cadence.WaitEventKey),
 		WaitEventKinds:          normalized.cadence.WaitEventKinds,
+		EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
 		Enabled:                 true,
 		NextRunAt:               optionalTimestamptz(next),
 	})

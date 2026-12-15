@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -22,18 +21,21 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 type Service struct {
-	pool             *pgxpool.Pool
-	instanceID       string
-	mu               sync.RWMutex
-	now              func() time.Time
-	feishuMail       FeishuMailFeed
-	precheck         PrecheckRunner
-	quotaTaskResumer QuotaTaskResumer
-	runCanceler      RunCanceler
-	paused           func() bool
+	pool              *pgxpool.Pool
+	instanceID        string
+	mu                sync.RWMutex
+	now               func() time.Time
+	feishuMail        FeishuMailFeed
+	precheck          PrecheckRunner
+	quotaTaskResumer  QuotaTaskResumer
+	runCanceler       RunCanceler
+	externalDeliverer ExternalDeliveryDispatcher
+	activityLedger    *networkactivity.Ledger
+	paused            func() bool
 
 	cancelMu                 sync.Mutex
 	inFlightCancelTokens     map[string]struct{}
@@ -321,112 +323,6 @@ func pageFromRecords(records []store.RoomReminder, limit int32) Page {
 	return page
 }
 
-type normalizedCreateInput struct {
-	name                    string
-	instruction             string
-	cadence                 Cadence
-	modelOverride           *string
-	reasoningEffortOverride *string
-	precheckCommand         *string
-	workItemID              *string
-	missedRunGraceMinutes   *int
-	runsInMode              string
-	resultsToMode           string
-	quietWhenUnchanged      bool
-	failLoudOnMissingSource bool
-	enabled                 bool
-	trackingID              pgtype.Text
-	trackingPurpose         pgtype.Text
-}
-
-func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput, error) {
-	name, err := normalizeName(input.Name)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	instruction, err := normalizePrompt(input.Instruction)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
-		deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
-		input.Cadence.RunAt = &deadline
-	}
-	cadence, err := validateCadence(input.Cadence)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	modelOverride, err := normalizeModelOverride(input.ModelOverride)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	reasoningEffortOverride, err := normalizeReasoningEffortOverride(input.ReasoningEffortOverride)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	precheckCommand, err := normalizePrecheckCommand(input.PrecheckCommand)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	if cadence.Kind == "event_listener" && precheckCommand != nil {
-		return normalizedCreateInput{}, fmt.Errorf("%w: precheck_command is not supported for event_listener routines", ErrPrecheckInvalid)
-	}
-	workItemID, err := normalizeWorkItemID(input.WorkItemID)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	missedRunGraceMinutes, err := normalizeMissedRunGraceMinutes(input.MissedRunGraceMinutes)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	runsInMode, err := normalizeRunsInMode(input.RunsInMode)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	resultsToMode, err := normalizeResultsToMode(input.ResultsToMode)
-	if err != nil {
-		return normalizedCreateInput{}, err
-	}
-	if input.ResultsToMode == nil && runsInMode == RunsInNewThread {
-		resultsToMode = ResultsToThread
-	}
-	hasMention := input.MentionActorID != nil && strings.TrimSpace(*input.MentionActorID) != ""
-	if hasMention && !isValidRoutineID(strings.TrimSpace(*input.MentionActorID)) {
-		return normalizedCreateInput{}, ErrInvalid
-	}
-	if err := ValidateOrchestrationCombination(runsInMode, resultsToMode, hasMention); err != nil {
-		return normalizedCreateInput{}, err
-	}
-	enabled := input.Enabled == nil || *input.Enabled
-	quietWhenUnchanged, failLoudOnMissingSource := resolveQuietContractFlags(input.QuietWhenUnchanged, input.FailLoudOnMissingSource)
-	var trackingID, trackingPurpose pgtype.Text
-	if input.TrackingItemID != "" || input.TrackingPurpose != "" {
-		purpose := strings.TrimSpace(input.TrackingPurpose)
-		if !isValidRoutineID(strings.TrimSpace(input.TrackingItemID)) || purpose == "" || hasInvalidRoutineText(purpose) || utf8.RuneCountInString(purpose) > 500 {
-			return normalizedCreateInput{}, ErrInvalid
-		}
-		trackingID = pgtype.Text{String: input.TrackingItemID, Valid: true}
-		trackingPurpose = pgtype.Text{String: purpose, Valid: true}
-	}
-	return normalizedCreateInput{
-		name:                    name,
-		instruction:             instruction,
-		cadence:                 cadence,
-		modelOverride:           modelOverride,
-		reasoningEffortOverride: reasoningEffortOverride,
-		precheckCommand:         precheckCommand,
-		workItemID:              workItemID,
-		missedRunGraceMinutes:   missedRunGraceMinutes,
-		runsInMode:              runsInMode,
-		resultsToMode:           resultsToMode,
-		quietWhenUnchanged:      quietWhenUnchanged,
-		failLoudOnMissingSource: failLoudOnMissingSource,
-		enabled:                 enabled,
-		trackingID:              trackingID,
-		trackingPurpose:         trackingPurpose,
-	}, nil
-}
-
 // Create adds a Routine to a Room. A Tracking Item link must name an item of
 // the Human the calling AnotherMe represents, so only Agents can make one.
 func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string, requestHash []byte, input CreateInput) (Result, error) {
@@ -449,6 +345,8 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			if ownerErr != nil {
 				return Result{}, ownerErr
 			}
+		} else if normalized.cadence.Kind == "once_wait" && !strings.EqualFold(normalized.cadence.WaitEventSource, "quota_reset") {
+			eventOwnerActorID = resolveOptionalEventOwnerTx(ctx, queries, authority)
 		}
 		if err := requireTemplateAgentActive(ctx, queries, store.RoomReminder{
 			TenantID:       authority.TenantID,
@@ -461,6 +359,14 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			return Result{}, err
 		}
 		if err := validateRunsInRoomTx(ctx, queries, roomID, normalized.runsInMode); err != nil {
+			return Result{}, err
+		}
+		var mentionActorID string
+		if input.MentionActorID != nil {
+			mentionActorID = strings.TrimSpace(*input.MentionActorID)
+		}
+		resultsToOwnerActorID, resultsToBindingSnapshot, err := authorizeExternalResultsToTx(ctx, queries, authority, mentionActorID, normalized.resultsToMode, normalized.resultsToTarget, "")
+		if err != nil {
 			return Result{}, err
 		}
 		if err := validateReminderWorkItemTx(ctx, queries, authority.TenantID, authority.ActorID, normalized.workItemID); err != nil {
@@ -487,6 +393,9 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			Minute: optionalInt4(normalized.cadence.Minute), Weekdays: normalized.cadence.Weekdays,
 			IntervalMinutes: optionalInt4(normalized.cadence.IntervalMinutes), RunAt: optionalTimestamptz(normalized.cadence.RunAt),
 			CronExpression:    optionalNonEmptyText(normalized.cadence.CronExpression),
+			Rrule:             optionalNonEmptyText(normalized.cadence.RRule),
+			RruleDtstart:      optionalTimestamptz(normalized.cadence.RRuleDTStart),
+			RruleFireCount:    0,
 			ModelOverride:     optionalText(normalized.modelOverride),
 			PrecheckCommand:   optionalText(normalized.precheckCommand),
 			WaitEventSource:   optionalNonEmptyText(normalized.cadence.WaitEventSource),
@@ -497,13 +406,16 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			Enabled:           normalized.enabled,
 			NextRunAt:         optionalTimestamptz(next),
 			TrackingItemID:    normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
-			WorkItemID:              optionalText(normalized.workItemID),
-			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
-			MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
-			RunsInMode:              normalized.runsInMode,
-			ResultsToMode:           normalized.resultsToMode,
-			QuietWhenUnchanged:      normalized.quietWhenUnchanged,
-			FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
+			WorkItemID:               optionalText(normalized.workItemID),
+			ReasoningEffortOverride:  optionalText(normalized.reasoningEffortOverride),
+			MissedRunGraceMinutes:    optionalInt4(normalized.missedRunGraceMinutes),
+			RunsInMode:               normalized.runsInMode,
+			ResultsToMode:            normalized.resultsToMode,
+			ResultsToTarget:          optionalText(normalized.resultsToTarget),
+			ResultsToOwnerActorID:    optionalNonEmptyText(resultsToOwnerActorID),
+			ResultsToBindingSnapshot: resultsToBindingSnapshot,
+			QuietWhenUnchanged:       normalized.quietWhenUnchanged,
+			FailLoudOnMissingSource:  normalized.failLoudOnMissingSource,
 		})
 		if err != nil {
 			return Result{}, err
@@ -517,83 +429,6 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		}
 		return res, err
 	})
-}
-
-type normalizedUpdateInput struct {
-	name                    string
-	instruction             string
-	cadence                 Cadence
-	modelOverride           *string
-	reasoningEffortOverride *string
-	precheckCommand         *string
-	workItemID              *string
-	missedRunGraceMinutes   *int
-	runsInMode              string
-	resultsToMode           string
-}
-
-func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput, error) {
-	if input.ExpectedRevision < 0 {
-		return normalizedUpdateInput{}, ErrInvalid
-	}
-	var out normalizedUpdateInput
-	var err error
-	if input.Name != nil {
-		if out.name, err = normalizeName(*input.Name); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.Instruction != nil {
-		if out.instruction, err = normalizePrompt(*input.Instruction); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.Cadence != nil {
-		cadenceInput := *input.Cadence
-		if cadenceInput.Kind == "once_wait" && cadenceInput.RunAt == nil {
-			deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
-			cadenceInput.RunAt = &deadline
-		}
-		if out.cadence, err = validateCadence(cadenceInput); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.ModelOverride != nil {
-		if out.modelOverride, err = normalizeModelOverride(*input.ModelOverride); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.ReasoningEffortOverride != nil {
-		if out.reasoningEffortOverride, err = normalizeReasoningEffortOverride(*input.ReasoningEffortOverride); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.PrecheckCommand != nil {
-		if out.precheckCommand, err = normalizePrecheckCommand(*input.PrecheckCommand); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.WorkItemID != nil {
-		if out.workItemID, err = normalizeWorkItemID(*input.WorkItemID); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.MissedRunGraceMinutes != nil {
-		if out.missedRunGraceMinutes, err = normalizeMissedRunGraceMinutes(*input.MissedRunGraceMinutes); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.RunsInMode != nil {
-		if out.runsInMode, err = normalizeRunsInMode(input.RunsInMode); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	if input.ResultsToMode != nil {
-		if out.resultsToMode, err = normalizeResultsToMode(input.ResultsToMode); err != nil {
-			return normalizedUpdateInput{}, err
-		}
-	}
-	return out, nil
 }
 
 // Update patches a Routine. The row is locked before its revision is
@@ -646,7 +481,7 @@ func (s *Service) applyUpdateTx(
 		return Result{}, ErrConflict
 	}
 	listener := len(current.Trigger) > 0
-	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil) {
+	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil || input.ResultsToTarget != nil) {
 		return Result{}, ErrAppListener
 	}
 	if existingState, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && input.Cadence != nil {
@@ -676,7 +511,26 @@ func (s *Service) applyUpdateTx(
 		value.Instruction = normalized.instruction
 	}
 	if input.Cadence != nil {
-		value.Cadence = normalized.cadence
+		updatedCadence := normalized.cadence
+		if updatedCadence.Kind == "rrule" {
+			// Preserve dtstart and fire count when the canonical rule and timezone are unchanged.
+			if current.CadenceKind.String == "rrule" &&
+				current.Rrule.Valid && current.Rrule.String == updatedCadence.RRule &&
+				current.Timezone == updatedCadence.Timezone &&
+				current.RruleDtstart.Valid {
+				dt := current.RruleDtstart.Time.UTC()
+				updatedCadence.RRuleDTStart = &dt
+				updatedCadence.RRuleFireCount = int(current.RruleFireCount)
+			} else {
+				dt := s.currentTime().UTC().Truncate(time.Second)
+				updatedCadence.RRuleDTStart = &dt
+				updatedCadence.RRuleFireCount = 0
+			}
+		} else {
+			updatedCadence.RRuleDTStart = nil
+			updatedCadence.RRuleFireCount = 0
+		}
+		value.Cadence = updatedCadence
 	}
 	if input.ModelOverride != nil {
 		value.ModelOverride = normalized.modelOverride
@@ -733,6 +587,14 @@ func (s *Service) applyUpdateTx(
 	}
 	if input.ResultsToMode != nil {
 		value.ResultsToMode = normalized.resultsToMode
+		if !IsExternalResultsToMode(value.ResultsToMode) && input.ResultsToTarget == nil {
+			value.ResultsToTarget = nil
+			value.ResultsToOwnerActorID = ""
+			value.ResultsToBindingSnapshot = nil
+		}
+	}
+	if input.ResultsToTarget != nil {
+		value.ResultsToTarget = normalized.resultsToTarget
 	}
 	if input.QuietWhenUnchanged != nil {
 		value.QuietWhenUnchanged = *input.QuietWhenUnchanged
@@ -758,6 +620,29 @@ func (s *Service) applyUpdateTx(
 		if input.RunsInMode != nil {
 			if err := validateRunsInRoomTx(ctx, queries, authority.RoomID, value.RunsInMode); err != nil {
 				return Result{}, err
+			}
+		}
+		if input.ResultsToMode != nil || input.ResultsToTarget != nil || (input.MentionActorID != nil && IsExternalResultsToMode(value.ResultsToMode)) {
+			normMode, normTarget, normErr := NormalizeResultsToSpec(value.ResultsToMode, value.ResultsToTarget)
+			if normErr != nil {
+				return Result{}, normErr
+			}
+			value.ResultsToMode = normMode
+			value.ResultsToTarget = normTarget
+			if IsExternalResultsToMode(value.ResultsToMode) {
+				var mentionID string
+				if value.MentionActorID != nil {
+					mentionID = strings.TrimSpace(*value.MentionActorID)
+				}
+				ownerID, bindingSnap, authErr := authorizeExternalResultsToTx(ctx, queries, authority, mentionID, value.ResultsToMode, value.ResultsToTarget, current.ResultsToOwnerActorID.String)
+				if authErr != nil {
+					return Result{}, authErr
+				}
+				value.ResultsToOwnerActorID = ownerID
+				value.ResultsToBindingSnapshot = bindingSnap
+			} else {
+				value.ResultsToOwnerActorID = ""
+				value.ResultsToBindingSnapshot = nil
 			}
 		}
 	}
@@ -792,28 +677,40 @@ func (s *Service) applyUpdateTx(
 				return Result{}, err
 			}
 		}
+	} else if !listener && value.Cadence.Kind == "once_wait" && !strings.EqualFold(value.Cadence.WaitEventSource, "quota_reset") {
+		if current.CadenceKind.String == "once_wait" && current.EventOwnerActorID.Valid && strings.TrimSpace(current.EventOwnerActorID.String) != "" {
+			eventOwnerActorID = current.EventOwnerActorID.String
+		} else {
+			eventOwnerActorID = resolveOptionalEventOwnerTx(ctx, queries, authority)
+		}
 	}
 	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
 		Name: value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
 		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
 		Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
 		Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
-		CronExpression:          optionalNonEmptyText(value.Cadence.CronExpression),
-		ModelOverride:           optionalText(value.ModelOverride),
-		PrecheckCommand:         optionalText(value.PrecheckCommand),
-		WaitEventSource:         optionalNonEmptyText(value.Cadence.WaitEventSource),
-		WaitEventKey:            optionalNonEmptyText(value.Cadence.WaitEventKey),
-		WaitEventKinds:          value.Cadence.WaitEventKinds,
-		EventRules:              marshalEventRulesOrNil(value.Cadence.EventRules),
-		EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
-		WorkItemID:              optionalText(value.WorkItemID),
-		ReasoningEffortOverride: optionalText(value.ReasoningEffortOverride),
-		MissedRunGraceMinutes:   optionalInt4(value.MissedRunGraceMinutes),
-		RunsInMode:              value.RunsInMode,
-		ResultsToMode:           value.ResultsToMode,
-		QuietWhenUnchanged:      value.QuietWhenUnchanged,
-		FailLoudOnMissingSource: value.FailLoudOnMissingSource,
-		Enabled:                 value.Enabled, NextRunAt: optionalTimestamptz(next),
+		CronExpression:           optionalNonEmptyText(value.Cadence.CronExpression),
+		Rrule:                    optionalNonEmptyText(value.Cadence.RRule),
+		RruleDtstart:             optionalTimestamptz(value.Cadence.RRuleDTStart),
+		RruleFireCount:           int32(value.Cadence.RRuleFireCount),
+		ModelOverride:            optionalText(value.ModelOverride),
+		PrecheckCommand:          optionalText(value.PrecheckCommand),
+		WaitEventSource:          optionalNonEmptyText(value.Cadence.WaitEventSource),
+		WaitEventKey:             optionalNonEmptyText(value.Cadence.WaitEventKey),
+		WaitEventKinds:           value.Cadence.WaitEventKinds,
+		EventRules:               marshalEventRulesOrNil(value.Cadence.EventRules),
+		EventOwnerActorID:        optionalNonEmptyText(eventOwnerActorID),
+		WorkItemID:               optionalText(value.WorkItemID),
+		ReasoningEffortOverride:  optionalText(value.ReasoningEffortOverride),
+		MissedRunGraceMinutes:    optionalInt4(value.MissedRunGraceMinutes),
+		RunsInMode:               value.RunsInMode,
+		ResultsToMode:            value.ResultsToMode,
+		ResultsToTarget:          optionalText(value.ResultsToTarget),
+		ResultsToOwnerActorID:    optionalNonEmptyText(value.ResultsToOwnerActorID),
+		ResultsToBindingSnapshot: value.ResultsToBindingSnapshot,
+		QuietWhenUnchanged:       value.QuietWhenUnchanged,
+		FailLoudOnMissingSource:  value.FailLoudOnMissingSource,
+		Enabled:                  value.Enabled, NextRunAt: optionalTimestamptz(next),
 		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 		ExpectedRevision: current.Revision,
 	})
@@ -836,6 +733,23 @@ func (s *Service) applyUpdateTx(
 		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID, &res.Value)
 	}
 	return res, err
+}
+
+func resolveDefaultRRuleDTStart(rawRRule, rawTimezone string, now time.Time) time.Time {
+	base := now.UTC().Truncate(time.Second)
+	parsed, err := ParseRRule(rawRRule)
+	if err != nil {
+		return base
+	}
+	tz := strings.TrimSpace(rawTimezone)
+	if tz == "" {
+		tz = "UTC"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = time.UTC
+	}
+	return parsed.DefaultDTStart(base, loc)
 }
 
 // Delete removes a Routine. expectedRevision 0 takes the current revision.
@@ -1294,6 +1208,11 @@ func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input Up
 	}
 	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || normalized.cadence.Kind == "event_listener") {
 		return true
+	}
+	if input.ResultsToMode != nil || input.ResultsToTarget != nil {
+		if IsExternalResultsToMode(current.ResultsToMode) || IsExternalResultsToMode(normalized.resultsToMode) || normalized.resultsToTarget != nil {
+			return true
+		}
 	}
 	if input.WorkItemID != nil {
 		if _, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR {

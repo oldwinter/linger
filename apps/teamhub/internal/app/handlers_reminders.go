@@ -10,10 +10,12 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -92,9 +94,7 @@ func (a *App) createRoomRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "create Reminder", err) {
 		return
 	}
-	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResultForViewer(c, result, viewerActorID)
+	a.finishPublicRoutineMutation(c, result, true, true)
 }
 
 func (a *App) updateRoutine(c *gin.Context) {
@@ -124,9 +124,7 @@ func (a *App) updateRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "update Reminder", err) {
 		return
 	}
-	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResultForViewer(c, result, viewerActorID)
+	a.finishPublicRoutineMutation(c, result, input.Cadence != nil, true)
 }
 
 func (a *App) deleteRoutine(c *gin.Context) {
@@ -268,6 +266,10 @@ func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateI
 		mode := string(*request.ResultsToMode)
 		input.ResultsToMode = &mode
 	}
+	if request.ResultsToTarget != nil {
+		target := *request.ResultsToTarget
+		input.ResultsToTarget = &target
+	}
 	if request.MentionActorId != nil {
 		mention := *request.MentionActorId
 		input.MentionActorID = &mention
@@ -330,6 +332,11 @@ func reminderUpdateInput(request httpapi.RoutineUpdateRequest, payload []byte) (
 		mode := string(*request.ResultsToMode)
 		input.ResultsToMode = &mode
 	}
+	if resultsToTarget, ok, err := nullableStringPatch(payload, "results_to_target"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrExternalDeliveryInvalid
+	} else if ok {
+		input.ResultsToTarget = &resultsToTarget
+	}
 	if precheck, ok, err := nullableStringPatch(payload, "precheck_command"); err != nil {
 		return reminder.UpdateInput{}, reminder.ErrPrecheckInvalid
 	} else if ok {
@@ -387,6 +394,9 @@ func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
 	}
 	if value.CronExpression != nil {
 		cadence.CronExpression = *value.CronExpression
+	}
+	if value.Rrule != nil {
+		cadence.RRule = *value.Rrule
 	}
 	if value.WaitEventSource != nil {
 		cadence.WaitEventSource = string(*value.WaitEventSource)
@@ -487,6 +497,7 @@ func reminderModelForViewer(value reminder.Reminder, viewerActorID string) httpa
 		resultsTo := httpapi.RoutineResultsToMode(value.ResultsToMode)
 		model.ResultsToMode = &resultsTo
 	}
+	model.ResultsToTarget = sanitizedResultsToTargetPtr(value.ResultsToTarget)
 	if value.PrecheckCommand != nil {
 		cmd := *value.PrecheckCommand
 		model.PrecheckCommand = &cmd
@@ -564,6 +575,10 @@ func reminderCadenceModel(value reminder.Cadence, includeWebhookID bool) httpapi
 		expr := value.CronExpression
 		model.CronExpression = &expr
 	}
+	if value.RRule != "" {
+		expr := value.RRule
+		model.Rrule = &expr
+	}
 	if value.WaitEventSource != "" {
 		source := httpapi.RoutineWaitEventSource(value.WaitEventSource)
 		model.WaitEventSource = &source
@@ -610,6 +625,9 @@ func publicEventRulesFromAPI(items []httpapi.RoutineEventRule) []reminder.EventR
 		}
 		if item.Project != nil {
 			rule.Project = *item.Project
+		}
+		if item.On != nil {
+			rule.On = string(*item.On)
 		}
 		if item.WebhookId != nil {
 			rule.WebhookID = *item.WebhookId
@@ -661,6 +679,10 @@ func publicEventRulesToAPI(items []reminder.EventRule, includeWebhookID bool) []
 		if item.Project != "" {
 			p := reminder.RedactEventRuleText(item.Project, item.WebhookID)
 			model.Project = &p
+		}
+		if item.On != "" {
+			on := httpapi.RoutineEventRuleOn(item.On)
+			model.On = &on
 		}
 		if item.WebhookID != "" {
 			w := "[redacted]"
@@ -722,13 +744,94 @@ func (a *App) verifyHumanEventRuleWebhooks(
 // writeReminderResultForViewer renders a replay from its stored Routine like
 // the first response, applying viewer-scoped event rule redaction.
 func writeReminderResultForViewer(c *gin.Context, result reminder.Result, viewerActorID string) {
-	c.JSON(result.Status, reminderModelForViewer(result.Value, viewerActorID))
+	writeReminderResultForViewerWithProvisioning(c, result, viewerActorID, nil)
+}
+
+func sanitizedResultsToTargetPtr(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	if strings.TrimSpace(*raw) == "" {
+		return nil
+	}
+	target := reminder.SanitizeExternalDeliveryTarget(*raw)
+	if target == "" {
+		return nil
+	}
+	return &target
+}
+
+func nonEmptyTrimmedStringPtr(raw *string) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func (a *App) finishPublicRoutineMutation(c *gin.Context, result reminder.Result, shouldProvision, syncVault bool) {
+	accountID := currentPrincipal(c).Session.AccountID
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), accountID, result.Value.TenantID)
+	var provisioning []webhook.ProvisioningSummary
+	if shouldProvision {
+		provisioning = a.provisionWebhooksForRoutine(
+			c.Request.Context(),
+			result.Value.TenantID,
+			effectiveEventListenerOwnerID(result.Value),
+			accountID,
+			result.Value.Cadence,
+		)
+	}
+	if syncVault {
+		a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), accountID, result.Value.TenantID)
+	}
+	writeReminderResultForViewerWithProvisioning(c, result, viewerActorID, provisioning)
+}
+
+func (a *App) finishAgentRoutineWithAutoProvisioning(c *gin.Context, authority agentauth.Authorization, result reminder.Result) {
+	provisioning := a.provisionWebhooksForAgentRoutine(c.Request.Context(), authority, result.Value)
+	a.finishAgentRoutineForAuthWithProvisioning(c, authority, result, provisioning)
+}
+
+func writeReminderResultForViewerWithProvisioning(c *gin.Context, result reminder.Result, viewerActorID string, provisioning []webhook.ProvisioningSummary) {
+	model := reminderModelForViewer(result.Value, viewerActorID)
+	if summaries := publicWebhookProvisioningModels(provisioning); len(summaries) > 0 {
+		model.WebhookProvisioning = &summaries
+	}
+	c.JSON(result.Status, model)
+}
+
+func (a *App) provisionWebhooksForRoutine(ctx context.Context, tenantID, ownerActorID, ownerAccountID string, cadence reminder.Cadence) []webhook.ProvisioningSummary {
+	if a.webhooks == nil {
+		return nil
+	}
+	return a.webhooks.ProvisionForCadence(ctx, tenantID, ownerActorID, ownerAccountID, cadence)
+}
+
+func publicWebhookProvisioningModels(items []webhook.ProvisioningSummary) []httpapi.RoutineWebhookProvisioningSummary {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]httpapi.RoutineWebhookProvisioningSummary, 0, len(items))
+	for _, item := range items {
+		out = append(out, httpapi.RoutineWebhookProvisioningSummary{
+			Provider: httpapi.RoutineWebhookProvisioningProvider(item.Provider),
+			Target:   item.Target,
+			Status:   httpapi.RoutineWebhookProvisioningStatus(item.Status),
+			Hint:     item.Hint,
+		})
+	}
+	return out
 }
 
 type sanitizedRoutineRunFields struct {
-	Summary               *string
-	ErrorMessage          *string
-	TriggerPayloadSummary *string
+	Summary                *string
+	ErrorMessage           *string
+	TriggerPayloadSummary  *string
+	ExternalDeliveryDetail *string
 }
 
 func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunFields {
@@ -752,6 +855,14 @@ func sanitizeRoutineRunModelFields(run reminder.RoutineRun) sanitizedRoutineRunF
 	if run.TriggerPayloadSummary != "" {
 		if sanitized := reminder.SanitizeTriggerPayloadSummary(run.TriggerPayloadSummary); sanitized != "" {
 			fields.TriggerPayloadSummary = &sanitized
+		}
+	}
+	if run.ExternalDeliveryDetail != "" {
+		if clamped := agentruntimestate.TruncateRoutineRunText(
+			agentruntimestate.RedactRoutineRunText(run.ExternalDeliveryDetail),
+			agentruntimestate.MaxRoutineRunTextRunes,
+		); clamped != "" {
+			fields.ExternalDeliveryDetail = &clamped
 		}
 	}
 	return fields
@@ -784,6 +895,11 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
 	model.FoldedEventCount = routineRunFoldedEventCountPtr(run)
+	if statusRaw, ok := nonEmptyTrimmedStringPtr(run.ExternalDeliveryStatus); ok {
+		status := httpapi.RoutineExternalDeliveryStatus(statusRaw)
+		model.ExternalDeliveryStatus = &status
+	}
+	model.ExternalDeliveryDetail = sanitized.ExternalDeliveryDetail
 	return model
 }
 
@@ -804,6 +920,14 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine interval must be a multiple of 10 minutes between 10 and 10080 (7 days)")
 	case errors.Is(err, reminder.ErrCronInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine cron expression must be a valid 5-field cron expression")
+	case errors.Is(err, reminder.ErrRRuleExhausted):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine RRULE has no remaining future occurrences")
+	case errors.Is(err, reminder.ErrRRuleInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine RRULE must be a valid RFC 5545 recurrence rule with a minimum 10-minute interval")
+	case errors.Is(err, reminder.ErrExternalDeliveryInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine external results_to target is invalid for the selected results_to_mode")
+	case errors.Is(err, reminder.ErrExternalDeliveryForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Caller does not have verified access to the requested external results_to target")
 	case errors.Is(err, reminder.ErrWaitEventInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine once_wait schedule requires a valid event source, event key, and future deadline")
 	case errors.Is(err, reminder.ErrEventRuleInvalid):

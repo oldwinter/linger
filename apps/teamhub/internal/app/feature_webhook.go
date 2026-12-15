@@ -24,6 +24,9 @@ func (a *App) registerWebhooks(cfg config.Config) error {
 		return err
 	}
 	a.webhooks = webhook.New(a.pool, box, a.proactive)
+	if a.composioClient != nil {
+		a.webhooks.SetOAuthProvisioning(a.composioClient, cfg.PublicWebURL, &a.activity.ledger)
+	}
 	return nil
 }
 

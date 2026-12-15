@@ -53,6 +53,7 @@ type EventRule struct {
 	Label     string   `json:"label,omitempty"`
 	Project   string   `json:"project,omitempty"`
 	WebhookID string   `json:"webhook_id,omitempty"`
+	On        string   `json:"on,omitempty"`
 }
 
 // EventListenerEvent is the normalized inbound event evaluated against
@@ -80,9 +81,19 @@ type EventListenerEvent struct {
 	ActorDisplayName  string
 	ActorEmail        string
 	IsSelfActor       bool
+	WorkspaceID       string
+	Reaction          string
+	IsOnMine          bool
+	TargetAuthorID    string
+	TargetBotID       string
 	Label             string
+	Labels            []string
 	Project           string
 	ProjectID         string
+	ProjectSlug       string
+	AssigneeID        string
+	AssigneeName      string
+	AssigneeEmail     string
 	Conclusion        string
 	FoldKey           string
 }
@@ -108,6 +119,8 @@ type EventListenerTriggerResult struct {
 // anti-bot-loop isolation, and `github.pr_opened from=me`.
 type OwnerExternalIdentity struct {
 	Provider      string
+	ConnectionID  string
+	WorkspaceID   string
 	RemoteUserID  string
 	IdentityLabel string
 	PrincipalKey  string
@@ -174,9 +187,12 @@ func EventListenerCatalog() []EventListenerSourceSpec {
 		{
 			Source:      "linear",
 			Description: "Linear issue and comment events delivered via inbound Linear webhook.",
-			FilterKeys:  []string{"in", "subject", "contains", "from", "except", "project"},
+			FilterKeys:  []string{"in", "subject", "contains", "from", "except", "project", "label"},
 			Events: []EventListenerEventOption{
+				{Event: "assigned", Description: "Linear issue assigned to a user (supports in=<team>, project=<project>, subject=<issue>, label=<label>)."},
+				{Event: "mentioned", Description: "Actor mentioned in a Linear issue description or comment."},
 				{Event: "issue_created", Description: "Linear issue created (alias: issue.create)."},
+				{Event: "issue_moved", Description: "Linear issue workflow state changed."},
 				{Event: "issue_updated", Description: "Linear issue updated (alias: issue.update)."},
 				{Event: "issue_removed", Description: "Linear issue removed (alias: issue.remove)."},
 				{Event: "comment_created", Description: "Comment posted on a Linear issue (alias: comment.create)."},
@@ -195,9 +211,11 @@ func EventListenerCatalog() []EventListenerSourceSpec {
 		{
 			Source:      "slack",
 			Description: "Slack connector events routed from the connected Slack workspace.",
-			FilterKeys:  []string{"in", "subject", "contains", "from", "except"},
+			FilterKeys:  []string{"in", "subject", "contains", "from", "except", "on"},
 			Events: []EventListenerEventOption{
 				{Event: "mention", Description: "Slack @mention in a monitored channel (wired via Slack app listener)."},
+				{Event: "message", Description: "Slack message posted in a monitored channel or thread (supports in=<channel>, subject=<thread>, contains=, from=, except=)."},
+				{Event: "reaction", Description: "Slack emoji reaction added to a message (supports on=mine for reactions on your own messages)."},
 			},
 		},
 		{
@@ -360,13 +378,24 @@ func NormalizeEventRule(rule EventRule) (EventRule, error) {
 	}
 
 	if trimmed := strings.TrimSpace(rule.Label); trimmed != "" {
-		if !(source == "github" && event == "labeled") {
-			return EventRule{}, fmt.Errorf("%w: filter 'label' is only supported on github.labeled", ErrEventRuleInvalid)
+		if !((source == "github" && event == "labeled") || source == "linear") {
+			return EventRule{}, fmt.Errorf("%w: filter 'label' is only supported on github.labeled and linear events", ErrEventRuleInvalid)
 		}
 		if hasInvalidRoutineText(trimmed) || strings.IndexFunc(trimmed, unicode.IsControl) >= 0 || utf8.RuneCountInString(trimmed) > maxEventRuleLabelRunes {
 			return EventRule{}, fmt.Errorf("%w: filter 'label' is invalid", ErrEventRuleInvalid)
 		}
 		out.Label = trimmed
+	}
+
+	if trimmed := strings.TrimSpace(rule.On); trimmed != "" {
+		if !(source == "slack" && event == "reaction") {
+			return EventRule{}, fmt.Errorf("%w: filter 'on' is only supported on slack.reaction", ErrEventRuleInvalid)
+		}
+		normOn := strings.ToLower(trimmed)
+		if normOn != "mine" {
+			return EventRule{}, fmt.Errorf("%w: filter 'on' only supports value 'mine', got %q", ErrEventRuleInvalid, rule.On)
+		}
+		out.On = normOn
 	}
 
 	if trimmed := strings.TrimSpace(rule.Project); trimmed != "" {
@@ -533,6 +562,8 @@ func ParseEventRuleDSL(raw string) (EventRule, error) {
 			rule.Project = val
 		case "webhook_id":
 			rule.WebhookID = val
+		case "on":
+			rule.On = val
 		default:
 			return EventRule{}, fmt.Errorf("%w: unsupported filter key %q", ErrEventRuleInvalid, key)
 		}
@@ -632,6 +663,9 @@ func FormatEventRuleDSL(rule EventRule) string {
 	if rule.WebhookID != "" {
 		parts = append(parts, "webhook_id="+formatRuleValue(rule.WebhookID))
 	}
+	if rule.On != "" {
+		parts = append(parts, "on="+formatRuleValue(rule.On))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -727,8 +761,14 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 
 	if rule.Contains != "" {
 		needle := strings.ToLower(rule.Contains)
-		haystack := strings.ToLower(ev.Title + "\n" + ev.Text + "\n" + ev.Summary)
+		haystack := strings.ToLower(ev.Title + "\n" + ev.Text + "\n" + ev.Summary + "\n" + ev.Reaction)
 		if !strings.Contains(haystack, needle) {
+			return false
+		}
+	}
+
+	if rule.On == "mine" {
+		if !ev.IsOnMine && !matchesTargetAuthorOwnerOrBot(ruleSource, ev, ownerIdentities) {
 			return false
 		}
 	}
@@ -762,19 +802,121 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 	}
 
 	if rule.Label != "" {
-		if !strings.EqualFold(strings.TrimSpace(rule.Label), strings.TrimSpace(ev.Label)) {
+		if !eventMatchesLabel(rule.Label, ev) {
 			return false
 		}
 	}
 
 	if rule.Project != "" {
-		if !strings.EqualFold(strings.TrimSpace(rule.Project), strings.TrimSpace(ev.Project)) &&
-			!strings.EqualFold(strings.TrimSpace(rule.Project), strings.TrimSpace(ev.ProjectID)) {
+		if !eventMatchesProject(rule.Project, ev) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func eventMatchesLabel(want string, ev EventListenerEvent) bool {
+	target := strings.TrimSpace(want)
+	if target == "" {
+		return true
+	}
+	if strings.EqualFold(target, strings.TrimSpace(ev.Label)) {
+		return true
+	}
+	for _, lbl := range ev.Labels {
+		if strings.EqualFold(target, strings.TrimSpace(lbl)) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeProjectMatchToken(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevSep := false
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || r == '_' || r == '-' {
+			if b.Len() > 0 && !prevSep {
+				b.WriteByte('-')
+				prevSep = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSep = false
+	}
+	return strings.TrimSuffix(b.String(), "-")
+}
+
+func eventMatchesProject(want string, ev EventListenerEvent) bool {
+	target := strings.TrimSpace(want)
+	if target == "" {
+		return true
+	}
+	targetNorm := normalizeProjectMatchToken(target)
+	for _, candidate := range []string{ev.Project, ev.ProjectID, ev.ProjectSlug} {
+		c := strings.TrimSpace(candidate)
+		if c == "" {
+			continue
+		}
+		if strings.EqualFold(target, c) {
+			return true
+		}
+		if targetNorm != "" && normalizeProjectMatchToken(c) == targetNorm {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesTargetAuthorOwnerOrBot(source string, ev EventListenerEvent, identities []OwnerExternalIdentity) bool {
+	targetIDs := make([]string, 0, 2)
+	if id := strings.ToLower(strings.TrimSpace(ev.TargetAuthorID)); id != "" {
+		targetIDs = append(targetIDs, id)
+	}
+	if botID := strings.ToLower(strings.TrimSpace(ev.TargetBotID)); botID != "" && !slices.Contains(targetIDs, botID) {
+		targetIDs = append(targetIDs, botID)
+	}
+	if len(targetIDs) == 0 {
+		return false
+	}
+	evWorkspace := strings.TrimSpace(ev.WorkspaceID)
+	evConnID := ""
+	if ev.Grant != nil {
+		evConnID = strings.TrimSpace(ev.Grant.ConnectionID)
+	}
+	for _, ident := range identities {
+		if !identityProviderMatchesSource(ident.Provider, source) {
+			continue
+		}
+		if evConnID != "" && strings.TrimSpace(ident.ConnectionID) != "" && strings.TrimSpace(ident.ConnectionID) != evConnID {
+			continue
+		}
+		if evWorkspace != "" {
+			if strings.TrimSpace(ident.WorkspaceID) == "" || !strings.EqualFold(strings.TrimSpace(ident.WorkspaceID), evWorkspace) {
+				continue
+			}
+		}
+		// Match ONLY verified provider user IDs and bot IDs — never display labels
+		// or unverified handles, and never across workspaces.
+		for _, verifiedID := range []string{ident.RemoteUserID, ident.BotID} {
+			norm := strings.ToLower(strings.TrimSpace(verifiedID))
+			if norm == "" {
+				continue
+			}
+			for _, target := range targetIDs {
+				if norm == target {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func eventMatchesRuleEvent(source, ruleEvent string, ev EventListenerEvent) bool {
@@ -1175,11 +1317,27 @@ func formatEventListenerContextWithBudget(ev EventListenerEvent, rule EventRule,
 	if actor := sanitizeEventUntrustedFragment(firstNonEmptyEventString(ev.ActorHandle, ev.ActorDisplayName, ev.ActorEmail), ev.WebhookEndpointID); actor != "" {
 		untrustedParts = append(untrustedParts, "Actor: "+actor)
 	}
+	if reaction := sanitizeEventUntrustedFragment(ev.Reaction, ev.WebhookEndpointID); reaction != "" {
+		untrustedParts = append(untrustedParts, "Reaction: :"+reaction+":")
+	}
 	if label := sanitizeEventUntrustedFragment(ev.Label, ev.WebhookEndpointID); label != "" {
 		untrustedParts = append(untrustedParts, "Label: "+label)
+	} else if len(ev.Labels) > 0 {
+		safeLabels := make([]string, 0, len(ev.Labels))
+		for _, lbl := range ev.Labels {
+			if cleaned := sanitizeEventUntrustedFragment(lbl, ev.WebhookEndpointID); cleaned != "" {
+				safeLabels = append(safeLabels, cleaned)
+			}
+		}
+		if len(safeLabels) > 0 {
+			untrustedParts = append(untrustedParts, "Labels: "+strings.Join(safeLabels, ", "))
+		}
 	}
 	if project := sanitizeEventUntrustedFragment(ev.Project, ev.WebhookEndpointID); project != "" {
 		untrustedParts = append(untrustedParts, "Project: "+project)
+	}
+	if assignee := sanitizeEventUntrustedFragment(firstNonEmptyEventString(ev.AssigneeName, ev.AssigneeEmail, ev.AssigneeID), ev.WebhookEndpointID); assignee != "" {
+		untrustedParts = append(untrustedParts, "Assignee: "+assignee)
 	}
 	summary := sanitizeEventUntrustedFragment(ev.Summary, ev.WebhookEndpointID)
 	if title := sanitizeEventUntrustedFragment(ev.Title, ev.WebhookEndpointID); title != "" && !strings.Contains(summary, title) {

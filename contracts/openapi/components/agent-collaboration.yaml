@@ -1955,6 +1955,7 @@ components:
               every_n_hours,
               once,
               cron,
+              rrule,
               once_wait,
               event_listener,
             ]
@@ -1995,6 +1996,11 @@ components:
           minLength: 9
           maxLength: 120
           description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
+        rrule:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing).
         wait_event_source:
           type: string
           enum: [github, linear, webhook, channel, quota_reset]
@@ -2036,6 +2042,7 @@ components:
               every_n_hours,
               once,
               cron,
+              rrule,
               once_wait,
               event_listener,
             ]
@@ -2076,6 +2083,11 @@ components:
           minLength: 9
           maxLength: 120
           description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
+        rrule:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing).
         wait_event_source:
           type: string
           enum: [github, linear, webhook, channel]
@@ -2166,6 +2178,11 @@ components:
           $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
         results_to_mode:
           $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
+        results_to_target:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
         precheck_command:
           type: string
           minLength: 1
@@ -2198,6 +2215,7 @@ components:
             - failed_missing_source
             - event_triggered
             - deadline_triggered
+            - rrule_completed
         last_fire_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         last_fire_detail:
@@ -2212,6 +2230,11 @@ components:
           description: Tracking Item this Routine serves, when it serves one.
         watch_pr:
           $ref: "#/components/schemas/AgentWatchPrState"
+        webhook_provisioning:
+          type: array
+          items:
+            $ref: "./routines.yaml#/components/schemas/RoutineWebhookProvisioningSummary"
+          description: Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create, update, or watch-pr.
         revision:
           type: integer
           format: int64
@@ -2277,6 +2300,11 @@ components:
           $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
         results_to_mode:
           $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
+        results_to_target:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
         precheck_command:
           type: string
           minLength: 1
@@ -2369,6 +2397,12 @@ components:
           $ref: "./routines.yaml#/components/schemas/RoutineRunsInMode"
         results_to_mode:
           $ref: "./routines.yaml#/components/schemas/RoutineResultsToMode"
+        results_to_target:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 256
+          description: Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode.
         precheck_command:
           type: string
           nullable: true
@@ -2693,6 +2727,7 @@ components:
             - weekly
             - every_n_minutes
             - cron
+            - rrule
             - once
             - once_wait
             - watch_pr
@@ -2848,6 +2883,12 @@ components:
           items:
             type: string
           description: Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id).
+        webhook_provisioning_status:
+          $ref: "./routines.yaml#/components/schemas/RoutineWebhookProvisioningStatus"
+        webhook_provisioning_hint:
+          type: string
+          maxLength: 500
+          description: Redacted summary of automatic OAuth webhook provisioning readiness for GitHub and Linear sources.
     AgentRoutineTriggerDependencyStatus:
       type: string
       enum:

@@ -8,6 +8,7 @@ import {
   isCompletedOneShotRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
 } from "@/features/rooms/task-sidebar/routine-cadence";
 
 export type RoutineFilterStatus =
@@ -233,8 +234,13 @@ export function matchesSearchQuery(
     routine.precheck_command,
     routine.listener?.app,
     routine.cadence?.cron_expression,
+    routine.cadence?.rrule,
     routine.cadence?.wait_event_key,
     routine.cadence?.wait_event_source,
+    sanitizeExternalTargetDisplay(
+      routine.results_to_target,
+      routine.results_to_mode,
+    ),
     routine.watch_pr?.pr_subject,
   ];
   for (const rule of routineEventRules(routine.cadence)) {

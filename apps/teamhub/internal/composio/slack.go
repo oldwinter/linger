@@ -15,7 +15,8 @@ import (
 	"unicode/utf8"
 )
 
-type SlackIdentity struct{ TeamID, TeamName, TeamDomain, UserID string }
+// SlackIdentity describes the authenticated Slack workspace, user, and optional bot ID.
+type SlackIdentity struct{ TeamID, TeamName, TeamDomain, UserID, BotID string }
 
 type SlackConversation struct {
 	ID, Name, Kind string
@@ -44,6 +45,20 @@ var ErrSlackPageTokenInvalid = errors.New("Slack page cursor invalid")
 type SlackAccessError struct{ Operation string }
 
 func (e *SlackAccessError) Error() string { return "Slack access is unavailable for " + e.Operation }
+
+// SlackAPIError reports a structured machine-readable Slack API error code
+// without leaking arbitrary provider prose.
+type SlackAPIError struct {
+	Operation string
+	Code      string
+}
+
+func (e *SlackAPIError) Error() string {
+	if code := sanitizeProviderErrorCode(e.Code); code != "" {
+		return "Slack " + e.Operation + " failed (" + code + ")"
+	}
+	return "Slack " + e.Operation + " failed"
+}
 
 type CoverageLimitError struct{ Operation string }
 
@@ -112,6 +127,7 @@ func (c *Client) IdentifySlack(ctx context.Context, connectedAccountID string) (
 		Team   string `json:"team"`
 		URL    string `json:"url"`
 		UserID string `json:"user_id"`
+		BotID  string `json:"bot_id"`
 	}
 	if err := c.slackProxy(ctx, connectedAccountID, "/auth.test", nil, &response, "identify Slack account"); err != nil {
 		return SlackIdentity{}, err
@@ -120,7 +136,91 @@ func (c *Client) IdentifySlack(ctx context.Context, connectedAccountID string) (
 	if response.TeamID == "" || response.UserID == "" {
 		return SlackIdentity{}, errors.New("Slack auth.test returned an invalid response")
 	}
-	return SlackIdentity{TeamID: response.TeamID, TeamName: response.Team, TeamDomain: domain, UserID: response.UserID}, nil
+	return SlackIdentity{TeamID: response.TeamID, TeamName: response.Team, TeamDomain: domain, UserID: response.UserID, BotID: strings.TrimSpace(response.BotID)}, nil
+}
+
+// SlackPostedMessage is the receipt returned by Slack chat.postMessage.
+type SlackPostedMessage struct {
+	Channel string
+	Ts      string
+}
+
+// PostSlackChannelMessage posts text to channelID via Composio's authenticated
+// Slack proxy, returning the Slack message ts for anti-loop receipt tracking.
+func (c *Client) PostSlackChannelMessage(ctx context.Context, connectedAccountID, channelID, text string) (SlackPostedMessage, error) {
+	return c.PostSlackChannelMessageWithMetadata(ctx, connectedAccountID, channelID, text, "")
+}
+
+// PostSlackChannelMessageWithMetadata posts text to channelID and attaches an
+// optional invisible Slack message metadata idempotency key for crash recovery.
+func (c *Client) PostSlackChannelMessageWithMetadata(ctx context.Context, connectedAccountID, channelID, text, idempotencyKey string) (SlackPostedMessage, error) {
+	channelID = strings.TrimSpace(channelID)
+	text = strings.TrimSpace(text)
+	if channelID == "" || text == "" {
+		return SlackPostedMessage{}, errors.New("Slack channel ID and message text are required")
+	}
+	binding, err := c.authorizeConnection(ctx, connectedAccountID)
+	if err != nil {
+		return SlackPostedMessage{}, err
+	}
+	reqMap := map[string]any{
+		"channel": channelID,
+		"text":    text,
+	}
+	if key := strings.TrimSpace(idempotencyKey); key != "" {
+		reqMap["metadata"] = map[string]any{
+			"event_type": "linger_routine_delivery",
+			"event_payload": map[string]any{
+				"idempotency_key": key,
+			},
+		}
+	}
+	payload, err := json.Marshal(reqMap)
+	if err != nil {
+		return SlackPostedMessage{}, err
+	}
+	var response proxyResponse
+	request := proxyRequest{
+		ConnectedAccountID: connectedAccountID,
+		UserID:             binding.UserID,
+		Endpoint:           "/chat.postMessage",
+		Method:             http.MethodPost,
+		Parameters:         jsonContentTypeHeaders,
+		Body:               payload,
+	}
+	if err := c.requestJSONOnce(ctx, http.MethodPost, "/api/v3.1/tools/execute/proxy", request, &response, "post Slack channel message"); err != nil {
+		return SlackPostedMessage{}, err
+	}
+	if response.Status == http.StatusTooManyRequests {
+		return SlackPostedMessage{}, &RateLimitError{Operation: "chat.postMessage", RetryAfter: parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), 0), Source: ErrorSourceProvider}
+	}
+	if response.Status < 200 || response.Status >= 300 {
+		return SlackPostedMessage{}, &remoteError{operation: "post Slack channel message", status: response.Status, source: ErrorSourceProvider}
+	}
+	raw := response.Data
+	var encoded string
+	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &encoded) == nil {
+		raw = []byte(encoded)
+	}
+	var wire struct {
+		slackResponse
+		Channel string `json:"channel"`
+		Ts      string `json:"ts"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return SlackPostedMessage{}, errors.New("Slack chat.postMessage returned an invalid response")
+	}
+	if !wire.OK {
+		if wire.Error == "ratelimited" {
+			return SlackPostedMessage{}, &RateLimitError{Operation: "chat.postMessage", RetryAfter: parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), 0), Source: ErrorSourceProvider}
+		}
+		switch wire.Error {
+		case "channel_not_found", "not_in_channel", "is_archived", "missing_scope", "invalid_auth", "account_inactive", "token_revoked":
+			return SlackPostedMessage{}, &SlackAccessError{Operation: "chat.postMessage"}
+		}
+		return SlackPostedMessage{}, &SlackAPIError{Operation: "chat.postMessage", Code: sanitizeProviderErrorCode(wire.Error)}
+	}
+	return SlackPostedMessage{Channel: strings.TrimSpace(wire.Channel), Ts: strings.TrimSpace(wire.Ts)}, nil
 }
 
 func (c *Client) ListSlackConversations(ctx context.Context, connectedAccountID, cursor string, limit int) (SlackConversationPage, error) {

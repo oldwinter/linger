@@ -573,3 +573,119 @@ func TestSlackPollAlignsSingleChannelAndRotatesMultiChannel(t *testing.T) {
 		t.Fatalf("multi-channel Slack should rotate at interval/channels (200s), got %v", read.nextPoll)
 	}
 }
+
+func TestSlackAuxPollDetectsDelayedReactionAndNormalThreadReply(t *testing.T) {
+	t.Parallel()
+
+	phase := 1
+	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
+		switch endpoint {
+		case "/auth.test":
+			return http.StatusOK, map[string]any{"ok": true, "team_id": "T_ACME", "user_id": "U_OWNER", "bot_id": "B_BOT"}
+		case "/conversations.list":
+			return http.StatusOK, map[string]any{"ok": true, "channels": []any{map[string]string{"id": "C_OPS", "name": "ops"}}}
+		case "/conversations.history":
+			if phase == 1 {
+				// Historical pre-checkpoint messages: one bot-authored message (no user field), one thread parent.
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000000.000100", "bot_id": "B_BOT", "text": "Deploy summary"},
+						map[string]any{"ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread", "reply_count": 1, "latest_reply": "1700000000.000250"},
+					},
+				}
+			}
+			// Phase 2+: delayed reaction added to old bot message, and normal (non-broadcast) thread reply arrives.
+			return http.StatusOK, map[string]any{
+				"ok": true,
+				"messages": []any{
+					map[string]any{
+						"ts": "1700000000.000100", "bot_id": "B_BOT", "text": "Deploy summary",
+						"reactions": []any{map[string]any{"name": "rocket", "users": []string{"U_BOB"}}},
+					},
+					map[string]any{
+						"ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread",
+						"reply_count": 2, "latest_reply": "1700000000.000900",
+					},
+				},
+			}
+		case "/reactions.get":
+			if phase == 1 {
+				return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "bot_id": "B_BOT"}}
+			}
+			if p["timestamp"] == "1700000000.000100" {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"message": map[string]any{
+						"ts": "1700000000.000100", "bot_id": "B_BOT",
+						"reactions": []any{map[string]any{"name": "rocket", "users": []string{"U_BOB"}}},
+					},
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "user": "U_ALICE"}}
+		case "/conversations.replies":
+			return http.StatusOK, map[string]any{
+				"ok": true,
+				"messages": []any{
+					map[string]any{"ts": "1700000000.000200", "thread_ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread"},
+					map[string]any{"ts": "1700000000.000250", "thread_ts": "1700000000.000200", "user": "U_CAROL", "text": "Old reply before bootstrap"},
+					map[string]any{"ts": "1700000000.000900", "thread_ts": "1700000000.000200", "user": "U_BOB", "text": "New normal thread reply"},
+				},
+			}
+		default:
+			t.Errorf("unexpected endpoint %s %v", endpoint, p)
+			return http.StatusInternalServerError, nil
+		}
+	})
+
+	// Phase 1: Bootstrap records baselines without replaying historical messages or replies.
+	cursor := pollCursor{Channels: map[string]string{"C_OPS": "1700000000.000300"}}
+	bootEvents, bootAux, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("bootstrap fetchSlackReactionsAndThreads: %v", err)
+	}
+	if len(bootEvents) != 0 {
+		t.Fatalf("bootstrap must emit 0 events, got %+v", bootEvents)
+	}
+	cursor.SlackAux = bootAux
+	cursor = persistedPollCursor(t, cursor)
+
+	// Phase 2: Delayed reaction on old pure-bot message + normal thread reply both fire cleanly.
+	phase = 2
+	events, aux2, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 2 fetchSlackReactionsAndThreads: %v", err)
+	}
+	var gotReaction, gotThreadReply *ListenerEvent
+	for i := range events {
+		if events[i].EventKind == "reaction" {
+			gotReaction = &events[i]
+		}
+		if events[i].EventKind == "message" && events[i].MessageID == "1700000000.000900" {
+			gotThreadReply = &events[i]
+		}
+	}
+	if gotReaction == nil {
+		t.Fatalf("expected delayed reaction event on pre-checkpoint message, got %+v", events)
+	}
+	if gotReaction.Reaction != "rocket" || gotReaction.TargetBotID != "B_BOT" || !gotReaction.IsOnMine || gotReaction.WorkspaceID != "T_ACME" {
+		t.Fatalf("delayed reaction metadata mismatch: %+v", gotReaction)
+	}
+	if gotThreadReply == nil {
+		t.Fatalf("expected normal non-broadcast thread reply 1700000000.000900, got %+v", events)
+	}
+	if gotThreadReply.ThreadID != "1700000000.000200" || gotThreadReply.Sender != "U_BOB" {
+		t.Fatalf("thread reply metadata mismatch: %+v", gotThreadReply)
+	}
+
+	// Phase 3: Re-polling same state must emit 0 duplicates.
+	cursor.SlackAux = aux2
+	cursor = persistedPollCursor(t, cursor)
+	events3, _, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 3 fetchSlackReactionsAndThreads: %v", err)
+	}
+	if len(events3) != 0 {
+		t.Fatalf("re-poll must emit 0 duplicates, got %+v", events3)
+	}
+}

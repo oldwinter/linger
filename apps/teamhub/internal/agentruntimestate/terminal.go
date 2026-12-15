@@ -101,7 +101,7 @@ func TerminateLocalRuns(ctx context.Context, queries *store.Queries, runIDs []st
 		tenantByContext[contextKey] = contextRow.TenantID
 	}
 	for _, run := range terminated {
-		if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, tenantByContext[run.ContextKey], run.ContextKey, run.RunID, stop.status, terminalJSON); err != nil {
+		if _, err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, tenantByContext[run.ContextKey], run.ContextKey, run.RunID, stop.status, terminalJSON); err != nil {
 			return nil, err
 		}
 	}

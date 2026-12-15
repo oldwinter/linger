@@ -53,6 +53,9 @@ func (s *Service) AcceptTrustedNotification(ctx context.Context, input AcceptTru
 		if run.Status != "running" || run.Epoch.String != input.Epoch {
 			return AcceptTrustedNotificationResult{}, ErrConflict
 		}
+		if err := rejectExternalLocalRunTx(ctx, queries, contextRow.TenantID, run.RunID); err != nil {
+			return AcceptTrustedNotificationResult{}, err
+		}
 		groupID := ids.Prefixed("steer-")
 		selection, _ := canonicalJSON(map[string]any{"selected": "trusted_notification"})
 		sequence, err := insertRuntimeInput(
@@ -79,6 +82,9 @@ func (s *Service) SubmitTrustedTurn(ctx context.Context, input SubmitTrustedTurn
 			return SubmitTrustedTurnResult{}, err
 		}
 		if err := requireRuntimeInputsAuthority(ctx, tx, queries, contextRow, input.Inputs); err != nil {
+			return SubmitTrustedTurnResult{}, err
+		}
+		if err := enforceExternalDeliveryTurnIsolation(ctx, queries, contextRow.TenantID, input.Inputs); err != nil {
 			return SubmitTrustedTurnResult{}, err
 		}
 		replayRunID := ""
@@ -339,4 +345,130 @@ func storedInputFromRow(row store.AgentRuntimeInput) (StoredRuntimeInput, error)
 		SteerGroupID:    row.SteerGroupID.String, LocalRunID: row.LocalRunID.String,
 		SteerOutcome: row.SteerOutcome.String, CreatedAt: row.CreatedAt.Time,
 	}, nil
+}
+
+func enforceExternalDeliveryTurnIsolation(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	inputs []RuntimeInput,
+) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(inputs))
+	allMsgIDs := make([]string, 0, len(inputs))
+	hasNonInboxOrEmpty := false
+	for _, inp := range inputs {
+		if inp.SourceKind != "inbox" {
+			hasNonInboxOrEmpty = true
+			continue
+		}
+		msgIDs := extractRuntimeInputMessageIDs(inp.SourceMessageID, inp.Payload)
+		if len(msgIDs) == 0 {
+			hasNonInboxOrEmpty = true
+			continue
+		}
+		for _, id := range msgIDs {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				allMsgIDs = append(allMsgIDs, id)
+			}
+		}
+	}
+	if len(allMsgIDs) == 0 {
+		return nil
+	}
+	extRows, err := listExternalDeliveryRunsForMessagesTx(ctx, queries, tenantID, allMsgIDs)
+	if err != nil {
+		return err
+	}
+	if len(extRows) == 0 {
+		return nil
+	}
+	// If any message belongs to an external results_to routine run, every input
+	// and message in the turn must belong exclusively to that single routine_run_id.
+	if hasNonInboxOrEmpty {
+		return ErrConflict
+	}
+	var onlyRunID string
+	matchedMsgs := make(map[string]struct{}, len(extRows))
+	for _, row := range extRows {
+		if onlyRunID == "" {
+			onlyRunID = row.RoutineRunID
+		} else if onlyRunID != row.RoutineRunID {
+			return ErrConflict
+		}
+		matchedMsgs[row.MessageID] = struct{}{}
+	}
+	if len(matchedMsgs) != len(allMsgIDs) {
+		return ErrConflict
+	}
+	return nil
+}
+
+func rejectExternalLocalRunTx(ctx context.Context, queries *store.Queries, tenantID, runID string) error {
+	servingExternal, err := queries.IsLocalRunServingExternalDeliveryRoutine(ctx, store.IsLocalRunServingExternalDeliveryRoutineParams{
+		TenantID: tenantID,
+		RunID:    runID,
+	})
+	if err != nil {
+		return err
+	}
+	if servingExternal {
+		return ErrConflict
+	}
+	return nil
+}
+
+func listExternalDeliveryRunsForMessagesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	messageIDs []string,
+) ([]store.ListExternalDeliveryRoutineRunsForMessagesRow, error) {
+	return queries.ListExternalDeliveryRoutineRunsForMessages(ctx, store.ListExternalDeliveryRoutineRunsForMessagesParams{
+		TenantID:   tenantID,
+		MessageIds: messageIDs,
+	})
+}
+
+func extractRuntimeInputMessageIDs(sourceMessageID string, rawPayload json.RawMessage) []string {
+	seen := make(map[string]struct{}, 2)
+	out := make([]string, 0, 2)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	add(sourceMessageID)
+	if len(rawPayload) > 0 {
+		var payload struct {
+			InvocationMessageIDs []string `json:"invocationMessageIds"`
+			AcceptedNotification *struct {
+				Messages []struct {
+					MessageID string `json:"messageId"`
+					ID        string `json:"id"`
+				} `json:"messages"`
+			} `json:"acceptedNotification"`
+		}
+		if json.Unmarshal(rawPayload, &payload) == nil {
+			for _, id := range payload.InvocationMessageIDs {
+				add(id)
+			}
+			if payload.AcceptedNotification != nil {
+				for _, m := range payload.AcceptedNotification.Messages {
+					add(m.MessageID)
+					add(m.ID)
+				}
+			}
+		}
+	}
+	return out
 }

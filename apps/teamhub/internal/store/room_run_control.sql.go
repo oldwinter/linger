@@ -75,6 +75,44 @@ WHERE run.context_key = $3::text
   AND run.status = 'running'
   AND NOT run.cancellation_requested
   AND agent_local_run_matches_inbox(run.run_id, $4::text)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM routine_runs ext_run
+      WHERE ext_run.tenant_id = $1::text
+        AND ext_run.results_to_mode IN ('external_channel', 'linear_issue')
+        AND (
+            ext_run.run_session_id = run.run_id
+            OR EXISTS (
+                SELECT 1
+                FROM agent_local_run_inputs rel
+                JOIN agent_runtime_inputs inp
+                  ON inp.context_key = rel.context_key
+                 AND inp.input_id = rel.input_id
+                WHERE rel.run_id = run.run_id
+                  AND (
+                      ext_run.message_id = inp.source_message_id
+                      OR (
+                          jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                          AND ext_run.message_id IS NOT NULL
+                          AND (inp.payload->'invocationMessageIds') ? ext_run.message_id
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM routine_run_messages rrm
+                          WHERE rrm.routine_run_id = ext_run.id
+                            AND rrm.tenant_id = ext_run.tenant_id
+                            AND (
+                                rrm.message_id = inp.source_message_id
+                                OR (
+                                    jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                                    AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+                                )
+                            )
+                      )
+                  )
+            )
+        )
+  )
 LIMIT 1
 `
 

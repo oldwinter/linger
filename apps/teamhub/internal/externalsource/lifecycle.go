@@ -3,14 +3,19 @@ package externalsource
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 )
 
 // ErrStaleRevision reports a Connection revision that changed since the caller read it.
@@ -116,8 +121,11 @@ func (s *Service) disconnectOnce(ctx context.Context, accountID, connectionID st
 }
 
 // stopConnectionAccessTx ends the Connection's mailbox snapshot, drops its
-// mail evidence, and revokes its Agent grants. A running import stops at its
-// next fence, since the caller also changes the revision.
+// mail evidence, durably enqueues remote GitHub/Linear webhook cleanup,
+// settles undelivered pending wakes and linked running routine_runs in
+// canonical lock order before deleting managed webhook endpoints, and revokes
+// Agent grants. A running import stops at its next fence, since the caller
+// also changes the revision.
 func stopConnectionAccessTx(ctx context.Context, tx pgx.Tx, connectionID string) error {
 	if _, err := tx.Exec(ctx, `UPDATE external_connections SET mail_import_status=NULL,mail_import_revision=NULL,mail_import_tenant_id=NULL,mail_import_error_code=NULL,mail_import_cursor=NULL,mail_import_read=NULL,mail_import_provider_calls=NULL,mail_synced_until=NULL WHERE id=$1`, connectionID); err != nil {
 		return err
@@ -125,7 +133,43 @@ func stopConnectionAccessTx(ctx context.Context, tx pgx.Tx, connectionID string)
 	if _, err := tx.Exec(ctx, `DELETE FROM external_mail_import_documents WHERE connection_id=$1`, connectionID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE external_connection_agent_grants SET status='revoked',write_policy='auto',revision=revision+1,revoked_at=now(),updated_at=now() WHERE connection_id=$1 AND status='active'`, connectionID)
+	queries := store.New(tx)
+	managedWebhooks, err := queries.ListManagedOAuthWebhooksByConnection(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	if len(managedWebhooks) > 0 {
+		hookSet := make(map[string]struct{}, len(managedWebhooks))
+		hookIDs := make([]string, 0, len(managedWebhooks))
+		for _, mw := range managedWebhooks {
+			if strings.TrimSpace(mw.UpstreamConnectionID) != "" && strings.TrimSpace(mw.RemoteWebhookID) != "" {
+				if _, cerr := queries.InsertManagedOAuthWebhookCleanup(ctx, store.InsertManagedOAuthWebhookCleanupParams{
+					ID:                   idgen.New("mwhc"),
+					TenantID:             mw.TenantID,
+					OwnerActorID:         mw.OwnerActorID,
+					ExternalConnectionID: pgtype.Text{String: connectionID, Valid: true},
+					UpstreamConnectionID: mw.UpstreamConnectionID,
+					Provider:             mw.Provider,
+					TargetScope:          mw.TargetScope,
+					RemoteWebhookID:      mw.RemoteWebhookID,
+				}); cerr != nil {
+					return cerr
+				}
+			}
+			if _, exists := hookSet[mw.WebhookEndpointID]; !exists {
+				hookSet[mw.WebhookEndpointID] = struct{}{}
+				hookIDs = append(hookIDs, mw.WebhookEndpointID)
+			}
+		}
+		sort.Strings(hookIDs)
+		if err := webhook.SettleEndpointsTx(ctx, tx, queries, hookIDs, true, "canceled: external OAuth connection disconnected", "external OAuth connection disconnected"); err != nil {
+			return err
+		}
+		if _, err := queries.DeleteWebhookEndpointsByIDs(ctx, hookIDs); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE external_connection_agent_grants SET status='revoked',write_policy='auto',revision=revision+1,revoked_at=now(),updated_at=now() WHERE connection_id=$1 AND status='active'`, connectionID)
 	return err
 }
 

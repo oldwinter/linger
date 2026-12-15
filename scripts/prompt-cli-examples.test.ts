@@ -723,6 +723,7 @@ describe("agent prompt CLI command examples", () => {
       "--missed-run-grace",
       "--runs-in",
       "--results-to",
+      "--mention-actor-id self",
       "--wait-run",
       "--wait-conclusion",
       "--wait-source github",

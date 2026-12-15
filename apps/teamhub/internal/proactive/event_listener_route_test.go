@@ -99,21 +99,50 @@ func TestBuildEventListenerEventsAuthorityWebhookSubjectAndUnwiredSlack(t *testi
 		t.Fatal("expected webhook_id + bare subject rule to match projected webhook event")
 	}
 
-	// P1-11: Unwired slack.message and slack.reaction do not project into event listener events.
-	for _, kind := range []string{"message", "reaction"} {
-		slackUnwired := Event{
-			TenantID:     "tenant_1",
-			OwnerActorID: "actor_owner",
-			ExternalID:   "ev_slack_" + kind,
-			Source:       reminder.ListenerSlack,
-			Kind:         kind,
-			Grant:        grant,
-			Slack:        &SlackRef{ChannelID: "C123", Channel: "ops", MessageID: "1.1", EventKind: kind},
-			Summary:      "hi",
-		}
-		if got := BuildEventListenerEvents(owner, slackUnwired); len(got) != 0 {
-			t.Fatalf("unwired slack.%s must emit 0 event listener events, got %+v", kind, got)
-		}
+	// Track 3B-1: slack.message and slack.reaction are now wired and project
+	// cleanly with Reaction / IsOnMine / TargetAuthorID, while truly unknown
+	// Slack event kinds remain dropped.
+	slackUnknown := Event{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		ExternalID:   "ev_slack_unknown",
+		Source:       reminder.ListenerSlack,
+		Kind:         "channel_topic",
+		Grant:        grant,
+		Slack:        &SlackRef{ChannelID: "C123", Channel: "ops", MessageID: "1.0", EventKind: "channel_topic"},
+		Summary:      "topic changed",
+	}
+	if got := BuildEventListenerEvents(owner, slackUnknown); len(got) != 0 {
+		t.Fatalf("unknown slack.channel_topic must emit 0 event listener events, got %+v", got)
+	}
+	slackMsg := Event{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		ExternalID:   "C123:1.1",
+		Source:       reminder.ListenerSlack,
+		Kind:         "message",
+		Grant:        grant,
+		Actor:        &EventActor{Kind: EventActorHuman, ID: "U_EXT", Handle: "alice"},
+		Slack:        &SlackRef{ChannelID: "C123", Channel: "ops", MessageID: "1.1", EventKind: "message", Text: "deploying now"},
+		Summary:      "deploying now",
+	}
+	if got := BuildEventListenerEvents(owner, slackMsg); len(got) != 1 || got[0].Event != "message" || got[0].Text != "deploying now" {
+		t.Fatalf("wired slack.message must emit 1 message event, got %+v", got)
+	}
+	slackRx := Event{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_owner",
+		ExternalID:   "C123:1.1",
+		State:        "C123:1.1:rx:eyes:U_EXT",
+		Source:       reminder.ListenerSlack,
+		Kind:         "reaction",
+		Grant:        grant,
+		Actor:        &EventActor{Kind: EventActorHuman, ID: "U_EXT", Handle: "alice"},
+		Slack:        &SlackRef{ChannelID: "C123", Channel: "ops", MessageID: "1.1", EventKind: "reaction", Reaction: "eyes", IsOnMine: true, TargetAuthorID: "U_OWNER"},
+		Summary:      "Reaction: :eyes:",
+	}
+	if got := BuildEventListenerEvents(owner, slackRx); len(got) != 1 || got[0].Event != "reaction" || !got[0].IsOnMine || got[0].Reaction != "eyes" {
+		t.Fatalf("wired slack.reaction must emit 1 reaction event with on=mine fields, got %+v", got)
 	}
 	slackMention := Event{
 		TenantID:     "tenant_1",
@@ -126,8 +155,48 @@ func TestBuildEventListenerEventsAuthorityWebhookSubjectAndUnwiredSlack(t *testi
 		Slack:        &SlackRef{ChannelID: "C123", Channel: "ops", MessageID: "1.2", EventKind: "mention", IsMention: true},
 		Summary:      "check deploy",
 	}
-	if got := BuildEventListenerEvents(owner, slackMention); len(got) != 1 || got[0].Event != "mention" {
-		t.Fatalf("wired slack.mention must emit 1 mention event, got %+v", got)
+	if got := BuildEventListenerEvents(owner, slackMention); len(got) != 1 || got[0].Event != "mention" || len(got[0].Events) != 2 {
+		t.Fatalf("wired slack.mention must emit 1 mention event matching both mention and message, got %+v", got)
+	}
+
+	// Linear canonical events: assigned, mentioned, issue_created, issue_moved.
+	linEvent, err := LinearEvent(LinearEventInput{
+		WebhookEndpointID: "wh_0123456789abcdef",
+		TenantID:          "tenant_1",
+		OwnerActorID:      "actor_owner",
+		TeamKey:           "ENG",
+		TeamID:            "team_uuid_1",
+		TeamName:          "Engineering",
+		Number:            42,
+		EventType:         "issue.update",
+		ProjectName:       "Q4 Launch",
+		ProjectID:         "proj_1",
+		ProjectSlug:       "q4-launch",
+		Labels:            []string{"urgent", "backend"},
+		StateChanged:      true,
+		AssigneeChanged:   true,
+		AssigneeID:        "lin_u_owner",
+		HasMention:        true,
+		Title:             "Fix webhook auth",
+		Body:              "cc @oldwinter",
+		Summary:           "ENG-42 updated",
+		Actor:             &EventActor{Kind: EventActorHuman, ID: "lin_u_bob", Email: "bob@example.com"},
+	})
+	if err != nil {
+		t.Fatalf("LinearEvent: %v", err)
+	}
+	linProj := BuildEventListenerEvents(owner, linEvent)
+	if len(linProj) != 1 {
+		t.Fatalf("expected 1 linear projected event, got %+v", linProj)
+	}
+	for _, wantKind := range []string{"issue_moved", "assigned", "mentioned", "issue_updated"} {
+		rule, err := reminder.ParseEventRuleDSL("linear." + wantKind + " in=ENG project=q4-launch label=urgent subject=ENG-42")
+		if err != nil {
+			t.Fatalf("ParseEventRuleDSL(%s): %v", wantKind, err)
+		}
+		if !reminder.MatchEventRule(rule, linProj[0], nil) {
+			t.Fatalf("expected linear.%s to match projected event %+v", wantKind, linProj[0])
+		}
 	}
 }
 

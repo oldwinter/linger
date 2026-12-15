@@ -1,0 +1,396 @@
+package composio
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+// RemoteWebhookDeleter removes provider-hosted GitHub or Linear webhooks.
+type RemoteWebhookDeleter interface {
+	DeleteGitHubRepoWebhook(ctx context.Context, connectedAccountID, owner, repo, remoteWebhookID string) error
+	DeleteLinearWebhook(ctx context.Context, connectedAccountID, remoteWebhookID string) error
+}
+
+var jsonContentTypeHeaders = []proxyParameter{{Name: "Content-Type", Value: "application/json", Type: "header"}}
+
+// IsRemoteWebhookPermissionError reports whether err is a structured GitHub or
+// Linear webhook permission/authorization denial.
+func IsRemoteWebhookPermissionError(err error) bool {
+	return IsWebhookPermissionError(err) || IsLinearPermissionError(err)
+}
+
+// DefaultLinearManagedWebhookResources is the default Linear resource set
+// subscribed when LingerX auto-provisions a managed Linear OAuth webhook.
+var DefaultLinearManagedWebhookResources = []string{"Issue", "Comment", "IssueLabel"}
+
+// LinearIdentity identifies the signed-in Linear OAuth viewer.
+type LinearIdentity struct {
+	UserID           string
+	Name             string
+	Email            string
+	OrganizationID   string
+	OrganizationName string
+}
+
+// LinearTeam is a minimal Linear team descriptor.
+type LinearTeam struct {
+	ID   string
+	Key  string
+	Name string
+}
+
+// LinearWebhook is a minimal Linear webhook descriptor.
+type LinearWebhook struct {
+	ID      string
+	Label   string
+	URL     string
+	TeamID  string
+	Enabled bool
+}
+
+// LinearGraphQLError reports one or more structured GraphQL errors returned by
+// Linear without exposing raw provider prose in error strings or logs.
+type LinearGraphQLError struct {
+	Code       string
+	Type       string
+	StatusCode int
+}
+
+func (e *LinearGraphQLError) Error() string {
+	if code := sanitizeProviderErrorCode(e.Code); code != "" {
+		return "Linear GraphQL error (" + code + ")"
+	}
+	if typ := sanitizeProviderErrorCode(e.Type); typ != "" {
+		return "Linear GraphQL error (" + typ + ")"
+	}
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("Linear GraphQL error (HTTP %d)", e.StatusCode)
+	}
+	return "Linear GraphQL error"
+}
+
+func sanitizeProviderErrorCode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), 64))
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == ' ' {
+			b.WriteRune(r)
+			if b.Len() >= 64 {
+				break
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// IsLinearPermissionError reports whether err is a structured Linear OAuth
+// scope or admin permission denial (HTTP 401/403 or structured GraphQL
+// extensions.code / extensions.type). Never inspects natural-language prose.
+func IsLinearPermissionError(err error) bool {
+	if IsWebhookPermissionError(err) {
+		return true
+	}
+	var gqlErr *LinearGraphQLError
+	if errors.As(err, &gqlErr) {
+		if gqlErr.StatusCode == http.StatusUnauthorized || gqlErr.StatusCode == http.StatusForbidden {
+			return true
+		}
+		switch strings.ToUpper(strings.TrimSpace(gqlErr.Code)) {
+		case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "INSUFFICIENT_PERMISSIONS", "PERMISSION_DENIED":
+			return true
+		}
+		switch strings.ToUpper(strings.TrimSpace(gqlErr.Type)) {
+		case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "AUTHENTICATION ERROR", "INSUFFICIENT_PERMISSIONS", "PERMISSION_DENIED":
+			return true
+		}
+	}
+	return false
+}
+
+// IsLinearNotFoundError reports whether err is a structured Linear entity-not-found error.
+func IsLinearNotFoundError(err error) bool {
+	if status, ok := ErrorStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+		return true
+	}
+	var gqlErr *LinearGraphQLError
+	if errors.As(err, &gqlErr) {
+		if gqlErr.StatusCode == http.StatusNotFound || gqlErr.StatusCode == http.StatusGone {
+			return true
+		}
+		switch strings.ToUpper(strings.TrimSpace(gqlErr.Code)) {
+		case "NOT_FOUND", "ENTITY_NOT_FOUND":
+			return true
+		}
+		switch strings.ToUpper(strings.TrimSpace(gqlErr.Type)) {
+		case "ENTITY_NOT_FOUND", "NOT_FOUND", "ENTITY NOT FOUND":
+			return true
+		}
+	}
+	return false
+}
+
+func extractLinearGraphQLError(extensions map[string]any) *LinearGraphQLError {
+	gqlErr := &LinearGraphQLError{}
+	if extensions == nil {
+		return gqlErr
+	}
+	if code, ok := extensions["code"].(string); ok {
+		gqlErr.Code = sanitizeProviderErrorCode(code)
+	}
+	if typ, ok := extensions["type"].(string); ok {
+		gqlErr.Type = sanitizeProviderErrorCode(typ)
+	}
+	for _, key := range []string{"statusCode", "status"} {
+		if raw, ok := extensions[key]; ok {
+			switch v := raw.(type) {
+			case float64:
+				gqlErr.StatusCode = int(v)
+			case int:
+				gqlErr.StatusCode = v
+			}
+		}
+	}
+	return gqlErr
+}
+
+func (c *Client) linearGraphQL(ctx context.Context, connectedAccountID, query string, variables map[string]any, target any, operation string) error {
+	reqBody := map[string]any{
+		"query": query,
+	}
+	if len(variables) > 0 {
+		reqBody["variables"] = variables
+	}
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	var envelope struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message    string         `json:"message"`
+			Extensions map[string]any `json:"extensions"`
+		} `json:"errors"`
+	}
+	if err := c.proxy(ctx, proxyRequest{
+		ConnectedAccountID: connectedAccountID,
+		Endpoint:           "/graphql",
+		Method:             http.MethodPost,
+		Parameters:         jsonContentTypeHeaders,
+		Body:               encoded,
+	}, &envelope, operation); err != nil {
+		return err
+	}
+	if len(envelope.Errors) > 0 {
+		return extractLinearGraphQLError(envelope.Errors[0].Extensions)
+	}
+	if target != nil && len(envelope.Data) > 0 {
+		if err := json.Unmarshal(envelope.Data, target); err != nil {
+			return fmt.Errorf("Linear %s returned an invalid response", operation)
+		}
+	}
+	return nil
+}
+
+// IdentifyLinear queries the connected Linear viewer for verified owner
+// identity (used for anti-self-triggering and connection reauthorization).
+func (c *Client) IdentifyLinear(ctx context.Context, connectedAccountID string) (LinearIdentity, error) {
+	const query = `query IdentifyViewer { viewer { id name email organization { id name } } }`
+	var data struct {
+		Viewer struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Email        string `json:"email"`
+			Organization struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"organization"`
+		} `json:"viewer"`
+	}
+	if err := c.linearGraphQL(ctx, connectedAccountID, query, nil, &data, "identify Linear viewer"); err != nil {
+		return LinearIdentity{}, err
+	}
+	if strings.TrimSpace(data.Viewer.ID) == "" {
+		return LinearIdentity{}, errors.New("Linear viewer response was incomplete")
+	}
+	return LinearIdentity{
+		UserID:           strings.TrimSpace(data.Viewer.ID),
+		Name:             strings.TrimSpace(data.Viewer.Name),
+		Email:            strings.ToLower(strings.TrimSpace(data.Viewer.Email)),
+		OrganizationID:   strings.TrimSpace(data.Viewer.Organization.ID),
+		OrganizationName: strings.TrimSpace(data.Viewer.Organization.Name),
+	}, nil
+}
+
+// ResolveLinearTeam resolves a Linear team reference (key, ID, or name) to its
+// canonical team descriptor.
+func (c *Client) ResolveLinearTeam(ctx context.Context, connectedAccountID, teamRef string) (LinearTeam, error) {
+	want := strings.TrimSpace(teamRef)
+	if want == "" || want == "*" {
+		return LinearTeam{}, nil
+	}
+	const query = `query ListTeams { teams(first: 100) { nodes { id key name } } }`
+	var data struct {
+		Teams struct {
+			Nodes []struct {
+				ID   string `json:"id"`
+				Key  string `json:"key"`
+				Name string `json:"name"`
+			} `json:"nodes"`
+		} `json:"teams"`
+	}
+	if err := c.linearGraphQL(ctx, connectedAccountID, query, nil, &data, "list Linear teams"); err != nil {
+		return LinearTeam{}, err
+	}
+	for _, node := range data.Teams.Nodes {
+		if strings.EqualFold(want, strings.TrimSpace(node.Key)) ||
+			strings.EqualFold(want, strings.TrimSpace(node.ID)) ||
+			strings.EqualFold(want, strings.TrimSpace(node.Name)) {
+			return LinearTeam{
+				ID:   strings.TrimSpace(node.ID),
+				Key:  strings.TrimSpace(node.Key),
+				Name: strings.TrimSpace(node.Name),
+			}, nil
+		}
+	}
+	return LinearTeam{}, fmt.Errorf("Linear team %q not found", want)
+}
+
+// CreateLinearWebhook registers a managed Linear webhook via GraphQL
+// webhookCreate. When teamID is empty, allPublicTeams is enabled.
+func (c *Client) CreateLinearWebhook(
+	ctx context.Context,
+	connectedAccountID, callbackURL, secret, label, teamID string,
+	resourceTypes []string,
+) (LinearWebhook, error) {
+	if strings.TrimSpace(callbackURL) == "" || strings.TrimSpace(secret) == "" {
+		return LinearWebhook{}, errors.New("invalid Linear webhook provisioning request")
+	}
+	if len(resourceTypes) == 0 {
+		resourceTypes = DefaultLinearManagedWebhookResources
+	}
+	input := map[string]any{
+		"url":           callbackURL,
+		"secret":        secret,
+		"label":         strings.TrimSpace(label),
+		"resourceTypes": resourceTypes,
+		"enabled":       true,
+	}
+	if strings.TrimSpace(teamID) != "" {
+		input["teamId"] = strings.TrimSpace(teamID)
+	} else {
+		input["allPublicTeams"] = true
+	}
+	const mutation = `mutation CreateWebhook($input: WebhookCreateInput!) {
+  webhookCreate(input: $input) {
+    success
+    webhook { id label url enabled team { id } }
+  }
+}`
+	var data struct {
+		WebhookCreate struct {
+			Success bool `json:"success"`
+			Webhook struct {
+				ID      string `json:"id"`
+				Label   string `json:"label"`
+				URL     string `json:"url"`
+				Enabled bool   `json:"enabled"`
+				Team    *struct {
+					ID string `json:"id"`
+				} `json:"team"`
+			} `json:"webhook"`
+		} `json:"webhookCreate"`
+	}
+	if err := c.linearGraphQL(ctx, connectedAccountID, mutation, map[string]any{"input": input}, &data, "create Linear webhook"); err != nil {
+		return LinearWebhook{}, err
+	}
+	if !data.WebhookCreate.Success || strings.TrimSpace(data.WebhookCreate.Webhook.ID) == "" {
+		return LinearWebhook{}, errors.New("Linear webhookCreate did not return a webhook ID")
+	}
+	out := LinearWebhook{
+		ID:      strings.TrimSpace(data.WebhookCreate.Webhook.ID),
+		Label:   strings.TrimSpace(data.WebhookCreate.Webhook.Label),
+		URL:     strings.TrimSpace(data.WebhookCreate.Webhook.URL),
+		Enabled: data.WebhookCreate.Webhook.Enabled,
+	}
+	if data.WebhookCreate.Webhook.Team != nil {
+		out.TeamID = strings.TrimSpace(data.WebhookCreate.Webhook.Team.ID)
+	}
+	return out, nil
+}
+
+// DeleteLinearWebhook removes a managed Linear webhook via GraphQL webhookDelete.
+func (c *Client) DeleteLinearWebhook(ctx context.Context, connectedAccountID, remoteWebhookID string) error {
+	remoteWebhookID = strings.TrimSpace(remoteWebhookID)
+	if remoteWebhookID == "" {
+		return nil
+	}
+	const mutation = `mutation DeleteWebhook($id: String!) { webhookDelete(id: $id) { success } }`
+	var data struct {
+		WebhookDelete struct {
+			Success bool `json:"success"`
+		} `json:"webhookDelete"`
+	}
+	err := c.linearGraphQL(ctx, connectedAccountID, mutation, map[string]any{"id": remoteWebhookID}, &data, "delete Linear webhook")
+	if IsLinearNotFoundError(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateLinearIssueComment resolves issueIdentifier (e.g. "ENG-123" or UUID)
+// and posts body as a comment on that Linear issue, returning the created
+// comment ID so LingerX can persist an anti-loop outbound receipt.
+func (c *Client) CreateLinearIssueComment(ctx context.Context, connectedAccountID, issueIdentifier, body string) (string, error) {
+	issueIdentifier = strings.TrimSpace(issueIdentifier)
+	body = strings.TrimSpace(body)
+	if issueIdentifier == "" || body == "" {
+		return "", errors.New("Linear issue identifier and comment body are required")
+	}
+	const lookupQuery = `query ResolveIssue($id: String!) { issue(id: $id) { id identifier } }`
+	var lookupData struct {
+		Issue *struct {
+			ID         string `json:"id"`
+			Identifier string `json:"identifier"`
+		} `json:"issue"`
+	}
+	if err := c.linearGraphQL(ctx, connectedAccountID, lookupQuery, map[string]any{"id": issueIdentifier}, &lookupData, "resolve Linear issue"); err != nil {
+		return "", err
+	}
+	if lookupData.Issue == nil || strings.TrimSpace(lookupData.Issue.ID) == "" {
+		return "", fmt.Errorf("Linear issue %q not found", issueIdentifier)
+	}
+	const commentMutation = `mutation CreateComment($input: CommentCreateInput!) {
+  commentCreate(input: $input) {
+    success
+    comment { id }
+  }
+}`
+	var commentData struct {
+		CommentCreate struct {
+			Success bool `json:"success"`
+			Comment struct {
+				ID string `json:"id"`
+			} `json:"comment"`
+		} `json:"commentCreate"`
+	}
+	if err := c.linearGraphQL(ctx, connectedAccountID, commentMutation, map[string]any{
+		"input": map[string]any{
+			"issueId": strings.TrimSpace(lookupData.Issue.ID),
+			"body":    body,
+		},
+	}, &commentData, "create Linear issue comment"); err != nil {
+		return "", err
+	}
+	if !commentData.CommentCreate.Success || strings.TrimSpace(commentData.CommentCreate.Comment.ID) == "" {
+		return "", errors.New("Linear commentCreate did not return a comment ID")
+	}
+	return strings.TrimSpace(commentData.CommentCreate.Comment.ID), nil
+}
