@@ -10,12 +10,13 @@ import { LOCAL_INSTANCE } from "./modules.js";
 export interface RestartCoreServiceOptions {
   readonly signal?: AbortSignal;
   readonly healthTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
   readonly targetRelease?: string;
   readonly fetchImpl?: typeof fetch;
   readonly inspectService?: (
     root: string,
     service: "teamhub" | "node-services",
-  ) => Promise<{ readonly running: boolean }>;
+  ) => Promise<{ readonly running: boolean; readonly pid?: number }>;
   readonly log?: {
     info(event: string, data: Record<string, unknown>): void;
   };
@@ -103,6 +104,7 @@ export async function executeRestartCoreService(
   }
   const signal = options?.signal;
   const healthTimeoutMs = options?.healthTimeoutMs ?? 20_000;
+  const pollIntervalMs = Math.max(25, options?.pollIntervalMs ?? 250);
   const fetchImpl = options?.fetchImpl ?? fetch;
   const inspectService = options?.inspectService ?? inspectNativeProcess;
   const installHome = await resolveInstalledHome(host.home);
@@ -111,6 +113,24 @@ export async function executeRestartCoreService(
     "resource_manager_restart",
   );
   try {
+    // Capture the pre-restart instance identity (supervisor PID) so readiness
+    // verification confirms a fresh replacement instance is serving.
+    const preInstance = await loadInstance({
+      name: LOCAL_INSTANCE,
+      home: installHome,
+    }).catch(() => undefined);
+    const preInstanceRoot =
+      preInstance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
+    const preInspect = await inspectService(preInstanceRoot, serviceId).catch(
+      () => undefined,
+    );
+    const previousPid =
+      preInspect?.running === true &&
+      typeof preInspect.pid === "number" &&
+      preInspect.pid > 1
+        ? preInspect.pid
+        : undefined;
+
     const targetRelease = await resolveRestartTargetRelease(
       installHome,
       options?.targetRelease,
@@ -120,53 +140,80 @@ export async function executeRestartCoreService(
       ...(signal ? { signal } : {}),
     });
 
-    const instance = await loadInstance({
-      name: LOCAL_INSTANCE,
-      home: installHome,
-    }).catch(() => undefined);
-    const instanceRoot =
-      instance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
-    const ports = instance?.source?.ports;
-    const healthPort =
-      serviceId === "teamhub" ? ports?.teamhub : ports?.nodeServices;
-    const healthPath = serviceId === "teamhub" ? "/healthz" : "/readyz";
+    // Both TeamHub and node-services expose /readyz (DB & dependency readiness);
+    // never fall back to /healthz or treat a missing port as ready.
+    const readyPath = "/readyz";
     const deadline = Date.now() + healthTimeoutMs;
+    let lastReason = "service did not report running";
 
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
-      const procRunning =
-        (await inspectService(instanceRoot, serviceId).catch(() => undefined))
-          ?.running === true;
-      let endpointReady = healthPort === undefined || healthPort <= 0;
-      if (procRunning && !endpointReady && healthPort !== undefined) {
+      const instance = await loadInstance({
+        name: LOCAL_INSTANCE,
+        home: installHome,
+      }).catch(() => undefined);
+      const instanceRoot =
+        instance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
+      const ports = instance?.source?.ports;
+      const readyPort =
+        serviceId === "teamhub" ? ports?.teamhub : ports?.nodeServices;
+
+      const inspected = await inspectService(instanceRoot, serviceId).catch(
+        () => undefined,
+      );
+      const procRunning = inspected?.running === true;
+      const instanceRefreshed =
+        previousPid === undefined ||
+        inspected?.pid === undefined ||
+        inspected.pid !== previousPid;
+
+      let endpointReady = false;
+      if (!procRunning) {
+        lastReason = "service process is not running";
+      } else if (!instanceRefreshed) {
+        lastReason = "waiting for replaced service PID";
+      } else if (
+        typeof readyPort !== "number" ||
+        !Number.isSafeInteger(readyPort) ||
+        readyPort <= 0
+      ) {
+        lastReason = "service readiness port is missing";
+      } else {
         try {
           const probeController = new AbortController();
           const probeTimer = setTimeout(() => probeController.abort(), 1_500);
           try {
             const res = await fetchImpl(
-              `http://127.0.0.1:${String(healthPort)}${healthPath}`,
+              `http://127.0.0.1:${String(readyPort)}${readyPath}`,
               { signal: probeController.signal },
             );
             endpointReady = res.ok;
+            if (!endpointReady) {
+              lastReason = `${readyPath} returned HTTP ${String(res.status)}`;
+            }
           } finally {
             clearTimeout(probeTimer);
           }
-        } catch {
+        } catch (probeErr) {
           endpointReady = false;
+          lastReason =
+            probeErr instanceof Error ? probeErr.message : "probe failed";
         }
       }
-      if (procRunning && endpointReady) {
+
+      if (procRunning && instanceRefreshed && endpointReady) {
         options?.log?.info("local_server.core_service_restarted", {
           serviceId,
           targetRelease,
+          ...(typeof inspected?.pid === "number" ? { pid: inspected.pid } : {}),
         });
         return;
       }
-      await delay(250, undefined, ...(signal ? [{ signal }] : []));
+      await delay(pollIntervalMs, undefined, ...(signal ? [{ signal }] : []));
     }
 
     throw new Error(
-      `Timed out waiting for ${serviceId} to become healthy after restart`,
+      `Timed out waiting for ${serviceId} to become ready after restart (${lastReason})`,
     );
   } finally {
     releaseRecovery();

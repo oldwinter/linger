@@ -156,6 +156,16 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   expertColElapsed: "Elapsed",
   expertColActions: "Actions",
   expertOrphanBadge: "ORPHAN",
+  processRoleCore: "Core",
+  processRoleAgent: "Assistant",
+  processRoleHarness: "Harness",
+  processRoleShell: "Shell",
+  processRoleBuild: "Build",
+  processRoleBrowser: "Browser",
+  processRoleResident: "Resident",
+  processRoleModel: "Model",
+  processRoleOrphan: "Orphan",
+  processRoleHelper: "Helper",
   expertActionStopTask: "Stop Task",
   expertActionTerminate: "Terminate (SIGTERM)",
   expertActionForceKill: "Force Kill (SIGKILL)",
@@ -171,7 +181,7 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   policyDrawerDescription:
     "Tune local child-process limits, high-pressure staggering, and idle resident recycling. Changes apply immediately.",
   policyExternalUpdateNotice:
-    "The active policy changed outside this drawer while you were editing.",
+    "The active policy changed outside this drawer. Load the latest policy when ready.",
   policyReloadLatest: "Reload Latest Policy",
   policyGuardLabel: "Child Process Resource Guard",
   policyGuardHint:

@@ -138,7 +138,10 @@ export interface ResourceProcessNode {
   /** Exact decimal nanosecond timestamp string (safe beyond Number.MAX_SAFE_INTEGER). */
   readonly startTimeNs: string;
   readonly name: string;
+  readonly labelKey?: string;
+  readonly labelDetail?: string;
   readonly role: ResourceRole;
+  readonly roleKey?: string;
   readonly category: ResourceCategory;
   readonly attributionTier: number;
   readonly ownershipSource?: ResourceOwnershipSource;

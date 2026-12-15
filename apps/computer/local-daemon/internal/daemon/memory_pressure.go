@@ -147,7 +147,11 @@ func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal
 	policy := CurrentMemoryPressurePolicy()
 	snap := sampler()
 	effectivePressure = "normal"
-	if snap.HasPressure && (snap.Pressure == "normal" || snap.Pressure == "warning" || snap.Pressure == "critical") {
+	// Only authoritative native kernel pressure signals (such as macOS
+	// kern.memorystatus_vm_pressure_level) populate the wire pressure field and
+	// act as a kernel floor. Ratio-based platforms (Linux/Windows) leave
+	// pressure empty so user-configured swap/RAM thresholds govern enter/exit.
+	if snap.HasPressure && snap.NativePressure && (snap.Pressure == "normal" || snap.Pressure == "warning" || snap.Pressure == "critical") {
 		pressure = snap.Pressure
 		if policy.StaggerEnabled {
 			effectivePressure = snap.Pressure

@@ -4,11 +4,14 @@ package process
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
@@ -123,7 +126,16 @@ func lookupProcessStartToken(pid int) (string, bool) {
 	if pid <= 1 {
 		return "", false
 	}
-	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return "", false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return "", false
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
 	if err != nil {
 		return "", false
 	}
@@ -140,4 +152,46 @@ func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	}
 	startToken, ok := lookupProcessStartToken(pid)
 	return ok && startToken == expectedStartToken
+}
+
+func signalVerifiedLineageProcess(
+	pid int,
+	expectedStartToken string,
+	sig syscall.Signal,
+	revalidate func() bool,
+) bool {
+	if pid <= 1 || expectedStartToken == "" {
+		return false
+	}
+	// Open pidfd FIRST so the kernel pins the target process while we verify
+	// UID, non-zombie state, exact birth token, and live ownership invariants.
+	pidfd, openErr := unix.PidfdOpen(pid, 0)
+	if openErr == nil {
+		defer func() { _ = unix.Close(pidfd) }()
+		if !verifyProcessIdentity(pid, expectedStartToken) {
+			return false
+		}
+		if revalidate != nil && !revalidate() {
+			return false
+		}
+		// Confirm pidfd still references a live task after reading /proc/<pid>
+		// so a reaped-and-reused PID cannot slip past the handle check.
+		if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+			return false
+		}
+		return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
+	}
+	if errors.Is(openErr, unix.ESRCH) {
+		return false
+	}
+	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
+		if !verifyProcessIdentity(pid, expectedStartToken) {
+			return false
+		}
+		if revalidate != nil && !revalidate() {
+			return false
+		}
+		return syscall.Kill(pid, sig) == nil
+	}
+	return false
 }

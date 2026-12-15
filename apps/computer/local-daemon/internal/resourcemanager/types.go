@@ -126,12 +126,12 @@ type Dependencies struct {
 	ApplyResidentCap           func(limit int)
 	ApplyPressurePolicy        HostMemoryPolicyHook
 	ScanHostProcesses          func() ([]rawOSProcess, error)
-	ReapStaleOrphans           func(currentInstance string, currentPID int, taskWorkspacesRoot string) rmproc.ReapReport
 	IsPIDAlive                 func(pid int) bool
+	LookupSingleProcess        func(pid int) (startNS int64, startToken string, memBytes int64, ok bool)
 	VerifyProcessIdentity      func(pid int, startTimeNS int64) bool
 	SignalProcess              func(pid int, force bool) error
-	SignalVerifiedProcess      func(pid int, startTimeNS int64, force bool) error
-	SignalProcessGroup         func(pgid int, force bool) error
+	SignalVerifiedProcess      func(pid int, startTimeNS int64, force bool, revalidate func() bool) error
+	PruneDeadLineage           func(entries []rmproc.TrackedLineageEntry)
 	Now                        func() time.Time
 }
 

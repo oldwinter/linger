@@ -40,11 +40,11 @@ func isPIDAlivePlatform(pid int) bool {
 	return err == nil && proc != nil
 }
 
-func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	if pid == os.Getpid() {
-		return windowsDaemonStartedNS, 0, true
+		return windowsDaemonStartedNS, "", 0, true
 	}
-	return 0, 0, false
+	return 0, "", 0, false
 }
 
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
@@ -58,9 +58,17 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return err == nil && proc != nil
 }
 
-func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+func signalVerifiedProcessPlatform(
+	pid int,
+	startNS int64,
+	force bool,
+	revalidate func() bool,
+) error {
 	if !verifyProcessIdentityPlatform(pid, startNS) {
 		return ErrIdentityMismatch
+	}
+	if revalidate != nil && !revalidate() {
+		return ErrForbiddenTarget
 	}
 	return signalProcessPlatform(pid, force)
 }
@@ -74,8 +82,4 @@ func signalProcessPlatform(pid int, _ bool) error {
 		return err
 	}
 	return proc.Kill()
-}
-
-func signalProcessGroupPlatform(_ int, _ bool) error {
-	return errors.New("process group signaling is not supported on windows")
 }

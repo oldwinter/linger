@@ -1,6 +1,8 @@
 package native
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -172,4 +174,72 @@ func TestLiveResidentSnapshotsTracksReusedResidentAcrossOperations(t *testing.T)
 	if !found {
 		t.Fatal("expected taken resident PID 424242 in LiveResidentSnapshots")
 	}
+}
+
+func TestLiveResidentSnapshotsAndTableEvictionRaceFree(t *testing.T) {
+	table := newFakeTable(4)
+	stop := make(chan struct{})
+	var readerWG sync.WaitGroup
+	readerWG.Add(2)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = LiveResidentSnapshots()
+				_ = table.parkedSnapshots()
+			}
+		}
+	}()
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, wait := table.retireIdle("race_evict")
+				_, _ = wait()
+			}
+		}
+	}()
+
+	var writerWG sync.WaitGroup
+	for i := range 8 {
+		writerWG.Add(1)
+		go func(idx int) {
+			defer writerWG.Done()
+			key := fmt.Sprintf("race-key-%d", idx)
+			home := fmt.Sprintf("/tmp/linger-race-home-%d", idx)
+			for iter := range 15 {
+				p := newFakeResident(key, nil)
+				prof := Profile{
+					TaskID:     fmt.Sprintf("op-race-%d-%d", idx, iter),
+					AgentID:    fmt.Sprintf("agent-%d", idx),
+					ContextKey: fmt.Sprintf("ctx-%d", idx),
+				}
+				p.res.bindRuntimeHome(home)
+				p.res.bind(key, prof)
+				p.res.bindProcess(50000+idx*100+iter, "codex", p.alive)
+				// Also exercise late bindRuntimeHome after publication to prove lock discipline.
+				p.res.bindRuntimeHome(home)
+				if table.park(p, captureReleaseFence(prof), false, quietLogger(), nil) {
+					if taken, _, err := table.take(key, compatible, quietLogger(), nil); err == nil && taken != nil {
+						taken.res.bindConsumer(Profile{TaskID: fmt.Sprintf("op-reuse-%d-%d", idx, iter)})
+						taken.stop()
+						table.forget(taken)
+						continue
+					}
+				}
+				p.stop()
+				table.forget(p)
+			}
+		}(i)
+	}
+
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
 }

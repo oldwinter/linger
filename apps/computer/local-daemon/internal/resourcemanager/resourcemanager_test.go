@@ -27,6 +27,7 @@ func fixedHostMemory(pressure string, totalGB, availGB, swapGB int64) func() hos
 			RAMAvailableBytes: availGB * gib,
 			SwapUsedBytes:     swapGB * gib,
 			HasPressure:       true,
+			NativePressure:    true,
 			HasRAMTotal:       true,
 			HasRAMAvailable:   true,
 			HasSwap:           true,
@@ -211,8 +212,8 @@ func TestFourTierAttributionAndStrictIsolation(t *testing.T) {
 	if node := flat[640]; node == nil || node.AttributionTier != 3 || node.WorkitemID != "workitem_42" || node.OwnershipSource != string(localproc.OwnershipPathHint) || node.CanKill || node.IsOrphan || node.KillScope != KillScopeNone {
 		t.Fatalf("tier 3 path-only node = %+v, want non-killable path_hint display node", node)
 	}
-	if node := flat[650]; node == nil || node.Category != CategoryParkedResidents || node.IsOrphan {
-		t.Fatalf("parked resident node = %+v", node)
+	if node := flat[650]; node == nil || node.Category != CategoryParkedResidents || node.IsOrphan || node.CanKill || node.KillScope != KillScopeNone {
+		t.Fatalf("parked resident node = %+v, want non-killable parked_residents", node)
 	}
 	if snap.Summary.OrphanCount != 2 {
 		t.Fatalf("orphan count = %d, want 2 (path_hint PID 640 excluded)", snap.Summary.OrphanCount)
@@ -437,7 +438,6 @@ func TestOneClickReliefRespectsActiveOperations(t *testing.T) {
 			return 1, 4 << 30, nil
 		},
 		ScanHostProcesses: func() ([]rawOSProcess, error) { return nil, nil },
-		ReapStaleOrphans:  func(string, int, string) localproc.ReapReport { return localproc.ReapReport{} },
 	})
 
 	// While an operation is active, one-click relief evicts idle residents but must NOT unload models.
@@ -530,7 +530,6 @@ func TestReusedResidentProtectedAcrossSnapshotReapReliefAndStaleStop(t *testing.
 			return true, localproc.ReapReport{}, nil
 		},
 		ScanHostProcesses: func() ([]rawOSProcess, error) { return rawProcs, nil },
-		ReapStaleOrphans:  func(string, int, string) localproc.ReapReport { return localproc.ReapReport{} },
 		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
 			return (pid == 651 || pid == 652) && gotStartNS == startNS
 		},
@@ -620,7 +619,6 @@ func TestPathCorrelationAndPGIDHintNeverKillableOrReaped(t *testing.T) {
 		DaemonInstanceID:  "daemon-500",
 		SampleHostMemory:  fixedHostMemory("normal", 24, 12, 0),
 		ScanHostProcesses: func() ([]rawOSProcess, error) { return rawProcs, nil },
-		ReapStaleOrphans:  func(string, int, string) localproc.ReapReport { return localproc.ReapReport{} },
 		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
 			return !signaled[pid] && gotStartNS == startNS
 		},
@@ -734,7 +732,6 @@ func TestForeignDaemonProtectedWhenMissingFromSingleScan(t *testing.T) {
 		SampleHostMemory:  fixedHostMemory("normal", 24, 12, 0),
 		ScanHostProcesses: func() ([]rawOSProcess, error) { return rawProcs, nil },
 		IsPIDAlive:        func(pid int) bool { return pid == 700 },
-		ReapStaleOrphans:  func(string, int, string) localproc.ReapReport { return localproc.ReapReport{} },
 		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
 			return pid == 701 && gotStartNS == startNS
 		},
@@ -843,7 +840,6 @@ func TestFailedAndPartialActionsReportTruthfulCountsAndPreserveOrphanCache(t *te
 		DaemonInstanceID:  "daemon-500",
 		SampleHostMemory:  fixedHostMemory("normal", 24, 12, 0),
 		ScanHostProcesses: func() ([]rawOSProcess, error) { return rawProcs, nil },
-		ReapStaleOrphans:  func(string, int, string) localproc.ReapReport { return localproc.ReapReport{} },
 		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
 			return !exited[pid] && (pid == 810 || pid == 811) && gotStartNS == startNS
 		},
@@ -975,5 +971,487 @@ func TestSnapshotExtraPIDMetricsAndMissingPolicyPreservesEnvDefault(t *testing.T
 	}
 	if saved.ChildResourceGuard != "balanced" || saved.PolicySource != "file" || len(childGuardCalls) != 1 || childGuardCalls[0] != "balanced" {
 		t.Fatalf("expected persisted policy override, saved=%+v calls=%v", saved, childGuardCalls)
+	}
+}
+
+func TestParkedResidentSubtreeForbiddenFromTreeKillAndOnlyEvictedViaTable(t *testing.T) {
+	now := time.Unix(1_700_006_000, 0)
+	startNS := now.Add(-30 * time.Second).UnixNano()
+	var signaled []int
+	evicted := false
+
+	rawProcs := []rawOSProcess{
+		{PID: 500, PPID: 1, PGID: 500, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		{
+			PID: 660, PPID: 500, PGID: 660, StartTimeNS: startNS, Name: "codex", MemoryBytes: 260 << 20,
+			Env: map[string]string{
+				localproc.EnvManaged:        "1",
+				localproc.EnvDaemonInstance: "daemon-500",
+				localproc.EnvDaemonPID:      "500",
+				localproc.EnvOperationID:    "op-parked-1",
+			},
+		},
+		// Child of parked resident with an unrelated old op ID must ALSO be protected.
+		{
+			PID: 661, PPID: 660, PGID: 660, StartTimeNS: startNS, Name: "node", MemoryBytes: 80 << 20,
+			Env: map[string]string{
+				localproc.EnvManaged:        "1",
+				localproc.EnvDaemonInstance: "daemon-500",
+				localproc.EnvDaemonPID:      "500",
+				localproc.EnvOperationID:    "op-earlier-ended",
+			},
+		},
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
+		LiveResidents: func() []LiveResident {
+			if evicted {
+				return nil
+			}
+			return []LiveResident{{
+				PID:         660,
+				Provider:    "codex",
+				AgentID:     "agent-1",
+				LineageOpID: "op-parked-1",
+				Parked:      true,
+			}}
+		},
+		EvictIdleResidentsDetailed: func(string) (int, int, error) {
+			evicted = true
+			return 1, 1, nil
+		},
+		ScanHostProcesses: func() ([]rawOSProcess, error) { return rawProcs, nil },
+		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
+			return !evicted && (pid == 660 || pid == 661) && gotStartNS == startNS
+		},
+		SignalProcess: func(pid int, _ bool) error {
+			signaled = append(signaled, pid)
+			return nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := flattenNodes(snap.Processes)
+	for _, pid := range []int{660, 661} {
+		node := flat[pid]
+		if node == nil || node.Category != CategoryParkedResidents || node.CanKill || node.KillScope != KillScopeNone || node.IsOrphan {
+			t.Fatalf("parked resident subtree PID %d must be non-killable, got %+v", pid, node)
+		}
+	}
+
+	for _, pid := range []int{660, 661} {
+		for _, act := range []string{ActionTerminateTree, ActionKillTree} {
+			if _, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: act, PID: pid, StartTimeNS: startNS}); err == nil || !strings.Contains(err.Error(), ErrForbiddenTarget.Error()) {
+				t.Fatalf("%s on parked resident PID %d err = %v, want ErrForbiddenTarget", act, pid, err)
+			}
+		}
+	}
+	if len(signaled) != 0 {
+		t.Fatalf("parked resident must never receive direct tree signals, got %v", signaled)
+	}
+
+	// Eviction through residentTable lock-held retiring still succeeds cleanly.
+	evictRes, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: ActionEvictIdleResidents})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !evictRes.OK || evictRes.ResidentsEvicted != 1 || evictRes.ReclaimedBytesEstimate != 340<<20 {
+		t.Fatalf("evict_idle_residents result = %+v", evictRes)
+	}
+}
+
+func TestCommandSummaryRedactsSensitiveURLAssignmentsAndInlineScripts(t *testing.T) {
+	svc := NewService(Dependencies{StateDirectory: t.TempDir(), DaemonPID: 500})
+	svc.homeDir = "/Users/alice"
+
+	cases := []struct {
+		name         string
+		proc         rawOSProcess
+		mustNotLease []string
+		mustContain  string
+	}{
+		{
+			name: "sensitive flag with URL value",
+			proc: rawOSProcess{
+				Name: "curl",
+				Args: []string{"curl", "--token=https://a:b@host/p", "API_KEY=https://example.com?k=1"},
+			},
+			mustNotLease: []string{"https://a:b@host/p", "https://example.com?k=1", "a:b"},
+			mustContain:  "--token=[REDACTED] API_KEY=[REDACTED]",
+		},
+		{
+			name: "bash -c inline script with secrets",
+			proc: rawOSProcess{
+				Name: "bash",
+				Args: []string{"/bin/bash", "-c", "export SECRET=foo && curl -H 'Authorization: Bearer x_secret' https://api.example.com"},
+			},
+			mustNotLease: []string{"SECRET=foo", "x_secret", "Authorization"},
+			mustContain:  "bash -c [REDACTED_SCRIPT]",
+		},
+		{
+			name: "sh -lc inline script",
+			proc: rawOSProcess{
+				Name: "sh",
+				Args: []string{"sh", "-lc", "TOKEN=supersecret mycmd"},
+			},
+			mustNotLease: []string{"supersecret", "TOKEN"},
+			mustContain:  "sh -lc [REDACTED_SCRIPT]",
+		},
+		{
+			name: "cmd /c and pwsh -Command inline script",
+			proc: rawOSProcess{
+				Name: "pwsh",
+				Args: []string{"pwsh", "-Command", "$env:API_KEY='topsecret'"},
+			},
+			mustNotLease: []string{"topsecret", "API_KEY"},
+			mustContain:  "pwsh -Command [REDACTED_SCRIPT]",
+		},
+		{
+			name: "node -e inline script",
+			proc: rawOSProcess{
+				Name: "node",
+				Args: []string{"node", "-e", "console.log(process.env.TOKEN)"},
+			},
+			mustNotLease: []string{"process.env.TOKEN"},
+			mustContain:  "node -e [REDACTED_SCRIPT]",
+		},
+		{
+			name: "attached -c script form",
+			proc: rawOSProcess{
+				Name: "python3",
+				Args: []string{"python3", `-cimport os; print(os.environ["SECRET_KEY"])`},
+			},
+			mustNotLease: []string{"SECRET_KEY", "environ"},
+			mustContain:  "python3 -c[REDACTED_SCRIPT]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := svc.sanitizeCommandSummary(tc.proc)
+			for _, secret := range tc.mustNotLease {
+				if strings.Contains(got, secret) {
+					t.Fatalf("summary %q leaked %q", got, secret)
+				}
+			}
+			if !strings.Contains(got, tc.mustContain) {
+				t.Fatalf("summary = %q, want substring %q", got, tc.mustContain)
+			}
+		})
+	}
+}
+
+func TestAllAliveStopOrphanReapAndEvictNeverReportFalseConfirmedOrReclaimed(t *testing.T) {
+	now := time.Unix(1_700_007_000, 0)
+	startNS := now.Add(-20 * time.Second).UnixNano()
+
+	rawProcs := []rawOSProcess{
+		{PID: 500, PPID: 1, PGID: 500, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		{
+			PID: 820, PPID: 1, PGID: 820, StartTimeNS: startNS, Name: "node", MemoryBytes: 150 << 20,
+			Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-stubborn"},
+		},
+		{
+			PID: 821, PPID: 500, PGID: 821, StartTimeNS: startNS, Name: "claude", MemoryBytes: 220 << 20,
+			Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-parked-stubborn"},
+		},
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
+		LiveResidents: func() []LiveResident {
+			return []LiveResident{{PID: 821, Provider: "claude", LineageOpID: "op-parked-stubborn", Parked: true}}
+		},
+		CancelOperation: func(string, string) (bool, localproc.ReapReport, error) {
+			// All 1 matched descendant survived stop.
+			return true, localproc.ReapReport{
+				Matched:   1,
+				Remaining: 1,
+				Survivors: []localproc.ReapSurvivor{{PID: 820, StartToken: "1.0"}},
+			}, nil
+		},
+		EvictIdleResidentsDetailed: func(string) (int, int, error) {
+			// Pretends 1 evicted while PID 821 is still alive according to VerifyProcessIdentity.
+			return 1, 1, nil
+		},
+		ScanHostProcesses:     func() ([]rawOSProcess, error) { return rawProcs, nil },
+		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool { return (pid == 820 || pid == 821) && gotStartNS == startNS },
+		SignalProcess:         func(int, bool) error { return nil },
+		Now:                   func() time.Time { return now },
+	})
+
+	// 1. stop_operation where all matched descendants survive -> confirmed=0, failed=1, ok=false.
+	stopRes, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: ActionStopOperation, OperationID: "op-stubborn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopRes.OK || stopRes.Partial || stopRes.RequestedCount != 1 || stopRes.ConfirmedCount != 0 || stopRes.FailedCount != 1 {
+		t.Fatalf("all-alive stop_operation = %+v, want ok=false confirmed=0 failed=1", stopRes)
+	}
+
+	// 2. reap_orphans where PID 820 survives both passes -> requested=1 (no double-count!), confirmed=0, failed=1, reclaimed=0, ok=false.
+	reapRes, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: ActionReapOrphans})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reapRes.OK || reapRes.Partial || reapRes.RequestedCount != 1 || reapRes.ConfirmedCount != 0 || reapRes.FailedCount != 1 || reapRes.ReclaimedBytesEstimate != 0 {
+		t.Fatalf("all-alive reap_orphans = %+v, want ok=false requested=1 confirmed=0 failed=1 reclaimed=0", reapRes)
+	}
+
+	// 3. evict_idle_residents must NOT estimate reclaimed bytes when PID 821 is still alive.
+	evictRes, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: ActionEvictIdleResidents})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evictRes.ReclaimedBytesEstimate != 0 {
+		t.Fatalf("still-alive resident must report reclaimed=0, got %+v", evictRes)
+	}
+}
+
+func TestMissingOwnerPIDSkippedAndRescanDropsNewlyProtectedOrphan(t *testing.T) {
+	now := time.Unix(1_700_008_000, 0)
+	startNS := now.Add(-20 * time.Second).UnixNano()
+	scanCount := 0
+	residentTaken := false
+	var sigkillPIDs []int
+
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
+		LiveResidents: func() []LiveResident {
+			if !residentTaken {
+				return nil
+			}
+			return []LiveResident{{PID: 831, Provider: "codex", LineageOpID: "op-became-resident", Parked: false, ConsumerOpID: "op-new"}}
+		},
+		ScanHostProcesses: func() ([]rawOSProcess, error) {
+			scanCount++
+			return []rawOSProcess{
+				{PID: 500, PPID: 1, PGID: 500, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+				// Missing ownerPID + PPID=1: MUST be conservatively skipped.
+				{
+					PID: 830, PPID: 1, PGID: 830, StartTimeNS: startNS, Name: "node",
+					Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvOperationID: "op-missing-owner"},
+				},
+				// Initially looks like an orphan, then becomes a live resident before SIGKILL rescan.
+				{
+					PID: 831, PPID: 1, PGID: 831, StartTimeNS: startNS, Name: "codex",
+					Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-became-resident"},
+				},
+			}, nil
+		},
+		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool { return (pid == 830 || pid == 831) && gotStartNS == startNS },
+		SignalProcess: func(pid int, force bool) error {
+			if !force && pid == 831 {
+				residentTaken = true
+			}
+			if force {
+				sigkillPIDs = append(sigkillPIDs, pid)
+			}
+			return nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := flattenNodes(snap.Processes)
+	if n := flat[830]; n == nil || n.CanKill || n.IsOrphan {
+		t.Fatalf("missing ownerPID process 830 must be conservatively protected, got %+v", n)
+	}
+
+	if _, err := svc.ExecuteAction(context.Background(), ActionRequest{Action: ActionReapOrphans}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sigkillPIDs) != 0 {
+		t.Fatalf("rescan before SIGKILL must drop PID 831 after lease change, got sigkillPIDs=%v", sigkillPIDs)
+	}
+}
+
+func TestOrphanCacheVerifiesStartTokenAndSurvivesGracePeriodSnapshot(t *testing.T) {
+	now := time.Unix(1_700_009_000, 0)
+	startNS := now.Add(-15 * time.Second).UnixNano()
+	const validToken = "1700008985.000123"
+	alive := true
+	currentToken := validToken
+
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
+		IsRecentlyFinishedOp: func(opID string, _ time.Time, _ time.Duration) bool {
+			return opID == "op-just-finished"
+		},
+		LookupSingleProcess: func(pid int) (int64, string, int64, bool) {
+			if pid == 840 && alive {
+				return startNS, currentToken, 190 << 20, true
+			}
+			if pid == 841 {
+				// PID 841 was reused by another process with a different StartToken!
+				return startNS + 5000, "9999999999.999999", 50 << 20, true
+			}
+			return 0, "", 0, false
+		},
+		VerifyProcessIdentity: func(pid int, gotStartNS int64) bool {
+			return alive && pid == 840 && gotStartNS == startNS
+		},
+		ScanHostProcesses: func() ([]rawOSProcess, error) {
+			return []rawOSProcess{
+				{PID: 500, PPID: 1, PGID: 500, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+				{
+					PID: 840, PPID: 1, PGID: 840, StartTimeNS: startNS, StartToken: validToken, Name: "node", MemoryBytes: 190 << 20,
+					Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-just-finished"},
+				},
+			}, nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// Report survivors: 840 matches StartToken, 841 has stale StartToken (PID reused).
+	svc.RecordOperationHygieneReport("op-just-finished", localproc.ReapReport{
+		Matched:   2,
+		Remaining: 2,
+		Survivors: []localproc.ReapSurvivor{
+			{PID: 840, StartToken: validToken},
+			{PID: 841, StartToken: "1700008000.000001"},
+		},
+	})
+
+	h1 := svc.Health()
+	if h1.KnownOrphanCount != 1 || h1.KnownOrphanBytes != 190<<20 {
+		t.Fatalf("expected only StartToken-verified PID 840 in knownOrphans, got %+v", h1)
+	}
+
+	// Snapshot during the 5-second settlement grace period must NOT wipe out PID 840!
+	if _, err := svc.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	h2 := svc.Health()
+	if h2.KnownOrphanCount != 1 || h2.KnownOrphanBytes != 190<<20 {
+		t.Fatalf("grace-period Snapshot wiped lifecycle survivor 840 from knownOrphans: %+v", h2)
+	}
+
+	// If PID 840's StartToken changes (reused) or exits, Health() prunes it cleanly.
+	currentToken = "1700009999.000999"
+	h3 := svc.Health()
+	if h3.KnownOrphanCount != 0 || h3.KnownOrphanBytes != 0 {
+		t.Fatalf("expected Health() to prune mismatched StartToken orphan, got %+v", h3)
+	}
+}
+
+func TestExtraPIDMetricsAggregatesVerifiedSupervisorServiceTree(t *testing.T) {
+	t0 := time.Unix(1_700_010_000, 0)
+	curNow := t0
+	startNS := t0.Add(-60 * time.Second).UnixNano()
+	cpuStep := uint64(0)
+
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
+		SampleHostExtras: func() hostExtras { return hostExtras{CPUCores: 8} },
+		ScanHostProcesses: func() ([]rawOSProcess, error) {
+			return []rawOSProcess{
+				{PID: 500, PPID: 1, PGID: 500, UID: 501, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon", MemoryBytes: 100 << 20},
+				// Supervisor PID 910 (30 MiB) -> child service 911 (200 MiB) -> worker 912 (100 MiB).
+				{PID: 910, PPID: 1, PGID: 910, UID: 501, StartTimeNS: startNS, Name: "node", MemoryBytes: 30 << 20, CPUTimeNS: cpuStep * 10_000_000},
+				{PID: 911, PPID: 910, PGID: 910, UID: 501, StartTimeNS: startNS, Name: "postgres", MemoryBytes: 200 << 20, CPUTimeNS: cpuStep * 100_000_000},
+				{PID: 912, PPID: 911, PGID: 910, UID: 501, StartTimeNS: startNS, Name: "postgres", MemoryBytes: 100 << 20, CPUTimeNS: cpuStep * 50_000_000},
+				// Different UID child (impossible in real same-UID scan, double guard): must be excluded.
+				{PID: 913, PPID: 910, PGID: 910, UID: 999, StartTimeNS: startNS, Name: "other", MemoryBytes: 500 << 20},
+				// Already attributed LingerX managed process under same parent: must NOT be double-counted.
+				{
+					PID: 914, PPID: 910, PGID: 914, UID: 501, StartTimeNS: startNS, Name: "codex", MemoryBytes: 400 << 20,
+					Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-active"},
+				},
+			}, nil
+		},
+		ActiveOperations: func() []ActiveOperation {
+			return []ActiveOperation{{OperationID: "op-active", AgentID: "agent-1"}}
+		},
+		Now: func() time.Time { return curNow },
+	})
+
+	snap1, err := svc.SnapshotWithExtraPIDs([]int{910, 910, 999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, ok := snap1.ExtraPIDMetrics["910"]
+	if !ok {
+		t.Fatalf("expected extra_pid_metrics[910], got %+v", snap1.ExtraPIDMetrics)
+	}
+	if _, missingOK := snap1.ExtraPIDMetrics["999"]; missingOK {
+		t.Fatalf("missing PID 999 must be omitted, got %+v", snap1.ExtraPIDMetrics)
+	}
+	if wantMem := int64(330 << 20); m1.MemoryBytes != wantMem {
+		t.Fatalf("aggregated supervisor tree memory = %d, want %d (30+200+100 MiB)", m1.MemoryBytes, wantMem)
+	}
+
+	// Second snapshot 1s later: CPU delta across 910 (1%) + 911 (10%) + 912 (5%) = 16.0%.
+	curNow = t0.Add(1 * time.Second)
+	cpuStep = 1
+	snap2, err := svc.SnapshotWithExtraPIDs([]int{910})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2 := snap2.ExtraPIDMetrics["910"]
+	if m2.CPUPct != 16.0 {
+		t.Fatalf("aggregated supervisor tree CPU = %.1f%%, want 16.0%%", m2.CPUPct)
+	}
+}
+
+func TestCustomThresholdsGovernNonNativeHostMemoryPressure(t *testing.T) {
+	const gib int64 = 1 << 30
+	// Linux/Windows fast memory snapshot without native kernel pressure:
+	// 7% available RAM (7 GiB / 100 GiB), 0 swap.
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		SampleHostMemory: func() hosttelemetry.HostMemorySnapshot {
+			return hosttelemetry.HostMemorySnapshot{
+				RAMTotalBytes:     100 * gib,
+				RAMAvailableBytes: 7 * gib,
+				SwapUsedBytes:     0,
+				HasPressure:       false,
+				NativePressure:    false,
+				HasRAMTotal:       true,
+				HasRAMAvailable:   true,
+				HasSwap:           true,
+			}
+		},
+	})
+
+	// Under default thresholds (warn=15%, crit=8%), 7% available is critical.
+	if h := svc.Health(); h.HostMemoryPressure != "critical" {
+		t.Fatalf("default policy 7%% avail pressure = %q, want critical", h.HostMemoryPressure)
+	}
+
+	// Under custom thresholds (warn=5%, crit=2%), 7% available MUST evaluate to normal!
+	custom := DefaultPolicy()
+	custom.RAMWarningAvailPct = 5
+	custom.RAMCriticalAvailPct = 2
+	if _, err := svc.SetPolicy(custom); err != nil {
+		t.Fatal(err)
+	}
+	if h := svc.Health(); h.HostMemoryPressure != "normal" || h.BackpressureActive {
+		t.Fatalf("custom warn=5%%/crit=2%% with 7%% avail = %+v, want normal & backpressure=false", h)
 	}
 }

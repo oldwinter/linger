@@ -232,6 +232,7 @@ type TtsLibrary struct {
 	lastLoadedModel    string
 	activeLoad         *runningTtsLoad
 	activeSynthesizes  int
+	unloading          bool
 	lastEffectiveDev   string
 	lastFallbackRsn    string
 	synthesizeFailing  bool
@@ -852,51 +853,70 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 	if action.Name == TtsActionLoad {
 		return t.loadTtsModel(ctx, action, deadline)
 	}
-	if action.Name == TtsActionUnload || action.Name == TtsActionConfigure {
+	if action.Name == TtsActionUnload {
+		t.startMu.Lock()
+		defer t.startMu.Unlock()
+		return t.unloadWhileHoldingStartMu(ctx, deadline)
+	}
+	if action.Name == TtsActionConfigure {
 		t.startMu.Lock()
 		defer t.startMu.Unlock()
 		if t.requestExpired(ctx, deadline) {
 			return nil, false
 		}
-		if action.Name == TtsActionUnload {
-			if !t.stopSupersededLoad(ctx, deadline) {
-				return nil, false
-			}
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := t.tryDirectUnload(httpCtx)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				t.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				t.scheduleBoundedRefresh(ctx, deadline)
+		httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+		ep, rt, outcome, ref := t.tryDirectConfigure(httpCtx, action)
+		httpCancel()
+		switch outcome {
+		case sidecarHTTPContextDone:
+			return nil, false
+		case sidecarHTTPRefused:
+			return ref, true
+		case sidecarHTTPOK:
+			t.noteLiveSidecarRuntime(ep, &rt, true)
+			if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
 				return nil, true
 			}
-		} else if action.Name == TtsActionConfigure {
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := t.tryDirectConfigure(httpCtx, action)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				t.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				t.scheduleBoundedRefresh(ctx, deadline)
-				return nil, true
-			}
+			t.scheduleBoundedRefresh(ctx, deadline)
+			return nil, true
 		}
 	}
+	return t.runCLIAction(ctx, action, deadline)
+}
+
+func (t *TtsLibrary) unloadWhileHoldingStartMu(ctx context.Context, deadline time.Time) (refusal *wire.LocalTtsActionRefusal, answered bool) {
+	if t.currentTool() == nil {
+		return &wire.LocalTtsActionRefusal{Code: CodeToolNotInstalled}, true
+	}
+	if detail, unsupported := t.cachedTtsUnsupported(); unsupported {
+		return &wire.LocalTtsActionRefusal{Code: CodeTtsUnsupported, Detail: clip(detail, 4000)}, true
+	}
+	if t.requestExpired(ctx, deadline) {
+		return nil, false
+	}
+	if !t.stopSupersededLoad(ctx, deadline) {
+		return nil, false
+	}
+	httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+	ep, rt, outcome, ref := t.tryDirectUnload(httpCtx)
+	httpCancel()
+	switch outcome {
+	case sidecarHTTPContextDone:
+		return nil, false
+	case sidecarHTTPRefused:
+		return ref, true
+	case sidecarHTTPOK:
+		t.noteLiveSidecarRuntime(ep, &rt, true)
+		if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
+			return nil, true
+		}
+		t.scheduleBoundedRefresh(ctx, deadline)
+		return nil, true
+	}
+	return t.runCLIAction(ctx, TtsAction{Name: TtsActionUnload}, deadline)
+}
+
+func (t *TtsLibrary) runCLIAction(ctx context.Context, action TtsAction, deadline time.Time) (refusal *wire.LocalTtsActionRefusal, answered bool) {
 	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	tool, toolGen := t.currentToolSnapshot()
@@ -927,6 +947,9 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 		t.sidecarBaseURL = ""
 		t.sidecarKeyFile = ""
 		t.lastLoadedModel = ""
+		if t.current != nil && t.current.Runtime != nil {
+			t.current.Runtime.ActiveModel = ""
+		}
 		t.mu.Unlock()
 	}
 	t.scheduleBoundedRefresh(ctx, deadline)

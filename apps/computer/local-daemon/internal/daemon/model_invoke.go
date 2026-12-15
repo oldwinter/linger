@@ -223,16 +223,30 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
 			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
 		}
-	} else if failureCode, err := d.ensureModelGateway(ctx, command.RuntimeType, request.Model, false); err != nil {
-		result = modelGatewayInvokeFailure(ctx, failureCode, err)
-		invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
-	} else if failureCode, err := d.ensureLocalModel(ctx, command.RuntimeType, request.Model); err != nil {
-		result = localModelInvokeFailure(ctx, failureCode, err)
-		invokeFailureCode = localModelLoadFailureCode(ctx)
 	} else {
-		gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
+		// Take the local model use lease BEFORE waking/loading so an idle
+		// unload cannot race into the window between EnsureLoaded and Invoke.
 		releaseLocalModel := d.acquireLocalModelUse(command.RuntimeType, request.Model)
-		result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
+		if failureCode, err := d.ensureModelGateway(ctx, command.RuntimeType, request.Model, false); err != nil {
+			releaseLocalModel()
+			result = modelGatewayInvokeFailure(ctx, failureCode, err)
+			invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
+		} else if failureCode, err := d.ensureLocalModel(ctx, command.RuntimeType, request.Model); err != nil {
+			releaseLocalModel()
+			result = localModelInvokeFailure(ctx, failureCode, err)
+			invokeFailureCode = localModelLoadFailureCode(ctx)
+		} else {
+			gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
+			// Acquire an additional lease after EnsureLoaded in case the library
+			// snapshot was cold or request.Model was empty before waking; release
+			// both together once invocation finishes.
+			releasePostLoad := d.acquireLocalModelUse(command.RuntimeType, request.Model)
+			releaseCombined := func() {
+				releasePostLoad()
+				releaseLocalModel()
+			}
+			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseCombined)
+		}
 	}
 	completedAt := time.Now()
 	reportedModel := result.Model

@@ -155,8 +155,10 @@ export function ResourceManagerTab({
     }
   }
 
-  async function handleSavePolicy(nextPolicy: ResourcePolicy): Promise<void> {
-    await savePolicy(nextPolicy);
+  async function handleSavePolicy(
+    nextPolicy: ResourcePolicy,
+  ): Promise<ResourcePolicy> {
+    return savePolicy(nextPolicy);
   }
 
   const showExpert = initialView

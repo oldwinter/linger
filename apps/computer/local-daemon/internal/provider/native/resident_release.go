@@ -57,7 +57,11 @@ func LiveResidentSnapshots() []LiveResidentSnapshot {
 		r.mu.Lock()
 		pid := r.pid
 		provider := r.provider
+		agentID := r.agentID
+		contextKey := r.contextKey
+		lineageOpID := r.lineageOpID
 		consumerOpID := r.consumerOpID
+		runtimeHome := r.runtimeHome
 		parked := r.parked
 		prestart := r.prestart
 		aliveFn := r.aliveFn
@@ -69,11 +73,11 @@ func LiveResidentSnapshots() []LiveResidentSnapshot {
 		out = append(out, LiveResidentSnapshot{
 			PID:          pid,
 			Provider:     provider,
-			AgentID:      r.agentID,
-			ContextKey:   r.contextKey,
-			LineageOpID:  r.lineageOpID,
+			AgentID:      agentID,
+			ContextKey:   contextKey,
+			LineageOpID:  lineageOpID,
 			ConsumerOpID: consumerOpID,
-			RuntimeHome:  r.runtimeHome,
+			RuntimeHome:  runtimeHome,
 			Parked:       parked,
 			Prestart:     prestart,
 		})

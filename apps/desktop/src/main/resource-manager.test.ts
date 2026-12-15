@@ -2,11 +2,19 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  composeProject,
+  instanceRoot,
+} from "@linger/local-installation/instance";
 import { describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
 import type { DesktopResourceHealth } from "../shared/resource-manager-api.js";
 import { translator } from "../i18n/language.js";
+import { CredentialStore } from "./computer-credential.js";
+import { ComputerDaemonModule } from "./computer-daemon.js";
+import { ConfigStore } from "./config.js";
+import { EventBus, type ModuleContext } from "./modules.js";
 import {
   parseResourceActionRequest,
   parseResourcePolicy,
@@ -17,6 +25,7 @@ import { executeRestartCoreService } from "./local-server-restart.js";
 import { LocalServerModule } from "./local-server.js";
 import {
   ResourceManagerBridge,
+  asStartTimeNsString,
   isAllowlistedRestartService,
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
@@ -560,7 +569,7 @@ describe("ResourceManagerBridge", () => {
     expect(r1.orphansReaped).toBe(2);
   });
 
-  it("restarts targeted local core service without switching a remote-connected user's server and waits for readiness", async () => {
+  it("restarts targeted local core service without switching a remote-connected user's server and enforces real /readyz and port checks", async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-restart-"));
     try {
       const home = path.join(tmpRoot, "home");
@@ -593,39 +602,126 @@ describe("ResourceManagerBridge", () => {
       });
       localServer.switchRelease = switchRelease;
 
-      // Restart targeted service with explicit targetRelease — never skips for
-      // same-origin and never calls WindowManager.setServer, config.update, or signIn.
+      // 1. Missing instance/ports MUST NOT be treated as ready (no fake success)
+      // even when the service PID itself has rotated.
+      let missingPortInspects = 0;
+      await expect(
+        executeRestartCoreService("node-services", localServer, {
+          targetRelease: "0.8.5",
+          healthTimeoutMs: 180,
+          pollIntervalMs: 30,
+          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          inspectService: async () => {
+            missingPortInspects += 1;
+            return {
+              running: true,
+              pid: missingPortInspects === 1 ? 5001 : 5002,
+            };
+          },
+        }),
+      ).rejects.toThrow(/port is missing/i);
+
+      // Write a real instance.json with valid TeamHub & node-services ports.
+      const instRoot = instanceRoot({ name: "desktop", home });
+      await mkdir(instRoot, { recursive: true });
+      await writeFile(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:14173",
+          port: 14173,
+          releaseDir: tmpRoot,
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "/bin/true",
+          source: {
+            repo: tmpRoot,
+            ports: {
+              web: 14173,
+              teamhub: 14180,
+              nodeServices: 14181,
+              document: 14182,
+              postgres: 14532,
+            },
+          },
+        }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+
+      // 2. TeamHub MUST probe /readyz (returning 200 on /healthz while /readyz=503 MUST fail!).
+      const teamhubUrls: string[] = [];
+      let th503Inspects = 0;
+      await expect(
+        executeRestartCoreService("teamhub", localServer, {
+          healthTimeoutMs: 180,
+          pollIntervalMs: 30,
+          fetchImpl: vi.fn(async (input) => {
+            const url = String(input);
+            teamhubUrls.push(url);
+            if (url.endsWith("/healthz")) {
+              return new Response("ok", { status: 200 });
+            }
+            return new Response("db migrating", { status: 503 });
+          }),
+          inspectService: async () => {
+            th503Inspects += 1;
+            return { running: true, pid: th503Inspects === 1 ? 5010 : 5011 };
+          },
+        }),
+      ).rejects.toThrow(/\/readyz returned HTTP 503/i);
+      expect(teamhubUrls.length).toBeGreaterThan(0);
+      expect(teamhubUrls.every((u) => u.endsWith(":14180/readyz"))).toBe(true);
+
+      // 3. Restart waits until PID refreshes AND /readyz responds 200 OK.
+      let inspectCount = 0;
+      const readyUrls: string[] = [];
       await executeRestartCoreService("node-services", localServer, {
         targetRelease: "0.8.5",
         healthTimeoutMs: 2_000,
-        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
-        inspectService: async () => ({ running: true }),
+        pollIntervalMs: 25,
+        fetchImpl: vi.fn(async (input) => {
+          readyUrls.push(String(input));
+          return new Response("ok", { status: 200 });
+        }),
+        inspectService: async () => {
+          inspectCount += 1;
+          // Pre-restart call #1 sees PID 6001; first post-restart poll #2 still sees 6001; poll #3 sees new PID 6002.
+          return { running: true, pid: inspectCount <= 2 ? 6001 : 6002 };
+        },
       });
-
+      expect(inspectCount).toBe(3);
+      expect(readyUrls).toEqual(["http://127.0.0.1:14181/readyz"]);
       expect(switchRelease).toHaveBeenCalledWith(
         "0.8.5",
         expect.objectContaining({ services: ["node-services"] }),
       );
       expect(signIn).not.toHaveBeenCalled();
 
-      // Same-origin restart also executes targeted switchRelease (no early skip).
+      // 4. TeamHub succeeds once /readyz returns 200 with a fresh PID.
+      let thInspect = 0;
       await executeRestartCoreService("teamhub", localServer, {
         healthTimeoutMs: 2_000,
-        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
-        inspectService: async () => ({ running: true }),
+        pollIntervalMs: 25,
+        fetchImpl: vi.fn(async (input) => {
+          expect(String(input)).toBe("http://127.0.0.1:14180/readyz");
+          return new Response("ok", { status: 200 });
+        }),
+        inspectService: async () => {
+          thInspect += 1;
+          return { running: true, pid: thInspect === 1 ? 7001 : 7002 };
+        },
       });
-      expect(switchRelease).toHaveBeenCalledWith(
-        "0.8.5",
-        expect.objectContaining({ services: ["teamhub"] }),
-      );
       expect(signIn).not.toHaveBeenCalled();
 
-      // Verify readiness wait rejects when the service fails to come back up
-      // within the timeout window (never reports false success).
+      // 5. Readiness wait rejects when service fails to come back up.
       await expect(
         executeRestartCoreService("node-services", localServer, {
           targetRelease: "0.8.5",
-          healthTimeoutMs: 300,
+          healthTimeoutMs: 180,
+          pollIntervalMs: 30,
           fetchImpl: vi.fn(async () => new Response("down", { status: 503 })),
           inspectService: async () => ({ running: false }),
         }),
@@ -633,6 +729,245 @@ describe("ResourceManagerBridge", () => {
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("propagates computer-daemon startup failures and waits for refreshed daemon health on restart_core_service", async () => {
+    // Part A: ComputerDaemonModule.rotateToExpectedBinaryNow() must throw when spawn fails
+    // instead of swallowing the launch error behind background retry.
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "linger-daemon-fail-"));
+    try {
+      const configStore = new ConfigStore(path.join(tmpDir, "config.json"));
+      configStore.update({
+        computerId: "comp-test",
+        tenantId: "tenant-test",
+        displayName: "Test Mac",
+      });
+      const credentials = new CredentialStore(
+        path.join(tmpDir, "credential.json"),
+      );
+      credentials.write({
+        computerId: "comp-test",
+        token: "sr1.test-credential-0123456789abcdefghij",
+        gatewayUrl: "ws://127.0.0.1:14181/runner",
+      });
+      const ctx: ModuleContext = {
+        bus: new EventBus(),
+        config: configStore,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const daemon = new ComputerDaemonModule({
+        spawn: () => {
+          throw new Error("ENOENT linger-computer-daemon");
+        },
+        credentials,
+        directory: path.join(tmpDir, "computer"),
+        env: { HOME: tmpDir, PATH: "/usr/bin:/bin" },
+      });
+      await daemon.start(ctx);
+      await expect(daemon.rotateToExpectedBinaryNow()).rejects.toThrow(
+        /ENOENT linger-computer-daemon/,
+      );
+      await daemon.stop("quit");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // Part B: ResourceManagerBridge returns ok=false when daemon restart throws.
+    const failingBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async () => ({
+        status: 200,
+        body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+      })),
+      getAppMetrics: () => [],
+      restartCoreService: async () => {
+        throw new Error("spawn EACCES");
+      },
+      daemonRestartReadyTimeoutMs: 200,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const failed = await failingBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.errorCode).toBe("RESTART_FAILED");
+    expect(failed.message).toContain("spawn EACCES");
+
+    // Part C: ResourceManagerBridge waits until /v1/resources/health answers with refreshed daemon_instance_id.
+    let probeStep = 0;
+    const okBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        probeStep += 1;
+        if (probeStep === 1) {
+          return {
+            status: 200,
+            body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+          };
+        }
+        if (probeStep === 2) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: { daemon_pid: 4002, daemon_instance_id: "daemon-new" },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 1_000,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const succeeded = await okBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(succeeded.ok).toBe(true);
+    expect(probeStep).toBeGreaterThanOrEqual(3);
+
+    // Part D: ResourceManagerBridge times out with ok=false when daemon never refreshes.
+    const staleBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async () => ({
+        status: 200,
+        body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+      })),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 120,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const timedOut = await staleBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.errorCode).toBe("RESTART_FAILED");
+  });
+
+  it("redacts JSON-escaped secrets, Windows paths, and non-home paths BEFORE JSON serialization", async () => {
+    const trickySecret = 'sk-"quoted"\\backslash\nnewline_secret_999';
+    let exportedText = "";
+    const bridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async () => ({
+        status: 200,
+        body: {
+          processes: [
+            {
+              pid: 3333,
+              ppid: 1,
+              pgid: 3333,
+              start_time_ns: "1797331200123456789",
+              name: "worker",
+              role: "agent",
+              category: "active_tasks",
+              operation_id: `op-${trickySecret}`,
+              workitem_id:
+                "C:\\Users\\alice\\repo /data/customer/db /workspace/secret-proj \\\\fileserver\\corp\\vault.db",
+              memory_bytes: 1024,
+              subtree_memory_bytes: 1024,
+              cpu_pct: 1,
+              elapsed_ms: 1000,
+              is_orphan: false,
+              can_kill: false,
+              kill_scope: "none",
+            },
+          ],
+        },
+      })),
+      getAppMetrics: () => [],
+      extraRedactionSecrets: () => [trickySecret],
+      homeDir: "/Users/alice",
+      saveExportFile: async (filename, content) => {
+        exportedText = content;
+        return {
+          ok: true,
+          path: `/tmp/${filename}`,
+          filename,
+          sizeBytes: Buffer.byteLength(content, "utf8"),
+        };
+      },
+    });
+
+    const result = await bridge.exportSnapshot();
+    expect(result.ok).toBe(true);
+    // Output must remain valid parseable JSON with zero plaintext residue.
+    const parsed = JSON.parse(exportedText) as { schema?: string };
+    expect(parsed.schema).toBe("lingerx.resource-diagnostics/v1");
+    for (const leaked of [
+      "quoted",
+      "backslash",
+      "newline_secret_999",
+      "C:\\Users\\alice\\repo",
+      "C:\\\\Users\\\\alice\\\\repo",
+      "/data/customer/db",
+      "/workspace/secret-proj",
+      "fileserver",
+    ]) {
+      expect(exportedText).not.toContain(leaked);
+    }
+  });
+
+  it("strictly rejects JS numeric start_time_ns and emits semantic labelKey/roleKey without synthesized English text", async () => {
+    expect(asStartTimeNsString(123456789)).toBe("");
+    expect(asStartTimeNsString(0)).toBe("");
+    expect(asStartTimeNsString("0")).toBe("");
+    expect(asStartTimeNsString("1797331200123456789")).toBe(
+      "1797331200123456789",
+    );
+
+    const bridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async () => ({
+        status: 200,
+        body: {
+          processes: [
+            {
+              pid: 2000,
+              ppid: 1,
+              pgid: 2000,
+              start_time_ns: 123456789,
+              name: "linger-computer-daemon",
+              role: "core",
+              category: "core_engine",
+              memory_bytes: 100 * 1024 ** 2,
+            },
+          ],
+        },
+      })),
+      getAppMetrics: () => SAMPLE_ELECTRON_METRICS,
+      resolveLocalServerHome: () => "/Users/alice/.linger",
+      inspectLocalServices: async () => [
+        {
+          id: "teamhub",
+          pid: 3002,
+          running: true,
+          memoryBytes: 80 * 1024 ** 2,
+        },
+      ],
+      homeDir: "/Users/alice",
+    });
+
+    const snap = await bridge.getSnapshot();
+    const daemonNode = snap.processes.find((n) => n.pid === 2000);
+    expect(daemonNode?.startTimeNs).toBe("");
+    expect(daemonNode?.roleKey).toBe("process_role.core");
+
+    const electronMain = snap.processes.find((n) => n.pid === 1001);
+    expect(electronMain?.labelKey).toBe("core_service.electron_main");
+    expect(electronMain?.roleKey).toBe("process_role.core");
+    expect(electronMain?.commandSummary).toBe("");
+    expect(electronMain?.name).not.toContain("Desktop Shell");
+
+    const teamhubNode = snap.processes.find((n) => n.pid === 3002);
+    expect(teamhubNode?.labelKey).toBe("core_service.teamhub");
+    expect(teamhubNode?.roleKey).toBe("process_role.core");
+    expect(teamhubNode?.commandSummary).toBe("");
   });
 
   it("resolves Windows daemon control pipe path asynchronously without sync I/O", async () => {

@@ -162,6 +162,15 @@ func SnapshotTrackedLineageEntries() []TrackedLineageEntry {
 	return snapshotTrackedLineageEntriesPlatform()
 }
 
+// PruneDeadLineageEntries removes confirmed-dead entries from the persisted
+// lineage registry after Resource Manager or hygiene reaping confirms exit.
+func PruneDeadLineageEntries(entries []TrackedLineageEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	pruneDeadLineageEntriesPlatform(entries)
+}
+
 // ReapSurvivor identifies a target process that remained alive after reaping.
 type ReapSurvivor struct {
 	PID        int
@@ -316,11 +325,10 @@ func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
 	return tags, true
 }
 
-// ReapOperationLineage terminates any surviving same-UID processes tagged with
-// LINGERX_MANAGED=1 and LINGERX_OP_ID=opID (including processes that escaped
-// into a separate PGID or session via setsid/setpgid), tracked PID/StartToken
-// entries for opID, processes anchored in an isolated workitem worktreePath,
-// and their descendants.
+// ReapOperationLineage terminates any surviving same-UID processes with
+// verifiable LingerX ownership for opID (explicit LINGERX_MANAGED=1 with
+// LINGERX_OP_ID=opID or persisted PID/StartToken registry entries for opID)
+// and their direct descendants. Untagged path-only processes are never reaped.
 func ReapOperationLineage(opID, worktreePath string) ReapReport {
 	opID = strings.TrimSpace(opID)
 	if opID == "" {
@@ -395,64 +403,6 @@ func hasWorkitemWtSegment(relPath string) bool {
 	parts := strings.Split(filepath.ToSlash(relPath), "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.HasPrefix(parts[i], "workitem_") && len(parts[i]) > len("workitem_") && parts[i+1] == "wt" {
-			return true
-		}
-	}
-	return false
-}
-
-func isIsolatedWorkitemWorktreePath(worktreePath string) bool {
-	trimmed := strings.TrimSpace(worktreePath)
-	if trimmed == "" {
-		return false
-	}
-	return hasWorkitemWtSegment(filepath.Clean(trimmed))
-}
-
-func pathWithinDirectory(candidate, dir string) bool {
-	candidate = strings.TrimSpace(candidate)
-	dir = strings.TrimSpace(dir)
-	if candidate == "" || dir == "" {
-		return false
-	}
-	roots := uniqueCleanRoots(dir)
-	cleanCandidate := filepath.Clean(candidate)
-	candidates := []string{cleanCandidate}
-	if resolved, err := filepath.EvalSymlinks(cleanCandidate); err == nil && resolved != "" && resolved != cleanCandidate {
-		candidates = append(candidates, filepath.Clean(resolved))
-	}
-	for _, r := range roots {
-		for _, c := range candidates {
-			rel, err := filepath.Rel(r, c)
-			if err != nil {
-				continue
-			}
-			if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func processTargetsExactWorktree(p lineageProcessInfo, worktreePath string) bool {
-	if !isIsolatedWorkitemWorktreePath(worktreePath) {
-		return false
-	}
-	if pathWithinDirectory(p.CWD, worktreePath) {
-		return true
-	}
-	if pathWithinDirectory(p.envValue("PWD"), worktreePath) {
-		return true
-	}
-	if pathWithinDirectory(p.ExecPath, worktreePath) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if pathWithinDirectory(arg, worktreePath) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && pathWithinDirectory(rhs, worktreePath) {
 			return true
 		}
 	}

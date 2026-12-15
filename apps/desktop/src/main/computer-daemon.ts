@@ -619,17 +619,20 @@ export class ComputerDaemonModule implements Module {
 
   // Rotates the live Daemon to the expected binary right now and waits for the
   // replacement launch to complete. Driven by DeferredBackgroundUpgradeCoordinator
-  // after active work drains to zero (or on explicit user force-switch).
+  // after active work drains to zero (or on explicit user force-switch / Resource
+  // Manager restart). Surfaces launch failures directly to the caller instead of
+  // hiding them behind background retries.
   async rotateToExpectedBinaryNow(): Promise<void> {
-    if (this.#stopping || !this.#ctx) return;
+    if (this.#stopping || !this.#ctx) {
+      throw new Error("Local Computer Daemon is not running");
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
       this.#restartPending = false;
     }
     this.#pendingBinaryRotation = true;
-    this.#restart();
-    await this.#restarting;
+    await this.#restart({ propagateError: true });
   }
 
   // Where the Go daemon stores its control socket / named pipe discovery
@@ -1224,7 +1227,7 @@ export class ComputerDaemonModule implements Module {
       this.#failures = 0;
       this.#startFailures = 0;
       this.#setFailure(undefined);
-      this.#restart();
+      void this.#restart();
     };
     if (!whenIdle || isIdle()) {
       setImmediate(restart);
@@ -1249,33 +1252,42 @@ export class ComputerDaemonModule implements Module {
   }
 
   // Restarts never overlap: the next daemon starts after the previous exited.
-  #restart(): void {
-    this.#restarting = this.#restarting
-      .then(async () => {
-        // An earlier restart can arm a retry while this one is queued.
-        clearTimeout(this.#retry);
-        // Wait for loginShell/protect environment resolution BEFORE terminating
-        // an attached Daemon so `#launch()` never silently returns on `!this.#env`.
-        if (!this.#env && this.#envReady) {
-          const resolvedEnv = await this.#envReady;
-          if (!this.#env) this.#env = resolvedEnv;
-          if (this.#stopping) return;
-        }
-        const shutdownReason = this.#pendingBinaryRotation
-          ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
-          : this.#pendingReloadShutdownReason;
-        this.#pendingBinaryRotation = false;
-        this.#pendingReloadShutdownReason = undefined;
-        await this.#terminate(shutdownReason);
-        await this.#launch({ allowAttach: false });
-      })
-      .catch((error: unknown) => {
-        // A cycle that threw must not leave the chain rejected, or every
-        // later restart would silently not run.
-        this.#ctx?.log.warn("computer_daemon.restart_failed", {
-          error: String(error),
-        });
+  #restart(options?: { readonly propagateError?: boolean }): Promise<void> {
+    let cycleError: Error | undefined;
+    const cycle = this.#restarting.then(async () => {
+      // An earlier restart can arm a retry while this one is queued.
+      clearTimeout(this.#retry);
+      // Wait for loginShell/protect environment resolution BEFORE terminating
+      // an attached Daemon so `#launch()` never silently returns on `!this.#env`.
+      if (!this.#env && this.#envReady) {
+        const resolvedEnv = await this.#envReady;
+        if (!this.#env) this.#env = resolvedEnv;
+        if (this.#stopping) return;
+      }
+      const shutdownReason = this.#pendingBinaryRotation
+        ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
+        : this.#pendingReloadShutdownReason;
+      this.#pendingBinaryRotation = false;
+      this.#pendingReloadShutdownReason = undefined;
+      await this.#terminate(shutdownReason);
+      await this.#launch({
+        allowAttach: false,
+        throwOnFailure: options?.propagateError === true,
       });
+    });
+    this.#restarting = cycle.catch((error: unknown) => {
+      cycleError = error instanceof Error ? error : new Error(String(error));
+      // A cycle that threw must not leave the chain rejected, or every
+      // later restart would silently not run.
+      this.#ctx?.log.warn("computer_daemon.restart_failed", {
+        error: cycleError.message,
+      });
+    });
+    return this.#restarting.then(() => {
+      if (options?.propagateError && cycleError !== undefined) {
+        throw cycleError;
+      }
+    });
   }
 
   #scheduleRetry(
@@ -1576,7 +1588,10 @@ export class ComputerDaemonModule implements Module {
     return { outcome: "attached", child: attached };
   }
 
-  async #launch(options?: { readonly allowAttach?: boolean }): Promise<void> {
+  async #launch(options?: {
+    readonly allowAttach?: boolean;
+    readonly throwOnFailure?: boolean;
+  }): Promise<void> {
     const generation = ++this.#launchGeneration;
     if (this.#closingDriver) await this.#closingDriver;
     if (
@@ -1585,8 +1600,16 @@ export class ComputerDaemonModule implements Module {
       this.#driver ||
       !this.#env ||
       generation !== this.#launchGeneration
-    )
+    ) {
+      if (options?.throwOnFailure && !this.#child) {
+        throw new Error(
+          this.#stopping
+            ? "Local Computer Daemon is stopping"
+            : "Local Computer Daemon launch preconditions were not satisfied",
+        );
+      }
       return;
+    }
     const ctx = this.#ctx!;
     let child: DaemonChild;
     let startingDriver: HostDriver | undefined;
@@ -1596,6 +1619,9 @@ export class ComputerDaemonModule implements Module {
       if (!config.computerId || !config.tenantId) {
         this.#setConnection("disconnected");
         this.#setState("stopped");
+        if (options?.throwOnFailure) {
+          throw new Error("Local Computer Daemon is not enrolled");
+        }
         return;
       }
       const credential = this.#options.credentials.read();
@@ -1604,6 +1630,9 @@ export class ComputerDaemonModule implements Module {
         ctx.log.warn("computer_daemon.no_credential");
         this.#setConnection("auth_failed");
         this.#setState("stopped");
+        if (options?.throwOnFailure) {
+          throw new Error("Local Computer Daemon credentials are unavailable");
+        }
         return;
       }
       const socketPath = this.desktopSocketPath();
@@ -1722,6 +1751,9 @@ export class ComputerDaemonModule implements Module {
           restart_in_ms: delay,
         }),
       );
+      if (options?.throwOnFailure) {
+        throw new Error(reason, { cause: error });
+      }
       return;
     } finally {
       // Until spawn succeeds, even a superseded launch owns its listener.

@@ -258,33 +258,33 @@ func isPIDAlivePlatform(pid int) bool {
 	return !errors.Is(err, syscall.ESRCH)
 }
 
-func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	if pid <= 1 {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	dir := filepath.Join("/proc", strconv.Itoa(pid))
 	fi, err := os.Stat(dir)
 	if err != nil {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	st, okStat := fi.Sys().(*syscall.Stat_t)
 	if !okStat || st.Uid != uint32(os.Getuid()) {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	statRaw, err := os.ReadFile(filepath.Join(dir, "stat"))
 	if err != nil {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	parsed, okParsed := parseLinuxStatFields(string(statRaw))
 	if !okParsed || parsed.state == "Z" || parsed.state == "X" {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	startNS := linuxStartTicksToNS(parsed.startTicks)
 	if startNS <= 0 {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	pageSize := int64(max(os.Getpagesize(), 4096))
-	return startNS, readLinuxProcMemory(dir, pageSize), true
+	return startNS, strconv.FormatUint(parsed.startTicks, 10), readLinuxProcMemory(dir, pageSize), true
 }
 
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
@@ -311,7 +311,12 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return linuxStartTicksToNS(parsed.startTicks) == expectedStartNS
 }
 
-func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+func signalVerifiedProcessPlatform(
+	pid int,
+	startNS int64,
+	force bool,
+	revalidate func() bool,
+) error {
 	if pid <= 1 || startNS <= 0 {
 		return errors.New("refusing to signal invalid pid or start time")
 	}
@@ -319,13 +324,23 @@ func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
 	if force {
 		sig = unix.SIGKILL
 	}
-	// Prefer Linux pidfd_open + pidfd_send_signal to eliminate PID-reuse TOCTOU.
+	// Open pidfd FIRST so the kernel pins the process while we verify UID,
+	// non-zombie state, birth time, and live ownership/resident protection.
 	pidfd, openErr := unix.PidfdOpen(pid, 0)
 	if openErr == nil {
 		defer func() { _ = unix.Close(pidfd) }()
-		// Verify UID, non-zombie, and birth-time while pidfd pins the task.
 		if !verifyProcessIdentityPlatform(pid, startNS) {
 			return ErrIdentityMismatch
+		}
+		if revalidate != nil && !revalidate() {
+			return ErrForbiddenTarget
+		}
+		// Confirm the pidfd still pins a live task after inspecting /proc/<pid>.
+		if checkErr := unix.PidfdSendSignal(pidfd, 0, nil, 0); checkErr != nil {
+			if errors.Is(checkErr, unix.ESRCH) {
+				return ErrIdentityMismatch
+			}
+			return checkErr
 		}
 		err := unix.PidfdSendSignal(pidfd, sig, nil, 0)
 		if errors.Is(err, unix.ESRCH) {
@@ -334,13 +349,16 @@ func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
 		return err
 	}
 	if errors.Is(openErr, unix.ESRCH) {
-		return nil
+		return ErrIdentityMismatch
 	}
 	// Fallback when kernel lacks pidfd_open (ENOSYS/EOPNOTSUPP): re-verify
-	// identity immediately before signaling.
+	// identity and ownership protection immediately before signaling.
 	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
 		if !verifyProcessIdentityPlatform(pid, startNS) {
 			return ErrIdentityMismatch
+		}
+		if revalidate != nil && !revalidate() {
+			return ErrForbiddenTarget
 		}
 		return signalProcessPlatform(pid, force)
 	}
@@ -356,21 +374,6 @@ func signalProcessPlatform(pid int, force bool) error {
 		sig = syscall.SIGKILL
 	}
 	err := syscall.Kill(pid, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-func signalProcessGroupPlatform(pgid int, force bool) error {
-	if pgid <= 1 || pgid == syscall.Getpgrp() {
-		return errors.New("refusing to signal protected process group")
-	}
-	sig := syscall.SIGTERM
-	if force {
-		sig = syscall.SIGKILL
-	}
-	err := syscall.Kill(-pgid, sig)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}

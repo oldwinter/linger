@@ -501,4 +501,104 @@ describe("ModelQueue with HostAdmissionController", () => {
     );
     expect(controller.effectiveTier("comp-legacy", now)).toBe("critical");
   });
+
+  it("lets custom warn=5%/crit=2% thresholds govern non-native Linux/Windows hosts at 7% available RAM", () => {
+    let now = 20_000;
+    const controller = new HostAdmissionController(() => now);
+    const tightPolicy = {
+      staggerEnabled: true,
+      swapWarningBytes: 4 * GIB,
+      swapWarningExitBytes: 3 * GIB,
+      swapCriticalBytes: 8 * GIB,
+      swapCriticalExitBytes: 6 * GIB,
+      ramWarningAvailPct: 5,
+      ramWarningExitAvailPct: 10,
+      ramCriticalAvailPct: 2,
+      ramCriticalExitAvailPct: 6,
+    } as const;
+
+    // 7% available RAM with no native kernel pressure (Linux/Windows heartbeat omits host_memory_pressure)
+    // MUST stay "normal" under custom warn=5%/crit=2% rather than being forced to "critical".
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 7 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("normal");
+
+    // Ratio-derived pressure strings must also never override custom thresholds.
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        pressure: "critical",
+        pressureSource: "derived",
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 7 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("normal");
+
+    // Dropping below 2% enters critical; recovering to 7% (>= 6% crit exit) steps down to warning;
+    // two beats at 11% (>= 10% normal exit) return to normal.
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 1.5 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("critical");
+
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 7 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("warning");
+
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 11 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("warning");
+
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-linux",
+      {
+        swapUsedBytes: 0,
+        ramTotalBytes: 100 * GIB,
+        ramAvailableBytes: 11 * GIB,
+        policy: tightPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-linux", now)).toBe("normal");
+  });
 });

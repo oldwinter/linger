@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +27,15 @@ const (
 	treeKillWaitGrace = 250 * time.Millisecond
 	treePollInterval  = 25 * time.Millisecond
 )
+
+type processIdentityKey struct {
+	pid         int
+	startTimeNS int64
+}
+
+func identityKeyOf(ap *attributedProcess) processIdentityKey {
+	return processIdentityKey{pid: ap.raw.PID, startTimeNS: ap.raw.StartTimeNS}
+}
 
 // ExecuteAction runs one validated control action against LingerX resources.
 func (s *Service) ExecuteAction(ctx context.Context, req ActionRequest) (ActionResult, error) {
@@ -67,11 +75,22 @@ func (s *Service) execStopOperation(opID string) (ActionResult, error) {
 	if !found {
 		return ActionResult{}, fmt.Errorf("%w: %s", ErrOperationNotFound, opID)
 	}
-	confirmed := 1
-	if reap.Matched > 0 && reap.Matched-reap.Remaining > 0 {
-		confirmed = reap.Matched - reap.Remaining
+	var (
+		requested int
+		confirmed int
+		failed    int
+	)
+	if reap.Matched > 0 {
+		requested = reap.Matched
+		failed = max(reap.Remaining, 0)
+		confirmed = max(reap.Matched-failed, 0)
+	} else {
+		requested = 1
+		failed = max(reap.Remaining, 0)
+		if failed == 0 {
+			confirmed = 1
+		}
 	}
-	failed := reap.Remaining
 	var failures []ActionFailure
 	for _, surv := range reap.Survivors {
 		failures = append(failures, ActionFailure{
@@ -80,24 +99,35 @@ func (s *Service) execStopOperation(opID string) (ActionResult, error) {
 			Reason: "Descendant process remained alive after stop",
 		})
 	}
-	return ActionResult{
+	if failed > 0 && len(failures) == 0 {
+		failures = append(failures, ActionFailure{
+			Target: opID,
+			Code:   "process_still_alive",
+			Reason: "Descendant process remained alive after stop",
+		})
+	}
+	res := ActionResult{
 		OK:             failed == 0,
 		Partial:        failed > 0 && confirmed > 0,
 		Action:         ActionStopOperation,
-		RequestedCount: max(reap.Matched, 1),
+		RequestedCount: requested,
 		ConfirmedCount: confirmed,
 		FailedCount:    failed,
 		AffectedCount:  confirmed,
 		MessageKey:     actionMessageKey(ActionStopOperation, confirmed, failed),
 		Failures:       failures,
-	}, nil
+	}
+	if failed > 0 && confirmed == 0 && len(failures) > 0 {
+		res.ErrorCode = failures[0].Code
+	}
+	return res, nil
 }
 
-// isTargetStillEligible re-verifies real-time resident leases, active operation
-// membership, and foreign daemon protection right before delivering any signal
-// (both before SIGTERM and before SIGKILL escalation).
+// isTargetStillEligible re-verifies real-time resident leases (parked AND
+// actively reused), active operation membership, and foreign daemon protection
+// right before delivering any signal (both before SIGTERM and before SIGKILL).
 func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan bool) bool {
-	if ap == nil || !ap.canKill || ap.isForeignDaemon || !actproc.IsKillableOwnership(ap.ownershipSource) {
+	if ap == nil || !ap.canKill || ap.isForeignDaemon || ap.isResident || ap.category == CategoryParkedResidents || !actproc.IsKillableOwnership(ap.ownershipSource) {
 		return false
 	}
 	if requireOrphan && !ap.isOrphan {
@@ -107,7 +137,7 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 		return false
 	}
 
-	// Re-check foreign daemon liveness before signaling.
+	// Re-check foreign daemon liveness and missing-ownerPID safety before signaling.
 	ownerInst := envVal(ap.raw, actproc.EnvDaemonInstance)
 	ownerPID, _ := strconv.Atoi(envVal(ap.raw, actproc.EnvDaemonPID))
 	if ownerInst != "" && s.deps.DaemonInstanceID != "" && ownerInst != s.deps.DaemonInstanceID {
@@ -118,24 +148,29 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 		return false
 	}
 
-	// Re-check live residents (parked AND actively reused).
+	// Re-check ALL live residents (parked AND actively reused). Resident
+	// eviction must go exclusively through residentTable lock-held retiring so a
+	// parked -> take() reuse race can never kill an actively serving resident.
 	resIdx := buildLiveResidentIndex(s.collectLiveResidents())
 	opID := envVal(ap.raw, actproc.EnvOperationID)
 	if opID == "" {
 		opID = ap.operationID
 	}
-	if res, matched := resIdx.matchProcess(ap.raw, opID); matched {
-		if !res.Parked {
-			// Actively reused resident MUST NEVER be signaled by tree kill or orphan reap.
+	if _, matched := resIdx.matchProcess(ap.raw, opID); matched {
+		return false
+	}
+	if ap.raw.PPID > 1 {
+		if _, parentResident := resIdx.byPID[ap.raw.PPID]; parentResident {
 			return false
 		}
-		if requireOrphan {
-			// Parked resident is NOT an orphan.
+	}
+	for _, ancPID := range ap.ancestorPIDs {
+		if _, ancResident := resIdx.byPID[ancPID]; ancResident {
 			return false
 		}
 	}
 
-	// Re-check active operations so an operation target is never killed as an orphan.
+	// Re-check active operations so an operation target is never killed via raw tree signals.
 	if opID != "" && s.deps.ActiveOperations != nil {
 		for _, active := range s.deps.ActiveOperations() {
 			if active.OperationID == opID {
@@ -147,12 +182,18 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 	return true
 }
 
-func (s *Service) signalTargetVerified(ap *attributedProcess, force bool) error {
+func (s *Service) signalTargetVerified(ap *attributedProcess, force bool, requireOrphan bool) error {
+	revalidate := func() bool {
+		return s.isTargetStillEligible(ap, requireOrphan)
+	}
 	if s.deps.SignalVerifiedProcess != nil {
-		return s.deps.SignalVerifiedProcess(ap.raw.PID, ap.raw.StartTimeNS, force)
+		return s.deps.SignalVerifiedProcess(ap.raw.PID, ap.raw.StartTimeNS, force, revalidate)
 	}
 	if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
 		return ErrIdentityMismatch
+	}
+	if !revalidate() {
+		return ErrForbiddenTarget
 	}
 	return s.deps.SignalProcess(ap.raw.PID, force)
 }
@@ -169,7 +210,7 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 	attributed, _ := s.attributeProcesses(rawProcs, now)
 
 	target, ok := attributed[pid]
-	if !ok || !target.canKill || target.isForeignDaemon || !actproc.IsKillableOwnership(target.ownershipSource) || target.killScope != KillScopeTree {
+	if !ok || !s.isTargetStillEligible(target, false) {
 		return ActionResult{}, fmt.Errorf("%w: pid %d", ErrForbiddenTarget, pid)
 	}
 	if target.raw.StartTimeNS != startTimeNS {
@@ -179,15 +220,18 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 		return ActionResult{}, fmt.Errorf("%w: pid %d failed kernel identity verification", ErrIdentityMismatch, pid)
 	}
 
-	// Collect target and all verified killable descendants inside attributed map.
+	// Collect target and all verified killable descendants, deduplicated by (pid, start_time_ns).
 	subtree := collectAttributedSubtree(pid, attributed)
 	requested := len(subtree)
 	var failures []ActionFailure
-	failedPIDs := make(map[int]bool)
+	failedKeys := make(map[processIdentityKey]bool)
+	skippedProtected := make(map[processIdentityKey]bool)
 
 	for _, ap := range subtree {
+		key := identityKeyOf(ap)
 		if !s.isTargetStillEligible(ap, false) {
-			failedPIDs[ap.raw.PID] = true
+			skippedProtected[key] = true
+			failedKeys[key] = true
 			failures = append(failures, ActionFailure{
 				Target: strconv.Itoa(ap.raw.PID),
 				Code:   "target_protected",
@@ -195,12 +239,22 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 			})
 			continue
 		}
-		if sigErr := s.signalTargetVerified(ap, false); sigErr != nil {
+		if sigErr := s.signalTargetVerified(ap, false, false); sigErr != nil {
 			if errors.Is(sigErr, ErrIdentityMismatch) {
 				// Target already exited or PID changed before signal.
 				continue
 			}
-			failedPIDs[ap.raw.PID] = true
+			if errors.Is(sigErr, ErrForbiddenTarget) {
+				skippedProtected[key] = true
+				failedKeys[key] = true
+				failures = append(failures, ActionFailure{
+					Target: strconv.Itoa(ap.raw.PID),
+					Code:   "target_protected",
+					Reason: "Process became protected before signaling",
+				})
+				continue
+			}
+			failedKeys[key] = true
 			failures = append(failures, ActionFailure{
 				Target: strconv.Itoa(ap.raw.PID),
 				Code:   "signal_failed",
@@ -213,12 +267,17 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 
 	if force {
 		for _, ap := range subtree {
+			key := identityKeyOf(ap)
+			if skippedProtected[key] {
+				continue
+			}
 			if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
 				continue
 			}
 			if !s.isTargetStillEligible(ap, false) {
-				if !failedPIDs[ap.raw.PID] {
-					failedPIDs[ap.raw.PID] = true
+				skippedProtected[key] = true
+				if !failedKeys[key] {
+					failedKeys[key] = true
 					failures = append(failures, ActionFailure{
 						Target: strconv.Itoa(ap.raw.PID),
 						Code:   "target_protected",
@@ -227,13 +286,20 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 				}
 				continue
 			}
-			if sigErr := s.signalTargetVerified(ap, true); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
-				if !failedPIDs[ap.raw.PID] {
-					failedPIDs[ap.raw.PID] = true
+			if sigErr := s.signalTargetVerified(ap, true, false); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
+				code := "signal_failed"
+				reason := sigErr.Error()
+				if errors.Is(sigErr, ErrForbiddenTarget) {
+					skippedProtected[key] = true
+					code = "target_protected"
+					reason = "Process became protected before SIGKILL escalation"
+				}
+				if !failedKeys[key] {
+					failedKeys[key] = true
 					failures = append(failures, ActionFailure{
 						Target: strconv.Itoa(ap.raw.PID),
-						Code:   "signal_failed",
-						Reason: sigErr.Error(),
+						Code:   code,
+						Reason: reason,
 					})
 				}
 			}
@@ -244,13 +310,25 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 	confirmed := 0
 	var reclaimedBytes int64
 	exitedPIDs := make([]int, 0, len(subtree))
+	var pruneEntries []actproc.TrackedLineageEntry
 	for _, ap := range subtree {
+		key := identityKeyOf(ap)
+		if skippedProtected[key] {
+			continue
+		}
 		if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
 			confirmed++
+			delete(failedKeys, key)
 			reclaimedBytes += max(ap.raw.MemoryBytes, 0)
 			exitedPIDs = append(exitedPIDs, ap.raw.PID)
-		} else if !failedPIDs[ap.raw.PID] {
-			failedPIDs[ap.raw.PID] = true
+			if ap.raw.StartToken != "" {
+				pruneEntries = append(pruneEntries, actproc.TrackedLineageEntry{
+					PID:        ap.raw.PID,
+					StartToken: ap.raw.StartToken,
+				})
+			}
+		} else if !failedKeys[key] {
+			failedKeys[key] = true
 			failures = append(failures, ActionFailure{
 				Target: strconv.Itoa(ap.raw.PID),
 				Code:   "process_still_alive",
@@ -266,9 +344,12 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 		}
 		s.recomputeOrphanCacheLocked()
 		s.stateMu.Unlock()
+		if len(pruneEntries) > 0 && s.deps.PruneDeadLineage != nil {
+			s.deps.PruneDeadLineage(pruneEntries)
+		}
 	}
 
-	failed := len(failedPIDs)
+	failed := len(failedKeys)
 	actionName := ActionTerminateTree
 	if force {
 		actionName = ActionKillTree
@@ -285,24 +366,16 @@ func (s *Service) execSignalTree(pid int, startTimeNS int64, force bool) (Action
 		MessageKey:             actionMessageKey(actionName, confirmed, failed),
 		Failures:               failures,
 	}
-	if failed > 0 && confirmed == 0 {
+	if failed > 0 && confirmed == 0 && len(failures) > 0 {
 		res.ErrorCode = failures[0].Code
 	}
 	return res, nil
 }
 
 func (s *Service) execReapOrphans() (ActionResult, error) {
-	// Step 1: Reap stale dead-daemon orphans via unified explicit-ownership reaper.
-	taskWorkspacesRoot := ""
-	if strings.TrimSpace(s.deps.StateDirectory) != "" {
-		taskWorkspacesRoot = filepath.Join(s.deps.StateDirectory, "task-workspaces")
-	}
-	staleReport := s.deps.ReapStaleOrphans(s.deps.DaemonInstanceID, s.deps.DaemonPID, taskWorkspacesRoot)
-	staleConfirmed := max(staleReport.Matched-staleReport.Remaining, 0)
-
-	// Step 2: Perform a FRESH scan + attribution (never reuse a pre-reap candidate
-	// list) so live residents, newly started operations, and foreign daemons are
-	// evaluated with current liveness before any signal is sent.
+	// Unified single attributed pass covering dead-daemon orphans, ended-op
+	// orphans, and persisted lineage registry orphans through strict per-PID
+	// identity verification and live resident / foreign-daemon guards.
 	rawProcs, err := s.deps.ScanHostProcesses()
 	if err != nil {
 		return ActionResult{}, err
@@ -310,22 +383,32 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 	now := s.now()
 	attributed, _ := s.attributeProcesses(rawProcs, now)
 
-	var orphanTargets []*attributedProcess
+	tracked := make(map[processIdentityKey]*attributedProcess)
+	var initialTargets []*attributedProcess
 	for _, ap := range attributed {
-		if ap.isOrphan && ap.canKill && !ap.isForeignDaemon && actproc.IsKillableOwnership(ap.ownershipSource) && ap.killScope == KillScopeTree {
-			orphanTargets = append(orphanTargets, ap)
-		}
-	}
-
-	var failures []ActionFailure
-	failedPIDs := make(map[int]bool)
-
-	for _, ap := range orphanTargets {
 		if !s.isTargetStillEligible(ap, true) {
 			continue
 		}
-		if sigErr := s.signalTargetVerified(ap, false); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
-			failedPIDs[ap.raw.PID] = true
+		key := identityKeyOf(ap)
+		if _, exists := tracked[key]; exists {
+			continue
+		}
+		tracked[key] = ap
+		initialTargets = append(initialTargets, ap)
+	}
+
+	var failures []ActionFailure
+	failedKeys := make(map[processIdentityKey]bool)
+	skippedProtected := make(map[processIdentityKey]bool)
+
+	for _, ap := range initialTargets {
+		key := identityKeyOf(ap)
+		if sigErr := s.signalTargetVerified(ap, false, true); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
+			if errors.Is(sigErr, ErrForbiddenTarget) {
+				skippedProtected[key] = true
+				continue
+			}
+			failedKeys[key] = true
 			failures = append(failures, ActionFailure{
 				Target: strconv.Itoa(ap.raw.PID),
 				Code:   "signal_failed",
@@ -334,23 +417,53 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 		}
 	}
 
-	if len(orphanTargets) > 0 {
-		waitSubtreeExit(s.deps.VerifyProcessIdentity, orphanTargets, treeTermWaitGrace)
+	if len(initialTargets) > 0 {
+		waitSubtreeExit(s.deps.VerifyProcessIdentity, initialTargets, treeTermWaitGrace)
 
-		// Escalate to SIGKILL only for verified survivors that STILL pass fresh
-		// identity + ownership + resident/foreign-daemon protection checks.
-		escalated := false
-		for _, ap := range orphanTargets {
+		// Re-scan and re-attribute before SIGKILL so any process whose ownership
+		// or resident lease changed is removed from escalation, while newly
+		// spawned eligible orphan descendants are picked up and deduplicated by
+		// (pid, start_time_ns).
+		escalateTargets := make(map[processIdentityKey]*attributedProcess)
+		if rescanProcs, scanErr := s.deps.ScanHostProcesses(); scanErr == nil {
+			rescanAttr, _ := s.attributeProcesses(rescanProcs, s.now())
+			for _, ap := range rescanAttr {
+				if !s.isTargetStillEligible(ap, true) {
+					continue
+				}
+				if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
+					continue
+				}
+				key := identityKeyOf(ap)
+				if skippedProtected[key] {
+					continue
+				}
+				tracked[key] = ap
+				escalateTargets[key] = ap
+			}
+			// Drop from escalation any previously tracked target that is no longer
+			// classified as a killable orphan in the fresh scan.
+			for key, prev := range tracked {
+				if _, stillOrphan := escalateTargets[key]; !stillOrphan && s.deps.VerifyProcessIdentity(prev.raw.PID, prev.raw.StartTimeNS) {
+					skippedProtected[key] = true
+					delete(failedKeys, key)
+				}
+			}
+		}
+
+		var escalated []*attributedProcess
+		for key, ap := range escalateTargets {
 			if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
 				continue
 			}
-			if !s.isTargetStillEligible(ap, true) {
-				continue
-			}
-			escalated = true
-			if sigErr := s.signalTargetVerified(ap, true); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
-				if !failedPIDs[ap.raw.PID] {
-					failedPIDs[ap.raw.PID] = true
+			if sigErr := s.signalTargetVerified(ap, true, true); sigErr != nil && !errors.Is(sigErr, ErrIdentityMismatch) {
+				if errors.Is(sigErr, ErrForbiddenTarget) {
+					skippedProtected[key] = true
+					delete(failedKeys, key)
+					continue
+				}
+				if !failedKeys[key] {
+					failedKeys[key] = true
 					failures = append(failures, ActionFailure{
 						Target: strconv.Itoa(ap.raw.PID),
 						Code:   "signal_failed",
@@ -358,20 +471,35 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 					})
 				}
 			}
+			escalated = append(escalated, ap)
 		}
-		if escalated {
-			waitSubtreeExit(s.deps.VerifyProcessIdentity, orphanTargets, treeKillWaitGrace)
+		if len(escalated) > 0 {
+			waitSubtreeExit(s.deps.VerifyProcessIdentity, escalated, treeKillWaitGrace)
 		}
 	}
 
-	// Count ONLY confirmed-exited targets and build truthful remaining orphan cache.
-	extraConfirmed := 0
+	// Count ONLY deduplicated (pid, start_time_ns) targets that were actually
+	// eligible and are confirmed exited; rebuild knownOrphans truthfully.
+	requested := 0
+	confirmed := 0
 	var reclaimedBytes int64
 	survivingOrphans := make(map[int]trackedOrphan)
-	for _, ap := range orphanTargets {
+	var pruneEntries []actproc.TrackedLineageEntry
+	for key, ap := range tracked {
+		if skippedProtected[key] {
+			continue
+		}
+		requested++
 		if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
-			extraConfirmed++
+			confirmed++
+			delete(failedKeys, key)
 			reclaimedBytes += max(ap.raw.MemoryBytes, 0)
+			if ap.raw.StartToken != "" {
+				pruneEntries = append(pruneEntries, actproc.TrackedLineageEntry{
+					PID:        ap.raw.PID,
+					StartToken: ap.raw.StartToken,
+				})
+			}
 			continue
 		}
 		// Still alive after reap attempt: keep in knownOrphans truthfully!
@@ -379,39 +507,24 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 			survivingOrphans[ap.raw.PID] = trackedOrphan{
 				pid:         ap.raw.PID,
 				startTimeNS: ap.raw.StartTimeNS,
+				startToken:  ap.raw.StartToken,
+				operationID: ap.operationID,
 				memoryBytes: ap.raw.MemoryBytes,
 				observedAt:  now,
 			}
-			if !failedPIDs[ap.raw.PID] {
-				failedPIDs[ap.raw.PID] = true
-				failures = append(failures, ActionFailure{
-					Target: strconv.Itoa(ap.raw.PID),
-					Code:   "process_still_alive",
-					Reason: "Orphan process remained alive after SIGKILL",
-				})
-			}
+		}
+		if !failedKeys[key] {
+			failedKeys[key] = true
+			failures = append(failures, ActionFailure{
+				Target: strconv.Itoa(ap.raw.PID),
+				Code:   "process_still_alive",
+				Reason: "Orphan process remained alive after SIGKILL",
+			})
 		}
 	}
-	for _, surv := range staleReport.Survivors {
-		if _, exists := survivingOrphans[surv.PID]; exists {
-			continue
-		}
-		if startNS, memBytes, ok := lookupSingleProcessBasicPlatform(surv.PID); ok {
-			survivingOrphans[surv.PID] = trackedOrphan{
-				pid:         surv.PID,
-				startTimeNS: startNS,
-				memoryBytes: memBytes,
-				observedAt:  now,
-			}
-			if !failedPIDs[surv.PID] {
-				failedPIDs[surv.PID] = true
-				failures = append(failures, ActionFailure{
-					Target: strconv.Itoa(surv.PID),
-					Code:   "process_still_alive",
-					Reason: "Stale orphan process remained alive after SIGKILL",
-				})
-			}
-		}
+
+	if len(pruneEntries) > 0 && s.deps.PruneDeadLineage != nil {
+		s.deps.PruneDeadLineage(pruneEntries)
 	}
 
 	// Refresh cached orphan state truthfully from actual remaining survivors
@@ -421,23 +534,21 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 	s.recomputeOrphanCacheLocked()
 	s.stateMu.Unlock()
 
-	totalConfirmed := staleConfirmed + extraConfirmed
-	totalFailed := len(failedPIDs)
-	totalRequested := staleReport.Matched + len(orphanTargets)
+	totalFailed := len(failedKeys)
 	res := ActionResult{
 		OK:                     totalFailed == 0,
-		Partial:                totalFailed > 0 && totalConfirmed > 0,
+		Partial:                totalFailed > 0 && confirmed > 0,
 		Action:                 ActionReapOrphans,
-		RequestedCount:         totalRequested,
-		ConfirmedCount:         totalConfirmed,
+		RequestedCount:         requested,
+		ConfirmedCount:         confirmed,
 		FailedCount:            totalFailed,
-		AffectedCount:          totalConfirmed,
-		OrphansReaped:          totalConfirmed,
+		AffectedCount:          confirmed,
+		OrphansReaped:          confirmed,
 		ReclaimedBytesEstimate: reclaimedBytes,
-		MessageKey:             actionMessageKey(ActionReapOrphans, totalConfirmed, totalFailed),
+		MessageKey:             actionMessageKey(ActionReapOrphans, confirmed, totalFailed),
 		Failures:               failures,
 	}
-	if totalFailed > 0 && totalConfirmed == 0 {
+	if totalFailed > 0 && confirmed == 0 && len(failures) > 0 {
 		res.ErrorCode = failures[0].Code
 	}
 	return res, nil
@@ -452,14 +563,14 @@ func (s *Service) execEvictIdleResidents() (ActionResult, error) {
 		}, nil
 	}
 
-	// Measure parked resident memory BEFORE eviction so reclaimed estimate only
-	// counts confirmed evicted residents.
-	var parkedProcs []*attributedProcess
+	// Measure parked resident memory BEFORE eviction, deduplicated by
+	// (pid, start_time_ns), so reclaimed estimate counts ONLY confirmed exits.
+	parkedProcs := make(map[processIdentityKey]*attributedProcess)
 	if rawProcs, err := s.deps.ScanHostProcesses(); err == nil {
 		attributed, _ := s.attributeProcesses(rawProcs, s.now())
 		for _, ap := range attributed {
 			if ap.category == CategoryParkedResidents {
-				parkedProcs = append(parkedProcs, ap)
+				parkedProcs[identityKeyOf(ap)] = ap
 			}
 		}
 	}
@@ -495,12 +606,6 @@ func (s *Service) execEvictIdleResidents() (ActionResult, error) {
 	if confirmed > 0 {
 		for _, ap := range parkedProcs {
 			if !s.deps.VerifyProcessIdentity(ap.raw.PID, ap.raw.StartTimeNS) {
-				reclaimedBytes += max(ap.raw.MemoryBytes, 0)
-			}
-		}
-		// Fallback estimate if OS scan didn't capture synthetic mock resident PIDs.
-		if reclaimedBytes == 0 && failed == 0 && len(parkedProcs) > 0 {
-			for _, ap := range parkedProcs {
 				reclaimedBytes += max(ap.raw.MemoryBytes, 0)
 			}
 		}
@@ -610,7 +715,7 @@ func (s *Service) execOneClickRelief(ctx context.Context) (ActionResult, error) 
 	)
 
 	// Step 1: Compute and reap ONLY verified orphans using fresh live active
-	// operations & live resident lease snapshots (never touches reused residents).
+	// operations & live resident lease snapshots (never touches residents).
 	if res, err := s.execReapOrphans(); err != nil {
 		totalRequested++
 		totalFailed++
@@ -624,8 +729,7 @@ func (s *Service) execOneClickRelief(ctx context.Context) (ActionResult, error) 
 		failures = append(failures, res.Failures...)
 	}
 
-	// Step 2: Evict parked idle residents (active leased residents are already
-	// outside the parked table and untouched).
+	// Step 2: Evict parked idle residents through residentTable lock-held retiring.
 	if res, err := s.execEvictIdleResidents(); err != nil {
 		totalRequested++
 		totalFailed++
@@ -704,7 +808,7 @@ func collectAttributedSubtree(rootPID int, attributed map[int]*attributedProcess
 	for {
 		added := false
 		for pid, ap := range attributed {
-			if _, ok := selected[pid]; ok || !ap.canKill || ap.isForeignDaemon || !actproc.IsKillableOwnership(ap.ownershipSource) || ap.killScope != KillScopeTree {
+			if _, ok := selected[pid]; ok || !ap.canKill || ap.isForeignDaemon || ap.isResident || ap.category == CategoryParkedResidents || !actproc.IsKillableOwnership(ap.ownershipSource) || ap.killScope != KillScopeTree {
 				continue
 			}
 			if _, parentSelected := selected[ap.raw.PPID]; parentSelected {
@@ -716,8 +820,14 @@ func collectAttributedSubtree(rootPID int, attributed map[int]*attributedProcess
 			break
 		}
 	}
+	seenID := make(map[processIdentityKey]bool, len(selected))
 	out := make([]*attributedProcess, 0, len(selected))
 	for _, ap := range selected {
+		key := identityKeyOf(ap)
+		if seenID[key] {
+			continue
+		}
+		seenID[key] = true
 		out = append(out, ap)
 	}
 	return out

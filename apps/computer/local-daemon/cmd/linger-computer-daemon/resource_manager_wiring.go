@@ -175,152 +175,27 @@ func unloadDaemonModels(
 	targetID = strings.TrimSpace(targetID)
 	deadline := time.Now().Add(15 * time.Second)
 
-	unloadSpeech := func(exactModel string) {
-		if localSpeech == nil {
-			if exactModel != "" {
-				report.Requested++
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "speech:" + exactModel,
-					Code:   "model_not_found",
-					Reason: "Local speech runtime is unavailable",
-				})
+	mergeSidecarResult := func(prefix string, res rmmodels.SidecarIdleUnloadResult) {
+		report.Requested += res.Requested
+		report.Confirmed += res.Confirmed
+		report.SkippedBusy += res.SkippedBusy
+		report.Failed += res.Failed
+		report.ReclaimedBytes += res.ReclaimedBytes
+		if res.Failed > 0 {
+			target := prefix
+			if res.ActiveModel != "" {
+				target = prefix + ":" + res.ActiveModel
 			}
-			return
-		}
-		snap := localSpeech.Snapshot()
-		if snap == nil || snap.Runtime == nil || snap.Runtime.ActiveModel == "" {
-			if exactModel != "" {
-				report.Requested++
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "speech:" + exactModel,
-					Code:   "model_not_found",
-					Reason: "Target local speech model is not loaded",
-				})
-			}
-			return
-		}
-		if exactModel != "" && snap.Runtime.ActiveModel != exactModel {
-			report.Requested++
-			report.Failed++
-			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-				Target: "speech:" + exactModel,
-				Code:   "model_not_found",
-				Reason: "Target local speech model does not match active model",
-			})
-			return
-		}
-		report.Requested++
-		if localSpeech.IsBusy() {
-			report.SkippedBusy++
-			if exactModel != "" {
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "speech:" + snap.Runtime.ActiveModel,
-					Code:   "model_busy",
-					Reason: "Local speech model is currently busy",
-				})
-			}
-			return
-		}
-		memBytes := uint64ToInt64(snap.Runtime.VramUsedBytes + snap.Runtime.RamUsedBytes)
-		refusal, answered := localSpeech.Act(ctx, rmmodels.SpeechAction{Name: rmmodels.SpeechActionUnload}, deadline)
-		if !answered || refusal != nil {
-			report.Failed++
-			code := "model_unload_failed"
-			reason := "Local speech unload failed or timed out"
-			if refusal != nil {
-				if refusal.Code != "" {
-					code = refusal.Code
-				}
-				if strings.TrimSpace(refusal.Detail) != "" {
-					reason = strings.TrimSpace(refusal.Detail)
-				}
+			code := res.FailureCode
+			if code == "" {
+				code = "model_unload_failed"
 			}
 			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-				Target: "speech:" + snap.Runtime.ActiveModel,
+				Target: target,
 				Code:   code,
-				Reason: reason,
+				Reason: res.FailureReason,
 			})
-			return
 		}
-		report.Confirmed++
-		report.ReclaimedBytes += memBytes
-	}
-
-	unloadTts := func(exactModel string) {
-		if localTts == nil {
-			if exactModel != "" {
-				report.Requested++
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "tts:" + exactModel,
-					Code:   "model_not_found",
-					Reason: "Local TTS runtime is unavailable",
-				})
-			}
-			return
-		}
-		snap := localTts.Snapshot()
-		if snap == nil || snap.Runtime == nil || snap.Runtime.ActiveModel == "" {
-			if exactModel != "" {
-				report.Requested++
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "tts:" + exactModel,
-					Code:   "model_not_found",
-					Reason: "Target local TTS model is not loaded",
-				})
-			}
-			return
-		}
-		if exactModel != "" && snap.Runtime.ActiveModel != exactModel {
-			report.Requested++
-			report.Failed++
-			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-				Target: "tts:" + exactModel,
-				Code:   "model_not_found",
-				Reason: "Target local TTS model does not match active model",
-			})
-			return
-		}
-		report.Requested++
-		if localTts.IsBusy() {
-			report.SkippedBusy++
-			if exactModel != "" {
-				report.Failed++
-				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-					Target: "tts:" + snap.Runtime.ActiveModel,
-					Code:   "model_busy",
-					Reason: "Local TTS model is currently busy",
-				})
-			}
-			return
-		}
-		memBytes := uint64ToInt64(snap.Runtime.VramUsedBytes + snap.Runtime.RamUsedBytes)
-		refusal, answered := localTts.Act(ctx, rmmodels.TtsAction{Name: rmmodels.TtsActionUnload}, deadline)
-		if !answered || refusal != nil {
-			report.Failed++
-			code := "model_unload_failed"
-			reason := "Local TTS unload failed or timed out"
-			if refusal != nil {
-				if refusal.Code != "" {
-					code = refusal.Code
-				}
-				if strings.TrimSpace(refusal.Detail) != "" {
-					reason = strings.TrimSpace(refusal.Detail)
-				}
-			}
-			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
-				Target: "tts:" + snap.Runtime.ActiveModel,
-				Code:   code,
-				Reason: reason,
-			})
-			return
-		}
-		report.Confirmed++
-		report.ReclaimedBytes += memBytes
 	}
 
 	mergeLLMReport := func(llmRep rmmodels.IdleModelUnloadReport) {
@@ -340,11 +215,11 @@ func unloadDaemonModels(
 
 	if targetID != "" {
 		if exactSpeech, ok := strings.CutPrefix(targetID, "speech:"); ok {
-			unloadSpeech(exactSpeech)
+			mergeSidecarResult("speech", localSpeech.UnloadIdleByID(ctx, exactSpeech, true, deadline))
 			return report
 		}
 		if exactTts, ok := strings.CutPrefix(targetID, "tts:"); ok {
-			unloadTts(exactTts)
+			mergeSidecarResult("tts", localTts.UnloadIdleByID(ctx, exactTts, true, deadline))
 			return report
 		}
 		if localModels != nil {
@@ -364,8 +239,12 @@ func unloadDaemonModels(
 	if localModels != nil {
 		mergeLLMReport(localModels.UnloadIdleModels(ctx, ""))
 	}
-	unloadSpeech("")
-	unloadTts("")
+	if localSpeech != nil {
+		mergeSidecarResult("speech", localSpeech.UnloadIdleByID(ctx, "", false, deadline))
+	}
+	if localTts != nil {
+		mergeSidecarResult("tts", localTts.UnloadIdleByID(ctx, "", false, deadline))
+	}
 	return report
 }
 

@@ -391,9 +391,9 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.deferExternalMCP = usesMinimalSkillIndex(spec)
 	proc.pendingCreate = spec.AssignSessionID != ""
 	proc.setModel(plan.spec.Model)
+	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))
 	proc.res.bind(plan.sessionDir, p.profile)
 	proc.res.bindProcess(proc.pid, "pi", proc.alive)
-	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))
 	return proc, nil
 }
 

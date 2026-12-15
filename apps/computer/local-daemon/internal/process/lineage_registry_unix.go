@@ -249,11 +249,15 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 		byPID[p.PID] = p
 	}
 	selfPID := os.Getpid()
+	currentInstance := tags.DaemonInstance
+	if currentInstance == "" {
+		currentInstance = CurrentDaemonInstanceID()
+	}
 	ancestors := buildAncestors(selfPID, byPID)
-	matched := make(map[int]lineageProcessInfo)
+	matched := make(map[int]matchedLineageTarget)
 	if rootPID > 1 {
 		if p, ok := byPID[rootPID]; ok && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
-			matched[p.PID] = p
+			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 		}
 	}
 	if tags.OperationID != "" {
@@ -262,7 +266,7 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 				continue
 			}
 			if p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID {
-				matched[p.PID] = p
+				matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
 			}
 		}
 		for _, entry := range lineageRegistry.snapshotEntries() {
@@ -270,23 +274,31 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 				continue
 			}
 			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
-				matched[p.PID] = p
+				matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 			}
 		}
 	}
 	if len(matched) == 0 {
 		return
 	}
-	expandDescendants(snapshot, matched, selfPID, ancestors)
+	expandDescendants(
+		snapshot,
+		byPID,
+		matched,
+		selfPID,
+		currentInstance,
+		ancestors,
+	)
 	if tags.DaemonInstance == "" {
-		tags.DaemonInstance = CurrentDaemonInstanceID()
+		tags.DaemonInstance = currentInstance
 	}
 	if tags.DaemonPID <= 1 {
 		tags.DaemonPID = selfPID
 	}
 	now := time.Now().UTC()
 	batch := make([]lineageRegistryEntry, 0, len(matched))
-	for _, p := range matched {
+	for _, target := range matched {
+		p := target.info
 		batch = append(batch, lineageRegistryEntry{
 			PID:            p.PID,
 			StartToken:     p.StartToken,

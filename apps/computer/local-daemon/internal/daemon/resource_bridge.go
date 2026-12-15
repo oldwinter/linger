@@ -82,24 +82,32 @@ func (d *Daemon) CancelOperationByID(opID, reason string) (bool, bridgeproc.Reap
 	}
 
 	payload, _ := json.Marshal(map[string]string{"reason": reason})
+	var contextViewRef json.RawMessage
+	if strings.TrimSpace(identity.ContextViewRef) != "" {
+		contextViewRef = json.RawMessage(identity.ContextViewRef)
+	}
 	cmd := protocol.Command{
-		Type:               protocol.CommandOperationCancel,
-		ProtocolVersion:    identity.ProtocolVersion,
-		HostAccess:         identity.HostAccess,
-		TenantID:           identity.TenantID,
-		RunnerID:           identity.RunnerID,
-		OwnerActorID:       identity.OwnerActorID,
-		RegistrationID:     identity.RegistrationID,
-		AssignmentRevision: identity.AssignmentRevision,
-		AgentID:            identity.AgentID,
-		OperationID:        identity.OperationID,
-		ConnectionEpoch:    identity.ConnectionEpoch,
-		RunnerRevision:     identity.RunnerRevision,
-		Generation:         identity.Generation,
-		ExecutionLeaseID:   identity.ExecutionLeaseID,
-		WorkspaceGrantID:   identity.WorkspaceGrantID,
-		RuntimeType:        identity.RuntimeType,
-		Payload:            payload,
+		Type:                protocol.CommandOperationCancel,
+		ProtocolVersion:     identity.ProtocolVersion,
+		HostAccess:          identity.HostAccess,
+		TenantID:            identity.TenantID,
+		RunnerID:            identity.RunnerID,
+		OwnerActorID:        identity.OwnerActorID,
+		RegistrationID:      identity.RegistrationID,
+		AssignmentRevision:  identity.AssignmentRevision,
+		AgentID:             identity.AgentID,
+		OperationID:         identity.OperationID,
+		ConnectionEpoch:     identity.ConnectionEpoch,
+		RunnerRevision:      identity.RunnerRevision,
+		Generation:          identity.Generation,
+		ExecutionLeaseID:    identity.ExecutionLeaseID,
+		WorkspaceGrantID:    identity.WorkspaceGrantID,
+		RuntimeType:         identity.RuntimeType,
+		OperationKind:       identity.OperationKind,
+		ExecutionContextKey: identity.ExecutionContextKey,
+		RuntimeInstanceID:   identity.RuntimeInstanceID,
+		ContextViewRef:      contextViewRef,
+		Payload:             payload,
 	}
 	if err := d.handleOperationCancel(cmd); err != nil {
 		return true, bridgeproc.ReapReport{}, err

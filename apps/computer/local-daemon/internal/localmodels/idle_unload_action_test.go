@@ -129,3 +129,140 @@ func TestUnloadIdleModelsProtectsActiveLeasesPinnedAndExactID(t *testing.T) {
 		t.Fatalf("failed targeted unload report = %+v", errRep)
 	}
 }
+
+func TestUnloadIdleModelsHoldsUnloadingReservationThroughFinalize(t *testing.T) {
+	unloadHookStarted := make(chan struct{})
+	releaseUnloadHook := make(chan struct{})
+	sawUnloadingDuringFinalize := false
+
+	backend := &stubIdleUnloadBackend{}
+	var lib *Library
+	lib = New(Options{
+		ActionTimeout: time.Second,
+		Backends:      []LocalModelBackend{backend},
+		OnModelUnloaded: func(modelID string) {
+			lib.mu.Lock()
+			_, stillUnloading := lib.unloading[modelID]
+			row := lib.rowByIDLocked(modelID)
+			rowState := ""
+			if row != nil {
+				rowState = row.State
+			}
+			lib.mu.Unlock()
+			sawUnloadingDuringFinalize = stillUnloading && rowState == "idle"
+			close(unloadHookStarted)
+			<-releaseUnloadHook
+		},
+	})
+	defer lib.Close()
+
+	lib.mu.Lock()
+	lib.current = &wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{ID: "qwen3-atomic", Name: "Qwen3 Atomic", Engine: "stub", State: "loaded", MemoryBytes: 2 << 30},
+		},
+	}
+	lib.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var rep IdleModelUnloadReport
+	go func() {
+		defer wg.Done()
+		rep = lib.UnloadIdleModels(context.Background(), "qwen3-atomic")
+	}()
+
+	<-unloadHookStarted
+	// While finalizeUnloadedModels is still running, l.unloading MUST still hold
+	// the reservation so concurrent unload/load calls see the model as unloading.
+	if lib.CanUnloadIdle("qwen3-atomic") {
+		t.Fatal("expected CanUnloadIdle=false while finalizeUnloadedModels is still in progress")
+	}
+	close(releaseUnloadHook)
+	wg.Wait()
+
+	if rep.Confirmed != 1 || rep.Failed != 0 {
+		t.Fatalf("unexpected unload report: %+v", rep)
+	}
+	if !sawUnloadingDuringFinalize {
+		t.Fatal("expected l.unloading to stay held until after markModelsUnloaded wrote state=idle")
+	}
+	lib.mu.Lock()
+	_, stillReserved := lib.unloading["qwen3-atomic"]
+	lib.mu.Unlock()
+	if stillReserved {
+		t.Fatal("expected l.unloading reservation released after finalize completed")
+	}
+}
+
+func TestSpeechAndTtsUnloadIdleByIDRejectsEmptyMismatchAndBusyAtomically(t *testing.T) {
+	speech := NewSpeech(SpeechOptions{})
+	defer speech.Close()
+	speech.mu.Lock()
+	speech.current = &wire.LocalSpeechSnapshot{
+		Available: true,
+		Runtime: &wire.LocalSpeechRuntime{
+			ActiveModel:   "whisper-small",
+			RamUsedBytes:  512 << 20,
+			VramUsedBytes: 256 << 20,
+		},
+	}
+	speech.mu.Unlock()
+
+	tts := NewTts(TtsOptions{})
+	defer tts.Close()
+	tts.mu.Lock()
+	tts.current = &wire.LocalTtsSnapshot{
+		Available: true,
+		Runtime: &wire.LocalTtsRuntime{
+			ActiveModel:   "kokoro-82m",
+			RamUsedBytes:  300 << 20,
+			VramUsedBytes: 200 << 20,
+		},
+	}
+	tts.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	// 1. Empty suffix with requireExact=true MUST be rejected (never wildcard-unload).
+	if res := speech.UnloadIdleByID(context.Background(), "", true, deadline); res.Failed != 1 || res.FailureCode != "invalid_model_id" {
+		t.Fatalf("empty speech target = %+v, want invalid_model_id", res)
+	}
+	if res := tts.UnloadIdleByID(context.Background(), "   ", true, deadline); res.Failed != 1 || res.FailureCode != "invalid_model_id" {
+		t.Fatalf("empty tts target = %+v, want invalid_model_id", res)
+	}
+
+	// 2. Mismatched exact ID MUST fail with model_not_found.
+	if res := speech.UnloadIdleByID(context.Background(), "whisper-large", true, deadline); res.Failed != 1 || res.FailureCode != "model_not_found" {
+		t.Fatalf("mismatched speech target = %+v, want model_not_found", res)
+	}
+	if res := tts.UnloadIdleByID(context.Background(), "other-tts", true, deadline); res.Failed != 1 || res.FailureCode != "model_not_found" {
+		t.Fatalf("mismatched tts target = %+v, want model_not_found", res)
+	}
+
+	// 3. Concurrent active transcribe / synthesize leases MUST block atomic unload cleanly under -race.
+	releaseSpeech := speech.trackActiveTranscribe()
+	releaseTts := tts.trackActiveSynthesize()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res := speech.UnloadIdleByID(context.Background(), "whisper-small", true, deadline)
+			if res.Confirmed != 0 || res.SkippedBusy != 1 || res.FailureCode != "model_busy" {
+				t.Errorf("busy speech unload = %+v, want model_busy", res)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			res := tts.UnloadIdleByID(context.Background(), "kokoro-82m", true, deadline)
+			if res.Confirmed != 0 || res.SkippedBusy != 1 || res.FailureCode != "model_busy" {
+				t.Errorf("busy tts unload = %+v, want model_busy", res)
+			}
+		}()
+	}
+	wg.Wait()
+	releaseSpeech()
+	releaseTts()
+}

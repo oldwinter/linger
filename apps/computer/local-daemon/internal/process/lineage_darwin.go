@@ -179,6 +179,9 @@ func lookupProcessStartToken(pid int) (string, bool) {
 	if kp == nil || kp.Proc.P_stat == darwinProcZombie || int(kp.Proc.P_pid) != pid {
 		return "", false
 	}
+	if kp.Eproc.Ucred.Uid != uint32(os.Getuid()) {
+		return "", false
+	}
 	return formatDarwinStartToken(kp.Proc.P_starttime)
 }
 
@@ -188,4 +191,22 @@ func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	}
 	token, ok := lookupProcessStartToken(pid)
 	return ok && token == expectedStartToken
+}
+
+func signalVerifiedLineageProcess(
+	pid int,
+	expectedStartToken string,
+	sig syscall.Signal,
+	revalidate func() bool,
+) bool {
+	if pid <= 1 || expectedStartToken == "" {
+		return false
+	}
+	if !verifyProcessIdentity(pid, expectedStartToken) {
+		return false
+	}
+	if revalidate != nil && !revalidate() {
+		return false
+	}
+	return syscall.Kill(pid, sig) == nil
 }

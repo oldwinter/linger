@@ -65,16 +65,14 @@ func IsRecentlyFinishedOperation(opID string, now time.Time, grace time.Duration
 	return now.Sub(ts) <= grace
 }
 
-func reapFinishedOperationLineage(operationID string, spec opprov.OperationSpec) {
+func reapFinishedOperationLineage(operationID string, _ opprov.OperationSpec) {
 	RecordRecentlyFinishedOperation(operationID, time.Now())
 	if operationID == "" || opnative.HasLiveResidentWithLineageOpID(operationID) {
 		return
 	}
-	worktreePath := spec.WorkingDirectory
-	if spec.WorktreeIsolation != nil && spec.WorktreeIsolation.Path != "" {
-		worktreePath = spec.WorktreeIsolation.Path
-	}
-	report := opproc.ReapOperationLineage(operationID, worktreePath)
+	// Never pass path-based reaping targets: operation hygiene strictly reaps
+	// processes with explicit verifiable LingerX ownership (IsKillableOwnership).
+	report := opproc.ReapOperationLineage(operationID, "")
 	if report.Matched > 0 {
 		slog.Info("runner.operation.lineage_reaped",
 			"operation_id", operationID,

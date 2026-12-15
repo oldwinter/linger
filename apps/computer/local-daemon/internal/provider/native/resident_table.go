@@ -151,14 +151,16 @@ type residentStopCall struct {
 
 // bind fixes the process's key and its Context and Agent scope.
 func (r *residency) bind(key string, profile Profile) {
-	r.key, r.contextKey, r.agentID = key, profile.ContextKey, profile.AgentID
-	r.credential = profile.AntigravityCredential
 	opID := lineageOpIDFromEnvMap(profile.Env)
 	if opID == "" {
 		opID = strings.TrimSpace(profile.TaskID)
 	}
-	r.lineageOpID = opID
 	r.mu.Lock()
+	r.key = key
+	r.contextKey = profile.ContextKey
+	r.agentID = profile.AgentID
+	r.credential = profile.AntigravityCredential
+	r.lineageOpID = opID
 	r.consumerOpID = opID
 	r.parked = false
 	r.mu.Unlock()
@@ -264,19 +266,33 @@ func (r *residency) unregisterLineageOp() {
 // so residency can hold `.resident_lock` while parked and match targeted prune
 // stops across every provider.
 func (r *residency) bindRuntimeHome(home string) {
-	r.runtimeHome = cleanRuntimeHome(home)
+	cleaned := cleanRuntimeHome(home)
+	r.mu.Lock()
+	r.runtimeHome = cleaned
+	r.mu.Unlock()
+}
+
+func (r *residency) runtimeHomeValue() string {
+	r.mu.Lock()
+	home := r.runtimeHome
+	r.mu.Unlock()
+	return home
 }
 
 func (r *residency) matchesRuntimeHome(home string) bool {
-	if sameRuntimeHomePath(r.runtimeHome, home) {
+	r.mu.Lock()
+	runtimeHome := r.runtimeHome
+	key := r.key
+	r.mu.Unlock()
+	if sameRuntimeHomePath(runtimeHome, home) {
 		return true
 	}
-	if r.runtimeHome != "" || r.key == "" {
+	if runtimeHome != "" || key == "" {
 		return false
 	}
-	return sameRuntimeHomePath(r.key, home) ||
-		sameRuntimeHomePath(claudeRuntimeHomePath("", r.key), home) ||
-		sameRuntimeHomePath(piRuntimeHomePath("", r.key), home)
+	return sameRuntimeHomePath(key, home) ||
+		sameRuntimeHomePath(claudeRuntimeHomePath("", key), home) ||
+		sameRuntimeHomePath(piRuntimeHomePath("", key), home)
 }
 
 func (r *residency) isConfirmedStopped() bool {
@@ -291,7 +307,8 @@ func (r *residency) isConfirmedStopped() bool {
 // `runtime-homes prune` runs never delete the directory under a live process.
 // It reports true only when this call newly acquired the lease.
 func (r *residency) retainRuntimeHome() bool {
-	if r.runtimeHome == "" || r.isConfirmedStopped() {
+	runtimeHome := r.runtimeHomeValue()
+	if runtimeHome == "" || r.isConfirmedStopped() {
 		return false
 	}
 	r.homeLeaseMu.Lock()
@@ -299,7 +316,7 @@ func (r *residency) retainRuntimeHome() bool {
 		r.homeLeaseMu.Unlock()
 		return false
 	}
-	release, err := localworkspace.RetainManagedRuntimeHomeResident(r.runtimeHome)
+	release, err := localworkspace.RetainManagedRuntimeHomeResident(runtimeHome)
 	if err != nil || release == nil {
 		r.homeLeaseMu.Unlock()
 		return false
@@ -1143,14 +1160,17 @@ func (t *residentTable[P]) parkedSnapshots() []ParkedResidentSnapshot {
 			continue
 		}
 		r := entry.proc.residency()
-		out = append(out, ParkedResidentSnapshot{
+		r.mu.Lock()
+		snap := ParkedResidentSnapshot{
 			Provider:    t.provider,
 			AgentID:     r.agentID,
 			ContextKey:  r.contextKey,
 			LineageOpID: r.lineageOpID,
 			RuntimeHome: r.runtimeHome,
-			Prestart:    r.isPrestart(),
-		})
+			Prestart:    r.prestart,
+		}
+		r.mu.Unlock()
+		out = append(out, snap)
 	}
 	return out
 }

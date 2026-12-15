@@ -14,7 +14,7 @@ import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-cont
 import { buildCoreProductPlaces } from "@/features/jump/jump-places";
 import { SystemMonitorPage } from "@/features/system-monitor/system-monitor-page";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -26,6 +26,7 @@ import {
   type ResourceSnapshot,
   type WebDesktopResourcesApi,
 } from "./resource-manager-client";
+import { formatActionFeedback } from "./resource-manager-format";
 import { ResourceHealthCapsule } from "./resource-health-capsule";
 import { ResourceManagerTab } from "./resource-manager-tab";
 import { ResourcesSettingsPage } from "./resources-settings-route";
@@ -668,6 +669,209 @@ describe("ResourceManagerTab", () => {
       "Agent & Workflow Runtime",
     ]) {
       expect(fullText).not.toContain(leakedEnglish);
+    }
+  });
+
+  it("prioritizes partial failure feedback even when ok is false (P1-08)", () => {
+    const feedback = formatActionFeedback(
+      { action: "reap_orphans" },
+      {
+        ok: false,
+        partial: true,
+        action: "reap_orphans",
+        affectedCount: 1,
+        confirmedCount: 1,
+        failedCount: 2,
+        reclaimedBytesEstimate: 0,
+        errorCode: "action_partial",
+        messageKey: "action_partial",
+      },
+      translate,
+    );
+    expect(feedback.tone).toBe("warning");
+    expect(feedback.text).toContain("1");
+    expect(feedback.text).toContain("2");
+  });
+
+  it("does not silently overwrite a clean open policy drawer on external update and preserves edits made while saving (P2-12)", async () => {
+    const snapInitial = makeSnapshot({ sampledAtMs: 1_700_000_000_000 });
+    const snapExternal = makeSnapshot({
+      sampledAtMs: 1_700_000_002_000,
+      policy: {
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 8,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_002_000,
+      },
+    });
+    const snapAfterSave = makeSnapshot({
+      sampledAtMs: 1_700_000_004_000,
+      policy: {
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 5,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_004_000,
+      },
+    });
+
+    let resolveSave!: (saved: ResourcePolicy) => void;
+    const setPolicy = vi.fn(
+      () =>
+        new Promise<ResourcePolicy>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const getSnapshot = vi
+      .fn<() => Promise<ResourceSnapshot>>()
+      .mockResolvedValueOnce(snapInitial)
+      .mockResolvedValueOnce(snapExternal)
+      .mockResolvedValue(snapAfterSave);
+    const client: WebDesktopResourcesApi = {
+      ...makeMockClient(makeHealth(), snapInitial),
+      getSnapshot,
+      setPolicy,
+    };
+
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    await screen.findByTestId("expert-policy-drawer");
+
+    const warnInput = screen.getByTestId<HTMLInputElement>(
+      "policy-swap-warn-input",
+    );
+    const initialWarn = warnInput.value;
+
+    // Drawer is clean (not edited yet): external poll update MUST NOT silently overwrite it.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByTestId("policy-external-update-banner");
+    expect(warnInput.value).toBe(initialWarn);
+
+    // Explicitly adopt latest policy.
+    fireEvent.click(screen.getByTestId("policy-reload-latest"));
+    expect(warnInput.value).toBe("8");
+
+    // Edit to 5 and trigger save.
+    fireEvent.change(warnInput, { target: { value: "5" } });
+    fireEvent.click(screen.getByTestId("policy-save-button"));
+    await waitFor(() => {
+      expect(setPolicy).toHaveBeenCalledTimes(1);
+    });
+
+    // User continues editing to 6.5 while the first save is still in flight.
+    fireEvent.change(warnInput, { target: { value: "6.5" } });
+    expect(warnInput.value).toBe("6.5");
+
+    // Resolving the stale save MUST NOT overwrite the newer 6.5 edit.
+    await act(async () => {
+      resolveSave({
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 5,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_004_000,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(getSnapshot).toHaveBeenCalledTimes(3);
+    });
+    expect(warnInput.value).toBe("6.5");
+  });
+
+  it("localizes Expert Process Tree node labels and role badges in zh-CN without raw English role names (P2-18)", async () => {
+    await setLanguage("zh-CN");
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      processes: [
+        {
+          pid: 100,
+          ppid: 1,
+          pgid: 100,
+          startTimeNs: "1797331200123456700",
+          name: "electron-main",
+          labelKey: "core_service.electron_main",
+          role: "core",
+          roleKey: "process_role.core",
+          category: "core_engine",
+          attributionTier: 1,
+          commandSummary: "",
+          source: "electron",
+          memoryBytes: 120 * MIB,
+          subtreeMemoryBytes: 120 * MIB,
+          cpuPct: 1.0,
+          elapsedMs: 60_000,
+          isOrphan: false,
+          canKill: false,
+          killScope: "none",
+        },
+        {
+          pid: 101,
+          ppid: 100,
+          pgid: 101,
+          startTimeNs: "1797331200123456701",
+          name: "teamhub",
+          labelKey: "core_service.teamhub",
+          role: "core",
+          roleKey: "process_role.core",
+          category: "core_engine",
+          attributionTier: 1,
+          commandSummary: "",
+          source: "local-server",
+          memoryBytes: 80 * MIB,
+          subtreeMemoryBytes: 80 * MIB,
+          cpuPct: 0.4,
+          elapsedMs: 60_000,
+          isOrphan: false,
+          canKill: false,
+          killScope: "none",
+        },
+        ...base.processes,
+      ],
+    });
+    const client = makeMockClient(makeHealth(), snap);
+
+    const { container } = render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    expect(screen.getByTestId("process-row-100")).toHaveTextContent(
+      zhCN.resourceManager.coreServiceElectronMain,
+    );
+    expect(screen.getByTestId("process-row-100")).toHaveTextContent(
+      zhCN.resourceManager.processRoleCore,
+    );
+    expect(screen.getByTestId("process-row-101")).toHaveTextContent(
+      zhCN.resourceManager.coreServiceTeamhub,
+    );
+    expect(screen.getByTestId("process-row-601")).toHaveTextContent(
+      zhCN.resourceManager.processRoleHarness,
+    );
+    expect(screen.getByTestId("process-row-602")).toHaveTextContent(
+      zhCN.resourceManager.processRoleBuild,
+    );
+    expect(screen.getByTestId("process-row-901")).toHaveTextContent(
+      zhCN.resourceManager.expertOrphanBadge,
+    );
+
+    const tableText = container.querySelector("table")?.textContent ?? "";
+    for (const leaked of [
+      "Desktop Shell (Main)",
+      "Local Server (TeamHub)",
+      "HARNESS",
+      "BUILD",
+      "CORE",
+    ]) {
+      expect(tableText).not.toContain(leaked);
     }
   });
 });

@@ -36,6 +36,8 @@ import {
   formatCoreServiceLabel,
   formatGuardModeLabel,
   formatPressureLabel,
+  formatProcessNodeLabel,
+  formatProcessRoleLabel,
 } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 
@@ -48,13 +50,20 @@ interface FlattenedRow {
   readonly node: ResourceProcessNode;
 }
 
-function matchesSearch(node: ResourceProcessNode, query: string): boolean {
+function matchesSearch(
+  node: ResourceProcessNode,
+  query: string,
+  displayName: string,
+  roleLabel: string,
+): boolean {
   if (!query) return true;
   const hay = [
+    displayName,
     node.name,
     String(node.pid),
     String(node.ppid),
     String(node.pgid),
+    roleLabel,
     node.role,
     node.agentId ?? "",
     node.operationId ?? "",
@@ -79,14 +88,20 @@ function filterTree(
   nodes: readonly ResourceProcessNode[],
   filter: FilterCategory,
   query: string,
+  resolveDisplay: (node: ResourceProcessNode) => {
+    readonly displayName: string;
+    readonly roleLabel: string;
+  },
 ): ResourceProcessNode[] {
   const out: ResourceProcessNode[] = [];
   for (const node of nodes) {
     const filteredChildren = node.children
-      ? filterTree(node.children, filter, query)
+      ? filterTree(node.children, filter, query, resolveDisplay)
       : [];
+    const { displayName, roleLabel } = resolveDisplay(node);
     const selfMatches =
-      matchesCategory(node, filter) && matchesSearch(node, query);
+      matchesCategory(node, filter) &&
+      matchesSearch(node, query, displayName, roleLabel);
     if (selfMatches || filteredChildren.length > 0) {
       out.push({
         ...node,
@@ -245,10 +260,18 @@ export function ExpertProcessTree({
 
   const rows = useMemo(() => {
     const query = search.trim().toLowerCase();
-    const filtered = filterTree(processes, filter, query);
+    const filtered = filterTree(processes, filter, query, (node) => ({
+      displayName: formatProcessNodeLabel(node, t),
+      roleLabel: formatProcessRoleLabel(
+        node.role,
+        node.roleKey,
+        node.isOrphan,
+        t,
+      ),
+    }));
     const sorted = sortTree(filtered, sortBy);
     return flattenTree(sorted, collapsed);
-  }, [collapsed, filter, processes, search, sortBy]);
+  }, [collapsed, filter, processes, search, sortBy, t]);
 
   function toggleExpand(pid: number) {
     setCollapsed((prev) => {
@@ -749,7 +772,7 @@ export function ExpertProcessTree({
                           {hasChildren ? (
                             <button
                               aria-expanded={!isCollapsed}
-                              aria-label={node.name}
+                              aria-label={formatProcessNodeLabel(node, t)}
                               className="mt-0.5 flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                               onClick={() => toggleExpand(node.pid)}
                               type="button"
@@ -769,7 +792,7 @@ export function ExpertProcessTree({
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="truncate font-medium text-foreground">
-                                {node.name}
+                                {formatProcessNodeLabel(node, t)}
                               </span>
                               <span
                                 className={cn(
@@ -777,9 +800,12 @@ export function ExpertProcessTree({
                                   roleBadgeStyle(node.role, node.isOrphan),
                                 )}
                               >
-                                {node.isOrphan
-                                  ? t(m.expertOrphanBadge)
-                                  : node.role}
+                                {formatProcessRoleLabel(
+                                  node.role,
+                                  node.roleKey,
+                                  node.isOrphan,
+                                  t,
+                                )}
                               </span>
                               {node.workitemId ? (
                                 <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">

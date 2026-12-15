@@ -406,7 +406,8 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	}
 
 	// 2. Untagged Setsid /bin/sleep anchored in an isolated workitem_*/wt directory
-	// (no envp visibility under macOS SIP, recovered via PROC_PIDVNODEPATHINFO CWD).
+	// (simulates a user editor or terminal opened inside the worktree without
+	// LINGERX_MANAGED=1 or registry tracking): MUST NEVER be killed.
 	worktreeDir := filepath.Join(t.TempDir(), "task-workspaces", "tenant1", "agent1", "workitem_1302", "wt")
 	if err := os.MkdirAll(worktreeDir, 0o750); err != nil {
 		t.Fatalf("mkdir worktreeDir: %v", err)
@@ -424,12 +425,10 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 
 	time.Sleep(60 * time.Millisecond)
 
-	// Snapshot descendants before signaling root, then reap operation lineage.
-	// Signal(shCmd, SIGTERM) may terminate shCmd before ReapOperationLineage
-	// scans the process table, whereas the Setsid-isolated processes
-	// (setsidSleep, wtSleep, and zshCmd when /bin/zsh exists) are immune to
-	// shCmd's PGID signal and must be matched and reaped by ReapOperationLineage.
-	wantMinMatched := 2
+	// ReapOperationLineage must reap ONLY explicitly owned processes
+	// (shCmd, setsidSleep, and zshCmd when /bin/zsh exists) and MUST leave the
+	// untagged worktree process (wtSleep) completely untouched.
+	wantMinMatched := 1
 	if zshCmd != nil {
 		wantMinMatched++
 	}
@@ -440,7 +439,6 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	}
 	_ = shCmd.Wait()
 	_ = setsidSleep.Wait()
-	_ = wtSleep.Wait()
 	if zshCmd != nil {
 		_ = zshCmd.Wait()
 		if pidIsAlive(zshCmd.Process.Pid) {
@@ -452,11 +450,13 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	for name, pid := range map[string]int{
 		"shCmd":       shCmd.Process.Pid,
 		"setsidSleep": setsidSleep.Process.Pid,
-		"wtSleep":     wtSleep.Process.Pid,
 	} {
 		if pidIsAlive(pid) {
 			t.Fatalf("expected %s (pid=%d) to be reaped", name, pid)
 		}
+	}
+	if !pidIsAlive(wtSleep.Process.Pid) {
+		t.Fatalf("ReapOperationLineage killed untagged worktree user process wtSleep (pid=%d)", wtSleep.Process.Pid)
 	}
 
 	// 3. Simulate daemon crash & restart: persisted registry reaps dead-daemon /bin/sleep
@@ -563,5 +563,144 @@ func TestReapStaleOrphansNeverKillsUntaggedWorktreeUserProcess(t *testing.T) {
 	}
 	if !pidIsAlive(escapedPID) || !pidIsAlive(grandchildPID) {
 		t.Fatalf("ReapStaleOrphans killed untagged worktree user process (escaped=%d grandchild=%d)", escapedPID, grandchildPID)
+	}
+}
+
+func TestSelectStaleOrphansConservativelySkipsMissingOwnerPID(t *testing.T) {
+	snapshot := []lineageProcessInfo{
+		{PID: 500, PPID: 1, PGID: 500, StartToken: "100.000001", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		// Managed process with missing ownerPID and PPID=1: MUST be conservatively skipped.
+		{
+			PID: 601, PPID: 1, PGID: 601, StartToken: "100.000002", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-unknown",
+				EnvOperationID:    "op-no-owner-pid",
+			},
+		},
+		// Managed process with non-numeric/unreadable ownerPID and PPID=1: MUST be skipped.
+		{
+			PID: 602, PPID: 1, PGID: 602, StartToken: "100.000003", Name: "node",
+			Env: map[string]string{
+				EnvManaged:   "1",
+				EnvDaemonPID: "invalid",
+			},
+		},
+		// Registry-tracked process whose registry record lacks DaemonPID: MUST be skipped.
+		{PID: 603, PPID: 1, PGID: 603, StartToken: "100.000004", Name: "sleep"},
+		// Verified dead-daemon orphan with valid dead ownerPID: MUST be selected.
+		{
+			PID: 604, PPID: 1, PGID: 604, StartToken: "100.000005", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-dead-999",
+				EnvDaemonPID:      "999",
+				EnvOperationID:    "op-dead",
+			},
+		},
+	}
+	byPID := make(map[int]lineageProcessInfo, len(snapshot))
+	for _, p := range snapshot {
+		byPID[p.PID] = p
+	}
+	selector := selectStaleOrphans(
+		"daemon-500-live",
+		500,
+		500,
+		[]TrackedLineageEntry{{PID: 603, StartToken: "100.000004", DaemonInstance: "daemon-old", DaemonPID: 0}},
+		func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 },
+	)
+
+	matched, skipped := selector(snapshot, byPID, map[int]bool{})
+	if len(matched) != 1 || matched[604].info.PID != 604 {
+		t.Fatalf("expected only verified dead-daemon PID 604 matched, got %+v", matched)
+	}
+	if skipped < 3 {
+		t.Fatalf("expected missing-ownerPID targets to be skipped, got skipped=%d", skipped)
+	}
+	for _, protectedPID := range []int{601, 602, 603} {
+		if _, found := matched[protectedPID]; found {
+			t.Fatalf("missing-ownerPID process %d must never be selected for reaping", protectedPID)
+		}
+	}
+}
+
+func TestRunLineageReapRescanDropsTargetWhoseOwnershipChangedBeforeSIGKILL(t *testing.T) {
+	// Pass 1 sees PID 701 as a dead-daemon orphan (SIGTERM sent).
+	// Pass 2 sees PID 701 now owned by a LIVE foreign daemon (or no longer selected):
+	// runLineageReap MUST drop PID 701 from survivors and NEVER send SIGKILL to it.
+	pass := 0
+	var sigtermPIDs []int
+	var sigkillPIDs []int
+
+	ops := lineageReapOps{
+		selfPID:   500,
+		termGrace: 5 * time.Millisecond,
+		killGrace: 5 * time.Millisecond,
+		snapshot: func() ([]lineageProcessInfo, error) {
+			pass++
+			if pass == 1 {
+				return []lineageProcessInfo{
+					{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+					{
+						PID: 701, PPID: 1, PGID: 701, StartToken: "2.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					},
+					{
+						PID: 702, PPID: 1, PGID: 702, StartToken: "3.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					},
+				}, nil
+			}
+			// On rescan, PID 701 is now protected (owned by current daemon 500),
+			// while PID 702 remains a dead-daemon orphan.
+			return []lineageProcessInfo{
+				{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+				{
+					PID: 701, PPID: 500, PGID: 701, StartToken: "2.0", Name: "worker",
+					Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-500-live", EnvDaemonPID: "500"},
+				},
+				{
+					PID: 702, PPID: 1, PGID: 702, StartToken: "3.0", Name: "worker",
+					Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+				},
+			}, nil
+		},
+		verify: func(pid int, token string) bool {
+			if pid == 702 && len(sigkillPIDs) > 0 {
+				return false
+			}
+			return (pid == 701 && token == "2.0") || (pid == 702 && token == "3.0")
+		},
+		signalProc: func(pid int, _ string, sig syscall.Signal, revalidate func() bool) bool {
+			if revalidate != nil && !revalidate() {
+				return false
+			}
+			if sig == syscall.SIGTERM {
+				sigtermPIDs = append(sigtermPIDs, pid)
+			} else if sig == syscall.SIGKILL {
+				sigkillPIDs = append(sigkillPIDs, pid)
+			}
+			return true
+		},
+	}
+
+	selector := selectStaleOrphans(
+		"daemon-500-live",
+		500,
+		500,
+		nil,
+		func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 },
+	)
+
+	report := runLineageReapWith(selector, ops)
+	if len(sigtermPIDs) != 2 {
+		t.Fatalf("expected SIGTERM on both initial orphans, got %v", sigtermPIDs)
+	}
+	if len(sigkillPIDs) != 1 || sigkillPIDs[0] != 702 {
+		t.Fatalf("expected SIGKILL ONLY on still-eligible PID 702 (dropping PID 701 after ownership change), got %v", sigkillPIDs)
+	}
+	if report.Matched != 2 || report.Remaining != 0 {
+		t.Fatalf("unexpected report: %+v", report)
 	}
 }

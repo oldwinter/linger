@@ -1403,7 +1403,11 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 			payload.PressurePolicy = policy.ToWire()
 		} else if d.hostMemoryPressureFeature.Load() {
 			if policy.StaggerEnabled {
-				payload.HostMemoryPressure = pressure
+				legacyPressure := pressure
+				if legacyPressure == "" {
+					legacyPressure = effectivePressure
+				}
+				payload.HostMemoryPressure = legacyPressure
 				payload.HostSwapUsedBytes = swapUsed
 				payload.HostRAMTotalBytes = ramTotal
 				payload.HostRAMAvailableBytes = ramAvail

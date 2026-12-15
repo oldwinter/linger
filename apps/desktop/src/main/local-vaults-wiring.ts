@@ -256,7 +256,11 @@ export function createDesktopLocalVaultsHost(options: {
       ),
     restartCoreService: async (serviceId: DesktopCoreServiceRestartId) => {
       if (serviceId === "computer-daemon") {
-        await options.resourceDeps?.daemon?.rotateToExpectedBinaryNow();
+        const daemon = options.resourceDeps?.daemon;
+        if (!daemon) {
+          throw new Error("Local Computer Daemon controller is unavailable");
+        }
+        await daemon.rotateToExpectedBinaryNow();
         return;
       }
       const localServer = options.resourceDeps?.localServer;

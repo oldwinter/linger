@@ -17,6 +17,7 @@ export interface HostMemoryPressurePolicyInput {
 
 export interface HostMemoryHeartbeatSample {
   readonly pressure?: HostMemoryPressureTier;
+  readonly pressureSource?: "native" | "derived";
   readonly swapUsedBytes?: number;
   readonly ramTotalBytes?: number;
   readonly ramAvailableBytes?: number;
@@ -239,10 +240,20 @@ function resolveEffectiveThresholds(
   };
 }
 
+function nativePressureOf(
+  sample: HostMemoryHeartbeatSample,
+): HostMemoryPressureTier | undefined {
+  if (sample.pressureSource === "derived") {
+    return undefined;
+  }
+  return sample.pressure;
+}
+
 function rawTierFromSample(
   sample: HostMemoryHeartbeatSample,
   thresholds: EffectivePressureThresholds,
 ): HostMemoryPressureTier {
+  const nativePressure = nativePressureOf(sample);
   const availPct = computeAvailablePct(sample);
   const swap =
     sample.swapUsedBytes !== undefined && Number.isFinite(sample.swapUsedBytes)
@@ -250,14 +261,14 @@ function rawTierFromSample(
       : undefined;
 
   if (
-    sample.pressure === "critical" ||
+    nativePressure === "critical" ||
     (swap !== undefined && swap >= thresholds.swapCriticalBytes) ||
     (availPct !== undefined && availPct < thresholds.ramCriticalAvailPct)
   ) {
     return "critical";
   }
   if (
-    sample.pressure === "warning" ||
+    nativePressure === "warning" ||
     (swap !== undefined && swap >= thresholds.swapWarningBytes) ||
     (availPct !== undefined && availPct < thresholds.ramWarningAvailPct)
   ) {
@@ -270,7 +281,8 @@ function meetsNormalExitHysteresis(
   sample: HostMemoryHeartbeatSample,
   thresholds: EffectivePressureThresholds,
 ): boolean {
-  if (sample.pressure === "warning" || sample.pressure === "critical") {
+  const nativePressure = nativePressureOf(sample);
+  if (nativePressure === "warning" || nativePressure === "critical") {
     return false;
   }
   if (
@@ -291,7 +303,8 @@ function meetsCriticalExitHysteresis(
   sample: HostMemoryHeartbeatSample,
   thresholds: EffectivePressureThresholds,
 ): boolean {
-  if (sample.pressure === "critical") {
+  const nativePressure = nativePressureOf(sample);
+  if (nativePressure === "critical") {
     return false;
   }
   if (

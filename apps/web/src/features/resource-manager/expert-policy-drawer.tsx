@@ -19,7 +19,9 @@ import { resourceManagerMessages as m } from "./resource-manager.messages";
 export interface ExpertPolicyDrawerProps {
   readonly busy: boolean;
   readonly onClose: () => void;
-  readonly onSave: (policy: ResourcePolicy) => Promise<void>;
+  readonly onSave: (
+    policy: ResourcePolicy,
+  ) => Promise<ResourcePolicy | undefined | void>;
   readonly open: boolean;
   readonly policy: ResourcePolicy;
 }
@@ -71,16 +73,20 @@ export function ExpertPolicyDrawer({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
-  const isDirty = policyFingerprint(draft) !== baseFingerprint;
+  const editRevisionRef = useRef(0);
+  const savingFingerprintRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      savingFingerprintRef.current = null;
       return;
     }
     const incomingFp = policyFingerprint(policy);
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
+      editRevisionRef.current += 1;
+      savingFingerprintRef.current = null;
       setBaseFingerprint(incomingFp);
       setDraft(normalizeResourcePolicy(policy));
       setExternalUpdateAvailable(false);
@@ -88,20 +94,23 @@ export function ExpertPolicyDrawer({
       setSavedNotice(null);
       return;
     }
-    // Drawer is already open: ignore routine 2s polls carrying the same policy.
-    if (incomingFp === baseFingerprint) {
-      return;
-    }
-    if (!isDirty) {
-      setBaseFingerprint(incomingFp);
-      setDraft(normalizeResourcePolicy(policy));
+    // Drawer is already open: ignore routine 2s polls carrying the same policy
+    // or the refresh triggered by our own in-flight save.
+    if (
+      incomingFp === baseFingerprint ||
+      incomingFp === savingFingerprintRef.current
+    ) {
       setExternalUpdateAvailable(false);
       return;
     }
+    // Never silently replace the user's visible form on external background
+    // updates (even when clean): show a non-destructive banner so the user
+    // decides when to load the latest policy.
     setExternalUpdateAvailable(true);
-  }, [baseFingerprint, isDirty, open, policy]);
+  }, [baseFingerprint, open, policy]);
 
   function updateDraft(updater: (prev: ResourcePolicy) => ResourcePolicy) {
+    editRevisionRef.current += 1;
     setDraft((prev) => updater(prev));
     setValidationError(null);
     setSavedNotice(null);
@@ -113,15 +122,27 @@ export function ExpertPolicyDrawer({
       setValidationError(t(m.policyValidationError));
       return;
     }
+    const savingRevision = editRevisionRef.current;
+    const optimisticFp = policyFingerprint(normalized);
+    savingFingerprintRef.current = optimisticFp;
     setValidationError(null);
     try {
-      await onSave(normalized);
-      setBaseFingerprint(policyFingerprint(normalized));
-      setDraft(normalized);
-      setExternalUpdateAvailable(false);
-      setSavedNotice(t(m.policySaved));
+      const saved = await onSave(normalized);
+      const effectiveSaved = normalizeResourcePolicy(saved ?? normalized);
+      const savedFp = policyFingerprint(effectiveSaved);
+      savingFingerprintRef.current = null;
+      setBaseFingerprint(savedFp);
+      // Preserve newer edits made by the user while the save request was in flight.
+      if (editRevisionRef.current === savingRevision) {
+        setDraft(effectiveSaved);
+        setExternalUpdateAvailable(false);
+        setSavedNotice(t(m.policySaved));
+      }
     } catch {
-      setValidationError(t(m.actionFailed));
+      savingFingerprintRef.current = null;
+      if (editRevisionRef.current === savingRevision) {
+        setValidationError(t(m.actionFailed));
+      }
     }
   }
 
@@ -134,10 +155,9 @@ export function ExpertPolicyDrawer({
             data-voice-risk="confirm"
             disabled={busy}
             onClick={() => {
-              const reset = normalizeResourcePolicy(DEFAULT_RESOURCE_POLICY);
-              setDraft(reset);
-              setValidationError(null);
-              setSavedNotice(null);
+              updateDraft(() =>
+                normalizeResourcePolicy(DEFAULT_RESOURCE_POLICY),
+              );
             }}
             size="compact"
             tone="ghost"
@@ -188,6 +208,7 @@ export function ExpertPolicyDrawer({
             <Button
               data-testid="policy-reload-latest"
               onClick={() => {
+                editRevisionRef.current += 1;
                 setBaseFingerprint(policyFingerprint(policy));
                 setDraft(normalizeResourcePolicy(policy));
                 setExternalUpdateAvailable(false);

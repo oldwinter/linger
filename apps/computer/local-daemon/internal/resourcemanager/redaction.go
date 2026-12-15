@@ -81,6 +81,103 @@ var headerFlagNames = map[string]bool{
 	"--proxy-header": true,
 }
 
+var inlineScriptFlags = map[string]bool{
+	"-c":              true,
+	"-lc":             true,
+	"-ec":             true,
+	"-xc":             true,
+	"-ic":             true,
+	"-cl":             true,
+	"-ce":             true,
+	"-cx":             true,
+	"-euoc":           true,
+	"/c":              true,
+	"/k":              true,
+	"-command":        true,
+	"-encodedcommand": true,
+	"-enc":            true,
+	"-e":              true,
+	"--eval":          true,
+	"-eval":           true,
+	"--exec":          true,
+}
+
+var inlineScriptEqPrefixes = []string{
+	"--eval=",
+	"-eval=",
+	"--exec=",
+	"-command=",
+	"-encodedcommand=",
+	"-enc=",
+}
+
+var shellOrInterpreterNames = map[string]bool{
+	"sh":         true,
+	"bash":       true,
+	"zsh":        true,
+	"dash":       true,
+	"ash":        true,
+	"ksh":        true,
+	"fish":       true,
+	"cmd":        true,
+	"cmd.exe":    true,
+	"pwsh":       true,
+	"pwsh.exe":   true,
+	"powershell": true,
+	"node":       true,
+	"node.exe":   true,
+	"deno":       true,
+	"bun":        true,
+	"python":     true,
+	"python3":    true,
+	"ruby":       true,
+	"perl":       true,
+	"php":        true,
+	"lua":        true,
+}
+
+func isShellOrInterpreter(name string) bool {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
+	if shellOrInterpreterNames[base] {
+		return true
+	}
+	return strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.")
+}
+
+func isInlineScriptFlag(tok string, inShellContext bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(tok))
+	if inlineScriptFlags[lower] {
+		return true
+	}
+	// Combined POSIX short shell option clusters ending in 'c' (e.g. -euoc, -elc).
+	if inShellContext && len(lower) >= 2 && lower[0] == '-' && lower[1] != '-' && lower[len(lower)-1] == 'c' {
+		for _, ch := range lower[1:] {
+			if ch < 'a' || ch > 'z' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func redactAttachedInlineScriptFlag(tok string, inShellContext bool) (string, bool) {
+	lower := strings.ToLower(tok)
+	for _, prefix := range inlineScriptEqPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			flagPart, _, _ := strings.Cut(tok, "=")
+			return flagPart + "=[REDACTED_SCRIPT]", true
+		}
+	}
+	if len(tok) > 2 && (strings.HasPrefix(tok, "-c") || strings.HasPrefix(tok, "-e") || strings.HasPrefix(lower, "/c")) {
+		rest := tok[2:]
+		if inShellContext || strings.ContainsAny(rest, " \t\n;|$&'\"`()=") {
+			return tok[:2] + "[REDACTED_SCRIPT]", true
+		}
+	}
+	return "", false
+}
+
 // sanitizeCommandSummary performs token-aware redaction BEFORE joining argv so
 // space-separated secret flags (`--token secret`, `-H "Authorization: Bearer ..."`)
 // and URL credentials cannot leak across argument boundaries.
@@ -105,10 +202,14 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 	}
 
 	args := p.Args[1:]
+	inShellContext := isShellOrInterpreter(execName)
 	for i := 0; i < len(args) && len(tokens) < maxCommandSummaryArgs+1; i++ {
 		tok := strings.TrimSpace(args[i])
 		if tok == "" {
 			continue
+		}
+		if !inShellContext && !strings.HasPrefix(tok, "-") && isShellOrInterpreter(tok) {
+			inShellContext = true
 		}
 
 		// Handle header flags (`-H "Authorization: Bearer ..."` or `--header=...` or `-HAuthorization:...`).
@@ -132,17 +233,34 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 			continue
 		}
 
-		// Handle `--flag=value` or `ENV_KEY=VALUE` (never split URLs containing `?key=val`).
-		if !strings.Contains(tok, "://") {
-			if keyPart, valPart, hasEq := strings.Cut(tok, "="); hasEq && !strings.ContainsAny(keyPart, "?/&") {
-				if isSensitiveFlagOrKey(keyPart) {
-					tokens = append(tokens, keyPart+"=[REDACTED]")
-					continue
-				}
-				// Even for non-sensitive flags, scrub embedded secrets/paths from the value.
-				tokens = append(tokens, keyPart+"="+s.redactTokenText(valPart))
+		// Handle inline shell/interpreter script flags (`-c`, `-lc`, `-ec`, `-xc`,
+		// `/c`, `-Command`, `-EncodedCommand`, `-e`, `--eval`) and attached forms.
+		if isInlineScriptFlag(tok, inShellContext) {
+			if i+1 < len(args) {
+				i++
+				tokens = append(tokens, tok, "[REDACTED_SCRIPT]")
+			} else {
+				tokens = append(tokens, tok)
+			}
+			continue
+		}
+		if redactedScript, ok := redactAttachedInlineScriptFlag(tok, inShellContext); ok {
+			tokens = append(tokens, redactedScript)
+			continue
+		}
+
+		// Handle `--flag=value` or `ENV_KEY=VALUE` BEFORE URL checks so sensitive
+		// keys holding URL values (e.g. `--token=https://...`, `API_KEY=https://...`)
+		// are always redacted in full rather than falling through to URL redaction.
+		// Bare URLs contain `:` before `=` and are excluded by the keyPart check.
+		if keyPart, valPart, hasEq := strings.Cut(tok, "="); hasEq && keyPart != "" && !strings.ContainsAny(keyPart, ":/?&") {
+			if isSensitiveFlagOrKey(keyPart) {
+				tokens = append(tokens, keyPart+"=[REDACTED]")
 				continue
 			}
+			// Even for non-sensitive flags, scrub embedded secrets/paths from the value.
+			tokens = append(tokens, keyPart+"="+s.redactTokenText(valPart))
+			continue
 		}
 
 		// Handle space-separated sensitive flags (`--token <secret>`, `--api-key <secret>`, `-p <pass>`).

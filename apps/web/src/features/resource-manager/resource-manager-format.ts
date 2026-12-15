@@ -9,6 +9,8 @@ import {
   type ResourceCoreService,
   type ResourceFeedback,
   type ResourcePressure,
+  type ResourceProcessNode,
+  type ResourceRole,
 } from "./resource-manager-client";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 
@@ -120,17 +122,65 @@ function formatErrorByCode(
   }
 }
 
+export function formatProcessNodeLabel(
+  node: Pick<ResourceProcessNode, "name" | "labelKey" | "labelDetail">,
+  t: Translate,
+): string {
+  if (node.labelKey) {
+    return formatCoreServiceLabel(
+      {
+        id: node.name,
+        label: node.name,
+        labelKey: node.labelKey,
+        ...(node.labelDetail ? { serviceDetail: node.labelDetail } : {}),
+      },
+      t,
+    );
+  }
+  return node.name;
+}
+
+export function formatProcessRoleLabel(
+  role: ResourceRole,
+  roleKey: string | undefined,
+  isOrphan: boolean,
+  t: Translate,
+): string {
+  if (isOrphan) {
+    return t(m.expertOrphanBadge);
+  }
+  const key = roleKey ?? `process_role.${role}`;
+  switch (key) {
+    case "process_role.core":
+      return t(m.processRoleCore);
+    case "process_role.agent":
+      return t(m.processRoleAgent);
+    case "process_role.harness":
+      return t(m.processRoleHarness);
+    case "process_role.shell":
+      return t(m.processRoleShell);
+    case "process_role.build":
+      return t(m.processRoleBuild);
+    case "process_role.browser":
+      return t(m.processRoleBrowser);
+    case "process_role.resident":
+      return t(m.processRoleResident);
+    case "process_role.model":
+      return t(m.processRoleModel);
+    case "process_role.orphan":
+      return t(m.processRoleOrphan);
+    default:
+      return t(m.processRoleHelper);
+  }
+}
+
 export function formatActionFeedback(
   request: ResourceActionRequest,
   result: ResourceActionResult,
   t: Translate,
 ): ResourceFeedback {
-  if (!result.ok) {
-    return {
-      tone: "danger",
-      text: formatErrorByCode(result.errorCode, t),
-    };
-  }
+  // Prioritize partial failure feedback even when result.ok === false so the
+  // user sees exact confirmed/failed counts instead of a generic failure banner.
   if (result.partial || result.messageKey === "action_partial") {
     return {
       tone: "warning",
@@ -138,6 +188,12 @@ export function formatActionFeedback(
         confirmed: result.confirmedCount ?? result.affectedCount,
         failed: result.failedCount ?? 1,
       }),
+    };
+  }
+  if (!result.ok) {
+    return {
+      tone: "danger",
+      text: formatErrorByCode(result.errorCode, t),
     };
   }
   if (result.messageKey === "nothing_to_clean") {

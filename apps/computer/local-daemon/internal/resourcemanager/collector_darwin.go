@@ -298,26 +298,27 @@ func isPIDAlivePlatform(pid int) bool {
 	return !errors.Is(err, syscall.ESRCH)
 }
 
-func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	if pid <= 1 {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil || kp == nil {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	if kp.Proc.P_stat == macProcZombie || int(kp.Proc.P_pid) != pid {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	if kp.Eproc.Ucred.Uid != uint32(os.Getuid()) {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
 	startNS := darwinStartTimeNS(kp.Proc.P_starttime)
 	if startNS <= 0 {
-		return 0, 0, false
+		return 0, "", 0, false
 	}
+	startToken := fmt.Sprintf("%d.%06d", kp.Proc.P_starttime.Sec, kp.Proc.P_starttime.Usec)
 	memBytes, _ := readDarwinProcRusage(pid)
-	return startNS, memBytes, true
+	return startNS, startToken, memBytes, true
 }
 
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
@@ -337,14 +338,22 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return darwinStartTimeNS(kp.Proc.P_starttime) == expectedStartNS
 }
 
-func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+func signalVerifiedProcessPlatform(
+	pid int,
+	startNS int64,
+	force bool,
+	revalidate func() bool,
+) error {
 	if pid <= 1 || startNS <= 0 {
 		return errors.New("refusing to signal invalid pid or start time")
 	}
-	// Re-verify PID + UID + non-zombie + exact birth time immediately before
-	// delivering the signal to minimize any PID-reuse TOCTOU window on macOS.
+	// Re-verify PID + UID + non-zombie + exact birth time + live ownership
+	// invariants immediately before delivering the signal.
 	if !verifyProcessIdentityPlatform(pid, startNS) {
 		return ErrIdentityMismatch
+	}
+	if revalidate != nil && !revalidate() {
+		return ErrForbiddenTarget
 	}
 	return signalProcessPlatform(pid, force)
 }
@@ -358,21 +367,6 @@ func signalProcessPlatform(pid int, force bool) error {
 		sig = syscall.SIGKILL
 	}
 	err := syscall.Kill(pid, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-func signalProcessGroupPlatform(pgid int, force bool) error {
-	if pgid <= 1 || pgid == syscall.Getpgrp() {
-		return errors.New("refusing to signal protected process group")
-	}
-	sig := syscall.SIGTERM
-	if force {
-		sig = syscall.SIGKILL
-	}
-	err := syscall.Kill(-pgid, sig)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
