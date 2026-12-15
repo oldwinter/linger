@@ -11,12 +11,20 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+func matchesEventOwner(stored pgtype.Text, ownerActorID string) bool {
+	return stored.Valid && stored.String == ownerActorID
+}
+
+func hasAuthorityNonOwnerExternalLinkTx(ctx context.Context, queries *store.Queries, authority Authority) (bool, error) {
+	return hasActiveNonOwnerExternalLinkTx(ctx, queries, authority.TenantID, authority.ActorID, "", authority.RoomID)
+}
+
 func resolveRequiredEventOwnerTx(ctx context.Context, queries *store.Queries, authority Authority) (string, error) {
 	if authority.ExternalNonOwner {
 		return "", fmt.Errorf("%w: event-driven routines require a verified owner or sponsored Agent", ErrForbidden)
 	}
 	if authority.Principal != nil && authority.RoomID != "" {
-		linked, err := hasActiveNonOwnerExternalLinkTx(ctx, queries, authority.TenantID, authority.ActorID, "", authority.RoomID)
+		linked, err := hasAuthorityNonOwnerExternalLinkTx(ctx, queries, authority)
 		if err != nil {
 			return "", err
 		}

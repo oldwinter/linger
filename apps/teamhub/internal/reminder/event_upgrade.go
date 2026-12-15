@@ -234,11 +234,11 @@ func (s *Service) ApplyEventUpgrade(
 		if len(current.Trigger) > 0 {
 			return Result{}, ErrAppListener
 		}
-		eventOwnerActorID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
-		if ownerErr != nil {
-			return Result{}, ownerErr
+		upgradeOwnerID, err := resolveRequiredEventOwnerTx(ctx, queries, authority)
+		if err != nil {
+			return Result{}, err
 		}
-		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, eventOwnerActorID)
+		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, upgradeOwnerID)
 		if err != nil {
 			return Result{}, err
 		}
@@ -265,7 +265,7 @@ func (s *Service) ApplyEventUpgrade(
 			WaitEventSource:   compiled.WaitEventSource,
 			WaitEventKey:      compiled.WaitEventKey,
 			WaitEventKinds:    compiled.WaitEventKinds,
-			EventOwnerActorID: eventOwnerActorID,
+			EventOwnerActorID: upgradeOwnerID,
 			NextRunAt:         requiredTimestamptz(compiled.Deadline),
 			RollbackCadence:   rollbackJSON,
 			ID:                current.ID,

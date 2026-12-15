@@ -536,7 +536,7 @@ func (s *Service) fireWatchPRByEvent(
 	}
 	if strings.ToLower(strings.TrimSpace(record.WaitEventSource.String)) != "github" ||
 		strings.ToLower(strings.TrimSpace(record.WaitEventKey.String)) != prSubject ||
-		!record.EventOwnerActorID.Valid || record.EventOwnerActorID.String != event.OwnerActorID ||
+		!matchesEventOwner(record.EventOwnerActorID, event.OwnerActorID) ||
 		!matchesWaitEventKind(record.WaitEventKinds, eventKind) {
 		return OnceWaitTriggerResult{}, false, false, nil
 	}

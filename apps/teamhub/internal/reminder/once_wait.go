@@ -320,7 +320,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	}
 	if strings.ToLower(strings.TrimSpace(record.WaitEventSource.String)) != source ||
 		strings.ToLower(strings.TrimSpace(record.WaitEventKey.String)) != key ||
-		!record.EventOwnerActorID.Valid || record.EventOwnerActorID.String != event.OwnerActorID ||
+		!matchesEventOwner(record.EventOwnerActorID, event.OwnerActorID) ||
 		!matchesOnceWaitCandidate(record.WaitEventKinds, record.Instruction, event) {
 		return OnceWaitTriggerResult{}, false, nil
 	}

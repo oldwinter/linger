@@ -1178,7 +1178,7 @@ func guardEventListenerAgentMutationTx(
 		return fmt.Errorf("%w: persistent event listeners are forbidden in Task or external non-Owner contexts", ErrForbidden)
 	}
 	if authority.RoomID != "" {
-		linked, err := hasActiveNonOwnerExternalLinkTx(ctx, queries, authority.TenantID, authority.ActorID, "", authority.RoomID)
+		linked, err := hasAuthorityNonOwnerExternalLinkTx(ctx, queries, authority)
 		if err != nil {
 			return err
 		}
