@@ -387,13 +387,11 @@ export function EvolutionAtlasPage() {
 
   const handleToggleLineage = useCallback(
     (lineageId: EvolutionLineageId) => {
-      setActiveLineage((current) => {
-        const next = current === lineageId ? null : lineageId;
-        if (next === null) resetHorizontalScroll();
-        return next;
-      });
+      const next = activeLineage === lineageId ? null : lineageId;
+      setActiveLineage(next);
+      if (next === null) resetHorizontalScroll();
     },
-    [resetHorizontalScroll],
+    [activeLineage, resetHorizontalScroll],
   );
 
   const handleSelectNode = useCallback(
@@ -523,26 +521,24 @@ export function EvolutionAtlasPage() {
   );
 
   const handleToggleDesktopInspector = useCallback(() => {
-    setDesktopInspectorOpen((open) => {
-      if (open) {
-        if (inspectorPinned) {
-          setInspectorPinned(false);
-          writeInspectorPinned(false);
-        }
-        return false;
+    if (desktopInspectorOpen) {
+      setDesktopInspectorOpen(false);
+      if (inspectorPinned) {
+        setInspectorPinned(false);
+        writeInspectorPinned(false);
       }
-      setSelectedNodeId((current) => {
-        if (current && visibleNodes.some((node) => node.id === current)) {
-          return current;
-        }
-        const preferred = visibleNodes.find(
-          (node) => node.id === DEFAULT_SELECTED_NODE_ID,
-        );
-        return preferred?.id ?? visibleNodes[0]?.id ?? DEFAULT_SELECTED_NODE_ID;
-      });
-      return true;
-    });
-  }, [inspectorPinned, visibleNodes]);
+      return;
+    }
+    const nextSelected =
+      selectedNodeId && visibleNodes.some((node) => node.id === selectedNodeId)
+        ? selectedNodeId
+        : (visibleNodes.find((node) => node.id === DEFAULT_SELECTED_NODE_ID)
+            ?.id ??
+          visibleNodes[0]?.id ??
+          DEFAULT_SELECTED_NODE_ID);
+    setSelectedNodeId(nextSelected);
+    setDesktopInspectorOpen(true);
+  }, [desktopInspectorOpen, inspectorPinned, selectedNodeId, visibleNodes]);
 
   const handleCloseDesktopInspector = useCallback(() => {
     setDesktopInspectorOpen(false);
@@ -553,13 +549,11 @@ export function EvolutionAtlasPage() {
   }, [inspectorPinned]);
 
   const handleToggleInspectorPinned = useCallback(() => {
-    setInspectorPinned((current) => {
-      const next = !current;
-      writeInspectorPinned(next);
-      if (next) setDesktopInspectorOpen(true);
-      return next;
-    });
-  }, []);
+    const next = !inspectorPinned;
+    setInspectorPinned(next);
+    writeInspectorPinned(next);
+    if (next) setDesktopInspectorOpen(true);
+  }, [inspectorPinned]);
 
   const handleRecordExplored = useCallback((nodeId: string) => {
     setExploredState(recordExploredNode(nodeId));
@@ -927,6 +921,7 @@ export function EvolutionAtlasPage() {
                   : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
               )}
               data-testid="evolution-inspector-toggle"
+              data-voice-close
               onClick={handleToggleDesktopInspector}
               title={
                 desktopInspectorOpen

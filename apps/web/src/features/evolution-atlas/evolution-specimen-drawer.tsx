@@ -378,6 +378,7 @@ function SpecimenInspectorBody({
               aria-label={t(m.inspectorHideLabel)}
               className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none"
               data-testid="evolution-inspector-close"
+              data-voice-close
               onClick={onCloseDesktop}
               title={t(m.inspectorHideLabel)}
               type="button"
