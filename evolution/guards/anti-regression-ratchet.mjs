@@ -79,6 +79,7 @@ import {
   checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary,
   checkWave4WebNullHydrationAndEnumCrashBoundary,
 } from "./wave4-openkitchen-privacy-web-crash-ratchet.mjs";
+import { checkRoutineSourceFailureAndPrecheckPolicyBoundary } from "./wave5-routine-source-precheck-ratchet.mjs";
 import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
   checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary,
@@ -1023,6 +1024,7 @@ export function runAllAntiRegressionRatchets(
     checkWave4WebNullHydrationAndEnumCrashBoundary(repoRoot, baseline),
     checkCredentialVaultFillNotRevealAndKeychainBoundary(repoRoot),
     checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary(repoRoot, baseline),
+    checkRoutineSourceFailureAndPrecheckPolicyBoundary(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

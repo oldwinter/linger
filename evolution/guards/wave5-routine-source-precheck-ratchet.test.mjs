@@ -1,0 +1,339 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { checkRoutineSourceFailureAndPrecheckPolicyBoundary as checkGuard52 } from "./wave5-routine-source-precheck-ratchet.mjs";
+
+const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(GUARD_DIR, "../..");
+const CLI_PATH = path.join(
+  GUARD_DIR,
+  "wave5-routine-source-precheck-ratchet.mjs",
+);
+
+function withTempRepo(files, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evo-wave5-g52-"));
+  try {
+    for (const [relPath, content] of Object.entries(files)) {
+      const absPath = path.join(dir, relPath);
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, content, "utf8");
+    }
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function mustReplace(source, from, to) {
+  assert.ok(
+    source.includes(from),
+    `Expected fixture to include substring: ${from}`,
+  );
+  return source.replace(from, to);
+}
+
+const GUARD52_FILES = {
+  actionPolicy: "apps/teamhub/internal/agentauth/action_policy.go",
+  eventUpgrade: "apps/teamhub/internal/reminder/event_upgrade.go",
+  handler:
+    "apps/teamhub/internal/app/contract_server_agent_routines_event_upgrade.go",
+  reminderService: "apps/teamhub/internal/reminder/service.go",
+  reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
+  cadence: "apps/teamhub/internal/reminder/cadence.go",
+};
+
+const GUARD52_ALL_GAPS = [
+  "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+  "precheck-command:write-side-lexical-policy-validation",
+  "report-source-failure:stage1-authz-guards-and-idempotency",
+];
+
+function makeHardenedGuard52Fixture(overrides = {}) {
+  return {
+    [GUARD52_FILES.actionPolicy]: `package agentauth
+var ActionPolicyTable = map[string]ActionPolicy{
+  "report_routine_source_failure": {
+    Stage1SensitiveWrite: true,
+  },
+}
+`,
+    [GUARD52_FILES.eventUpgrade]: `package reminder
+func (s *Service) ReportSourceFailure(ctx Context) error {
+  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
+  if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }
+  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
+  return nil
+}
+func checkBoundSourceHealthTx(ctx Context, source string) (*boundSourceIssue, error) {
+  switch source {
+  case "channel":
+    for _, ch := range sources.IMChannels {
+      if ch.Enabled { return nil, nil }
+    }
+    return &boundSourceIssue{reason: "deleted"}, nil
+  case "webhook":
+    for _, wh := range sources.Webhooks {
+      if wh.Enabled { return nil, nil }
+    }
+    return &boundSourceIssue{reason: "deleted"}, nil
+  case "github", "linear":
+    for _, app := range sources.ExternalApps {
+      if !app.IsBroken() { return nil, nil }
+    }
+    return &boundSourceIssue{reason: "deleted"}, nil
+  }
+  return nil, nil
+}
+`,
+    [GUARD52_FILES.handler]: `package app
+func (a *App) reportAgentRoutineSourceFailure(c *gin.Context) {
+  idemKey := agentauth.IdempotencyKey("report_routine_source_failure", request.InvocationId)
+  run, err := a.reminders.ReportSourceFailure(c.Request.Context(), room, idemKey, request.RoutineId, request.Source, request.Reason)
+  _ = run
+  _ = err
+}
+`,
+    [GUARD52_FILES.reminderService]: `package reminder
+func (s *Service) applyRunNowTx(ctx Context) error {
+  issue, err := checkBoundSourceHealthTx(ctx, "webhook")
+  if err != nil { return err }
+  _ = issue
+  return nil
+}
+`,
+    [GUARD52_FILES.reminderSql]: `-- name: ApplyRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET cadence_kind = $2
+WHERE id = $1;
+`,
+    [GUARD52_FILES.cadence]: `package reminder
+func normalizePrecheckCommand(raw *string) (*string, error) {
+  trimmed := strings.TrimSpace(*raw)
+  if err := validatePrecheckReadOnlyPolicy(trimmed); err != nil {
+    return nil, ErrPrecheckInvalid
+  }
+  return &trimmed, nil
+}
+`,
+    ...overrides,
+  };
+}
+
+describe("evolution/guards Guard 52 live repository checks (#1550/#1551/#1539)", () => {
+  test("passes live repo with current baseline and zero premature ratchet-downs", () => {
+    const res = checkGuard52(REPO_ROOT);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.deepEqual(res.measured.observedGaps, GUARD52_ALL_GAPS);
+    assert.deepEqual(res.ratchetDownCandidates, []);
+  });
+
+  test("standalone CLI exits 0 and emits structured JSON", () => {
+    const out = execFileSync(process.execPath, [CLI_PATH, "--json"], {
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.checks.length, 1);
+    assert.deepEqual(parsed.violations, []);
+  });
+});
+
+describe("Guard 52 synthetic remediation & adversarial spoof proofs (#1550/#1551/#1539)", () => {
+  test("passes hardened fixture with empty baseline and emits 3 ratchet-down candidates against legacy baseline", () => {
+    withTempRepo(makeHardenedGuard52Fixture(), (dir) => {
+      const emptyRes = checkGuard52(dir, {
+        routine_source_failure_and_precheck_legacy_gaps: [],
+      });
+      assert.equal(emptyRes.ok, true, emptyRes.violations.join("\n"));
+      assert.deepEqual(emptyRes.measured.observedGaps, []);
+
+      const legacyRes = checkGuard52(dir, {
+        routine_source_failure_and_precheck_legacy_gaps: GUARD52_ALL_GAPS,
+      });
+      assert.equal(legacyRes.ok, true);
+      assert.equal(legacyRes.ratchetDownCandidates.length, 3);
+    });
+  });
+
+  test("accepts inline write-side lexical checks in normalizePrecheckCommand (#1539)", () => {
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.cadence]: `package reminder
+func normalizePrecheckCommand(raw *string) (*string, error) {
+  trimmed := strings.TrimSpace(*raw)
+  if strings.ContainsAny(trimmed, "\\"|;$&") {
+    return nil, ErrPrecheckInvalid
+  }
+  return &trimmed, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+      },
+    );
+  });
+
+  test("rejects #1550 spoofs: Stage1SensitiveWrite=false, discarded/reassigned authz err, and unused InvocationId", () => {
+    // 1. Stage1SensitiveWrite: false
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.actionPolicy]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.actionPolicy],
+          "Stage1SensitiveWrite: true",
+          "Stage1SensitiveWrite: false",
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "report-source-failure:stage1-authz-guards-and-idempotency",
+        ]);
+      },
+    );
+
+    // 2. Discarded err reassigned by a later DB query before `if err != nil`
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.eventUpgrade]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.eventUpgrade],
+          "if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }",
+          "err := guardInternalQuotaResetMutationTx(ctx)\n  _ = err\n  _, err = queries.Get(ctx)\n  if err != nil { return err }",
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "report-source-failure:stage1-authz-guards-and-idempotency",
+        ]);
+      },
+    );
+
+    // 3. Aliased & discarded `idem := request.InvocationId; _ = idem`
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.handler]: `package app
+func (a *App) reportAgentRoutineSourceFailure(c *gin.Context) {
+  idem := request.InvocationId
+  _ = idem
+  run, err := a.reminders.ReportSourceFailure(c.Request.Context(), room, request.RoutineId, request.Source, request.Reason)
+  _ = run
+  _ = err
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "report-source-failure:stage1-authz-guards-and-idempotency",
+        ]);
+      },
+    );
+  });
+
+  test("rejects #1551 spoofs: missing webhook 0-row issue, dead-branch issue, discarded applyRunNowTx check, and once_wait SQL", () => {
+    // 1. Dead-false branch in webhook 0-row handling
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.eventUpgrade]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.eventUpgrade],
+          'case "webhook":\n    for _, wh := range sources.Webhooks {\n      if wh.Enabled { return nil, nil }\n    }\n    return &boundSourceIssue{reason: "deleted"}, nil',
+          'case "webhook":\n    for _, wh := range sources.Webhooks {\n      if wh.Enabled { return nil, nil }\n    }\n    if 1 == 2 { return &boundSourceIssue{reason: "deleted"}, nil }',
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+        ]);
+      },
+    );
+
+    // 2. Discarded checkBoundSourceHealthTx in applyRunNowTx
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.reminderService]: `package reminder
+func (s *Service) applyRunNowTx(ctx Context) error {
+  _, _ = checkBoundSourceHealthTx(ctx, "webhook")
+  return nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+        ]);
+      },
+    );
+
+    // 3. Hardcoded cadence_kind = 'once_wait' in ApplyRoomReminderEventUpgrade
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.reminderSql]: `-- name: ApplyRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET cadence_kind = 'once_wait'
+WHERE id = $1;
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+        ]);
+      },
+    );
+  });
+
+  test("rejects #1539 spoofs: newline-only check and discarded validatePrecheckPolicy call", () => {
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.cadence]: `package reminder
+func normalizePrecheckCommand(raw *string) (*string, error) {
+  trimmed := strings.TrimSpace(*raw)
+  if strings.ContainsAny(trimmed, "\\r\\n\\x00") {
+    return nil, ErrPrecheckInvalid
+  }
+  _ = validatePrecheckReadOnlyPolicy(trimmed)
+  return &trimmed, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "precheck-command:write-side-lexical-policy-validation",
+        ]);
+      },
+    );
+  });
+});

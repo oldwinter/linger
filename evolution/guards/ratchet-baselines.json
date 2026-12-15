@@ -82,9 +82,7 @@
   ],
   "briefing_and_live_panel_legacy_gaps": [],
   "im_approval_peerrelay_teambot_legacy_gaps": [
-    "im-approval:always-verified-non-empty-sender",
-    "im-approval:supervisor-owner-check-and-no-403-wipe",
-    "typedcard:payload-lock-fail-closed-and-task-claim"
+    "im-approval:supervisor-owner-check-and-no-403-wipe"
   ],
   "autoreview_and_outbound_guard_legacy_gaps": [],
   "openkitchen_airgap_and_teachtask_legacy_gaps": [],
@@ -95,5 +93,10 @@
     "event-upgrade:no-humans0-cross-human-owner-fallback",
     "herdr-web:terminals-null-element-filter",
     "protected-routines:quiet-fail-loud-and-event-upgrade-authz"
+  ],
+  "routine_source_failure_and_precheck_legacy_gaps": [
+    "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+    "precheck-command:write-side-lexical-policy-validation",
+    "report-source-failure:stage1-authz-guards-and-idempotency"
   ]
 }
