@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 func (a *App) listIMChannels(c *gin.Context) {
@@ -127,7 +129,18 @@ func (a *App) disconnectIMChannel(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func writeInternalAirgapHeaders(c *gin.Context) {
+	snap := airgap.Snapshot()
+	c.Header("X-Linger-Airgap-Enabled", strconv.FormatBool(snap.Enabled))
+	c.Header("X-Linger-Airgap-Generation", strconv.FormatUint(snap.Generation, 10))
+	if snap.InstanceID != "" {
+		c.Header("X-Linger-Airgap-Instance", snap.InstanceID)
+	}
+}
+
 func (a *App) listInternalIMChannelBindings(c *gin.Context) {
+	instanceID := a.imChannels.InstanceID()
+	epoch := a.imChannels.BindingEpoch()
 	items, err := a.imChannels.ListEnabledInternal(c.Request.Context())
 	if err != nil {
 		a.internalError(c, "list internal IM channel bindings", err)
@@ -160,6 +173,8 @@ func (a *App) listInternalIMChannelBindings(c *gin.Context) {
 			v := item.OutboundRoomID
 			row.OutboundRoomId = &v
 		}
+		epochVal := item.OutboundRoomEpoch
+		row.OutboundRoomEpoch = &epochVal
 		if len(item.PendingCard) > 0 {
 			pc := item.PendingCard
 			row.PendingCard = &pc
@@ -172,9 +187,41 @@ func (a *App) listInternalIMChannelBindings(c *gin.Context) {
 			t := *item.CooldownUntil
 			row.CooldownUntil = &t
 		}
+		if item.PairingActive {
+			v := true
+			row.PairingActive = &v
+		}
+		if item.PairingLocked {
+			v := true
+			row.PairingLocked = &v
+		}
 		out = append(out, row)
 	}
+	writeInternalAirgapHeaders(c)
+	c.Header("X-Linger-Channels-Epoch", strconv.FormatUint(epoch, 10))
+	if instanceID != "" {
+		c.Header("X-Linger-Channels-Instance", instanceID)
+	}
 	c.JSON(http.StatusOK, teamhubinternal.InternalIMChannelBindingList{Bindings: out})
+}
+
+func (a *App) getInternalIMChannelBindingActive(c *gin.Context) {
+	bindingID := c.Param("bindingId")
+	instanceID := a.imChannels.InstanceID()
+	epoch, err := a.imChannels.CheckBindingActive(c.Request.Context(), bindingID)
+	if a.writeIMChannelError(c, "check IM channel binding active", err) {
+		return
+	}
+	writeInternalAirgapHeaders(c)
+	c.Header("X-Linger-Channels-Epoch", strconv.FormatUint(epoch, 10))
+	if instanceID != "" {
+		c.Header("X-Linger-Channels-Instance", instanceID)
+	}
+	c.JSON(http.StatusOK, teamhubinternal.InternalIMChannelBindingActiveResponse{
+		Active:    true,
+		BindingId: bindingID,
+		Epoch:     int64(epoch),
+	})
 }
 
 func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
@@ -186,7 +233,9 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	update := imchannel.StatusUpdate{
 		CooldownUntil:              request.CooldownUntil,
 		OutboundRoomID:             request.OutboundRoomId,
+		ExpectedOutboundRoomID:     request.ExpectedOutboundRoomId,
 		OutboundRoomSeq:            request.OutboundRoomSeq,
+		ExpectedOutboundRoomEpoch:  request.ExpectedOutboundRoomEpoch,
 		ClearPendingCardDecisionID: request.ClearPendingCardDecisionId,
 	}
 	if request.RuntimeStatus != nil {
@@ -297,14 +346,14 @@ func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
 		source = strings.TrimSpace(string(*request.Source))
 	}
 	var err error
-	if senderExternalID != "" || source != "" || cmd.ExpectedPayloadDigest != "" {
+	if source != "" || cmd.ExpectedPayloadDigest != "" {
 		err = a.imChannels.DecideCardVerified(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), imchannel.VerifiedDecisionInput{
 			SenderExternalID: senderExternalID,
 			Source:           source,
 			Command:          cmd,
 		})
 	} else {
-		err = a.imChannels.DecideCard(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), cmd)
+		err = a.imChannels.DecideCard(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), senderExternalID, cmd)
 	}
 	if a.writeIMChannelError(c, "decide IM channel card", err) {
 		return
@@ -486,6 +535,7 @@ func (a *App) listInternalIMChannelOutbound(c *gin.Context) {
 		}
 		items = append(items, item)
 	}
+	writeInternalAirgapHeaders(c)
 	c.JSON(http.StatusOK, teamhubinternal.InternalIMChannelOutboundPage{
 		RoomId:           page.RoomID,
 		AnotherMeActorId: page.AnotherMeActorID,
@@ -501,6 +551,21 @@ func (a *App) writeIMChannelError(c *gin.Context, action string, err error) bool
 		return false
 	}
 	switch {
+	case errors.Is(err, imchannel.ErrAirgapBlocked):
+		a.writeError(c, http.StatusForbidden, "AIRGAP_BLOCKED", "Air-Gapped Mode is active: external IM channels are blocked")
+	case errors.Is(err, imchannel.ErrChannelTestFailed):
+		var testErr *imchannel.ChannelTestFailureError
+		code := "CHANNEL_TEST_FAILED"
+		msg := "IM channel credentials could not be verified"
+		if errors.As(err, &testErr) {
+			if testErr.Code != "" {
+				code = testErr.Code
+			}
+			if testErr.Message != "" {
+				msg = testErr.Message
+			}
+		}
+		a.writeError(c, http.StatusBadRequest, code, msg)
 	case errors.Is(err, imchannel.ErrUnsupported):
 		a.writeError(c, http.StatusBadRequest, "CHANNEL_PROVIDER_UNSUPPORTED", "this IM channel provider is not supported")
 	case errors.Is(err, imchannel.ErrInvalid):
@@ -509,6 +574,8 @@ func (a *App) writeIMChannelError(c *gin.Context, action string, err error) bool
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "IM channel action is forbidden")
 	case errors.Is(err, imchannel.ErrRoomDeleting):
 		a.writeError(c, http.StatusConflict, "CHANNEL_ROOM_DELETING", "Channel Room is being deleted")
+	case errors.Is(err, imchannel.ErrBotAlreadyBound):
+		a.writeError(c, http.StatusConflict, "CHANNEL_BOT_ALREADY_BOUND", "this bot is already connected to another active channel")
 	case errors.Is(err, imchannel.ErrDecisionConflict):
 		a.writeError(c, http.StatusConflict, "CONFLICT", "IM channel decision is no longer pending")
 	case errors.Is(err, imchannel.ErrConflict):
@@ -517,6 +584,8 @@ func (a *App) writeIMChannelError(c *gin.Context, action string, err error) bool
 		a.writeError(c, http.StatusNotFound, "CHANNEL_NOT_FOUND", "IM channel or pairing session was not found")
 	case errors.Is(err, imchannel.ErrUnavailable):
 		a.writeError(c, http.StatusServiceUnavailable, "CHANNEL_UNAVAILABLE", "IM channels are not configured in this deployment")
+	case errors.Is(err, imchannel.ErrRevokeSyncPending):
+		a.writeError(c, http.StatusServiceUnavailable, "CHANNEL_REVOKE_PENDING", "IM channel change was saved, but stopping the previous channel runner could not be confirmed yet; retry or check channel status")
 	case errors.Is(err, imchannel.ErrNodeServicesError):
 		a.writeError(c, http.StatusServiceUnavailable, "CHANNEL_SUPERVISOR_UNAVAILABLE", "could not reach the IM channel supervisor; try again")
 	default:
@@ -538,9 +607,33 @@ func publicIMChannelBinding(b imchannel.Binding) httpapi.IMChannelBinding {
 		v := b.DisplayLabel
 		out.DisplayLabel = &v
 	}
+	if b.BotUsername != "" {
+		v := b.BotUsername
+		out.BotUsername = &v
+	}
 	if b.RemoteUserID != "" {
 		v := b.RemoteUserID
 		out.RemoteUserId = &v
+	}
+	if b.RemoteDisplayName != "" {
+		v := b.RemoteDisplayName
+		out.RemoteDisplayName = &v
+	}
+	if b.PairingActive {
+		v := true
+		out.PairingActive = &v
+	}
+	if b.PairingExpiresAt != nil {
+		t := *b.PairingExpiresAt
+		out.PairingExpiresAt = &t
+	}
+	if b.PairingLocked {
+		v := true
+		out.PairingLocked = &v
+	}
+	if b.PairingAttemptsRemaining != nil {
+		v := *b.PairingAttemptsRemaining
+		out.PairingAttemptsRemaining = &v
 	}
 	if b.RuntimeErrorCode != "" {
 		v := b.RuntimeErrorCode

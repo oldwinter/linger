@@ -32,6 +32,20 @@ func forwardMessageIdempotencyKey(key, sourceMessageID, targetRoomID string) str
 
 // CreateMessage commits a Human Message with its mentions, attachments and Room Event idempotently.
 func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, request httpapi.MessageCreateRequest, content MessageContent, key string) (idempotency.Result, error) {
+	return s.CreateMessageWithTxGuard(ctx, accountID, roomID, request, content, key, nil)
+}
+
+// CreateMessageWithTxGuard commits a Human Message idempotently and invokes txGuard
+// inside the same database transaction (before idempotency replay or message persistence)
+// so callers can acquire row locks and verify authorization atomically.
+func (s *Service) CreateMessageWithTxGuard(
+	ctx context.Context,
+	accountID, roomID string,
+	request httpapi.MessageCreateRequest,
+	content MessageContent,
+	key string,
+	txGuard func(context.Context, *store.Queries) error,
+) (idempotency.Result, error) {
 	operation := "createMessage:" + roomID
 	requestHash := idempotency.HashRequest(request)
 	tx, err := s.pool.Begin(ctx)
@@ -82,6 +96,11 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 	actor, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{TenantID: room.TenantID, AccountID: textValue(accountID)})
 	if err != nil {
 		return idempotency.Result{}, err
+	}
+	if txGuard != nil {
+		if err := txGuard(ctx, queries); err != nil {
+			return idempotency.Result{}, err
+		}
 	}
 	if replay, found, err := idempotency.Replay(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash); err != nil {
 		return idempotency.Result{}, err

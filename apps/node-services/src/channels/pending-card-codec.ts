@@ -7,6 +7,7 @@ import type {
 } from "@linger/service-kit/channel-bridge";
 import { sha256Hex } from "@linger/service-kit/node";
 
+import { extractTelegramBotIdFromToken } from "./providers/telegram/protocol.js";
 import {
   attachPendingApprovalReactionMeta,
   parsePendingApprovalReactionMeta,
@@ -48,10 +49,100 @@ export function bindingFingerprint(binding: InternalIMChannelBinding): string {
   );
 }
 
+export function resolveBindingBotKey(
+  binding: InternalIMChannelBinding,
+): string | undefined {
+  const cfgBotId =
+    typeof binding.config.bot_id === "string"
+      ? binding.config.bot_id.trim()
+      : "";
+  if (cfgBotId) return `${binding.provider}:${cfgBotId}`;
+  if (binding.provider === "telegram") {
+    const token =
+      typeof binding.credentials.bot_token === "string"
+        ? binding.credentials.bot_token.trim()
+        : "";
+    const extracted = extractTelegramBotIdFromToken(token);
+    if (extracted) return `${binding.provider}:${extracted}`;
+  }
+  return undefined;
+}
+
+export function resolveInitialBindingRoomState(
+  binding: InternalIMChannelBinding,
+): {
+  readonly roomId: string | undefined;
+  readonly outboundSeq: number;
+  readonly pendingCard: PendingCardState | undefined;
+} {
+  const switchedFromPersistedOutbound = Boolean(
+    binding.another_me_room_id &&
+    binding.outbound_room_id &&
+    binding.another_me_room_id !== binding.outbound_room_id,
+  );
+  return {
+    roomId: binding.another_me_room_id || binding.outbound_room_id,
+    outboundSeq: switchedFromPersistedOutbound ? 0 : binding.outbound_room_seq,
+    pendingCard: switchedFromPersistedOutbound
+      ? undefined
+      : parsePendingCardState(binding.pending_card),
+  };
+}
+
+export interface PendingCardOriginMeta {
+  readonly roomId?: string;
+  readonly roomSeq?: number;
+}
+
+type PendingCardWithOriginMeta = PendingCardState & PendingCardOriginMeta;
+
+export function parsePendingCardOriginMeta(
+  raw: Record<string, unknown> | undefined,
+): PendingCardOriginMeta {
+  if (!raw || !isRecord(raw)) return {};
+  const roomId =
+    typeof raw.roomId === "string" && raw.roomId.trim()
+      ? raw.roomId.trim()
+      : undefined;
+  const roomSeq =
+    typeof raw.roomSeq === "number" &&
+    Number.isSafeInteger(raw.roomSeq) &&
+    raw.roomSeq >= 1
+      ? raw.roomSeq
+      : undefined;
+  return {
+    ...(roomId ? { roomId } : {}),
+    ...(roomSeq !== undefined ? { roomSeq } : {}),
+  };
+}
+
+/** Attaches optional room origin coordinates `(roomId, roomSeq)` onto a PendingCardState. */
+export function attachPendingCardOriginMeta(
+  card: PendingCardState,
+  origin: PendingCardOriginMeta,
+): PendingCardState {
+  if (!origin.roomId && origin.roomSeq === undefined) return card;
+  const enriched: PendingCardWithOriginMeta = {
+    ...card,
+    ...(origin.roomId ? { roomId: origin.roomId } : {}),
+    ...(origin.roomSeq !== undefined ? { roomSeq: origin.roomSeq } : {}),
+  };
+  return enriched;
+}
+
+/** Reads optional room origin coordinates `(roomId, roomSeq)` from a PendingCardState. */
+export function readPendingCardOriginMeta(
+  card: PendingCardState | undefined,
+): PendingCardOriginMeta {
+  if (!card) return {};
+  return parsePendingCardOriginMeta(card as unknown as Record<string, unknown>);
+}
+
 export function parsePendingCardState(
   raw: Record<string, unknown> | undefined,
 ): PendingCardState | undefined {
   if (!raw || !isRecord(raw)) return undefined;
+  const originMeta = parsePendingCardOriginMeta(raw);
   const decisionId =
     typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
   const messageId =
@@ -82,6 +173,12 @@ export function parsePendingCardState(
   if (!decisionId || !Number.isInteger(version) || version < 1) {
     return undefined;
   }
+  const promptedAtMs =
+    typeof raw.promptedAtMs === "number" &&
+    Number.isFinite(raw.promptedAtMs) &&
+    raw.promptedAtMs > 0
+      ? raw.promptedAtMs
+      : undefined;
   if (raw.kind === "approval" && typeof raw.title === "string") {
     const decisionKind =
       typeof raw.decisionKind === "string" ? raw.decisionKind : "approval";
@@ -92,10 +189,14 @@ export function parsePendingCardState(
       version,
       title: raw.title,
       decisionKind,
+      ...(promptedAtMs !== undefined ? { promptedAtMs } : {}),
     };
-    return attachPendingApprovalReactionMeta(
-      approval,
-      parsePendingApprovalReactionMeta(raw),
+    return attachPendingCardOriginMeta(
+      attachPendingApprovalReactionMeta(
+        approval,
+        parsePendingApprovalReactionMeta(raw),
+      ),
+      originMeta,
     );
   }
   if (
@@ -156,8 +257,441 @@ export function parsePendingCardState(
       currentIndex: raw.currentIndex,
       questions,
       answers,
+      ...(promptedAtMs !== undefined ? { promptedAtMs } : {}),
     };
-    return questionCard;
+    return attachPendingCardOriginMeta(questionCard, originMeta);
   }
   return undefined;
+}
+
+export type BoundInboundIntent =
+  | {
+      readonly kind: "card";
+      readonly decisionId: string;
+      readonly version: number;
+      readonly cardKind: "approval" | "question";
+      readonly stepIndex?: number;
+    }
+  | {
+      readonly kind: "chat";
+    };
+
+export interface PersistedInboundIntentEntry {
+  readonly externalId: string;
+  readonly intent: BoundInboundIntent;
+}
+
+export function parseInboundIntents(
+  raw: unknown,
+  maxEntries = 100,
+): Map<string, BoundInboundIntent> {
+  const map = new Map<string, BoundInboundIntent>();
+  if (!Array.isArray(raw)) return map;
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const externalId =
+      typeof item.externalId === "string" ? item.externalId.trim() : "";
+    if (!externalId || !isRecord(item.intent)) continue;
+    const rawIntent = item.intent;
+    if (rawIntent.kind === "chat") {
+      map.set(externalId, { kind: "chat" });
+    } else if (rawIntent.kind === "card") {
+      const decisionId =
+        typeof rawIntent.decisionId === "string"
+          ? rawIntent.decisionId.trim()
+          : "";
+      const version =
+        typeof rawIntent.version === "number" &&
+        Number.isInteger(rawIntent.version) &&
+        rawIntent.version >= 1
+          ? rawIntent.version
+          : undefined;
+      const cardKind =
+        rawIntent.cardKind === "approval" || rawIntent.cardKind === "question"
+          ? rawIntent.cardKind
+          : undefined;
+      const stepIndex =
+        typeof rawIntent.stepIndex === "number" &&
+        Number.isInteger(rawIntent.stepIndex) &&
+        rawIntent.stepIndex >= 0
+          ? rawIntent.stepIndex
+          : undefined;
+      if (decisionId && version !== undefined && cardKind) {
+        if (cardKind === "question" && stepIndex === undefined) continue;
+        map.set(externalId, {
+          kind: "card",
+          decisionId,
+          version,
+          cardKind,
+          ...(stepIndex !== undefined ? { stepIndex } : {}),
+        });
+      }
+    }
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  return map;
+}
+
+export function serializeInboundIntents(
+  map: ReadonlyMap<string, BoundInboundIntent>,
+): PersistedInboundIntentEntry[] {
+  const out: PersistedInboundIntentEntry[] = [];
+  for (const [externalId, intent] of map) {
+    out.push({ externalId, intent });
+  }
+  return out;
+}
+
+export interface ExpectedPendingCardTarget {
+  readonly decisionId: string;
+  readonly version?: number;
+  readonly cardKind?: "approval" | "question";
+  readonly stepIndex?: number;
+}
+
+export function matchesPendingCardTarget(
+  card: PendingCardState | undefined,
+  target: ExpectedPendingCardTarget,
+): boolean {
+  if (!card) return false;
+  if (card.decisionId !== target.decisionId) return false;
+  if (target.version !== undefined && card.version !== target.version) {
+    return false;
+  }
+  if (target.cardKind !== undefined && card.kind !== target.cardKind) {
+    return false;
+  }
+  if (target.stepIndex !== undefined) {
+    if (card.kind !== "question" || card.currentIndex !== target.stepIndex) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface PendingCardTransition {
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly decisionId: string;
+  readonly version: number;
+  readonly cardKind: "approval" | "question";
+  readonly stepIndex?: number;
+  readonly messageId?: string;
+}
+
+export function parsePendingCardTransition(
+  raw: unknown,
+): PendingCardTransition | undefined {
+  if (!isRecord(raw)) return undefined;
+  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
+  const roomSeq = typeof raw.roomSeq === "number" ? raw.roomSeq : 0;
+  const decisionId =
+    typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
+  const version = typeof raw.version === "number" ? raw.version : 0;
+  const cardKind =
+    raw.cardKind === "approval" || raw.cardKind === "question"
+      ? raw.cardKind
+      : undefined;
+  const stepIndex =
+    typeof raw.stepIndex === "number" &&
+    Number.isInteger(raw.stepIndex) &&
+    raw.stepIndex >= 0
+      ? raw.stepIndex
+      : undefined;
+  const messageId =
+    typeof raw.messageId === "string" && raw.messageId.trim()
+      ? raw.messageId.trim()
+      : undefined;
+  if (
+    !roomId ||
+    !Number.isSafeInteger(roomSeq) ||
+    roomSeq < 1 ||
+    !decisionId ||
+    !Number.isInteger(version) ||
+    version < 1 ||
+    !cardKind
+  ) {
+    return undefined;
+  }
+  return {
+    roomId,
+    roomSeq,
+    decisionId,
+    version,
+    cardKind,
+    ...(stepIndex !== undefined ? { stepIndex } : {}),
+    ...(messageId ? { messageId } : {}),
+  };
+}
+
+export function isSamePendingCardTransition(
+  a: PendingCardTransition | undefined,
+  b: PendingCardTransition | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.roomId === b.roomId &&
+    a.roomSeq === b.roomSeq &&
+    a.decisionId === b.decisionId &&
+    a.version === b.version &&
+    a.cardKind === b.cardKind &&
+    a.stepIndex === b.stepIndex &&
+    a.messageId === b.messageId
+  );
+}
+
+export type PendingQuestionDeliveryPhase =
+  | "dispatching_question"
+  | "sent_question";
+
+export function isPendingCardAlreadyAdvanced(
+  current: PendingCardState | undefined,
+  incoming: PendingCardState,
+): boolean {
+  if (!current || current.decisionId !== incoming.decisionId) {
+    return false;
+  }
+  if (current.version > incoming.version) {
+    return true;
+  }
+  if (
+    current.version === incoming.version &&
+    current.kind === "question" &&
+    incoming.kind === "question" &&
+    current.currentIndex > incoming.currentIndex
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function hasAdvancedQuestionDeliveryForCard(
+  delivery: PendingQuestionDeliveryProgress | undefined,
+  incoming: PendingCardState,
+): boolean {
+  return Boolean(
+    delivery &&
+    incoming.kind === "question" &&
+    delivery.decisionId === incoming.decisionId &&
+    delivery.version === incoming.version &&
+    delivery.stepIndex > incoming.currentIndex,
+  );
+}
+
+/**
+ * Returns true when a persisted `pending_question_delivery` WAL MUST be
+ * preserved while processing an outbound event at `(eventRoomId, eventRoomSeq)`
+ * — protecting the card's own WAL (unless `allowSelf`) and any later card's
+ * WAL in the same room (`wal.roomSeq > eventRoomSeq`, or an untagged same-room
+ * WAL before initial outbound catch-up finishes).
+ */
+export function isQuestionDeliveryProtectedForEvent(
+  wal: PendingQuestionDeliveryProgress | undefined,
+  eventRoomId: string | undefined,
+  eventRoomSeq: number,
+  options: {
+    readonly currentDecisionId?: string | undefined;
+    readonly allowSelf?: boolean;
+    readonly initialOutboundSynced?: boolean | undefined;
+  } = {},
+): boolean {
+  if (!wal) return false;
+  if (wal.roomId && eventRoomId && wal.roomId !== eventRoomId) {
+    return false;
+  }
+  if (
+    options.currentDecisionId &&
+    wal.decisionId === options.currentDecisionId
+  ) {
+    return !options.allowSelf;
+  }
+  if (wal.roomId && eventRoomId && wal.roomId === eventRoomId) {
+    if (wal.roomSeq !== undefined) {
+      return wal.roomSeq > eventRoomSeq;
+    }
+    return options.initialOutboundSynced !== true;
+  }
+  if (wal.roomSeq !== undefined && wal.roomSeq > eventRoomSeq) {
+    return true;
+  }
+  return false;
+}
+
+export interface QuestionDeliveryWalTarget {
+  readonly roomId: string | undefined;
+  readonly roomSeq: number | undefined;
+  readonly decisionId: string;
+  /**
+   * True when `roomSeq` fell back to the room's committed watermark rather than
+   * the card's exact origin `room_seq`. Since distinct decision cards in the
+   * same room never share a `room_seq`, a same-room WAL with
+   * `wal.roomSeq >= roomSeq` strictly supersedes any different card bounded
+   * above by `roomSeq`.
+   */
+  readonly roomSeqIsUpperBound?: boolean;
+}
+
+/**
+ * Returns the existing `pending_question_delivery` WAL when it belongs to a
+ * different, newer card in the same room (`wal.roomSeq > target.roomSeq`,
+ * `wal.roomSeq >= target.roomSeq` when `target.roomSeq` is a watermark upper
+ * bound, or an untagged same-room WAL before initial outbound catch-up
+ * finishes) and therefore MUST NOT be overwritten or cleared by `target`.
+ */
+export function findSupersedingQuestionDeliveryWal(
+  wal: PendingQuestionDeliveryProgress | undefined,
+  target: QuestionDeliveryWalTarget,
+  options: { readonly initialOutboundSynced?: boolean | undefined } = {},
+): PendingQuestionDeliveryProgress | undefined {
+  if (!wal || wal.decisionId === target.decisionId) return undefined;
+  if (wal.roomId && target.roomId && wal.roomId !== target.roomId) {
+    return undefined;
+  }
+  if (wal.roomSeq !== undefined) {
+    if (
+      target.roomSeq === undefined ||
+      wal.roomSeq > target.roomSeq ||
+      (target.roomSeqIsUpperBound === true && wal.roomSeq >= target.roomSeq)
+    ) {
+      return wal;
+    }
+    return undefined;
+  }
+  if (options.initialOutboundSynced !== true) {
+    return wal;
+  }
+  return undefined;
+}
+
+export interface PendingQuestionDeliveryProgress {
+  readonly phase: PendingQuestionDeliveryPhase;
+  readonly decisionId: string;
+  readonly version: number;
+  readonly stepIndex: number;
+  readonly questionIndex: number;
+  readonly sourceExternalId: string;
+  readonly sentChunks: number;
+  readonly cardSent: boolean;
+  readonly roomId?: string;
+  readonly roomSeq?: number;
+  readonly messageId?: string;
+  readonly sentMessageId?: string | number;
+  readonly sendPatch?: Record<string, unknown>;
+  readonly sentAtMs?: number;
+  /**
+   * In-memory only (never persisted): true when a `dispatching_question`
+   * marker was hydrated on cold start/restart, meaning a prior process may
+   * have sent the question before crashing without persisting a receipt.
+   */
+  readonly uncertainRestart?: boolean;
+}
+
+export function serializePendingQuestionDeliveryProgress(
+  progress: PendingQuestionDeliveryProgress,
+): Record<string, unknown> {
+  return {
+    phase: progress.phase,
+    decisionId: progress.decisionId,
+    version: progress.version,
+    stepIndex: progress.stepIndex,
+    questionIndex: progress.questionIndex,
+    sourceExternalId: progress.sourceExternalId,
+    sentChunks: progress.sentChunks,
+    cardSent: progress.cardSent,
+    ...(progress.roomId ? { roomId: progress.roomId } : {}),
+    ...(progress.roomSeq !== undefined ? { roomSeq: progress.roomSeq } : {}),
+    ...(progress.messageId ? { messageId: progress.messageId } : {}),
+    ...(progress.sentMessageId !== undefined
+      ? { sentMessageId: progress.sentMessageId }
+      : {}),
+    ...(progress.sendPatch ? { sendPatch: progress.sendPatch } : {}),
+    ...(progress.sentAtMs !== undefined ? { sentAtMs: progress.sentAtMs } : {}),
+  };
+}
+
+export function parsePendingQuestionDeliveryProgress(
+  raw: unknown,
+): PendingQuestionDeliveryProgress | undefined {
+  if (!isRecord(raw)) return undefined;
+  const decisionId =
+    typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
+  const version = typeof raw.version === "number" ? raw.version : 0;
+  const stepIndex =
+    typeof raw.stepIndex === "number"
+      ? raw.stepIndex
+      : typeof raw.questionIndex === "number"
+        ? raw.questionIndex
+        : -1;
+  const sourceExternalId =
+    typeof raw.sourceExternalId === "string" ? raw.sourceExternalId.trim() : "";
+  const sentChunks = typeof raw.sentChunks === "number" ? raw.sentChunks : -1;
+  const cardSent = raw.cardSent === true;
+  const roomId =
+    typeof raw.roomId === "string" && raw.roomId.trim()
+      ? raw.roomId.trim()
+      : undefined;
+  const roomSeq =
+    typeof raw.roomSeq === "number" &&
+    Number.isSafeInteger(raw.roomSeq) &&
+    raw.roomSeq >= 1
+      ? raw.roomSeq
+      : undefined;
+  const messageId =
+    typeof raw.messageId === "string" && raw.messageId.trim()
+      ? raw.messageId.trim()
+      : undefined;
+  const phase: PendingQuestionDeliveryPhase =
+    raw.phase === "sent_question"
+      ? "sent_question"
+      : raw.phase === "dispatching_question"
+        ? "dispatching_question"
+        : cardSent
+          ? "sent_question"
+          : "dispatching_question";
+  const sentMessageId =
+    typeof raw.sentMessageId === "number" &&
+    Number.isSafeInteger(raw.sentMessageId)
+      ? raw.sentMessageId
+      : typeof raw.sentMessageId === "string" && raw.sentMessageId.trim()
+        ? raw.sentMessageId.trim()
+        : undefined;
+  const sendPatch = isRecord(raw.sendPatch) ? raw.sendPatch : undefined;
+  const sentAtMs =
+    typeof raw.sentAtMs === "number" &&
+    Number.isFinite(raw.sentAtMs) &&
+    raw.sentAtMs > 0
+      ? raw.sentAtMs
+      : undefined;
+  if (
+    !decisionId ||
+    !sourceExternalId ||
+    !Number.isInteger(version) ||
+    version < 1 ||
+    !Number.isInteger(stepIndex) ||
+    stepIndex < 0 ||
+    !Number.isInteger(sentChunks) ||
+    sentChunks < 0
+  ) {
+    return undefined;
+  }
+  return {
+    phase,
+    decisionId,
+    version,
+    stepIndex,
+    questionIndex: stepIndex,
+    sourceExternalId,
+    sentChunks,
+    cardSent: phase === "sent_question" ? true : cardSent,
+    ...(roomId ? { roomId } : {}),
+    ...(roomSeq !== undefined ? { roomSeq } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(sentMessageId !== undefined ? { sentMessageId } : {}),
+    ...(sendPatch ? { sendPatch } : {}),
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+  };
 }

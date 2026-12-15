@@ -815,6 +815,23 @@ describe("TeamHub Execution Context store", () => {
     await updating;
     expect(store.cached(roomRef)).toBeNull();
   });
+
+  it("preserves roomChannel for telegram Channel Rooms alongside imessage and wechat", async () => {
+    const store = await startedStore({
+      getContext: async () => ({
+        ...runtimeContext("active", "room-telegram"),
+        room_kind: "direct",
+        room_channel: "telegram",
+      }),
+    });
+    try {
+      const telegramRef = { ...roomRef, roomId: "room-telegram" };
+      const fetched = await store.get(telegramRef);
+      expect(fetched?.roomChannel).toBe("telegram");
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 const startedStore = async (

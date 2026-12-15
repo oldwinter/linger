@@ -3,6 +3,7 @@ import {
   ArrowDown01Icon,
   ArrowLeft02Icon,
   ArrowUp01Icon,
+  BubbleChatIcon,
   KeyboardIcon,
   SmartPhone01Icon,
   SparklesIcon,
@@ -23,6 +24,7 @@ export const SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS = new Set([
   "models",
   "shortcuts",
   "phones",
+  "channels",
   "general",
 ]);
 
@@ -129,6 +131,10 @@ export function SimpleSettingsEssentialsNav({
             {phoneCount}
           </span>
         ) : null}
+      </NavLink>
+      <NavLink className={linkClass} to="channels">
+        <Icon icon={BubbleChatIcon} size={14} />
+        <span>{t(m.settingsEssentialChannels)}</span>
       </NavLink>
       <NavLink className={linkClass} to="general">
         <Icon icon={UserIcon} size={14} />

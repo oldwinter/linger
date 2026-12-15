@@ -5086,12 +5086,15 @@ func (e IMChannelPairingStatus) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
-	IMChannelProviderWechat IMChannelProvider = "wechat"
+	IMChannelProviderTelegram IMChannelProvider = "telegram"
+	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case IMChannelProviderTelegram:
+		return true
 	case IMChannelProviderWechat:
 		return true
 	default:
@@ -10895,6 +10898,7 @@ func (e RoomBackgroundTaskCancelResultStatus) Valid() bool {
 // Defines values for RoomChannel.
 const (
 	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelTelegram RoomChannel = "telegram"
 	RoomChannelWechat   RoomChannel = "wechat"
 )
 
@@ -10902,6 +10906,8 @@ const (
 func (e RoomChannel) Valid() bool {
 	switch e {
 	case RoomChannelImessage:
+		return true
+	case RoomChannelTelegram:
 		return true
 	case RoomChannelWechat:
 		return true
@@ -22515,6 +22521,8 @@ type HumanRoomCreateRequest struct {
 
 // IMChannelBinding defines model for IMChannelBinding.
 type IMChannelBinding struct {
+	BotUsername *string `json:"bot_username,omitempty"`
+
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
 
@@ -22530,12 +22538,19 @@ type IMChannelBinding struct {
 	LastInboundAt *Timestamp `json:"last_inbound_at,omitempty"`
 
 	// LastOutboundAt UTC timestamp in RFC 3339 format with an explicit offset.
-	LastOutboundAt *Timestamp `json:"last_outbound_at,omitempty"`
+	LastOutboundAt           *Timestamp `json:"last_outbound_at,omitempty"`
+	PairingActive            *bool      `json:"pairing_active,omitempty"`
+	PairingAttemptsRemaining *int       `json:"pairing_attempts_remaining,omitempty"`
+
+	// PairingExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PairingExpiresAt *Timestamp `json:"pairing_expires_at,omitempty"`
+	PairingLocked    *bool      `json:"pairing_locked,omitempty"`
 
 	// Provider Network IM channel provider identifier.
-	Provider         IMChannelProvider `json:"provider"`
-	RemoteUserId     *string           `json:"remote_user_id,omitempty"`
-	RuntimeErrorCode *string           `json:"runtime_error_code,omitempty"`
+	Provider          IMChannelProvider `json:"provider"`
+	RemoteDisplayName *string           `json:"remote_display_name,omitempty"`
+	RemoteUserId      *string           `json:"remote_user_id,omitempty"`
+	RuntimeErrorCode  *string           `json:"runtime_error_code,omitempty"`
 
 	// RuntimeStatus Live operational state of one IM channel binding.
 	RuntimeStatus IMChannelRuntimeStatus `json:"runtime_status"`
@@ -22544,12 +22559,31 @@ type IMChannelBinding struct {
 	UpdatedAt Timestamp `json:"updated_at"`
 }
 
+// IMChannelConfigureRequest defines model for IMChannelConfigureRequest.
+type IMChannelConfigureRequest struct {
+	Config *map[string]interface{} `json:"config,omitempty"`
+
+	// Credentials Provider credentials sealed at rest with secretbox and never returned by any API.
+	Credentials map[string]interface{} `json:"credentials"`
+}
+
 // IMChannelListResponse defines model for IMChannelListResponse.
 type IMChannelListResponse struct {
 	// Available True when secret storage and Node Services channel supervision are available.
 	Available          bool                `json:"available"`
 	Bindings           []IMChannelBinding  `json:"bindings"`
 	SupportedProviders []IMChannelProvider `json:"supported_providers"`
+}
+
+// IMChannelPairingChallengeResponse defines model for IMChannelPairingChallengeResponse.
+type IMChannelPairingChallengeResponse struct {
+	Binding IMChannelBinding `json:"binding"`
+
+	// PairingCode One-time high-entropy owner pairing code shown only upon generation or refresh.
+	PairingCode string `json:"pairing_code"`
+
+	// PairingExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PairingExpiresAt Timestamp `json:"pairing_expires_at"`
 }
 
 // IMChannelPairingSession defines model for IMChannelPairingSession.
@@ -22579,6 +22613,24 @@ type IMChannelProvider string
 
 // IMChannelRuntimeStatus Live operational state of one IM channel binding.
 type IMChannelRuntimeStatus string
+
+// IMChannelTestRequest defines model for IMChannelTestRequest.
+type IMChannelTestRequest struct {
+	Config *map[string]interface{} `json:"config,omitempty"`
+
+	// Credentials Provider credentials to verify without persisting (never echoed in responses or logs).
+	Credentials map[string]interface{} `json:"credentials"`
+}
+
+// IMChannelTestResponse defines model for IMChannelTestResponse.
+type IMChannelTestResponse struct {
+	BotId        *string `json:"bot_id,omitempty"`
+	BotUsername  *string `json:"bot_username,omitempty"`
+	DisplayLabel *string `json:"display_label,omitempty"`
+	ErrorCode    *string `json:"error_code,omitempty"`
+	Message      *string `json:"message,omitempty"`
+	Ok           bool    `json:"ok"`
+}
 
 // IMChannelUpdateRequest defines model for IMChannelUpdateRequest.
 type IMChannelUpdateRequest struct {
@@ -35304,6 +35356,12 @@ type SubmitIMChannelPairingVerifyCodeJSONRequestBody = IMChannelPairingVerifyReq
 
 // UpdateIMChannelJSONRequestBody defines body for UpdateIMChannel for application/json ContentType.
 type UpdateIMChannelJSONRequestBody = IMChannelUpdateRequest
+
+// ConfigureIMChannelJSONRequestBody defines body for ConfigureIMChannel for application/json ContentType.
+type ConfigureIMChannelJSONRequestBody = IMChannelConfigureRequest
+
+// TestIMChannelJSONRequestBody defines body for TestIMChannel for application/json ContentType.
+type TestIMChannelJSONRequestBody = IMChannelTestRequest
 
 // DecideDecisionJSONRequestBody defines body for DecideDecision for application/json ContentType.
 type DecideDecisionJSONRequestBody = DecisionRequest

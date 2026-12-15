@@ -4,6 +4,7 @@ package airgap
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,8 @@ type StateFile struct {
 // State is a point-in-time snapshot of the process Air-Gapped Mode state.
 type State struct {
 	Enabled      bool   `json:"enabled"`
+	InstanceID   string `json:"instance_id,omitempty"`
+	Generation   uint64 `json:"generation,omitempty"`
 	UpdatedAt    string `json:"updated_at,omitempty"`
 	Source       string `json:"source,omitempty"`
 	BlockedCount int64  `json:"blocked_count"`
@@ -99,20 +102,32 @@ type closer interface {
 }
 
 var (
-	enabledFlag   atomic.Bool
-	blockedCount  atomic.Int64
-	stateMu       sync.RWMutex
-	updatedAtStr  string
-	sourceStr     string
-	stateFilePath string
-	listeners     = map[uint64]func(bool){}
-	nextListener  uint64
-	transports    = map[closer]struct{}{}
-	loopbackPool  = newLoopbackTransport()
-	defaultOnce   sync.Once
+	enabledFlag     atomic.Bool
+	stateGeneration atomic.Uint64
+	blockedCount    atomic.Int64
+	stateMu         sync.RWMutex
+	instanceIDStr   string
+	updatedAtStr    string
+	sourceStr       string
+	stateFilePath   string
+	listeners       = map[uint64]func(bool){}
+	nextListener    uint64
+	transports      = map[closer]struct{}{}
+	loopbackPool    = newLoopbackTransport()
+	defaultOnce     sync.Once
 )
 
+func newInstanceID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 func init() {
+	instanceIDStr = newInstanceID()
+	stateGeneration.Store(1)
 	netaddr.SetAirgapModeProvider(Enabled)
 	networkactivity.SetAirgapChecker(func(req *http.Request) bool {
 		if !Enabled() || req == nil || req.URL == nil {
@@ -253,8 +268,9 @@ func InitFromEnvOrFile(homeDir string) State {
 			stateMu.Lock()
 			updatedAtStr = time.Now().UTC().Format(time.RFC3339)
 			sourceStr = "corrupt_state_fail_closed"
-			stateMu.Unlock()
 			enabledFlag.Store(true)
+			stateGeneration.Add(1)
+			stateMu.Unlock()
 			closeAllIdleConnections()
 			return Snapshot()
 		}
@@ -262,8 +278,9 @@ func InitFromEnvOrFile(homeDir string) State {
 			stateMu.Lock()
 			updatedAtStr = disk.UpdatedAt
 			sourceStr = disk.Source
-			stateMu.Unlock()
 			enabledFlag.Store(disk.Enabled)
+			stateGeneration.Add(1)
+			stateMu.Unlock()
 			if disk.Enabled {
 				closeAllIdleConnections()
 			}
@@ -285,6 +302,19 @@ func Enabled() bool {
 	return enabledFlag.Load()
 }
 
+// Generation returns the monotonically increasing Air-Gapped Mode state generation.
+func Generation() uint64 {
+	return stateGeneration.Load()
+}
+
+// InstanceID returns the unique process boot UUID associated with Generation().
+func InstanceID() string {
+	stateMu.RLock()
+	id := instanceIDStr
+	stateMu.RUnlock()
+	return id
+}
+
 // BlockedCount returns the total number of outbound attempts blocked in this process.
 func BlockedCount() int64 {
 	return blockedCount.Load()
@@ -298,11 +328,16 @@ func ResetBlockedCount() {
 // Snapshot returns the current Air-Gapped Mode state.
 func Snapshot() State {
 	stateMu.RLock()
+	enabled := enabledFlag.Load()
+	gen := stateGeneration.Load()
+	instanceID := instanceIDStr
 	updatedAt := updatedAtStr
 	source := sourceStr
 	stateMu.RUnlock()
 	return State{
-		Enabled:      enabledFlag.Load(),
+		Enabled:      enabled,
+		InstanceID:   instanceID,
+		Generation:   gen,
 		UpdatedAt:    updatedAt,
 		Source:       source,
 		BlockedCount: blockedCount.Load(),
@@ -338,8 +373,9 @@ func SetEnabled(enabled bool, source string, persist bool) (State, error) {
 		}
 	}
 
-	prev := enabledFlag.Swap(enabled)
 	stateMu.Lock()
+	prev := enabledFlag.Swap(enabled)
+	stateGeneration.Add(1)
 	updatedAtStr = now
 	sourceStr = cleanSource
 	cbs := make([]func(bool), 0, len(listeners))

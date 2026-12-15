@@ -270,3 +270,35 @@ func TestNetaddrNewHTTPClientSuppressesExplicitProxyUnderAirgap(t *testing.T) {
 		t.Fatalf("explicit loopback proxy received %d hit(s) under Air-Gapped Mode, want 0", proxyHits.Load())
 	}
 }
+
+func TestAirgapInstanceIDAndMonotonicGeneration(t *testing.T) {
+	resetAirgapForTest(t)
+
+	id := InstanceID()
+	if id == "" {
+		t.Fatal("InstanceID() must return a non-empty boot UUID")
+	}
+	snap1 := Snapshot()
+	if snap1.InstanceID != id {
+		t.Fatalf("Snapshot().InstanceID = %q, want %q", snap1.InstanceID, id)
+	}
+	if snap1.Generation == 0 {
+		t.Fatal("Snapshot().Generation must be >= 1")
+	}
+
+	snap2, err := SetEnabled(true, "test-gen", false)
+	if err != nil {
+		t.Fatalf("SetEnabled(true): %v", err)
+	}
+	if snap2.InstanceID != id {
+		t.Fatalf("InstanceID changed across toggle: got %q, want %q", snap2.InstanceID, id)
+	}
+	if snap2.Generation <= snap1.Generation {
+		t.Fatalf("Generation did not advance: before=%d after=%d", snap1.Generation, snap2.Generation)
+	}
+
+	other := newInstanceID()
+	if other == "" || other == id {
+		t.Fatalf("newInstanceID() must produce distinct boot UUIDs, got %q vs %q", other, id)
+	}
+}

@@ -6,6 +6,14 @@ import {
 } from "@linger/service-kit/channel-bridge";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
+import {
+  getNodeAirgapLocalEpoch,
+  isNodeAirgapBlockingOutbound,
+  isNodeAirgapEnabled,
+  setNodeAirgapSyncState,
+  syncNodeAirgapState,
+} from "../airgap-runtime.js";
+
 export type InternalIMChannelBinding =
   components["schemas"]["InternalIMChannelBinding"];
 export type InternalIMChannelStatusReport =
@@ -20,8 +28,18 @@ export type InternalIMChannelOutboundEvent =
   components["schemas"]["InternalIMChannelOutboundEvent"];
 export type InternalIMChannelOutboundPage =
   components["schemas"]["InternalIMChannelOutboundPage"];
+export type InternalIMChannelClaimRequest =
+  components["schemas"]["InternalIMChannelClaimRequest"];
+export type InternalIMChannelClaimResponse =
+  components["schemas"]["InternalIMChannelClaimResponse"];
 
 export type DecisionOpenState = "open" | "closed" | "error";
+export type BindingActiveState = "active" | "revoked" | "error";
+export interface EnabledBindingsSnapshot {
+  readonly bindings: readonly InternalIMChannelBinding[];
+  readonly epoch?: number;
+  readonly instanceId?: string;
+}
 export type DecisionSubmitOutcome =
   | "ok"
   | "conflict"
@@ -59,6 +77,15 @@ export interface ChannelsTeamHubClient {
   listEnabledBindings(): Promise<
     readonly InternalIMChannelBinding[] | undefined
   >;
+  /** Lists enabled bindings alongside TeamHub's monotonic binding lifecycle epoch. */
+  listEnabledBindingsSnapshot?(): Promise<EnabledBindingsSnapshot | undefined>;
+  /** Synchronously verifies that bindingId is still enabled and has not been revoked or rotated. */
+  verifyBindingActive?(
+    bindingId: string,
+    signal?: AbortSignal,
+  ): Promise<BindingActiveState>;
+  /** Queries TeamHub for its authoritative Air-Gapped Mode state (undefined when unreachable). */
+  fetchAirgapState?(): Promise<boolean | undefined>;
   reportStatus(
     bindingId: string,
     report: InternalIMChannelStatusReport,
@@ -67,6 +94,10 @@ export interface ChannelsTeamHubClient {
     bindingId: string,
     request: InternalIMChannelInboundRequest,
   ): Promise<ChannelTeamHubCallResult<InternalIMChannelInboundResponse>>;
+  claimPairing?(
+    bindingId: string,
+    request: InternalIMChannelClaimRequest,
+  ): Promise<ChannelTeamHubCallResult<InternalIMChannelClaimResponse>>;
   checkDecisionOpen?(
     bindingId: string,
     decisionId: string,
@@ -89,6 +120,7 @@ export interface ChannelsTeamHubClient {
     bindingId: string,
     documentId: string,
     maxBytes?: number,
+    signal?: AbortSignal,
   ): Promise<DownloadedChannelDocument | undefined>;
   uploadAttachment?(
     bindingId: string,
@@ -107,6 +139,23 @@ const MEDIA_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const RENDER_RETRY_ATTEMPTS = 8;
 const RENDER_RETRY_MS = 1_500;
+const MAX_TRACKED_BINDING_SEQS = 10_000;
+const MAX_RETIRED_CHANNELS_INSTANCES = 64;
+
+function parseNonEmptyHeader(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parsePositiveIntHeader(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return undefined;
+  return parsed;
+}
 
 function parseDispositionFilename(header: string | null): string | undefined {
   if (!header) return undefined;
@@ -128,6 +177,13 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
   readonly #baseUrl: string;
   readonly #credential: string;
   readonly #fetchImpl: typeof fetch;
+  #requestSeq = 0;
+  #channelsInstanceId: string | undefined;
+  readonly #retiredChannelsInstanceIds = new Set<string>();
+  #channelsEpoch = 0;
+  #latestAppliedSnapshotSeq = 0;
+  #lastSnapshotBindings: Set<string> | undefined;
+  readonly #latestAppliedBindingSeq = new Map<string, number>();
 
   constructor(options: HttpChannelsTeamHubOptions) {
     this.#baseUrl = options.baseUrl;
@@ -135,14 +191,119 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     this.#fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  #retireChannelsInstance(id: string | undefined): void {
+    if (!id) return;
+    this.#retiredChannelsInstanceIds.delete(id);
+    this.#retiredChannelsInstanceIds.add(id);
+    while (
+      this.#retiredChannelsInstanceIds.size > MAX_RETIRED_CHANNELS_INSTANCES
+    ) {
+      const oldest = this.#retiredChannelsInstanceIds.values().next().value;
+      if (oldest === undefined) break;
+      this.#retiredChannelsInstanceIds.delete(oldest);
+    }
+  }
+
+  #recordBindingSeq(bindingId: string, reqSeq: number): void {
+    const prev = this.#latestAppliedBindingSeq.get(bindingId) ?? 0;
+    if (reqSeq <= prev) return;
+    this.#latestAppliedBindingSeq.delete(bindingId);
+    this.#latestAppliedBindingSeq.set(bindingId, reqSeq);
+    while (this.#latestAppliedBindingSeq.size > MAX_TRACKED_BINDING_SEQS) {
+      const oldest = this.#latestAppliedBindingSeq.keys().next().value;
+      if (oldest === undefined) break;
+      this.#latestAppliedBindingSeq.delete(oldest);
+    }
+  }
+
+  #validateAndAdvanceChannelsState(
+    reqSeq: number,
+    instanceId: string | undefined,
+    epoch: number | undefined,
+  ): "ok" | "stale" {
+    if (instanceId !== undefined) {
+      if (this.#retiredChannelsInstanceIds.has(instanceId)) {
+        return "stale";
+      }
+      if (
+        this.#channelsInstanceId !== undefined &&
+        instanceId !== this.#channelsInstanceId
+      ) {
+        if (reqSeq < this.#latestAppliedSnapshotSeq) {
+          return "stale";
+        }
+        this.#retireChannelsInstance(this.#channelsInstanceId);
+        this.#channelsInstanceId = instanceId;
+        this.#channelsEpoch = epoch ?? 0;
+        return "ok";
+      }
+      if (this.#channelsInstanceId === undefined) {
+        this.#channelsInstanceId = instanceId;
+      }
+    }
+    if (epoch !== undefined && epoch < this.#channelsEpoch) {
+      return "stale";
+    }
+    if (epoch !== undefined && epoch > this.#channelsEpoch) {
+      this.#channelsEpoch = epoch;
+    }
+    return "ok";
+  }
+
   async listEnabledBindings(): Promise<
     readonly InternalIMChannelBinding[] | undefined
   > {
+    const snap = await this.listEnabledBindingsSnapshot();
+    return snap?.bindings;
+  }
+
+  async listEnabledBindingsSnapshot(): Promise<
+    EnabledBindingsSnapshot | undefined
+  > {
+    const reqSeq = ++this.#requestSeq;
+    const requestStartEpoch = getNodeAirgapLocalEpoch();
     const res = await this.#request("/internal/v1/channels/bindings", {
       method: "GET",
     });
-    if (!res) return undefined;
+    if (!res) {
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
+    const airgapResult = this.#syncAirgapFromHeader(res, requestStartEpoch);
+    if (airgapResult.status === "invalid") {
+      await res.body?.cancel().catch(() => undefined);
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
+    if (airgapResult.status === "stale") {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const rawEpoch = parseNonEmptyHeader(
+      res.headers.get("x-linger-channels-epoch"),
+    );
+    const epoch =
+      rawEpoch !== undefined ? parsePositiveIntHeader(rawEpoch) : undefined;
+    if (rawEpoch !== undefined && epoch === undefined) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const instanceId = parseNonEmptyHeader(
+      res.headers.get("x-linger-channels-instance"),
+    );
+    if (reqSeq < this.#latestAppliedSnapshotSeq) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    if (
+      this.#validateAndAdvanceChannelsState(reqSeq, instanceId, epoch) ===
+      "stale"
+    ) {
       await res.body?.cancel().catch(() => undefined);
       return undefined;
     }
@@ -150,10 +311,185 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
       const body = (await res.json()) as {
         bindings?: InternalIMChannelBinding[];
       };
-      return Array.isArray(body.bindings) ? body.bindings : [];
+      const bindings = Array.isArray(body.bindings) ? body.bindings : [];
+      this.#latestAppliedSnapshotSeq = reqSeq;
+      this.#lastSnapshotBindings = new Set(
+        bindings.filter((b) => b.enabled).map((b) => b.id),
+      );
+      return {
+        bindings,
+        ...(epoch !== undefined ? { epoch } : {}),
+        ...(instanceId ? { instanceId } : {}),
+      };
     } catch {
       return undefined;
     }
+  }
+
+  async verifyBindingActive(
+    bindingId: string,
+    signal?: AbortSignal,
+  ): Promise<BindingActiveState> {
+    const reqSeq = ++this.#requestSeq;
+    const requestStartEpoch = getNodeAirgapLocalEpoch();
+    const res = await this.#request(
+      `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/active`,
+      { method: "GET" },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+    if (!res) return "error";
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => undefined);
+      this.#recordBindingSeq(bindingId, reqSeq);
+      return "revoked";
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return "error";
+    }
+    const airgapResult = this.#syncAirgapFromHeader(res, requestStartEpoch);
+    if (airgapResult.status === "invalid") {
+      await res.body?.cancel().catch(() => undefined);
+      setNodeAirgapSyncState("failed");
+      return "error";
+    }
+    if (airgapResult.status === "stale" || isNodeAirgapBlockingOutbound()) {
+      await res.body?.cancel().catch(() => undefined);
+      return "error";
+    }
+    const rawHeaderEpoch = parseNonEmptyHeader(
+      res.headers.get("x-linger-channels-epoch"),
+    );
+    const headerEpoch =
+      rawHeaderEpoch !== undefined
+        ? parsePositiveIntHeader(rawHeaderEpoch)
+        : undefined;
+    if (rawHeaderEpoch !== undefined && headerEpoch === undefined) {
+      await res.body?.cancel().catch(() => undefined);
+      return "error";
+    }
+    const instanceId = parseNonEmptyHeader(
+      res.headers.get("x-linger-channels-instance"),
+    );
+    try {
+      const body = (await res.json()) as {
+        active?: boolean;
+        binding_id?: string;
+        epoch?: number;
+      };
+      if (signal?.aborted) {
+        return "error";
+      }
+      const bodyEpoch =
+        typeof body.epoch === "number" &&
+        Number.isSafeInteger(body.epoch) &&
+        body.epoch >= 1
+          ? body.epoch
+          : undefined;
+      if (
+        headerEpoch !== undefined &&
+        bodyEpoch !== undefined &&
+        headerEpoch !== bodyEpoch
+      ) {
+        return "error";
+      }
+      const effectiveEpoch = headerEpoch ?? bodyEpoch;
+      const latestBindingSeq =
+        this.#latestAppliedBindingSeq.get(bindingId) ?? 0;
+      if (reqSeq < latestBindingSeq) {
+        return "error";
+      }
+      if (
+        reqSeq < this.#latestAppliedSnapshotSeq &&
+        this.#lastSnapshotBindings &&
+        !this.#lastSnapshotBindings.has(bindingId)
+      ) {
+        return "error";
+      }
+      if (body.active !== true || body.binding_id !== bindingId) {
+        this.#recordBindingSeq(bindingId, reqSeq);
+        return "revoked";
+      }
+      if (
+        this.#validateAndAdvanceChannelsState(
+          reqSeq,
+          instanceId,
+          effectiveEpoch,
+        ) === "stale"
+      ) {
+        return "error";
+      }
+      this.#recordBindingSeq(bindingId, reqSeq);
+      return "active";
+    } catch {
+      return "error";
+    }
+  }
+
+  async fetchAirgapState(): Promise<boolean | undefined> {
+    const requestStartEpoch = getNodeAirgapLocalEpoch();
+    const res = await this.#request("/internal/v1/channels/bindings", {
+      method: "GET",
+    });
+    if (!res) {
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
+    const synced = this.#syncAirgapFromHeader(res, requestStartEpoch);
+    await res.body?.cancel().catch(() => undefined);
+    if (synced.status === "applied") {
+      return synced.enabled;
+    }
+    if (synced.status === "stale") {
+      return isNodeAirgapEnabled();
+    }
+    setNodeAirgapSyncState("failed");
+    return undefined;
+  }
+
+  #syncAirgapFromHeader(
+    res: Response,
+    requestStartEpoch: number,
+  ):
+    | { readonly status: "applied"; readonly enabled: boolean }
+    | { readonly status: "stale" }
+    | { readonly status: "absent" }
+    | { readonly status: "invalid" } {
+    const rawEnabled = res.headers.get("x-linger-airgap-enabled")?.trim();
+    const rawGeneration = res.headers.get("x-linger-airgap-generation")?.trim();
+    const rawInstance = parseNonEmptyHeader(
+      res.headers.get("x-linger-airgap-instance"),
+    );
+    if (!rawEnabled) {
+      return rawGeneration || rawInstance
+        ? { status: "invalid" }
+        : { status: "absent" };
+    }
+    if (rawEnabled !== "true" && rawEnabled !== "false") {
+      return { status: "invalid" };
+    }
+    let generation: number | undefined;
+    if (rawGeneration !== undefined && rawGeneration !== "") {
+      generation = parsePositiveIntHeader(rawGeneration);
+      if (generation === undefined) {
+        return { status: "invalid" };
+      }
+    }
+    const enabled = rawEnabled === "true";
+    const applied = syncNodeAirgapState({
+      enabled,
+      source: "teamhub-sync",
+      ...(generation !== undefined ? { generation } : {}),
+      ...(rawInstance ? { instanceId: rawInstance } : {}),
+      requestStartEpoch,
+    });
+    return applied ? { status: "applied", enabled } : { status: "stale" };
   }
 
   async reportStatus(
@@ -196,6 +532,35 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     }
     try {
       const value = (await res.json()) as InternalIMChannelInboundResponse;
+      return { ok: true, value };
+    } catch {
+      return { ok: false, status: res.status, retryable: true };
+    }
+  }
+
+  async claimPairing(
+    bindingId: string,
+    request: InternalIMChannelClaimRequest,
+  ): Promise<ChannelTeamHubCallResult<InternalIMChannelClaimResponse>> {
+    const res = await this.#request(
+      `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      },
+    );
+    if (!res) return { ok: false, status: 0, retryable: true };
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        status: res.status,
+        retryable: isRetryableTeamHubStatus(res.status),
+      };
+    }
+    try {
+      const value = (await res.json()) as InternalIMChannelClaimResponse;
       return { ok: true, value };
     } catch {
       return { ok: false, status: res.status, retryable: true };
@@ -302,10 +667,21 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     afterSeq: number,
     limit = 50,
   ): Promise<InternalIMChannelOutboundPage | undefined> {
+    const requestStartEpoch = getNodeAirgapLocalEpoch();
     const path = `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/outbound?after_seq=${encodeURIComponent(String(afterSeq))}&limit=${encodeURIComponent(String(limit))}`;
     const res = await this.#request(path, { method: "GET" });
     if (!res) return undefined;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const airgapResult = this.#syncAirgapFromHeader(res, requestStartEpoch);
+    if (airgapResult.status === "invalid") {
+      await res.body?.cancel().catch(() => undefined);
+      setNodeAirgapSyncState("failed");
+      return undefined;
+    }
+    if (airgapResult.status === "stale" || isNodeAirgapBlockingOutbound()) {
       await res.body?.cancel().catch(() => undefined);
       return undefined;
     }
@@ -320,19 +696,28 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     bindingId: string,
     documentId: string,
     maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+    signal?: AbortSignal,
   ): Promise<DownloadedChannelDocument | undefined> {
     const path = `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/documents/${encodeURIComponent(documentId)}`;
     for (let attempt = 0; attempt <= RENDER_RETRY_ATTEMPTS; attempt += 1) {
+      if (signal?.aborted) return undefined;
       const res = await this.#request(
         path,
         { method: "GET" },
         MEDIA_TIMEOUT_MS,
+        signal,
       );
       if (!res) return undefined;
       if (res.status === 202) {
         await res.body?.cancel().catch(() => undefined);
-        if (attempt === RENDER_RETRY_ATTEMPTS) return undefined;
-        await delay(RENDER_RETRY_MS);
+        if (attempt === RENDER_RETRY_ATTEMPTS || signal?.aborted) {
+          return undefined;
+        }
+        try {
+          await delay(RENDER_RETRY_MS, undefined, signal ? { signal } : {});
+        } catch {
+          return undefined;
+        }
         continue;
       }
       if (!res.ok) {
@@ -408,14 +793,20 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     path: string,
     init: RequestInit,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    callerSignal?: AbortSignal,
   ): Promise<Response | undefined> {
+    if (callerSignal?.aborted) return undefined;
     try {
       const headers = new Headers(init.headers);
       headers.set("authorization", `Bearer ${this.#credential}`);
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = callerSignal
+        ? AbortSignal.any([timeoutSignal, callerSignal])
+        : timeoutSignal;
       return await this.#fetchImpl(new URL(path, this.#baseUrl), {
         ...init,
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
     } catch {
       return undefined;

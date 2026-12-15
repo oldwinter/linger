@@ -417,6 +417,28 @@ describe("context-instructions feature", () => {
     expect(minimalWeChat).toContain("External channel (WeChat)");
     expect(minimalWeChat).toContain("html_fragment");
     expect(minimalWeChat).not.toContain("Document cards as PDF");
+
+    const telegramFull = composeContextFeatures({
+      context: makeTestFeatureContext({
+        roomKind: "direct",
+        roomChannel: "telegram",
+        agent: { name: "Research Partner", instructions: "be helpful" },
+      }).context,
+      features: [createContextInstructionsFeature()],
+    }).contextInstructions({ ...facts, instructionTier: "full" })!;
+    expect(telegramFull).toContain("External messaging channel (Telegram)");
+    expect(telegramFull).toContain("html_fragment");
+
+    const minimalTelegram = composeContextFeatures({
+      context: makeTestFeatureContext({
+        roomKind: "direct",
+        roomChannel: "telegram",
+        agent: { name: "Research Partner", instructions: "be helpful" },
+      }).context,
+      features: [createContextInstructionsFeature()],
+    }).contextInstructions({ ...facts, instructionTier: "minimal" })!;
+    expect(minimalTelegram).toContain("External channel (Telegram)");
+    expect(minimalTelegram).not.toContain("Document cards as PDF");
   });
 });
 

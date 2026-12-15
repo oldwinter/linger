@@ -50,6 +50,25 @@ func (c *HTTPNodeClient) Reconcile(ctx context.Context) (int, error) {
 	return resp.JSON200.ActiveBindings, nil
 }
 
+// RevokeBinding synchronously instructs Node Services to stop and permanently fence bindingID.
+func (c *HTTPNodeClient) RevokeBinding(ctx context.Context, bindingID, reason string) error {
+	req := nodeservicesinternal.InternalIMChannelRevokeRequest{
+		BindingId: bindingID,
+	}
+	if reason != "" {
+		r := reason
+		req.Reason = &r
+	}
+	resp, err := c.reconcileClient.RevokeIMChannelBindingWithResponse(ctx, req)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil || !resp.JSON200.Revoked {
+		return fmt.Errorf("revoke IM channel binding returned HTTP %d", resp.StatusCode())
+	}
+	return nil
+}
+
 // WakeRoom notifies Node Services to drain outbound events for roomID.
 func (c *HTTPNodeClient) WakeRoom(ctx context.Context, roomID string) error {
 	resp, err := c.reconcileClient.WakeIMChannelsWithResponse(ctx, nodeservicesinternal.InternalIMChannelWakeRequest{
@@ -72,6 +91,9 @@ func (c *HTTPNodeClient) StartPairing(ctx context.Context, provider string) (Nod
 	if err != nil {
 		return NodePairingResult{}, err
 	}
+	if resp.StatusCode() == http.StatusForbidden {
+		return NodePairingResult{}, ErrAirgapBlocked
+	}
 	if resp.StatusCode() != http.StatusCreated || resp.JSON201 == nil {
 		return NodePairingResult{}, fmt.Errorf("start IM pairing returned HTTP %d", resp.StatusCode())
 	}
@@ -83,6 +105,9 @@ func (c *HTTPNodeClient) PollPairing(ctx context.Context, pairingID string) (Nod
 	resp, err := c.pairingClient.PollNodeIMChannelPairingWithResponse(ctx, pairingID)
 	if err != nil {
 		return NodePairingResult{}, err
+	}
+	if resp.StatusCode() == http.StatusForbidden {
+		return NodePairingResult{}, ErrAirgapBlocked
 	}
 	if resp.StatusCode() == http.StatusNotFound {
 		return NodePairingResult{}, ErrNotFound
@@ -101,6 +126,9 @@ func (c *HTTPNodeClient) SubmitPairingVerifyCode(ctx context.Context, pairingID,
 	if err != nil {
 		return NodePairingResult{}, err
 	}
+	if resp.StatusCode() == http.StatusForbidden {
+		return NodePairingResult{}, ErrAirgapBlocked
+	}
 	if resp.StatusCode() == http.StatusNotFound {
 		return NodePairingResult{}, ErrNotFound
 	}
@@ -108,6 +136,48 @@ func (c *HTTPNodeClient) SubmitPairingVerifyCode(ctx context.Context, pairingID,
 		return NodePairingResult{}, fmt.Errorf("submit IM verify code returned HTTP %d", resp.StatusCode())
 	}
 	return pairingResultFromContract(resp.JSON200), nil
+}
+
+// TestChannel verifies credentials for a provider on Node Services without persisting state.
+func (c *HTTPNodeClient) TestChannel(ctx context.Context, provider string, credentials, cfg map[string]any) (NodeTestResult, error) {
+	req := nodeservicesinternal.InternalIMChannelTestRequest{
+		Provider:    nodeservicesinternal.IMChannelProvider(provider),
+		Credentials: credentials,
+	}
+	if len(cfg) > 0 {
+		copied := make(map[string]any, len(cfg))
+		for k, v := range cfg {
+			copied[k] = v
+		}
+		req.Config = &copied
+	}
+	resp, err := c.pairingClient.TestNodeIMChannelWithResponse(ctx, req)
+	if err != nil {
+		return NodeTestResult{}, err
+	}
+	if resp.StatusCode() == http.StatusForbidden {
+		return NodeTestResult{}, ErrAirgapBlocked
+	}
+	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+		return NodeTestResult{}, fmt.Errorf("test IM channel returned HTTP %d", resp.StatusCode())
+	}
+	out := NodeTestResult{OK: resp.JSON200.Ok}
+	if resp.JSON200.BotId != nil {
+		out.BotID = *resp.JSON200.BotId
+	}
+	if resp.JSON200.BotUsername != nil {
+		out.BotUsername = *resp.JSON200.BotUsername
+	}
+	if resp.JSON200.DisplayLabel != nil {
+		out.DisplayLabel = *resp.JSON200.DisplayLabel
+	}
+	if resp.JSON200.ErrorCode != nil {
+		out.ErrorCode = *resp.JSON200.ErrorCode
+	}
+	if resp.JSON200.Message != nil {
+		out.Message = *resp.JSON200.Message
+	}
+	return out, nil
 }
 
 func pairingResultFromContract(r *nodeservicesinternal.InternalIMChannelPairingPollResult) NodePairingResult {

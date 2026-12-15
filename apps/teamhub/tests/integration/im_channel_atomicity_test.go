@@ -1,0 +1,547 @@
+package integration_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+type stubIMCollab struct{}
+
+func (stubIMCollab) OpenAnotherMeChannel(context.Context, string, string, httpapi.RoomChannel) (collaboration.DirectRoom, error) {
+	return collaboration.DirectRoom{}, pgx.ErrNoRows
+}
+
+func (stubIMCollab) CreateMessage(context.Context, string, string, httpapi.MessageCreateRequest, collaboration.MessageContent, string) (idempotency.Result, error) {
+	return idempotency.Result{}, nil
+}
+
+func (stubIMCollab) ListMessages(context.Context, string, string, collaboration.Page, collaboration.MessageReadStages) (httpapi.MessagePage, error) {
+	return httpapi.MessagePage{}, nil
+}
+
+func (stubIMCollab) ListRoomEvents(context.Context, string, string, int64, int32) (collaboration.RoomEventPage, error) {
+	return collaboration.RoomEventPage{}, nil
+}
+
+type stubIMNodeClient struct {
+	mu          sync.Mutex
+	revokeErr   error
+	revokeCalls []string
+}
+
+func (n *stubIMNodeClient) Reconcile(context.Context) (int, error) { return 0, nil }
+func (n *stubIMNodeClient) RevokeBinding(_ context.Context, bindingID, _ string) error {
+	n.mu.Lock()
+	n.revokeCalls = append(n.revokeCalls, bindingID)
+	err := n.revokeErr
+	n.mu.Unlock()
+	return err
+}
+
+func (n *stubIMNodeClient) calls() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.revokeCalls...)
+}
+func (n *stubIMNodeClient) WakeRoom(context.Context, string) error { return nil }
+func (n *stubIMNodeClient) StartPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (n *stubIMNodeClient) PollPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (n *stubIMNodeClient) SubmitPairingVerifyCode(context.Context, string, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (n *stubIMNodeClient) TestChannel(context.Context, string, map[string]any, map[string]any) (imchannel.NodeTestResult, error) {
+	return imchannel.NodeTestResult{OK: true, BotID: "990011", BotUsername: "pg_atomicity_bot"}, nil
+}
+
+type barrierIMQueries struct {
+	*store.Queries
+	beforeTx func()
+	txBegan  atomic.Int32
+}
+
+func (b *barrierIMQueries) BeginIMChannelTx(ctx context.Context) (pgx.Tx, bool, error) {
+	if b.beforeTx != nil {
+		b.beforeTx()
+	}
+	b.txBegan.Add(1)
+	return b.Queries.BeginIMChannelTx(ctx)
+}
+
+func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	databaseURL := newIntegrationDatabase(t)
+	ctx := t.Context()
+
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	var humanActorID, tenantID, accountID string
+	if err := pool.QueryRow(
+		ctx,
+		`SELECT id, tenant_id, account_id FROM actors WHERE kind = 'human' AND account_id IS NOT NULL ORDER BY id LIMIT 1`,
+	).Scan(&humanActorID, &tenantID, &accountID); err != nil {
+		t.Fatalf("lookup seeded human actor: %v", err)
+	}
+
+	queries := store.New(pool)
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32)))
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+
+	// Seed an enabled Telegram binding directly in PostgreSQL so we exercise
+	// real migration 01014 tables, CTE transactions, and JSONB CAS clauses.
+	bindingID := "imc_pg_cas_1"
+	sealed, err := box.Seal([]byte(`{"bot_token":"990011:AAH_pg_cas_secret"}`))
+	if err != nil {
+		t.Fatalf("seal credentials: %v", err)
+	}
+	_, err = queries.UpsertConfiguredIMChannelBinding(ctx, store.UpsertConfiguredIMChannelBindingParams{
+		ID:                bindingID,
+		TenantID:          tenantID,
+		AccountID:         accountID,
+		HumanActorID:      humanActorID,
+		Provider:          "telegram",
+		SealedCredentials: sealed,
+		ConfigJson:        []byte(`{"bot_id":"990011","bot_username":"pg_atomicity_bot"}`),
+		OutboundRoomID:    pgtype.Text{String: "room_pg_cas", Valid: true},
+		OutboundRoomSeq:   0,
+		PairingCodeHash:   "hash_pg_cas",
+		PairingExpiresAt:  pgtype.Timestamptz{Time: time.Now().UTC().Add(10 * time.Minute), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("UpsertConfiguredIMChannelBinding: %v", err)
+	}
+
+	node1 := &stubIMNodeClient{revokeErr: errors.New("node unreachable")}
+	svc1 := imchannel.New(queries, nil, nil, box, node1, nil)
+
+	// 1. PostgreSQL SQL CAS (P1-C): commit Q2 (currentIndex=1, stepIndex=1, messageId=701).
+	q2Card := map[string]any{
+		"kind":             "question",
+		"decisionId":       "dec_pg_cas",
+		"version":          1,
+		"currentIndex":     1,
+		"cardStateVersion": 2,
+		"title":            "Deploy",
+		"questions":        []any{},
+		"answers":          map[string]any{"q1": "staging"},
+	}
+	q2Ref := map[string]any{
+		"tag":                "tag_pg",
+		"decisionId":         "dec_pg_cas",
+		"kind":               "question",
+		"version":            1,
+		"stepIndex":          1,
+		"cardStateVersion":   2,
+		"messageId":          701,
+		"selectedCheckboxes": []any{},
+	}
+	if err := svc1.ReportStatus(ctx, bindingID, imchannel.StatusUpdate{
+		PendingCard:       q2Card,
+		AdapterStatePatch: map[string]any{"active_card_ref": q2Ref},
+		TouchInbound:      true,
+	}); err != nil {
+		t.Fatalf("ReportStatus Q2: %v", err)
+	}
+
+	// Delayed Q1 update (currentIndex=0, stepIndex=0, messageId=700) MUST be rejected with ErrStaleCardState / ErrConflict.
+	roomID := "room_pg_cas"
+	seq1 := int64(1)
+	q1Card := map[string]any{
+		"kind":             "question",
+		"decisionId":       "dec_pg_cas",
+		"version":          1,
+		"currentIndex":     0,
+		"cardStateVersion": 1,
+		"title":            "Deploy",
+		"questions":        []any{},
+		"answers":          map[string]any{},
+	}
+	q1Ref := map[string]any{
+		"tag":                "tag_pg",
+		"decisionId":         "dec_pg_cas",
+		"kind":               "question",
+		"version":            1,
+		"stepIndex":          0,
+		"cardStateVersion":   1,
+		"messageId":          700,
+		"selectedCheckboxes": []any{},
+	}
+	err = svc1.ReportStatus(ctx, bindingID, imchannel.StatusUpdate{
+		OutboundRoomID:    &roomID,
+		OutboundRoomSeq:   &seq1,
+		PendingCard:       q1Card,
+		AdapterStatePatch: map[string]any{"active_card_ref": q1Ref},
+		TouchOutbound:     true,
+	})
+	if !errors.Is(err, imchannel.ErrStaleCardState) || !errors.Is(err, imchannel.ErrConflict) {
+		t.Fatalf("delayed Q1 ReportStatus error = %v, want ErrStaleCardState / ErrConflict", err)
+	}
+
+	// Verify PostgreSQL row still holds Q2 and Q2's active_card_ref untouched.
+	row, err := queries.GetIMChannelBindingByID(ctx, bindingID)
+	if err != nil {
+		t.Fatalf("GetIMChannelBindingByID: %v", err)
+	}
+	var persistedCard map[string]any
+	if err := json.Unmarshal(row.PendingCardJson, &persistedCard); err != nil {
+		t.Fatalf("unmarshal pending_card_json: %v", err)
+	}
+	if persistedCard["currentIndex"] != float64(1) {
+		t.Fatalf("persisted pending_card currentIndex = %v, want 1", persistedCard["currentIndex"])
+	}
+	var persistedState map[string]any
+	if err := json.Unmarshal(row.AdapterStateJson, &persistedState); err != nil {
+		t.Fatalf("unmarshal adapter_state_json: %v", err)
+	}
+	persistedRef, _ := persistedState["active_card_ref"].(map[string]any)
+	if persistedRef["stepIndex"] != float64(1) || persistedRef["messageId"] != float64(701) {
+		t.Fatalf("persisted active_card_ref = %+v, want stepIndex=1 messageId=701", persistedRef)
+	}
+
+	// 2. Transactional Disconnect + durable im_channel_pending_revokes across Service restart (P1-A).
+	if err := svc1.Disconnect(ctx, tenantID, humanActorID, "telegram"); !errors.Is(err, imchannel.ErrRevokeSyncPending) {
+		t.Fatalf("first Disconnect error = %v, want ErrRevokeSyncPending", err)
+	}
+
+	// Brand-new Service instance (empty in-memory state) retries Disconnect against PostgreSQL.
+	node2 := &stubIMNodeClient{revokeErr: errors.New("still down")}
+	svc2 := imchannel.New(queries, nil, nil, box, node2, nil)
+	if err := svc2.Disconnect(ctx, tenantID, humanActorID, "telegram"); !errors.Is(err, imchannel.ErrRevokeSyncPending) {
+		t.Fatalf("restarted Disconnect while failing error = %v, want ErrRevokeSyncPending", err)
+	}
+	if got := node2.calls(); len(got) == 0 || got[0] != bindingID {
+		t.Fatalf("node2 revokeCalls = %v, want [%s]", got, bindingID)
+	}
+
+	// Brand-new Service instance #3 succeeds when Node recovers -> deletes durable pending revoke and returns nil.
+	node3 := &stubIMNodeClient{}
+	svc3 := imchannel.New(queries, nil, nil, box, node3, nil)
+	if err := svc3.Disconnect(ctx, tenantID, humanActorID, "telegram"); err != nil {
+		t.Fatalf("confirmed restarted Disconnect error = %v, want nil", err)
+	}
+	if got := node3.calls(); len(got) != 1 || got[0] != bindingID {
+		t.Fatalf("node3 revokeCalls = %v, want [%s]", got, bindingID)
+	}
+	remaining, err := queries.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID:     tenantID,
+		HumanActorID: humanActorID,
+		Provider:     "telegram",
+	})
+	if err != nil {
+		t.Fatalf("ListIMChannelPendingRevokesForActor: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 pending revokes after confirmation, got %d", len(remaining))
+	}
+
+	// Subsequent Disconnect returns ErrNotFound once both binding and pending revoke are cleared.
+	if err := svc3.Disconnect(ctx, tenantID, humanActorID, "telegram"); !errors.Is(err, imchannel.ErrNotFound) {
+		t.Fatalf("post-confirm Disconnect error = %v, want ErrNotFound", err)
+	}
+
+	// 3. Round-6 P1-3 (Real PG SQL cross-room strict CAS): R1 -> R2 (Q2) -> delayed R1 Q1 rejected with 409!
+	pgCrossID := "imc_pg_cross_room_1"
+	roomR1 := "room_pg_r1"
+	roomR2 := "room_pg_r2"
+	_, err = queries.UpsertConfiguredIMChannelBinding(ctx, store.UpsertConfiguredIMChannelBindingParams{
+		ID:                pgCrossID,
+		TenantID:          tenantID,
+		AccountID:         accountID,
+		HumanActorID:      humanActorID,
+		Provider:          "telegram",
+		SealedCredentials: sealed,
+		ConfigJson:        []byte(`{"bot_id":"990011","bot_username":"pg_atomicity_bot"}`),
+		OutboundRoomID:    pgtype.Text{String: roomR1, Valid: true},
+		OutboundRoomSeq:   1,
+		PairingCodeHash:   "hash_pg_cross",
+		PairingExpiresAt:  pgtype.Timestamptz{Time: time.Now().UTC().Add(10 * time.Minute), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("seed cross-room binding: %v", err)
+	}
+	seq0 := int64(0)
+	// Unproven cross-room write to R2 without ExpectedOutboundRoomID OR without ExpectedOutboundRoomEpoch MUST fail with ErrStaleCardState.
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		OutboundRoomID:   &roomR2,
+		OutboundRoomSeq:  &seq0,
+		ClearPendingCard: true,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("unproven PG room switch error = %v, want ErrStaleCardState", err)
+	}
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID: &roomR1,
+		OutboundRoomID:         &roomR2,
+		OutboundRoomSeq:        &seq0,
+		ClearPendingCard:       true,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("PG room-only switch omitting ExpectedOutboundRoomEpoch error = %v, want ErrStaleCardState", err)
+	}
+	// Proven R1 -> R2 switch with ExpectedOutboundRoomID="room_pg_r1" and epoch=0 succeeds and bumps epoch to 1.
+	epoch0 := int64(0)
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID:    &roomR1,
+		ExpectedOutboundRoomEpoch: &epoch0,
+		OutboundRoomID:            &roomR2,
+		OutboundRoomSeq:           &seq0,
+		ClearPendingCard:          true,
+		AdapterStatePatch:         map[string]any{"active_card_ref": nil},
+	}); err != nil {
+		t.Fatalf("proven PG room switch R1->R2: %v", err)
+	}
+	epoch1 := int64(1)
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		OutboundRoomID:            &roomR2,
+		OutboundRoomSeq:           &seq1,
+		ExpectedOutboundRoomEpoch: &epoch1,
+		PendingCard:               q2Card,
+		AdapterStatePatch:         map[string]any{"active_card_ref": q2Ref},
+		TouchInbound:              true,
+	}); err != nil {
+		t.Fatalf("PG R2 Q2 commit: %v", err)
+	}
+	// Delayed R1 Q1 write-back MUST return 409 ErrStaleCardState and preserve R2's Q2 and active_card_ref!
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		OutboundRoomID:    &roomR1,
+		OutboundRoomSeq:   &seq1,
+		PendingCard:       q1Card,
+		AdapterStatePatch: map[string]any{"active_card_ref": q1Ref},
+		TouchOutbound:     true,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("late PG R1 Q1 write error = %v, want ErrStaleCardState", err)
+	}
+	crossRow, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+	if err != nil {
+		t.Fatalf("GetIMChannelBindingByID(pgCrossID): %v", err)
+	}
+	if crossRow.OutboundRoomID.String != roomR2 || crossRow.OutboundRoomEpoch != 1 {
+		t.Fatalf("PG crossRow room=%q epoch=%d, want %q epoch=1", crossRow.OutboundRoomID.String, crossRow.OutboundRoomEpoch, roomR2)
+	}
+	var crossCard map[string]any
+	if err := json.Unmarshal(crossRow.PendingCardJson, &crossCard); err != nil || crossCard["currentIndex"] != float64(1) {
+		t.Fatalf("PG R2 Q2 card corrupted after late R1 write: %s", string(crossRow.PendingCardJson))
+	}
+	// Round-7 P1-1 (Real PG ABA): switch R2 (epoch 1) -> R1 (epoch 2), then reject late R1 -> R2
+	// requests carrying ExpectedOutboundRoomID="room_pg_r1" alone (no epoch) OR stale epoch=0!
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID:    &roomR2,
+		ExpectedOutboundRoomEpoch: &epoch1,
+		OutboundRoomID:            &roomR1,
+		OutboundRoomSeq:           &seq0,
+		ClearPendingCard:          true,
+		AdapterStatePatch:         map[string]any{"active_card_ref": nil},
+	}); err != nil {
+		t.Fatalf("PG proven switch R2->R1: %v", err)
+	}
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID: &roomR1,
+		OutboundRoomID:         &roomR2,
+		OutboundRoomSeq:        &seq0,
+		ClearPendingCard:       true,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("PG ABA R1->R2 without epoch error = %v, want ErrStaleCardState", err)
+	}
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID:    &roomR1,
+		ExpectedOutboundRoomEpoch: &epoch0,
+		OutboundRoomID:            &roomR2,
+		OutboundRoomSeq:           &seq0,
+		ClearPendingCard:          true,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("PG ABA R1->R2 with stale epoch=0 error = %v, want ErrStaleCardState", err)
+	}
+	pgAbaRow, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+	if err != nil {
+		t.Fatalf("GetIMChannelBindingByID(pgCrossID after ABA): %v", err)
+	}
+	if pgAbaRow.OutboundRoomID.String != roomR1 || pgAbaRow.OutboundRoomEpoch != 2 {
+		t.Fatalf("PG ABA row room=%q epoch=%d, want %q epoch=2", pgAbaRow.OutboundRoomID.String, pgAbaRow.OutboundRoomEpoch, roomR1)
+	}
+	// Real PG initial NULL -> room_pg_r1 assignment also mandates dual-field CAS.
+	if _, err := pool.Exec(ctx, `UPDATE im_channel_bindings SET outbound_room_id = NULL, outbound_room_epoch = 0 WHERE id = $1`, pgCrossID); err != nil {
+		t.Fatalf("reset outbound_room_id NULL in PG: %v", err)
+	}
+	emptyRoom := ""
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID: &emptyRoom,
+		OutboundRoomID:         &roomR1,
+		OutboundRoomSeq:        &seq0,
+	}); !errors.Is(err, imchannel.ErrStaleCardState) {
+		t.Fatalf("PG initial room assign omitting epoch error = %v, want ErrStaleCardState", err)
+	}
+	if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+		ExpectedOutboundRoomID:    &emptyRoom,
+		ExpectedOutboundRoomEpoch: &epoch0,
+		OutboundRoomID:            &roomR1,
+		OutboundRoomSeq:           &seq0,
+	}); err != nil {
+		t.Fatalf("PG initial room assign with dual-field CAS failed: %v", err)
+	}
+
+	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.
+	svcNil := imchannel.New(queries, stubIMCollab{}, nil, box, nil, nil)
+	if _, err := svcNil.SetEnabled(ctx, tenantID, accountID, humanActorID, "telegram", false); !errors.Is(err, imchannel.ErrRevokeSyncPending) {
+		t.Fatalf("PG SetEnabled(false, node==nil) error = %v, want ErrRevokeSyncPending", err)
+	}
+	pendingNil, err := queries.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID: tenantID, HumanActorID: humanActorID, Provider: "telegram",
+	})
+	if err != nil || len(pendingNil) != 1 || pendingNil[0].BindingID != pgCrossID {
+		t.Fatalf("PG SetEnabled(false, node==nil) must retain pending revoke [%s], got %+v (err=%v)", pgCrossID, pendingNil, err)
+	}
+	// Inject working revoker and retry SetEnabled(false) -> deletes row and succeeds.
+	nodeRecoverDis := &stubIMNodeClient{}
+	svcRecoverDis := imchannel.New(queries, stubIMCollab{}, nil, box, nodeRecoverDis, nil)
+	if _, err := svcRecoverDis.SetEnabled(ctx, tenantID, accountID, humanActorID, "telegram", false); err != nil {
+		t.Fatalf("PG SetEnabled(false, with revoker): %v", err)
+	}
+	pendingAfterDis, _ := queries.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID: tenantID, HumanActorID: humanActorID, Provider: "telegram",
+	})
+	if len(pendingAfterDis) != 0 {
+		t.Fatalf("expected 0 pending revokes after confirmed SetEnabled(false), got %+v", pendingAfterDis)
+	}
+
+	// 5. Round-6 P1-2 / Round-7 #5 (Real PG): Concurrent ConfigureProvider calls under failing revoker
+	// synchronize at a 2-party barrier inside BeginIMChannelTx (after pre-write drainPendingRevokes) so
+	// BOTH deterministically execute PostgreSQL writes and BOTH replaced binding IDs land in im_channel_pending_revokes!
+	var pgArrived atomic.Int32
+	pgBarrierReady := make(chan struct{})
+	bq := &barrierIMQueries{
+		Queries: queries,
+		beforeTx: func() {
+			if pgArrived.Add(1) == 2 {
+				close(pgBarrierReady)
+			}
+			select {
+			case <-pgBarrierReady:
+			case <-time.After(5 * time.Second):
+			}
+		},
+	}
+	nodeFailCfg := &stubIMNodeClient{revokeErr: errors.New("node unreachable during concurrent rebind")}
+	svcFailCfg := imchannel.New(bq, stubIMCollab{}, nil, box, nodeFailCfg, nil)
+	var wg sync.WaitGroup
+	var resMu sync.Mutex
+	var cfgIDs []string
+	var cfgErrs []error
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tok := "990011:AAH_pg_concurrent_token_AAAAAA"
+			if idx == 1 {
+				tok = "990011:AAH_pg_concurrent_token_BBBBBB"
+			}
+			res, cErr := svcFailCfg.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "telegram", map[string]any{"bot_token": tok}, nil)
+			resMu.Lock()
+			if res.Binding.ID != "" {
+				cfgIDs = append(cfgIDs, res.Binding.ID)
+			}
+			cfgErrs = append(cfgErrs, cErr)
+			resMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	if got := pgArrived.Load(); got != 2 {
+		t.Fatalf("PG concurrent barrier arrivals = %d, want 2", got)
+	}
+	if got := bq.txBegan.Load(); got != 2 {
+		t.Fatalf("PG concurrent BeginIMChannelTx count = %d, want 2", got)
+	}
+	if len(cfgIDs) != 2 || cfgIDs[0] == cfgIDs[1] || cfgIDs[0] == pgCrossID || cfgIDs[1] == pgCrossID {
+		t.Fatalf("PG expected 2 distinct concurrent binding IDs (!= %s), got %v", pgCrossID, cfgIDs)
+	}
+	for i, cErr := range cfgErrs {
+		if !errors.Is(cErr, imchannel.ErrRevokeSyncPending) {
+			t.Fatalf("PG concurrent ConfigureProvider[%d] error = %v, want ErrRevokeSyncPending", i, cErr)
+		}
+	}
+	finalBinding, err := queries.GetIMChannelBindingForActor(ctx, store.GetIMChannelBindingForActorParams{
+		TenantID: tenantID, HumanActorID: humanActorID, Provider: "telegram",
+	})
+	if err != nil {
+		t.Fatalf("GetIMChannelBindingForActor after concurrent rebind: %v", err)
+	}
+	durableRevokes, err := queries.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID: tenantID, HumanActorID: humanActorID, Provider: "telegram",
+	})
+	if err != nil {
+		t.Fatalf("ListIMChannelPendingRevokesForActor after concurrent rebind: %v", err)
+	}
+	if len(durableRevokes) != 2 {
+		t.Fatalf("PG expected exactly 2 durable pending revokes (pgCrossID + overwritten concurrent binding), got %d: %+v", len(durableRevokes), durableRevokes)
+	}
+	durableSet := map[string]bool{}
+	for _, r := range durableRevokes {
+		durableSet[r.BindingID] = true
+	}
+	if !durableSet[pgCrossID] {
+		t.Fatalf("PG missing replaced initial binding %s in im_channel_pending_revokes: %+v", pgCrossID, durableRevokes)
+	}
+	pgOverwrittenCount := 0
+	for _, id := range cfgIDs {
+		if id != finalBinding.ID {
+			pgOverwrittenCount++
+			if !durableSet[id] {
+				t.Fatalf("PG missing concurrent overwritten binding %s in im_channel_pending_revokes: %+v", id, durableRevokes)
+			}
+		}
+	}
+	if pgOverwrittenCount != 1 {
+		t.Fatalf("PG expected 1 overwritten concurrent binding alongside finalBinding=%s in cfgIDs=%v", finalBinding.ID, cfgIDs)
+	}
+	// Disconnect with node == nil preserves finalBinding + prior pending revokes and returns 503.
+	if err := svcNil.Disconnect(ctx, tenantID, humanActorID, "telegram"); !errors.Is(err, imchannel.ErrRevokeSyncPending) {
+		t.Fatalf("PG Disconnect(node==nil) error = %v, want ErrRevokeSyncPending", err)
+	}
+	// Fresh Service instance with recovered revoker drains ALL persisted revokes in PG and deletes them.
+	nodeFinal := &stubIMNodeClient{}
+	svcFinal := imchannel.New(queries, stubIMCollab{}, nil, box, nodeFinal, nil)
+	if err := svcFinal.Disconnect(ctx, tenantID, humanActorID, "telegram"); err != nil {
+		t.Fatalf("PG final Disconnect drain: %v", err)
+	}
+	drainedSet := map[string]bool{}
+	for _, id := range nodeFinal.calls() {
+		drainedSet[id] = true
+	}
+	if !drainedSet[pgCrossID] || !drainedSet[finalBinding.ID] {
+		t.Fatalf("PG final drain missed replaced bindings: got %v, want %s and %s", nodeFinal.calls(), pgCrossID, finalBinding.ID)
+	}
+	for _, id := range cfgIDs {
+		if !drainedSet[id] {
+			t.Fatalf("PG final drain missed concurrent binding %s: got %v", id, nodeFinal.calls())
+		}
+	}
+	afterFinal, _ := queries.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID: tenantID, HumanActorID: humanActorID, Provider: "telegram",
+	})
+	if len(afterFinal) != 0 {
+		t.Fatalf("expected 0 pending revokes after final PG drain, got %+v", afterFinal)
+	}
+}

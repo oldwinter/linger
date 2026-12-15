@@ -1273,6 +1273,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/channels:revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Synchronously revoke and stop a disconnected, disabled, or rotated IM channel binding runner. */
+    post: operations["revokeIMChannelBinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/channels/pairings": {
     parameters: {
       query?: never;
@@ -1322,6 +1339,23 @@ export interface paths {
     put?: never;
     /** Forward a verification code to an active IM channel pairing session. */
     post: operations["submitNodeIMChannelPairingVerifyCode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/channels/test": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Verify IM channel provider credentials without creating or modifying a binding. */
+    post: operations["testNodeIMChannel"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3943,11 +3977,20 @@ export interface components {
     InternalIMChannelWakeRequest: {
       room_id: components["schemas"]["Id"];
     };
+    InternalIMChannelRevokeRequest: {
+      binding_id: components["schemas"]["Id"];
+      reason?: string;
+    };
+    InternalIMChannelRevokeResult: {
+      revoked: boolean;
+      binding_id: components["schemas"]["Id"];
+      stopped_runner: boolean;
+    };
     /**
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat";
+    IMChannelProvider: "wechat" | "telegram";
     InternalIMChannelPairingStartRequest: {
       provider: components["schemas"]["IMChannelProvider"];
     };
@@ -3978,6 +4021,23 @@ export interface components {
     };
     IMChannelPairingVerifyRequest: {
       verify_code: string;
+    };
+    InternalIMChannelTestRequest: {
+      provider: components["schemas"]["IMChannelProvider"];
+      credentials: {
+        [key: string]: unknown;
+      };
+      config?: {
+        [key: string]: unknown;
+      };
+    };
+    IMChannelTestResponse: {
+      ok: boolean;
+      bot_id?: string;
+      bot_username?: string;
+      display_label?: string;
+      error_code?: string;
+      message?: string;
     };
     DocumentDurableHead: {
       document_id: components["schemas"]["DocumentInternalId"];
@@ -6309,6 +6369,33 @@ export interface operations {
       413: components["responses"]["PayloadTooLarge"];
     };
   };
+  revokeIMChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InternalIMChannelRevokeRequest"];
+      };
+    };
+    responses: {
+      /** @description Binding revoked and any active runner stopped. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalIMChannelRevokeResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
   startNodeIMChannelPairing: {
     parameters: {
       query?: never;
@@ -6389,6 +6476,35 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  testNodeIMChannel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InternalIMChannelTestRequest"];
+      };
+    };
+    responses: {
+      /** @description Connectivity test outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IMChannelTestResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
 }

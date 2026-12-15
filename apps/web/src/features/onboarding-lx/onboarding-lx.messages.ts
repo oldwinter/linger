@@ -133,6 +133,7 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   settingsEssentialModels: "Models & Privacy",
   settingsEssentialShortcuts: "Shortcuts & Desktop",
   settingsEssentialPhones: "Phone Pairing",
+  settingsEssentialChannels: "Channels",
   settingsQuickPairPhone: "Quick Pair QR",
   settingsEssentialInterface: "Interface Mode & Profile",
   settingsEssentialGuide: "Onboarding Guide",

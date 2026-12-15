@@ -1669,25 +1669,39 @@ type HiddenMeeting struct {
 }
 
 type ImChannelBinding struct {
-	ID                string             `json:"id"`
-	TenantID          string             `json:"tenant_id"`
-	AccountID         string             `json:"account_id"`
-	HumanActorID      string             `json:"human_actor_id"`
-	Provider          string             `json:"provider"`
-	Enabled           bool               `json:"enabled"`
-	SealedCredentials []byte             `json:"sealed_credentials"`
-	ConfigJson        []byte             `json:"config_json"`
-	AdapterStateJson  []byte             `json:"adapter_state_json"`
-	OutboundRoomID    pgtype.Text        `json:"outbound_room_id"`
-	OutboundRoomSeq   int64              `json:"outbound_room_seq"`
-	PendingCardJson   []byte             `json:"pending_card_json"`
-	RuntimeStatus     string             `json:"runtime_status"`
-	RuntimeErrorCode  pgtype.Text        `json:"runtime_error_code"`
-	CooldownUntil     pgtype.Timestamptz `json:"cooldown_until"`
-	LastInboundAt     pgtype.Timestamptz `json:"last_inbound_at"`
-	LastOutboundAt    pgtype.Timestamptz `json:"last_outbound_at"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	ID                    string             `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	AccountID             string             `json:"account_id"`
+	HumanActorID          string             `json:"human_actor_id"`
+	Provider              string             `json:"provider"`
+	Enabled               bool               `json:"enabled"`
+	SealedCredentials     []byte             `json:"sealed_credentials"`
+	ConfigJson            []byte             `json:"config_json"`
+	AdapterStateJson      []byte             `json:"adapter_state_json"`
+	OutboundRoomID        pgtype.Text        `json:"outbound_room_id"`
+	OutboundRoomSeq       int64              `json:"outbound_room_seq"`
+	PendingCardJson       []byte             `json:"pending_card_json"`
+	RuntimeStatus         string             `json:"runtime_status"`
+	RuntimeErrorCode      pgtype.Text        `json:"runtime_error_code"`
+	CooldownUntil         pgtype.Timestamptz `json:"cooldown_until"`
+	LastInboundAt         pgtype.Timestamptz `json:"last_inbound_at"`
+	LastOutboundAt        pgtype.Timestamptz `json:"last_outbound_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	PairingCodeHash       pgtype.Text        `json:"pairing_code_hash"`
+	PairingExpiresAt      pgtype.Timestamptz `json:"pairing_expires_at"`
+	PairingFailedAttempts int32              `json:"pairing_failed_attempts"`
+	PairingLockedAt       pgtype.Timestamptz `json:"pairing_locked_at"`
+	OutboundRoomEpoch     int64              `json:"outbound_room_epoch"`
+}
+
+type ImChannelPendingRevoke struct {
+	BindingID    string             `json:"binding_id"`
+	TenantID     string             `json:"tenant_id"`
+	HumanActorID string             `json:"human_actor_id"`
+	Provider     string             `json:"provider"`
+	Reason       string             `json:"reason"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
 type LifeFlashbackDismissal struct {

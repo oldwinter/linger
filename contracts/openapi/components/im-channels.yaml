@@ -4,6 +4,7 @@ components:
       type: string
       enum:
         - wechat
+        - telegram
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string
@@ -46,8 +47,21 @@ components:
           type: boolean
         display_label:
           type: string
+        bot_username:
+          type: string
         remote_user_id:
           type: string
+        remote_display_name:
+          type: string
+        pairing_active:
+          type: boolean
+        pairing_expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        pairing_locked:
+          type: boolean
+        pairing_attempts_remaining:
+          type: integer
+          minimum: 0
         runtime_status:
           $ref: "#/components/schemas/IMChannelRuntimeStatus"
         runtime_error_code:
@@ -121,6 +135,67 @@ components:
       properties:
         enabled:
           type: boolean
+    IMChannelTestRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: object
+          additionalProperties: true
+          description: Provider credentials to verify without persisting (never echoed in responses or logs).
+        config:
+          type: object
+          additionalProperties: true
+    IMChannelTestResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+        bot_id:
+          type: string
+        bot_username:
+          type: string
+        display_label:
+          type: string
+        error_code:
+          type: string
+        message:
+          type: string
+    IMChannelConfigureRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: object
+          additionalProperties: true
+          description: Provider credentials sealed at rest with secretbox and never returned by any API.
+        config:
+          type: object
+          additionalProperties: true
+    IMChannelPairingChallengeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - binding
+        - pairing_code
+        - pairing_expires_at
+      properties:
+        binding:
+          $ref: "#/components/schemas/IMChannelBinding"
+        pairing_code:
+          type: string
+          minLength: 6
+          maxLength: 16
+          description: One-time high-entropy owner pairing code shown only upon generation or refresh.
+        pairing_expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
     InternalIMChannelBinding:
       type: object
       additionalProperties: false
@@ -168,6 +243,11 @@ components:
           type: integer
           format: int64
           minimum: 0
+        outbound_room_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Monotonically increasing binding-level room transition epoch used for cross-room CAS.
         pending_card:
           type: object
           additionalProperties: true
@@ -177,6 +257,10 @@ components:
           type: string
         cooldown_until:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        pairing_active:
+          type: boolean
+        pairing_locked:
+          type: boolean
     InternalIMChannelBindingList:
       type: object
       additionalProperties: false
@@ -206,10 +290,18 @@ components:
           additionalProperties: true
         outbound_room_id:
           type: string
+        expected_outbound_room_id:
+          type: string
+          description: Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes.
         outbound_room_seq:
           type: integer
           format: int64
           minimum: 0
+        expected_outbound_room_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
         pending_card:
           type: object
           additionalProperties: true
@@ -304,8 +396,8 @@ components:
           minLength: 1
           maxLength: 256
           description: >-
-            External IM user ID that triggered the approval action, verified
-            against the binding's bound owner identity.
+            Verified external IM user ID that triggered the decision action,
+            checked transactionally against the binding's bound owner identity.
         source:
           type: string
           enum:
@@ -450,6 +542,47 @@ components:
       properties:
         room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    InternalIMChannelRevokeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - binding_id
+      properties:
+        binding_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        reason:
+          type: string
+          maxLength: 64
+    InternalIMChannelRevokeResult:
+      type: object
+      additionalProperties: false
+      required:
+        - revoked
+        - binding_id
+        - stopped_runner
+      properties:
+        revoked:
+          type: boolean
+        binding_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        stopped_runner:
+          type: boolean
+    InternalIMChannelBindingActiveResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - active
+        - binding_id
+        - epoch
+      properties:
+        active:
+          type: boolean
+        binding_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        epoch:
+          type: integer
+          format: int64
+          minimum: 0
     InternalIMChannelPairingStartRequest:
       type: object
       additionalProperties: false
@@ -482,3 +615,58 @@ components:
         config:
           type: object
           additionalProperties: true
+    InternalIMChannelTestRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - provider
+        - credentials
+      properties:
+        provider:
+          $ref: "#/components/schemas/IMChannelProvider"
+        credentials:
+          type: object
+          additionalProperties: true
+        config:
+          type: object
+          additionalProperties: true
+    InternalIMChannelClaimRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - sender_external_id
+        - code
+      properties:
+        sender_external_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        code:
+          type: string
+          minLength: 1
+          maxLength: 32
+        remote_display_name:
+          type: string
+          maxLength: 256
+        adapter_state_patch:
+          type: object
+          additionalProperties: true
+    InternalIMChannelClaimResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - claimed
+      properties:
+        claimed:
+          type: boolean
+        remote_user_id:
+          type: string
+        reason:
+          type: string
+          enum:
+            - claimed
+            - invalid_code
+            - expired
+            - locked
+            - already_paired
+            - no_challenge

@@ -8,6 +8,7 @@ export const roomListMessages = defineMessages("roomList", {
   channels: "Channels",
   channelIMessage: "iMessage",
   channelWeChat: "WeChat",
+  channelTelegram: "Telegram",
   connectChannel: "Connect channel",
   noChannelsConnected: "No channels connected",
   messages: "Messages",

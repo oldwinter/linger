@@ -1,0 +1,318 @@
+package imchannel
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+func (f *fakeStore) DeleteIMChannelBindingAndRecordPendingRevoke(_ context.Context, arg store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pendingRevokes == nil {
+		f.pendingRevokes = map[string]store.ImChannelPendingRevoke{}
+	}
+	for id, b := range f.bindings {
+		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			delete(f.bindings, id)
+			f.pendingRevokes[id] = store.ImChannelPendingRevoke{
+				BindingID:    id,
+				TenantID:     b.TenantID,
+				HumanActorID: b.HumanActorID,
+				Provider:     b.Provider,
+				Reason:       arg.Reason,
+				CreatedAt:    pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+			}
+			return id, nil
+		}
+	}
+	return "", pgx.ErrNoRows
+}
+
+func (f *fakeStore) ListIMChannelPendingRevokesForActor(_ context.Context, arg store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []store.ImChannelPendingRevoke
+	for _, r := range f.pendingRevokes {
+		if r.TenantID == arg.TenantID && r.HumanActorID == arg.HumanActorID && r.Provider == arg.Provider {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) DeleteIMChannelPendingRevoke(_ context.Context, bindingID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.pendingRevokes, bindingID)
+	return nil
+}
+
+func parseJSONNonNegInt(m map[string]any, keys ...string) (int64, bool) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			if v >= 0 && v == float64(int64(v)) {
+				return int64(v), true
+			}
+		case int64:
+			if v >= 0 {
+				return v, true
+			}
+		case int:
+			if v >= 0 {
+				return int64(v), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (f *fakeStore) decisionClosed(decisionID string) bool {
+	trimmed := strings.TrimSpace(decisionID)
+	if trimmed == "" {
+		return false
+	}
+	st, ok := f.decisions[trimmed]
+	return ok && st.Status != "" && st.Status != "pending"
+}
+
+func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.bindings[arg.ID]
+	if !ok || !b.Enabled {
+		return 0, nil
+	}
+	currentRoom := ""
+	if b.OutboundRoomID.Valid {
+		currentRoom = strings.TrimSpace(b.OutboundRoomID.String)
+	}
+	if arg.ExpectedOutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.ExpectedOutboundRoomID.String) {
+		return 0, nil
+	}
+	if arg.ExpectedOutboundRoomEpoch.Valid && b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
+		return 0, nil
+	}
+	roomTransitioned := arg.OutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.OutboundRoomID.String)
+	if roomTransitioned {
+		if !arg.ExpectedOutboundRoomID.Valid ||
+			strings.TrimSpace(arg.ExpectedOutboundRoomID.String) != currentRoom ||
+			!arg.ExpectedOutboundRoomEpoch.Valid ||
+			b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
+			return 0, nil
+		}
+	}
+	roomSwitched := currentRoom != "" && roomTransitioned
+
+	var existingCard map[string]any
+	if len(b.PendingCardJson) > 0 {
+		_ = json.Unmarshal(b.PendingCardJson, &existingCard)
+	}
+	existingState := decodeObjectJSON(b.AdapterStateJson)
+	existingRef, _ := existingState["active_card_ref"].(map[string]any)
+
+	var incomingCard map[string]any
+	if len(arg.PendingCardJson) > 0 {
+		_ = json.Unmarshal(arg.PendingCardJson, &incomingCard)
+	}
+	var incomingPatch map[string]any
+	if len(arg.AdapterStatePatch) > 0 {
+		_ = json.Unmarshal(arg.AdapterStatePatch, &incomingPatch)
+	}
+	rawIncomingRef, hasIncomingRefKey := incomingPatch["active_card_ref"]
+	incomingRef, incomingRefIsObj := rawIncomingRef.(map[string]any)
+
+	if roomSwitched {
+		if !arg.ClearPendingCard && incomingCard != nil && f.decisionClosed(stringField(incomingCard, "decisionId")) {
+			return 0, nil
+		}
+		if !arg.ClearPendingCard && incomingRefIsObj {
+			refDecID := stringField(incomingRef, "decisionId")
+			if f.decisionClosed(refDecID) {
+				return 0, nil
+			}
+			if incomingCard != nil {
+				if refDecID != stringField(incomingCard, "decisionId") {
+					return 0, nil
+				}
+				refStep, hasRefStep := parseJSONNonNegInt(incomingRef, "stepIndex", "questionIndex", "question_index")
+				inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
+				if stringField(incomingCard, "kind") == "question" && hasRefStep && refStep != inStep {
+					return 0, nil
+				}
+			}
+		}
+	} else {
+		if arg.OutboundRoomSeq.Valid && arg.OutboundRoomSeq.Int64 < b.OutboundRoomSeq && (len(arg.PendingCardJson) > 0 || hasIncomingRefKey) {
+			return 0, nil
+		}
+		if !arg.ClearPendingCard && incomingCard != nil {
+			inDecID := stringField(incomingCard, "decisionId")
+			if f.decisionClosed(inDecID) {
+				return 0, nil
+			}
+			inVer, _ := parseJSONNonNegInt(incomingCard, "version")
+			inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
+			inCSV, _ := parseJSONNonNegInt(incomingCard, "cardStateVersion", "card_state_version")
+			if existingCard != nil && stringField(existingCard, "decisionId") != "" && stringField(existingCard, "decisionId") == inDecID {
+				exVer, _ := parseJSONNonNegInt(existingCard, "version")
+				exStep, _ := parseJSONNonNegInt(existingCard, "currentIndex", "questionIndex", "question_index")
+				exCSV, _ := parseJSONNonNegInt(existingCard, "cardStateVersion", "card_state_version")
+				if inVer < exVer {
+					return 0, nil
+				}
+				if inVer == exVer && stringField(existingCard, "kind") == "question" && stringField(incomingCard, "kind") == "question" && inStep < exStep {
+					return 0, nil
+				}
+				if inVer == exVer && (stringField(existingCard, "kind") != "question" || stringField(incomingCard, "kind") != "question" || inStep == exStep) && exCSV > 0 && inCSV < exCSV {
+					return 0, nil
+				}
+			}
+			if existingRef != nil && stringField(existingRef, "decisionId") == inDecID {
+				exRefVer, hasExRefVer := parseJSONNonNegInt(existingRef, "version")
+				if hasExRefVer && inVer > 0 && inVer < exRefVer {
+					return 0, nil
+				}
+				exRefStep, hasExRefStep := parseJSONNonNegInt(existingRef, "stepIndex", "questionIndex", "question_index")
+				if (!hasExRefVer || inVer == 0 || inVer == exRefVer) && stringField(incomingCard, "kind") == "question" && hasExRefStep && inStep < exRefStep {
+					return 0, nil
+				}
+			}
+		}
+		if !arg.ClearPendingCard && incomingRefIsObj {
+			refDecID := stringField(incomingRef, "decisionId")
+			if f.decisionClosed(refDecID) {
+				return 0, nil
+			}
+			refVer, hasRefVer := parseJSONNonNegInt(incomingRef, "version")
+			refStep, hasRefStep := parseJSONNonNegInt(incomingRef, "stepIndex", "questionIndex", "question_index")
+			refCSV, _ := parseJSONNonNegInt(incomingRef, "cardStateVersion", "card_state_version")
+			if incomingCard != nil {
+				if refDecID != stringField(incomingCard, "decisionId") {
+					return 0, nil
+				}
+				inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
+				if stringField(incomingCard, "kind") == "question" && hasRefStep && refStep != inStep {
+					return 0, nil
+				}
+			}
+			if existingCard != nil && stringField(existingCard, "decisionId") != "" {
+				exDecID := stringField(existingCard, "decisionId")
+				if incomingCard == nil && exDecID != refDecID {
+					return 0, nil
+				}
+				if exDecID == refDecID {
+					exVer, hasExVer := parseJSONNonNegInt(existingCard, "version")
+					exStep, _ := parseJSONNonNegInt(existingCard, "currentIndex", "questionIndex", "question_index")
+					if hasRefVer && hasExVer && refVer < exVer {
+						return 0, nil
+					}
+					if (!hasRefVer || !hasExVer || refVer == exVer) && stringField(existingCard, "kind") == "question" && hasRefStep && refStep < exStep {
+						return 0, nil
+					}
+				}
+			}
+			if existingRef != nil && stringField(existingRef, "decisionId") == refDecID {
+				exRefVer, hasExRefVer := parseJSONNonNegInt(existingRef, "version")
+				exRefStep, hasExRefStep := parseJSONNonNegInt(existingRef, "stepIndex", "questionIndex", "question_index")
+				exRefCSV, _ := parseJSONNonNegInt(existingRef, "cardStateVersion", "card_state_version")
+				if hasRefVer && hasExRefVer && refVer < exRefVer {
+					return 0, nil
+				}
+				if (!hasRefVer || !hasExRefVer || refVer == exRefVer) && hasRefStep && hasExRefStep && refStep < exRefStep {
+					return 0, nil
+				}
+				if (!hasRefVer || !hasExRefVer || refVer == exRefVer) && (!hasRefStep || !hasExRefStep || refStep == exRefStep) && exRefCSV > 0 && refCSV < exRefCSV {
+					return 0, nil
+				}
+			}
+		}
+	}
+
+	if arg.RuntimeStatus.Valid {
+		b.RuntimeStatus = arg.RuntimeStatus.String
+	}
+	if roomSwitched {
+		baseState := decodeObjectJSON(b.AdapterStateJson)
+		delete(baseState, "active_card_ref")
+		for _, walKey := range []string{"outbound_progress", "pending_card_transition", "pending_question_delivery"} {
+			if m, ok := baseState[walKey].(map[string]any); !ok || stringField(m, "roomId") != arg.OutboundRoomID.String {
+				delete(baseState, walKey)
+			}
+		}
+		b.AdapterStateJson, _ = json.Marshal(baseState)
+	}
+	if len(arg.AdapterStatePatch) > 0 {
+		patchBytes := arg.AdapterStatePatch
+		if !roomSwitched && arg.ClearPendingCard && arg.ClearPendingCardDecisionID.Valid &&
+			existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String &&
+			hasIncomingRefKey && rawIncomingRef == nil {
+			filtered := make(map[string]any, len(incomingPatch))
+			for k, v := range incomingPatch {
+				if k != "active_card_ref" {
+					filtered[k] = v
+				}
+			}
+			patchBytes, _ = json.Marshal(filtered)
+		}
+		b.AdapterStateJson = mergeAdapterStatePreservingRemoteUser(b.Provider, b.ConfigJson, b.AdapterStateJson, patchBytes)
+	}
+	if roomTransitioned {
+		b.OutboundRoomEpoch++
+	}
+	if roomSwitched {
+		b.OutboundRoomID = arg.OutboundRoomID
+		b.OutboundRoomSeq = arg.OutboundRoomSeq.Int64
+		if arg.ClearPendingCard {
+			b.PendingCardJson = nil
+		} else {
+			b.PendingCardJson = arg.PendingCardJson
+		}
+	} else {
+		if arg.OutboundRoomID.Valid {
+			b.OutboundRoomID = arg.OutboundRoomID
+		}
+		if arg.OutboundRoomSeq.Valid && arg.OutboundRoomSeq.Int64 > b.OutboundRoomSeq {
+			b.OutboundRoomSeq = arg.OutboundRoomSeq.Int64
+		}
+		if arg.ClearPendingCard {
+			if !arg.ClearPendingCardDecisionID.Valid {
+				b.PendingCardJson = nil
+			} else if existingCard != nil && stringField(existingCard, "decisionId") == arg.ClearPendingCardDecisionID.String {
+				b.PendingCardJson = nil
+			}
+		} else if len(arg.PendingCardJson) > 0 {
+			b.PendingCardJson = arg.PendingCardJson
+		}
+	}
+	f.bindings[arg.ID] = b
+	return 1, nil
+}
+
+func (f *fakeStore) ClearIMChannelPendingCardByDecision(_ context.Context, arg store.ClearIMChannelPendingCardByDecisionParams) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b, ok := f.bindings[arg.ID]; ok {
+		var cur map[string]any
+		if json.Unmarshal(b.PendingCardJson, &cur) == nil && cur["decisionId"] == arg.DecisionID {
+			b.PendingCardJson = nil
+			state := decodeObjectJSON(b.AdapterStateJson)
+			if ref, ok := state["active_card_ref"].(map[string]any); ok && stringField(ref, "decisionId") == arg.DecisionID {
+				state["active_card_ref"] = nil
+				b.AdapterStateJson, _ = json.Marshal(state)
+			}
+			f.bindings[arg.ID] = b
+		}
+	}
+	return nil
+}

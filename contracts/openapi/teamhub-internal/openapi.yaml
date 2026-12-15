@@ -1299,6 +1299,31 @@ paths:
           $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       security:
         - agentServiceToTeamHubBearer: []
+  /internal/v1/channels/bindings/{bindingId}/active:
+    parameters:
+      - name: bindingId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    get:
+      operationId: getInternalIMChannelBindingActive
+      summary: Verify that a specific IM channel binding ID is still enabled and has not been revoked or rotated.
+      responses:
+        "200":
+          description: Binding is active and authorized for outbound delivery.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelBindingActiveResponse
+        "400":
+          $ref: "../components/common.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+        "404":
+          $ref: "../components/common.yaml#/components/responses/NotFound"
+      security:
+        - agentServiceToTeamHubBearer: []
   /internal/v1/channels/bindings/{bindingId}/status:
     parameters:
       - name: bindingId
@@ -1324,6 +1349,8 @@ paths:
           $ref: "../components/common.yaml#/components/responses/Unauthenticated"
         "404":
           $ref: "../components/common.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/common.yaml#/components/responses/Conflict"
       security:
         - agentServiceToTeamHubBearer: []
   /internal/v1/channels/bindings/{bindingId}/inbound:
@@ -1595,6 +1622,37 @@ paths:
           $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
         "503":
           $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      security:
+        - agentServiceToTeamHubBearer: []
+  /internal/v1/channels/bindings/{bindingId}/claim:
+    parameters:
+      - name: bindingId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    post:
+      operationId: claimInternalIMChannelPairing
+      summary: Verify and redeem a one-time owner pairing code to write-once lock the binding's remote_user_id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelClaimRequest
+      responses:
+        "200":
+          description: Pairing claim evaluation outcome.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelClaimResponse
+        "400":
+          $ref: "../components/common.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+        "404":
+          $ref: "../components/common.yaml#/components/responses/NotFound"
       security:
         - agentServiceToTeamHubBearer: []
 components:

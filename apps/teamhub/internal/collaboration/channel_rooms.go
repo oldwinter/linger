@@ -17,6 +17,8 @@ func ChannelRoomDisplayName(channel httpapi.RoomChannel) (string, bool) {
 		return "iMessage", true
 	case "wechat":
 		return "WeChat", true
+	case "telegram":
+		return "Telegram", true
 	default:
 		return "", false
 	}

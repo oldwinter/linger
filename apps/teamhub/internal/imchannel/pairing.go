@@ -37,13 +37,20 @@ type pairingTokenPayload struct {
 // StartPairing starts an interactive pairing session for provider under the signed-in Human
 // and returns a stateless secretbox-sealed pairing token usable across any TeamHub replica.
 func (s *Service) StartPairing(ctx context.Context, tenantID, accountID, humanActorID, provider string) (PairingSession, error) {
-	if !IsSupportedProvider(provider) {
+	desc, ok := LookupProvider(provider)
+	if !ok || desc.AuthMode != AuthModeInteractiveQR {
 		return PairingSession{}, ErrUnsupported
 	}
 	if !s.Available() {
 		return PairingSession{}, ErrUnavailable
 	}
+	if err := checkAirgapBlocked(desc, "auth"); err != nil {
+		return PairingSession{}, err
+	}
 	result, err := s.node.StartPairing(ctx, provider)
+	if errors.Is(err, ErrAirgapBlocked) {
+		return PairingSession{}, ErrAirgapBlocked
+	}
 	if err != nil {
 		return PairingSession{}, fmt.Errorf("%w: %w", ErrNodeServicesError, err)
 	}
@@ -78,11 +85,19 @@ func (s *Service) PollPairing(ctx context.Context, tenantID, accountID, humanAct
 	if !ok {
 		return PairingSession{}, ErrNotFound
 	}
+	if desc, found := LookupProvider(owner.Provider); found {
+		if err := checkAirgapBlocked(desc, "auth"); err != nil {
+			return PairingSession{}, err
+		}
+	}
 	// Detach from browser tab aborts so a confirmed one-time credential deleted
 	// from Node Services' session map is still persisted to PostgreSQL.
 	pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairingCompletionTimeout)
 	defer cancel()
 	result, err := s.node.PollPairing(pollCtx, owner.NodePairingID)
+	if errors.Is(err, ErrAirgapBlocked) {
+		return PairingSession{}, ErrAirgapBlocked
+	}
 	if errors.Is(err, ErrNotFound) {
 		return PairingSession{}, ErrNotFound
 	}
@@ -105,9 +120,17 @@ func (s *Service) SubmitPairingVerifyCode(ctx context.Context, tenantID, account
 	if !ok {
 		return PairingSession{}, ErrNotFound
 	}
+	if desc, found := LookupProvider(owner.Provider); found {
+		if err := checkAirgapBlocked(desc, "auth"); err != nil {
+			return PairingSession{}, err
+		}
+	}
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairingCompletionTimeout)
 	defer cancel()
 	result, err := s.node.SubmitPairingVerifyCode(verifyCtx, owner.NodePairingID, verifyCode)
+	if errors.Is(err, ErrAirgapBlocked) {
+		return PairingSession{}, ErrAirgapBlocked
+	}
 	if errors.Is(err, ErrNotFound) {
 		return PairingSession{}, ErrNotFound
 	}
@@ -131,6 +154,10 @@ func (s *Service) handlePairingOutcome(ctx context.Context, owner pairingTokenPa
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairingPersistTimeout)
 		defer cancel()
 		binding, err := s.persistConfirmedBinding(persistCtx, owner, result.Credentials, result.Config)
+		if errors.Is(err, ErrRevokeSyncPending) {
+			s.reconcileBestEffort(persistCtx)
+			return PairingSession{}, err
+		}
 		if err != nil {
 			return PairingSession{}, err
 		}
@@ -163,16 +190,22 @@ func (s *Service) persistConfirmedBinding(ctx context.Context, owner pairingToke
 	if err != nil {
 		return Binding{}, err
 	}
-	row, err := s.store.UpsertIMChannelBinding(ctx, store.UpsertIMChannelBindingParams{
-		ID:                deterministicPairingBindingID(owner),
-		TenantID:          owner.TenantID,
-		AccountID:         owner.AccountID,
-		HumanActorID:      owner.HumanActorID,
-		Provider:          owner.Provider,
-		SealedCredentials: sealed,
-		ConfigJson:        rawCfg,
-		OutboundRoomID:    nullableText(roomID),
-		OutboundRoomSeq:   latestSeq,
+	var row store.ImChannelBinding
+	scope := actorScope(owner.TenantID, owner.HumanActorID, owner.Provider)
+	err = s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		row, txErr = q.UpsertIMChannelBinding(ctx, store.UpsertIMChannelBindingParams{
+			ID:                deterministicPairingBindingID(owner),
+			TenantID:          owner.TenantID,
+			AccountID:         owner.AccountID,
+			HumanActorID:      owner.HumanActorID,
+			Provider:          owner.Provider,
+			SealedCredentials: sealed,
+			ConfigJson:        rawCfg,
+			OutboundRoomID:    nullableText(roomID),
+			OutboundRoomSeq:   latestSeq,
+		})
+		return txErr
 	})
 	if err != nil {
 		return Binding{}, err
@@ -181,6 +214,10 @@ func (s *Service) persistConfirmedBinding(ctx context.Context, owner pairingToke
 		s.watchRoom(roomID)
 	} else {
 		s.invalidateWatchedRooms()
+	}
+	_, revokeErr := s.drainPendingRevokes(ctx, owner.TenantID, owner.HumanActorID, owner.Provider, row.ID)
+	if revokeErr != nil {
+		return bindingFromRow(row), revokeErr
 	}
 	return bindingFromRow(row), nil
 }
@@ -218,7 +255,10 @@ func (s *Service) openPairingToken(tenantID, accountID, humanActorID, token stri
 		return pairingTokenPayload{}, false
 	}
 	var payload pairingTokenPayload
-	if json.Unmarshal(raw, &payload) != nil || payload.Kind != pairingTokenKind || payload.NodePairingID == "" || !IsSupportedProvider(payload.Provider) {
+	if json.Unmarshal(raw, &payload) != nil || payload.Kind != pairingTokenKind || payload.NodePairingID == "" {
+		return pairingTokenPayload{}, false
+	}
+	if desc, ok := LookupProvider(payload.Provider); !ok || desc.AuthMode != AuthModeInteractiveQR {
 		return pairingTokenPayload{}, false
 	}
 	if payload.TenantID != tenantID || payload.AccountID != accountID || payload.HumanActorID != humanActorID {

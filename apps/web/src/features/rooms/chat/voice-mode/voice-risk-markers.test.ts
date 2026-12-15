@@ -103,6 +103,8 @@ const notActions: Record<string, string> = {
     "hides the locally revealed vault secret in place; it closes nothing",
   "/src/features/rooms/cards/decision-secure-form-view.tsx: secureForm.hideValueAria":
     "shows or hides the secure form secret input in place; it closes nothing",
+  "/src/features/settings/channels/providers/telegram-channel-card.tsx: telegramChannel.hideToken":
+    "shows or hides the Bot Token in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

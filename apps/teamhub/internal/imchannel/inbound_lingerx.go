@@ -3,10 +3,8 @@ package imchannel
 import (
 	"context"
 	"crypto/subtle"
-	"errors"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
@@ -60,8 +58,8 @@ func (s *Service) DecideCardVerified(ctx context.Context, bindingID, decisionID 
 		return err
 	}
 
+	expected := strings.TrimSpace(expectedRemoteUserID(binding))
 	if isEmojiReaction || sender != "" {
-		expected := strings.TrimSpace(expectedRemoteUserID(binding))
 		if expected == "" || sender == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(sender)) != 1 {
 			return ErrForbidden
 		}
@@ -71,32 +69,16 @@ func (s *Service) DecideCardVerified(ctx context.Context, bindingID, decisionID 
 	if err != nil {
 		return err
 	}
-	state, err := s.store.GetIMChannelDecisionState(ctx, decisionID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state.RoomID != roomID) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-
-	_, err = s.decisions.DecideDecision(ctx, binding.AccountID, decisionID, input.Command)
-	switch {
-	case err == nil:
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return nil
-	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, typedcard.ErrPayloadDigestMismatch):
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return ErrDecisionConflict
-	case errors.Is(err, typedcard.ErrNotFound):
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return ErrNotFound
-	case errors.Is(err, typedcard.ErrForbidden):
-		return ErrForbidden
-	case errors.Is(err, typedcard.ErrInvalid):
-		return ErrInvalid
-	default:
-		return err
-	}
+	return s.submitGuardedDecision(
+		ctx,
+		binding,
+		roomID,
+		decisionID,
+		expected,
+		sender,
+		isEmojiReaction || sender != "",
+		input.Command,
+	)
 }
 
 func (s *Service) clearDecisionPendingCard(ctx context.Context, bindingID, decisionID string) {
