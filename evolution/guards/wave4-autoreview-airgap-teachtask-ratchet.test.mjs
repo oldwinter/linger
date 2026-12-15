@@ -1,0 +1,394 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  checkAutoReviewAndOutboundGuardSecurityBoundary as checkGuard46,
+  checkOpenKitchenAirgapAndTeachTaskIsolationBoundary as checkGuard47,
+} from "./wave4-autoreview-airgap-teachtask-ratchet.mjs";
+
+const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(GUARD_DIR, "../..");
+const CLI_PATH = path.join(
+  GUARD_DIR,
+  "wave4-autoreview-airgap-teachtask-ratchet.mjs",
+);
+const LIVE_BASELINE = JSON.parse(
+  fs.readFileSync(path.join(GUARD_DIR, "ratchet-baselines.json"), "utf8"),
+);
+
+const REVIEWER_REL =
+  "apps/computer/local-daemon/internal/permission/reviewer.go";
+const GATE_REL = "apps/computer/local-daemon/internal/autoreview/gate.go";
+const LOCAL_MODEL_REL =
+  "apps/computer/local-daemon/internal/autoreview/local_model.go";
+const DAEMON_BREAKER_REL =
+  "apps/computer/local-daemon/internal/autoreview/circuit_breaker.go";
+const TEAMHUB_BREAKER_REL = "apps/teamhub/internal/outboundguard/breaker.go";
+const PERM_REVIEW_AUTO_REL =
+  "apps/teamhub/internal/permissionreview/autoreview_lingerx.go";
+const CONNECTOR_AUTONOMY_REL =
+  "apps/teamhub/internal/agentconnectedapps/autonomy_lingerx.go";
+
+const OPEN_KITCHEN_CDP_REL =
+  "apps/computer/local-daemon/internal/linger/localtools/open_kitchen_cdp.go";
+const OPEN_KITCHEN_REL =
+  "apps/computer/local-daemon/internal/linger/localtools/open_kitchen.go";
+const DOM_HOOK_REL = "apps/desktop/src/main/teach-task/browser-dom-hook.ts";
+const CONTROLLER_REL = "apps/desktop/src/main/teach-task/controller.ts";
+const SKILL_GEN_REL =
+  "apps/web/src/features/teach-task/skill-draft-generator.ts";
+const DRY_RUN_REL = "apps/web/src/features/teach-task/dry-run-service.ts";
+
+function runInWave4Sandbox(files, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evo-w4-p0-"));
+  try {
+    for (const [rel, text] of Object.entries(files)) {
+      const abs = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, text, "utf8");
+    }
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function makeCleanGuard46Fixtures(overrides = {}) {
+  return {
+    [REVIEWER_REL]: `package permission
+func (rv *Reviewer) Review(ctx context.Context, req Request) Verdict {
+	switch request.Action.Tool {
+	case "Bash":
+		return Verdict{Decision: Ask}
+	}
+	return Verdict{Decision: Ask}
+}
+`,
+    [GATE_REL]: `package autoreview
+func (gt *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
+	if reviewer != nil && cfg.LocalModel.PreferLocalModel {
+		switch modelVerdict.Decision {
+		case DecisionAsk:
+			verdict.Decision = DecisionAsk
+			return finalize(verdict)
+		case DecisionAllow:
+			if modelVerdict.RiskTier == RiskHigh || modelVerdict.RiskTier == RiskIrreversible || class.RiskTier == RiskHigh || class.RiskTier == RiskIrreversible {
+				verdict.Decision = DecisionAsk
+				return finalize(verdict)
+			}
+			verdict.Decision = DecisionAllow
+			return finalize(verdict)
+		}
+	}
+	if lock.RequireLocalModel {
+		verdict.Decision = DecisionAsk
+		return finalize(verdict)
+	}
+	return finalize(verdict)
+}
+`,
+    [LOCAL_MODEL_REL]: `package autoreview
+func NewLocalModelReviewer(res LocalModelResolver) *LocalModelReviewer {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return &LocalModelReviewer{HTTPClient: &http.Client{Transport: transport}, Resolver: res}
+}
+`,
+    [DAEMON_BREAKER_REL]: `package autoreview
+func normalizeCircuitBreakerConfig(c CircuitBreakerConfig) CircuitBreakerConfig {
+	if c.MaxCooldownSeconds > 86400 { c.MaxCooldownSeconds = 86400 }
+	return c
+}
+func (b *OutboundCircuitBreaker) tripLocked(bk *targetBucket, r BreakerTripReason, at time.Time, ra time.Duration) {}
+`,
+    [TEAMHUB_BREAKER_REL]: `package outboundguard
+func normalizeConfig(c Config) Config {
+	if c.MaxCooldownSeconds > 86400 { c.MaxCooldownSeconds = 86400 }
+	return c
+}
+func (sv *Service) Reset(tid, tgt string) int { return 0 }
+func (sv *Service) ActiveAlerts(tid string) []Alert { return nil }
+func (sv *Service) TargetStates(tid string) []TargetState { return nil }
+func tripBucket(bk *bucket, c Config, r TripReason, at time.Time, ra time.Duration) {}
+`,
+    [PERM_REVIEW_AUTO_REL]: `package permissionreview
+func classifyServerActionAutonomy(act Action, ev Evidence, hint *AutoReviewHint) (string, string, string) {
+	switch surface {
+	case "shell":
+		return "shell.workspace_command", "medium", ""
+	}
+	return "tool." + act.Tool, "medium", ""
+}
+`,
+    [CONNECTOR_AUTONOMY_REL]: `package agentconnectedapps
+func (sv *Service) attachConnectorAutonomy(ctx context.Context, conn externalsource.AgentToolConnection, act confirmationAction, card *typedcard.ConnectorWriteView) {
+	locked, _ := sv.enterpriseLock(ctx, tenantID, category)
+	switch {
+	case strings.Contains(slugLower, "refund") || strings.Contains(slugLower, "transfer"):
+		boundary = "payment_spend"
+		riskTier = "irreversible"
+	case strings.Contains(slugLower, "grant") || strings.Contains(slugLower, "drop") || strings.Contains(slugLower, "publish"):
+		boundary = "security_policy_mutation"
+		riskTier = "irreversible"
+	}
+	card.Autonomy = &typedcard.ActionAutonomyView{EnterpriseLocked: locked}
+}
+`,
+    ...overrides,
+  };
+}
+
+function makeCleanGuard47Fixtures(overrides = {}) {
+  return {
+    [OPEN_KITCHEN_CDP_REL]: `package localtools
+func isLoopbackOrLocalBrowserURL(u string) bool {
+	if scheme == "about" { return true }
+	return host == "localhost" || host == "127.0.0.1"
+}
+`,
+    [OPEN_KITCHEN_REL]: `package localtools
+func (hb *openKitchenHub) handleAirgapChanged(enabled bool) {
+	if enabled {
+		for _, rec := range hb.sessions {
+			if isActiveOpenKitchenState(rec.state) && !isLoopbackOrLocalBrowserURL(rec.displayURL) {
+				rec.state = OpenKitchenStateAirgapBlocked
+				toCancel = append(toCancel, rec.op)
+			}
+		}
+		for _, op := range toCancel {
+			op.stopNativeBrowser()
+		}
+	}
+}
+func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error {
+	if targetURL == "" { return ErrBrowserAirgapBlocked }
+	if isLoopbackOrLocalBrowserURL(targetURL) { return nil }
+	return ErrBrowserAirgapBlocked
+}
+`,
+    [DOM_HOOK_REL]: `export function buildBrowserDomObserverScript(tok: string): string {
+  return "(() => { const installed = true; return installed; })()";
+}
+`,
+    [CONTROLLER_REL]: `export class TeachTaskController {
+  async #tryAttachPreview(id?: string): Promise<boolean> {
+    await contents.executeJavaScriptInIsolatedWorld(42, [{ code: buildBrowserDomObserverScript(nonce) }]);
+    return true;
+  }
+}
+`,
+    [SKILL_GEN_REL]: `export function serializeDraftToSkillMarkdown(draft: SkillDraft, t: Translator): string {
+  const safeTitle = neutralizeFenceTags(draft.title);
+  return safeTitle;
+}
+`,
+    [DRY_RUN_REL]: `export async function executeSafeSampleDryRun(inp: DryRunInput) {
+  const markdown = serializeDraftToSkillMarkdown(inp.draft, inp.t);
+  const prompt = wrapUntrustedData("skill_draft", markdown);
+  return { prompt };
+}
+`,
+    ...overrides,
+  };
+}
+
+describe("evolution/guards live Guards 46-47 (Wave 4 P0 boundaries)", () => {
+  test("Guard 46: autoreview-and-outbound-guard-security-boundary passes within monotonic #1510/#1511/#1512 baseline", () => {
+    const res = checkGuard46(REPO_ROOT, LIVE_BASELINE);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    const allowed = new Set(
+      LIVE_BASELINE.autoreview_and_outbound_guard_legacy_gaps ?? [],
+    );
+    for (const gap of res.measured.observedGaps) {
+      assert.ok(allowed.has(gap), `Unexpected Guard 46 gap: ${gap}`);
+    }
+  });
+
+  test("Guard 47: openkitchen-airgap-and-teachtask-isolation-boundary passes within monotonic #1514/#1517 baseline", () => {
+    const res = checkGuard47(REPO_ROOT, LIVE_BASELINE);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    const allowed = new Set(
+      LIVE_BASELINE.openkitchen_airgap_and_teachtask_legacy_gaps ?? [],
+    );
+    for (const gap of res.measured.observedGaps) {
+      assert.ok(allowed.has(gap), `Unexpected Guard 47 gap: ${gap}`);
+    }
+  });
+
+  test("standalone CLI exits 0 with 2 checks on live repo", () => {
+    const stdout = execFileSync(process.execPath, [CLI_PATH, "--json"], {
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.checks.length, 2);
+  });
+});
+
+describe("evolution/guards synthetic Guards 46-47 regression proofs", () => {
+  test("Guard 46 catches all 5 #1510/#1511/#1512 bypasses (including inverted RequireLocalModel and dead verbs) and ratchets down cleanly", () => {
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [REVIEWER_REL]: `package permission
+func (rv *Reviewer) Review(ctx context.Context, req Request) Verdict {
+	if hasAutoReview && autoReviewOutcome.Decision == AutoReviewAllow && autoReviewOutcome.ExplicitAllow {
+		return Verdict{Decision: Allow}
+	}
+	switch request.Action.Tool {
+	case "Bash":
+		return Verdict{Decision: Ask}
+	}
+	return Verdict{Decision: Ask}
+}
+`,
+        [GATE_REL]: `package autoreview
+func (gt *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
+	if reviewer != nil && cfg.LocalModel.PreferLocalModel {
+		switch modelVerdict.Decision {
+		case DecisionAsk:
+			if autonomyState.AutoAllowed { verdict.Decision = DecisionAllow; return finalize(verdict) }
+			verdict.Decision = DecisionAsk
+			return finalize(verdict)
+		case DecisionAllow:
+			verdict.Decision = DecisionAllow
+			return finalize(verdict)
+		}
+	}
+	if !lock.RequireLocalModel { verdict.Decision = DecisionAsk; return finalize(verdict) }
+	return finalize(verdict)
+}
+`,
+        [TEAMHUB_BREAKER_REL]: `package outboundguard
+func normalizeConfig(c Config) Config { return c }
+func (sv *Service) Reset(tid, tgt string) int { keys = append(keys, "_global"); return len(keys) }
+func (sv *Service) ActiveAlerts(tid string) []Alert { return nil }
+func (sv *Service) TargetStates(tid string) []TargetState { return nil }
+func tripBucket(bk *bucket, c Config, r TripReason, at time.Time, ra time.Duration) {}
+`,
+        [PERM_REVIEW_AUTO_REL]: `package permissionreview
+func classifyServerActionAutonomy(act Action, ev Evidence, hint *AutoReviewHint) (string, string, string) {
+	if hint != nil {
+		category = strings.TrimSpace(hint.ActionCategory)
+		riskTier = strings.TrimSpace(hint.RiskTier)
+	}
+	return category, riskTier, ""
+}
+`,
+        [CONNECTOR_AUTONOMY_REL]: `package agentconnectedapps
+func (sv *Service) attachConnectorAutonomy(ctx context.Context, conn externalsource.AgentToolConnection, act confirmationAction, card *typedcard.ConnectorWriteView) {
+	_ = "refund transfer grant drop publish"
+	card.Autonomy = &typedcard.ActionAutonomyView{EnterpriseLocked: false}
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, {
+          autoreview_and_outbound_guard_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "autoreview-daemon:model-verdict-and-local-proxy-hardening",
+          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+          "connector-autonomy:enterprise-lock-and-irreversible-verbs",
+          "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap",
+          "permissionreview:no-untrusted-client-hint-override",
+        ]);
+      },
+    );
+
+    runInWave4Sandbox(makeCleanGuard46Fixtures(), (dir) => {
+      const res = checkGuard46(dir, {
+        autoreview_and_outbound_guard_legacy_gaps: [
+          "autoreview-daemon:model-verdict-and-local-proxy-hardening",
+          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+          "connector-autonomy:enterprise-lock-and-irreversible-verbs",
+          "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap",
+          "permissionreview:no-untrusted-client-hint-override",
+        ],
+      });
+      assert.equal(res.ok, true, res.violations.join("\n"));
+      assert.deepEqual(res.measured.observedGaps, []);
+      assert.equal(res.ratchetDownCandidates.length, 5);
+    });
+  });
+
+  test('Guard 47 catches all 4 #1514/#1517 escapes (including split targetURL == "" and sample-only dry-run fence) and ratchets down cleanly', () => {
+    runInWave4Sandbox(
+      makeCleanGuard47Fixtures({
+        [OPEN_KITCHEN_CDP_REL]: `package localtools
+func isLoopbackOrLocalBrowserURL(u string) bool {
+	if scheme == "about" || scheme == "data" || scheme == "blob" { return true }
+	return false
+}
+`,
+        [OPEN_KITCHEN_REL]: `package localtools
+func (hb *openKitchenHub) handleAirgapChanged(enabled bool) {
+	if enabled {
+		for _, rec := range hb.sessions {
+			if isActiveOpenKitchenState(rec.state) && rec.displayURL != "" {
+				rec.state = OpenKitchenStateAirgapBlocked
+			}
+		}
+	}
+}
+func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error {
+	if targetURL == "" { return nil }
+	return ErrBrowserAirgapBlocked
+}
+`,
+        [DOM_HOOK_REL]: `export function buildBrowserDomObserverScript(tok: string): string {
+  return \`(() => { const KEY = "__lingerTeachDomObserver_" + NONCE; if (window[KEY]) return true; })()\`;
+}
+`,
+        [CONTROLLER_REL]: `export class TeachTaskController {
+  async #tryAttachPreview(id?: string): Promise<boolean> {
+    await contents.executeJavaScript(buildBrowserDomObserverScript(nonce), false);
+    return true;
+  }
+}
+`,
+        [SKILL_GEN_REL]: `export function serializeDraftToSkillMarkdown(draft: SkillDraft, t: Translator): string {
+  return draft.title;
+}
+`,
+        [DRY_RUN_REL]: `export async function executeSafeSampleDryRun(inp: DryRunInput) {
+  const markdown = serializeDraftToSkillMarkdown(inp.draft, inp.t);
+  const safeSample = neutralizeFenceTags(inp.sampleInput);
+  return { prompt: safeSample + "\\n" + markdown };
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard47(dir, {
+          openkitchen_airgap_and_teachtask_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
+          "openkitchen-airgap:no-data-blob-scheme-exemption",
+          "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
+          "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+        ]);
+      },
+    );
+
+    runInWave4Sandbox(makeCleanGuard47Fixtures(), (dir) => {
+      const res = checkGuard47(dir, {
+        openkitchen_airgap_and_teachtask_legacy_gaps: [
+          "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
+          "openkitchen-airgap:no-data-blob-scheme-exemption",
+          "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
+          "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+        ],
+      });
+      assert.equal(res.ok, true, res.violations.join("\n"));
+      assert.deepEqual(res.measured.observedGaps, []);
+      assert.equal(res.ratchetDownCandidates.length, 4);
+    });
+  });
+});

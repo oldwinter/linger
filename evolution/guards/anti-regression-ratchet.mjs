@@ -71,6 +71,10 @@ import {
   checkDaemonWorktreePrecheckAndSweepConfinementBoundary,
   checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary,
 } from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
+import {
+  checkAutoReviewAndOutboundGuardSecurityBoundary,
+  checkOpenKitchenAirgapAndTeachTaskIsolationBoundary,
+} from "./wave4-autoreview-airgap-teachtask-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1005,6 +1009,8 @@ export function runAllAntiRegressionRatchets(
     ),
     checkBriefingAndLivePanelPrivilegeAndPathBoundary(repoRoot, baseline),
     checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary(repoRoot, baseline),
+    checkAutoReviewAndOutboundGuardSecurityBoundary(repoRoot, baseline),
+    checkOpenKitchenAirgapAndTeachTaskIsolationBoundary(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
