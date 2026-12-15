@@ -54,6 +54,28 @@ func isLoadingLocalModelStatusEvent(event protocol.Event) bool {
 	return body.Type == "status.changed" && body.Status == "queued" && body.Stage == "loading_local_model"
 }
 
+// deferredSendStream captures a single outbound event while admissionMu is held
+// so ledger commits remain atomic with admission checks while blocking network
+// stream.Send calls always run after admissionMu is released.
+type deferredSendStream struct {
+	transport.Stream
+	hasPending bool
+	pending    protocol.Event
+}
+
+func (s *deferredSendStream) Send(_ context.Context, event protocol.Event) error {
+	s.pending = event
+	s.hasPending = true
+	return nil
+}
+
+func (s *deferredSendStream) flush(ctx context.Context) error {
+	if !s.hasPending {
+		return nil
+	}
+	return s.Stream.Send(ctx, s.pending)
+}
+
 func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stream, command protocol.Command) error {
 	// Bring the Context to its View before admission, outside admissionMu so
 	// other Contexts keep starting. Commands of one Context run in order, so
@@ -67,9 +89,28 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	contextViewMs := time.Since(viewStartedAt).Milliseconds()
 	d.admissionMu.Lock()
-	defer d.admissionMu.Unlock()
+	admissionLocked := true
+	unlockAdmission := func() {
+		if admissionLocked {
+			admissionLocked = false
+			d.admissionMu.Unlock()
+		}
+	}
+	defer unlockAdmission()
+
+	deferred := &deferredSendStream{Stream: stream}
+	finishDeferred := func(err error) error {
+		unlockAdmission()
+		if err != nil {
+			return err
+		}
+		return deferred.flush(ctx)
+	}
+
 	if d.draining {
-		if (d.shutdownReason == UpdateInstallShutdownReason || d.shutdownReason == HostRestartShutdownReason) &&
+		shutdownReason := d.shutdownReason
+		unlockAdmission()
+		if (shutdownReason == UpdateInstallShutdownReason || shutdownReason == HostRestartShutdownReason) &&
 			command.OperationID != "" && command.ExecutionContextKey != "" && command.RuntimeInstanceID != "" {
 			event := withOperationIdentity(protocol.Event{
 				Type:            protocol.EventOperationFailed,
@@ -79,7 +120,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 				SentAt:          time.Now().UTC(),
 				Payload: mustJSON(map[string]any{
 					"code":      "EXECUTION_NOT_ADMITTED",
-					"message":   "Local Computer is restarting (" + d.shutdownReason + ")",
+					"message":   "Local Computer is restarting (" + shutdownReason + ")",
 					"retryable": true,
 				}),
 			}, command)
@@ -90,7 +131,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		return errors.New("Local Computer Daemon is draining")
 	}
 	if command.OperationID == "" || command.ExecutionContextKey == "" || command.RuntimeInstanceID == "" || len(command.ContextViewRef) == 0 {
-		return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, "operation_id and the Execution Context identity are required", "operation_admission", "missing_operation_identity")
+		return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, "operation_id and the Execution Context identity are required", "operation_admission", "missing_operation_identity"))
 	}
 	admissionStartedAt := time.Now()
 	identity := operationIdentity(command)
@@ -109,40 +150,41 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	if begin.Disposition == BeginTerminal || begin.Disposition == BeginRunning {
 		// A replacement cloud may have deferred the welcome replay until it
-		// acquired its Context fence. Replay every unacknowledged frame, not
-		// just the terminal: otherwise its sequence would have a gap.
+		// acquired its Context fence. Replay every unacknowledged frame outside
+		// admissionMu so network writes never stall concurrent admissions.
+		unlockAdmission()
 		d.connectionMu.Lock()
 		defer d.connectionMu.Unlock()
 		return d.replayRetainedEvents(ctx, stream, []string{command.OperationID})
 	}
 	if welcomeSeen, currentEpoch, _ := d.connectionWelcomeState(); welcomeSeen && command.ConnectionEpoch != currentEpoch {
-		return d.finishStaleEpochStart(ctx, stream, command, identity)
+		return finishDeferred(d.finishStaleEpochStart(ctx, deferred, command, identity))
 	}
 	d.activeMu.Lock()
 	stopped := d.locallyStopped[command.AgentID]
 	d.activeMu.Unlock()
 	if d.runtimeCleanupUnconfirmed(command.RuntimeType) {
-		return d.finishFailure(ctx, stream, command, cleanupUnconfirmedCode, cleanupUnconfirmedMessage)
+		return finishDeferred(d.finishFailure(ctx, deferred, command, cleanupUnconfirmedCode, cleanupUnconfirmedMessage))
 	}
 	_, contextBusy := d.operationOccupancy(identity)
 	if stopped {
-		return d.finishFailure(ctx, stream, command, operationCodeRunnerStopped, "Agent Runner is locally stopped")
+		return finishDeferred(d.finishFailure(ctx, deferred, command, operationCodeRunnerStopped, "Agent Runner is locally stopped"))
 	}
 	if contextBusy {
-		return d.finishAdmissionBusy(ctx, stream, command, "Context already has an active Operation")
+		return finishDeferred(d.finishAdmissionBusy(ctx, deferred, command, "Context already has an active Operation"))
 	}
 	if viewErr != nil {
-		return d.finishContextViewFailure(ctx, stream, command, viewErr)
+		return finishDeferred(d.finishContextViewFailure(ctx, deferred, command, viewErr))
 	}
 	resolveStartedAt := time.Now()
 	spec, err := d.operationResolver.Resolve(ctx, command, command.Payload)
 	resolveMs := time.Since(resolveStartedAt).Milliseconds()
 	if err != nil {
-		return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, err.Error(), "operation_resolve", preAdmissionFailureReason(err, "resolve_failed"))
+		return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, err.Error(), "operation_resolve", preAdmissionFailureReason(err, "resolve_failed")))
 	}
 	spec = bindOperationSpec(command, spec)
 	if !d.runtimeEnabled(spec.Provider) {
-		return d.finishFailure(ctx, stream, command, operationCodeRuntimeNotEnabled, "Runtime is not enabled on this Computer")
+		return finishDeferred(d.finishFailure(ctx, deferred, command, operationCodeRuntimeNotEnabled, "Runtime is not enabled on this Computer"))
 	}
 	operationCtx, cancelOperation := context.WithCancel(ctx)
 	prepared := d.takePreparedOperation(command.OperationID)
@@ -174,7 +216,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if prepErr != nil {
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
 			cancel()
-			return d.finishFailureWithDetail(ctx, stream, command, operationCodeExecutionFailed, prepErr.Error(), "cli_run_context", preAdmissionFailureReason(prepErr, "prepare_failed"))
+			return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, prepErr.Error(), "cli_run_context", preAdmissionFailureReason(prepErr, "prepare_failed")))
 		}
 	}
 	acceptedAppendStartedAt := time.Now()
@@ -188,12 +230,25 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	if prepared != nil {
 		prepared.suppressReceipt()
 	}
-	// Register before sending operation.accepted and releasing admissionMu so an
-	// immediate operation.cancel, drain, stop, or occupancy check triggered by
-	// the acceptance frame never misses the Operation.
+	// Register activeOperations, capture authorityRevision, and add to
+	// operationWG before releasing admissionMu so an immediate cancel, drain,
+	// removal, or occupancy check never misses the Operation while stream.Send
+	// runs off-lock.
 	d.activeMu.Lock()
 	d.activeOperations[command.OperationID] = active
 	d.activeMu.Unlock()
+	acceptedRevision := d.authorityRevision
+	// Capture the welcomed feature flags before releasing admissionMu and
+	// returning to the connection loop so a transient stream drop during gateway
+	// remount cannot downgrade an already-accepted Operation.
+	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
+	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
+	operationBackgroundWait := d.operationBackgroundWait.Load()
+	localModelLoadingStatus := d.localModelLoadingStatus.Load()
+	localModelUnavailable := d.localModelUnavailable.Load()
+	d.operationWG.Add(1)
+	unlockAdmission()
+
 	slog.Info("runner.operation.accepted", "operation_id", command.OperationID, "command_id", command.CommandID,
 		"runner_id", command.RunnerID, "agent_id", command.AgentID, "kind", command.OperationKind,
 		"accepted_at_unix_ms", time.Now().UnixMilli())
@@ -211,15 +266,6 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// any later event whose delivery fails. The Operation stays admitted and
 	// starts; the returned error reconnects, the next hello reports it active,
 	// and the Gateway's re-sent start replays the accepted event.
-	acceptedRevision := d.authorityRevision
-	// Capture the welcomed feature flags before returning to the connection loop
-	// so a transient stream drop during gateway remount cannot downgrade an
-	// already-accepted Operation.
-	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
-	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
-	operationBackgroundWait := d.operationBackgroundWait.Load()
-	localModelLoadingStatus := d.localModelLoadingStatus.Load()
-	localModelUnavailable := d.localModelUnavailable.Load()
 	localModelSnapshot := acceptedLocalModelFeatures{
 		loadingStatus:  localModelLoadingStatus,
 		unavailable:    localModelUnavailable,
@@ -235,7 +281,6 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		}
 		return emitEvent(emitCtx, event)
 	}
-	d.operationWG.Add(1)
 	go func() {
 		defer d.operationWG.Done()
 		var stopRenew context.CancelFunc

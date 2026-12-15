@@ -144,6 +144,7 @@ type ViewStore struct {
 	verifiedProjectionFiles map[string]verifiedProjectionFile
 	projectionDigestReads   uint64
 	projectionFault         func(projectionMutationKind) error
+	projectionSyncDir       func(*os.Root, string) error
 	warm                    downloadWarmer
 	shared                  sharedTaskState
 	skills                  skillPackageCache

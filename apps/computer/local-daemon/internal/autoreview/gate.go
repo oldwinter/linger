@@ -5,20 +5,25 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-const maxAuditRingSize = 64
+const (
+	maxAuditRingSize       = 64
+	defaultPersistDebounce = 500 * time.Millisecond
+)
 
 // GateOptions configures a local Auto-review Gate instance.
 type GateOptions struct {
-	StateDir      string
-	ModelResolver LocalModelResolver
-	ModelReviewer *LocalModelReviewer
-	Now           func() time.Time
+	StateDir        string
+	ModelResolver   LocalModelResolver
+	ModelReviewer   *LocalModelReviewer
+	Now             func() time.Time
+	PersistDebounce time.Duration
 }
 
 // Gate orchestrates LingerX's 3-pillar local risk control:
@@ -27,16 +32,22 @@ type GateOptions struct {
 //  2. Outbound Rate-Limit Circuit Breaker per domain/service.
 //  3. 3-Run Graduated Autonomy with permanent Ask-First locks on irreversible boundaries.
 type Gate struct {
-	mu             sync.RWMutex
-	stateDir       string
-	now            func() time.Time
-	cfg            GateConfig
-	enterpriseLock EnterpriseLock
-	rules          []PersonalRule
-	breaker        *OutboundCircuitBreaker
-	autonomy       *GraduatedAutonomyTracker
-	modelReviewer  *LocalModelReviewer
-	audits         []AuditRecord
+	mu              sync.RWMutex
+	persistMu       sync.Mutex
+	debounceMu      sync.Mutex
+	persistDebounce time.Duration
+	persistTimer    *time.Timer
+	persistDirty    bool
+	persistClosed   bool
+	stateDir        string
+	now             func() time.Time
+	cfg             GateConfig
+	enterpriseLock  EnterpriseLock
+	rules           []PersonalRule
+	breaker         *OutboundCircuitBreaker
+	autonomy        *GraduatedAutonomyTracker
+	modelReviewer   *LocalModelReviewer
+	audits          []AuditRecord
 }
 
 // NewGate constructs and restores a persisted local Auto-review Gate.
@@ -49,16 +60,21 @@ func NewGate(opts GateOptions) *Gate {
 	if reviewer == nil {
 		reviewer = NewLocalModelReviewer(opts.ModelResolver)
 	}
+	debounce := opts.PersistDebounce
+	if debounce <= 0 {
+		debounce = defaultPersistDebounce
+	}
 	cfg := DefaultGateConfig()
 	g := &Gate{
-		stateDir:      strings.TrimSpace(opts.StateDir),
-		now:           nowFn,
-		cfg:           cfg,
-		rules:         []PersonalRule{},
-		breaker:       NewOutboundCircuitBreaker(cfg.CircuitBreaker, nowFn),
-		autonomy:      NewGraduatedAutonomyTracker(nowFn),
-		modelReviewer: reviewer,
-		audits:        []AuditRecord{},
+		stateDir:        strings.TrimSpace(opts.StateDir),
+		now:             nowFn,
+		persistDebounce: debounce,
+		cfg:             cfg,
+		rules:           []PersonalRule{},
+		breaker:         NewOutboundCircuitBreaker(cfg.CircuitBreaker, nowFn),
+		autonomy:        NewGraduatedAutonomyTracker(nowFn),
+		modelReviewer:   reviewer,
+		audits:          []AuditRecord{},
 	}
 	if persisted, ok := loadPersistedState(g.stateDir); ok {
 		g.cfg = normalizeGateConfig(persisted.Config)
@@ -126,14 +142,16 @@ func (g *Gate) Breaker() *OutboundCircuitBreaker {
 }
 
 // CheckOutbound checks and consumes outbound rate-limit budget for rawTarget,
-// persisting updated window/trip state atomically.
+// persisting trips immediately and coalescing routine counter updates.
 func (g *Gate) CheckOutbound(rawTarget string, consume bool) CircuitCheckResult {
 	if g == nil || g.breaker == nil {
 		return CircuitCheckResult{Allowed: true}
 	}
 	res := g.breaker.CheckAndConsume(rawTarget, consume)
-	if consume || !res.Allowed {
+	if !res.Allowed {
 		g.persistBestEffort()
+	} else if consume {
+		g.schedulePersist()
 	}
 	return res
 }
@@ -373,7 +391,7 @@ func (g *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
 			return finalize(verdict)
 		}
 		if !req.DryRun {
-			g.persistBestEffort()
+			g.schedulePersist()
 		}
 	}
 
@@ -621,10 +639,49 @@ func (g *Gate) recordAudit(req EvalRequest, verdict Verdict, domain string) {
 	g.mu.Unlock()
 }
 
-func (g *Gate) persistBestEffort() {
+// Flush synchronously persists any pending coalesced state snapshot.
+func (g *Gate) Flush() {
 	if g == nil || g.stateDir == "" {
 		return
 	}
+	g.debounceMu.Lock()
+	dirty := g.persistDirty
+	if g.persistTimer != nil {
+		g.persistTimer.Stop()
+		g.persistTimer = nil
+	}
+	g.debounceMu.Unlock()
+	if dirty {
+		g.persistBestEffort()
+	}
+}
+
+// Close stops background persistence timers, flushes any dirty snapshot, and
+// releases idle loopback HTTP connections owned by the local model reviewer.
+func (g *Gate) Close() {
+	if g == nil {
+		return
+	}
+	g.debounceMu.Lock()
+	g.persistClosed = true
+	dirty := g.persistDirty
+	if g.persistTimer != nil {
+		g.persistTimer.Stop()
+		g.persistTimer = nil
+	}
+	g.debounceMu.Unlock()
+	if dirty && g.stateDir != "" {
+		g.persistBestEffort()
+	}
+	g.mu.RLock()
+	reviewer := g.modelReviewer
+	g.mu.RUnlock()
+	if reviewer != nil && reviewer.HTTPClient != nil {
+		reviewer.HTTPClient.CloseIdleConnections()
+	}
+}
+
+func (g *Gate) snapshotState() (string, persistedState) {
 	g.mu.RLock()
 	state := persistedState{
 		Config:         g.cfg,
@@ -634,6 +691,66 @@ func (g *Gate) persistBestEffort() {
 	}
 	stateDir := g.stateDir
 	g.mu.RUnlock()
+	return stateDir, state
+}
+
+func (g *Gate) schedulePersist() {
+	if g == nil || g.stateDir == "" {
+		return
+	}
+	g.debounceMu.Lock()
+	if g.persistClosed {
+		g.debounceMu.Unlock()
+		return
+	}
+	g.persistDirty = true
+	if g.persistTimer == nil {
+		delay := g.persistDebounce
+		if delay <= 0 {
+			delay = defaultPersistDebounce
+		}
+		g.persistTimer = time.AfterFunc(delay, g.flushDebouncedPersist)
+	}
+	g.debounceMu.Unlock()
+}
+
+func (g *Gate) flushDebouncedPersist() {
+	g.persistMu.Lock()
+	defer g.persistMu.Unlock()
+	g.debounceMu.Lock()
+	g.persistTimer = nil
+	if !g.persistDirty || g.persistClosed {
+		g.debounceMu.Unlock()
+		return
+	}
+	g.persistDirty = false
+	g.debounceMu.Unlock()
+
+	stateDir, state := g.snapshotState()
+	if stateDir == "" {
+		return
+	}
+	if _, err := os.Stat(stateDir); err != nil {
+		return
+	}
+	_ = savePersistedState(stateDir, state)
+}
+
+func (g *Gate) persistBestEffort() {
+	if g == nil || g.stateDir == "" {
+		return
+	}
+	g.persistMu.Lock()
+	defer g.persistMu.Unlock()
+	g.debounceMu.Lock()
+	if g.persistTimer != nil {
+		g.persistTimer.Stop()
+		g.persistTimer = nil
+	}
+	g.persistDirty = false
+	g.debounceMu.Unlock()
+
+	stateDir, state := g.snapshotState()
 	_ = savePersistedState(stateDir, state)
 }
 

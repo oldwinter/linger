@@ -355,12 +355,30 @@ def _download_file(
             written = 0
             existing = 0
 
+        digest = hashlib.sha256() if expected_sha256 else None
+        hashed_in_flight = False
+        if digest is not None:
+            if mode == "wb":
+                hashed_in_flight = True
+            elif mode == "ab":
+                prefix_bytes = 0
+                with open(part_path, "rb") as existing_handle:
+                    while True:
+                        buf = existing_handle.read(CHUNK_SIZE_BYTES)
+                        if not buf:
+                            break
+                        digest.update(buf)
+                        prefix_bytes += len(buf)
+                hashed_in_flight = prefix_bytes == existing
+
         with open(part_path, mode) as out:
             while True:
                 chunk = resp.read(CHUNK_SIZE_BYTES)
                 if not chunk:
                     break
                 out.write(chunk)
+                if digest is not None and hashed_in_flight:
+                    digest.update(chunk)
                 written += len(chunk)
                 on_bytes(len(chunk))
 
@@ -370,14 +388,15 @@ def _download_file(
             f"Size mismatch for {rel_path}: got {written} bytes, expected {expected_size}.",
         )
     if expected_sha256:
-        digest = hashlib.sha256()
-        with open(part_path, "rb") as handle:
-            while True:
-                buf = handle.read(CHUNK_SIZE_BYTES)
-                if not buf:
-                    break
-                digest.update(buf)
-        if digest.hexdigest().lower() != expected_sha256:
+        if digest is None or not hashed_in_flight:
+            digest = hashlib.sha256()
+            with open(part_path, "rb") as handle:
+                while True:
+                    buf = handle.read(CHUNK_SIZE_BYTES)
+                    if not buf:
+                        break
+                    digest.update(buf)
+        if digest.hexdigest().lower() != expected_sha256.lower():
             part_path.unlink(missing_ok=True)
             raise MultimodalError("CHECKSUM_MISMATCH", f"SHA-256 mismatch for {rel_path}.")
 

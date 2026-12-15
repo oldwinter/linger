@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"strings"
 	"time"
 
@@ -23,6 +22,7 @@ const (
 	actionAutoReviewRecordApproval = "autoreview_record_approval"
 	actionAutoReviewRevokeAutonomy = "autoreview_revoke_autonomy"
 	actionAutoReviewEvaluate       = "autoreview_evaluate"
+	ollamaProbeCacheTTL            = 5 * time.Second
 )
 
 // AutoReviewGate returns the controller's live local Auto-review Gate, creating
@@ -104,10 +104,40 @@ func (c *LocalAiController) resolveLocalAutoReviewModel(ctx context.Context, _ a
 		}
 	}
 
-	probeTransport := http.DefaultTransport.(*http.Transport).Clone()
-	probeTransport.Proxy = nil
-	probeClient := &http.Client{Timeout: 350 * time.Millisecond, Transport: probeTransport}
-	return ar.ProbeLoopbackOllama(ctx, probeClient)
+	return c.probeLoopbackOllamaCached(ctx)
+}
+
+func (c *LocalAiController) probeLoopbackOllamaCached(ctx context.Context) (ar.LoopbackModelTarget, bool) {
+	c.mu.RLock()
+	nowFn := c.now
+	probeFn := c.ollamaProbeFn
+	c.mu.RUnlock()
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	c.ollamaProbeMu.Lock()
+	defer c.ollamaProbeMu.Unlock()
+	now := nowFn()
+	if c.ollamaProbeCached && now.Sub(c.ollamaProbeAt) < ollamaProbeCacheTTL {
+		return c.ollamaProbeTarget, c.ollamaProbeOK
+	}
+	var (
+		target ar.LoopbackModelTarget
+		ok     bool
+	)
+	if probeFn != nil {
+		target, ok = probeFn(ctx)
+	} else {
+		target, ok = ar.ProbeLoopbackOllama(ctx, nil)
+	}
+	if ctx == nil || ctx.Err() == nil {
+		c.ollamaProbeCached = true
+		c.ollamaProbeAt = nowFn()
+		c.ollamaProbeTarget = target
+		c.ollamaProbeOK = ok
+	}
+	return target, ok
 }
 
 func (c *LocalAiController) syncAutoReviewEnterpriseLock(org *privacy.OrgPolicy, rawPayload json.RawMessage) {

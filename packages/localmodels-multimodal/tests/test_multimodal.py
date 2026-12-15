@@ -19,10 +19,12 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from unittest import mock
+
 from localmodels_multimodal import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS  # noqa: E402
 from localmodels_multimodal.catalog import ENGINES, MODELS  # noqa: E402
 from localmodels_multimodal.engines import MultimodalError, probe_engine, uninstall_engine  # noqa: E402
-from localmodels_multimodal.models import download_model, probe_model, remove_model  # noqa: E402
+from localmodels_multimodal.models import _download_file, download_model, probe_model, remove_model  # noqa: E402
 from localmodels_multimodal.state import RuntimePaths, atomic_write_json, detect_platform  # noqa: E402
 
 
@@ -411,6 +413,107 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertEqual(doc["schema"], SCHEMA_ACTION)
         self.assertFalse(doc["ok"])
         self.assertEqual(doc["code"], "MODEL_UNKNOWN")
+
+    def test_download_file_hashes_in_flight_without_post_download_reread(self) -> None:
+        data = os.urandom(3 * 256 * 1024 + 137)
+        expected_sha = hashlib.sha256(data).hexdigest()
+        repo_id = "org/inflight-test"
+        srv = MockHFServer({"weights.safetensors": data}, repo_id)
+        try:
+            dest = Path(self._tmp.name) / "fresh" / "weights.safetensors"
+            part_path = dest.with_name(dest.name + ".part")
+            real_open = open
+            part_read_opens: List[str] = []
+
+            def spy_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                if Path(file) == part_path and "r" in mode:
+                    part_read_opens.append(mode)
+                return real_open(file, mode, *args, **kwargs)
+
+            reported: List[int] = []
+            with mock.patch("builtins.open", side_effect=spy_open):
+                written = _download_file(
+                    srv.url,
+                    repo_id,
+                    "weights.safetensors",
+                    dest,
+                    len(data),
+                    expected_sha,
+                    reported.append,
+                )
+            self.assertEqual(written, len(data))
+            self.assertEqual(sum(reported), len(data))
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertEqual(part_read_opens, [], "fresh download should not re-open .part for read")
+
+            # Resumed HTTP 206 download reads only the pre-existing prefix once before appending.
+            resumed_dest = Path(self._tmp.name) / "resumed" / "weights.safetensors"
+            resumed_part = resumed_dest.with_name(resumed_dest.name + ".part")
+            resumed_dest.parent.mkdir(parents=True, exist_ok=True)
+            prefix_len = 256 * 1024 + 19
+            resumed_part.write_bytes(data[:prefix_len])
+            resumed_read_bytes = 0
+
+            class CountingReader:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def __enter__(self) -> "CountingReader":
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc: Any) -> Any:
+                    return self._inner.__exit__(*exc)
+
+                def read(self, size: int = -1) -> bytes:
+                    nonlocal resumed_read_bytes
+                    chunk = self._inner.read(size)
+                    resumed_read_bytes += len(chunk)
+                    return chunk
+
+            resumed_read_opens: List[str] = []
+
+            def spy_resume_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                handle = real_open(file, mode, *args, **kwargs)
+                if Path(file) == resumed_part and "r" in mode:
+                    resumed_read_opens.append(mode)
+                    return CountingReader(handle)
+                return handle
+
+            with mock.patch("builtins.open", side_effect=spy_resume_open):
+                resumed_written = _download_file(
+                    srv.url,
+                    repo_id,
+                    "weights.safetensors",
+                    resumed_dest,
+                    len(data),
+                    expected_sha,
+                    lambda _n: None,
+                )
+            self.assertEqual(resumed_written, len(data))
+            self.assertEqual(srv.range_requests, 1)
+            self.assertEqual(resumed_dest.read_bytes(), data)
+            self.assertEqual(len(resumed_read_opens), 1)
+            self.assertEqual(resumed_read_bytes, prefix_len)
+
+            # Checksum mismatch unlinks the .part file and raises CHECKSUM_MISMATCH.
+            bad_dest = Path(self._tmp.name) / "bad" / "weights.safetensors"
+            bad_part = bad_dest.with_name(bad_dest.name + ".part")
+            with self.assertRaises(MultimodalError) as ctx:
+                _download_file(
+                    srv.url,
+                    repo_id,
+                    "weights.safetensors",
+                    bad_dest,
+                    len(data),
+                    "0" * 64,
+                    lambda _n: None,
+                )
+            self.assertEqual(ctx.exception.code, "CHECKSUM_MISMATCH")
+            self.assertFalse(bad_part.exists())
+            self.assertFalse(bad_dest.exists())
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

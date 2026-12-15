@@ -115,9 +115,15 @@ type headerCacheEntry struct {
 	available bool
 }
 
+type dirHeaderCacheEntry struct {
+	modNano  int64
+	resolved string
+}
+
 var (
 	headerCacheMu sync.Mutex
 	headerCache   = make(map[string]headerCacheEntry)
+	dirPathCache  = make(map[string]dirHeaderCacheEntry)
 )
 
 // InspectModelHeader inspects a local GGUF file, MLX config.json, or model
@@ -191,6 +197,14 @@ func resolveModelHeaderPath(raw string) string {
 	if cInfo, cErr := os.Stat(cfgPath); cErr == nil && cInfo.Mode().IsRegular() {
 		return cfgPath
 	}
+	dirModNano := info.ModTime().UnixNano()
+	headerCacheMu.Lock()
+	if cached, ok := dirPathCache[trimmed]; ok && cached.modNano == dirModNano {
+		headerCacheMu.Unlock()
+		return cached.resolved
+	}
+	headerCacheMu.Unlock()
+
 	entries, err := os.ReadDir(trimmed)
 	if err != nil {
 		return ""
@@ -206,11 +220,21 @@ func resolveModelHeaderPath(raw string) string {
 			ggufs = append(ggufs, filepath.Join(trimmed, name))
 		}
 	}
-	if len(ggufs) == 0 {
-		return ""
+	resolved := ""
+	if len(ggufs) > 0 {
+		sort.Strings(ggufs)
+		resolved = ggufs[0]
 	}
-	sort.Strings(ggufs)
-	return ggufs[0]
+	headerCacheMu.Lock()
+	if len(dirPathCache) >= headerCacheMaxItems {
+		clear(dirPathCache)
+	}
+	dirPathCache[trimmed] = dirHeaderCacheEntry{
+		modNano:  dirModNano,
+		resolved: resolved,
+	}
+	headerCacheMu.Unlock()
+	return resolved
 }
 
 // InspectMLXConfig parses an MLX / HuggingFace config.json file (including VLM

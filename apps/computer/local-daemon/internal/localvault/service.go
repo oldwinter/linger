@@ -447,7 +447,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 		return SearchResponse{}, err
 	}
 	allHits := make([]SearchHit, 0, limit)
-	for _, mv := range targets {
+	if len(targets) == 1 {
+		mv := targets[0]
 		if mv.watcher != nil {
 			mv.watcher.MarkActive()
 		}
@@ -459,6 +460,33 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 			return SearchResponse{}, serr
 		}
 		allHits = append(allHits, hits...)
+	} else if len(targets) > 1 {
+		hitsByVault := make([][]SearchHit, len(targets))
+		errs := make([]error, len(targets))
+		sem := make(chan struct{}, min(len(targets), 4))
+		var wg sync.WaitGroup
+		for i, mv := range targets {
+			wg.Add(1)
+			go func(idx int, vault mountedVaultSnapshot) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if vault.watcher != nil {
+					vault.watcher.MarkActive()
+				}
+				if vault.store.Stale(queryFreshnessTTL) {
+					_, _ = vault.store.Sync(ctx, vault.record.VaultID, vault.record.VaultName, vault.record.RootPath, false)
+				}
+				hitsByVault[idx], errs[idx] = vault.store.Search(ctx, vault.record, req, limit)
+			}(i, mv)
+		}
+		wg.Wait()
+		for i := range targets {
+			if errs[i] != nil {
+				return SearchResponse{}, errs[i]
+			}
+			allHits = append(allHits, hitsByVault[i]...)
+		}
 	}
 	sort.Slice(allHits, func(i, j int) bool {
 		if allHits[i].Score != allHits[j].Score {

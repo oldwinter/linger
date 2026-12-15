@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	perm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -120,8 +121,12 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	scopeNames := extractScopeRepoNames(req.ScopeRepos)
 	repoDirs := discoverGitRepos(resolvedRoot, scopeNames)
 
-	repoEntries := make([]repoFingerprintEntry, 0, len(repoDirs))
-	for _, repoDir := range repoDirs {
+	const maxGitProbeConcurrency = 6
+	repoSlots := make([]repoFingerprintEntry, len(repoDirs))
+	repoIncluded := make([]bool, len(repoDirs))
+	gitSem := make(chan struct{}, maxGitProbeConcurrency)
+	var repoWG sync.WaitGroup
+	for i, repoDir := range repoDirs {
 		if probeCtx.Err() != nil {
 			break
 		}
@@ -129,8 +134,22 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		if relErr != nil {
 			rel = "."
 		}
-		entry := probeGitRepo(probeCtx, repoDir, filepath.ToSlash(rel))
-		repoEntries = append(repoEntries, entry)
+		repoWG.Add(1)
+		go func(idx int, dir, relSlash string) {
+			defer repoWG.Done()
+			if probeCtx.Err() != nil {
+				return
+			}
+			repoSlots[idx] = probeGitRepoBounded(probeCtx, gitSem, dir, relSlash)
+			repoIncluded[idx] = true
+		}(i, repoDir, filepath.ToSlash(rel))
+	}
+	repoWG.Wait()
+	repoEntries := make([]repoFingerprintEntry, 0, len(repoDirs))
+	for i := range repoDirs {
+		if repoIncluded[i] {
+			repoEntries = append(repoEntries, repoSlots[i])
+		}
 	}
 
 	payload := probeDigestPayload{
@@ -259,30 +278,88 @@ func hasGitDir(dir string) bool {
 	return err == nil
 }
 
-func probeGitRepo(ctx context.Context, repoDir, relPath string) repoFingerprintEntry {
-	headOut, headErr := runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "rev-parse", "HEAD")
+func acquireProbeSlot(ctx context.Context, sem chan struct{}) bool {
+	if sem == nil {
+		return ctx.Err() == nil
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPath string) repoFingerprintEntry {
+	var (
+		headOut   []byte
+		headErr   error
+		statusOut []byte
+		statusErr error
+		refsOut   []byte
+		refsErr   error
+		wg        sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if !acquireProbeSlot(ctx, sem) {
+			headErr = ctx.Err()
+			return
+		}
+		defer func() {
+			if sem != nil {
+				<-sem
+			}
+		}()
+		headOut, headErr = runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "rev-parse", "HEAD")
+	}()
+	go func() {
+		defer wg.Done()
+		if !acquireProbeSlot(ctx, sem) {
+			statusErr = ctx.Err()
+			return
+		}
+		defer func() {
+			if sem != nil {
+				<-sem
+			}
+		}()
+		statusOut, statusErr = runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "status", "--porcelain")
+	}()
+	go func() {
+		defer wg.Done()
+		if !acquireProbeSlot(ctx, sem) {
+			refsErr = ctx.Err()
+			return
+		}
+		defer func() {
+			if sem != nil {
+				<-sem
+			}
+		}()
+		refsOut, refsErr = runReadOnlyCommand(
+			ctx,
+			perGitCmdTimeout,
+			repoDir,
+			"git",
+			"for-each-ref",
+			"--sort=refname",
+			"--format=%(refname) %(objectname)",
+			"refs/heads",
+			"refs/stash",
+		)
+	}()
+	wg.Wait()
+
 	head := strings.TrimSpace(string(headOut))
 	if headErr != nil || head == "" {
 		head = "unborn"
 	}
-
-	statusOut, statusErr := runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "status", "--porcelain")
 	statusHash := sha256HexBytes(statusOut)
 	if statusErr != nil {
 		statusHash = "err"
 	}
-
-	refsOut, refsErr := runReadOnlyCommand(
-		ctx,
-		perGitCmdTimeout,
-		repoDir,
-		"git",
-		"for-each-ref",
-		"--sort=refname",
-		"--format=%(refname) %(objectname)",
-		"refs/heads",
-		"refs/stash",
-	)
 	refsHash := sha256HexBytes(refsOut)
 	if refsErr != nil {
 		refsHash = "err"
@@ -329,55 +406,104 @@ func hashWorkspaceDirEntries(resolvedRoot string) string {
 
 func probeGitHubDigests(ctx context.Context, slugs []string) []ghRepoDigest {
 	limit := min(len(slugs), maxGHRepos)
-	digests := make([]ghRepoDigest, 0, limit)
-	for _, slug := range slugs[:limit] {
+	if limit == 0 {
+		return nil
+	}
+	const maxGHProbeConcurrency = 6
+	ghSem := make(chan struct{}, maxGHProbeConcurrency)
+	slots := make([]ghRepoDigest, limit)
+	valid := make([]bool, limit)
+
+	var wg sync.WaitGroup
+	for i, slug := range slugs[:limit] {
 		if !hasRemainingBudget(ctx, minRemainingForGH) {
 			break
 		}
-		prsOut, prsErr := runReadOnlyCommand(
-			ctx,
-			perGHCmdTimeout,
-			"",
-			"gh",
-			"pr",
-			"list",
-			"--repo",
-			slug,
-			"--state",
-			"open",
-			"--limit",
-			"20",
-			"--json",
-			"number,updatedAt,headRefOid,isDraft,reviewDecision",
-		)
-		issuesOut, issuesErr := runReadOnlyCommand(
-			ctx,
-			perGHCmdTimeout,
-			"",
-			"gh",
-			"issue",
-			"list",
-			"--repo",
-			slug,
-			"--state",
-			"open",
-			"--limit",
-			"20",
-			"--json",
-			"number,updatedAt,state",
-		)
-		if prsErr != nil && issuesErr != nil {
-			// Skip unauthenticated or unreachable repos without failing the probe.
-			continue
+		wg.Add(1)
+		go func(idx int, repoSlug string) {
+			defer wg.Done()
+			if !hasRemainingBudget(ctx, minRemainingForGH) {
+				return
+			}
+			var (
+				prsOut    []byte
+				prsErr    error
+				issuesOut []byte
+				issuesErr error
+				subWG     sync.WaitGroup
+			)
+			subWG.Add(2)
+			go func() {
+				defer subWG.Done()
+				if !acquireProbeSlot(ctx, ghSem) {
+					prsErr = ctx.Err()
+					return
+				}
+				defer func() { <-ghSem }()
+				prsOut, prsErr = runReadOnlyCommand(
+					ctx,
+					perGHCmdTimeout,
+					"",
+					"gh",
+					"pr",
+					"list",
+					"--repo",
+					repoSlug,
+					"--state",
+					"open",
+					"--limit",
+					"20",
+					"--json",
+					"number,updatedAt,headRefOid,isDraft,reviewDecision",
+				)
+			}()
+			go func() {
+				defer subWG.Done()
+				if !acquireProbeSlot(ctx, ghSem) {
+					issuesErr = ctx.Err()
+					return
+				}
+				defer func() { <-ghSem }()
+				issuesOut, issuesErr = runReadOnlyCommand(
+					ctx,
+					perGHCmdTimeout,
+					"",
+					"gh",
+					"issue",
+					"list",
+					"--repo",
+					repoSlug,
+					"--state",
+					"open",
+					"--limit",
+					"20",
+					"--json",
+					"number,updatedAt,state",
+				)
+			}()
+			subWG.Wait()
+			if prsErr != nil && issuesErr != nil {
+				// Skip unauthenticated or unreachable repos without failing the probe.
+				return
+			}
+			entry := ghRepoDigest{Repo: repoSlug}
+			if prsErr == nil {
+				entry.PRsSHA256 = sha256HexBytes(prsOut)
+			}
+			if issuesErr == nil {
+				entry.IssuesSHA256 = sha256HexBytes(issuesOut)
+			}
+			slots[idx] = entry
+			valid[idx] = true
+		}(i, slug)
+	}
+	wg.Wait()
+
+	digests := make([]ghRepoDigest, 0, limit)
+	for i := 0; i < limit; i++ {
+		if valid[i] {
+			digests = append(digests, slots[i])
 		}
-		entry := ghRepoDigest{Repo: slug}
-		if prsErr == nil {
-			entry.PRsSHA256 = sha256HexBytes(prsOut)
-		}
-		if issuesErr == nil {
-			entry.IssuesSHA256 = sha256HexBytes(issuesOut)
-		}
-		digests = append(digests, entry)
 	}
 	return digests
 }

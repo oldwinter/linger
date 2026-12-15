@@ -2,7 +2,6 @@ package native
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2668,24 +2667,20 @@ func countAntigravityTurnCheckpoints(appDataDir, sessionID string, startOffset i
 			return 0
 		}
 	}
-	reader := bufio.NewReader(io.LimitReader(file, remaining))
 	var count int64
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			var entry struct {
-				Type   string `json:"type"`
-				Status string `json:"status"`
-			}
-			if json.Unmarshal(trimmed, &entry) == nil && entry.Type == "CHECKPOINT" &&
-				(entry.Status == "" || entry.Status == "DONE" || entry.Status == "CORTEX_STEP_STATUS_DONE") {
-				count++
-			}
+	_ = forEachBoundedJSONLLine(io.LimitReader(file, remaining), maxBoundedJSONLLineBytes, func(trimmed []byte) bool {
+		if !mayContainAntigravityCheckpoint(trimmed) {
+			return true
 		}
-		if readErr != nil {
-			break
+		var entry struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
 		}
-	}
+		if json.Unmarshal(trimmed, &entry) == nil && entry.Type == "CHECKPOINT" &&
+			(entry.Status == "" || entry.Status == "DONE" || entry.Status == "CORTEX_STEP_STATUS_DONE") {
+			count++
+		}
+		return true
+	})
 	return count
 }

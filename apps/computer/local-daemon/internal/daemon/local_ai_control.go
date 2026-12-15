@@ -171,6 +171,12 @@ type LocalAiController struct {
 	p2                    *localAiControlP2
 	enterprise            *localAiControlEnterprise
 	autoReview            *autoreview.Gate
+	ollamaProbeMu         sync.Mutex
+	ollamaProbeCached     bool
+	ollamaProbeAt         time.Time
+	ollamaProbeTarget     autoreview.LoopbackModelTarget
+	ollamaProbeOK         bool
+	ollamaProbeFn         func(context.Context) (autoreview.LoopbackModelTarget, bool)
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
 	meshLoopInterval      time.Duration
@@ -1118,7 +1124,23 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	tickCtx, cancel := context.WithTimeout(ctx, computeMeshTickTimeout)
 	defer cancel()
 
-	var snap wire.SystemTelemetrySnapshot
+	shouldProbeForeground := c.gameMode.Status().Enabled && (fgProbe != nil || telemetryProvider != nil)
+	var (
+		snap   wire.SystemTelemetrySnapshot
+		fg     computemesh.ForegroundContext
+		tickWG sync.WaitGroup
+	)
+	if shouldProbeForeground {
+		tickWG.Add(1)
+		go func() {
+			defer tickWG.Done()
+			if fgProbe != nil {
+				fg = fgProbe(tickCtx)
+			} else {
+				fg = computemesh.ProbeForegroundContext(tickCtx)
+			}
+		}()
+	}
 	if telemetryProvider != nil {
 		if sampled, err := telemetryProvider.Sample(tickCtx); err == nil {
 			snap = sampled
@@ -1172,16 +1194,9 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 		slog.Debug("compute_mesh.local_peer_upsert_failed", "error", err)
 	}
 
-	var fg computemesh.ForegroundContext
-	if c.gameMode.Status().Enabled && tickCtx.Err() == nil {
-		if fgProbe != nil {
-			fg = fgProbe(tickCtx)
-		} else if telemetryProvider != nil {
-			fg = computemesh.ProbeForegroundContext(tickCtx)
-		}
-		if strings.TrimSpace(fg.PreferredPeerID) == "" {
-			fg.PreferredPeerID = c.bestHealthyRemotePeerID()
-		}
+	tickWG.Wait()
+	if shouldProbeForeground && strings.TrimSpace(fg.PreferredPeerID) == "" {
+		fg.PreferredPeerID = c.bestHealthyRemotePeerID()
 	}
 
 	action := c.gameMode.Evaluate(snap, fg)

@@ -12,8 +12,32 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	sharedOllamaProbeClientOnce sync.Once
+	sharedOllamaProbeClient     *http.Client
+)
+
+func getSharedOllamaProbeClient() *http.Client {
+	sharedOllamaProbeClientOnce.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		transport.MaxIdleConns = 4
+		transport.MaxIdleConnsPerHost = 2
+		transport.IdleConnTimeout = 15 * time.Second
+		sharedOllamaProbeClient = &http.Client{
+			Timeout:   350 * time.Millisecond,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are forbidden for local autoreview endpoints")
+			},
+		}
+	})
+	return sharedOllamaProbeClient
+}
 
 const (
 	defaultLocalModelTimeout  = 2500 * time.Millisecond
@@ -63,6 +87,7 @@ func NewLocalModelReviewer(resolver LocalModelResolver) *LocalModelReviewer {
 	transport.Proxy = nil
 	return &LocalModelReviewer{
 		HTTPClient: &http.Client{
+			Timeout:   maxLocalModelTimeout,
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return errors.New("redirects are forbidden for local autoreview endpoints")
@@ -225,9 +250,7 @@ func (r *LocalModelReviewer) resolveTarget(ctx context.Context, cfg LocalModelCo
 // when no Linger-managed oMLX/PolyStrata model is already loaded.
 func ProbeLoopbackOllama(ctx context.Context, client *http.Client) (LoopbackModelTarget, bool) {
 	if client == nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
-		client = &http.Client{Timeout: 350 * time.Millisecond, Transport: transport}
+		client = getSharedOllamaProbeClient()
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()

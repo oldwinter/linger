@@ -1,7 +1,6 @@
 package localmodels
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -103,51 +102,26 @@ func tailSidecarJSONL(
 	}
 	defer func() { _ = file.Close() }()
 
-	reader := bufio.NewReader(file)
-	var pending []byte
-	discardLine := false
-	drain := func() {
-		for {
-			chunk, readErr := reader.ReadBytes('\n')
-			if discardLine {
-				if readErr == nil {
-					discardLine = false
-				}
-				if readErr != nil {
-					return
-				}
-				continue
-			}
-			pending = append(pending, chunk...)
-			if len(pending) > maxEventLine {
-				pending = nil
-				if readErr != nil {
-					discardLine = true
-					return
-				}
-				continue
-			}
-			if readErr != nil {
-				return
-			}
-			if ev, ok := parseSidecarEvent(bytes.TrimSpace(pending), expectedSchema); ok {
-				onEvent(ev)
-			}
-			pending = nil
+	handleLine := func(raw []byte) bool {
+		if ctx.Err() != nil {
+			return false
 		}
+		if ev, ok := parseSidecarEvent(bytes.TrimSpace(raw), expectedSchema); ok {
+			onEvent(ev)
+		}
+		return true
 	}
-
+	tailer := newBoundedLineTailer(file, maxEventLine)
 	ticker := time.NewTicker(tailPollInterval)
 	defer ticker.Stop()
 	for {
-		drain()
+		if !tailer.Drain(handleLine) {
+			return false, nil
+		}
 		select {
 		case exitErr := <-doneCh:
-			drain()
-			if !discardLine {
-				if ev, ok := parseSidecarEvent(bytes.TrimSpace(pending), expectedSchema); ok {
-					onEvent(ev)
-				}
+			if !tailer.Drain(handleLine) || !tailer.Flush(handleLine) {
+				return false, nil
 			}
 			return true, exitErr
 		case <-ctx.Done():

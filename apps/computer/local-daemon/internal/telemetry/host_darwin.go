@@ -136,8 +136,40 @@ func (h *hostSampler) sample(ctx context.Context, diskPath string, now time.Time
 		sample.MemoryPressure = pressure
 	}
 
+	// Run the four independent rootless macOS host commands concurrently so
+	// 5-second telemetry polls pay max(fork) instead of sum(4 forks).
+	var (
+		rawVM    string
+		vmOK     bool
+		rawIOReg string
+		ioRegOK  bool
+		rawTherm string
+		thermOK  bool
+		rawPS    string
+		psOK     bool
+		cmdWG    sync.WaitGroup
+	)
+	cmdWG.Add(4)
+	go func() {
+		defer cmdWG.Done()
+		rawVM, vmOK = runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/vm_stat")
+	}()
+	go func() {
+		defer cmdWG.Done()
+		rawIOReg, ioRegOK = runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-d", "1")
+	}()
+	go func() {
+		defer cmdWG.Done()
+		rawTherm, thermOK = runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/pmset", "-g", "therm")
+	}()
+	go func() {
+		defer cmdWG.Done()
+		rawPS, psOK = runCommandBounded(ctx, hostCommandTimeout, "/bin/ps", "-A", "-o", "%cpu")
+	}()
+	cmdWG.Wait()
+
 	// vm_stat page breakdown + swap I/O rate.
-	if rawVM, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/vm_stat"); ok {
+	if vmOK {
 		if vm, ok := ParseVMStat(rawVM); ok {
 			availPages := vm.FreePages + vm.InactivePages + vm.Speculative
 			availBytes := availPages * vm.PageSize
@@ -170,7 +202,7 @@ func (h *hostSampler) sample(ctx context.Context, diskPath string, now time.Time
 	}
 
 	// Rootless AGXAccelerator GPU telemetry.
-	if rawIOReg, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"); ok {
+	if ioRegOK {
 		if agx, ok := ParseAGXAccelerator(rawIOReg); ok {
 			if agx.Model != "" {
 				sample.GPUName = clipTelemetryString(agx.Model, 200)
@@ -188,7 +220,7 @@ func (h *hostSampler) sample(ctx context.Context, diskPath string, now time.Time
 	}
 
 	// Rootless thermal / throttling status via pmset.
-	if rawTherm, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/pmset", "-g", "therm"); ok {
+	if thermOK {
 		if therm, ok := ParsePMSetTherm(rawTherm); ok {
 			sample.Thermal.CpuSpeedLimitPct = therm.CPUSpeedLimitPct
 			sample.Thermal.State = therm.ThermalState
@@ -198,7 +230,7 @@ func (h *hostSampler) sample(ctx context.Context, diskPath string, now time.Time
 	}
 
 	// Rootless instantaneous CPU utilization % across processes normalized by logical cores.
-	if rawPS, ok := runCommandBounded(ctx, hostCommandTimeout, "/bin/ps", "-A", "-o", "%cpu"); ok {
+	if psOK {
 		if loadPct, ok := parseDarwinPSCPU(rawPS, sample.CPUTotalCores); ok {
 			sample.CPULoadPct = &loadPct
 		}

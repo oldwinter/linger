@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -116,6 +114,8 @@ type Collector struct {
 	ownsPerfRollup          bool
 	now                     func() time.Time
 	httpClient              *http.Client
+	ownsHTTPClient          bool
+	apiKeys                 *loopbackAPIKeyCache
 	host                    *hostSampler
 	sampleCacheTTL          time.Duration
 
@@ -148,12 +148,16 @@ func NewCollector(options Options) *Collector {
 		tracker = NewTracker(now)
 	}
 	client := options.HTTPClient
+	ownsHTTPClient := false
 	if client == nil {
+		ownsHTTPClient = true
 		client = &http.Client{
 			Timeout: loopbackHTTPTimeout,
 			Transport: &http.Transport{
-				Proxy:             nil,
-				DisableKeepAlives: true,
+				Proxy:               nil,
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     15 * time.Second,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -195,6 +199,8 @@ func NewCollector(options Options) *Collector {
 		ownsPerfRollup:          ownsRollup,
 		now:                     now,
 		httpClient:              client,
+		ownsHTTPClient:          ownsHTTPClient,
+		apiKeys:                 newLoopbackAPIKeyCache(),
 		host:                    newHostSampler(),
 		sampleCacheTTL:          ttl,
 		prevMetrics:             make(map[string]metricsObservation),
@@ -217,9 +223,16 @@ func NewCollector(options Options) *Collector {
 	return c
 }
 
-// Close releases resources owned by the Collector (such as the SQLite rollup DB).
+// Close releases resources owned by the Collector (such as the SQLite rollup DB
+// and idle loopback HTTP connections).
 func (c *Collector) Close() error {
-	if c == nil || !c.ownsPerfRollup || c.perfRollup == nil {
+	if c == nil {
+		return nil
+	}
+	if c.ownsHTTPClient && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	if !c.ownsPerfRollup || c.perfRollup == nil {
 		return nil
 	}
 	return c.perfRollup.Close()
@@ -330,20 +343,31 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	}
 	c.mu.Unlock()
 
-	rawHost := c.host.sample(ctx, c.effectiveDiskPath(), now)
 	var library *wire.LocalModelsSnapshot
 	if c.snapshotLocalModels != nil {
 		library = c.snapshotLocalModels()
 	}
-
-	modelCacheBytes := c.modelCacheBytes(now)
 	trackerSummary := c.tracker.Summary()
-	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes := c.sampleInference(ctx, library, trackerSummary, now)
 
-	var companion CompanionMemorySample
+	var (
+		rawHost                                               rawHostSample
+		inf                                                   wire.SystemTelemetryInference
+		loadedWeightsBytes, loadedKVBytes, loadedComputeBytes uint64
+		modelCacheBytes                                       *uint64
+		companion                                             CompanionMemorySample
+		sampleWG                                              sync.WaitGroup
+	)
+	sampleWG.Add(1)
+	go func() {
+		defer sampleWG.Done()
+		rawHost = c.host.sample(ctx, c.effectiveDiskPath(), now)
+	}()
+	modelCacheBytes = c.modelCacheBytes(now)
+	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes = c.sampleInference(ctx, library, trackerSummary, now)
 	if c.snapshotCompanionMemory != nil {
 		companion = c.snapshotCompanionMemory()
 	}
+	sampleWG.Wait()
 
 	// Merge host, library, and reconciled companion memory facts cleanly.
 	hw := buildHardwareTelemetryWithCompanion(rawHost, library, modelCacheBytes, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, companion, inf.DecodeTokS)
@@ -974,10 +998,78 @@ func (c *Collector) sampleInference(
 		cancel()
 	}
 
-	for _, model := range library.Models {
-		if model.State != "loaded" {
-			continue
+	loadedIndices := make([]int, 0, len(library.Models))
+	for i := range library.Models {
+		if library.Models[i].State == "loaded" {
+			loadedIndices = append(loadedIndices, i)
 		}
+	}
+
+	type loadedModelScrape struct {
+		headerGeom       modelHeaderGeometry
+		hasHeaderGeom    bool
+		omlxDeep         *omlxModelSample
+		llamaCounters    LlamaCounters
+		hasLlamaCounters bool
+		polledSlots      []wire.SystemTelemetrySlot
+		hasPolledSlots   bool
+	}
+	scrapes := make([]loadedModelScrape, len(loadedIndices))
+	scrapeOne := func(slot int, model wire.LocalModel) {
+		var out loadedModelScrape
+		if model.Storage != nil {
+			for _, candidate := range []string{model.Storage.PrimaryPath, model.Storage.Dir} {
+				if candidate != "" {
+					if g, ok := inspectModelHeader(candidate); ok {
+						out.headerGeom = g
+						out.hasHeaderGeom = true
+						break
+					}
+				}
+			}
+		}
+		engine := normalizeModelEngine(model.Engine)
+		if engine == "omlx" {
+			out.omlxDeep = c.sampleOMLXModelTelemetry(ctx, model, engineSnap)
+		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
+			if baseURL, ok := loopbackRootURL(model.Endpoint.BaseURL); ok {
+				apiKey := c.loopbackAPIKey(model)
+				var llamaWG sync.WaitGroup
+				llamaWG.Add(2)
+				go func() {
+					defer llamaWG.Done()
+					out.llamaCounters, out.hasLlamaCounters = c.fetchLlamaMetrics(ctx, baseURL, apiKey)
+				}()
+				go func() {
+					defer llamaWG.Done()
+					out.polledSlots, out.hasPolledSlots = c.fetchLlamaSlots(ctx, baseURL, apiKey, model.ID)
+				}()
+				llamaWG.Wait()
+			}
+		}
+		scrapes[slot] = out
+	}
+
+	if len(loadedIndices) == 1 {
+		scrapeOne(0, library.Models[loadedIndices[0]])
+	} else if len(loadedIndices) > 1 {
+		sem := make(chan struct{}, min(len(loadedIndices), 4))
+		var wg sync.WaitGroup
+		for slot, idx := range loadedIndices {
+			wg.Add(1)
+			go func(slot int, model wire.LocalModel) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				scrapeOne(slot, model)
+			}(slot, library.Models[idx])
+		}
+		wg.Wait()
+	}
+
+	for slot, idx := range loadedIndices {
+		model := library.Models[idx]
+		scraped := scrapes[slot]
 		engine := normalizeModelEngine(model.Engine)
 		configuredSlots := uint64(1)
 		if model.Concurrency != nil && *model.Concurrency > 0 {
@@ -987,29 +1079,11 @@ func (c *Collector) sampleInference(
 		var modelActiveSlots uint64
 		var modelPrefill, modelDecode float64
 		var modelProcessing uint64
-		var llamaCounters LlamaCounters
-		var hasLlamaCounters bool
-
-		// Inspect local GGUF header or MLX config.json in O(1) bounded memory.
-		var headerGeom modelHeaderGeometry
-		var hasHeaderGeom bool
-		if model.Storage != nil {
-			for _, candidate := range []string{model.Storage.PrimaryPath, model.Storage.Dir} {
-				if candidate != "" {
-					if g, ok := inspectModelHeader(candidate); ok {
-						headerGeom = g
-						hasHeaderGeom = true
-						break
-					}
-				}
-			}
-		}
-
-		// Track oMLX deep telemetry for this model when running on oMLX.
-		var omlxDeep *omlxModelSample
+		headerGeom, hasHeaderGeom := scraped.headerGeom, scraped.hasHeaderGeom
+		llamaCounters, hasLlamaCounters := scraped.llamaCounters, scraped.hasLlamaCounters
+		omlxDeep := scraped.omlxDeep
 
 		if engine == "omlx" {
-			omlxDeep = c.sampleOMLXModelTelemetry(ctx, model, engineSnap)
 			if omlxDeep != nil {
 				if omlxDeep.ActiveSlots > 0 {
 					modelActiveSlots = min(omlxDeep.ActiveSlots, configuredSlots)
@@ -1035,54 +1109,49 @@ func (c *Collector) sampleInference(
 				}
 			}
 		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
-			if baseURL, ok := loopbackRootURL(model.Endpoint.BaseURL); ok {
-				apiKey := c.loopbackAPIKey(model)
-				if counters, ok := c.fetchLlamaMetrics(ctx, baseURL, apiKey); ok {
-					llamaCounters = counters
-					hasLlamaCounters = true
-					preRate, decRate, deltaTokens := c.diffMetrics(model.ID, counters, now)
-					modelPrefill, modelDecode = preRate, decRate
-					externalTokensDelta += deltaTokens
-					if counters.Processing > 0 {
-						modelProcessing = uint64(counters.Processing)
-					}
-					if counters.HasRequestsDeferred {
-						deferred := uint64(math.Round(counters.RequestsDeferred))
-						totalRequestsDeferred += deferred
-						hasRequestsDeferred = true
-					}
-					if counters.HasKVCacheRatio {
-						if !hasKVCacheRatio || counters.KVCacheUsageRatio > maxKVCacheRatio {
-							maxKVCacheRatio = counters.KVCacheUsageRatio
-							hasKVCacheRatio = true
-						}
+			if hasLlamaCounters {
+				preRate, decRate, deltaTokens := c.diffMetrics(model.ID, llamaCounters, now)
+				modelPrefill, modelDecode = preRate, decRate
+				externalTokensDelta += deltaTokens
+				if llamaCounters.Processing > 0 {
+					modelProcessing = uint64(llamaCounters.Processing)
+				}
+				if llamaCounters.HasRequestsDeferred {
+					deferred := uint64(math.Round(llamaCounters.RequestsDeferred))
+					totalRequestsDeferred += deferred
+					hasRequestsDeferred = true
+				}
+				if llamaCounters.HasKVCacheRatio {
+					if !hasKVCacheRatio || llamaCounters.KVCacheUsageRatio > maxKVCacheRatio {
+						maxKVCacheRatio = llamaCounters.KVCacheUsageRatio
+						hasKVCacheRatio = true
 					}
 				}
-				if polledSlots, ok := c.fetchLlamaSlots(ctx, baseURL, apiKey, model.ID); ok && len(polledSlots) > 0 {
-					modelSlots = polledSlots
-					configuredSlots = uint64(len(polledSlots))
-					for i := range modelSlots {
-						if modelSlots[i].Busy {
-							modelActiveSlots++
-						}
-						if modelSlots[i].NCtx != nil {
-							kvCapTokens += *modelSlots[i].NCtx
-						}
-						var used uint64
-						if modelSlots[i].PromptProcessed != nil {
-							used += *modelSlots[i].PromptProcessed
-						} else if modelSlots[i].PromptTokens != nil {
-							used += *modelSlots[i].PromptTokens
-						}
-						if modelSlots[i].DecodedTokens != nil {
-							used += *modelSlots[i].DecodedTokens
-						}
-						kvUsedTokens += used
-						if modelSlots[i].PromptTokens != nil && *modelSlots[i].PromptTokens > 0 {
-							totalPromptTokens += *modelSlots[i].PromptTokens
-							if modelSlots[i].CachedPromptTokens != nil {
-								totalCachedTokens += min(*modelSlots[i].CachedPromptTokens, *modelSlots[i].PromptTokens)
-							}
+			}
+			if scraped.hasPolledSlots && len(scraped.polledSlots) > 0 {
+				modelSlots = scraped.polledSlots
+				configuredSlots = uint64(len(modelSlots))
+				for i := range modelSlots {
+					if modelSlots[i].Busy {
+						modelActiveSlots++
+					}
+					if modelSlots[i].NCtx != nil {
+						kvCapTokens += *modelSlots[i].NCtx
+					}
+					var used uint64
+					if modelSlots[i].PromptProcessed != nil {
+						used += *modelSlots[i].PromptProcessed
+					} else if modelSlots[i].PromptTokens != nil {
+						used += *modelSlots[i].PromptTokens
+					}
+					if modelSlots[i].DecodedTokens != nil {
+						used += *modelSlots[i].DecodedTokens
+					}
+					kvUsedTokens += used
+					if modelSlots[i].PromptTokens != nil && *modelSlots[i].PromptTokens > 0 {
+						totalPromptTokens += *modelSlots[i].PromptTokens
+						if modelSlots[i].CachedPromptTokens != nil {
+							totalCachedTokens += min(*modelSlots[i].CachedPromptTokens, *modelSlots[i].PromptTokens)
 						}
 					}
 				}
@@ -1410,72 +1479,8 @@ func (c *Collector) loopbackAPIKey(model wire.LocalModel) string {
 	if model.Endpoint == nil {
 		return ""
 	}
-	return lookupLoopbackAPIKey(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
-}
-
-func lookupLoopbackAPIKey(stateDir, modelID, baseURL string) string {
-	if stateDir == "" {
-		return ""
+	if c.apiKeys == nil {
+		return lookupLoopbackAPIKey(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
 	}
-	modelsDir := filepath.Join(stateDir, "library", "models")
-	entries, err := os.ReadDir(modelsDir)
-	if err != nil {
-		return ""
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
-			names = append(names, entry.Name())
-		}
-	}
-	sort.Strings(names)
-	sanitizedTarget := sanitizeFilenameRE.ReplaceAllString(modelID, "_")
-	normalizedTarget := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
-
-	type deployRecord struct {
-		ID   string `json:"id"`
-		Plan *struct {
-			Endpoint *struct {
-				BaseURL string `json:"base_url"`
-			} `json:"endpoint"`
-			Service *struct {
-				DeployDir string `json:"deploy_dir"`
-			} `json:"service"`
-		} `json:"plan"`
-	}
-
-	for _, name := range names {
-		path := filepath.Join(modelsDir, name)
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDeployFileSize {
-			continue
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var rec deployRecord
-		if json.Unmarshal(raw, &rec) != nil || rec.Plan == nil || rec.Plan.Service == nil {
-			continue
-		}
-		fileBase := strings.TrimSuffix(name, ".json")
-		matched := rec.ID == modelID || fileBase == sanitizedTarget ||
-			(rec.Plan.Endpoint != nil && strings.TrimRight(strings.ToLower(strings.TrimSpace(rec.Plan.Endpoint.BaseURL)), "/") == normalizedTarget)
-		if !matched {
-			continue
-		}
-		deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
-		if deployDir == "" {
-			return ""
-		}
-		keyPath := filepath.Join(deployDir, "api-key")
-		keyInfo, err := os.Lstat(keyPath)
-		if err != nil || !keyInfo.Mode().IsRegular() || keyInfo.Size() > maxDeployKeySize {
-			return ""
-		}
-		if keyRaw, err := os.ReadFile(keyPath); err == nil {
-			return strings.TrimSpace(string(keyRaw))
-		}
-	}
-	return ""
+	return c.apiKeys.lookup(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
 }

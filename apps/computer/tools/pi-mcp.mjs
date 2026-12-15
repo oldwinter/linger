@@ -2575,13 +2575,13 @@ function collectStructuredFieldsFromObject(obj, state) {
   for (const key of ["code", "errorCode", "error_code", "type", "reason"]) {
     const value = obj[key];
     if (typeof value === "string" && value.trim()) {
-      state.tokens.add(value.trim());
+      state.tokens?.add(value.trim());
     } else if (
       typeof value === "number" &&
       Number.isInteger(value) &&
       !isHttpErrorStatus(value)
     ) {
-      state.tokens.add(String(value));
+      state.tokens?.add(String(value));
     }
   }
 }
