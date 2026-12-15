@@ -22,85 +22,42 @@
 //     null mute item filtering (#1520)
 //   * Web Voice Call & Meeting Companion localStorage array-field hydration guards (#1521)
 
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  readGoFnBlock as extractGoFn,
-  stripGoSourceComments as stripGoComms,
-} from "./security-boundary-ratchet.mjs";
+import { readGoFnBlock } from "./security-boundary-ratchet.mjs";
 import {
   evaluateMonotonicGaps as evalMonotonic,
   readBalancedBraces as scanBraces,
-  readTsMethodBlock as extractTsMethod,
+  readTsMethodBlock,
   stripCStyleComments as stripTsComms,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
 import { extractSwitchCaseBodies as splitGoCases } from "./wave2-taint-rbac-confinement-ratchet.mjs";
-import { readTsFunctionBlock as extractTsFunc } from "./wave2-desktop-companion-idor-ratchet.mjs";
+import { readTsFunctionBlock as readRawTsFunction } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import { stripStringLiterals as maskQuoted } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 
-const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
-const DEFAULT_BASELINE_PATH = path.join(GUARD_DIR, "ratchet-baselines.json");
+import {
+  REPO_ROOT_DEFAULT,
+  collectGoDirectAliases,
+  collectTsDirectAliases,
+  escapeRegex,
+  findGoIfOpenBrace,
+  hasNonNullishTsReturn,
+  hasRealNonNullFilterCall,
+  isDiscardedTsCallAt,
+  isTsConstantLiteralArg,
+  loadGuardBaseline as resolveBaseline,
+  loadSourceFiles as readSourceMap,
+  readBalancedParens as scanBalancedParens,
+  stripDeadFalseBranches,
+} from "./wave4-static-analysis-helpers.mjs";
 
-function resolveBaseline(baseline) {
-  if (baseline && typeof baseline === "object") return baseline;
-  return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
-}
-
-function readSourceMap(repoRoot, guardId, relMap) {
-  const missing = [];
-  const loaded = {};
-  for (const [key, rel] of Object.entries(relMap)) {
-    const abs = path.join(repoRoot, rel);
-    if (!fs.existsSync(abs)) {
-      missing.push(`[${guardId}] Missing required file: ${rel}`);
-      continue;
-    }
-    const raw = fs.readFileSync(abs, "utf8");
-    loaded[key] = rel.endsWith(".go") ? stripGoComms(raw) : stripTsComms(raw);
-  }
-  return { missing, loaded };
-}
-
-function scanBalancedParens(src, openIdx) {
-  if (openIdx < 0 || src[openIdx] !== "(") return null;
-  let depth = 0;
-  let quote = null;
-  for (let i = openIdx; i < src.length; i += 1) {
-    const ch = src[i];
-    if (quote) {
-      if (quote !== "`" && ch === "\\") {
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return src.slice(openIdx, i + 1);
-    }
-  }
-  return null;
-}
-
-function findGoIfOpenBrace(code, afterIfIdx) {
-  let parenDepth = 0;
-  for (let i = afterIfIdx; i < code.length; i += 1) {
-    const ch = code[i];
-    if (ch === "(") parenDepth += 1;
-    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
-    else if (ch === "{" && parenDepth === 0) return i;
-  }
-  return -1;
-}
+// Evaluate assertions on reachable code, before masking literal comparisons.
+const liveBlock = (read) => (source, name) =>
+  stripDeadFalseBranches(read(source, name) ?? "");
+const extractGoFn = liveBlock(readGoFnBlock);
+const extractTsFunc = liveBlock(readRawTsFunction);
+const extractTsMethod = liveBlock(readTsMethodBlock);
 
 function hasGoRejectingIf(code, condPred) {
   const ifRe = /\bif\b/g;
@@ -211,41 +168,79 @@ function allFieldAccessesHoldMutex(code, fieldRe, lockRe, unlockRe) {
   return { seenAccess, allLocked: seenAccess };
 }
 
+function sessionAccesses(code, receiver) {
+  const aliases = collectGoDirectAliases(code, [receiver]);
+  const op = `\\b(?:${[...aliases].join("|")})\\s*\\.\\s*`;
+  const mutex = op + "(?:mu|browserMu|sessionMu)\\.";
+  return {
+    ...allFieldAccessesHoldMutex(
+      code,
+      new RegExp(op + "agentBrowserSession\\b"),
+      new RegExp(mutex + "(?:Lock|RLock)\\s*\\("),
+      new RegExp(mutex + "(?:Unlock|RUnlock)\\s*\\("),
+    ),
+    calls: new RegExp(op + "(\\w+)\\s*\\(", "g"),
+  };
+}
+
 function goOpBrowserSessionSynchronized(fnBody, helperSources) {
-  if (!fnBody) return false;
   const code = maskQuoted(fnBody);
-  const fieldRe = /\bop\.agentBrowserSession\b/;
-  const lockRe = /\bop\.(?:mu|browserMu|sessionMu)\.(?:Lock|RLock)\s*\(/;
-  const unlockRe = /\bop\.(?:mu|browserMu|sessionMu)\.(?:Unlock|RUnlock)\s*\(/;
-
-  const direct = allFieldAccessesHoldMutex(code, fieldRe, lockRe, unlockRe);
-  if (direct.seenAccess) {
-    return direct.allLocked;
+  const direct = sessionAccesses(code, "op");
+  if (direct.seenAccess && !direct.allLocked) return false;
+  let guarded = direct.seenAccess;
+  for (const call of code.matchAll(direct.calls)) {
+    const helper = maskQuoted(extractGoFn(helperSources, call[1]));
+    const receiver = new RegExp(
+      `^func\\s*\\(\\s*(\\w+)\\s+\\*operation\\s*\\)\\s*${call[1]}\\s*\\(`,
+      "m",
+    ).exec(helperSources)?.[1];
+    if (!receiver) continue;
+    const accesses = sessionAccesses(helper, receiver);
+    if (!accesses.seenAccess) continue;
+    if (!accesses.allLocked) return false;
+    if (!/_\s*=\s*$/.test(code.slice(0, call.index))) guarded = true;
   }
+  return guarded;
+}
 
-  // If the function delegates op.agentBrowserSession access to a helper method
-  // on `op`, verify that helper holds op's mutex on every access.
-  const callRe = /\bop\.([A-Za-z_]\w*)\s*\(/g;
-  let cm;
-  while ((cm = callRe.exec(code)) !== null) {
-    const helperBody = extractGoFn(helperSources, cm[1]);
-    if (!helperBody) continue;
-    const helperCode = maskQuoted(helperBody);
-    const recvMatch = /^func\s*\(\s*(\w+)\s+\*operation\s*\)/.exec(helperCode);
-    const recv = recvMatch ? recvMatch[1] : "op";
-    const res = allFieldAccessesHoldMutex(
-      helperCode,
-      new RegExp(`\\b${recv}\\.agentBrowserSession\\b`),
-      new RegExp(
-        `\\b${recv}\\.(?:mu|browserMu|sessionMu)\\.(?:Lock|RLock)\\s*\\(`,
-      ),
-      new RegExp(
-        `\\b${recv}\\.(?:mu|browserMu|sessionMu)\\.(?:Unlock|RUnlock)\\s*\\(`,
-      ),
-    );
-    if (res.seenAccess && res.allLocked) return true;
+function watcherUsesCancellableContext(source, loop) {
+  const derived =
+    /\b(\w+)\s*,\s*(\w+)\s*:?=\s*context\.With(?:Cancel|Timeout|Deadline)\s*\(/g;
+  const constructor = maskQuoted(extractGoFn(source, "newOpenKitchenHub"));
+  const safe = new Set();
+  // When the hub owns cancellation, the loop must receive the same
+  // context that was paired with the cancellation callback in its constructor.
+  if (
+    !constructor ||
+    [...constructor.matchAll(derived)].some(
+      ([, ctx, cancel]) =>
+        ctx !== "_" &&
+        cancel !== "_" &&
+        new RegExp(`\\bwatchCtx\\s*:\\s*${ctx}\\b`).test(constructor) &&
+        new RegExp(`\\bcancelWatch\\s*:\\s*${cancel}\\b`).test(constructor),
+    )
+  ) {
+    safe.add("h.watchCtx");
   }
-  return false;
+  for (const [, ctx, cancel] of loop.matchAll(derived)) {
+    if (
+      ctx !== "_" &&
+      cancel !== "_" &&
+      new RegExp(`\\b${cancel}\\s*\\(\\s*\\)`).test(loop)
+    )
+      safe.add(ctx);
+  }
+  const captures = [
+    ...loop.matchAll(/\bcaptureAndPublishFrame\s*\(\s*([^,]+)/g),
+  ];
+  return (
+    captures.length > 0 &&
+    captures.every((call) =>
+      collectGoDirectAliases(loop.slice(0, call.index), safe).has(
+        call[1].trim(),
+      ),
+    )
+  );
 }
 
 function openKitchenTeardownLockAndCancellableWatcher(
@@ -261,29 +256,7 @@ function openKitchenTeardownLockAndCancellableWatcher(
   if (!goOpBrowserSessionSynchronized(teardownFn, combined)) return false;
   if (!goOpBrowserSessionSynchronized(dropFn, combined)) return false;
 
-  // watchLoop must not pass bare context.Background() or root stub contexts into
-  // captureAndPublishFrame so Close() can cancel in-flight CDP captures (#1515).
-  const watchCode = maskQuoted(watchFn);
-  if (!/\bcaptureAndPublishFrame\s*\(/.test(watchCode)) return false;
-  if (
-    /\bcaptureAndPublishFrame\s*\(\s*context\.(?:Background|TODO)\s*\(\s*\)/.test(
-      watchCode,
-    )
-  ) {
-    return false;
-  }
-  if (/\bcontext\.(?:Background|TODO)\s*\(\s*\)/.test(watchCode)) {
-    const cancelDecl =
-      /,\s*([A-Za-z_]\w*)\s*:?=\s*context\.With(?:Cancel|Timeout|Deadline)\s*\(/.exec(
-        watchCode,
-      );
-    if (!cancelDecl || cancelDecl[1] === "_") return false;
-    const cancelCalled = new RegExp(`\\b${cancelDecl[1]}\\s*\\(\\s*\\)`).test(
-      watchCode,
-    );
-    if (!cancelCalled) return false;
-  }
-  return true;
+  return watcherUsesCancellableContext(openKitchenGo, maskQuoted(watchFn));
 }
 
 function isGoRejectingBothStoppedAndAirgap(cond) {
@@ -437,32 +410,52 @@ function hasTsRecordingStatusGuardBefore(fnBody, sinkRe) {
   return false;
 }
 
-function nativePointFeedsSelectedTextToClassifier(beforeRegion) {
-  // Collect any local variable assigned from `selectedText` before captureRegionAnchor.
-  const taintedVars = new Set(["selectedText"]);
-  const assignRe = /\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=([^;]+)/g;
-  let am;
-  while ((am = assignRe.exec(beforeRegion)) !== null) {
-    if (/\bselectedText\b/.test(am[2])) {
-      taintedVars.add(am[1]);
-    }
-  }
-
-  // Verify `selectedText` (or a variable derived from it) is actually passed
-  // into a mask/secret classifier call before captureRegionAnchor.
-  const callRe =
-    /\b(?:classifyFieldMaskReason|classifyTeachTaskMaskReason|containsTeachTaskSecretPattern)\s*\(/g;
-  let cm;
-  while ((cm = callRe.exec(beforeRegion)) !== null) {
-    const args = scanBalancedParens(beforeRegion, cm.index + cm[0].length - 1);
-    if (!args) continue;
-    for (const v of taintedVars) {
-      if (new RegExp(`\\b${v}\\b`).test(args)) {
-        return true;
-      }
-    }
+// A classifier must control capture, either directly or via its result.
+function gatesCapture(before, calls, accepts) {
+  for (const call of before.matchAll(calls)) {
+    const open = call.index + call[0].length - 1;
+    const args = scanBalancedParens(before, open);
+    if (
+      !args ||
+      !accepts(args, call[0]) ||
+      isDiscardedTsCallAt(before, call.index)
+    )
+      continue;
+    const prefix = before.slice(0, call.index);
+    const binding = /\b(?:const|let|var)\s+(\w+)\s*=\s*$/.exec(prefix);
+    const check = binding ? escapeRegex(binding[1]) : "CLASSIFIER";
+    const usage = binding
+      ? before.slice(open + args.length)
+      : prefix + "CLASSIFIER" + before.slice(open + args.length);
+    if (
+      new RegExp(
+        `\\bif\\s*\\(\\s*!\\s*${check}\\b[^;{}]*\\)\\s*\\{?[^{}]*$`,
+      ).test(usage) ||
+      new RegExp(
+        `\\bif\\s*\\(\\s*${check}\\b[^)]*\\)\\s*\\{?\\s*return\\b`,
+      ).test(usage) ||
+      new RegExp(
+        `\\b${check}\\b[^;?:]*\\?\\s*(?:undefined|null)\\s*:\\s*(?:await\\s+)?this\\.$`,
+      ).test(usage)
+    )
+      return true;
   }
   return false;
+}
+
+function nativePointFeedsSelectedTextToClassifier(beforeRegion) {
+  const selected = new Set(["selectedText"]);
+  for (const [, name, rhs] of beforeRegion.matchAll(
+    /\b(?:const|let|var)\s+(\w+)\s*=([^;]+)/g,
+  )) {
+    if (/\bselectedText\b/.test(rhs)) selected.add(name);
+  }
+  return gatesCapture(
+    beforeRegion,
+    /\b(?:classifyFieldMaskReason|classifyTeachTaskMaskReason|containsTeachTaskSecretPattern)\s*\(/g,
+    (args) =>
+      [...selected].some((name) => new RegExp(`\\b${name}\\b`).test(args)),
+  );
 }
 
 function teachTaskControllerGuardsPausedAndSelectedText(controllerTs) {
@@ -485,7 +478,7 @@ function teachTaskControllerGuardsPausedAndSelectedText(controllerTs) {
   // 2. captureNativePoint must feed inspected.selectedText into classification
   // before captureRegionAnchor (#1519).
   const nativeCode = maskQuoted(nativeFn);
-  const regionIdx = nativeCode.search(/\bcaptureRegionAnchor\b/);
+  const regionIdx = nativeCode.search(/\bcaptureRegionAnchor\s*\(/);
   if (regionIdx < 0) return false;
   if (
     !nativePointFeedsSelectedTextToClassifier(nativeCode.slice(0, regionIdx))
@@ -498,43 +491,52 @@ function teachTaskControllerGuardsPausedAndSelectedText(controllerTs) {
   const navAnchorIdx = navFn.search(/#capturePreviewAnchor\s*\(/);
   if (navAnchorIdx < 0) return false;
   const beforeNavAnchor = navFn.slice(0, navAnchorIdx);
-  let passesUrlToClassifier = false;
-  const clsMatch = /\bclassifyFieldMaskReason\s*\(/.exec(beforeNavAnchor);
-  if (clsMatch) {
-    const clsArgs = scanBalancedParens(
-      beforeNavAnchor,
-      clsMatch.index + clsMatch[0].length - 1,
-    );
-    if (clsArgs && /(?:^|[{,\n])[ \t]*url\s*(?::|,|\})/.test(clsArgs)) {
-      passesUrlToClassifier = true;
-    }
+  return gatesCapture(
+    beforeNavAnchor,
+    /\b(?:classifyFieldMaskReason|isSensitiveNavigationUrl|isSensitiveUrl|isLoginUrl|isAuthUrl|shouldSuppress\w*Screenshot|isProtectedAuthPage)\s*\(/g,
+    (args, call) =>
+      call.startsWith("classify")
+        ? /(?:^|[{,\n])[ \t]*url\s*(?::|,|\})/.test(args)
+        : /\burl\b/.test(args),
+  );
+}
+
+function usedCall(code, pattern, accepts = () => true) {
+  for (const call of code.matchAll(pattern)) {
+    const args = scanBalancedParens(code, call.index + call[0].length - 1);
+    if (args && accepts(args) && !isDiscardedTsCallAt(code, call.index))
+      return true;
   }
-  const hasExplicitUrlSuppress =
-    /\b(?:isSensitiveNavigationUrl|isSensitiveUrl|isLoginUrl|isAuthUrl|shouldSuppress\w*Screenshot|isProtectedAuthPage)\s*\([^)]*\burl\b/.test(
-      beforeNavAnchor,
-    );
-  return passesUrlToClassifier || hasExplicitUrlSuppress;
+  return false;
 }
 
 function tsFuncOrHelperStripsNulEffectively(privacyTs, fnName) {
-  const fnBody = extractTsFunc(privacyTs, fnName);
-  if (!fnBody) return false;
-  // Result of NUL-stripping .replace(...) must be assigned or returned (never discarded).
-  const effectiveNulReplaceRe =
-    /(?:(?:const|let|var)\s+[A-Za-z_]\w*\s*=|[A-Za-z_]\w*\s*=|\breturn\b)[^\n;]*\.replace\s*\(\s*(?:\/[^/\n]*(?:\\x00|\\u0000|\\u\{0\}|\\0)[^/\n]*\/[a-z]*|["']\\(?:x00|u0000|0)["'])/;
-  if (effectiveNulReplaceRe.test(fnBody)) return true;
-
-  // Allow 1-hop delegation to a file-local normalizer helper whose return value is used.
-  const callRe =
-    /(?:(?:const|let|var)\s+[A-Za-z_]\w*\s*=\s*|[A-Za-z_]\w*\s*=\s*|\breturn\s+|[(,]\s*)([A-Za-z_]\w*)\s*\(/g;
-  let cm;
-  while ((cm = callRe.exec(fnBody)) !== null) {
-    const callee = cm[1];
-    if (callee === fnName || callee === "if" || callee === "for") continue;
-    const helperBody = extractTsFunc(privacyTs, callee);
-    if (helperBody && effectiveNulReplaceRe.test(helperBody)) {
-      return true;
+  const fn = extractTsFunc(privacyTs, fnName);
+  const replace =
+    /\b\w+\.replace\s*\(\s*\/\\(?:x00|u0000|u\{0\}|0)\/[a-z]*g[a-z]*\s*,\s*(?:""|'')\s*\)/;
+  // Require the normalization result to reach .test(), .replace() or return.
+  function consumed(body, value, helper = false) {
+    for (const [, lhs, rhs] of body.matchAll(
+      /\b(?:(?:const|let|var)\s+(\w+)\s*=|return\s+)([^;]+);/g,
+    )) {
+      if (!value.test(rhs) || /\bvoid\b/.test(rhs)) continue;
+      if (!lhs) return true;
+      const use = helper
+        ? `return\\s+${lhs}\\b`
+        : `(?:return\\s+${lhs}\\b|\\.test\\s*\\(\\s*${lhs}\\b|${lhs}\\.replace\\s*\\()`;
+      if (new RegExp(use).test(body)) return true;
     }
+    return false;
+  }
+  if (consumed(fn, replace)) return true;
+  for (const [, name] of fn.matchAll(/\b(\w+)\s*\(\s*text\s*\)/g)) {
+    const helper = extractTsFunc(privacyTs, name);
+    if (
+      helper &&
+      consumed(helper, replace, true) &&
+      consumed(fn, new RegExp(`\\b${name}\\s*\\(\\s*text\\s*\\)`))
+    )
+      return true;
   }
   return false;
 }
@@ -552,20 +554,16 @@ function teachTaskPrivacyScrubsHashQueryPathAndNul(privacyTs) {
     hashBlockMatch.index + hashBlockMatch[0].length - 1,
   );
   if (!hashBlock) return false;
-  const splitsHashQuery =
-    /(?:\.indexOf\s*\(\s*["']\?["']\s*\)|\.split\s*\(\s*["']\?["']\s*\)|\/[^/\n]*\\\?[^/\n]*\/)/.test(
-      hashBlock,
-    );
-  if (!splitsHashQuery) return false;
+  if (
+    !usedCall(hashBlock, /\b\w+\.(?:indexOf|split)\s*\(/g, (args) =>
+      /^\(\s*["']\?["']\s*\)$/.test(args),
+    ) ||
+    !/\bparsed\.hash\s*=(?!=)/.test(hashBlock)
+  )
+    return false;
 
-  // 2. scrubTeachTaskUrlShared must actively scrub/rewrite parsed.pathname (#1518).
-  const scrubCode = maskQuoted(scrubUrlFn);
-  const scrubsPathname =
-    /\bparsed\.pathname\s*=/.test(scrubCode) ||
-    /\b(?:redactTeachTaskInlineSecrets|containsTeachTaskSecretPattern|scrub\w*Path\w*)\s*\([^)\n]*\bparsed\.pathname\b/.test(
-      scrubCode,
-    );
-  if (!scrubsPathname) return false;
+  // A discarded redaction call leaves the URL unchanged.
+  if (!/\bparsed\.pathname\s*=(?!=)/.test(maskQuoted(scrubUrlFn))) return false;
 
   // 3. Both containsTeachTaskSecretPattern and redactTeachTaskInlineSecrets must
   // effectively strip NUL bytes before secret regex evaluation (#1518).
@@ -593,7 +591,9 @@ function extractInjectedObserverScript(domHookTs) {
       continue;
     }
     if (buildFn[i] === "`") {
-      return stripTsComms(buildFn.slice(tplStart + 1, i));
+      return stripDeadFalseBranches(
+        stripTsComms(buildFn.slice(tplStart + 1, i)),
+      );
     }
     i += 1;
   }
@@ -604,31 +604,34 @@ function teachTaskDomHookCoversShadowDomAndPreTrimSecrets(domHookTs) {
   const script = extractInjectedObserverScript(domHookTs);
   if (!script) return false;
 
-  // 1. Must use event.composedPath() so open Shadow DOM inputs aren't hidden (#1518).
-  if (!/\.composedPath\s*\(\s*\)/.test(script)) return false;
+  if (!usedCall(script, /\b\w+\.composedPath\s*\(/g)) return false;
+  const sensitive = extractTsFunc(script, "isSensitiveElement");
+  if (
+    !usedCall(sensitive, /\b\w+\.getAttribute\s*\(/g, (args) =>
+      /^\(\s*["']data-testid["']\s*\)$/.test(args),
+    )
+  )
+    return false;
 
-  // 2. isSensitiveElement must read data-testid AND check CSS -webkit-text-security (#1518).
-  const sensFn = extractTsFunc(script, "isSensitiveElement");
-  if (!sensFn) return false;
-  const checksTestId = /\.getAttribute\s*\(\s*["']data-testid["']\s*\)/.test(
-    sensFn,
+  const css = extractTsFunc(script, "hasCssTextSecurity");
+  if (css && !usedCall(sensitive, /\bhasCssTextSecurity\s*\(/g)) return false;
+  const style = css || sensitive;
+  if (
+    !usedCall(style, /\bgetComputedStyle\s*\(/g) ||
+    !/(?:webkitTextSecurity|text-security|WebkitTextSecurity)/.test(style)
+  )
+    return false;
+
+  const emit = extractTsFunc(script, "emitInputLike");
+  const trim = emit.search(/\btrimText\s*\(\s*[^,)\n]+,\s*160\s*\)/);
+  const before = trim < 0 ? emit : emit.slice(0, trim);
+  return usedCall(
+    before,
+    /\b(?:(?:SECRET_VALUE|SECRET_PATTERN|JWT)\w*\.test|isSecretValue|containsSecret|hasSecretPattern|redact\w*Secret|mask\w*Secret|containsInlineSecret)\s*\(/g,
+    (args) =>
+      !isTsConstantLiteralArg(args) &&
+      /\b(?:rawValue|value|textContent|innerText)\b/.test(args),
   );
-  const checksCssMask =
-    /\bgetComputedStyle\s*\(/.test(sensFn) &&
-    /(?:webkitTextSecurity|text-security|WebkitTextSecurity)/.test(sensFn);
-  if (!checksTestId || !checksCssMask) return false;
-
-  // 3. emitInputLike must execute a secret check/redaction on the raw value
-  // BEFORE 160-char trimText truncation (preventing truncated-JWT leaks, #1518).
-  const emitFn = extractTsFunc(script, "emitInputLike");
-  if (!emitFn) return false;
-  const activeSecretCallRe =
-    /(?:(?:\b(?:SECRET_VALUE|SECRET_PATTERN|JWT)\w*)\.test\s*\(|\b(?:isSecretValue|containsSecret|hasSecretPattern|redact\w*Secret|mask\w*Secret|containsInlineSecret)\s*\()/;
-  const trimValueIdx = emitFn.search(/\btrimText\s*\(\s*[^,)\n]+,\s*160\s*\)/);
-  if (trimValueIdx < 0) {
-    return activeSecretCallRe.test(emitFn);
-  }
-  return activeSecretCallRe.test(emitFn.slice(0, trimValueIdx));
 }
 
 function collectFrameDataUrlValidatorNames(files) {
@@ -646,7 +649,7 @@ function collectFrameDataUrlValidatorNames(files) {
       }
     }
     const bodyValidatesRaster = (body) => {
-      if (rasterRe.test(body)) return true;
+      if (rasterRe.test(body) && /\.test\s*\(/.test(body)) return true;
       for (const reName of regexConsts) {
         if (new RegExp(`\\b${reName}\\.test\\s*\\(`).test(body)) return true;
       }
@@ -677,16 +680,28 @@ function collectFrameDataUrlValidatorNames(files) {
 }
 
 function rendererSanitizesFrameDataUrl(tsx, validatorNames, hasInlineRegex) {
-  // Reject raw `src={session.frameDataUrl}` and trivial unvalidated alias.
-  if (/\bsrc\s*=\s*\{\s*session\.frameDataUrl\s*\}/.test(tsx)) return false;
-  if (!/<img\b/.test(tsx) || !/\bframeDataUrl\b/.test(tsx)) return false;
-  if (hasInlineRegex(tsx)) return true;
-
-  for (const fnName of validatorNames) {
-    const callRe = new RegExp(`\\b${fnName}\\s*\\([^)\\n]*\\bframeDataUrl\\b`);
-    if (callRe.test(tsx)) return true;
-  }
-  return false;
+  const live = stripDeadFalseBranches(tsx);
+  const images = [...live.matchAll(/<img\b[^>]*?\bsrc\s*=\s*\{([^}]+)\}/g)];
+  if (images.length === 0) return false;
+  const validated = (value) => {
+    const call = /^(\w+)\s*\(\s*[\w.]+\.frameDataUrl\s*\)$/.exec(value.trim());
+    return (
+      (call && validatorNames.has(call[1])) ||
+      (hasInlineRegex(value) &&
+        /\?\s*[\w.]+\.frameDataUrl\s*:\s*(?:null|undefined)/.test(value))
+    );
+  };
+  return images.every((image) => {
+    if (validated(image[1])) return true;
+    const prefix = live.slice(0, image.index);
+    const safe = new Set();
+    for (const [, name, expr] of prefix.matchAll(
+      /\bconst\s+(\w+)\s*=\s*([^;]+);/g,
+    )) {
+      if (validated(expr)) safe.add(name);
+    }
+    return collectTsDirectAliases(prefix, safe).has(image[1].trim());
+  });
 }
 
 function openKitchenWebValidatesFrameDataUrl(
@@ -813,7 +828,7 @@ export function checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary(
 
 function hasTsSwitchDefaultOrFallback(fnBody) {
   if (!fnBody) return false;
-  const nonNullReturnRe = /\breturn\s+(?!undefined\b|null\b|;|\})[^\s;}\n]/;
+  const validReturn = (block) => hasNonNullishTsReturn(block, fnBody);
   const swMatch = /\bswitch\s*\(/.exec(fnBody);
   if (swMatch) {
     const cond = scanBalancedParens(
@@ -834,16 +849,16 @@ function hasTsSwitchDefaultOrFallback(fnBody) {
       const nextCaseIdx = defTail.search(/\bcase\s+/);
       const immediateDef =
         nextCaseIdx >= 0 ? defTail.slice(0, nextCaseIdx) : defTail;
-      if (nonNullReturnRe.test(immediateDef)) return true;
+      if (/\breturn\b/.test(immediateDef)) return validReturn(immediateDef);
       // Support fallthrough `default:\n case "foo": return ...;`
       if (immediateDef.trim() === "") {
         const stopIdx = defTail.search(/\bbreak\b/);
         const fallthrough = stopIdx >= 0 ? defTail.slice(0, stopIdx) : defTail;
-        if (nonNullReturnRe.test(fallthrough)) return true;
+        if (/\breturn\b/.test(fallthrough)) return validReturn(fallthrough);
       }
     }
     const afterSwitch = fnBody.slice(openIdx + swBody.length);
-    return nonNullReturnRe.test(afterSwitch);
+    return validReturn(afterSwitch);
   }
 
   return /\breturn\b[^;\n]*(?:\?\?|\|\|)[^;\n]*(?!undefined\b|null\b)\w/.test(
@@ -860,27 +875,29 @@ function autoReviewBoundaryEnumHasFallbacks(consoleTsx, bannerTsx) {
   );
 }
 
-function outboundBannerGuardsNullAlerts(bannerCode) {
-  // Pattern A: normalizes `alerts` into a safe local array and never dereferences raw `alerts.length`/`.map`.
-  const normalizesToVar =
-    /\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*Array\.isArray\s*\(\s*alerts\s*\)\s*\?/.test(
-      bannerCode,
-    );
-  const rawDeref = /\balerts\.(?:length|map)\b/.test(bannerCode);
-  if (normalizesToVar && !rawDeref) return true;
+// Expand aliases one property at a time, so both "ov.config" and
+// "const cfg = ov.config" are checked without folding normalized arrays.
+function memberAliases(code, roots, property) {
+  const receivers = collectTsDirectAliases(code, roots);
+  const fields = [...receivers].map((name) => `${name}.${property}`);
+  return collectTsDirectAliases(code, fields);
+}
 
-  // Pattern B: early-returns on `!Array.isArray(alerts)` BEFORE any `alerts.map` or later `alerts.length`.
-  const earlyGuardMatch =
+function dereferences(code, names, members) {
+  const aliases = [...names].map(escapeRegex).join("|");
+  return new RegExp(`\\b(?:${aliases})\\s*\\.\\s*(?:${members})\\b`).test(code);
+}
+
+function outboundBannerGuardsNullAlerts(code) {
+  const aliases = collectTsDirectAliases(code, ["alerts"]);
+  const earlyGuard =
     /\bif\s*\(\s*!\s*Array\.isArray\s*\(\s*alerts\s*\)(?:\s*\|\|\s*alerts\.length\s*===\s*0)?\s*\)\s*(?:return\s+null|\{[^}]*\breturn\s+null)/.exec(
-      bannerCode,
+      code,
     );
-  if (earlyGuardMatch) {
-    const beforeGuard = bannerCode.slice(0, earlyGuardMatch.index);
-    if (!/\balerts\.(?:length|map)\b/.test(beforeGuard)) return true;
-  }
-
-  // Pattern C: no raw `alerts.length` or `alerts.map` at all (uses optional chaining / normalized helper).
-  return !rawDeref && /\balerts\b/.test(bannerCode);
+  const unchecked = earlyGuard ? code.slice(0, earlyGuard.index) : code;
+  return (
+    /\balerts\b/.test(code) && !dereferences(unchecked, aliases, "map|length")
+  );
 }
 
 function autoReviewOverviewNullGuards(consoleTsx, breakerBannerTsx) {
@@ -892,13 +909,16 @@ function autoReviewOverviewNullGuards(consoleTsx, breakerBannerTsx) {
   if (!consoleFn || !bannerFn) return false;
 
   const consoleCode = maskQuoted(consoleFn);
-  if (/\boverview\.config\.circuit_breaker\b/.test(consoleCode)) return false;
-  if (
-    /\boverview\.(?:personal_rules|irreversible_boundaries|autonomy_categories|circuit_breaker_alerts)\.(?:length|map|filter)\b/.test(
-      consoleCode,
-    )
-  ) {
-    return false;
+  const config = memberAliases(consoleCode, ["overview"], "config");
+  if (dereferences(consoleCode, config, "circuit_breaker")) return false;
+  for (const field of [
+    "personal_rules",
+    "irreversible_boundaries",
+    "autonomy_categories",
+    "circuit_breaker_alerts",
+  ]) {
+    const lists = memberAliases(consoleCode, ["overview"], field);
+    if (dereferences(consoleCode, lists, "length|map|filter")) return false;
   }
 
   return outboundBannerGuardsNullAlerts(maskQuoted(bannerFn));
@@ -919,11 +939,19 @@ function openKitchenNullSessionsAndSitesNormalized(
   const mergeCode = maskQuoted(mergeFn);
   const selectCode = maskQuoted(selectFn);
   const rawStoreDeref =
-    /\b(?:prev|incoming)\.sessions\.map\s*\(/.test(mergeCode) ||
-    /\bsnapshot\.sessions\.(?:length|filter)\b/.test(selectCode);
+    dereferences(
+      mergeCode,
+      memberAliases(mergeCode, ["prev", "incoming"], "sessions"),
+      "map|length|filter",
+    ) ||
+    dereferences(
+      selectCode,
+      memberAliases(selectCode, ["snapshot"], "sessions"),
+      "map|length|filter",
+    );
   if (rawStoreDeref) return false;
 
-  const storeCode = maskQuoted(storeTs);
+  const storeCode = maskQuoted(stripDeadFalseBranches(storeTs));
   if (!/\bArray\.isArray\s*\([^)\n]*sessions\b/.test(storeCode)) {
     return false;
   }
@@ -935,19 +963,20 @@ function openKitchenNullSessionsAndSitesNormalized(
   ) {
     return false;
   }
-  const filtersSitesDirectly =
-    /\bArray\.isArray\s*\(\s*data\?\.sites\s*\)\s*\?\s*data\.sites\.filter\s*\(/.test(
-      sectionCode,
-    ) ||
-    /\(\s*Array\.isArray\s*\(\s*data\?\.sites\s*\)\s*\?\s*data\.sites\s*:\s*\[\s*\]\s*\)\.filter\s*\(/.test(
-      sectionCode,
-    ) ||
-    /\bdata\?\.sites\?\.filter\s*\(/.test(sectionCode);
-  const usesSiteNormalizer =
-    /\b(?:normalize\w*Sites|sanitize\w*Sites|filterValid\w*Sites)\s*\(\s*data\?\.sites\b/.test(
+  const filtersSites =
+    /(?:\bArray\.isArray\s*\(\s*data\?\.sites\s*\)\s*\?\s*data\.sites|\(\s*Array\.isArray\s*\(\s*data\?\.sites\s*\)\s*\?\s*data\.sites\s*:\s*\[\s*\]\s*\)|\bdata\?\.sites\?)\.filter\s*\(/.exec(
       sectionCode,
     );
-  return filtersSitesDirectly || usesSiteNormalizer;
+  if (filtersSites)
+    return hasRealNonNullFilterCall(
+      sectionFn,
+      filtersSites.index + filtersSites[0].length - 1,
+    );
+  return usedCall(
+    sectionCode,
+    /\b(?:normalize\w*Sites|sanitize\w*Sites|filterValid\w*Sites)\s*\(/g,
+    (args) => /\bdata\?\.sites\b/.test(args),
+  );
 }
 
 function actionHomeIconFallbackAndNullMuteGuards(cardTsx, modelTs, queriesTs) {
@@ -960,70 +989,110 @@ function actionHomeIconFallbackAndNullMuteGuards(cardTsx, modelTs, queriesTs) {
   if (!hasTsSwitchDefaultOrFallback(sourceIconFn)) return false;
 
   const mergeCode = maskQuoted(mergeMutesFn);
-  if (/\b[ab]\.muted_at\.localeCompare\s*\(/.test(mergeCode)) return false;
-
-  const labelCode = maskQuoted(labelFn);
-  if (/\brule\.label\.trim\s*\(/.test(labelCode)) {
-    const guardsType = /\btypeof\s+rule\.label\s*===?\s*/.test(labelCode);
-    if (!guardsType) return false;
-  }
-
-  const queryCode = maskQuoted(mutesQueryFn);
   if (
-    /\breturn\s+Array\.isArray\s*\(\s*raw\?\.items\s*\)\s*\?\s*raw\.items\s*:\s*\[\s*\]/.test(
-      queryCode,
+    dereferences(
+      mergeCode,
+      memberAliases(mergeCode, ["a", "b"], "muted_at"),
+      "localeCompare",
     )
-  ) {
+  )
     return false;
-  }
-  const filtersMuteItemsDirectly =
-    /\braw(?:\?\.|\.)items\.filter\s*\(/.test(queryCode) ||
-    /\(\s*Array\.isArray\s*\(\s*raw\?\.items\s*\)\s*\?\s*raw\.items\s*:\s*\[\s*\]\s*\)\.filter\s*\(/.test(
-      queryCode,
-    ) ||
-    /\bnormalize\w*Mute\w*\s*\(\s*raw(?:\?\.items)?\b/.test(queryCode);
-  return filtersMuteItemsDirectly;
-}
 
-function storageHydrationGuardsArrayFields(storeTs, requiredFields) {
-  const readFn = extractTsFunc(storeTs, "readFromStorage");
-  if (!readFn) return false;
-
-  const scopeChunks = [readFn];
-  const helperRe = /\b([A-Za-z_]\w*)\s*\(/g;
-  const seen = new Set(["readFromStorage", "Array", "JSON", "Boolean"]);
-  let hm;
-  while ((hm = helperRe.exec(readFn)) !== null) {
-    const name = hm[1];
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const body = extractTsFunc(storeTs, name);
-    if (body) scopeChunks.push(body);
-  }
-  const combined = maskQuoted(scopeChunks.join("\n"));
-
-  const arrayHelpers = [];
-  const fnDeclRe = /\bfunction\s+([A-Za-z_]\w*)\s*\(/g;
-  let fm;
-  while ((fm = fnDeclRe.exec(storeTs)) !== null) {
-    const name = fm[1];
-    if (name === "readFromStorage") continue;
-    const body = extractTsFunc(storeTs, name);
-    if (body && /\bArray\.isArray\s*\(/.test(body)) {
-      arrayHelpers.push(name);
+  for (const label of memberAliases(labelFn, ["rule"], "label")) {
+    const name = escapeRegex(label);
+    for (const use of labelFn.matchAll(
+      new RegExp(`\\b${name}\\.trim\\s*\\(`, "g"),
+    )) {
+      if (
+        !new RegExp(
+          `\\btypeof\\s+${name}\\s*===?\\s*["']string["']\\s*\\?\\s*$`,
+        ).test(labelFn.slice(0, use.index))
+      )
+        return false;
     }
   }
 
-  for (const field of requiredFields) {
-    const directArrayCheck = new RegExp(
-      `(?<!\\!)\\bArray\\.isArray\\s*\\([^)\\n]*\\b${field}\\b`,
-    ).test(combined);
-    const helperArrayCheck = arrayHelpers.some((helper) =>
-      new RegExp(`\\b${helper}\\s*\\([^)\\n]*\\b${field}\\b`).test(combined),
+  const query = maskQuoted(mutesQueryFn);
+  const filter =
+    /(?:\braw\??\.items|\(\s*Array\.isArray\s*\(\s*raw\?\.items\s*\)\s*\?\s*raw\.items\s*:\s*\[\s*\]\s*\))\.filter\s*\(/.exec(
+      query,
     );
-    if (!directArrayCheck && !helperArrayCheck) return false;
+  if (filter)
+    return hasRealNonNullFilterCall(
+      mutesQueryFn,
+      filter.index + filter[0].length - 1,
+    );
+  return /\breturn\s+normalize\w*Mute\w*\s*\(\s*raw(?:\?\.items)?\s*\)/.test(
+    query,
+  );
+}
+
+// Match the returned transformation, not arbitrary Array.isArray calls in the
+// storage module. Support a returned filter, inline map, or one local mapper.
+function storageHydrationGuardsArrayFields(storeTs, requiredFields) {
+  const read = maskQuoted(extractTsFunc(storeTs, "readFromStorage"));
+  const transform = /\breturn\s+\w+\s*\.(filter|map)\s*\(/.exec(read);
+  if (!transform) return false;
+  const args = scanBalancedParens(
+    read,
+    transform.index + transform[0].length - 1,
+  );
+  if (!args) return false;
+  const callback = args.slice(1, -1).trim().replace(/,$/, "").trim();
+  const expression = callback.split("=>").at(-1).trim();
+  if (transform[1] === "filter") {
+    if (/[|;{}]/.test(expression)) return false;
+    const checks = expression.split("&&").map((part) => part.trim());
+    return requiredFields.every((field) =>
+      checks.some((check) =>
+        new RegExp(`^Array\\.isArray\\s*\\(\\s*\\w+\\.${field}\\s*\\)$`).test(
+          check,
+        ),
+      ),
+    );
   }
-  return true;
+
+  const mapper = /^(\w+)(?:\s*\(\s*\w+\s*\))?$/.exec(expression);
+  const body = mapper
+    ? maskQuoted(extractTsFunc(storeTs, mapper[1]))
+    : callback;
+  const objectStart = (
+    mapper ? /\breturn\s*\{/ : /(?:\breturn\s*|=>\s*\(\s*)\{/
+  ).exec(body);
+  if (!objectStart) return false;
+  const result = scanBraces(
+    body,
+    objectStart.index + objectStart[0].length - 1,
+  );
+  if (!result) return false;
+
+  return requiredFields.every((field) => {
+    const property = new RegExp(
+      `(?:^|[,{])\\s*${field}\\s*(?::\\s*([^,}]+))?(?=[,}])`,
+    ).exec(result);
+    if (!property) return false;
+    let value = property[1]?.trim() ?? field;
+    if (/^\w+$/.test(value)) {
+      const initializer = new RegExp(
+        `\\b(?:const|let)\\s+${value}\\b(?:\\s*:[^=]+)?\\s*=\\s*([^;]+);`,
+      ).exec(body);
+      if (!initializer) return false;
+      value = initializer[1].trim();
+    }
+    // Require the checked field in the true arm and an empty array fallback.
+    const ternary = new RegExp(
+      `^Array\\.isArray\\s*\\(\\s*(\\w+\\.${field})\\s*\\)\\s*\\?\\s*\\1\\b[\\s\\S]*:\\s*\\[\\s*\\]$`,
+    );
+    if (ternary.test(value)) return true;
+    const helper = new RegExp(`^(\\w+)\\s*\\(\\s*\\w+\\.${field}\\s*\\)$`).exec(
+      value,
+    );
+    if (!helper) return false;
+    const normalizer = extractTsFunc(storeTs, helper[1]);
+    return /\breturn\s+Array\.isArray\s*\(\s*(\w+)\s*\)\s*\?\s*\1\s*:\s*\[\s*\]/.test(
+      normalizer,
+    );
+  });
 }
 
 function voiceRecapLocalStorageArrayGuards(voiceCallStoreTs, meetingStoreTs) {
